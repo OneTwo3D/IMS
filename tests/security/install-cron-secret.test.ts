@@ -42,7 +42,7 @@ test('installer cron entries read the secret at runtime and never embed it', asy
 test('installer bootstrap schedules the always-on durability crons (o3d-67y)', async () => {
   // the job line is rendered by the shared library (install.sh, update.sh and deploy.sh all use it)
   const installScript = (await readFile('scripts/install.sh', 'utf8')) + '\n' + (await readFile('scripts/lib/crontab-lock.sh', 'utf8'))
-  const block = installScript.match(/CRON_JOBS=\(([\s\S]*?)\)/)
+  const block = installScript.match(/\nCRON_JOBS=\(([\s\S]*?)\n\)/)
   assert.ok(block, 'install.sh must declare a CRON_JOBS bootstrap array')
   const jobs = block![1]
   // These run every store regardless of which integrations are configured; registry
@@ -77,6 +77,7 @@ test('installer bootstrap: each job is at its registry default, and the success 
   const summary = installScript.slice(start, end)
   assert.match(summary, /for job in "\$\{CRON_JOBS\[@\]\}"; do/, 'the summary loops over CRON_JOBS')
   assert.doesNotMatch(summary, /echo "  - \d\d:\d\d/, 'no hand-written time lines that could drift')
+  assert.match(summary, /echo "  - \$\(describe_cron_schedule "\$\{sched\}"\): \$\{label\}/, 'each line prints the schedule in words and the label')
 
   // The words it prints, from the shipped function itself.
   const fn = installScript.match(/\ndescribe_cron_schedule\(\) \{[\s\S]*?\n\}\n/)

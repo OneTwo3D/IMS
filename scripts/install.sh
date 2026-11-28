@@ -10959,7 +10959,7 @@ CRON_JOBS=(
   "0 1 * * *|account-balance-snapshot|Account Balance Snapshot"
   "0 7 * * *|fx-rates|FX Rate Update"
   "0 3 * * *|activity-cleanup|Activity Log Cleanup"
-  "0 1 * * *|backup|Database Backup"
+  "0 1 * * *|backup|Database Backup (if enabled in settings)"
   "0 * * * *|wc-reconcile|WooCommerce Reconciliation"
   "*/15 * * * *|delivery-status|Delivery Status Check"
   "*/15 * * * *|refund-reservation-release|Refund Reservation Release"

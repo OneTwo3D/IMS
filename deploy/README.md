@@ -11,7 +11,8 @@
 The dev unit used to run the Next.js development server as **root**, from `/root`, bound to `0.0.0.0` behind the
 public staging hostname. It was hardened in place on the stage host (`User=ims`, `/opt/ims/onetwo3d-ims`, systemd
 sandboxing) and that installed unit is now the copy in `deploy/systemd/ims-stage-dev.service`; change the unit there and
-re-run `scripts/install-stage-dev-service.sh` as root to apply it. It still runs `next dev` in `NODE_ENV=development`,
+re-run `scripts/install-stage-dev-service.sh` as root to apply it (it verifies the unit, installs it, enables it and
+restarts the service; it refuses a checkout other than `/opt/ims/onetwo3d-ims` unless given `--force`). It still runs `next dev` in `NODE_ENV=development`,
 which shows stack traces and source to clients and is not DoS-hardened, so `ims-stage.service` (a production build)
 remains the target for any host exposed beyond staging.
 
