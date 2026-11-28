@@ -3046,30 +3046,38 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             revenueDeferralUnwoundAt: true,
             revenueDeferralUnwindOwedAt: true,
             shipments: { select: { shipmentJournalDate: true, revenueRecognizedAmount: true } },
-            refunds: { where: { deletedAt: null }, select: { id: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true } },
+            refunds: { where: { deletedAt: null }, select: { id: true, createdAt: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true } },
           },
         })
-        // o3d-04dyj R3-2 (MED): what is restored is what the deferral would be had it never been unwound, reckoned from the
-        // durable rows exactly as the unwind reckons it - NOT the whole unwound figure. Shipments journaled while the
-        // order was unwound stamped the revenue they were owed (Group B), though the journal moved none of it (the pounds
-        // had gone), so that part is already in Sales for good and must not be put back into Unearned Revenue, where nothing
-        // would ever release it. A fully shipped order restores nothing (the record is still cleared). Never more than was
-        // unwound. A figure that cannot be proved is refused and reported; the order stays unwound.
+        // o3d-04dyj R3-2 / round 2 (MED-1, MED-3): what is restored is what the deferral would be had it never been unwound,
+        // reckoned from the durable rows exactly as the unwind reckons it, never more than was unwound. Two cases are WITHHELD
+        // (nothing posted, the order stays unwound, a terminal marker stops it using a re-deferral slot every night):
+        //
+        //  * a refund made while the order was unwound (MED-1). The refund sweep is capped at what Unearned Revenue held, which
+        //    was nothing, so it recorded no reversal for that share; restoring the whole unwound figure would put back the
+        //    refunded share too and leave Unearned Revenue overstated for good. Its share is not recorded anywhere, so it is not
+        //    guessed: the unshipped part of the new invoice stays in Sales (the pre-switch state). Reported once.
+        //  * a FULLY shipped order with a shipment journaled while unwound (MED-3). That shipment released nothing (the deferral
+        //    was gone), and nothing is left to ship, so a restored figure would never be released. Silent: nothing is left to defer.
+        //
+        // A PARTLY shipped order with a shipment journaled while unwound IS restored in full. That shipment stamped 0 recognised
+        // (Group B caps at what the deferral still held, which was nothing while unwound), so the restored figure is released by
+        // the later shipments and the final shipment's true-up (which releases whatever remains): the shipped share's release
+        // is only LATER than the shipment, never lost. A figure that cannot be proved is refused and reported.
         const rows: Array<{ orderId: string; amount: Prisma.Decimal; eventAt: Date }> = []
+        const withheld: Array<{ orderId: string }> = []
         for (const order of orders) {
           const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
           const unwound = toDecimal(order.revenueDeferralUnwoundAmount ?? 0).toDecimalPlaces(2)
-          // A shipment journaled AFTER the unwind posted (or, for a record without the instant, after it was owed) released
-          // nothing from Unearned Revenue. Putting the unwound figure back would leave that share there for good.
           const unwoundAt = order.revenueDeferralUnwoundAt ?? order.revenueDeferralUnwindOwedAt
-          const journaledWhileUnwound = unwound.greaterThan(0)
-            && order.shipments.some((shipment) => shipment.shipmentJournalDate !== null && (unwoundAt === null || shipment.shipmentJournalDate.getTime() > unwoundAt.getTime()))
-          if (journaledWhileUnwound) {
-            // Fully shipped: nothing is left to defer, and the unwound state is the right permanent one (the revenue is in
-            // Sales from the new invoice). Partly shipped: the unshipped share stays in Sales and is reported, never guessed.
-            if (!isFullyShippedTerminalStatus(order.status)) {
-              result.errors.push(withLedgerCheck(`Group A1 re-deferral: order ${label}: a shipment was journaled while its deferral was unwound, so the unwound £${unwound.toFixed(2)} is not put back into Unearned Revenue (it would strand the shipped share); the unshipped part of the new invoice stays in Sales. Post DR Sales / CR Unearned Revenue by hand for the unshipped value if it is wanted deferred`))
-            }
+          const after = (when: Date | null) => when !== null && (unwoundAt === null || when.getTime() > unwoundAt.getTime())
+          if (order.refunds.some((refund) => after(refund.createdAt))) {
+            withheld.push({ orderId: order.id })
+            result.errors.push(withLedgerCheck(`Group A1 re-deferral: order ${label}: a refund was made while its deferral was unwound, so what the refund took out of the deferral is not recorded and the unwound £${unwound.toFixed(2)} is NOT put back into Unearned Revenue (it would leave the refunded share there for good); the unshipped part of the new invoice stays in Sales. This is not retried and IMS will not release or restore it; it needs a decision by hand against the ledger if it matters`))
+            continue
+          }
+          if (isFullyShippedTerminalStatus(order.status) && order.shipments.some((shipment) => after(shipment.shipmentJournalDate))) {
+            withheld.push({ orderId: order.id })
             continue
           }
           const open = openInvoiceBasisDeferral(order, { ignoreUnwind: true })
@@ -3081,6 +3089,13 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             orderId: order.id,
             amount: open.open.lessThan(unwound) ? open.open : unwound,
             eventAt: (proven.get(order.id) as InvoiceBasisProof).eventAt,
+          })
+        }
+        // LOW-1: a withheld order is final, so it stops being a candidate (and stops being proved and reported every night).
+        if (withheld.length > 0) {
+          await tx.salesOrder.updateMany({
+            where: { id: { in: withheld.map((row) => row.orderId) }, revenueDeferralUnwoundAmount: { not: null } },
+            data: { revenueRedeferralWithheldAt: new Date() },
           })
         }
         const dated = groupByPostingDate(rows, (row) => businessDay(row.eventAt), dateContext)

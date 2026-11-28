@@ -499,7 +499,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/connectors/xero/daily-sync.ts',
-    figures: ['shippedRevenue', 'shippedRevenueOf', 'proportionalRevenue', 'revenue', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenueDeferred', 'groupRevenue', 'groupRevenueRaw', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralEventAt', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindRef', 'revenueDeferralUnwoundAmount', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwoundAt'],
+    figures: ['shippedRevenue', 'shippedRevenueOf', 'proportionalRevenue', 'revenue', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenueDeferred', 'groupRevenue', 'groupRevenueRaw', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralEventAt', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindRef', 'revenueDeferralUnwoundAmount', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwoundAt', 'revenueRedeferralWithheldAt'],
     treatment: 'not-refund-sensitive',
     reason:
       'Revenue deferral/recognition journal amounts. Ledger postings (per event date).',

@@ -1499,8 +1499,13 @@ function DailyBatchPanel({
         </div>
 
         <DailyBatchPreviewWarnings warnings={preview.warnings} />
+        {preview.groupA1.invoiceBasisError ? (
+          <div role="alert" data-testid="daily-batch-preview-invoice-basis-error" className="mb-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+            {preview.groupA1.invoiceBasisError}
+          </div>
+        ) : null}
 
-        {previewTotal === 0 && preview.groupA1.orderCount === 0 && preview.groupA2.orderCount === 0 && preview.groupB.shipmentCount === 0 && preview.groupBPreviewed !== false ? (
+        {previewTotal === 0 && preview.groupA1.orderCount === 0 && preview.groupA2.orderCount === 0 && preview.groupB.shipmentCount === 0 && preview.groupBPreviewed !== false && !preview.groupA1.invoiceBasisError ? (
           <div className="text-center py-8 text-sm text-muted-foreground">
             Nothing pending. The next batch run will post no journals.
           </div>

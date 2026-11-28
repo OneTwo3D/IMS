@@ -185,21 +185,31 @@ export async function markInvoiceBasisDeferralUnwindOwed(
       AND so."accounting_revenue_deferred_date" IS NOT NULL
       AND so."accounting_revenue_deferral_unwind_owed_at" IS NULL
       AND so."accounting_revenue_deferral_unwound_amount" IS NULL`
+  // LOW-5: a raw UPDATE bypasses Prisma's @updatedAt, so the row's updatedAt is bumped here.
+  const touchedAt = new Date()
+  // LOW-5: one pair per order, chosen deterministically (lowest invoice id) - an UPDATE ... FROM that matches an order twice
+  // picks an arbitrary row, which would make the recorded invoice id nondeterministic.
+  const pairByOrder = new Map<string, { orderId: string; invoiceId: string }>()
+  for (const pair of [...(target.orders ?? [])].sort((a, b) => (a.orderId === b.orderId ? (a.invoiceId < b.invoiceId ? -1 : a.invoiceId > b.invoiceId ? 1 : 0) : a.orderId < b.orderId ? -1 : 1))) {
+    if (!pairByOrder.has(pair.orderId)) pairByOrder.set(pair.orderId, pair)
+  }
   let marked = 0
   for (const ids of chunk([...new Set(target.accountingInvoiceIds ?? [])])) {
     marked += Number(await client.$executeRaw(Prisma.sql`
       UPDATE "sales_orders" so
          SET "accounting_revenue_deferral_unwind_owed_at" = ${at},
              "accounting_revenue_deferral_unwind_reason" = ${reason},
-             "accounting_revenue_deferral_unwind_invoice_id" = so."accounting_invoice_id"
+             "accounting_revenue_deferral_unwind_invoice_id" = so."accounting_invoice_id",
+             "updatedAt" = ${touchedAt}
        WHERE so."accounting_invoice_id" = ANY(${ids}::text[]) AND ${qualifies}`))
   }
-  for (const pairs of chunk([...(target.orders ?? [])])) {
+  for (const pairs of chunk([...pairByOrder.values()])) {
     marked += Number(await client.$executeRaw(Prisma.sql`
       UPDATE "sales_orders" so
          SET "accounting_revenue_deferral_unwind_owed_at" = ${at},
              "accounting_revenue_deferral_unwind_reason" = ${reason},
-             "accounting_revenue_deferral_unwind_invoice_id" = v.invoice_id
+             "accounting_revenue_deferral_unwind_invoice_id" = v.invoice_id,
+             "updatedAt" = ${touchedAt}
         FROM (SELECT unnest(${pairs.map((row) => row.orderId)}::text[]) AS order_id, unnest(${pairs.map((row) => row.invoiceId)}::text[]) AS invoice_id) v
        WHERE so."id" = v.order_id AND ${qualifies}`))
   }
@@ -349,6 +359,8 @@ export const INVOICE_BASIS_REDEFER_WHERE = {
   revenueDeferralBasis: 'INVOICE',
   revenueDeferredDate: { not: null },
   revenueDeferralUnwoundAmount: { not: null },
+  // Terminal: a re-deferral that was withheld (a refund or a full shipment while unwound) is never reconsidered.
+  revenueRedeferralWithheldAt: null,
   accountingInvoiceId: { not: null },
   status: { notIn: ['CANCELLED', 'DRAFT'] },
   refundStatus: { not: 'FULL' },

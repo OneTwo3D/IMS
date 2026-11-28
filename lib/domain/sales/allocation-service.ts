@@ -962,6 +962,8 @@ async function recordStandingAllocationDebitOnCancel(
   tx: Prisma.TransactionClient,
   orderId: string,
   records: CostLayerSnapshotEntry[],
+  /** o3d-04dyj MED-4: the order's invoice is gone (deleted or voided), so no refund will ever reverse this debit. */
+  options: { invoiceGone?: boolean } = {},
 ): Promise<void> {
   if (records.length === 0) return
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(records)
@@ -982,10 +984,14 @@ async function recordStandingAllocationDebitOnCancel(
         + 'Inventory stands against this order and nothing downstream will relieve it: the units will '
         + 'not ship (Group B credits only what dispatches) and they were not refunded. The allocation '
         + 'rows carrying that record are deleted by this cancellation, so it is recorded here instead. '
-        + 'NO reversal journal was raised here — the refund side of this contra owns it (o3d-o97): a '
-        + 'full refund of this order reverses whatever of the A2 debit is still open. The order still '
-        + 'carries its A2 stamp and recorded debit, so that repair remains available. Reverse by hand, '
-        + 'or through a refund, if the debit is real and no refund is coming.'
+        + (options.invoiceGone
+          ? 'The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
+            + 'revenue was deferred from is gone, so no refund will reverse this debit. Post DR Inventory / CR Allocated Inventory '
+            + 'by hand for what is still open (the recorded debit less any shipment, refund or earlier reversal relief) if the debit is real.'
+          : 'NO reversal journal was raised here — the refund side of this contra owns it (o3d-o97): a '
+            + 'full refund of this order reverses whatever of the A2 debit is still open. The order still '
+            + 'carries its A2 stamp and recorded debit, so that repair remains available. Reverse by hand, '
+            + 'or through a refund, if the debit is real and no refund is coming.')
         + (unevidenced.length > 0
           ? ` ${unevidencedQty.toString()} of those unit(s) carry no record of what was posted for them `
             + `(cost layer(s) ${[...new Set(unevidenced.map((entry) => entry.costLayerId))].join(', ')}) `
@@ -1032,6 +1038,14 @@ async function wholeOrderAllocatedRelief(
   }
   return { ok: true, total }
 }
+
+/**
+ * What `reverseOrphanedAllocationPosting` did (o3d-04dyj MED-4): `reversed` - a reversal journal was queued;
+ * `nothing_open` - nothing needed reversing (no posted amount, or every pound already relieved by reversals, shipments or
+ * refunds); `not_reversed` - it REFUSED (no ledger, accounts unmapped, unreadable relief, unproved debit, not queued) and
+ * recorded why. A caller that must file the standing debit acts on `not_reversed` only.
+ */
+export type OrphanedReversalResult = 'reversed' | 'nothing_open' | 'not_reversed'
 
 /**
  * REVERSE THE PART OF GROUP A2'S DEBIT THIS REWRITE ORPHANED (o3d-0i5y r9).
@@ -1124,8 +1138,8 @@ export async function reverseOrphanedAllocationPosting(
    * below, whatever the rows still record (a cancel may already have deleted them). `why` is the journal's narration.
    */
   wholeOpenDebit?: { why: string },
-): Promise<void> {
-  if (orphaned.length === 0 && !wholeOpenDebit) return
+): Promise<OrphanedReversalResult> {
+  if (orphaned.length === 0 && !wholeOpenDebit) return 'nothing_open'
 
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(orphaned)
   if (unevidenced.length > 0) {
@@ -1150,7 +1164,7 @@ export async function reverseOrphanedAllocationPosting(
   }
 
   const snapshotAmount = wholeOpenDebit ? Number.POSITIVE_INFINITY : roundQuantity(posted, 2).toNumber()
-  if (snapshotAmount <= 0) return
+  if (snapshotAmount <= 0) return 'nothing_open'
   // What the operator messages below print for the amount: the whole open debit has no figure until the proof reads it.
   const snapshotText = wholeOpenDebit ? '[whole open A2 debit]' : snapshotAmount.toFixed(2)
 
@@ -1196,7 +1210,7 @@ export async function reverseOrphanedAllocationPosting(
           + `books.`),
       },
     })
-    return
+    return 'not_reversed'
   }
 
   const settings = await getAccountingSettingsFor(activeConnector).catch(() => null)
@@ -1214,7 +1228,7 @@ export async function reverseOrphanedAllocationPosting(
           + 'reversal journal could be raised.',
       },
     })
-    return
+    return 'not_reversed'
   }
 
   const order = await tx.salesOrder.findUnique({
@@ -1291,7 +1305,8 @@ export async function reverseOrphanedAllocationPosting(
           + `${snapshotText} by hand if the debit is real and in these books.`),
       },
     })
-    return
+    // 'none': Group A2 never staged the order (or debited 0), so no debit stands and nothing was left unreversed.
+    return proof.kind === 'none' ? 'nothing_open' : 'not_reversed'
   }
 
   // o3d-i0o6 — AND NO MORE THAN IS STILL OPEN. `postedUnitCostBase` is per-entry and every shrink
@@ -1324,11 +1339,11 @@ export async function reverseOrphanedAllocationPosting(
           ),
         },
       })
-      return
+      return 'not_reversed'
     }
     openAllocatedContra = roundQuantity(subtractMoney(toDecimal(openAllocatedContra), relief.total), 2).toNumber()
   }
-  if (openAllocatedContra <= 0 && wholeOpenDebit) return
+  if (openAllocatedContra <= 0 && wholeOpenDebit) return 'nothing_open'
   if (openAllocatedContra <= 0) {
     await tx.activityLog.create({
       data: {
@@ -1345,7 +1360,7 @@ export async function reverseOrphanedAllocationPosting(
           + `again would move pounds the account never held.`,
       },
     })
-    return
+    return 'nothing_open'
   }
   const amount = Math.min(snapshotAmount, openAllocatedContra)
   if (amount < snapshotAmount && !wholeOpenDebit) {
@@ -1422,7 +1437,7 @@ export async function reverseOrphanedAllocationPosting(
   })
 
   const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null)
-  if (!wasQueued) return
+  if (!wasQueued) return 'not_reversed'
 
   // o3d-0i5y r12 / o3d-xlk7 — AND THE CREDIT IS RECORDED WHERE THE REFUND'S OPEN BALANCE LOOKS.
   //
@@ -1458,6 +1473,7 @@ export async function reverseOrphanedAllocationPosting(
       ).toNumber(),
     },
   })
+  return 'reversed'
 }
 
 /**
@@ -2737,16 +2753,16 @@ export async function cancelSalesOrderFulfillmentState(
   // record the evidence cannot leave the rows gone and the debit undescribed.
   if (invoiceGoneDeferral) {
     const cancelledUnits = currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot))
-    await reverseOrphanedAllocationPosting(tx, input.orderId, cancelledUnits, {
+    const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, cancelledUnits, {
       why: 'order cancelled after the invoice its revenue was deferred from was deleted or voided; the units will not ship',
     })
-    // o3d-04dyj R3-3: the reversal REFUSES (no connector, accounts unmapped, a relief that cannot be read, an unproved
-    // debit) rather than throwing, and the allocation rows this cancel deletes next were the only statement of which
-    // layers and units the debit stood for. When the order still shows a debit open after the attempt, file that record
-    // exactly as the ordinary cancel does, so a person repairing it has it.
-    const afterReversal = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: { allocationBatchAmount: true, allocationReversalAmount: true } })
-    const stillOpen = toDecimal(afterReversal?.allocationBatchAmount ?? 0).minus(toDecimal(afterReversal?.allocationReversalAmount ?? 0))
-    if (stillOpen.greaterThan('0.01')) await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits)
+    // o3d-04dyj R3-3 / MED-4: the reversal REFUSES (no connector, accounts unmapped, a relief that cannot be read, an unproved
+    // debit, not queued) rather than throwing, and the allocation rows this cancel deletes next were the only statement of
+    // which layers and units the debit stood for. Only a REFUSED reversal files that record: a reversal that succeeded, or
+    // found nothing open because shipments, refunds or earlier reversals had relieved it all, leaves no standing debit (the
+    // order's recorded debit less its reversals alone would overstate it and raise a false warning). Invoice-gone wording:
+    // no refund is coming for this order, so the advice is the hand-posted reversal, never "refund it".
+    if (reversal === 'not_reversed') await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits, { invoiceGone: true })
   } else {
     await recordStandingAllocationDebitOnCancel(
       tx,

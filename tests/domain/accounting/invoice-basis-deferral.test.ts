@@ -125,10 +125,33 @@ test('the stranded-Allocated invariant: a CANCELLED INVOICE-basis order with its
   assert.equal(codes({ allocationReversalAmount: '30', allocationRefundRelief: [{ allocatedReliefAmount: '10' }] }).length, 0, 'reversal plus refund relief exactly cover the debit')
   // o3d-04dyj R3-4: a NOT cancelled order whose deferral is UNWOUND is reported too (a partly shipped voided order cannot be cancelled).
   assert.equal(codes({ status: 'ALLOCATED' }).length, 1, 'not cancelled but unwound: reported, with the relief-aware figure')
-  assert.equal(codes({ status: 'ALLOCATED', shipments: [], allocationShipmentRelief: [{ allocatedReliefAmount: '40' }] }).length, 0, 'every unit shipped: nothing open')
+  assert.equal(codes({ status: 'SHIPPED', shipments: [], allocationShipmentRelief: [{ allocatedReliefAmount: '40' }] }).length, 0, 'every unit shipped: nothing open')
   assert.equal(codes({ status: 'ALLOCATED', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: new Date() }).length, 0, 'owed but not yet unwound: the batch will reverse it with the unwind or the order still ships')
   assert.equal(codes({ accountingInvoiceId: 'INV-1', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: null }).length, 0, 'invoice still standing: the refund owns it')
   assert.equal(codes({ revenueDeferralBasis: 'PAID' }).length, 0)
+})
+
+test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a not-cancelled or re-invoiced order', async () => {
+  const { evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+  const message = (over: Record<string, unknown>) => evaluateAccountingInvariantRows({
+    salesOrders: [], postedShipments: [], syncLogs: [], unresolvedAllocationBasisRefunds: [], reversalNeverRecordedRefunds: [],
+    strandedInvoiceBasisDeferrals: [{
+      id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
+      unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date(), revenueDeferralUnwindReason: 'INVOICE_DELETED',
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
+    } as never],
+  }).filter((f) => f.code === 'invoice_basis_allocation_stranded').map((f) => f.message)[0] ?? ''
+  const cancelled = message({})
+  assert.match(cancelled, /Nothing will relieve it/)
+  assert.match(cancelled, /no refund is involved, as there is no invoice left to credit/)
+  const partly = message({ status: 'ALLOCATED' })
+  assert.match(partly, /do NOT post anything/, 'it may still ship: a hand-posted reversal would credit it twice')
+  assert.match(partly, /Only if the units will never ship/)
+  assert.doesNotMatch(partly, /Nothing will relieve it/)
+  const reinvoiced = message({ status: 'ALLOCATED', accountingInvoiceId: 'INV-2' })
+  assert.doesNotMatch(reinvoiced, /no invoice left to credit/, 'a re-invoiced order has a live invoice again')
+  assert.doesNotMatch(reinvoiced, /no refund is involved/)
 })
 
 test('o3d-04dyj: the open deferral can be reckoned as if never unwound (what a re-deferral restores)', () => {
