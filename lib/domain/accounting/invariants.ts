@@ -1137,21 +1137,30 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows): 
     // debit is still open (recorded debit less every relief: shipments, refunds, reversals) stands for good unless the
     // cancel or the unwind reversed it.
     const invoiceGone = order.accountingInvoiceId == null || order.revenueDeferralUnwindOwedAt != null || order.revenueDeferralUnwoundAmount != null
-    if (order.status === 'CANCELLED' && invoiceGone && order.inventoryAllocatedDate != null) {
+    // o3d-04dyj R3-4: NOT ONLY CANCELLED ORDERS. A voided (or deleted) invoice whose deferral has been unwound leaves the
+    // order's A2 debit open whatever the order's status: a PARTLY shipped order cannot be cancelled in IMS (a dispatched
+    // shipment refuses it) and its unshipped remainder may never ship, so its debit is neither relieved by a shipment nor
+    // by a refund (there is no invoice left to credit). The relief-aware open figure is the same for every status.
+    const unwound = order.revenueDeferralUnwoundAmount != null
+    if (invoiceGone && (order.status === 'CANCELLED' || unwound) && order.inventoryAllocatedDate != null) {
       const relieved = [...(order.allocationShipmentRelief ?? []), ...(order.allocationRefundRelief ?? [])]
         .reduce((sum, row) => sum + decimalToNumber(row.allocatedReliefAmount ?? 0), 0)
       const openAllocated = Math.round((decimalToNumber(order.allocationBatchAmount ?? 0) - decimalToNumber(order.allocationReversalAmount ?? 0) - relieved) * 100) / 100
       // Either sign is wrong: open means a debit nothing will relieve; NEGATIVE means more was credited back than A2 debited.
       if (Math.abs(openAllocated) > 0.01) {
         const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
+        const state = order.status === 'CANCELLED' ? 'is cancelled' : `is ${order.status} (not cancelled) with its deferral unwound`
+        const stillShipping = order.status === 'CANCELLED'
+          ? ''
+          : ' If its unshipped units will still ship, this is expected and clears as they ship; if they never will, nothing will relieve it'
         findings.push({
           severity: openAllocated < 0 ? 'critical' : 'warning',
           code: 'invoice_basis_allocation_stranded',
           orderId: order.id,
           message: withLedgerCheck(openAllocated > 0
-            ? `Sales order ${label} is cancelled and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open; nothing will relieve it. Post DR Inventory / CR Allocated Inventory by hand if the debit is real.`
-            : `Sales order ${label} is cancelled and the invoice its revenue was deferred from is gone, but £${(-openAllocated).toFixed(2)} MORE has been credited out of Allocated Inventory than Group A2 debited for it (reversals plus shipment and refund reliefs). Post DR Allocated Inventory / CR Inventory by hand for the excess.`),
-          details: { status: order.status, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
+            ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief).${stillShipping || ' Nothing will relieve it'}. Post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real; no refund is involved, as there is no invoice left to credit.`
+            : `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${(-openAllocated).toFixed(2)} MORE has been credited out of Allocated Inventory than Group A2 debited for it (reversals plus shipment and refund reliefs). Post DR Allocated Inventory / CR Inventory by hand for the excess.`),
+          details: { status: order.status, unwound, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
         })
       }
     }
@@ -1247,6 +1256,8 @@ export async function collectAccountingInvariantRows(
       OR: [
         { revenueDeferralUnwoundAmount: null, OR: [{ accountingInvoiceId: null }, { status: 'CANCELLED' }, { revenueDeferralUnwindOwedAt: { not: null } }] },
         { status: 'CANCELLED', inventoryAllocatedDate: { not: null } },
+        // o3d-04dyj R3-4: an unwound order of ANY status whose A2 debit may still be open (a partly shipped voided order).
+        { revenueDeferralUnwoundAmount: { not: null }, inventoryAllocatedDate: { not: null } },
       ],
     },
     select: {

@@ -883,3 +883,200 @@ test('unpaid-invoice deferral: a RE-ISSUED live invoice cannot be cancelled with
     await close(rig)
   }
 })
+
+async function voidInvoice(rig: Rig, suffix: string) {
+  assert.equal(await rig.markInvoiceBasisDeferralUnwindOwed(rig.db, { accountingInvoiceIds: [`INV-${suffix}`] }, 'INVOICE_VOIDED'), 1)
+}
+
+async function reissue(rig: Rig, fx: Fixture, suffix: string) {
+  await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { accountingInvoiceId: `INV2-${suffix}` } })
+  await rig.db.accountingSyncLog.create({
+    data: { type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: fx.orderId, externalTransactionId: `INV2-${suffix}`, syncedAt: new Date(), payload: { _postingMode: 'submitted', date: ymd(noonDaysAgo(0)) } },
+  })
+}
+
+test('o3d-04dyj MED-R3-2: a shipment journaled while the deferral is unwound is NOT put back into Unearned Revenue by the re-deferral (partly shipped: reported, nothing posted; fully shipped: nothing to defer, no noise)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await fx.ship(1, noonDaysAgo(3))
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    assert.equal(net(await journals(rig), '2100'), -300, '300 still deferred after the first unit released 100')
+
+    await voidInvoice(rig, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    let order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.revenueDeferralUnwoundAmount), 300)
+    assert.ok(order.revenueDeferralUnwoundAt, 'the instant the unwind was posted is recorded')
+    assert.equal(net(await journals(rig), '2100'), 0)
+
+    // A second unit ships while the deferral is unwound: it journals, and releases nothing (there is nothing left to release).
+    await fx.ship(1)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    assert.equal(net(await journals(rig), '2100'), 0, 'the shipment released nothing from Unearned Revenue')
+
+    // The order is re-invoiced. Putting the unwound 300 back would strand the shipped unit's 100 for good.
+    await reissue(rig, fx, suffix)
+    const partly = await rig.runDailyBatchSync()
+    assert.equal(partly.errors.filter((e) => /re-deferral/.test(e) && /journaled while its deferral was unwound/.test(e)).length, 1, `reported: ${partly.errors.join(' | ')}`)
+    assert.equal(partly.errors.length, 1, 'and nothing else is reported')
+    assert.equal((await journals(rig)).filter((j) => /re-deferral/i.test(j.narration)).length, 0, 'no re-deferral journal was posted')
+    assert.equal(net(await journals(rig), '2100'), 0, 'nothing is stranded in Unearned Revenue')
+    order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.revenueDeferralUnwoundAmount), 300, 'the order stays unwound (readers still see the deferral gone)')
+
+    // The rest ships and the order is terminal: nothing is left to defer, and the stable unwound state is not an error.
+    await fx.ship(2)
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'SHIPPED' } })
+    const full = await rig.runDailyBatchSync()
+    assert.deepEqual(full.errors, [])
+    const all = await journals(rig)
+    assertBalanced(all, 'fully shipped while unwound')
+    assert.equal(net(all, '2100'), 0)
+    assert.equal(net(all, '1210'), 0, 'Allocated Inventory nets to zero')
+    assert.equal(all.filter((j) => /re-deferral/i.test(j.narration)).length, 0)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('o3d-04dyj MED-R3-2: with NO shipment journaled while unwound, the re-deferral still restores the unwound figure and clears the unwound instant', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await fx.ship(1, noonDaysAgo(3))
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await voidInvoice(rig, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await reissue(rig, fx, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    const redefer = (await journals(rig)).filter((j) => /re-deferral/i.test(j.narration))
+    assert.equal(redefer.length, 1)
+    assert.equal(net(redefer, '2100'), -300, 'exactly what was unwound goes back')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.revenueDeferralUnwoundAmount, null)
+    assert.equal(order.revenueDeferralUnwoundAt, null)
+    await settleBatchJournals(rig, suffix)
+    await fx.ship(3)
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'SHIPPED' } })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    assert.equal(net(await journals(rig), '2100'), 0, 'deferred, released, unwound, re-deferred, released: nets to zero')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('o3d-04dyj MED-R3-4: a PARTLY SHIPPED voided order (not cancelled) whose unshipped units still hold Group A2 debit is reported, with the relief-aware open figure; it clears when the rest ships', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    assert.equal(net(await journals(rig), '1210'), 40, 'A2 reclassified the 4 units')
+    await fx.ship(2, noonDaysAgo(3))
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await voidInvoice(rig, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.status, 'ALLOCATED', 'not cancelled')
+    const findings = rig.evaluateAccountingInvariantRows(await rig.collectAccountingInvariantRows(rig.db as never)).filter((f) => f.orderId === fx.orderId && f.code === 'invoice_basis_allocation_stranded')
+    assert.equal(findings.length, 1)
+    assert.equal((findings[0].details as { openAllocated: number }).openAllocated, 20, 'recorded 40, less the 20 the shipment relieved')
+
+    await fx.ship(2)
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'SHIPPED' } })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    assert.deepEqual(allocStranded(rig, await rig.collectAccountingInvariantRows(rig.db as never), fx.orderId).filter((c) => c === 'invoice_basis_allocation_stranded'), [])
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('o3d-04dyj R4-2: marking several voided invoices is one statement per kind, and each order records its OWN invoice', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const a = suffixOf()
+    const b = suffixOf()
+    const c = suffixOf()
+    const fa = await seed(rig, a, { invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    const fb = await seed(rig, b, { invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    const fc = await seed(rig, c, { invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fa, fb, fc)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    assert.equal(await rig.markInvoiceBasisDeferralUnwindOwed(rig.db, { accountingInvoiceIds: [`INV-${a}`, `INV-${b}`] }, 'INVOICE_VOIDED'), 2)
+    assert.equal(await rig.markInvoiceBasisDeferralUnwindOwed(rig.db, { orders: [{ orderId: fc.orderId, invoiceId: `INV-${c}` }, { orderId: fa.orderId, invoiceId: `INV-${a}` }] }, 'INVOICE_DELETED'), 1, 'only the order not already marked')
+    for (const [fx, s] of [[fa, a], [fb, b], [fc, c]] as const) {
+      const row = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+      assert.equal(row.revenueDeferralUnwindInvoiceId, `INV-${s}`)
+      assert.ok(row.revenueDeferralUnwindOwedAt)
+    }
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fa.orderId } })).revenueDeferralUnwindReason, 'INVOICE_VOIDED')
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fc.orderId } })).revenueDeferralUnwindReason, 'INVOICE_DELETED')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('o3d-04dyj R3-3: a cancel whose Allocated reversal is REFUSED (no active accounting connector) still files the standing-debit record before the allocation rows are deleted', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await rig.db.accountingDocumentDeletion.create({
+      data: { kind: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: fx.orderId, documentId: fx.orderId, externalDocumentId: `INV-${suffix}`, originalNumber: `INV-${suffix}`, releasedNumber: `INV-${suffix}-X`, targetStatus: 'VOIDED' },
+    })
+    assert.equal(await rig.completeAccountingDocumentDeletion(`INV-${suffix}`), 'completed')
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+
+    // The Xero plugin is NOT enabled here, so the reversal has no ledger to be raised on and refuses.
+    await rig.db.setting.deleteMany({ where: { key: 'plugin_xero_enabled' } })
+    await rig.db.stockLevel.updateMany({ where: { product: { salesOrderLines: { some: { orderId: fx.orderId } } } }, data: { quantity: 4, reservedQty: 4 } })
+    await rig.appDb.$transaction((tx) => rig.cancelSalesOrderFulfillmentState(tx as never, { orderId: fx.orderId }), { timeout: 30_000 })
+    const standing = await rig.db.activityLog.findMany({ where: { entityId: fx.orderId, action: 'allocation_debit_standing_on_cancel' } })
+    assert.equal(standing.length, 1, 'the record of which layers and units stood was filed')
+    assert.equal(await rig.db.orderAllocation.count({ where: { orderId: fx.orderId } }), 0, 'and the rows it describes are gone')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})

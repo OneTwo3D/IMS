@@ -2,7 +2,7 @@
 
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { db } from '@/lib/db'
-import { UNPAID_INVOICE_BASIS_A1_WHERE, findProvenInvoiceBasisCandidates, readInvoiceBasisDeferralSwitch } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { readInvoiceBasisDeferralSwitch, readUnpaidInvoiceBasisPreviewOrders } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { requirePermission } from '@/lib/auth/server'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { parseCostLayerSnapshot, sumCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
@@ -81,6 +81,8 @@ export type DailyBatchPreview = {
   groupA1: {
     orderCount: number
     totalRevenue: number
+    /** Set only when the unpaid-invoice deferrals could not be read for this preview; the paid orders listed are unaffected. */
+    invoiceBasisError?: string | null
     orders: DailyBatchPreviewOrder[]
   }
   groupA2: {
@@ -187,20 +189,20 @@ async function computePreview(): Promise<DailyBatchPreview> {
   })
   // unpaid-invoice deferral: with `xero_defer_unpaid_invoiced_revenue_enabled` on, unpaid orders whose AUTHORISED invoice was posted after
   // switch-on are deferred too; listed after the paid ones. Off, nothing is added.
+  let invoiceBasisError: string | null = null
   const invoiceBasisSwitch = await readInvoiceBasisDeferralSwitch(db)
   if (invoiceBasisSwitch.on) {
-    const proven = await findProvenInvoiceBasisCandidates(db, invoiceBasisSwitch.since)
-    const unpaid = proven.size === 0 ? [] : await db.salesOrder.findMany({
-      where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: [...proven.keys()].slice(0, 1000) } },
-      select: { id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true },
-      orderBy: { id: 'asc' },
-    })
-    a1Orders.push(...unpaid)
+    // o3d-04dyj R2-4: every proven order (chunked, never sliced), and isolated: a failure is shown, the paid orders are unaffected.
+    const unpaid = await readUnpaidInvoiceBasisPreviewOrders(db, invoiceBasisSwitch.since)
+    invoiceBasisError = unpaid.error
+    a1Orders.push(...unpaid.rows)
   }
 
   const a1 = {
     orderCount: a1Orders.length,
     totalRevenue: round2(a1Orders.reduce((s, o) => s + (Number(o.totalBase) - Number(o.taxBase)), 0)),
+    // Set only when the unpaid-invoice deferrals could not be read; the paid orders listed are unaffected.
+    invoiceBasisError,
     orders: a1Orders.slice(0, 200).map((o) => ({
       id: o.id,
       displayOrderNumber: getSalesOrderReference(o),

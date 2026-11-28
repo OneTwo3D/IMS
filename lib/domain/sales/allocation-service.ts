@@ -2736,9 +2736,17 @@ export async function cancelSalesOrderFulfillmentState(
   // o3d-0i5y r11: written BEFORE the delete, from the rows as they still stand, so a failure to
   // record the evidence cannot leave the rows gone and the debit undescribed.
   if (invoiceGoneDeferral) {
-    await reverseOrphanedAllocationPosting(tx, input.orderId, currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot)), {
+    const cancelledUnits = currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot))
+    await reverseOrphanedAllocationPosting(tx, input.orderId, cancelledUnits, {
       why: 'order cancelled after the invoice its revenue was deferred from was deleted or voided; the units will not ship',
     })
+    // o3d-04dyj R3-3: the reversal REFUSES (no connector, accounts unmapped, a relief that cannot be read, an unproved
+    // debit) rather than throwing, and the allocation rows this cancel deletes next were the only statement of which
+    // layers and units the debit stood for. When the order still shows a debit open after the attempt, file that record
+    // exactly as the ordinary cancel does, so a person repairing it has it.
+    const afterReversal = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: { allocationBatchAmount: true, allocationReversalAmount: true } })
+    const stillOpen = toDecimal(afterReversal?.allocationBatchAmount ?? 0).minus(toDecimal(afterReversal?.allocationReversalAmount ?? 0))
+    if (stillOpen.greaterThan('0.01')) await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits)
   } else {
     await recordStandingAllocationDebitOnCancel(
       tx,
