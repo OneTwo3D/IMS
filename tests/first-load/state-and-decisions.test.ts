@@ -179,6 +179,17 @@ test('ghost rows: a typed row and an Unknown row of one SKU keep the typed one a
   assert.equal(lots.notes?.[0].code, 'GHOST_ROW_DROPPED')
   assert.match(lots.notes![0].reason, /ghost row dropped.*quantity 7\.000000/)
   assert.ok(!lots.rejected.some((r) => r.code === 'DUPLICATE_SOURCE_ROW'))
+  assert.equal(lots.notes![0].zero, false, 'a ghost holding stock is not zero')
+  // a total of 0 over warehouse cells that cancel is NOT zero: the cells are carried in the note
+  const cells = ghost.slice(1, -1).split('","')
+  cells[15] = '0.000000'
+  cells[22] = '5.000000'
+  cells[29] = '-5.000000'
+  const cancelling = stock(csv(typed, cells.map((c) => `"${c}"`).join(',')))
+  precondition(t, 'cancelling ghost reported', cancelling.notes?.length ?? 0)
+  assert.equal(cancelling.notes![0].zero, false)
+  assert.match(cancelling.notes![0].cells!, /=5\.000000; .*=-5\.000000/)
+  assert.match(cancelling.notes![0].reason, /warehouse cells/)
   const twoTyped = stock(csv(row('GH-2', 'Active', 'simple'), row('GH-2', 'Active', 'variable')))
   assert.deepEqual(twoTyped.rejected.map((r) => r.code), ['DUPLICATE_SOURCE_ROW', 'DUPLICATE_SOURCE_ROW'])
   const twoGhosts = stock(csv(row('GH-3', 'Active', 'Unknown'), row('GH-3', 'Active', 'Unknown')))

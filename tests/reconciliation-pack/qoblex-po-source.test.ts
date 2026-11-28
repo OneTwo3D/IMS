@@ -172,3 +172,16 @@ test('the per-line discount is read through the pinned map: 0 and blank read as 
   assert.equal(poReason(withPo(incomingCsv([{ ...base, sku: 'SKU-1', discount: '100' }]))), 'ok', '100 is in range')
   assert.equal(poReason(withPo(incomingCsv([{ ...base, received: '10', sku: 'SKU-1', discount: 'abc' }]))), 'ok', 'a fully received line is not judged')
 })
+
+// [mutation: the renames applied to the stock and products parts but not to the incoming part]
+test('the first load\'s sku-renames are applied to the incoming part too (the incoming SKUs compare under the SKU IMS holds)', () => {
+  const list = ['fromSku,toSku,reason', 'SKU-3,NEW-3,source spelling differs', 'SKU-2,NEW-2,x', ''].join('\r\n')
+  const r = read(writeExport(bases, {
+    purchaseOrders: {},
+    extra: { 'renames.csv': list },
+    patch: (m) => { m.skuRenames = { file: 'renames.csv', sha256: sha256(list) } },
+  }))
+  assert.ok(r.ok)
+  assert.ok(r.value.purchaseOrders.ok, JSON.stringify(r.value.purchaseOrders))
+  assert.deepEqual(r.value.purchaseOrders.ok && r.value.purchaseOrders.value.lines.map((l) => l.sku), ['SKU-1', 'NEW-2', 'NEW-3'])
+})

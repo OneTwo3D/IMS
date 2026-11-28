@@ -237,10 +237,32 @@ test('R14 needs the export to agree with itself: a stocked SKU missing from the 
 test('R14 lists, REPORTED NOT JUDGED, the ghost rows, the skipped-row counts and the renames of the Qoblex read', async () => {
   const evidence = {
     stock: { rowsSkipped: { kit: 2 }, ghostRows: [], blankAsZero: [] },
-    products: { rowsSkipped: { Deleted: 3, 'ghost row dropped': 1 }, ghostRows: [{ sku: 'G-1', quantity: '0' }], blankAsZero: [] },
+    products: { rowsSkipped: { Deleted: 3, 'ghost row dropped': 1 }, ghostRows: [{ sku: 'G-1', quantity: '0', cells: '', zero: true }], blankAsZero: [] },
     skuRenames: [{ from: 'OLD-1', to: 'B', cells: 2 }, { from: 'TYPO-1', to: 'ZZ', cells: 0 }],
   }
   const item = await runCoverageItem(ctx({}, { qoblex: sourceOf({ products: [qobProduct('A'), qobProduct('B')], stock: [], evidence }) }))
   assert.equal(item.outcome, 'pass', JSON.stringify(item.reasons))
   assert.deepEqual(keys(item, 'outOfPopulation'), ['G-1|qoblex-ghost-row', 'OLD-1|qoblex-sku-renamed|B', 'TYPO-1|qoblex-sku-rename-unused', 'qoblex-rows-skipped|products|deleted|3', 'qoblex-rows-skipped|products|ghost-row-dropped|1', 'qoblex-rows-skipped|stock|kit|2'].sort())
+})
+
+const renameEvidence = (renames: Array<{ from: string; to: string; cells: number }>) => ({ stock: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: renames })
+
+// [mutation: the rename list not checked against what IMS holds (a list that is not the one the first load ran with passes silently)]
+test('R14 flags an applied rename whose FROM spelling IMS still holds (IMS does not carry the rename), and lists nothing for one IMS carries or that was unused', async () => {
+  const qoblex = [qobProduct('A'), qobProduct('NEW-1')]
+  const carried = await runCoverageItem(ctx({ ims: ['A', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1']], mintsoft: ['A', 'NEW-1'] }, { qoblex: sourceOf({ products: qoblex, stock: [], evidence: renameEvidence([{ from: 'OLD-1', to: 'NEW-1', cells: 1 }]) }) }))
+  assert.equal(carried.outcome, 'pass', JSON.stringify(carried.reasons))
+  assert.ok(!keys(carried, 'outOfPopulation').some((k) => k.includes('from-in-ims')))
+  const held = await runCoverageItem(ctx({ ims: ['A', 'OLD-1', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1'], [3, 'OLD-1']], mintsoft: ['A', 'NEW-1', 'OLD-1'] }, { qoblex: sourceOf({ products: qoblex, stock: [], evidence: renameEvidence([{ from: 'OLD-1', to: 'NEW-1', cells: 1 }]) }) }))
+  assert.ok(keys(held, 'outOfPopulation').includes('OLD-1|qoblex-sku-rename-from-in-ims|NEW-1'), JSON.stringify(keys(held, 'outOfPopulation')))
+  assert.notEqual(held.outcome, 'pass', 'the same SKU is also an R14 finding')
+  const unused = await runCoverageItem(ctx({ ims: ['A', 'OLD-1', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1'], [3, 'OLD-1']], mintsoft: ['A', 'NEW-1', 'OLD-1'] }, { qoblex: sourceOf({ products: qoblex, stock: [], evidence: renameEvidence([{ from: 'OLD-1', to: 'NEW-1', cells: 0 }]) }) }))
+  assert.ok(!keys(unused, 'outOfPopulation').some((k) => k.includes('from-in-ims')), 'an unused rename changed nothing')
+})
+
+// [mutation: the DUPLICATE_KEY guard on the reported evidence removed]
+test('R14 refuses (DUPLICATE_KEY) when two reported evidence entries share one identity', async () => {
+  const twice = renameEvidence([{ from: 'OLD-1', to: 'B', cells: 1 }, { from: 'OLD-1', to: 'B', cells: 2 }])
+  const item = await runCoverageItem(ctx({}, { qoblex: sourceOf({ products: [qobProduct('A'), qobProduct('B')], stock: [], evidence: twice }) }))
+  assert.deepEqual([item.outcome, item.reasons], ['inconclusive', ['DUPLICATE_KEY']])
 })

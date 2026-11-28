@@ -12,11 +12,11 @@
  *   qoblex-ghost-row       R2   a ghost row of the SKU was dropped (value: its quantity, zero or blank, so 0); R14 lists the same for the products part.
  *   qoblex-rows-skipped    R14  `qoblex-rows-skipped|<part>|<what skipped them>|<count>`: how many rows the map left out of a part.
  *   qoblex-sku-renamed     R14  `FROM|qoblex-sku-renamed|TO`: the first load's rename applied to the export; the export's SKU is compared as TO.
+ *   qoblex-sku-rename-from-in-ims R14 `FROM|qoblex-sku-rename-from-in-ims|TO`: an applied rename whose FROM spelling IMS STILL holds, so IMS does not carry the rename: the list is not the one the first load ran with (the first load's run record keeps no digest of its sku-renames input, so that is the only binding the pack can check).
  *   qoblex-sku-rename-unused R14 `FROM|qoblex-sku-rename-unused`: a listed rename that changed no SKU cell of the export (a typo, or a SKU the export lacks).
  */
 
 import type { CompareEntry } from '@/lib/reconciliation-pack/compare'
-import { decimalText, parseDecimalStrict } from '@/lib/reconciliation-pack/compare'
 import { keyToken, type KeyPart } from '@/lib/reconciliation-pack/identity'
 import type { QoblexReadEvidence } from '@/lib/reconciliation-pack/qoblex-source'
 
@@ -31,11 +31,20 @@ const unique = (skus: readonly string[]): string[] => [...new Set(skus)].sort()
 export function stockEvidenceEntries(evidence: QoblexReadEvidence): CompareEntry[] {
   const out: CompareEntry[] = []
   for (const name of unique(evidence.stock.blankAsZero)) out.push(listed([sku(name), sku('qoblex-blank-as-zero')], '0'))
-  for (const name of unique(evidence.stock.ghostRows.map((g) => g.sku))) {
-    const quantity = evidence.stock.ghostRows.filter((g) => g.sku === name).map((g) => parseDecimalStrict(g.quantity.trim() === '' ? '0' : g.quantity.trim())).reduce((sum, q) => (sum === null || q === null ? null : sum.plus(q)), parseDecimalStrict('0'))
-    out.push(listed([sku(name), sku('qoblex-ghost-row')], quantity === null ? '0' : decimalText(quantity)))
-  }
+  // A ghost that holds stock makes the part unreadable (QOBLEX_GHOST_STOCK), so every ghost listed here has a blank-or-zero total AND blank-or-zero cells: its value is 0.
+  for (const name of unique(evidence.stock.ghostRows.map((g) => g.sku))) out.push(listed([sku(name), sku('qoblex-ghost-row')], '0'))
   return out
+}
+
+/**
+ * R14 (presence): the applied renames IMS does not carry. The pack cannot compare the list's digest with the first load's (the run record does not keep
+ * it), so a rename whose FROM spelling IMS still holds is flagged: the first load renamed it, so IMS should hold only TO.
+ */
+export function renameBindingEntries(evidence: QoblexReadEvidence, imsSkus: ReadonlySet<string>): CompareEntry[] {
+  return [...evidence.skuRenames]
+    .filter((rename) => rename.cells > 0 && imsSkus.has(rename.from))
+    .sort((a, b) => a.from.localeCompare(b.from))
+    .map((rename) => listed([sku(rename.from), sku('qoblex-sku-rename-from-in-ims'), sku(rename.to)], null))
 }
 
 /** R14 (presence): the ghost rows of the products part, the rows each part skipped, and the first load's renames. No values. */

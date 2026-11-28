@@ -44,7 +44,7 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 
-import { ingestDataset, parseColumnMap, type DatasetMapping, type IngestedDataset } from '@/lib/first-load/ingest'
+import { ingestDataset, InputError, parseColumnMap, type DatasetMapping, type IngestedDataset } from '@/lib/first-load/ingest'
 import { planSkuRenames, type SkuRenamePlan } from '@/lib/first-load/sku-renames'
 import { parseCsvStrict } from '@/lib/first-load/csv'
 import { PRODUCT_TYPES } from '@/lib/first-load/spec'
@@ -84,7 +84,7 @@ export type QoblexDatasetEvidence = {
   /** Rows the native map's closed skip lists left out, by the value that skipped them (`ghost row dropped` included). */
   rowsSkipped: Record<string, number>
   /** Ghost rows dropped, with their quantity cell as written (a non-zero one makes the part unreadable, so a listed one is zero or blank). */
-  ghostRows: Array<{ sku: string; quantity: string }>
+  ghostRows: Array<{ sku: string; quantity: string; /** the non-blank warehouse cells as written (`CODE=value; ...`) */ cells: string; /** total AND every warehouse cell blank or zero */ zero: boolean }>
   /** SKUs read as 0 on hand because the total was blank and every warehouse cell was blank or zero (BLANK_STOCK_AS_ZERO). */
   blankAsZero: string[]
 }
@@ -314,7 +314,7 @@ function collectEvidence(dataset: 'stock-lots' | 'products', out: IngestedDatase
   const into = dataset === 'stock-lots' ? evidence.stock : evidence.products
   for (const [kind, count] of Object.entries(out.rowsSkipped)) into.rowsSkipped[kind] = (into.rowsSkipped[kind] ?? 0) + count
   for (const note of out.notes ?? []) {
-    if (note.code === 'GHOST_ROW_DROPPED' && note.sku !== undefined) into.ghostRows.push({ sku: note.sku, quantity: note.quantity ?? '' })
+    if (note.code === 'GHOST_ROW_DROPPED' && note.sku !== undefined) into.ghostRows.push({ sku: note.sku, quantity: note.quantity ?? '', cells: note.cells ?? '', zero: note.zero ?? isZeroQuantity(note.quantity ?? '') })
     if (note.code === 'BLANK_STOCK_AS_ZERO' && note.sku !== undefined) into.blankAsZero.push(note.sku)
   }
 }
@@ -342,9 +342,10 @@ function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spe
   // The incoming report alone may be empty (no order is incoming): the header check of the ingest still proved it is that report, and R7 and R8
   // pass on it only on a named proof that also needs IMS to hold no open order.
   if (out.rejected.length > 0 || out.recordsRead !== out.rows.length || (out.rows.length === 0 && dataset !== 'purchase-order-lines')) return bad()
-  // A ghost row is dropped, and the ingest reports its quantity. A ghost holding stock is stock the pack was shown and would discard: the part is
+  // A ghost row is dropped, and the ingest reports its quantity and warehouse cells. A ghost is zero only when the total AND every warehouse cell is
+  // blank or zero (a total of 0 over MIL1 +5 / CAMBRIDGE -5 is stock). A ghost holding stock is stock the pack was shown and would discard: the part is
   // inconclusive, never read without it (and first load and pack would otherwise agree on the loss by construction).
-  if (dataset !== 'purchase-order-lines' && (dataset === 'stock-lots' ? evidence.stock : evidence.products).ghostRows.some((ghost) => !isZeroQuantity(ghost.quantity))) return bad('QOBLEX_GHOST_STOCK')
+  if (dataset !== 'purchase-order-lines' && (dataset === 'stock-lots' ? evidence.stock : evidence.products).ghostRows.some((ghost) => !ghost.zero)) return bad('QOBLEX_GHOST_STOCK')
   return out
 }
 
@@ -358,11 +359,17 @@ type Renames = { plan: SkuRenamePlan } | null
 /**
  * The first load's SKU renames, judged by the first load's own rules (lib/first-load/sku-renames.ts) against the SKUs the three parts hold. A rename whose
  * fromSku is in none of them is allowed (it may name a SKU only a dataset the pack does not read holds) and is reported as unused; every other refusal
- * (a bad SKU, no reason, a chain, a duplicate, a target that already exists) makes the list unusable. What each rename changed is counted into the evidence.
+ * (a bad SKU, no reason, a chain, a duplicate, a target that already exists, a header that is not the canonical one) makes the list unusable, and so does any
+ * named part that failed to read (the list could not be judged against it). What each rename changed is counted into the evidence.
  */
 function renamesOf(reference: Reference, files: Files, raw: RawSets, evidence: QoblexReadEvidence): { plan: SkuRenamePlan } {
   const bytes = files.read(reference)
-  const list = ingestDataset('sku-renames', bytes, reference.file, null)
+  // A renames file whose header is not the canonical one is a refused list, not an unreadable file (the closed reason the docs name).
+  let list: IngestedDataset
+  try { list = ingestDataset('sku-renames', bytes, reference.file, null) } catch (error) { return error instanceof InputError ? bad('SKU_RENAMES_REFUSED') : bad() }
+  // The list is judged against what the parts hold, so every named part must have been read: a part that failed holds nothing to judge it against, and a
+  // rename whose SKUs sat only in that part would read as unused (cells 0) instead of being refused.
+  if (Object.values(raw).some((result) => !result.ok)) return bad('SKU_RENAMES_REFUSED')
   if (list.rejected.length > 0 || list.recordsRead !== list.rows.length) return bad('SKU_RENAMES_REFUSED')
   const present = new Map<string, Set<string>>()
   const readSets = (Object.entries(raw) as Array<['stock-lots' | 'products' | 'purchase-order-lines', Settled<IngestedDataset>]>).flatMap(([name, result]) => (result.ok ? [[name, result.value] as const] : []))
