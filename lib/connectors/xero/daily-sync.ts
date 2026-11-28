@@ -99,7 +99,7 @@ import {
   type DailyBatchRecreateBucket,
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
-import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, proveInvoiceBasisOrders, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
 import {
@@ -2993,7 +2993,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           for (const row of group.rows) {
             const stamped = await tx.salesOrder.updateMany({
               where: { id: row.orderId, revenueDeferralUnwoundAmount: null },
-              data: { revenueDeferralUnwoundAmount: row.amount, revenueDeferralUnwindRef: toDecimal(row.amount).greaterThan(0) ? referenceId : null },
+              data: { revenueDeferralUnwoundAmount: row.amount, revenueDeferralUnwoundAt: new Date(), revenueDeferralUnwindRef: toDecimal(row.amount).greaterThan(0) ? referenceId : null },
             })
             if (stamped.count !== 1) throw new Error(`Group A1 unwind: order ${row.orderId} was unwound concurrently; the whole unwind is rolled back and retried next run`)
             // A CANCELLED order never ships, so A2's debit for it would stand for good: reverse what is still open
@@ -3028,32 +3028,76 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     if (lockBlocked) break groupA1RedeferSkip
     const redeferSwitch = await readInvoiceBasisDeferralSwitch(db)
     if (!redeferSwitch.on) break groupA1RedeferSkip
-    const candidates = await db.salesOrder.findMany({
-      where: INVOICE_BASIS_REDEFER_WHERE,
-      select: { id: true, accountingInvoiceId: true, revenueDeferralUnwindOwedAt: true },
-      orderBy: { id: 'asc' },
-      take: batchLimit,
-    })
-    const proven = new Map<string, InvoiceBasisProof>()
-    for (const candidate of candidates) {
-      const owedAt = candidate.revenueDeferralUnwindOwedAt
-      const since = owedAt && owedAt.getTime() > redeferSwitch.since.getTime() ? owedAt : redeferSwitch.since
-      const proof = (await proveInvoiceBasisOrders(db, [candidate], since)).get(candidate.id)
-      if (proof) proven.set(candidate.id, proof)
-    }
+    // o3d-04dyj R3-2: paged, proved a page at a time, until `batchLimit` are proven (no window to starve behind).
+    const proven = await findProvenRedeferrals(db, redeferSwitch.since, batchLimit)
     if (proven.size > 0) {
       const redeferPlans: Array<{ date: string; movedFromLockedDays: string[] }> = []
       await db.$transaction(async (tx) => {
         await lockSalesOrders(tx, [...proven.keys()].sort())
         const orders = await tx.salesOrder.findMany({
           where: { ...INVOICE_BASIS_REDEFER_WHERE, id: { in: [...proven.keys()] } },
-          select: { id: true, revenueDeferralUnwoundAmount: true },
+          select: {
+            id: true,
+            orderNumber: true,
+            externalOrderNumber: true,
+            status: true,
+            unearnedRevenueAmount: true,
+            revenueDeferralUnwoundAmount: true,
+            revenueDeferralUnwoundAt: true,
+            revenueDeferralUnwindOwedAt: true,
+            shipments: { select: { shipmentJournalDate: true, revenueRecognizedAmount: true } },
+            refunds: { where: { deletedAt: null }, select: { id: true, createdAt: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true } },
+          },
         })
-        const rows = orders.map((order) => ({
-          orderId: order.id,
-          amount: toDecimal(order.revenueDeferralUnwoundAmount ?? 0).toDecimalPlaces(2),
-          eventAt: (proven.get(order.id) as InvoiceBasisProof).eventAt,
-        }))
+        // o3d-04dyj R3-2 / round 2 (MED-1, MED-3): what is restored is what the deferral would be had it never been unwound,
+        // reckoned from the durable rows exactly as the unwind reckons it, never more than was unwound. Two cases are WITHHELD
+        // (nothing posted, the order stays unwound, a terminal marker stops it using a re-deferral slot every night):
+        //
+        //  * a refund made while the order was unwound (MED-1). The refund sweep is capped at what Unearned Revenue held, which
+        //    was nothing, so it recorded no reversal for that share; restoring the whole unwound figure would put back the
+        //    refunded share too and leave Unearned Revenue overstated for good. Its share is not recorded anywhere, so it is not
+        //    guessed: the unshipped part of the new invoice stays in Sales (the pre-switch state). Reported once.
+        //  * a FULLY shipped order with a shipment journaled while unwound (MED-3). That shipment released nothing (the deferral
+        //    was gone), and nothing is left to ship, so a restored figure would never be released. Silent: nothing is left to defer.
+        //
+        // A PARTLY shipped order with a shipment journaled while unwound IS restored in full. That shipment stamped 0 recognised
+        // (Group B caps at what the deferral still held, which was nothing while unwound), so the restored figure is released by
+        // the later shipments and the final shipment's true-up (which releases whatever remains): the shipped share's release
+        // is only LATER than the shipment, never lost. A figure that cannot be proved is refused and reported.
+        const rows: Array<{ orderId: string; amount: Prisma.Decimal; eventAt: Date }> = []
+        const withheld: Array<{ orderId: string }> = []
+        for (const order of orders) {
+          const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
+          const unwound = toDecimal(order.revenueDeferralUnwoundAmount ?? 0).toDecimalPlaces(2)
+          const unwoundAt = order.revenueDeferralUnwoundAt ?? order.revenueDeferralUnwindOwedAt
+          const after = (when: Date | null) => when !== null && (unwoundAt === null || when.getTime() > unwoundAt.getTime())
+          if (order.refunds.some((refund) => after(refund.createdAt))) {
+            withheld.push({ orderId: order.id })
+            result.errors.push(withLedgerCheck(`Group A1 re-deferral: order ${label}: a refund was made while its deferral was unwound, so what the refund took out of the deferral is not recorded and the unwound £${unwound.toFixed(2)} is NOT put back into Unearned Revenue (it would leave the refunded share there for good); the unshipped part of the new invoice stays in Sales. This is not retried and IMS will not release or restore it; it needs a decision by hand against the ledger if it matters`))
+            continue
+          }
+          if (isFullyShippedTerminalStatus(order.status) && order.shipments.some((shipment) => after(shipment.shipmentJournalDate))) {
+            withheld.push({ orderId: order.id })
+            continue
+          }
+          const open = openInvoiceBasisDeferral(order, { ignoreUnwind: true })
+          if (!open.ok) {
+            result.errors.push(`Group A1 re-deferral: order ${label}: the open deferral cannot be proved (${open.reason}); nothing was posted and the order stays unwound`)
+            continue
+          }
+          rows.push({
+            orderId: order.id,
+            amount: open.open.lessThan(unwound) ? open.open : unwound,
+            eventAt: (proven.get(order.id) as InvoiceBasisProof).eventAt,
+          })
+        }
+        // LOW-1: a withheld order is final, so it stops being a candidate (and stops being proved and reported every night).
+        if (withheld.length > 0) {
+          await tx.salesOrder.updateMany({
+            where: { id: { in: withheld.map((row) => row.orderId) }, revenueDeferralUnwoundAmount: { not: null } },
+            data: { revenueRedeferralWithheldAt: new Date() },
+          })
+        }
         const dated = groupByPostingDate(rows, (row) => businessDay(row.eventAt), dateContext)
         for (const group of dated.groups) {
           const total = group.rows.reduce((sum, row) => addMoney(sum, row.amount), toDecimal(0))
@@ -3087,6 +3131,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 revenueDeferralUnwindOwedAt: null,
                 revenueDeferralUnwindReason: null,
                 revenueDeferralUnwoundAmount: null,
+                revenueDeferralUnwoundAt: null,
                 revenueDeferralUnwindRef: null,
                 revenueDeferralUnwindInvoiceId: null,
                 revenueDeferralEventAt: row.eventAt,

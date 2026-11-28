@@ -19,7 +19,7 @@
  *
  * OFF, nothing here is consulted by a write path: the basis columns stay NULL, and NULL reads as PAID everywhere.
  */
-import type { Prisma } from '@/app/generated/prisma/client'
+import { Prisma } from '@/app/generated/prisma/client'
 
 import { recoverPostedBusinessDate } from '@/lib/domain/accounting/back-reference'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
@@ -166,7 +166,7 @@ export function isInvoiceBasisDeferral(order: { revenueDeferralBasis?: string | 
 
 export type InvoiceBasisUnwindReason = 'INVOICE_DELETED' | 'INVOICE_VOIDED'
 
-type UnwindMarkClient = Pick<Prisma.TransactionClient, 'salesOrder'>
+type UnwindMarkClient = Pick<Prisma.TransactionClient, '$executeRaw'>
 
 /**
  * Record that an INVOICE-basis deferral is owed an unwind. Idempotent: only an order deferred from its invoice, with no
@@ -179,24 +179,39 @@ export async function markInvoiceBasisDeferralUnwindOwed(
   reason: InvoiceBasisUnwindReason,
   at: Date = new Date(),
 ): Promise<number> {
-  // One statement per invoice, so each order records WHICH invoice its unwind is for (the cancel compares it).
-  const marks: Array<{ where: Prisma.SalesOrderWhereInput; invoiceId: string }> = [
-    ...(target.orders ?? []).map((row) => ({ where: { id: row.orderId }, invoiceId: row.invoiceId })),
-    ...(target.accountingInvoiceIds ?? []).map((invoiceId) => ({ where: { accountingInvoiceId: invoiceId }, invoiceId })),
-  ]
+  // o3d-04dyj R4-2: ONE statement per chunk, not one per invoice. Each order records WHICH invoice its unwind is for (the
+  // cancel compares it), so the by-invoice form copies the order's own invoice id and the by-order form joins the pairs.
+  const qualifies = Prisma.sql`so."accounting_revenue_deferral_basis" = 'INVOICE'::"RevenueDeferralBasis"
+      AND so."accounting_revenue_deferred_date" IS NOT NULL
+      AND so."accounting_revenue_deferral_unwind_owed_at" IS NULL
+      AND so."accounting_revenue_deferral_unwound_amount" IS NULL`
+  // LOW-5: a raw UPDATE bypasses Prisma's @updatedAt, so the row's updatedAt is bumped here.
+  const touchedAt = new Date()
+  // LOW-5: one pair per order, chosen deterministically (lowest invoice id) - an UPDATE ... FROM that matches an order twice
+  // picks an arbitrary row, which would make the recorded invoice id nondeterministic.
+  const pairByOrder = new Map<string, { orderId: string; invoiceId: string }>()
+  for (const pair of [...(target.orders ?? [])].sort((a, b) => (a.orderId === b.orderId ? (a.invoiceId < b.invoiceId ? -1 : a.invoiceId > b.invoiceId ? 1 : 0) : a.orderId < b.orderId ? -1 : 1))) {
+    if (!pairByOrder.has(pair.orderId)) pairByOrder.set(pair.orderId, pair)
+  }
   let marked = 0
-  for (const mark of marks) {
-    const result = await client.salesOrder.updateMany({
-      where: {
-        ...mark.where,
-        revenueDeferralBasis: 'INVOICE',
-        revenueDeferredDate: { not: null },
-        revenueDeferralUnwindOwedAt: null,
-        revenueDeferralUnwoundAmount: null,
-      },
-      data: { revenueDeferralUnwindOwedAt: at, revenueDeferralUnwindReason: reason, revenueDeferralUnwindInvoiceId: mark.invoiceId },
-    })
-    marked += result.count
+  for (const ids of chunk([...new Set(target.accountingInvoiceIds ?? [])])) {
+    marked += Number(await client.$executeRaw(Prisma.sql`
+      UPDATE "sales_orders" so
+         SET "accounting_revenue_deferral_unwind_owed_at" = ${at},
+             "accounting_revenue_deferral_unwind_reason" = ${reason},
+             "accounting_revenue_deferral_unwind_invoice_id" = so."accounting_invoice_id",
+             "updatedAt" = ${touchedAt}
+       WHERE so."accounting_invoice_id" = ANY(${ids}::text[]) AND ${qualifies}`))
+  }
+  for (const pairs of chunk([...pairByOrder.values()])) {
+    marked += Number(await client.$executeRaw(Prisma.sql`
+      UPDATE "sales_orders" so
+         SET "accounting_revenue_deferral_unwind_owed_at" = ${at},
+             "accounting_revenue_deferral_unwind_reason" = ${reason},
+             "accounting_revenue_deferral_unwind_invoice_id" = v.invoice_id,
+             "updatedAt" = ${touchedAt}
+        FROM (SELECT unnest(${pairs.map((row) => row.orderId)}::text[]) AS order_id, unnest(${pairs.map((row) => row.invoiceId)}::text[]) AS invoice_id) v
+       WHERE so."id" = v.order_id AND ${qualifies}`))
   }
   return marked
 }
@@ -215,7 +230,7 @@ export type OpenDeferralInputs = {
  * reversal is not durably recorded (or still owes a retry) makes the figure unprovable: the caller refuses rather than
  * reverse a figure that may already have been taken (the refund path's own rule).
  */
-export function openInvoiceBasisDeferral(order: OpenDeferralInputs): { ok: true; open: Prisma.Decimal } | { ok: false; reason: string } {
+export function openInvoiceBasisDeferral(order: OpenDeferralInputs, options: { ignoreUnwind?: boolean } = {}): { ok: true; open: Prisma.Decimal } | { ok: false; reason: string } {
   let open = toDecimal(order.unearnedRevenueAmount ?? 0)
   for (const shipment of order.shipments) {
     if (shipment.shipmentJournalDate) open = subtractMoney(open, shipment.revenueRecognizedAmount ?? 0)
@@ -230,7 +245,8 @@ export function openInvoiceBasisDeferral(order: OpenDeferralInputs): { ok: true;
       return { ok: false, reason: `refund ${refund.id} recorded no unearned-revenue reversal amount` }
     }
   }
-  open = subtractMoney(open, order.revenueDeferralUnwoundAmount ?? 0)
+  // `ignoreUnwind`: the figure a RE-deferral restores (what the deferral would be had it never been unwound).
+  if (!options.ignoreUnwind) open = subtractMoney(open, order.revenueDeferralUnwoundAmount ?? 0)
   return { ok: true, open: open.isNegative() ? toDecimal(0) : open.toDecimalPlaces(2) }
 }
 
@@ -268,34 +284,70 @@ function chunk<T>(items: readonly T[], size = INVOICE_BASIS_ID_CHUNK): T[][] {
   return out
 }
 
+/** Orders read per page by the candidate scans below. */
+export const INVOICE_BASIS_SCAN_PAGE = 500
+
 /**
- * The unpaid orders that may qualify, found from the INVOICE side and bounded by time: sales-invoice rows of a sales
- * order synced at or after the switch-on instant (so the read never grows with the open invoices from before
- * switch-on, which stay in Sales), then those orders that are still unpaid and undeferred, then the proof over them.
- * Every `in` list is chunked. Returns the proofs, keyed by order id.
+ * How far before the switch-on instant an order's own `updatedAt` may sit and still be a candidate. The invoice
+ * writeback touches the order (`updatedAt` moves) at or just after the sync row's `syncedAt`, so a candidate's
+ * `updatedAt` is never earlier than the switch-on instant by more than clock noise; the hour is slack, and the proof
+ * still demands `syncedAt >= since`.
+ */
+const CANDIDATE_UPDATED_SLACK_MS = 60 * 60 * 1000
+
+/**
+ * The unpaid orders that may qualify, found from the ORDER side and bounded by time (o3d-04dyj R2-5): unpaid, undeferred,
+ * invoiced orders touched at or after the switch-on instant, read in pages, then the proof over them. The read used to
+ * start from every sales-invoice row synced since switch-on, which grows with every paid storefront invoice (a paid
+ * order can never qualify) for the life of the switch; this one grows only with the unpaid orders. Open invoices from
+ * before switch-on that nobody touched since are never read. Every `in` list is chunked. Returns the proofs, by order id.
  */
 export async function findProvenInvoiceBasisCandidates(
   client: SyncLogReader & Pick<Prisma.TransactionClient, 'salesOrder'>,
   since: Date,
 ): Promise<Map<string, InvoiceBasisProof>> {
-  const posted = await client.accountingSyncLog.findMany({
-    where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', syncedAt: { gte: since } },
-    select: { referenceId: true },
-    distinct: ['referenceId'],
-  })
-  const orderIds = [...new Set(posted.map((row) => row.referenceId))].sort()
-  const candidates: Array<{ id: string; accountingInvoiceId: string | null }> = []
-  for (const ids of chunk(orderIds)) {
-    candidates.push(...await client.salesOrder.findMany({
-      where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: ids } },
-      select: { id: true, accountingInvoiceId: true },
-    }))
-  }
+  const touchedSince = new Date(since.getTime() - CANDIDATE_UPDATED_SLACK_MS)
   const proofs = new Map<string, InvoiceBasisProof>()
-  for (const group of chunk(candidates)) {
-    for (const [id, proof] of await proveInvoiceBasisOrders(client, group, since)) proofs.set(id, proof)
+  let cursor: string | undefined
+  for (;;) {
+    const page: Array<{ id: string; accountingInvoiceId: string | null }> = await client.salesOrder.findMany({
+      where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, updatedAt: { gte: touchedSince } },
+      select: { id: true, accountingInvoiceId: true },
+      orderBy: { id: 'asc' },
+      take: INVOICE_BASIS_SCAN_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    if (page.length === 0) break
+    for (const [id, proof] of await proveInvoiceBasisOrders(client, page, since)) proofs.set(id, proof)
+    cursor = page[page.length - 1].id
+    if (page.length < INVOICE_BASIS_SCAN_PAGE) break
   }
   return proofs
+}
+
+/**
+ * The unpaid-invoice rows a daily-batch PREVIEW lists, read the way the batch reads them (o3d-04dyj R2-4): every proven
+ * order, in chunks (never a silent `slice`), and ISOLATED: a failure of the invoice-basis read is returned as `error`
+ * for the preview to show, and the paid orders already listed are unaffected.
+ */
+export async function readUnpaidInvoiceBasisPreviewOrders(
+  client: SyncLogReader & Pick<Prisma.TransactionClient, 'salesOrder'>,
+  since: Date,
+): Promise<{ rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }>; error: string | null }> {
+  try {
+    const proven = await findProvenInvoiceBasisCandidates(client, since)
+    const rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }> = []
+    for (const ids of chunk([...proven.keys()].sort())) {
+      rows.push(...await client.salesOrder.findMany({
+        where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: ids } },
+        select: { id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true },
+        orderBy: { id: 'asc' },
+      }))
+    }
+    return { rows, error: null }
+  } catch (error) {
+    return { rows: [], error: `the unpaid-invoice deferrals could not be read (${String(error)}); the paid orders above are unaffected` }
+  }
 }
 
 /**
@@ -307,7 +359,49 @@ export const INVOICE_BASIS_REDEFER_WHERE = {
   revenueDeferralBasis: 'INVOICE',
   revenueDeferredDate: { not: null },
   revenueDeferralUnwoundAmount: { not: null },
+  // Terminal: a re-deferral that was withheld (a refund or a full shipment while unwound) is never reconsidered.
+  revenueRedeferralWithheldAt: null,
   accountingInvoiceId: { not: null },
   status: { notIn: ['CANCELLED', 'DRAFT'] },
   refundStatus: { not: 'FULL' },
 } satisfies Prisma.SalesOrderWhereInput
+
+/**
+ * The unwound orders that may be re-deferred this run, up to `limit` (o3d-04dyj R3-2). Candidates are read in pages by
+ * id and PROVED a page at a time, and the scan carries on until `limit` are proven or the candidates run out: a fixed
+ * window of the first N by id starved every candidate behind N orders that are not re-invoiced yet. Each order is
+ * proved from the later of the switch-on instant and the instant its unwind was owed, from one read of the sync rows
+ * per page. Returns the proofs in id order.
+ */
+export async function findProvenRedeferrals(
+  client: SyncLogReader & Pick<Prisma.TransactionClient, 'salesOrder'>,
+  switchSince: Date,
+  limit: number,
+): Promise<Map<string, InvoiceBasisProof>> {
+  const proven = new Map<string, InvoiceBasisProof>()
+  let cursor: string | undefined
+  while (proven.size < limit) {
+    const page: Array<{ id: string; accountingInvoiceId: string | null; revenueDeferralUnwindOwedAt: Date | null }> = await client.salesOrder.findMany({
+      where: INVOICE_BASIS_REDEFER_WHERE,
+      select: { id: true, accountingInvoiceId: true, revenueDeferralUnwindOwedAt: true },
+      orderBy: { id: 'asc' },
+      take: INVOICE_BASIS_SCAN_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    if (page.length === 0) break
+    const rows = await client.accountingSyncLog.findMany({
+      where: { referenceType: 'SalesOrder', referenceId: { in: page.map((order) => order.id) }, type: { in: ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] } },
+      select: { ...LEDGER_STANDING_SELECT, type: true, referenceId: true, syncedAt: true, payload: true },
+    })
+    for (const order of page) {
+      if (proven.size >= limit) break
+      const owedAt = order.revenueDeferralUnwindOwedAt
+      const since = owedAt && owedAt.getTime() > switchSince.getTime() ? owedAt : switchSince
+      const proof = provenInvoiceBasisOrders([order], rows, since).get(order.id)
+      if (proof) proven.set(order.id, proof)
+    }
+    cursor = page[page.length - 1].id
+    if (page.length < INVOICE_BASIS_SCAN_PAGE) break
+  }
+  return proven
+}

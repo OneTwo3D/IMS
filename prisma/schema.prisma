@@ -2429,6 +2429,12 @@ model SalesOrder {
   // The invoice whose deletion or void the unwind is owed for. A cancel needs no refund only while the order still names
   // THAT invoice, or none: a re-issued, live invoice is credited by a refund as any other.
   revenueDeferralUnwindInvoiceId String?            @map("accounting_revenue_deferral_unwind_invoice_id")
+  // The instant the unwind was POSTED (stamped with `revenueDeferralUnwoundAmount`, cleared with it). A shipment journaled after it
+  // released nothing from Unearned Revenue (the deferral was gone), so a re-deferral may not put that share back.
+  revenueDeferralUnwoundAt DateTime? @map("accounting_revenue_deferral_unwound_at")
+  // Terminal marker: set when the daily batch decided NOT to re-defer this unwound order (a refund was made, or a shipment journaled
+  // fully, while it was unwound), so it stops being a re-deferral candidate. Never cleared; the unwound record stays as it is.
+  revenueRedeferralWithheldAt DateTime? @map("accounting_revenue_redeferral_withheld_at")
   inventoryAllocatedDate DateTime?              @map("accounting_inventory_allocated_date") // Set by Group A2 — inventory reclassified to Allocated
   allocationBatchAmount  Decimal?  @db.Decimal(18, 4) @map("accounting_allocation_batch_amount") // Cost value reclassified
   // o3d-0qoo: the EXACT AccountingSyncLog.referenceId of the batch this row was staged into,

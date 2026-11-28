@@ -5,6 +5,10 @@ import {
   deferralAnchorDay,
   provenInvoiceBasisOrders,
   readInvoiceBasisDeferralSwitch,
+  findProvenRedeferrals,
+  findProvenInvoiceBasisCandidates,
+  readUnpaidInvoiceBasisPreviewOrders,
+  openInvoiceBasisDeferral,
 } from '@/lib/domain/accounting/invoice-basis-deferral'
 
 // unpaid-invoice deferral: the proof Group A1 needs before it defers an UNPAID order's revenue from its invoice.
@@ -119,7 +123,103 @@ test('the stranded-Allocated invariant: a CANCELLED INVOICE-basis order with its
   assert.equal(codes({ allocationReversalAmount: '40' }).length, 0, 'reversed')
   assert.equal(codes({ allocationReversalAmount: '40', allocationRefundRelief: [{ allocatedReliefAmount: '10' }] }).length, 1, 'over-relieved: a NEGATIVE open balance is flagged too')
   assert.equal(codes({ allocationReversalAmount: '30', allocationRefundRelief: [{ allocatedReliefAmount: '10' }] }).length, 0, 'reversal plus refund relief exactly cover the debit')
-  assert.equal(codes({ status: 'ALLOCATED' }).length, 0, 'not cancelled: it can still ship')
+  // o3d-04dyj R3-4: a NOT cancelled order whose deferral is UNWOUND is reported too (a partly shipped voided order cannot be cancelled).
+  assert.equal(codes({ status: 'ALLOCATED' }).length, 1, 'not cancelled but unwound: reported, with the relief-aware figure')
+  assert.equal(codes({ status: 'SHIPPED', shipments: [], allocationShipmentRelief: [{ allocatedReliefAmount: '40' }] }).length, 0, 'every unit shipped: nothing open')
+  assert.equal(codes({ status: 'ALLOCATED', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: new Date() }).length, 0, 'owed but not yet unwound: the batch will reverse it with the unwind or the order still ships')
   assert.equal(codes({ accountingInvoiceId: 'INV-1', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: null }).length, 0, 'invoice still standing: the refund owns it')
   assert.equal(codes({ revenueDeferralBasis: 'PAID' }).length, 0)
+})
+
+test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a not-cancelled or re-invoiced order', async () => {
+  const { evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+  const message = (over: Record<string, unknown>) => evaluateAccountingInvariantRows({
+    salesOrders: [], postedShipments: [], syncLogs: [], unresolvedAllocationBasisRefunds: [], reversalNeverRecordedRefunds: [],
+    strandedInvoiceBasisDeferrals: [{
+      id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
+      unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date(), revenueDeferralUnwindReason: 'INVOICE_DELETED',
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
+    } as never],
+  }).filter((f) => f.code === 'invoice_basis_allocation_stranded').map((f) => f.message)[0] ?? ''
+  const cancelled = message({})
+  assert.match(cancelled, /Nothing will relieve it/)
+  assert.match(cancelled, /no refund is involved, as there is no invoice left to credit/)
+  const partly = message({ status: 'ALLOCATED' })
+  assert.match(partly, /do NOT post anything/, 'it may still ship: a hand-posted reversal would credit it twice')
+  assert.match(partly, /Only if the units will never ship/)
+  assert.doesNotMatch(partly, /Nothing will relieve it/)
+  const reinvoiced = message({ status: 'ALLOCATED', accountingInvoiceId: 'INV-2' })
+  assert.doesNotMatch(reinvoiced, /no invoice left to credit/, 'a re-invoiced order has a live invoice again')
+  assert.doesNotMatch(reinvoiced, /no refund is involved/)
+})
+
+test('o3d-04dyj: the open deferral can be reckoned as if never unwound (what a re-deferral restores)', () => {
+  const base = { unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '300', shipments: [{ shipmentJournalDate: new Date(), revenueRecognizedAmount: '100' }], refunds: [] }
+  assert.equal((openInvoiceBasisDeferral(base) as { open: { toFixed(n: number): string } }).open.toFixed(2), '0.00')
+  assert.equal((openInvoiceBasisDeferral(base, { ignoreUnwind: true }) as { open: { toFixed(n: number): string } }).open.toFixed(2), '300.00')
+  // A shipment journaled while unwound that stamped its share lowers the figure that goes back.
+  const withHeld = { ...base, shipments: [...base.shipments, { shipmentJournalDate: new Date(), revenueRecognizedAmount: '100' }] }
+  assert.equal((openInvoiceBasisDeferral(withHeld, { ignoreUnwind: true }) as { open: { toFixed(n: number): string } }).open.toFixed(2), '200.00')
+})
+
+function fakeClient(options: { orders: Array<{ id: string; accountingInvoiceId: string | null; revenueDeferralUnwindOwedAt?: Date | null }>; rows: Array<Record<string, unknown>>; failOrders?: boolean }) {
+  const seen: Array<Record<string, unknown>> = []
+  return {
+    seen,
+    client: {
+      salesOrder: {
+        findMany: async (args: { where?: Record<string, unknown>; take?: number; cursor?: { id: string }; skip?: number }) => {
+          seen.push(args as never)
+          if (options.failOrders) throw new Error('boom')
+          const ids = (args.where?.id as { in?: string[] } | undefined)?.in
+          let list = [...options.orders].sort((a, b) => (a.id < b.id ? -1 : 1))
+          if (ids) list = list.filter((order) => ids.includes(order.id))
+          if (args.cursor) list = list.slice(list.findIndex((order) => order.id === args.cursor?.id) + (args.skip ?? 0))
+          return list.slice(0, args.take ?? list.length).map((order) => ({ revenueDeferralUnwindOwedAt: null, totalBase: 1, taxBase: 0, orderNumber: null, externalOrderNumber: null, ...order }))
+        },
+      },
+      accountingSyncLog: {
+        findMany: async (args: { where?: { referenceId?: { in?: string[] } } }) => options.rows.filter((row) => (args.where?.referenceId?.in ?? []).includes(row.referenceId as string)),
+      },
+    } as never,
+  }
+}
+const proofRow = (orderId: string) => ({
+  type: 'SALES_INVOICE', referenceId: orderId, externalTransactionId: `INV-${orderId}`, status: 'SYNCED', settlementBasis: null, abandonedBeforeRemoteCall: false,
+  syncedAt: new Date('2026-12-05T10:00:00.000Z'), payload: { _postingMode: 'submitted', date: '2026-12-04' },
+})
+
+test('o3d-04dyj R3-2: re-deferral candidates are scanned past the first unproven ones, in pages, until the limit is proven', async () => {
+  // 1200 unwound orders not yet re-invoiced (ids a000..), then three that are. A fixed window of the first 500 by id would starve them.
+  const unproven = Array.from({ length: 1200 }, (_, i) => ({ id: `a${String(i).padStart(4, '0')}`, accountingInvoiceId: `X${i}` }))
+  const late = ['z1', 'z2', 'z3'].map((id) => ({ id, accountingInvoiceId: `INV-${id}` }))
+  const { client, seen } = fakeClient({ orders: [...unproven, ...late], rows: late.map((order) => proofRow(order.id)) })
+  const proven = await findProvenRedeferrals(client, new Date('2026-12-01T00:00:00.000Z'), 2)
+  assert.deepEqual([...proven.keys()], ['z1', 'z2'], 'the limit bounds the result, in id order')
+  assert.ok(seen.length >= 3, 'it paged')
+  assert.equal((await findProvenRedeferrals(client, new Date('2026-12-01T00:00:00.000Z'), 10)).size, 3)
+  // Proved from the later of switch-on and the instant the unwind was owed.
+  const owedLater = fakeClient({ orders: [{ ...late[0], revenueDeferralUnwindOwedAt: new Date('2026-12-06T00:00:00.000Z') }], rows: [proofRow('z1')] })
+  assert.equal((await findProvenRedeferrals(owedLater.client, new Date('2026-12-01T00:00:00.000Z'), 5)).size, 0, 'an invoice synced before the unwind was owed is the old one')
+})
+
+test('o3d-04dyj R2-4: the preview read lists EVERY proven order (no silent slice) and a failure is returned, not thrown', async () => {
+  const orders = Array.from({ length: 1500 }, (_, i) => ({ id: `o${String(i).padStart(5, '0')}`, accountingInvoiceId: `INV-o${String(i).padStart(5, '0')}` }))
+  const { client } = fakeClient({ orders, rows: orders.map((order) => proofRow(order.id)) })
+  const result = await readUnpaidInvoiceBasisPreviewOrders(client, new Date('2026-12-01T00:00:00.000Z'))
+  assert.equal(result.error, null)
+  assert.equal(result.rows.length, 1500)
+  const failed = await readUnpaidInvoiceBasisPreviewOrders(fakeClient({ orders: [], rows: [], failOrders: true }).client, new Date())
+  assert.equal(failed.rows.length, 0)
+  assert.match(failed.error ?? '', /could not be read/)
+})
+
+test('o3d-04dyj R2-5: the candidate read starts from the unpaid ORDERS touched since switch-on, never from every invoice row since', async () => {
+  const { client, seen } = fakeClient({ orders: [{ id: 'u1', accountingInvoiceId: 'INV-u1' }], rows: [proofRow('u1')] })
+  const proofs = await findProvenInvoiceBasisCandidates(client, new Date('2026-12-01T00:00:00.000Z'))
+  assert.deepEqual([...proofs.keys()], ['u1'])
+  const where = seen[0].where as Record<string, unknown>
+  assert.equal(where.paidAt, null, 'unpaid only')
+  assert.ok((where.updatedAt as { gte: Date }).gte instanceof Date, 'bounded by time')
 })
