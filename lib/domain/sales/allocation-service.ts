@@ -985,9 +985,9 @@ async function recordStandingAllocationDebitOnCancel(
         + 'not ship (Group B credits only what dispatches) and they were not refunded. The allocation '
         + 'rows carrying that record are deleted by this cancellation, so it is recorded here instead. '
         + (options.invoiceGone
-          ? 'The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
+          ? withLedgerCheck('The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
             + 'revenue was deferred from is gone, so no refund will reverse this debit. Post DR Inventory / CR Allocated Inventory '
-            + 'by hand for what is still open (the recorded debit less any shipment, refund or earlier reversal relief) if the debit is real.'
+            + 'by hand for what is still open (the recorded debit less any shipment, refund or earlier reversal relief) if the debit is real.')
           : 'NO reversal journal was raised here — the refund side of this contra owns it (o3d-o97): a '
             + 'full refund of this order reverses whatever of the A2 debit is still open. The order still '
             + 'carries its A2 stamp and recorded debit, so that repair remains available. Reverse by hand, '

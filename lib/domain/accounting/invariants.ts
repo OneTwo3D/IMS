@@ -1155,16 +1155,14 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows): 
         // still ship its remainder (Group B then relieves the debit itself, and a hand-posted reversal would credit it twice);
         // an order re-invoiced after the unwind has a live invoice again, so "no invoice" and "no refund" are not true of it.
         const reinvoiced = order.accountingInvoiceId != null
-        const handPost = cancelled
-          ? 'Nothing will relieve it. Post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real'
-          : 'If its unshipped units will still ship, this is expected and clears as they ship: do NOT post anything (a hand-posted reversal would credit it twice). Only if the units will never ship, post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real'
-        const noRefund = reinvoiced ? '' : '; no refund is involved, as there is no invoice left to credit'
         findings.push({
           severity: openAllocated < 0 ? 'critical' : 'warning',
           code: 'invoice_basis_allocation_stranded',
           orderId: order.id,
           message: withLedgerCheck(openAllocated > 0
-            ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${handPost}${noRefund}.`
+            ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${cancelled
+              ? 'Nothing will relieve it. Post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real'
+              : 'If its unshipped units will still ship, this is expected and clears as they ship: do NOT post anything (a hand-posted reversal would credit it twice). Only if the units will never ship, post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real'}${reinvoiced ? '' : '; no refund is involved, as there is no invoice left to credit'}.`
             : `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${(-openAllocated).toFixed(2)} MORE has been credited out of Allocated Inventory than Group A2 debited for it (reversals plus shipment and refund reliefs). Post DR Allocated Inventory / CR Inventory by hand for the excess.`),
           details: { status: order.status, unwound, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
         })
