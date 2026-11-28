@@ -17,12 +17,27 @@
  *  - IMS_MASTER: NOTIFICATION_ONLY or DISABLED, or the binding/connection is inactive (nothing aligns). A real write-off at the 3PL and an
  *    IMS stock adjustment.
  *  - UNKNOWN: no binding known, or several that disagree. Both routes are given.
+ * NOTE ON WHAT THIS MODELS. The facts are STATIC (the binding, its reason, thresholds, the job, the inventory account). A per-product hold the
+ * align-down plan applies at run time (a delta beyond the thresholds, reserved stock, open goods-in, a despatch in flight, the same-difference-twice wait,
+ * and the inventory-account hold, which fires only when the write-off would post to the ledger with a non-zero value) is NOT modelled: the ALIGNED
+ * and ALIGNED_SYNC_NOW advice names those holds instead. Sync now needs the `settings.company` permission and an enabled connector plugin, and the
+ * button is unavailable for an inactive or DISABLED binding (both IMS_MASTER here).
  * Either way the units leave at FIFO cost (the warehouse's oldest open layers), not necessarily at the returned unit's own layer.
  */
 
 export type WmsStockMode = 'ALIGNED' | 'ALIGNED_SYNC_NOW' | 'ALIGNED_MANUAL' | 'IMS_MASTER' | 'UNKNOWN'
 
-export type WmsWriteOffRoute = { mode: WmsStockMode; /** ALIGNED_MANUAL only: why align-down cannot run. */ why?: string }
+export type WmsWriteOffRoute = {
+  mode: WmsStockMode
+  /** ALIGNED_MANUAL only: why align-down cannot run. */
+  why?: string
+  /**
+   * ALIGNED and ALIGNED_SYNC_NOW only: the reason-cost rule is on and no inventory account is mapped. Align-down then holds a write-off that would
+   * post to the ledger (and an IMS adjustment is refused the same way), but not one that would not post, so it is no reason to adjust in IMS:
+   * the advice says to map the account first and keeps the align route.
+   */
+  inventoryAccountUnmapped?: true
+}
 
 /** What decides the route for one binding, as read by the server. */
 export type WmsBindingWriteOffFacts = {
@@ -54,30 +69,36 @@ export function wmsWriteOffRoute(facts: WmsBindingWriteOffFacts | null | undefin
           ? 'its align-down reason has no account'
           : !facts.thresholdsConfigured
             ? 'it has no discrepancy thresholds'
-            : facts.inventoryAccountMissing
-              ? 'no inventory account is mapped'
-              : null
+            : null
   if (why) return { mode: 'ALIGNED_MANUAL', why }
-  return facts.stockSyncScheduled ? { mode: 'ALIGNED' } : { mode: 'ALIGNED_SYNC_NOW' }
+  const unmapped = facts.inventoryAccountMissing ? { inventoryAccountUnmapped: true as const } : {}
+  return facts.stockSyncScheduled ? { mode: 'ALIGNED', ...unmapped } : { mode: 'ALIGNED_SYNC_NOW', ...unmapped }
 }
 
 /** One route for several bindings: theirs when they agree, else UNKNOWN. */
 export function combineWmsWriteOffRoutes(routes: readonly WmsWriteOffRoute[]): WmsWriteOffRoute {
   if (routes.length === 0) return { mode: 'UNKNOWN' }
   const first = routes[0]
-  return routes.every((r) => r.mode === first.mode && r.why === first.why) ? first : { mode: 'UNKNOWN' }
+  return routes.every((r) => r.mode === first.mode && r.why === first.why && r.inventoryAccountUnmapped === first.inventoryAccountUnmapped) ? first : { mode: 'UNKNOWN' }
 }
 
 const PROMPTLY = 'Do it promptly: until it is written off the unit still counts as sellable stock.'
 
 const ADJUST_IN_IMS = 'write it off in IMS with a stock adjustment in that warehouse (a reason mapped to your write-off account)'
 
+const MAP_INVENTORY_ACCOUNT_FIRST = 'Map the inventory account in the accounting settings first: until it is mapped, a write-off that would post to the ledger is held by the stock sync and refused as an IMS adjustment alike. '
+
 function routeAdvice(route: WmsWriteOffRoute): string {
+  const prefix = route.inventoryAccountUnmapped ? MAP_INVENTORY_ACCOUNT_FIRST : ''
+  return `${prefix}${routeAdviceBody(route)}`
+}
+
+function routeAdviceBody(route: WmsWriteOffRoute): string {
   switch (route.mode) {
     case 'ALIGNED':
       return 'This warehouse is aligned to the warehouse system, so have the 3PL write the unit off there (or confirm the warehouse system does not count it): a later stock sync, once it has seen the same difference twice, aligns IMS down and books the write-off under the binding\'s align-down reason (mapped to your write-off account). Do not also make a stock adjustment in IMS: the next sync would book it back as a stock gain, leaving an extra write-off and gain in the ledger. Align-down can still hold a difference (one larger than the thresholds, stock reserved for orders, open goods-in or a despatch not yet recorded), so if the stock does not come down, check the open discrepancies.'
     case 'ALIGNED_SYNC_NOW':
-      return 'This warehouse is aligned to the warehouse system, but its scheduled stock sync is switched off, so IMS aligns down only when someone presses Sync now on the binding (on the warehouse system page under Integrations). Have the 3PL write the unit off there (or confirm the warehouse system does not count it), then press Sync now on that binding: once it has seen the same difference on two runs (press it a second time after the first) it aligns IMS down and books the write-off under the binding\'s align-down reason (mapped to your write-off account). Do not also make a stock adjustment in IMS: Sync now would then book an extra write-off, or the unit back as a stock gain, leaving both in the ledger. Align-down can still hold a difference (one larger than the thresholds, stock reserved for orders, open goods-in or a despatch not yet recorded), so if the stock does not come down, check the open discrepancies.'
+      return 'This warehouse is aligned to the warehouse system, but its scheduled stock sync is switched off, so IMS aligns down only when someone presses Sync now on the binding (on the warehouse system page under Integrations; it needs the company-settings permission, so ask an administrator if you do not have it). Have the 3PL write the unit off there (or confirm the warehouse system does not count it), then press Sync now on that binding: once it has seen the same difference on two runs (press it a second time after the first) it aligns IMS down and books the write-off under the binding\'s align-down reason (mapped to your write-off account). Do not also make a stock adjustment in IMS: Sync now would then book an extra write-off, or the unit back as a stock gain, leaving both in the ledger. Align-down can still hold a difference (one larger than the thresholds, stock reserved for orders, open goods-in or a despatch not yet recorded), so if the stock does not come down, check the open discrepancies.'
     case 'ALIGNED_MANUAL':
       return `This warehouse is aligned to the warehouse system, but its stock sync cannot write the unit off by itself, and pressing Sync now will not either (${route.why ?? 'align-down cannot run'}). Have the 3PL write the unit off there (or confirm the warehouse system does not count it), then ${ADJUST_IN_IMS}; that also clears the discrepancy.`
     case 'IMS_MASTER':

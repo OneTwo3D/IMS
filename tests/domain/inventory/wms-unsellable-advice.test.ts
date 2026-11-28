@@ -35,7 +35,6 @@ test('aligned only when align-down can run; otherwise ALIGNED_MANUAL with the re
     [{ alignDownReason: { active: false, accountCode: '5150' } }, /reason is inactive/],
     [{ alignDownReason: { active: true, accountCode: null } }, /reason has no account/],
     [{ thresholdsConfigured: false }, /no discrepancy thresholds/],
-    [{ inventoryAccountMissing: true }, /no inventory account/],
   ]
   for (const [patch, why] of cases) {
     const route = wmsWriteOffRoute({ ...READY, ...patch })
@@ -56,6 +55,21 @@ test('the cron being off is not a reason to adjust in IMS: Sync now still aligns
   assert.match(advice, /or confirm the warehouse system does not count it/)
   assert.doesNotMatch(advice, /write it off in IMS with a stock adjustment/)
   assert.match(wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_MANUAL', why: 'x' }), /pressing Sync now will not either/)
+})
+
+test('no inventory account is not a reason to adjust in IMS: the align route stays, with "map the inventory account first" and no absolute claim', () => {
+  for (const [stockSyncScheduled, mode] of [[true, 'ALIGNED'], [false, 'ALIGNED_SYNC_NOW']] as const) {
+    const route = wmsWriteOffRoute({ ...READY, stockSyncScheduled, inventoryAccountMissing: true })
+    assert.deepEqual(route, { mode, inventoryAccountUnmapped: true })
+    const advice = wmsUnsellableWriteOffAdvice(route)
+    assert.match(advice, /^Map the inventory account in the accounting settings first/)
+    assert.match(advice, /Do not also make a stock adjustment in IMS/)
+    assert.doesNotMatch(advice, /will not either/)
+    assert.doesNotMatch(advice, /write it off in IMS with a stock adjustment/)
+  }
+  assert.equal(wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_SYNC_NOW' }).includes('Map the inventory account'), false)
+  assert.match(wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_SYNC_NOW' }), /ask an administrator/)
+  assert.deepEqual(combineWmsWriteOffRoutes([{ mode: 'ALIGNED' }, { mode: 'ALIGNED', inventoryAccountUnmapped: true }]), { mode: 'UNKNOWN' })
 })
 
 test('notification only, disabled or an inactive binding or connection: IMS_MASTER; nothing known: UNKNOWN', () => {

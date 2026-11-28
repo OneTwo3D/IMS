@@ -2761,6 +2761,10 @@ export async function runMintsoftStockSyncNow(
     return { success: false, error: getValidationErrorMessage(parsedId.error) }
   }
 
+  if (!await isIntegrationPluginEnabled('mintsoft')) {
+    return { success: false, error: 'Mintsoft is disabled.' }
+  }
+
   const result = await runStockSyncForBinding(parsedId.data, 'manual')
   revalidatePath('/sync')
 

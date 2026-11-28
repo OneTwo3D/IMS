@@ -122,3 +122,35 @@ test('a response with a row lacking TotalStockLevel fails the whole run closed: 
     assert.equal(Number(level.quantity), s.rows.find((x) => s.productIds[x.SKU] === level.productId)!.TotalStockLevel)
   }
 })
+
+test('the per-binding run (Sync now) plans align-down although the stock-sync job is switched off: it never reads the job setting', SKIP, async () => {
+  loadEnv()
+  const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
+  const s = await seed('syncnow', (row) => row.TotalStockLevel + 2)
+  for (const row of s.rows) {
+    const qty = String(row.TotalStockLevel + 2)
+    await s.db.costLayer.create({ data: { productId: s.productIds[row.SKU], warehouseId: s.warehouseId, receivedQty: qty, remainingQty: qty, unitCostBase: '10' } })
+  }
+  const reason = await s.db.adjustmentReason.create({ data: { name: `sync-now ${s.bindingId}`, accountCode: '5150', active: true }, select: { id: true } })
+  await s.db.externalWmsBinding.update({
+    where: { id: s.bindingId },
+    data: { stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReason: { connect: { id: reason.id } }, discrepancyThresholds: { absoluteDelta: 5 } },
+  })
+  const key = 'cron_mintsoft_stock_sync_enabled'
+  const saved = await s.db.setting.findUnique({ where: { key } })
+  await s.db.setting.upsert({ where: { key }, create: { key, value: 'false' }, update: { value: 'false' } })
+  try {
+    responseBody = s.rows
+    // The run is not SKIPPED by the job being off, and every SKU reaches the align-down plan: the first sight of a difference is "armed"
+    // (the same difference must be seen again before anything is written off). Only the plan is asserted here: the write itself is not.
+    const result = await runStockSyncForBinding(s.bindingId, 'manual')
+    assert.equal(result.status, 'SUCCEEDED', String(result.skippedReason))
+    assert.equal(result.mismatched, 5)
+    const open = await s.db.wmsStockDiscrepancy.findMany({ where: { warehouseId: s.warehouseId, status: 'OPEN' } })
+    assert.equal(open.length, 5)
+    for (const d of open) assert.match(d.message ?? '', /Armed: will auto-correct on the next sync run/)
+  } finally {
+    if (saved) await s.db.setting.update({ where: { key }, data: { value: saved.value } })
+    else await s.db.setting.deleteMany({ where: { key } })
+  }
+})
