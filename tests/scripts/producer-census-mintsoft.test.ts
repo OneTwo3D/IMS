@@ -167,7 +167,7 @@ test('MUTATION MINT-2 (the answer of a consultation is thrown away, or never tes
 })
 
 test('MUTATION MINT-3 (a new raw Mintsoft call in a new file, any method): red with the file and line; a login helper and an unrelated call are not', () => {
-  const post = "import { connectorFetch } from '@/lib/security/connector-fetch'\nexport async function sneak(base: string) {\n  return connectorFetch(`${base}/api/Order/5/Cancel`, { method: 'GET' }, { connectorName: 'Mintsoft', hopGate: g })\n}\n"
+  const post = "import { connectorFetch } from '@/lib/security/connector-fetch'\nexport async function sneak(base: string) {\n  return connectorFetch(`${base}/api/Order/5/Cancel`, { method: 'GET' }, { connectorName: 'Mintsoft', hopGate: mintsoftHopGate })\n}\n"
   const sites = scanMintsoftTransportSource(post, 'lib/new-thing.ts')
   assert.deepEqual(sites.map((s) => [s.file, s.decl, s.method]), [['lib/new-thing.ts', 'sneak', 'GET']])
   const report = mintCensusFindings(input({ transport: [...transport, ...sites] }))
@@ -274,7 +274,7 @@ test('literalMembersOf reads the registered ids and the destination table as SYN
 test('MUTATION MINT-3 (a Mintsoft connectorFetch with no hop gate and no redirect refusal): red, naming the call; gated ones are not', () => {
   const ungated = scanMintsoftTransportSource("export const a = (u: URL) => connectorFetch(u, { method: 'GET' }, { connectorName: 'Mintsoft' })\n", 'lib/a.ts')
   assert.deepEqual(ungated.map((s) => s.gated), [false])
-  const gated = scanMintsoftTransportSource("export const b = (u: URL) => connectorFetch(u, { method: 'GET' }, { connectorName: 'Mintsoft', hopGate: g })\nexport const c = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: true })\nexport const d = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: mintsoftProducerHoldEnforced() })\nexport const e = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: someOtherFlag() })\n", 'lib/b.ts')
+  const gated = scanMintsoftTransportSource("export const b = (u: URL) => connectorFetch(u, { method: 'GET' }, { connectorName: 'Mintsoft', hopGate: mintsoftHopGate })\nexport const c = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: true })\nexport const d = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: mintsoftProducerHoldEnforced() })\nexport const e = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft', refuseRedirects: someOtherFlag() })\n", 'lib/b.ts')
   assert.deepEqual(gated.map((s) => s.gated), [true, true, true, false])
   const report = mintCensusFindings(input({ transport: [...transport, ...ungated] }))
   assert.equal(red(report, 'MINT-3', 'without `hopGate`').length, 1, JSON.stringify(report.failures))
@@ -292,13 +292,52 @@ test('MUTATION MINT-3 (a Mintsoft transport call made through an alias of connec
   assert.equal(hit.length, 1)
   assert.match(hit[0]!, /\(sneakyRead\) calls send on Mintsoft/)
   // a callee of any other name, and a member call, are seen the same way
-  assert.equal(scanMintsoftTransportSource("export const f = (c: any, u: URL) => c.transport(u, {}, { connectorName: 'Mintsoft', hopGate: g })\n", 'lib/m.ts').length, 1)
+  const member = scanMintsoftTransportSource("export const f = (c: any, u: URL) => c.transport(u, {}, { connectorName: 'Mintsoft', hopGate: mintsoftHopGate })\n", 'lib/m.ts')
+  assert.deepEqual(member.map((s) => [s.callee, s.gated, s.hopGated]), [['transport', true, true]])
   // the real aliased read is declared and counted
   const real = transport.filter((s) => s.file === 'lib/connectors/mintsoft/reconciliation-read.ts' && s.decl === 'mintsoftGuardedGet')
   assert.deepEqual(real.map((s) => [s.callee, s.method, s.gated]), [['send', 'GET', true]])
   assert.equal(red(mintCensusFindings(input()), 'MINT-3', 'mintsoftGuardedGet').length, 0)
   // a declared read helper that stops calling Mintsoft, or that stops being a GET, is red
   assert.equal(red(mintCensusFindings(input({ transport: transport.filter((s) => s.decl !== 'mintsoftGuardedGet') })), 'MINT-3', 'MINT_READ_TRANSPORT').length, 1)
-  const post = real.map((s) => ({ ...s, method: 'POST' }))
-  assert.equal(red(mintCensusFindings(input({ transport: [...transport.filter((s) => s.decl !== 'mintsoftGuardedGet'), ...post] })), 'MINT-3', 'declared a read-only').length, 1)
+  // a declared read helper that stops being a GET is red: mutate the REAL source's method
+  const READ = 'lib/connectors/mintsoft/reconciliation-read.ts'
+  const rescan = (mutate: (text: string) => string) => scanMintsoftTransportSource(mutate(realText(READ)), READ)
+  const post = rescan((t) => t.replace("method: 'GET',", "method: 'POST',"))
+  assert.deepEqual(post.map((s) => s.method), ['POST'], 'the mutation applied')
+  assert.equal(red(mintCensusFindings(input({ transport: [...transport.filter((s) => s.file !== READ), ...post] })), 'MINT-3', 'declared a read-only').length, 1)
+})
+
+test('MUTATION MINT-3 (the declared guarded read loses its hop gate, or its gate is a stub): red even though redirects are still refused', () => {
+  const READ = 'lib/connectors/mintsoft/reconciliation-read.ts'
+  const withMutation = (mutate: (text: string) => string) => {
+    const text = realText(READ)
+    const mutated = mutate(text)
+    assert.notEqual(mutated, text, 'the mutation applied')
+    return [...transport.filter((s) => s.file !== READ), ...scanMintsoftTransportSource(mutated, READ)]
+  }
+  const gateLine = /^ *hopGate: .*$/m
+  for (const [label, replacement] of [['stripped', ''], ['undefined', '    hopGate: undefined,'], ['null stub', '    hopGate: () => null,']] as const) {
+    const report = mintCensusFindings(input({ transport: withMutation((t) => t.replace(gateLine, replacement)) }))
+    const hit = red(report, 'MINT-3', 'mintsoftGuardedGet')
+    assert.equal(hit.length, 1, `${label}: ${JSON.stringify(report.failures)}`)
+    assert.match(hit[0]!, /no known hop gate/)
+  }
+  // refuseRedirects stripped while the gate stays: also red
+  const noRefuse = mintCensusFindings(input({ transport: withMutation((t) => t.replace(/^ *refuseRedirects: true,\n/m, '')) }))
+  assert.equal(red(noRefuse, 'MINT-3', 'does not pass refuseRedirects: true').length, 1, JSON.stringify(noRefuse.failures))
+  // a declared site is reported once, not once generically and once specifically
+  const stripped = mintCensusFindings(input({ transport: withMutation((t) => t.replace(gateLine, '').replace(/^ *refuseRedirects: true,\n/m, '')) }))
+  assert.equal(red(stripped, 'MINT-3', 'mintsoftGuardedGet').length, 1, JSON.stringify(stripped.failures))
+})
+
+test('MINT-3 hop gate must be a known gate: a stub does not count, a gate call, an identifier and a wrapping arrow do', () => {
+  const sites = scanMintsoftTransportSource([
+    "export const a = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: undefined })",
+    "export const b = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: () => null })",
+    "export const c = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: mintsoftHopGate })",
+    "export const d = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: (h) => mintsoftReadHopRefusal(base, h, cls) })",
+    "export const e = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: () => null, refuseRedirects: true })",
+  ].join('\n'), 'lib/g.ts')
+  assert.deepEqual(sites.map((s) => [s.hopGated, s.gated]), [[false, false], [false, false], [true, true], [true, true], [false, true]])
 })

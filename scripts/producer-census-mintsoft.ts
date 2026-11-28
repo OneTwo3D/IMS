@@ -184,7 +184,7 @@ export const MINT_LOGIN_TRANSPORT: Readonly<Record<string, string>> = {
   'lib/connectors/mintsoft/api/auth.ts::requestMintsoftAuthSession': 'POST /api/Auth mints a key: not a business write; it is refused before sending while the producer hold is enforced and not live (assertMintsoftKeyMintingAllowed), and the outbound-write hold\'s login grant governs it (ownership-map row auth.login).',
   'lib/connectors/mintsoft/api/auth.ts::testMintsoftFixedApiKey': 'A literal GET /api/Warehouse that only tests a key: a read.',
 }
-/** Guarded GET-only readers outside the barrier (the reconciliation pack and lifecycle review reader). MINT-3 requires a hop gate (or redirect refusal) and the method GET. */
+/** Guarded GET-only readers outside the barrier (the reconciliation pack and lifecycle review reader). MINT-3 requires the method GET, a known hop gate (mintsoftReadHopRefusal / mintsoftHopGate) AND `refuseRedirects: true`. */
 export const MINT_READ_TRANSPORT: Readonly<Record<string, string>> = {
   'lib/connectors/mintsoft/reconciliation-read.ts::mintsoftGuardedGet': 'The one guarded GET behind the reconciliation pack port and the first-load lifecycle review reader: GET only, the fixed key, redirects refused, an exact-path hop gate (mintsoftReadHopRefusal) over the read paths. The transport is called through the alias `send` (deps.fetchImpl ?? connectorFetch).',
 }
@@ -335,12 +335,27 @@ function findContainer(sf: ts.SourceFile, node: ts.Node): ts.Node | null {
 
 // ───────────────────────── MINT-3: the raw transport scan ─────────────────────────
 
-export type MintTransportSite = { file: string; line: number; decl: string; callee: string; method: string; gated?: boolean }
+export type MintTransportSite = { file: string; line: number; decl: string; callee: string; method: string; gated?: boolean; hopGated?: boolean; refusesRedirects?: boolean }
 
 /** \`mintsoftProducerHoldEnforced(…)\`: true exactly when the hold is enforced, so refusing redirects on it leaves only the legacy (switch-off) path following them. */
 function isEnforcementPredicateCall(expr: ts.Expression): boolean {
   const e = unwrap(expr)
   return ts.isCallExpression(e) && calleeName(e) === 'mintsoftProducerHoldEnforced'
+}
+
+/** The gate functions a Mintsoft `hopGate` must be (or call): a bare `hopGate: undefined` or `() => null` judges nothing and does not count. */
+const KNOWN_MINT_HOP_GATES: ReadonlySet<string> = new Set(['mintsoftReadHopRefusal', 'mintsoftHopGate', 'archiveHopRefusal', 'targetHoldRefusal'])
+
+/** True when the `hopGate` initialiser is, calls, or (inside an arrow/function body) references one of the known gates. */
+function isKnownHopGate(expr: ts.Expression): boolean {
+  let found = false
+  const visit = (n: ts.Node) => {
+    if (found) return
+    if (ts.isIdentifier(n) && KNOWN_MINT_HOP_GATES.has(n.text)) { found = true; return }
+    ts.forEachChild(n, visit)
+  }
+  visit(unwrap(expr))
+  return found
 }
 
 /** Every call, whatever its callee is named (`connectorFetch`, `fetch`, or an alias of either), whose third argument is an options literal naming `connectorName: 'Mintsoft'`, in this file. */
@@ -356,14 +371,19 @@ export function scanMintsoftTransportSource(text: string, file: string): MintTra
         const [, initArg, optionsArg] = n.arguments
         let aimed = false
         let gated = false
+        let hopGated = false
+        let refusesRedirects = false
         if (optionsArg && ts.isObjectLiteralExpression(unwrap(optionsArg))) {
           const prop = objectProperty(unwrap(optionsArg) as ts.ObjectLiteralExpression, 'connectorName')
           if (prop && ts.isPropertyAssignment(prop) && literalString(prop.initializer) === 'Mintsoft') aimed = true
           // A hop gate, or a refusal of every redirect: either way no redirect hop is followed unjudged.
           const opts = unwrap(optionsArg) as ts.ObjectLiteralExpression
-          if (objectProperty(opts, 'hopGate')) gated = true
+          const hop = objectProperty(opts, 'hopGate')
+          if (hop && ts.isPropertyAssignment(hop) && isKnownHopGate(hop.initializer)) hopGated = true
+          else if (hop && ts.isShorthandPropertyAssignment(hop) && KNOWN_MINT_HOP_GATES.has(hop.name.text)) hopGated = true
           const refuse = objectProperty(opts, 'refuseRedirects')
-          if (refuse && ts.isPropertyAssignment(refuse) && (refuse.initializer.kind === ts.SyntaxKind.TrueKeyword || isEnforcementPredicateCall(refuse.initializer))) gated = true
+          if (refuse && ts.isPropertyAssignment(refuse) && (refuse.initializer.kind === ts.SyntaxKind.TrueKeyword || isEnforcementPredicateCall(refuse.initializer))) refusesRedirects = true
+          gated = hopGated || refusesRedirects
         }
         if (aimed) {
           let method = 'GET'
@@ -379,7 +399,7 @@ export function scanMintsoftTransportSource(text: string, file: string): MintTra
               if (init.properties.some((p) => ts.isSpreadAssignment(p))) method = 'UNKNOWN'
             } else method = 'UNKNOWN'
           }
-          sites.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: name, method, gated })
+          sites.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: name, method, gated, hopGated, refusesRedirects })
         }
       }
     }
@@ -562,7 +582,9 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
   const readSeen = new Set<string>()
   for (const site of input.transport) {
     const key = `${site.file}::${site.decl}`
-    if (site.gated === false) {
+    const declaredKey = Object.prototype.hasOwnProperty.call(MINT_READ_TRANSPORT, key) || Object.prototype.hasOwnProperty.call(MINT_OPERATOR_TRANSPORT, key)
+    // A declared site gets its own, sharper finding below; reporting it here too would say the same thing twice.
+    if (site.gated === false && !declaredKey) {
       failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} on Mintsoft without \`hopGate\` or \`refuseRedirects: true\`. Mintsoft mutates through GET, so a followed redirect can land on a write path the producer hold never judged: pass mintsoftHopGate, or refuse redirects.`)
     }
     if (site.file === MINT_BARRIER_FILE && site.decl === MINT_BARRIER_SEND) {
@@ -580,18 +602,18 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
     if (Object.prototype.hasOwnProperty.call(MINT_READ_TRANSPORT, key)) {
       readSeen.add(key)
       if (site.method !== 'GET') failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared a read-only guarded GET but calls ${site.callee} with method ${site.method}.`)
-      else if (site.gated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared a guarded read but passes no hop gate.`)
+      else if (site.hopGated !== true || site.refusesRedirects !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared a guarded read (MINT_READ_TRANSPORT) but ${site.hopGated !== true ? 'passes no known hop gate (a hopGate that calls mintsoftReadHopRefusal or mintsoftHopGate)' : ''}${site.hopGated !== true && site.refusesRedirects !== true ? ' and ' : ''}${site.refusesRedirects !== true ? 'does not pass refuseRedirects: true' : ''}. A guarded read needs both.`)
       else counts.transportSitesBehindBarrier++
       continue
     }
     if (Object.prototype.hasOwnProperty.call(MINT_OPERATOR_TRANSPORT, key)) {
       operatorSeen.add(key)
-      if (site.gated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared an operator transport but passes no hop gate.`)
+      if (site.hopGated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared an operator transport (MINT_OPERATOR_TRANSPORT) but passes no known hop gate.`)
       else counts.transportSitesBehindBarrier++
       continue
     }
     failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} on Mintsoft (method ${site.method}) outside the barrier. A Mintsoft request goes through mintsoftRequest, which refuses a held write before it leaves; `
-      + 'Mintsoft mutates through GET too, so no method makes a direct call safe. Route it through mintsoftRequest, or declare a login helper in MINT_LOGIN_TRANSPORT with the reason.')
+      + 'Mintsoft mutates through GET too, so no method makes a direct call safe. Route it through mintsoftRequest, or declare it with the reason in MINT_LOGIN_TRANSPORT (login helper), MINT_READ_TRANSPORT (guarded GET read) or MINT_OPERATOR_TRANSPORT (operator command).')
   }
   if (!sendSeen.has(`${MINT_BARRIER_FILE}::${MINT_BARRIER_SEND}`)) failures.push(`MINT-3 the transport call in ${MINT_BARRIER_FILE}::${MINT_BARRIER_SEND} was not found, so the barrier guards nothing. The row is stale.`)
   for (const key of Object.keys(MINT_LOGIN_TRANSPORT)) {
@@ -660,7 +682,7 @@ export function runMintsoftCensus(root: string, declarations: readonly Declarati
 export function formatMintsoftCounts(counts: MintCensusCounts): string {
   return `producer census (Mintsoft): ${counts.seamFunctionsConsulting}/${counts.seamFunctions} seam functions consult the hold before their first effect and name ${counts.seamOperationsNamed}/${counts.seamOperations} operations; `
     + `${counts.consultCallsRead}/${counts.consultCalls} consultations have their answer read; `
-    + `${counts.transportSitesBehindBarrier}/${counts.transportSites} Mintsoft transport calls sit behind the barrier or are declared login helpers; `
+    + `${counts.transportSitesBehindBarrier}/${counts.transportSites} Mintsoft transport calls sit behind the barrier or are declared (MINT_LOGIN_TRANSPORT, MINT_READ_TRANSPORT, MINT_OPERATOR_TRANSPORT); `
     + `${counts.writeCallsWithClearance}/${counts.writeCalls} warehouse write calls pass an answer's clearance (${counts.clearanceCasts} clearance cast, ${counts.mintCalls} mint calls); `
     + `${counts.mapOperationsGoverned}/${counts.mapOperations} Mintsoft ownership operations are governed`
 }
