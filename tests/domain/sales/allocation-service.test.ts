@@ -665,6 +665,8 @@ function createClient(state: MemoryState): AllocationServiceClient {
         return { count: rows.length }
       },
     },
+    // The whole-open-debit reversal reads every refund's recorded relief (none in these fixtures).
+    salesOrderRefund: { findMany: async () => [] },
     shipment: {
       // The DEALLOCATION guard's read (releaseOrderAllocationsForDeallocationInTx): every
       // non-PENDING shipment on the order. Honours the `not` predicate, so a PENDING shipment
@@ -5442,6 +5444,92 @@ test('invoice-gone cancel, reversal refused, unwind STILL OWED: the record says 
   assert.match(description, /Post NOTHING by hand until the nightly unwind has run/)
   assert.match(description, /credited a second time by the unwind/)
   assert.doesNotMatch(description, /no refund will reverse this debit\. Post DR Inventory/)
+})
+
+type CancelScenario = {
+  deferral?: Record<string, unknown>
+  connector?: { id: string } | null
+  journal?: boolean
+  pendingShipment?: boolean
+  enqueue?: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only'
+  snapshot?: Array<Record<string, string>>
+}
+
+/** Cancels an invoice-gone order and returns EVERY activity row the cancel wrote, whichever refusal it hit. */
+async function cancelInvoiceGoneOrderRows(scenario: CancelScenario): Promise<Array<{ action: string; description: string }>> {
+  resetAccountingQueue(scenario.enqueue ?? 'writes')
+  if (scenario.connector !== undefined) activeAccountingConnector = scenario.connector
+  const base = baseState()
+  const state = baseState({
+    order: {
+      ...base.order,
+      status: 'ALLOCATED',
+      revenueDeferralBasis: 'INVOICE',
+      revenueDeferredDate: new Date('2026-11-01T12:00:00Z'),
+      accountingInvoiceId: null,
+      revenueDeferralUnwindInvoiceId: null,
+      revenueDeferralUnwindOwedAt: new Date('2026-11-20T12:00:00Z'),
+      revenueDeferralUnwoundAmount: null,
+      inventoryAllocatedDate: new Date('2026-11-01T12:00:00Z'),
+      allocationBatchAmount: 40,
+      ...scenario.deferral,
+    } as never,
+    stockLevels: [{ productId: 'product-a', warehouseId: 'warehouse-1', quantity: 20, reservedQty: 10 }],
+    allocations: [{
+      id: 'alloc-a', orderId: 'order-1', lineId: 'line-1', productId: 'product-a', warehouseId: 'warehouse-1', qty: 10,
+      costLayerSnapshot: scenario.snapshot ?? [{ costLayerId: 'layer-1', qty: '10.000000', unitCostBase: '4.000000', postedUnitCostBase: '4.000000' }],
+    }],
+    shipments: scenario.pendingShipment ? [{ id: 'ship-1', orderId: 'order-1', status: 'PENDING' }] as never : undefined,
+  })
+  if (scenario.journal) withA2Journal(state, { status: 'SYNCED', journalDebit: 40 })
+  await cancelSalesOrderFulfillmentState(createClient(state) as never, { orderId: 'order-1' })
+  return activityLogWrites.map((row) => ({ action: String(row.action), description: String(row.description) }))
+}
+
+const OWED_SCENARIOS: Array<[string, string, CancelScenario]> = [
+  ['no ledger can be established', 'allocation_reversal_unproved', { connector: null }],
+  ['the A2 debit cannot be proved posted', 'allocation_reversal_unproved', {}],
+  ['the accounts are not mapped', 'allocation_reversal_unpostable', { connector: { id: 'unmapped-ledger' } }],
+  ['a relief cannot be read', 'allocation_reversal_unproved', { journal: true, pendingShipment: true }],
+  ['the reversal was not queued', 'allocation_reversal_unqueued', { journal: true, enqueue: 'silent-no-op' }],
+  ['a unit carries no record of what was posted', 'allocation_reversal_unevidenced', { snapshot: [
+    { costLayerId: 'layer-1', qty: '6.000000', unitCostBase: '4.000000', postedUnitCostBase: '4.000000' },
+    { costLayerId: 'layer-2', qty: '4.000000', unitCostBase: '9.000000' },
+  ] }],
+]
+
+for (const [name, action, scenario] of OWED_SCENARIOS) {
+  test(`invoice-gone cancel, unwind OWED, ${name}: EVERY activity row the cancel writes says the unwind retries, none advises a hand-post`, async () => {
+    const rows = await cancelInvoiceGoneOrderRows(scenario)
+    const refusal = rows.filter((row) => row.action === action)
+    assert.ok(refusal.length >= 1, `the ${action} record is written`)
+    assert.ok(rows.some((row) => row.action === 'allocation_debit_standing_on_cancel'), 'and the standing-debit record')
+    const handPost = /Post (CR|DR) [^.]* by hand|Post the DR Inventory \/ CR Allocated Inventory reversal by hand|Reverse by hand|post the journal by hand/
+    for (const row of rows) assert.doesNotMatch(row.description, handPost, `${row.action}: no hand-post instruction`)
+    for (const row of rows.filter((entry) => /^allocation_(reversal|debit_standing)/.test(entry.action))) {
+      assert.match(row.description, /nightly unwind retries this reversal/, `${row.action}: names the unwind as the retry`)
+      assert.match(row.description, /post NOTHING by hand until it has run|Post NOTHING by hand until the nightly unwind has run/, `${row.action}: says to post nothing by hand`)
+    }
+  })
+
+  test(`invoice-gone cancel, deferral ALREADY unwound, ${name}: the hand-post advice stays (no unwind will retry it)`, async () => {
+    const rows = await cancelInvoiceGoneOrderRows({ ...scenario, deferral: { revenueDeferralUnwoundAmount: '400' } })
+    const refusal = rows.filter((row) => row.action === action)
+    assert.ok(refusal.length >= 1)
+    for (const row of refusal) assert.doesNotMatch(row.description, /nightly unwind retries this reversal/)
+    if (action !== 'allocation_reversal_unpostable') assert.ok(refusal.some((row) => /by hand/.test(row.description)), 'still advises the hand-post')
+  })
+}
+
+test('invoice-gone cancel with the order still naming the voided invoice (voided in Xero), unwind owed: the records say the unwind retries', async () => {
+  const rows = await cancelInvoiceGoneOrderRows({ connector: null, deferral: { accountingInvoiceId: 'INV-1', revenueDeferralUnwindInvoiceId: 'INV-1', revenueDeferralUnwindReason: 'INVOICE_VOIDED' } })
+  const refusal = rows.filter((row) => row.action === 'allocation_reversal_unproved')
+  assert.equal(refusal.length, 1, 'the cancel took the invoice-gone path: no refund was demanded and the reversal was attempted')
+  assert.match(refusal[0].description, /nightly unwind retries this reversal/)
+  assert.doesNotMatch(refusal[0].description, /Post the DR Inventory/)
+  const standing = rows.filter((row) => row.action === 'allocation_debit_standing_on_cancel')
+  assert.equal(standing.length, 1)
+  assert.match(standing[0].description, /Post NOTHING by hand until the nightly unwind has run/)
 })
 
 test('invoice-gone cancel, reversal refused, deferral ALREADY unwound: the record keeps the hand-post advice', async () => {

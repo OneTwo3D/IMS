@@ -496,7 +496,16 @@ function refundsAllNettedIntoDeferral(order: SalesOrderAccountingRow): boolean {
     return !Number.isNaN(refundedAt) && refundedAt < deferredAt
   })
 }
-export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows): AccountingInvariantFinding[] {
+/**
+ * How long a still-owed revenue-deferral unwind keeps the stranded-Allocated finding quiet. The nightly unwind reverses the whole open
+ * Allocated debit of a cancelled order together with the deferral, so for a normal run (nightly, a few retries over a weekend) a finding
+ * would only invite a hand-posted reversal the unwind then credits a second time. But the unwind REFUSES (stamps nothing, stays owed)
+ * when the open deferral cannot be proved or its journal is not known posted, and then the debit would stay unreported for good. Three
+ * days covers a weekend of nightly retries; past it the finding is reported again, worded as "the unwind is still owed".
+ */
+export const UNWIND_OWED_SUPPRESSION_DAYS = 3
+
+export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, options: { now?: Date } = {}): AccountingInvariantFinding[] {
   const findings: AccountingInvariantFinding[] = []
   const syncLogIndex = buildLiveSyncLogIndex(rows.syncLogs)
 
@@ -1144,14 +1153,22 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows): 
     const unwound = order.revenueDeferralUnwoundAmount != null
     // The unwind is still OWED (recorded, not yet posted) on a cancelled order: the nightly unwind reverses the whole open Allocated
     // debit with it, so a finding now would only invite a hand-posted reversal that the unwind then credits a second time. Reported
-    // again once the unwind has run and the debit still stands.
+    // again once the unwind has run and the debit still stands, and ALSO once the unwind has been owed past the window below: the
+    // unwind refuses (stays owed, stamps nothing) when it cannot prove the open deferral, so an unbounded wait would hide the debit
+    // for good.
     const unwindStillOwed = order.revenueDeferralUnwindOwedAt != null && order.revenueDeferralUnwoundAmount == null
-    if (invoiceGone && !unwindStillOwed && (order.status === 'CANCELLED' || unwound) && order.inventoryAllocatedDate != null) {
+    const owedSince = unwindStillOwed ? new Date(order.revenueDeferralUnwindOwedAt as Date | string) : null
+    // Bounded: an unwind that has been owed longer than the window is not "about to run", it is failing (see its error).
+    const unwindOverdue = owedSince != null && (options.now ?? new Date()).getTime() - owedSince.getTime() > UNWIND_OWED_SUPPRESSION_DAYS * 86_400_000
+    if (invoiceGone && (order.status === 'CANCELLED' || unwound) && order.inventoryAllocatedDate != null) {
       const relieved = [...(order.allocationShipmentRelief ?? []), ...(order.allocationRefundRelief ?? [])]
         .reduce((sum, row) => sum + decimalToNumber(row.allocatedReliefAmount ?? 0), 0)
       const openAllocated = Math.round((decimalToNumber(order.allocationBatchAmount ?? 0) - decimalToNumber(order.allocationReversalAmount ?? 0) - relieved) * 100) / 100
       // Either sign is wrong: open means a debit nothing will relieve; NEGATIVE means more was credited back than A2 debited.
-      if (Math.abs(openAllocated) > 0.01) {
+      // Only an OPEN debit is held back while the unwind is owed and recent: an over-credit (negative open) is not something the unwind
+      // reverses, so it always reports.
+      const quietWhileOwed = unwindStillOwed && !unwindOverdue && openAllocated > 0
+      if (Math.abs(openAllocated) > 0.01 && !quietWhileOwed) {
         const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
         const cancelled = order.status === 'CANCELLED'
         const state = cancelled ? 'is cancelled' : `is ${order.status} (not cancelled) with its deferral unwound`
@@ -1164,11 +1181,14 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows): 
           code: 'invoice_basis_allocation_stranded',
           orderId: order.id,
           message: withLedgerCheck(openAllocated > 0
-            ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${cancelled
-              ? `${reinvoiced ? 'A refund or cancel of its new live invoice relieves it: if one is coming, post NOTHING by hand (a hand-posted reversal would credit it twice). Otherwise' : 'Nothing will relieve it.'} Post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`
-              : `If its unshipped units will still ship, this is expected and clears as they ship: do NOT post anything (a hand-posted reversal would credit it twice). ${reinvoiced ? 'A refund or cancel of its new live invoice also relieves it: if one is coming, post nothing by hand. ' : ''}Only if the units will never ship, post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`}${reinvoiced ? '' : '; no refund is involved, as there is no invoice left to credit'}.`
+            ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${unwindStillOwed
+              // The unwind has been owed past the window: it reverses this debit itself, so a hand-post is only right once it is known not to run.
+              ? `The revenue-deferral unwind for this order is still owed (since ${owedSince!.toISOString().slice(0, 10)}); see the nightly unwind error for why it has not run. The unwind reverses this debit itself, so post DR Inventory / CR Allocated Inventory by hand for that figure only once you have confirmed the unwind will not run, and only if the debit is real`
+              : cancelled
+              ? `${reinvoiced ? 'A refund (credit note) of its new live invoice relieves it: if one is coming, post NOTHING by hand (a hand-posted reversal would credit it twice). Otherwise post' : 'Nothing will relieve it. Post'} DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`
+              : `If its unshipped units will still ship, this is expected and clears as they ship: do NOT post anything (a hand-posted reversal would credit it twice). ${reinvoiced ? 'A refund (credit note) of its new live invoice also relieves it: if one is coming, post nothing by hand. ' : ''}Only if the units will never ship, post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`}${reinvoiced || unwindStillOwed ? '' : '; no refund is involved, as there is no invoice left to credit'}.`
             : `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${(-openAllocated).toFixed(2)} MORE has been credited out of Allocated Inventory than Group A2 debited for it (reversals plus shipment and refund reliefs). Post DR Allocated Inventory / CR Inventory by hand for the excess.`),
-          details: { status: order.status, unwound, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
+          details: { status: order.status, unwound, unwindStillOwed, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
         })
       }
     }
