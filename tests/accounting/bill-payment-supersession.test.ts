@@ -19,6 +19,7 @@ import { databaseLedgerFence } from '@/lib/connectors/xero/invoice-delta'
 import { MAY_HAVE_REACHED_LEDGER_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
 import { matchesWhere } from '@/tests/helpers/shopping-sync-log-fake'
+import { REVISION_BUMPING_CONNECTOR_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
 
 /**
  * o3d-a3wx. BILL_PAYMENT joined accounting_sync_logs_followup_live_unique. markBillPaid only wins the
@@ -235,7 +236,7 @@ type SyncRow = {
 
 /** A survey row with the ledger columns defaulted to what Prisma returns for an untouched row. */
 function full(row: SyncRow): Record<string, unknown> {
-  return { externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null, attemptRevision: 0, ...row }
+  return { connector: 'xero', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null, attemptRevision: 0, ...row }
 }
 
 function mockTx(rows: SyncRow[], options: { paidCount?: number; retiredCount?: number; afterRetire?: SyncRow[] } = {}) {
@@ -331,6 +332,8 @@ test('with nothing claimed or posted, the bill is marked paid and the PENDING ro
     status: { in: ['PENDING'] },
     attemptRevision: 0,
     externalTransactionId: null,
+    // The pre-call proof is only true of a row a revision-bumping processor wrote: registered connectors only.
+    ...REVISION_BUMPING_CONNECTOR_WHERE,
   })
   assert.equal((calls.syncUpdateMany[0].data as { status: string }).status, 'CANCELLED')
   assert.equal((calls.syncUpdateMany[0].data as { abandonedBeforeRemoteCall: boolean }).abandonedBeforeRemoteCall, true,
@@ -473,7 +476,7 @@ test('the survey reads the payload, so the FAILED exemption is decided by the sh
 
   // o3d-f709 / M3: the survey also loads every column `ledgerStanding` reads.
   assert.deepEqual(calls.syncFindMany[0].select, {
-    id: true, payload: true,
+    id: true, connector: true, payload: true,
     status: true, externalTransactionId: true, abandonedBeforeRemoteCall: true, settlementBasis: true,
   })
   assert.equal(result.outcome, 'paid', 'a body the connector would reject before sending blocks nothing')
@@ -1168,4 +1171,27 @@ test('the paid write carries the provenance of paidAt (explicit instant, or null
   const second = mockTx([])
   await markBillPaidSupersedingStaleRegistrations(second.tx as never, { ...PARAMS, paidAt: midnight })
   assert.equal((second.calls.invoiceUpdateMany[0] as { data: { paidAtExplicitInstant?: Date | null } }).data.paidAtExplicitInstant, null)
+})
+
+test('a never-claimed PENDING registration from an UNREGISTERED connector refuses up front as may-have-posted, before the bill is written', async () => {
+  // The retire only stamps the pre-call proof for registered connectors. Planning such a row for
+  // supersession would have the write decline it and the re-read refuse every attempt as "picked up
+  // by the sync worker". It must be judged UNKNOWN by the planner instead.
+  const { tx, calls } = mockTx([{ id: 'log-qb', status: 'PENDING', ...{ connector: 'quickbooks' } } as never])
+
+  const result = await markBillPaidSupersedingStaleRegistrations(tx as never, PARAMS)
+
+  assert.equal(result.outcome, 'refused')
+  assert.equal(result.outcome === 'refused' && result.refusal, 'PAYMENT_MAY_HAVE_POSTED')
+  assert.deepEqual(result.outcome === 'refused' && result.blockingIds, ['log-qb'])
+  assert.equal(calls.invoiceUpdateMany.length, 0, 'the bill must NOT be written as paid')
+  assert.equal(calls.syncUpdateMany.length, 0, 'the row must NOT be cancelled')
+  assert.equal((calls.syncFindMany[0].select as Record<string, unknown>).connector, true, 'the survey reads the connector')
+
+  // Control: the identical row from a registered connector is superseded.
+  const control = mockTx([{ id: 'log-x', status: 'PENDING' }])
+  const ok = await markBillPaidSupersedingStaleRegistrations(control.tx as never, PARAMS)
+  assert.equal(ok.outcome, 'paid')
+  assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'quickbooks' }]).proceed, false)
+  assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'xero' }]).proceed, true)
 })

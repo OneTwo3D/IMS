@@ -12,6 +12,8 @@ import {
   type RegisteredPaymentVerdict,
 } from '@/lib/connectors/xero/invoice-delta'
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
+import { REVISION_BUMPING_CONNECTOR_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
+import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { LEDGER_STANDING_SELECT, MAY_HAVE_REACHED_LEDGER_WHERE, ledgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { storedBodyMayHaveReachedTheLedger } from '@/lib/domain/accounting/followup-idempotency'
@@ -779,6 +781,13 @@ export type BillPaymentSupersessionRow = LedgerStandingRow & {
    * `couldHaveReachedLedger` (truth-table row 10).
    */
   bodyCouldHavePosted: boolean
+  /**
+   * The connector that wrote the row. A row from a connector this build does not register (a retired
+   * connector's history) cannot be shown to be pre-call, and the retire below is restricted to
+   * registered connectors, so the planner reads it as UNKNOWN and refuses up front rather than
+   * planning a retirement the write would then decline.
+   */
+  connector?: string
 }
 
 export type BillPaymentSupersessionPlan<T> =
@@ -813,6 +822,8 @@ export type BillPaymentSupersessionPlan<T> =
  *   PROVEN_NOT_POSTED                 abandoned pre-call, verified reversed, or a   -> ignored
  *                                     FAILED body that could not have been sent
  */
+const REGISTERED_ACCOUNTING_CONNECTOR_IDS: readonly string[] = ACCOUNTING_CONNECTORS.map((connector) => connector.id)
+
 export function planBillPaymentSupersession<T extends BillPaymentSupersessionRow>(
   rows: T[],
 ): BillPaymentSupersessionPlan<T> {
@@ -820,7 +831,9 @@ export function planBillPaymentSupersession<T extends BillPaymentSupersessionRow
   if (inFlight.length > 0) return { proceed: false, refusal: 'PAYMENT_IN_FLIGHT', blocking: inFlight }
   const standings = rows.map((row) => ({
     row,
-    standing: ledgerStanding(row, { couldHaveReachedLedger: row.bodyCouldHavePosted }),
+    standing: row.connector !== undefined && !REGISTERED_ACCOUNTING_CONNECTOR_IDS.includes(row.connector)
+      ? ('UNKNOWN' as const)
+      : ledgerStanding(row, { couldHaveReachedLedger: row.bodyCouldHavePosted }),
   }))
   const posted = standings.filter((s) => s.standing === 'CONFIRMED_POSTED').map((s) => s.row)
   if (posted.length > 0) return { proceed: false, refusal: 'PAYMENT_ALREADY_POSTED', blocking: posted }
@@ -975,10 +988,11 @@ export async function markBillPaidSupersedingStaleRegistrations(
     // it is answered by the shared definition, never by re-reading fields here.
     // o3d-f709 / M3: `LEDGER_STANDING_SELECT` - the planner judges every row by `ledgerStanding`, and a
     // survey that omitted a column would read `undefined` as an unrecognised basis (UNKNOWN: refuse).
-    select: { id: true, payload: true, ...LEDGER_STANDING_SELECT },
+    select: { id: true, connector: true, payload: true, ...LEDGER_STANDING_SELECT },
   })
   const rows = surveyed.map((row) => ({
     id: row.id,
+    connector: row.connector,
     status: row.status,
     externalTransactionId: row.externalTransactionId,
     settlementBasis: row.settlementBasis,
@@ -1016,7 +1030,7 @@ export async function markBillPaidSupersedingStaleRegistrations(
   // So it records the proof the sweep records: `abandonedBeforeRemoteCall: true`, which is TRUE of
   // exactly the rows this CAS admits - PENDING, never claimed (`attemptRevision` 0: a retried row
   // that was claimed once is PENDING again with revision > 0 and may have posted), carrying no
-  // document id. A row that fails any of the three does not match, `count` falls short, and the
+  // document id. A row that fails any of the three (or was written by a connector this build does not register, which the planner has already refused as UNKNOWN) does not match, `count` falls short, and the
   // re-read below refuses it as PAYMENT_STATE_CHANGED.
   const retired = await client.accountingSyncLog.updateMany({
     where: {
@@ -1024,6 +1038,8 @@ export async function markBillPaidSupersedingStaleRegistrations(
       status: { in: [...SUPERSEDABLE_BILL_PAYMENT_STATUSES] },
       attemptRevision: UNCLAIMED_ATTEMPT_REVISION,
       externalTransactionId: null,
+      // The pre-call proof written below is only true of a row a revision-bumping processor wrote: a retired connector's history is left to the caller's refusal (the count falls short).
+      ...REVISION_BUMPING_CONNECTOR_WHERE,
     },
     data: { status: 'CANCELLED', errorMessage: BILL_PAYMENT_SUPERSEDED_REASON, abandonedBeforeRemoteCall: true },
   })
