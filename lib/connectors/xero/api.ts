@@ -526,7 +526,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       `Rate limited; the next in-request retry would wait ${Math.round(waitMs / 1000)}s, which puts it ` +
       `past the ${XERO_IN_REQUEST_RETRY_BUDGET_MS / 1000}s Xero remembers an Idempotency-Key for ` +
       `(${Math.round(elapsedMs / 1000)}s already spent on this call). Not waiting — the work must be ` +
-      `deferred, where the local record of the external id is what prevents a duplicate.`,
+      `deferred, where the local record of the external id is what prevents a duplicate. retry after ${Math.round(waitMs)}ms`,
   } as Response)
   /**
    * THE ATTEMPT THAT WAS ABOUT TO GO OUT AT OR PAST THE LINE (o3d-xl63 r5 #3).
@@ -644,7 +644,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
         ok: false,
         status: 429,
         text: async () =>
-          `Xero day budget exhausted for this tenant: ${XERO_DAY_LIMIT} calls used within the rolling ` +
+          `Rate limited; Xero day budget exhausted for this tenant: ${XERO_DAY_LIMIT} calls used within the rolling ` +
           `24h window, oldest falls out in ${Math.round(budget.waitMs / 60_000)} min. Not waiting — ` +
           `the work must be deferred. (Xero's real cap is 1,000/org/rolling-24h since 2026-03-02.) ` +
           (firstCallAt === null ? describeLocalBudgetRefusal('day', budget.waitMs) : ''),
@@ -748,12 +748,8 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     // sleeps alone cannot exhaust it — only the minute-limit waits above can, which is why THEY are
     // what the tests drive. It exists so that raising either constant cannot silently reintroduce the
     // overrun; the test pins that relationship so the day it stops holding, this becomes live.
-    const remaining = budgetRemainingMs()
-    // `>=`, not `>` (r5 #3): a sleep exactly as long as what is left lands the next attempt ON the
-    // deadline, which the retention predicate already calls expired.
-    if (lastRateLimitMs >= remaining && attempt !== XERO_MAX_RETRIES) {
-      return outOfBudgetResponse(lastRateLimitMs, XERO_IN_REQUEST_RETRY_BUDGET_MS - remaining)
-    }
+    // FIRST, before the window check below: a daily-limit Retry-After (hours) is always longer than the window, and the window refusal carries no
+    // Retry-After, which used to throw the hours away. This text carries it (`retry after Nms`), so the queue waits what Xero asked for.
     if (lastRateLimitMs > XERO_MAX_RETRY_AFTER_MS || attempt === XERO_MAX_RETRIES) {
       return {
         ok: false,
@@ -767,6 +763,12 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       } as Response
     }
 
+    const remaining = budgetRemainingMs()
+    // `>=`, not `>` (r5 #3): a sleep exactly as long as what is left lands the next attempt ON the
+    // deadline, which the retention predicate already calls expired.
+    if (lastRateLimitMs >= remaining && attempt !== XERO_MAX_RETRIES) {
+      return outOfBudgetResponse(lastRateLimitMs, XERO_IN_REQUEST_RETRY_BUDGET_MS - remaining)
+    }
     await sleep(lastRateLimitMs)
   }
 
@@ -1159,12 +1161,12 @@ export async function xeroGetRaw(
   }
 
   if (res.status === 429) {
-    return { ok: false, status: 429, error: await res.text().catch(() => 'Rate limited') }
+    return { ok: false, status: 429, error: neutraliseLocalBudgetToken(await res.text().catch(() => 'Rate limited')) }
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Unknown error')
-    return { ok: false, status: res.status, error: `Raw GET failed: ${errText}` }
+    return { ok: false, status: res.status, error: `Raw GET failed: ${neutraliseLocalBudgetToken(errText)}` }
   }
 
   const arrayBuffer = await res.arrayBuffer()
@@ -1216,12 +1218,12 @@ export async function xeroUploadAttachment(
   }
 
   if (res.status === 429) {
-    return { ok: false, status: 429, error: await res.text().catch(() => 'Rate limited') }
+    return { ok: false, status: 429, error: neutraliseLocalBudgetToken(await res.text().catch(() => 'Rate limited')) }
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Unknown error')
-    return { ok: false, status: res.status, error: `Attachment upload failed: ${errText}` }
+    return { ok: false, status: res.status, error: `Attachment upload failed: ${neutraliseLocalBudgetToken(errText)}` }
   }
 
   const data = await res.json().catch(() => ({}))

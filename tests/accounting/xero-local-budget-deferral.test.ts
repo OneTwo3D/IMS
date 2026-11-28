@@ -74,16 +74,16 @@ test('a crafted token is clamped, malformed ones are not recognised, and Xero te
   assert.equal(parseLocalBudgetRefusal(neutraliseLocalBudgetToken(`from Xero ${describeLocalBudgetRefusal('day', 5)}`)), null)
 })
 
-test('Xero\'s daily-shaped 429 carries its Retry-After and is floored at 15 minutes; the exponential counts deferrals', () => {
+test('STRING LEVEL: a daily-shaped 429 text carries its Retry-After and is floored at 15 minutes; the exponential counts deferrals', () => {
   const daily = 'Rate limited; Xero asked for 3600s which exceeds the 90s we are willing to block for. retry after 3600000ms'
   assert.equal(getRateLimitBackoffMs(0, daily), 3_600_000)
   assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 120000ms'), 15 * 60_000, 'anything past 90s is daily-shaped: 15 minute floor')
   assert.deepEqual([0, 1, 2, 3, 4, 9].map((n) => getRateLimitBackoffMs(n, 'status 429') / 60_000), [1, 2, 4, 8, 15, 15])
 })
 
-test('Xero\'s own 429 and ordinary failures are unchanged', () => {
+test('STRING LEVEL: existing hint and ordinary-failure classification is as before', () => {
   assert.equal(isRateLimitError('Rate limited after retries; retry after 90000ms'), true)
-    assert.equal(getRateLimitBackoffMs(2, 'status 429'), 240_000)
+  assert.equal(getRateLimitBackoffMs(2, 'status 429'), 240_000)
   assert.equal(isRateLimitError('Failed to create invoice'), false)
   assert.equal(localBudgetDeferMs('Rate limited; retry after 120000ms'), null)
 })
@@ -163,4 +163,30 @@ test('Xero\'s own 429 reply is still not tagged as a local refusal and not typed
   assert.equal(res.status, 429)
   assert.equal(parseLocalBudgetRefusal(res.error ?? ''), null)
   assert.equal(isRateLimitError(res.error ?? ''), true, 'still deferred by the existing rate-limit rule')
+})
+
+for (const [retryAfterS, minimumMs] of [[100, 15 * 60_000], [300, 15 * 60_000], [3_600, 3_600_000], [86_400, 86_400_000]] as const) {
+  test(`TRANSPORT LEVEL: a real ${retryAfterS}s Retry-After through xeroPost defers for at least ${minimumMs / 60_000} minutes (not 1)`, async (t) => {
+    tenant = `tenant-retry-after-${retryAfterS}`
+    const api = await import('@/lib/connectors/xero/api')
+    mock.timers.enable({ apis: ['Date'] })
+    const savedHandler = handler
+    t.after(() => { mock.timers.reset(); handler = savedHandler })
+    handler = async () => new Response('Rate limit exceeded', { status: 429, headers: { 'Retry-After': String(retryAfterS) } })
+    const res = await api.xeroPost('Invoices', { Invoices: [] }, { idempotencyKey: `k-${retryAfterS}` })
+    assert.equal(res.ok, false)
+    const message = res.error ?? ''
+    assert.equal(isRateLimitError(message), true)
+    assert.ok(getRateLimitBackoffMs(0, message) >= minimumMs, `waits at least ${minimumMs} ms, got ${getRateLimitBackoffMs(0, message)} for: ${message.slice(0, 120)}`)
+  })
+}
+
+test('the day-cap refusal always reads as a rate limit, even when a call already went out (no token then)', async (t) => {
+  tenant = 'tenant-day-cap-text'
+  const api = await import('@/lib/connectors/xero/api')
+  mock.timers.enable({ apis: ['Date'] })
+  t.after(() => mock.timers.reset())
+  await fillDay(api, 950)
+  const res = await api.xeroPost('Invoices', { Invoices: [] }, { idempotencyKey: 'k-text' })
+  assert.match(res.error ?? '', /^Rate limited; Xero day budget exhausted/)
 })
