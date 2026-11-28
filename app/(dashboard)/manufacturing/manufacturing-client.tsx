@@ -34,6 +34,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import { getCurrencies, type CurrencyRow } from '@/app/actions/currencies'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { supplierCurrencyDefault } from '@/lib/domain/manufacturing/supplier-currency-default'
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
@@ -281,6 +282,9 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   const [currencies, setCurrencies] = useState<CurrencyRow[]>([])
   const [currenciesFailed, setCurrenciesFailed] = useState(false)
   const [currency, setCurrency] = useState(baseCurrency.code)
+  // The currency follows the manufacturer until the user picks one themselves; currencySource is the manufacturer it was last set from.
+  const [currencyTouched, setCurrencyTouched] = useState(false)
+  const [currencySource, setCurrencySource] = useState<string | null>(null)
   const { fx, load: loadFxRate } = useFormFxRate({ state: 'base' })
   const fxRate = fx ? usableRate(fx) : null
 
@@ -356,19 +360,31 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   const qtyNum = parseInt(qty) || 0
   const stockInsufficient = maxUnits !== null && qtyNum > maxUnits
 
-  function handleCurrencyChange(code: string) {
+  function handleCurrencyPick(code: string) {
+    setCurrencyTouched(true)
+    setCurrencySource(null)
     setCurrency(code)
-    loadFxRate(code, code === baseCurrency.code)
   }
 
-  // The manufacturer's currency is the natural order currency: default to it when it is an active currency we can read a rate for.
-  function handleManufacturerChange(id: string) {
-    setManufacturerId(id)
-    const supplierCurrency = suppliers.find((s) => s.id === id)?.currency
-    if (supplierCurrency && supplierCurrency !== currency && (supplierCurrency === baseCurrency.code || currencies.some((c) => c.code === supplierCurrency))) {
-      handleCurrencyChange(supplierCurrency)
+  // The manufacturer's currency is the natural order currency. It is a default, not a rule: it applies to a manual manufacturer pick and to the
+  // last-manufacturer pre-fill alike (both just set manufacturerId), only while the user has not chosen a currency, and only when picking it
+  // will not block Create (the base currency, or an active currency whose row carries a usable table rate). A manufacturer with no such
+  // currency puts back the base currency the default had replaced.
+  // Adjusted while rendering (like the stock reset above); the rate itself is read by the effect below once the currency has changed.
+  if (!currencyTouched && !loading) {
+    const supplier = manufacturerId ? suppliers.find((s) => s.id === manufacturerId) : undefined
+    const target = supplier ? supplierCurrencyDefault({ supplierCurrency: supplier.currency, baseCurrency: baseCurrency.code, currencies }) : null
+    if (supplier && target && target !== currency) {
+      setCurrency(target)
+      setCurrencySource(supplier.name)
+    } else if (!target && currencySource) {
+      setCurrency(baseCurrency.code)
+      setCurrencySource(null)
     }
   }
+
+  const baseCode = baseCurrency.code
+  useEffect(() => { loadFxRate(currency, currency === baseCode) }, [currency, baseCode, loadFxRate])
 
   function handleCreate() {
     if (!selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx)) return
@@ -382,13 +398,13 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
         qtyPlanned: qtyNum,
         scheduledAt: scheduledAt || null,
         notes: notes || null,
-        // Sent only for a foreign currency: a base-currency order is raised exactly as before.
+        // Sent only for a foreign currency: a base-currency order sends none, and the server records the organisation's base currency at rate 1.
         ...(currency !== baseCurrency.code && { currency, expectedFxRate: fxRate ?? undefined }),
       })
       if (result.success) {
         onCreated()
       } else if (isFxRateChangedError(result.error)) {
-        handleCurrencyChange(currency)
+        loadFxRate(currency, currency === baseCurrency.code)
         setError(FX_RATE_CHANGED_MO_FORM_MESSAGE)
       } else {
         setError(result.error ?? 'Failed to create order.')
@@ -502,7 +518,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 <Label className="text-xs">Manufacturer (optional)</Label>
                 <select
                   value={manufacturerId}
-                  onChange={(e) => handleManufacturerChange(e.target.value)}
+                  onChange={(e) => setManufacturerId(e.target.value)}
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
                 >
                   <option value="">None / In-house</option>
@@ -613,7 +629,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
               <div className="flex gap-2">
                 <select
                   value={currency}
-                  onChange={(e) => handleCurrencyChange(e.target.value)}
+                  onChange={(e) => handleCurrencyPick(e.target.value)}
                   aria-label="Order currency"
                   className="w-28 h-9 rounded-md border border-input bg-background px-3 text-sm font-mono"
                 >
@@ -628,6 +644,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 </div>
               </div>
               <FxRateNotice fx={fx} />
+              {currencySource && <p className="text-xs text-muted-foreground">Currency set from {currencySource}</p>}
               {currenciesFailed && <p className="text-xs text-muted-foreground">Other currencies could not be loaded, so this order can only be raised in {baseCurrency.code}. Reopen the dialog to try again.</p>}
             </div>
 

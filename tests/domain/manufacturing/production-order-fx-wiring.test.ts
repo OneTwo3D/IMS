@@ -45,3 +45,16 @@ test('createReorderMOs inherits the latest order currency through resolveProduct
   assert.match(fn, /if \(!fx\.ok\) \{[\s\S]*?fx_rate_unavailable[\s\S]*?continue/)
   assert.match(fn, /\.\.\.productionOrderFxCreateData\(fx, baseCurrency\)/)
 })
+
+test('createReorderMOs lists the fx-skipped products in the skipped result and the audit row', async () => {
+  const src = await read('app/actions/forecasting.ts')
+  const fn = body(src, 'export async function createReorderMOs', 'return { success: true, moCount, skipped }')
+  assert.match(fn, /skipped\.push\(\.\.\.fxSkipped\)/)
+  // reorder 'created' activity carries the same fx provenance as the dialog path
+  assert.match(body(fn, "action: 'created'", 'moCount += 1'), /\.\.\.productionOrderFxActivityMetadata\(fx\)/)
+})
+
+test('no Number() in the production-order rate path (the Decimal rate is stored and parsed exactly)', async () => {
+  const src = await read('lib/domain/manufacturing/production-order-fx.ts')
+  assert.doesNotMatch(src.replace(/\/\*[\s\S]*?\*\//g, ''), /(?<!to)Number\(/)
+})
