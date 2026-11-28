@@ -30,7 +30,6 @@ const READY: WmsBindingWriteOffFacts = {
 test('aligned only when align-down can run; otherwise ALIGNED_MANUAL with the reason', () => {
   assert.deepEqual(wmsWriteOffRoute(READY), { mode: 'ALIGNED' })
   const cases: Array<[Partial<WmsBindingWriteOffFacts>, RegExp]> = [
-    [{ stockSyncScheduled: false }, /its stock sync is not scheduled/],
     [{ alignmentConfirmed: false }, /not confirmed/],
     [{ alignDownReason: null }, /no align-down reason/],
     [{ alignDownReason: { active: false, accountCode: '5150' } }, /reason is inactive/],
@@ -43,6 +42,20 @@ test('aligned only when align-down can run; otherwise ALIGNED_MANUAL with the re
     assert.equal(route.mode, 'ALIGNED_MANUAL', JSON.stringify(patch))
     assert.match(route.why ?? '', why)
   }
+})
+
+test('the cron being off is not a reason to adjust in IMS: Sync now still aligns, so the route is ALIGNED_SYNC_NOW', () => {
+  assert.deepEqual(wmsWriteOffRoute({ ...READY, stockSyncScheduled: false }), { mode: 'ALIGNED_SYNC_NOW' })
+  // A missing binding condition wins: Sync now cannot align down either, so an IMS adjustment is safe there.
+  assert.equal(wmsWriteOffRoute({ ...READY, stockSyncScheduled: false, alignDownReason: null }).mode, 'ALIGNED_MANUAL')
+  assert.equal(wmsWriteOffRoute({ ...READY, stockSyncScheduled: false, alignmentConfirmed: false }).mode, 'ALIGNED_MANUAL')
+  const advice = wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_SYNC_NOW' })
+  assert.match(advice, /press Sync now on that binding/)
+  assert.match(advice, /same difference on two runs/)
+  assert.match(advice, /Do not also make a stock adjustment in IMS/)
+  assert.match(advice, /or confirm the warehouse system does not count it/)
+  assert.doesNotMatch(advice, /write it off in IMS with a stock adjustment/)
+  assert.match(wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_MANUAL', why: 'x' }), /pressing Sync now will not either/)
 })
 
 test('notification only, disabled or an inactive binding or connection: IMS_MASTER; nothing known: UNKNOWN', () => {
@@ -61,13 +74,13 @@ test('several bindings: their route when they agree, UNKNOWN when they disagree 
   assert.deepEqual(combineWmsWriteOffRoutes([]), { mode: 'UNKNOWN' })
 })
 
-test('the server facts: a binding of a disabled connector counts as inactive; the cron must be on; thresholds need a number', () => {
+test('the server facts: a binding of a disabled connector counts as inactive; the cron being off gives Sync now; thresholds need a number', () => {
   const row = { connector: 'wms-x', active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), discrepancyThresholds: { absoluteDelta: 5 }, alignDownReason: { active: true, accountCode: '5150' }, connection: { active: true } }
   const ctx = (over: Partial<WriteOffRouteContext> = {}): WriteOffRouteContext => ({ enabledConnectors: ['wms-x'], inventoryAccountMissing: false, stockSyncScheduled: { 'wms-x': true }, ...over })
   assert.equal(routeForBinding(row, ctx()).mode, 'ALIGNED')
   assert.equal(routeForBinding(row, ctx({ enabledConnectors: [] })).mode, 'IMS_MASTER')
   assert.equal(routeForBinding({ ...row, connection: { active: false } }, ctx()).mode, 'IMS_MASTER')
-  assert.deepEqual(routeForBinding(row, ctx({ stockSyncScheduled: {} })), { mode: 'ALIGNED_MANUAL', why: 'its stock sync is not scheduled' }, 'a cron that is off (or not registered) aligns nothing')
+  assert.deepEqual(routeForBinding(row, ctx({ stockSyncScheduled: {} })), { mode: 'ALIGNED_SYNC_NOW' }, 'a cron that is off (or not registered) still aligns from Sync now')
   assert.equal(stockSyncCronSlug('wms-x'), 'wms-x-stock-sync')
   assert.equal(thresholdsConfigured({ absoluteDelta: 5 }), true)
   assert.equal(thresholdsConfigured({ percentDelta: '2.5' }), true)
@@ -87,7 +100,7 @@ test('ALIGNED: the 3PL writes it off, a later sync books it; no IMS adjustment (
 
 test('ALIGNED_MANUAL and IMS_MASTER: a real write-off at the 3PL and an IMS stock adjustment', () => {
   const manual = wmsUnsellableWriteOffAdvice({ mode: 'ALIGNED_MANUAL', why: 'it has no align-down reason' })
-  assert.match(manual, /cannot write the unit off by itself \(it has no align-down reason\)/)
+  assert.match(manual, /cannot write the unit off by itself, and pressing Sync now will not either \(it has no align-down reason\)/)
   assert.match(manual, /write it off in IMS with a stock adjustment/)
   assert.match(manual, /clears the discrepancy/)
   const master = wmsUnsellableWriteOffAdvice({ mode: 'IMS_MASTER' })
@@ -101,7 +114,7 @@ test('UNKNOWN gives both routes; every route says FIFO, "not necessarily", and p
   const unknown = wmsUnsellableWriteOffAdvice({ mode: 'UNKNOWN' })
   assert.match(unknown, /if its stock is aligned/)
   assert.match(unknown, /do not also adjust in IMS/)
-  for (const mode of ['ALIGNED', 'ALIGNED_MANUAL', 'IMS_MASTER', 'UNKNOWN'] as const) {
+  for (const mode of ['ALIGNED', 'ALIGNED_SYNC_NOW', 'ALIGNED_MANUAL', 'IMS_MASTER', 'UNKNOWN'] as const) {
     const advice = wmsUnsellableWriteOffAdvice({ mode })
     assert.match(advice, /FIFO/)
     assert.match(advice, /not necessarily at the returned unit's own layer/)
@@ -110,7 +123,7 @@ test('UNKNOWN gives both routes; every route says FIFO, "not necessarily", and p
 })
 
 test('both refusals carry the route\'s advice after restocking as Sellable', () => {
-  for (const route of [{ mode: 'ALIGNED' }, { mode: 'ALIGNED_MANUAL', why: 'x' }, { mode: 'IMS_MASTER' }, { mode: 'UNKNOWN' }] as const) {
+  for (const route of [{ mode: 'ALIGNED' }, { mode: 'ALIGNED_SYNC_NOW' }, { mode: 'ALIGNED_MANUAL', why: 'x' }, { mode: 'IMS_MASTER' }, { mode: 'UNKNOWN' }] as const) {
     const inbox = wmsUnsellableReturnRefusal(route)
     const refund = wmsUnsellableRefundRefusal(route)
     assert.ok(inbox.includes(wmsUnsellableWriteOffAdvice(route)))
