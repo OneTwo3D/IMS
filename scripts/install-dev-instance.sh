@@ -3,9 +3,8 @@
 # Install a proxied `next dev` IMS instance (systemd unit + OLS vhost + TLS cert)
 # and verify it end to end.
 #
-# Replaces scripts/install-stage-dev-service.sh, which was hardcoded to
-# /root/ims/onetwo3d-ims-isolated (an abandoned tree) and installed a unit that no
-# longer matched the running, hardened one.
+# For a new instance. The stage host's own ims-stage-dev.service is installed by
+# scripts/install-stage-dev-service.sh from deploy/systemd/ims-stage-dev.service.
 #
 #   sudo bash scripts/install-dev-instance.sh \
 #     --name ims-e2e --host ims-e2e.onetwo3d.co.uk --port 3002 \
