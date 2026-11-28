@@ -438,10 +438,14 @@ test('Mintsoft returns inbox: an unsellable unit held at the 3PL is never quaran
   assert.deepEqual((await mintsoft.getMintsoftDashboardData()).writeOffRouteByWarehouseCode, {}, 'switch off: no route work on the dashboard')
   await setSwitch(true)
 
-  // The stock-sync cron is off: align-down never runs, so the IMS adjustment route.
+  // The stock-sync cron is off: the per-binding Sync now still aligns down, so the route is Sync now, never an IMS adjustment
+  // (an adjustment followed by a Sync now would book the unit off twice).
   await db.setting.update({ where: { key: 'cron_mintsoft_stock_sync_enabled' }, data: { value: 'false' } })
-  assert.equal(await refusalNow(), quarantine.wmsUnsellableReturnRefusal({ mode: 'ALIGNED_MANUAL', why: 'its stock sync is not scheduled' }))
-  assert.deepEqual((await mintsoft.getMintsoftDashboardData()).writeOffRouteByWarehouseCode[w.main.code], { mode: 'ALIGNED_MANUAL', why: 'its stock sync is not scheduled' })
+  const syncNowRefusal = await refusalNow()
+  assert.equal(syncNowRefusal, quarantine.wmsUnsellableReturnRefusal({ mode: 'ALIGNED_SYNC_NOW' }))
+  assert.match(syncNowRefusal ?? '', /press Sync now on that binding/)
+  assert.match(syncNowRefusal ?? '', /Do not also make a stock adjustment in IMS/)
+  assert.deepEqual((await mintsoft.getMintsoftDashboardData()).writeOffRouteByWarehouseCode[w.main.code], { mode: 'ALIGNED_SYNC_NOW' })
   await db.setting.update({ where: { key: 'cron_mintsoft_stock_sync_enabled' }, data: { value: 'true' } })
 
   // Nothing aligns: an inactive binding, an inactive connection, notification-only or disabled sync.
