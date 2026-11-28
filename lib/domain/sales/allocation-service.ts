@@ -963,7 +963,7 @@ async function recordStandingAllocationDebitOnCancel(
   orderId: string,
   records: CostLayerSnapshotEntry[],
   /** o3d-04dyj MED-4: the order's invoice is gone (deleted or voided), so no refund will ever reverse this debit. */
-  options: { invoiceGone?: boolean } = {},
+  options: { invoiceGone?: boolean; unwindOwed?: boolean } = {},
 ): Promise<void> {
   if (records.length === 0) return
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(records)
@@ -984,7 +984,16 @@ async function recordStandingAllocationDebitOnCancel(
         + 'Inventory stands against this order and nothing downstream will relieve it: the units will '
         + 'not ship (Group B credits only what dispatches) and they were not refunded. The allocation '
         + 'rows carrying that record are deleted by this cancellation, so it is recorded here instead. '
-        + (options.invoiceGone
+        + (options.invoiceGone && options.unwindOwed
+          // The revenue-deferral unwind is still owed: the nightly unwind re-runs this same reversal for the whole open debit, so
+          // a journal posted by hand now would credit Allocated Inventory twice.
+          ? 'The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
+            + 'revenue was deferred from is gone, but the revenue-deferral unwind for this order is still owed and the nightly unwind '
+            + 'retries this reversal for whatever is still open. '
+            + withLedgerCheck('Post NOTHING by hand until the nightly unwind has run; only if it has run and the order still reports a standing '
+              + 'Allocated Inventory debit, post DR Inventory / CR Allocated Inventory by hand for what is still open (a journal posted by '
+              + 'hand before then would be credited a second time by the unwind).')
+          : options.invoiceGone
           ? withLedgerCheck('The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
             + 'revenue was deferred from is gone, so no refund will reverse this debit. Post DR Inventory / CR Allocated Inventory '
             + 'by hand for what is still open (the recorded debit less any shipment, refund or earlier reversal relief) if the debit is real.')
@@ -2762,7 +2771,7 @@ export async function cancelSalesOrderFulfillmentState(
     // found nothing open because shipments, refunds or earlier reversals had relieved it all, leaves no standing debit (the
     // order's recorded debit less its reversals alone would overstate it and raise a false warning). Invoice-gone wording:
     // no refund is coming for this order, so the advice is the hand-posted reversal, never "refund it".
-    if (reversal === 'not_reversed') await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits, { invoiceGone: true })
+    if (reversal === 'not_reversed') await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits, { invoiceGone: true, unwindOwed: lockedOrder.revenueDeferralUnwoundAmount === null })
   } else {
     await recordStandingAllocationDebitOnCancel(
       tx,

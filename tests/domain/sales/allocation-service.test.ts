@@ -5407,6 +5407,50 @@ test('o3d-0i5y r11: a cancellation whose record cannot say what was posted names
   assert.deepEqual(queuedAccountingSyncs, [])
 })
 
+async function cancelInvoiceGoneOrder(deferral: Record<string, unknown>): Promise<string> {
+  resetAccountingQueue()
+  const base = baseState()
+  const state = baseState({
+    order: {
+      ...base.order,
+      status: 'ALLOCATED',
+      revenueDeferralBasis: 'INVOICE',
+      revenueDeferredDate: new Date('2026-11-01T12:00:00Z'),
+      accountingInvoiceId: null,
+      revenueDeferralUnwindInvoiceId: null,
+      revenueDeferralUnwindOwedAt: new Date('2026-11-20T12:00:00Z'),
+      revenueDeferralUnwoundAmount: null,
+      inventoryAllocatedDate: new Date('2026-11-01T12:00:00Z'),
+      allocationBatchAmount: 40,
+      ...deferral,
+    } as never,
+    stockLevels: [{ productId: 'product-a', warehouseId: 'warehouse-1', quantity: 20, reservedQty: 10 }],
+    allocations: [{
+      id: 'alloc-a', orderId: 'order-1', lineId: 'line-1', productId: 'product-a', warehouseId: 'warehouse-1', qty: 10,
+      costLayerSnapshot: [{ costLayerId: 'layer-1', qty: '10.000000', unitCostBase: '4.000000', postedUnitCostBase: '4.000000' }],
+    }],
+  })
+  await cancelSalesOrderFulfillmentState(createClient(state) as never, { orderId: 'order-1' })
+  const recorded = activityLogWrites.filter((row) => row.action === 'allocation_debit_standing_on_cancel')
+  assert.equal(recorded.length, 1, 'the refused reversal files the standing-debit record')
+  return String(recorded[0].description)
+}
+
+test('invoice-gone cancel, reversal refused, unwind STILL OWED: the record says the nightly unwind retries and to post nothing by hand', async () => {
+  const description = await cancelInvoiceGoneOrder({})
+  assert.match(description, /unwind for this order is still owed and the nightly unwind retries this reversal/)
+  assert.match(description, /Post NOTHING by hand until the nightly unwind has run/)
+  assert.match(description, /credited a second time by the unwind/)
+  assert.doesNotMatch(description, /no refund will reverse this debit\. Post DR Inventory/)
+})
+
+test('invoice-gone cancel, reversal refused, deferral ALREADY unwound: the record keeps the hand-post advice', async () => {
+  const description = await cancelInvoiceGoneOrder({ revenueDeferralUnwoundAmount: '400' })
+  assert.match(description, /no refund will reverse this debit/)
+  assert.match(description, /Post DR Inventory \/ CR Allocated Inventory by hand for what is still open/)
+  assert.doesNotMatch(description, /Post NOTHING by hand/)
+})
+
 test('o3d-0i5y r11: a warehouse move KEEPS a landed-cost correction that lands between the plan and the rewrite', async () => {
   // The fourth caller of the carry-over rule, and the same defect r10 fixed in Group A2 and r11
   // fixed in the manual editor: the plan was drawn from `existingAllocs`, read at the top of the
