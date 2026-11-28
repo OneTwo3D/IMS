@@ -32,7 +32,8 @@ test('controls: an ordinary failure is NOT deferred, and a rate limit still is, 
     assert.equal(isRateLimitError(ordinary), false, ordinary)
   }
   assert.equal(isRateLimitError('Rate limited after retries; retry after 90000ms'), true)
-  assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 120000ms'), 120_000)
+  assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 120000ms'), 15 * 60_000, 'a hint past 90s is the daily limit: floored at 15 minutes')
+  assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 80000ms'), 80_000)
   assert.equal(getRateLimitBackoffMs(2, 'status 429'), 240_000)
 })
 
@@ -42,7 +43,7 @@ test('the processor uses these two functions at all four failure sites and defin
   const sites = (source.match(/if \(isRateLimitError\(errorMessage\)\)/g) ?? []).length
   console.log(`precondition (sites): ${sites} deferral decision sites in sync-processor.ts`)
   assert.equal(sites, 4, 'direct runner (returned and thrown) and outbox runner (returned and thrown)')
-  assert.match(source, /import \{ getRateLimitBackoffMs, isRateLimitError \} from '\.\/deferral'/)
+  assert.match(source, /import \{[^}]*getRateLimitBackoffMs[^}]*isRateLimitError[^}]*\} from '\.\/deferral'/)
   assert.doesNotMatch(source, /function isRateLimitError|function getRateLimitBackoffMs/)
 })
 
