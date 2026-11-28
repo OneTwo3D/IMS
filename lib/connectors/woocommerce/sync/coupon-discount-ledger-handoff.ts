@@ -1125,7 +1125,7 @@ export function classifyWcCouponInvoiceHandoff(input: {
  * reading "posted to quickbooks" is told which ledger the document is in rather than an anonymous one. The step wording (editInvoiceStep, creditNoteStep) is Xero-specific only for 'xero'.
  */
 function systemName(externalSystem: string | null): string {
-  if (externalSystem === null) return 'the accounting system'
+  if (!externalSystem?.trim()) return 'the accounting system'
   if (externalSystem === 'xero') return 'Xero'
   return externalSystem
 }

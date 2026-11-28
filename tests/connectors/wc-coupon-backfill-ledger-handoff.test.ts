@@ -392,7 +392,7 @@ test('a remedy for a system this build does not know gets neutral wording, never
   for (const remedy of [tooLittle.remedy, tooMuch.remedy]) {
     const text = wcCouponRemedySteps({ ...(remedy as object), externalSystem: 'retired-ledger' } as never).join('\n')
     assert.doesNotMatch(text, /Remove & Redo|Add Credit Note|Invoice ▸ Options|re-approve/, 'no Xero-only UI wording for another system')
-    assert.match(text, /retired-ledger|the accounting system/, 'a system this build does not know is named by its raw id (or neutrally), never as Xero')
+    assert.match(text, /retired-ledger/, 'a system this build does not know is named by its raw id, never as Xero')
   }
   // A remedy whose derivation named NO system at all (externalSystem null): neutral wording, never Xero's UI path, and never the string "null".
   for (const remedy of [tooLittle.remedy, tooMuch.remedy]) {

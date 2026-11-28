@@ -476,7 +476,7 @@ test('the survey reads the payload, so the FAILED exemption is decided by the sh
 
   // o3d-f709 / M3: the survey also loads every column `ledgerStanding` reads.
   assert.deepEqual(calls.syncFindMany[0].select, {
-    id: true, payload: true,
+    id: true, connector: true, payload: true,
     status: true, externalTransactionId: true, abandonedBeforeRemoteCall: true, settlementBasis: true,
   })
   assert.equal(result.outcome, 'paid', 'a body the connector would reject before sending blocks nothing')
@@ -1171,4 +1171,27 @@ test('the paid write carries the provenance of paidAt (explicit instant, or null
   const second = mockTx([])
   await markBillPaidSupersedingStaleRegistrations(second.tx as never, { ...PARAMS, paidAt: midnight })
   assert.equal((second.calls.invoiceUpdateMany[0] as { data: { paidAtExplicitInstant?: Date | null } }).data.paidAtExplicitInstant, null)
+})
+
+test('a never-claimed PENDING registration from an UNREGISTERED connector refuses up front as may-have-posted, before the bill is written', async () => {
+  // The retire only stamps the pre-call proof for registered connectors. Planning such a row for
+  // supersession would have the write decline it and the re-read refuse every attempt as "picked up
+  // by the sync worker". It must be judged UNKNOWN by the planner instead.
+  const { tx, calls } = mockTx([{ id: 'log-qb', status: 'PENDING', ...{ connector: 'quickbooks' } } as never])
+
+  const result = await markBillPaidSupersedingStaleRegistrations(tx as never, PARAMS)
+
+  assert.equal(result.outcome, 'refused')
+  assert.equal(result.outcome === 'refused' && result.refusal, 'PAYMENT_MAY_HAVE_POSTED')
+  assert.deepEqual(result.outcome === 'refused' && result.blockingIds, ['log-qb'])
+  assert.equal(calls.invoiceUpdateMany.length, 0, 'the bill must NOT be written as paid')
+  assert.equal(calls.syncUpdateMany.length, 0, 'the row must NOT be cancelled')
+  assert.equal((calls.syncFindMany[0].select as Record<string, unknown>).connector, true, 'the survey reads the connector')
+
+  // Control: the identical row from a registered connector is superseded.
+  const control = mockTx([{ id: 'log-x', status: 'PENDING' }])
+  const ok = await markBillPaidSupersedingStaleRegistrations(control.tx as never, PARAMS)
+  assert.equal(ok.outcome, 'paid')
+  assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'quickbooks' }]).proceed, false)
+  assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'xero' }]).proceed, true)
 })
