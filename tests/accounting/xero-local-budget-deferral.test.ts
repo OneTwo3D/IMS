@@ -54,18 +54,36 @@ test('the tag round-trips, is the only thing recognised, and the delay is the wa
   const text = `anything at all ${describeLocalBudgetRefusal('day', 3_600_000)}`
   assert.deepEqual(parseLocalBudgetRefusal(text), { kind: 'day', waitMs: 3_600_000 })
   assert.equal(isRateLimitError(text), true)
-  assert.equal(localBudgetDeferMs(text), 3_600_000 + LOCAL_BUDGET_DEFER_MARGIN_MS)
-  assert.equal(getRateLimitBackoffMs(4, text), 3_600_000 + LOCAL_BUDGET_DEFER_MARGIN_MS, 'not exponential: the limiter knows when a slot frees')
-  assert.equal(localBudgetDeferMs(describeLocalBudgetRefusal('minute', 1_000)), LOCAL_BUDGET_MIN_DEFER_MS, 'floor: never a hot loop')
+  assert.equal(localBudgetDeferMs(text, () => 0), 3_600_000 + LOCAL_BUDGET_DEFER_MARGIN_MS)
+  const jittered = localBudgetDeferMs(text, () => 0.999) ?? 0
+  assert.ok(jittered > 3_600_000 + LOCAL_BUDGET_DEFER_MARGIN_MS && jittered <= 3_600_000 * 1.1 + LOCAL_BUDGET_DEFER_MARGIN_MS, 'jittered by at most 10%')
+  const backoff = getRateLimitBackoffMs(4, text)
+  assert.ok(backoff >= 3_600_000 && backoff <= 3_960_000 + LOCAL_BUDGET_DEFER_MARGIN_MS, 'not exponential: the limiter knows when a slot frees')
+  assert.equal(localBudgetDeferMs(describeLocalBudgetRefusal('minute', 1_000), () => 0), LOCAL_BUDGET_MIN_DEFER_MS, 'floor: never a hot loop')
   // The old prose alone is NOT what is recognised.
   assert.equal(isRateLimitError('Xero day budget exhausted for this tenant: 950 calls used'), false)
   assert.equal(parseLocalBudgetRefusal('[ims-xero-local-budget kind=week wait=1ms]'), null)
 })
 
+test('a crafted token is clamped, malformed ones are not recognised, and Xero text cannot carry one', async () => {
+  const { LOCAL_BUDGET_MAX_WAIT_MS, neutraliseLocalBudgetToken } = await import('@/lib/connectors/xero/deferral')
+  assert.equal(parseLocalBudgetRefusal('[ims-xero-local-budget kind=day wait=999999999ms]')?.waitMs, LOCAL_BUDGET_MAX_WAIT_MS.day)
+  assert.equal(parseLocalBudgetRefusal('[ims-xero-local-budget kind=minute wait=999999999ms]')?.waitMs, LOCAL_BUDGET_MAX_WAIT_MS.minute)
+  assert.equal(parseLocalBudgetRefusal('[ims-xero-local-budget kind=day wait=100000000000000000000ms]'), null, 'too many digits is not the shape we write')
+  assert.ok(Number.isFinite(new Date(Date.now() + (localBudgetDeferMs('[ims-xero-local-budget kind=day wait=999999999ms]') ?? 0)).getTime()))
+  assert.equal(parseLocalBudgetRefusal(neutraliseLocalBudgetToken(`from Xero ${describeLocalBudgetRefusal('day', 5)}`)), null)
+})
+
+test('Xero\'s daily-shaped 429 carries its Retry-After and is floored at 15 minutes; the exponential counts deferrals', () => {
+  const daily = 'Rate limited; Xero asked for 3600s which exceeds the 90s we are willing to block for. retry after 3600000ms'
+  assert.equal(getRateLimitBackoffMs(0, daily), 3_600_000)
+  assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 120000ms'), 15 * 60_000, 'anything past 90s is daily-shaped: 15 minute floor')
+  assert.deepEqual([0, 1, 2, 3, 4, 9].map((n) => getRateLimitBackoffMs(n, 'status 429') / 60_000), [1, 2, 4, 8, 15, 15])
+})
+
 test('Xero\'s own 429 and ordinary failures are unchanged', () => {
   assert.equal(isRateLimitError('Rate limited after retries; retry after 90000ms'), true)
-  assert.equal(getRateLimitBackoffMs(0, 'Rate limited; retry after 120000ms'), 120_000)
-  assert.equal(getRateLimitBackoffMs(2, 'status 429'), 240_000)
+    assert.equal(getRateLimitBackoffMs(2, 'status 429'), 240_000)
   assert.equal(isRateLimitError('Failed to create invoice'), false)
   assert.equal(localBudgetDeferMs('Rate limited; retry after 120000ms'), null)
 })
@@ -100,7 +118,7 @@ test('day cap: invoice, credit note, bill and payment posts are refused NOT SENT
     assert.equal(refusal?.kind, 'day')
     const delay = getRateLimitBackoffMs(4, message)
     const oldestFallsOutIn = DAY_MS - (filledAt - (filledAt - 949 * 2_000 - 2_000))
-    assert.ok(Math.abs(delay - (oldestFallsOutIn + LOCAL_BUDGET_DEFER_MARGIN_MS)) < 5_000, `${label}: waits until the oldest call leaves the window (${delay} vs ${oldestFallsOutIn})`)
+    assert.ok(delay >= oldestFallsOutIn + LOCAL_BUDGET_DEFER_MARGIN_MS - 5_000 && delay <= oldestFallsOutIn * 1.1 + LOCAL_BUDGET_DEFER_MARGIN_MS + 5_000, `${label}: waits until the oldest call leaves the window (${delay} vs ${oldestFallsOutIn})`)
   }
 
   // Offered again after the window: once the clock passes the computed delay the same post is SENT.
@@ -130,7 +148,7 @@ test('minute cap: a bounded call is refused NOT SENT with the same typed token a
   assert.equal(isRateLimitError(message), true)
   assert.equal(parseLocalBudgetRefusal(message)?.kind, 'minute')
   const delay = getRateLimitBackoffMs(0, message)
-  assert.ok(delay >= 30_000 && delay <= 62_000, `about the next minute, got ${delay}`)
+  assert.ok(delay >= 30_000 && delay <= 70_000, `about the next minute, got ${delay}`)
   assert.match(message, /Not sent; the work is retried from the queue/, 'the bounded refusal keeps its wording')
 })
 

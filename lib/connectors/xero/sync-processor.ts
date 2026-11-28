@@ -9,8 +9,7 @@ import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePosting
 import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { resolveSalesPostContact } from '@/lib/domain/erasure/accounting-contact'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
-import { getRateLimitBackoffMs, isRateLimitError } from './deferral'
-import { localBudgetDeferMs } from './deferral'
+import { getRateLimitBackoffMs, isRateLimitError, localBudgetDeferMs, rateLimitDeferralsOf } from './deferral'
 import { pendingDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
 import { isOutboundWriteHeldError } from '@/lib/security/outbound-write-grant'
@@ -4575,11 +4574,11 @@ async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
           // reopen a row an operator has decided about.
           await releaseClaimForRetry(db, entry.id, activeClaim, {
             errorMessage,
-            nextAttemptAt: new Date(Date.now() + getRateLimitBackoffMs(entry.retryCount, errorMessage)),
+            nextAttemptAt: new Date(Date.now() + getRateLimitBackoffMs(rateLimitDeferralsOf(entry), errorMessage)),
           }, attempt)
         } else {
           await db.$transaction(async (tx) => {
-            await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, held)
+            await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, activeClaim)
           })
         }
         result.failed++
@@ -4602,11 +4601,11 @@ async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
         // o3d-550x: the one fenced release. o3d-e2mz: on the attempt as well as the claim.
         await releaseClaimForRetry(db, entry.id, activeClaim, {
           errorMessage,
-          nextAttemptAt: new Date(Date.now() + getRateLimitBackoffMs(entry.retryCount, errorMessage)),
+          nextAttemptAt: new Date(Date.now() + getRateLimitBackoffMs(rateLimitDeferralsOf(entry), errorMessage)),
         }, attempt)
       } else {
         await db.$transaction(async (tx) => {
-          await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, held)
+          await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, activeClaim)
         })
       }
       result.failed++
@@ -5250,7 +5249,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
       } else {
         const errorMessage = syncResult.error ?? 'Unknown error'
         if (isRateLimitError(errorMessage)) {
-          const retryDelayMs = getRateLimitBackoffMs(entry.retryCount, errorMessage)
+          const retryDelayMs = getRateLimitBackoffMs(rateLimitDeferralsOf(entry), errorMessage)
           await db.$transaction(async (tx) => {
             // o3d-550x: the one fenced release. o3d-e2mz: on the attempt as well as the claim.
             await releaseClaimForRetry(tx, entry.id, activeClaim, {
@@ -5261,7 +5260,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
           })
         } else {
           await db.$transaction(async (tx) => {
-            const { finalFailure } = await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, held)
+            const { finalFailure } = await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, activeClaim)
             if (finalFailure) {
               await markXeroOutboxPermanent(job, errorMessage, tx)
             } else {
@@ -5290,7 +5289,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
       }
       const errorMessage = String(e)
       if (isRateLimitError(errorMessage)) {
-        const retryDelayMs = getRateLimitBackoffMs(entry.retryCount, errorMessage)
+        const retryDelayMs = getRateLimitBackoffMs(rateLimitDeferralsOf(entry), errorMessage)
         await db.$transaction(async (tx) => {
           // o3d-550x: the one fenced release. o3d-e2mz: on the attempt as well as the claim.
           await releaseClaimForRetry(tx, entry.id, activeClaim, {
@@ -5301,7 +5300,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
         })
       } else {
         await db.$transaction(async (tx) => {
-          const { finalFailure } = await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, held)
+          const { finalFailure } = await applyMainSyncFailureRetry(tx, attempt, entry, errorMessage, payload, activeClaim)
           if (finalFailure) {
             await markXeroOutboxPermanent(job, errorMessage, tx)
           } else {

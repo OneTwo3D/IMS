@@ -37,29 +37,59 @@ export function describeLocalBudgetRefusal(kind: LocalBudgetRefusalKind, waitMs:
   return `[${LOCAL_BUDGET_REFUSAL_TAG} kind=${kind} wait=${Math.max(0, Math.round(waitMs))}ms]`
 }
 
+/** The most a token may ask a row to wait: the whole rolling day (plus a minute) for `day`, the minute window (plus a second) for `minute`. */
+export const LOCAL_BUDGET_MAX_WAIT_MS: Record<LocalBudgetRefusalKind, number> = { day: 86_400_000 + 60_000, minute: 61_000 }
+
+/**
+ * Recognised only in the exact shape `describeLocalBudgetRefusal` writes (at most 9 digits), and CLAMPED to what that kind of refusal can
+ * legitimately ask, so a crafted or corrupt value can neither invent a deferral of years nor make a date invalid. Text that came FROM Xero is
+ * neutralised in the transport (`neutraliseLocalBudgetToken`), so Xero's own bodies cannot carry it.
+ */
 export function parseLocalBudgetRefusal(message: string): { kind: LocalBudgetRefusalKind; waitMs: number } | null {
-  const m = message.match(new RegExp(`\\[${LOCAL_BUDGET_REFUSAL_TAG} kind=(day|minute) wait=(\\d+)ms\\]`))
+  const m = message.match(new RegExp(`\\[${LOCAL_BUDGET_REFUSAL_TAG} kind=(day|minute) wait=(\\d{1,9})ms\\]`))
   if (!m) return null
-  return { kind: m[1] as LocalBudgetRefusalKind, waitMs: Number.parseInt(m[2] ?? '0', 10) }
+  const kind = m[1] as LocalBudgetRefusalKind
+  return { kind, waitMs: Math.min(Number.parseInt(m[2] ?? '0', 10), LOCAL_BUDGET_MAX_WAIT_MS[kind]) }
+}
+
+/** Xero-originated text must never carry the token: it is defanged where the transport builds an error from a reply. */
+export function neutraliseLocalBudgetToken(text: string): string {
+  return text.split(`[${LOCAL_BUDGET_REFUSAL_TAG}`).join(`(${LOCAL_BUDGET_REFUSAL_TAG}`)
 }
 
 /** How long a row refused by IMS's own budget waits before it is offered again: until calls fall out of the window. */
-export function localBudgetDeferMs(message: string): number | null {
+export function localBudgetDeferMs(message: string, random: () => number = Math.random): number | null {
   const refusal = parseLocalBudgetRefusal(message)
   if (!refusal) return null
-  return Math.max(LOCAL_BUDGET_MIN_DEFER_MS, refusal.waitMs + LOCAL_BUDGET_DEFER_MARGIN_MS)
+  // Jitter (up to 10% of the wait, at most 5 minutes) so every row refused in the same instant does not wake in the same instant.
+  const jitter = Math.floor(random() * Math.min(refusal.waitMs * 0.1, 300_000))
+  return Math.max(LOCAL_BUDGET_MIN_DEFER_MS, refusal.waitMs + LOCAL_BUDGET_DEFER_MARGIN_MS + jitter)
 }
 
-export function getRateLimitBackoffMs(retryCount: number, message: string): number {
+/** A Retry-After this long is Xero's DAILY limit (the transport refuses to sleep past 90s): the work waits at least a queue-level backoff, never a minute. */
+export const DAILY_SHAPED_RETRY_AFTER_MS = 90_000
+const MAX_HINTED_MS = 25 * 3_600_000
+
+/**
+ * `deferrals` is how many times this row has already been handed back (NOT its retry count: a deferral spends no retry, so the retry count never
+ * moves and a backoff keyed on it would stay at its first step for ever).
+ */
+export function getRateLimitBackoffMs(deferrals: number, message: string): number {
   // A held write waits the hold's own delay, not an exponential one that nothing is escalating.
   if (isOutboundWriteHeldText(message)) return OUTBOUND_HELD_RETRY_DELAY_MS
   // Our own budget knows exactly when a slot frees; an exponential guess would be wrong in both directions.
   const budgetDefer = localBudgetDeferMs(message)
   if (budgetDefer != null) return budgetDefer
-  const hinted = message.match(/retry after (\d+)ms/i)
-  const hintedMs = hinted ? Number.parseInt(hinted[1] ?? '0', 10) : 0
-  const exponential = Math.min(RATE_LIMIT_BACKOFF_BASE_MS * 2 ** retryCount, RATE_LIMIT_BACKOFF_MAX_MS)
-  return Math.max(hintedMs, exponential)
+  const hinted = message.match(/retry after (\d{1,12})ms/i)
+  const hintedMs = Math.min(hinted ? Number.parseInt(hinted[1] ?? '0', 10) : 0, MAX_HINTED_MS)
+  const exponential = Math.min(RATE_LIMIT_BACKOFF_BASE_MS * 2 ** Math.max(0, Math.min(deferrals, 20)), RATE_LIMIT_BACKOFF_MAX_MS)
+  const dailyFloor = hintedMs > DAILY_SHAPED_RETRY_AFTER_MS ? RATE_LIMIT_BACKOFF_MAX_MS : 0
+  return Math.max(hintedMs, exponential, dailyFloor)
+}
+
+/** How many times a row has been handed back without spending a retry: every claim bumps the attempt revision, a spent retry bumps the retry count. */
+export function rateLimitDeferralsOf(entry: { attemptRevision?: number | null; retryCount: number }): number {
+  return Math.max(0, (entry.attemptRevision ?? 0) - entry.retryCount)
 }
 
 export function isRateLimitError(message: string): boolean {

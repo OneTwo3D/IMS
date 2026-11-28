@@ -21,8 +21,10 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 
 const TODAY = new Date().toISOString().slice(0, 10)
 const DRAINS = 7
+const MAX_RETRIES = 5
 const WAIT_MS = 2 * 3_600_000
 let refuse = true
+let customText: string | null = null
 let calls = 0
 
 let loaded: Awaited<ReturnType<typeof load>> | null = null
@@ -31,7 +33,7 @@ async function load() {
   config({ quiet: true })
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
   const { describeLocalBudgetRefusal } = await import('../../lib/connectors/xero/deferral.ts')
-  const refusalText = () => `Xero day budget exhausted for this tenant: 950 calls used. ${describeLocalBudgetRefusal('day', WAIT_MS)}`
+  const refusalText = () => customText ?? `Xero day budget exhausted for this tenant: 950 calls used. ${describeLocalBudgetRefusal('day', WAIT_MS)}`
   const journals = await import('../../lib/connectors/xero/journals.ts')
   mock.module('../../lib/connectors/xero/journals.ts', {
     namedExports: {
@@ -152,3 +154,74 @@ test('FOLLOW-UP failure that carries the budget refusal spends no retry (and is 
   assert.equal(ordinary.finalFailure, true)
   assert.deepEqual(await syncOf(d, row.id).then((r) => [r?.status, r?.retryCount]), ['FAILED', 5])
 })
+
+
+const gateOf = async (d: Deps, id: string, outbox: string) => {
+  const sync = await syncOf(d, id)
+  const job = outbox === 'true' ? await jobOf(d, id) : null
+  return outbox === 'true' ? (job?.nextAttemptAt?.getTime() ?? 0) : (sync?.processingStartedAt?.getTime() ?? 0)
+}
+
+for (const outbox of ['true', 'false']) {
+  test(`XERO'S OWN DAILY-SHAPED 429, outbox runner ${outbox}: never FAILED, no retry spent, waits the hours Xero asked for (not a minute), and the wait is never shorter than 15 minutes`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    const saved = process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+    process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = outbox
+    t.after(async () => { customText = null; if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
+    refuse = true
+    customText = 'Rate limited; Xero asked for 3600s which exceeds the 90s we are willing to block for. This is what the DAILY cap looks like. retry after 3600000ms'
+    const row = await seed(d, `${tag}-d`, 'taxrate')
+    for (let drain = 1; drain <= DRAINS; drain++) {
+      const before = Date.now()
+      await d.processor.processPendingXeroSync()
+      assert.equal((await syncOf(d, row.id))?.retryCount, 0, `drain ${drain}: no retry spent`)
+      assert.equal((await syncOf(d, row.id))?.status, 'PENDING')
+      assert.ok((await gateOf(d, row.id, outbox)) - before >= 3_600_000 - 1000, `drain ${drain}: waits what Xero asked for, not 60 s`)
+      await dueNow(d, row.id)
+    }
+  })
+
+  test(`XERO'S OWN MINUTE-SHAPED 429, outbox runner ${outbox}: the wait doubles with each hand-back (counted in deferrals, not retries) up to the 15 minute cap`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    const saved = process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+    process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = outbox
+    t.after(async () => { customText = null; if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
+    refuse = true
+    customText = 'Rate limited after retries; retry after 1000ms'
+    const row = await seed(d, `${tag}-m`, 'taxrate')
+    const waits: number[] = []
+    for (let drain = 1; drain <= 6; drain++) {
+      const before = Date.now()
+      await d.processor.processPendingXeroSync()
+      assert.equal((await syncOf(d, row.id))?.retryCount, 0)
+      waits.push(Math.round(((await gateOf(d, row.id, outbox)) - before) / 60_000))
+      await dueNow(d, row.id)
+    }
+    assert.deepEqual(waits, [1, 2, 4, 8, 15, 15], 'a rate-limited row does not hammer Xero every minute for ever')
+  })
+
+  test(`ORDINARY FAILURE AFTER THE LEASE, outbox runner ${outbox}: PENDING with retry+1 each time and FAILED after MAX_RETRIES (it used to be left PROCESSING and re-posted for ever)`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    const saved = process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+    process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = outbox
+    t.after(async () => { customText = null; if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
+    refuse = true
+    customText = 'Xero rejected the document: validation error'
+    calls = 0
+    const row = await seed(d, `${tag}-o`, 'taxrate')
+    for (let n = 1; n <= MAX_RETRIES; n++) {
+      await d.processor.processPendingXeroSync()
+      const sync = await syncOf(d, row.id)
+      assert.equal(sync?.retryCount, n, `failure ${n} spends exactly one retry`)
+      assert.equal(sync?.status, n < MAX_RETRIES ? 'PENDING' : 'FAILED', `failure ${n}`)
+      assert.equal(sync?.processingStartedAt, null, 'not left PROCESSING')
+      await d.db.integrationOutbox.updateMany({ where: { connector: 'xero', idempotencyKey: { contains: row.id } }, data: { nextAttemptAt: new Date(Date.now() - 1000) } })
+    }
+    assert.equal(calls, MAX_RETRIES, 'sent exactly MAX_RETRIES times, then stopped')
+    await d.processor.processPendingXeroSync()
+    assert.equal(calls, MAX_RETRIES, 'a FAILED row is not posted again')
+  })
+}

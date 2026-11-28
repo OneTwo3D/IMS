@@ -11,7 +11,7 @@ import { outboundWriteRefusal, OutboundWriteHeldError } from '@/lib/security/out
 import { recordOutboundWriteRefusal } from '@/lib/security/outbound-write-refusal-log'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
 import { persistDayLimitObservation } from './day-limit-observation'
-import { describeLocalBudgetRefusal } from './deferral'
+import { describeLocalBudgetRefusal, neutraliseLocalBudgetToken } from './deferral'
 
 const XERO_BASE_URL = 'https://api.xero.com/api.xro/2.0'
 const XERO_CONNECTOR = 'xero'
@@ -636,7 +636,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
         return markNotSent('rate-budget-refused', {
           ok: false,
           status: 429,
-          text: async () => `Rate limited; Xero's minute budget for this organisation is spent (the next slot is in ${Math.round(budget.waitMs / 1000)}s), and this call does not wait for it because it is made while holding database locks. Not sent; the work is retried from the queue. ${describeLocalBudgetRefusal('minute', budget.waitMs)}`,
+          text: async () => `Rate limited; Xero's minute budget for this organisation is spent (the next slot is in ${Math.round(budget.waitMs / 1000)}s), and this call does not wait for it because it is made while holding database locks. Not sent; the work is retried from the queue.${firstCallAt === null ? ` ${describeLocalBudgetRefusal('minute', budget.waitMs)}` : ''}`,
         } as Response)
       }
       if (budget.reason === 'budget') return outOfBudgetResponse(budget.waitMs, XERO_IN_REQUEST_RETRY_BUDGET_MS - remainingBeforeCall)
@@ -647,7 +647,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
           `Xero day budget exhausted for this tenant: ${XERO_DAY_LIMIT} calls used within the rolling ` +
           `24h window, oldest falls out in ${Math.round(budget.waitMs / 60_000)} min. Not waiting — ` +
           `the work must be deferred. (Xero's real cap is 1,000/org/rolling-24h since 2026-03-02.) ` +
-          describeLocalBudgetRefusal('day', budget.waitMs),
+          (firstCallAt === null ? describeLocalBudgetRefusal('day', budget.waitMs) : ''),
       } as Response)
     }
 
@@ -762,7 +762,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
           lastRateLimitMs > XERO_MAX_RETRY_AFTER_MS
             ? `Rate limited; Xero asked for ${Math.round(lastRateLimitMs / 1000)}s which exceeds the ` +
               `${XERO_MAX_RETRY_AFTER_MS / 1000}s we are willing to block for. This is what the DAILY ` +
-              `cap (1,000 calls/org/rolling-24h) looks like — the work must be deferred, not waited out.`
+              `cap (1,000 calls/org/rolling-24h) looks like — the work must be deferred, not waited out. retry after ${lastRateLimitMs}ms`
             : `Rate limited after retries; retry after ${lastRateLimitMs}ms`,
       } as Response
     }
@@ -955,7 +955,7 @@ async function xeroFetchWithAuth<T = unknown>(
     // the fence report it without sending, and Xero itself answers it after a real send. So the tag
     // is what separates them, never the status (o3d-gvzu).
     return {
-      ok: false, status: 429, error: await res.text().catch(() => 'Rate limited'), tenantId: auth.tenantId, connectionGeneration: auth.connectionGeneration ?? null,
+      ok: false, status: 429, error: xeroNotSentReason(res) ? await res.text().catch(() => 'Rate limited') : neutraliseLocalBudgetToken(await res.text().catch(() => 'Rate limited')), tenantId: auth.tenantId, connectionGeneration: auth.connectionGeneration ?? null,
       notSent: xeroNotSentReason(res),
     }
   }
@@ -991,7 +991,7 @@ async function xeroFetchWithAuth<T = unknown>(
     } catch {
       errorMessage += ': ' + (rawBody.slice(0, 1000) || 'Unknown error (empty response body)')
     }
-    return { ok: false, status: res.status, error: errorMessage, tenantId: auth.tenantId, connectionGeneration: auth.connectionGeneration ?? null }
+    return { ok: false, status: res.status, error: neutraliseLocalBudgetToken(errorMessage), tenantId: auth.tenantId, connectionGeneration: auth.connectionGeneration ?? null }
   }
 
   const data = await res.json() as T
