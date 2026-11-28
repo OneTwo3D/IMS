@@ -405,3 +405,14 @@ export async function findProvenRedeferrals(
   }
   return proven
 }
+
+/**
+ * Appended to the nightly A1 unwind's refusal errors. A CANCELLED order's unwind also reverses the Allocated Inventory debit (Group A2:
+ * DR Allocated Inventory / CR Inventory) the order still holds, so a refused unwind leaves that debit standing as well, and the operator
+ * reading the error needs to know it. Empty for any other status.
+ */
+export function unwindRefusalAllocatedDebitNote(status: string): string {
+  return status === 'CANCELLED'
+    ? '; this order is cancelled, so its Allocated Inventory debit (DR Allocated Inventory / CR Inventory, Group A2) also stays standing until the unwind runs'
+    : ''
+}

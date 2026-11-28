@@ -133,6 +133,37 @@ test('the stranded-Allocated invariant: a CANCELLED INVOICE-basis order with its
   assert.equal(codes({ revenueDeferralBasis: 'PAID' }).length, 0)
 })
 
+test('stranded-Allocated: a still-owed unwind holds the finding back only for the window, and only for an OPEN debit', async () => {
+  const { evaluateAccountingInvariantRows, UNWIND_OWED_SUPPRESSION_DAYS } = await import('@/lib/domain/accounting/invariants')
+  const now = new Date('2026-12-01T12:00:00Z')
+  const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000)
+  const findings = (over: Record<string, unknown>) => evaluateAccountingInvariantRows({
+    salesOrders: [], postedShipments: [], syncLogs: [], unresolvedAllocationBasisRefunds: [], reversalNeverRecordedRefunds: [],
+    strandedInvoiceBasisDeferrals: [{
+      id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
+      unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: daysAgo(1), revenueDeferralUnwindReason: 'INVOICE_DELETED',
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
+    } as never],
+  }, { now }).filter((f) => f.code === 'invoice_basis_allocation_stranded')
+  assert.equal(UNWIND_OWED_SUPPRESSION_DAYS, 3)
+  assert.equal(findings({}).length, 0, 'owed one day: the nightly unwind will reverse it')
+  assert.equal(findings({ revenueDeferralUnwindOwedAt: daysAgo(3) }).length, 0, 'exactly at the window: still quiet')
+  const overdue = findings({ revenueDeferralUnwindOwedAt: daysAgo(4) })
+  assert.equal(overdue.length, 1, 'owed past the window: the unwind is failing, so the debit is reported again')
+  assert.equal(overdue[0].severity, 'warning')
+  assert.match(overdue[0].message, /unwind for this order is still owed/)
+  assert.match(overdue[0].message, /see the nightly unwind error/)
+  assert.match(overdue[0].message, /only once you have confirmed the unwind will not run/)
+  assert.doesNotMatch(overdue[0].message, /Nothing will relieve it|no refund is involved/)
+  assert.match(overdue[0].message, /^BEFORE acting on this/, 'wrapped in the ledger-check guard')
+  // LOW-1: an over-credit (negative open) is never something the unwind reverses: it always reports, however fresh the owed stamp.
+  const overCredit = findings({ allocationReversalAmount: '60' })
+  assert.equal(overCredit.length, 1, 'over-credited while the unwind is owed: still reported')
+  assert.equal(overCredit[0].severity, 'critical')
+  assert.match(overCredit[0].message, /MORE has been credited out of Allocated Inventory/)
+})
+
 test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a not-cancelled or re-invoiced order', async () => {
   const { evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
   const message = (over: Record<string, unknown>) => evaluateAccountingInvariantRows({
@@ -155,9 +186,12 @@ test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a no
   assert.doesNotMatch(reinvoiced, /no invoice left to credit/, 'a re-invoiced order has a live invoice again')
   assert.doesNotMatch(reinvoiced, /no refund is involved/)
   // LOW-D: a re-invoiced order's debit is relieved by a refund or cancel of the new live invoice.
-  assert.match(reinvoiced, /refund or cancel of its new live invoice also relieves it: if one is coming, post nothing by hand/)
+  assert.match(reinvoiced, /refund \(credit note\) of its new live invoice also relieves it: if one is coming, post nothing by hand/)
+  assert.doesNotMatch(reinvoiced, /or cancel/)
   const reinvoicedCancelled = message({ accountingInvoiceId: 'INV-2' })
-  assert.match(reinvoicedCancelled, /refund or cancel of its new live invoice relieves it: if one is coming, post NOTHING by hand/)
+  assert.match(reinvoicedCancelled, /refund \(credit note\) of its new live invoice relieves it: if one is coming, post NOTHING by hand/)
+  assert.doesNotMatch(reinvoicedCancelled, /or cancel/)
+  assert.match(reinvoicedCancelled, /Otherwise post DR Inventory/, 'no capital Post mid-sentence')
   assert.doesNotMatch(reinvoicedCancelled, /Nothing will relieve it/)
 })
 
@@ -229,4 +263,10 @@ test('o3d-04dyj R2-5: the candidate read starts from the unpaid ORDERS touched s
   const where = seen[0].where as Record<string, unknown>
   assert.equal(where.paidAt, null, 'unpaid only')
   assert.ok((where.updatedAt as { gte: Date }).gte instanceof Date, 'bounded by time')
+})
+
+test('the unwind refusal errors name the Allocated Inventory debit of a CANCELLED order only', async () => {
+  const { unwindRefusalAllocatedDebitNote } = await import('@/lib/domain/accounting/invoice-basis-deferral')
+  assert.match(unwindRefusalAllocatedDebitNote('CANCELLED'), /Allocated Inventory debit \(DR Allocated Inventory \/ CR Inventory, Group A2\) also stays standing/)
+  assert.equal(unwindRefusalAllocatedDebitNote('ALLOCATED'), '')
 })

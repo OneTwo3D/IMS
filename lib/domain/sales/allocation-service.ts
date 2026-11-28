@@ -1056,6 +1056,12 @@ async function wholeOrderAllocatedRelief(
  */
 export type OrphanedReversalResult = 'reversed' | 'nothing_open' | 'not_reversed'
 
+/** The refusal records' advice while the revenue-deferral unwind is still owed on an invoice-gone cancelled order. */
+const UNWIND_RETRIES_REVERSAL_NOTE = withLedgerCheck(
+  'The revenue-deferral unwind for this order is still owed and the nightly unwind retries this reversal for whatever is still open, so '
+  + 'post NOTHING by hand until it has run (a journal posted by hand before then would be credited a second time by the unwind).',
+)
+
 /**
  * REVERSE THE PART OF GROUP A2'S DEBIT THIS REWRITE ORPHANED (o3d-0i5y r9).
  *
@@ -1146,9 +1152,18 @@ export async function reverseOrphanedAllocationPosting(
    * will ever reverse the contra) — reverse the whole of A2's debit that is still open, proved and capped exactly as
    * below, whatever the rows still record (a cancel may already have deleted them). `why` is the journal's narration.
    */
-  wholeOpenDebit?: { why: string },
+  wholeOpenDebit?: {
+    why: string
+    /**
+     * The revenue-deferral unwind for this order is still owed, and the nightly unwind re-runs this same whole-open-debit reversal
+     * (the cancel's invoice-gone path). A refusal written NOW must not advise a hand-post: the unwind would credit Allocated
+     * Inventory a second time. The records say so instead.
+     */
+    retriedByUnwind?: boolean
+  },
 ): Promise<OrphanedReversalResult> {
   if (orphaned.length === 0 && !wholeOpenDebit) return 'nothing_open'
+  const retriedByUnwind = wholeOpenDebit?.retriedByUnwind === true
 
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(orphaned)
   if (unevidenced.length > 0) {
@@ -1166,8 +1181,8 @@ export async function reverseOrphanedAllocationPosting(
           + `from order ${orderId} that carry no record of what Group A2 posted for them `
           + `(cost layer(s) ${[...new Set(unevidenced.map((entry) => entry.costLayerId))].join(', ')}). `
           + 'No Allocated Inventory reversal was raised for them — the amount cannot be established '
-          + 'from the allocation pin, which a landed-cost revaluation rewrites. Reverse by hand if '
-          + 'the debit is real.',
+          + 'from the allocation pin, which a landed-cost revaluation rewrites. '
+          + (retriedByUnwind ? UNWIND_RETRIES_REVERSAL_NOTE : 'Reverse by hand if the debit is real.'),
       },
     })
   }
@@ -1215,8 +1230,9 @@ export async function reverseOrphanedAllocationPosting(
           + `${orderId} carrying £${snapshotText} of what Group A2 recorded posting for them, but `
           + `NO Allocated Inventory reversal was raised: the accounting connector this reversal would be `
           + `raised on cannot be established, so there is no way to tell whether it is the ledger A2 debited. `
-          + `Post the DR Inventory / CR Allocated Inventory reversal by hand if the debit is real and in these `
-          + `books.`),
+          + (retriedByUnwind
+            ? UNWIND_RETRIES_REVERSAL_NOTE
+            : `Post the DR Inventory / CR Allocated Inventory reversal by hand if the debit is real and in these books.`)),
       },
     })
     return 'not_reversed'
@@ -1234,7 +1250,8 @@ export async function reverseOrphanedAllocationPosting(
         description:
           `Re-allocation orphaned £${snapshotText} of Group A2 Allocated Inventory on order `
           + `${orderId}, but the allocated-inventory/inventory accounts are not configured, so no `
-          + 'reversal journal could be raised.',
+          + 'reversal journal could be raised.'
+          + (retriedByUnwind ? ` ${UNWIND_RETRIES_REVERSAL_NOTE}` : ''),
       },
     })
     return 'not_reversed'
@@ -1310,8 +1327,10 @@ export async function reverseOrphanedAllocationPosting(
           + `Allocated Inventory reversal was raised: ${proof.reason}. An amount recorded beside the units `
           + `says how many pounds they carried, never that a journal posted them or which ledger it posted `
           + `them to (o3d-o97 r3), and a credit raised on that alone moves money that was never there. `
-          + `Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} £`
-          + `${snapshotText} by hand if the debit is real and in these books.`),
+          + (retriedByUnwind
+            ? UNWIND_RETRIES_REVERSAL_NOTE
+            : `Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} £`
+              + `${snapshotText} by hand if the debit is real and in these books.`)),
       },
     })
     // 'none': Group A2 never staged the order (or debited 0), so no debit stands and nothing was left unreversed.
@@ -1343,8 +1362,10 @@ export async function reverseOrphanedAllocationPosting(
           level: 'ERROR',
           description: withLedgerCheck(
             `Order ${orderRef}: ${wholeOpenDebit.why}, but NO Allocated Inventory reversal was raised: ${relief.reason}, so how much of `
-            + `the £${proof.recordedDebit.toFixed(2)} Group A2 debited is still open cannot be established. Post CR ${settings.allocatedInventoryAccount} / `
-            + `DR ${settings.inventoryAccount} by hand for what is still open.`,
+            + `the £${proof.recordedDebit.toFixed(2)} Group A2 debited is still open cannot be established. `
+            + (retriedByUnwind
+              ? UNWIND_RETRIES_REVERSAL_NOTE
+              : `Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`),
           ),
         },
       })
@@ -1445,7 +1466,7 @@ export async function reverseOrphanedAllocationPosting(
     recordRefusalAsOutstanding: true,
   })
 
-  const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null)
+  const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null, retriedByUnwind)
   if (!wasQueued) return 'not_reversed'
 
   // o3d-0i5y r12 / o3d-xlk7 — AND THE CREDIT IS RECORDED WHERE THE REFUND'S OPEN BALANCE LOOKS.
@@ -1540,6 +1561,8 @@ async function assertAllocationReversalQueued(
    * nothing at all, which is itself worth recording rather than papering over.
    */
   enqueueOutcome: AccountingEnqueueOutcome | null,
+  /** The nightly revenue-deferral unwind retries this reversal (an invoice-gone cancel with the unwind still owed): no hand-post advice. */
+  retriedByUnwind = false,
 ): Promise<boolean> {
   const row = await tx.accountingSyncLog.findFirst({
     where: {
@@ -1575,11 +1598,13 @@ async function assertAllocationReversalQueued(
         + (row ? ` (the row that carries it is ${isShadowedObligation(row) ? 'a SHADOW the producer-side hold kept instead of queuing' : `not live: ${row.status}`})` : '') + '. '
         + `${sumCostLayerSnapshotQty(orphaned).toString()} recorded unit(s) left the order and their `
         + 'Group A2 Allocated Inventory debit has been left standing with nothing downstream to '
-        + 'relieve it. Post DR Inventory / CR Allocated Inventory for this amount by hand. '
+        + 'relieve it. '
+        + (retriedByUnwind ? `${UNWIND_RETRIES_REVERSAL_NOTE} ` : 'Post DR Inventory / CR Allocated Inventory for this amount by hand. ')
         + (enqueueOutcome?.reason === 'refused'
           ? 'The accounting queue REFUSED it: the ledger this reversal was proved against is no longer '
             + 'the active one, or its chart of accounts and the pinned ledger disagree. Switching the '
-            + 'connector selection back does not undo the debit — post the journal by hand.'
+            + 'connector selection back does not undo the debit'
+            + (retriedByUnwind ? '.' : ' — post the journal by hand.')
           : enqueueOutcome?.reason === 'not-configured'
             ? 'The connector does not post this journal type, so nothing will ever queue for it.'
             : enqueueOutcome?.reason === 'shadowed' || (row !== null && isShadowedObligation(row))
@@ -2764,6 +2789,8 @@ export async function cancelSalesOrderFulfillmentState(
     const cancelledUnits = currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot))
     const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, cancelledUnits, {
       why: 'order cancelled after the invoice its revenue was deferred from was deleted or voided; the units will not ship',
+      // The unwind is still owed: it re-runs this whole-open-debit reversal, so a refusal here must not advise a hand-post.
+      retriedByUnwind: lockedOrder.revenueDeferralUnwoundAmount === null,
     })
     // o3d-04dyj R3-3 / MED-4: the reversal REFUSES (no connector, accounts unmapped, a relief that cannot be read, an unproved
     // debit, not queued) rather than throwing, and the allocation rows this cancel deletes next were the only statement of
