@@ -516,7 +516,17 @@ export interface IngestRejection {
  * One explanatory line of a read. `sku` and `quantity` are the structured form of the two notes a consumer must be able to act on without parsing the
  * text: GHOST_ROW_DROPPED (the ghost row's SKU and its quantity cell as written) and BLANK_STOCK_AS_ZERO (the SKU read as 0 on hand).
  */
-export type IngestNote = { line: number; code: string; reason: string; sku?: string; quantity?: string }
+export type IngestNote = {
+  line: number
+  code: string
+  reason: string
+  sku?: string
+  quantity?: string
+  /** GHOST_ROW_DROPPED in a wide file: the row's non-blank warehouse quantity cells as written, `CODE=value` joined by `; ` (empty when none or not a wide file). */
+  cells?: string
+  /** GHOST_ROW_DROPPED: true only when the all-warehouses total AND every warehouse quantity cell is blank or numerically zero. An unreadable cell is not zero. */
+  zero?: boolean
+}
 
 export interface IngestedDataset {
   dataset: DatasetName
@@ -921,6 +931,26 @@ export function ingestDataset(dataset: DatasetName, bytes: Uint8Array, file: str
     const at = totalIndex.get('qty') ?? ghostQtyIndex
     return at !== undefined && at >= 0 ? clean(cells[at]) : '(not read)'
   }
+  // A ghost is zero only when the total AND every warehouse cell say so: a total of 0 over MIL1 +5 / CAMBRIDGE -5 is stock the export shows.
+  const ghostCells = (cells: string[]): { text: string; zero: boolean } => {
+    const parts: string[] = []
+    let zero = true
+    for (const block of blocks) {
+      const at = block.index.get('qty')
+      if (at === undefined) continue
+      const raw = clean(cells[at])
+      if (raw === '') continue
+      parts.push(`${block.code}=${raw}`)
+      const parsed = parseDecimal(raw, 'qty', { maxIntDigits: 12, maxDp: 6 }, { allowNegative: true })
+      if (!(parsed.ok && parsed.value.isZero())) zero = false
+    }
+    return { text: parts.join('; '), zero }
+  }
+  const ghostTotalIsZero = (total: string): boolean => {
+    if (total === '') return true
+    const parsed = parseDecimal(total, 'qty', { maxIntDigits: 12, maxDp: 6 }, { allowNegative: true })
+    return parsed.ok && parsed.value.isZero()
+  }
   if (mapping && decisions && skuAt !== undefined) {
     const sourceKind = (type: string): string => {
       const mapped = Object.entries(mapping.valueMaps.type ?? {}).find(([, canonical]) => canonical === type)
@@ -982,7 +1012,10 @@ export function ingestDataset(dataset: DatasetName, bytes: Uint8Array, file: str
         if (r === typed[0]) continue
         ghostLines.add(r.line)
         rowsSkipped['ghost row dropped'] = (rowsSkipped['ghost row dropped'] ?? 0) + 1
-        notes.push({ line: r.line, code: 'GHOST_ROW_DROPPED', sku: clean(r.cells[skuAt]), quantity: quantityOf(r.cells), reason: `ghost row dropped: SKU ${clean(r.cells[skuAt])} line ${r.line} is typed ${JSON.stringify(ghost)} and quantity ${quantityOf(r.cells)}; the typed row on line ${typed[0].line} (quantity ${quantityOf(typed[0].cells)}) is kept` })
+        const ghostQty = quantityOf(r.cells)
+        const wideCells = ghostCells(r.cells)
+        const cellsNote = wideCells.text === '' ? '' : ` (warehouse cells ${wideCells.text})`
+        notes.push({ line: r.line, code: 'GHOST_ROW_DROPPED', sku: clean(r.cells[skuAt]), quantity: ghostQty, cells: wideCells.text, zero: ghostTotalIsZero(ghostQty) && wideCells.zero, reason: `ghost row dropped: SKU ${clean(r.cells[skuAt])} line ${r.line} is typed ${JSON.stringify(ghost)} and quantity ${ghostQty}${cellsNote}; the typed row on line ${typed[0].line} (quantity ${quantityOf(typed[0].cells)}) is kept` })
       }
     }
   }

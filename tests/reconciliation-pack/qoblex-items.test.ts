@@ -324,7 +324,7 @@ test('R5 no run: a throwing IMS port is INTERNAL_ERROR and nothing escapes', asy
 
 // [mutation: the pack drops the ingest's notes again (the evidence never reaches the item)]
 test('R2 lists, REPORTED NOT JUDGED, every SKU read as 0 on hand (blank total) and every ghost row dropped, from the read evidence', async () => {
-  const evidence = { stock: { rowsSkipped: { 'ghost row dropped': 2 }, ghostRows: [{ sku: 'SKU-9', quantity: '0' }, { sku: 'SKU-9', quantity: '' }], blankAsZero: ['SKU-7', 'SKU-8'] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] }
+  const evidence = { stock: { rowsSkipped: { 'ghost row dropped': 2 }, ghostRows: [{ sku: 'SKU-9', quantity: '0', cells: '', zero: true }, { sku: 'SKU-9', quantity: '', cells: '', zero: true }], blankAsZero: ['SKU-7', 'SKU-8'] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] }
   const port = ims({ snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10' }] })
   const item = await runQoblexItem('R2', { asOf: ASOF, ims: port.port, qoblex: sourceOf({ stock: [lot('SKU-1', 'MIL1', '10')], evidence }) })
   assert.equal(item.outcome, 'pass', JSON.stringify(item.reasons))

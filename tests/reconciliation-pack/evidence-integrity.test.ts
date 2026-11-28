@@ -312,6 +312,20 @@ test('the report reader refuses a JSON document with a __proto__, constructor or
   assert.doesNotThrow(() => parseReport(text))
 })
 
+// [mutation: the reported-not-judged entries (ghost rows, renames) left out of the line count, so a flood of them could push the judged identities out unseen]
+test('reported-not-judged entries (the Qoblex read\'s evidence) count toward the line cap: they are emitted before the equal identities and can push them out, which a pass cannot survive', () => {
+  const reported = Array.from({ length: CAP }, (_, i) => soloV(`R${i}|qoblex-ghost-row`))
+  assert.throws(() => buildReport(input(put(defaultItems('P1'), R1({ bothEqual: [pair('E1')], outOfPopulation: reported }))), 1, null, { maxLinesPerItem: CAP }), ReportInvalid, 'the one equal identity no longer fits')
+  const fits = buildReport(input(put(defaultItems('P1'), R1({ bothEqual: [pair('E1')], outOfPopulation: reported.slice(0, CAP - 1) }))), 1, null, { maxLinesPerItem: CAP })
+  assert.equal(fits.record.items.find((i) => i.id === 'R4')!.counts.outOfPopulation, CAP - 1)
+  const flood = Array.from({ length: CAP + 3 }, (_, i) => soloV(`R${i}|qoblex-ghost-row`))
+  const built = buildReport(input(put(defaultItems('P1'), { id: 'R4', outcome: 'fail', reasons: ['DIFFERENCES'], entries: { onlyIms: [soloI('LOST-IF-CUT')], outOfPopulation: flood } })), 1, null, { maxLinesPerItem: CAP })
+  const r4 = built.record.items.find((i) => i.id === 'R4')!
+  assert.equal(r4.counts.onlyIms, 1, 'the finding is kept')
+  assert.equal(r4.counts.outOfPopulation, CAP - 1, 'the reported entries stop at the cap')
+  assert.ok(r4.reasons.includes('CAP_EXCEEDED'))
+})
+
 test('the cap cuts equal identities, never a finding; a cut item cannot pass', () => {
   const equal = Array.from({ length: CAP + 5 }, (_, i) => pair(`E${i}`))
   const built = buildReport(input(put(defaultItems('P1'), { id: 'R4', outcome: 'fail', reasons: ['DIFFERENCES'], entries: { bothEqual: equal, onlyIms: [soloI('LOST-IF-CUT')] } })), 1, null, { maxLinesPerItem: CAP })

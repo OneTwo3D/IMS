@@ -28,7 +28,7 @@
 import { compareItem, outcomeOfComparison, type CompareEntry, type CompareResult, type SideRow } from '@/lib/reconciliation-pack/compare'
 import { R14_SYSTEMS, R14_SYSTEM_SOURCES, R14_WMS_SYSTEM, type PackReasonCode, type PackSourceCode, type R14System } from '@/lib/reconciliation-pack/constants'
 import { canonicalKey, keyToken, type KeyPart } from '@/lib/reconciliation-pack/identity'
-import { coverageEvidenceEntries } from '@/lib/reconciliation-pack/qoblex-evidence'
+import { coverageEvidenceEntries, renameBindingEntries } from '@/lib/reconciliation-pack/qoblex-evidence'
 import type { ImsRead, ImsReadOptions, ProductRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { QoblexSource } from '@/lib/reconciliation-pack/qoblex-source'
 import type { ItemInput } from '@/lib/reconciliation-pack/report'
@@ -152,7 +152,7 @@ async function runR14(context: CoverageContext): Promise<ItemInput> {
     unkeyed.push({ key: token, ims: null, vendor: null, delta: null, imsCurrency: null, vendorCurrency: null, imsPresent: false, vendorPresent: true })
   }
   // What the Qoblex read skipped, dropped or renamed (reported, never judged).
-  const reported = coverageEvidenceEntries(qoblex.value.evidence)
+  const reported = [...coverageEvidenceEntries(qoblex.value.evidence), ...renameBindingEntries(qoblex.value.evidence, new Set(imsProducts.map((p) => p.sku)))]
   for (const entry of reported) {
     if (used.has(entry.key)) return inconclusive(sources, 'DUPLICATE_KEY')
     used.add(entry.key)
