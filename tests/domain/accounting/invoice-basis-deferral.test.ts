@@ -127,6 +127,8 @@ test('the stranded-Allocated invariant: a CANCELLED INVOICE-basis order with its
   assert.equal(codes({ status: 'ALLOCATED' }).length, 1, 'not cancelled but unwound: reported, with the relief-aware figure')
   assert.equal(codes({ status: 'SHIPPED', shipments: [], allocationShipmentRelief: [{ allocatedReliefAmount: '40' }] }).length, 0, 'every unit shipped: nothing open')
   assert.equal(codes({ status: 'ALLOCATED', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: new Date() }).length, 0, 'owed but not yet unwound: the batch will reverse it with the unwind or the order still ships')
+  assert.equal(codes({ status: 'CANCELLED', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: new Date() }).length, 0, 'CANCELLED, unwind still owed: the nightly unwind reverses the debit, a finding would invite a double credit')
+  assert.equal(codes({ status: 'CANCELLED', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date() }).length, 1, 'once unwound and the debit still stands, it is reported')
   assert.equal(codes({ accountingInvoiceId: 'INV-1', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: null }).length, 0, 'invoice still standing: the refund owns it')
   assert.equal(codes({ revenueDeferralBasis: 'PAID' }).length, 0)
 })
@@ -152,6 +154,11 @@ test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a no
   const reinvoiced = message({ status: 'ALLOCATED', accountingInvoiceId: 'INV-2' })
   assert.doesNotMatch(reinvoiced, /no invoice left to credit/, 'a re-invoiced order has a live invoice again')
   assert.doesNotMatch(reinvoiced, /no refund is involved/)
+  // LOW-D: a re-invoiced order's debit is relieved by a refund or cancel of the new live invoice.
+  assert.match(reinvoiced, /refund or cancel of its new live invoice also relieves it: if one is coming, post nothing by hand/)
+  const reinvoicedCancelled = message({ accountingInvoiceId: 'INV-2' })
+  assert.match(reinvoicedCancelled, /refund or cancel of its new live invoice relieves it: if one is coming, post NOTHING by hand/)
+  assert.doesNotMatch(reinvoicedCancelled, /Nothing will relieve it/)
 })
 
 test('o3d-04dyj: the open deferral can be reckoned as if never unwound (what a re-deferral restores)', () => {
