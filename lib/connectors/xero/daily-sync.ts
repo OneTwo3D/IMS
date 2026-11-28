@@ -3068,7 +3068,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // Fully shipped: nothing is left to defer, and the unwound state is the right permanent one (the revenue is in
             // Sales from the new invoice). Partly shipped: the unshipped share stays in Sales and is reported, never guessed.
             if (!isFullyShippedTerminalStatus(order.status)) {
-              result.errors.push(`Group A1 re-deferral: order ${label}: a shipment was journaled while its deferral was unwound, so the unwound £${unwound.toFixed(2)} is not put back into Unearned Revenue (it would strand the shipped share); the unshipped part of the new invoice stays in Sales. Post DR Sales / CR Unearned Revenue by hand for the unshipped value if it is wanted deferred`)
+              result.errors.push(withLedgerCheck(`Group A1 re-deferral: order ${label}: a shipment was journaled while its deferral was unwound, so the unwound £${unwound.toFixed(2)} is not put back into Unearned Revenue (it would strand the shipped share); the unshipped part of the new invoice stays in Sales. Post DR Sales / CR Unearned Revenue by hand for the unshipped value if it is wanted deferred`))
             }
             continue
           }

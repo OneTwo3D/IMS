@@ -499,7 +499,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/connectors/xero/daily-sync.ts',
-    figures: ['shippedRevenue', 'shippedRevenueOf', 'proportionalRevenue', 'revenue', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenueDeferred', 'groupRevenue', 'groupRevenueRaw', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralEventAt', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindRef', 'revenueDeferralUnwoundAmount', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindInvoiceId'],
+    figures: ['shippedRevenue', 'shippedRevenueOf', 'proportionalRevenue', 'revenue', 'revenueDeferredBatchRef', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenueDeferred', 'groupRevenue', 'groupRevenueRaw', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralEventAt', 'revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindRef', 'revenueDeferralUnwoundAmount', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwoundAt'],
     treatment: 'not-refund-sensitive',
     reason:
       'Revenue deferral/recognition journal amounts. Ledger postings (per event date).',
@@ -520,7 +520,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/invoice-basis-deferral.ts',
-    figures: ['revenueDeferralBasis', 'revenueDeferralEventAt', 'revenueDeferredDate', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled_at', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwindReason', 'revenueDeferralUnwoundAmount', 'revenueRecognizedAmount', 'unearnedRevenueAmount', 'revenueDeferralUnwindInvoiceId'],
+    figures: ['revenueDeferralBasis', 'revenueDeferralEventAt', 'revenueDeferredDate', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled_at', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueRecognizedAmount', 'unearnedRevenueAmount', 'accounting_revenue_deferral_basis', 'accounting_revenue_deferral_unwind_invoice_id', 'accounting_revenue_deferral_unwind_owed_at', 'accounting_revenue_deferral_unwind_reason', 'accounting_revenue_deferral_unwound_amount', 'accounting_revenue_deferred_date'],
     treatment: 'not-refund-sensitive',
     reason:
       'unpaid-invoice deferral: decides WHETHER and FROM WHICH DAY Group A1 defers an unpaid order (the switch, its switch-on instant, the invoice proof and the anchor day). It also reckons the deferral still OPEN in Unearned Revenue (stored deferral less shipment recognition, each refund\u2019s recorded reversal and any unwind) to unwind it when the invoice is deleted or voided; that is a ledger posting amount that already nets refunds by their recorded reversal, never a report figure.',
