@@ -83,7 +83,7 @@ test('PRECONDITION: the real tree is green, and the census reached every part of
   // 14: the comment writers are gone (the sweep's note and the refund note: IMS raises operator tasks instead), so the sweep has 9 and the rest are unchanged; the parent-SKU deleter (o3d-zvec.20) is the fourteenth; the merge hold (holdOrder, a GET MarkAwaitingConfirmation, behind its producer-seam clearance) is the fifteenth.
   assert.equal(report.counts.writeCalls, 16, 'the sweep (9), the merge hold, the product, bundle, content and parent-SKU delete writers, the supplier creator and the two ASN buttons')
   assert.equal(report.counts.writeCallsWithClearance, report.counts.writeCalls)
-  assert.equal(report.counts.transportSites, 4, 'sendMintsoftRequest, the two login helpers and the first-load archive command (MINT_OPERATOR_TRANSPORT)')
+  assert.equal(report.counts.transportSites, 5, 'sendMintsoftRequest, the two login helpers, the first-load archive command (MINT_OPERATOR_TRANSPORT) and the guarded read (MINT_READ_TRANSPORT, called through an alias)')
   assert.equal(report.counts.clearanceCasts, 1)
   assert.equal(report.counts.mintCalls, 2, 'one in the generic seam (an unregistered connector) and one in the destination seam')
   assert.equal(report.counts.mapOperationsGoverned, report.counts.mapOperations)
@@ -282,4 +282,23 @@ test('MUTATION MINT-3 (a Mintsoft connectorFetch with no hop gate and no redirec
   assert.equal(transport.filter((s) => s.gated === false).length, 0)
   const stripped = scanMintsoftTransportSource(realText('lib/connectors/mintsoft/api/auth.ts').replace('    refuseRedirects: mintsoftProducerHoldEnforced(),', ''), 'lib/connectors/mintsoft/api/auth.ts')
   assert.ok(stripped.some((s) => s.gated === false), 'removing the login refusal is seen')
+})
+
+test('MUTATION MINT-3 (a Mintsoft transport call made through an alias of connectorFetch): seen, and red unless declared', () => {
+  const aliased = "import { connectorFetch } from '@/lib/security/connector-fetch'\nexport async function sneakyRead(u: URL, deps: { fetchImpl?: typeof fetch }) {\n  const send = deps.fetchImpl ?? connectorFetch\n  return send(u, { method: 'GET' }, { connectorName: 'Mintsoft', refuseRedirects: true })\n}\n"
+  const sites = scanMintsoftTransportSource(aliased, 'lib/aliased.ts')
+  assert.deepEqual(sites.map((s) => [s.decl, s.callee, s.method, s.gated]), [['sneakyRead', 'send', 'GET', true]])
+  const hit = red(mintCensusFindings(input({ transport: [...transport, ...sites] })), 'MINT-3', 'lib/aliased.ts')
+  assert.equal(hit.length, 1)
+  assert.match(hit[0]!, /\(sneakyRead\) calls send on Mintsoft/)
+  // a callee of any other name, and a member call, are seen the same way
+  assert.equal(scanMintsoftTransportSource("export const f = (c: any, u: URL) => c.transport(u, {}, { connectorName: 'Mintsoft', hopGate: g })\n", 'lib/m.ts').length, 1)
+  // the real aliased read is declared and counted
+  const real = transport.filter((s) => s.file === 'lib/connectors/mintsoft/reconciliation-read.ts' && s.decl === 'mintsoftGuardedGet')
+  assert.deepEqual(real.map((s) => [s.callee, s.method, s.gated]), [['send', 'GET', true]])
+  assert.equal(red(mintCensusFindings(input()), 'MINT-3', 'mintsoftGuardedGet').length, 0)
+  // a declared read helper that stops calling Mintsoft, or that stops being a GET, is red
+  assert.equal(red(mintCensusFindings(input({ transport: transport.filter((s) => s.decl !== 'mintsoftGuardedGet') })), 'MINT-3', 'MINT_READ_TRANSPORT').length, 1)
+  const post = real.map((s) => ({ ...s, method: 'POST' }))
+  assert.equal(red(mintCensusFindings(input({ transport: [...transport.filter((s) => s.decl !== 'mintsoftGuardedGet'), ...post] })), 'MINT-3', 'declared a read-only').length, 1)
 })
