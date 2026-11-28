@@ -13,9 +13,9 @@
  *           answer. Each call of the seam must be assigned, and the answer's `proceed` / `held` (or the re-arm's refusal) must be
  *           read in the same function afterwards.
  *   MINT-3  EVERY MINTSOFT TRANSPORT CALL IS BEHIND THE BARRIER. By syntax tree over app/, lib/, scripts/ and components/: every
- *           `connectorFetch` / `fetch` call whose options name `connectorName: 'Mintsoft'` must sit in the one function that
+ *           call (whatever its callee is named, so an alias such as `const send = deps.fetchImpl ?? connectorFetch` is seen) whose options literal names `connectorName: 'Mintsoft'` must sit in the one function that
  *           `mintsoftRequest` reaches AFTER its barrier (sendMintsoftRequest, referenced nowhere else), or in one of the two
- *           declared login helpers. A new raw call in a new file is red with its file:line, whatever its HTTP method: Mintsoft
+ *           declared login helpers, the operator transport, or the declared guarded read (MINT_READ_TRANSPORT). A new raw call in a new file is red with its file:line, whatever its HTTP method: Mintsoft
  *           mutates through GET, so a method is no evidence of a read.
  *   MINT-4  EVERY MINTSOFT OWNERSHIP-MAP OPERATION IS GOVERNED. Each row of the map for destination mintsoft is covered by a
  *           'seam' declaration, a MINT-1 function that lists the operation, or an explicit entry in
@@ -184,6 +184,10 @@ export const MINT_LOGIN_TRANSPORT: Readonly<Record<string, string>> = {
   'lib/connectors/mintsoft/api/auth.ts::requestMintsoftAuthSession': 'POST /api/Auth mints a key: not a business write; it is refused before sending while the producer hold is enforced and not live (assertMintsoftKeyMintingAllowed), and the outbound-write hold\'s login grant governs it (ownership-map row auth.login).',
   'lib/connectors/mintsoft/api/auth.ts::testMintsoftFixedApiKey': 'A literal GET /api/Warehouse that only tests a key: a read.',
 }
+/** Guarded GET-only readers outside the barrier (the reconciliation pack and lifecycle review reader). MINT-3 requires a hop gate (or redirect refusal) and the method GET. */
+export const MINT_READ_TRANSPORT: Readonly<Record<string, string>> = {
+  'lib/connectors/mintsoft/reconciliation-read.ts::mintsoftGuardedGet': 'The one guarded GET behind the reconciliation pack port and the first-load lifecycle review reader: GET only, the fixed key, redirects refused, an exact-path hop gate (mintsoftReadHopRefusal) over the read paths. The transport is called through the alias `send` (deps.fetchImpl ?? connectorFetch).',
+}
 /**
  * Operator-run transports outside the barrier: a one-off operator command whose credentials come from an operator file, not the IMS settings that
  * mintsoftRequest reads. MINT-3 requires a hop gate on the call and a stale entry is red; that the gate composes the producer hold (targetHoldRefusal, on the target's environment) with
@@ -339,15 +343,16 @@ function isEnforcementPredicateCall(expr: ts.Expression): boolean {
   return ts.isCallExpression(e) && calleeName(e) === 'mintsoftProducerHoldEnforced'
 }
 
-/** Every \`connectorFetch(…)` / `fetch(…)` call whose options name `connectorName: 'Mintsoft'` in this file. */
+/** Every call, whatever its callee is named (`connectorFetch`, `fetch`, or an alias of either), whose third argument is an options literal naming `connectorName: 'Mintsoft'`, in this file. */
 export function scanMintsoftTransportSource(text: string, file: string): MintTransportSite[] {
   if (!text.includes('Mintsoft')) return []
   const sf = parse(file, text)
   const sites: MintTransportSite[] = []
   const visit = (n: ts.Node) => {
     if (ts.isCallExpression(n)) {
-      const name = calleeName(n)
-      if (name === 'connectorFetch' || name === 'fetch') {
+      // Any callee: the options literal is the evidence, not the name, so an alias (`const send = deps.fetchImpl ?? connectorFetch`) is seen too.
+      const name = calleeName(n) ?? '(computed callee)'
+      {
         const [, initArg, optionsArg] = n.arguments
         let aimed = false
         let gated = false
@@ -554,6 +559,7 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
   const sendSeen = new Set<string>()
   const loginSeen = new Set<string>()
   const operatorSeen = new Set<string>()
+  const readSeen = new Set<string>()
   for (const site of input.transport) {
     const key = `${site.file}::${site.decl}`
     if (site.gated === false) {
@@ -571,6 +577,13 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
       } else counts.transportSitesBehindBarrier++
       continue
     }
+    if (Object.prototype.hasOwnProperty.call(MINT_READ_TRANSPORT, key)) {
+      readSeen.add(key)
+      if (site.method !== 'GET') failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared a read-only guarded GET but calls ${site.callee} with method ${site.method}.`)
+      else if (site.gated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared a guarded read but passes no hop gate.`)
+      else counts.transportSitesBehindBarrier++
+      continue
+    }
     if (Object.prototype.hasOwnProperty.call(MINT_OPERATOR_TRANSPORT, key)) {
       operatorSeen.add(key)
       if (site.gated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared an operator transport but passes no hop gate.`)
@@ -583,6 +596,9 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
   if (!sendSeen.has(`${MINT_BARRIER_FILE}::${MINT_BARRIER_SEND}`)) failures.push(`MINT-3 the transport call in ${MINT_BARRIER_FILE}::${MINT_BARRIER_SEND} was not found, so the barrier guards nothing. The row is stale.`)
   for (const key of Object.keys(MINT_LOGIN_TRANSPORT)) {
     if (!loginSeen.has(key)) failures.push(`MINT-3 the login helper ${key} matches no Mintsoft transport call. Delete its entry from MINT_LOGIN_TRANSPORT.`)
+  }
+  for (const key of Object.keys(MINT_READ_TRANSPORT)) {
+    if (!readSeen.has(key)) failures.push(`MINT-3 the guarded read ${key} matches no Mintsoft transport call. Delete its entry from MINT_READ_TRANSPORT.`)
   }
   for (const key of Object.keys(MINT_OPERATOR_TRANSPORT)) {
     if (!operatorSeen.has(key)) failures.push(`MINT-3 the operator transport ${key} matches no Mintsoft transport call. Delete its entry from MINT_OPERATOR_TRANSPORT.`)
