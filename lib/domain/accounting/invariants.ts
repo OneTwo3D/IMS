@@ -252,6 +252,8 @@ export type StrandedInvoiceBasisDeferralRow = OpenDeferralInputs & {
   revenueDeferralUnwindOwedAt: Date | string | null
   revenueDeferralUnwindReason: string | null
   revenueDeferralBasis: string | null
+  /** Set by the operator's no-refund close: the order's unshipped units are gone for good. */
+  noRefundClosedAt?: Date | string | null
   inventoryAllocatedDate?: Date | string | null
   allocationBatchAmount?: DecimalLike | null
   allocationReversalAmount?: DecimalLike | null
@@ -1171,9 +1173,13 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       if (Math.abs(openAllocated) > 0.01 && !quietWhileOwed) {
         const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
         const cancelled = order.status === 'CANCELLED'
-        // A COMPLETED order (closed without a refund, or finished) ships nothing more, so, like a cancelled one, nothing will relieve what is open.
-        const neverShips = cancelled || order.status === 'COMPLETED'
-        const state = cancelled ? 'is cancelled' : order.status === 'COMPLETED' ? 'is COMPLETED (closed; no further shipment will relieve it) with its deferral unwound' : `is ${order.status} (not cancelled) with its deferral unwound`
+        // Only a cancelled order or one the operator closed without a refund (`noRefundClosedAt`) is KNOWN never to ship what is open: an ordinary
+        // COMPLETED order is not, and neither is an order with a dispatched shipment the daily batch has not journaled yet (journaling relieves part of the
+        // debit itself, so a hand-posted reversal would credit it twice).
+        const closedNoRefund = order.noRefundClosedAt != null
+        const unjournaledDispatch = (order.shipments ?? []).some((shipment) => (shipment as { status?: string }).status === 'SHIPPED' && !shipment.shipmentJournalDate)
+        const neverShips = (cancelled || closedNoRefund) && !unjournaledDispatch
+        const state = cancelled ? 'is cancelled' : closedNoRefund ? 'was closed without a refund (its unshipped units will never ship) and its deferral is unwound' : `is ${order.status} (not cancelled) with its deferral unwound`
         // o3d-04dyj MED-5: a hand-posted reversal is only right when the units will NEVER ship. An order that is not cancelled may
         // still ship its remainder (Group B then relieves the debit itself, and a hand-posted reversal would credit it twice);
         // an order re-invoiced after the unwind has a live invoice again, so "no invoice" and "no refund" are not true of it.
@@ -1186,6 +1192,8 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
             ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${unwindStillOwed
               // The unwind has been owed past the window: it reverses this debit itself, so a hand-post is only right once it is known not to run.
               ? `The revenue-deferral unwind for this order is still owed (since ${owedSince!.toISOString().slice(0, 10)}); see the nightly unwind error for why it has not run. The unwind reverses this debit itself, so post DR Inventory / CR Allocated Inventory by hand for that figure only once you have confirmed the unwind will not run, and only if the debit is real`
+              : unjournaledDispatch
+              ? 'A dispatched shipment of this order has not been journaled yet and journaling it relieves part of this debit itself: post NOTHING by hand until the daily batch has journaled it and this order still reports'
               : neverShips
               ? `${reinvoiced ? 'A refund (credit note) of its new live invoice relieves it: if one is coming, post NOTHING by hand (a hand-posted reversal would credit it twice). Otherwise post' : 'Nothing will relieve it. Post'} DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`
               : `If its unshipped units will still ship, this is expected and clears as they ship: do NOT post anything (a hand-posted reversal would credit it twice). ${reinvoiced ? 'A refund (credit note) of its new live invoice also relieves it: if one is coming, post nothing by hand. ' : ''}Only if the units will never ship, post DR Inventory / CR Allocated Inventory by hand for that figure if the debit is real`}${reinvoiced || unwindStillOwed ? '' : '; no refund is involved, as there is no invoice left to credit'}.`
@@ -1301,10 +1309,11 @@ export async function collectAccountingInvariantRows(
       revenueDeferralUnwoundAmount: true,
       revenueDeferralUnwindOwedAt: true,
       revenueDeferralUnwindReason: true,
+      noRefundClosedAt: true,
       inventoryAllocatedDate: true,
       allocationBatchAmount: true,
       allocationReversalAmount: true,
-      shipments: { select: { shipmentJournalDate: true, revenueRecognizedAmount: true, allocatedReliefAmount: true } },
+      shipments: { select: { status: true, shipmentJournalDate: true, revenueRecognizedAmount: true, allocatedReliefAmount: true } },
       refunds: { where: { deletedAt: null }, select: { id: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true, allocatedReliefAmount: true } },
     },
   }).then((orders) => (orders as unknown as Array<StrandedInvoiceBasisDeferralRow & { shipments: Array<{ allocatedReliefAmount: DecimalLike | null }>; refunds: Array<{ allocatedReliefAmount: DecimalLike | null }> }>)

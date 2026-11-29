@@ -2435,6 +2435,10 @@ model SalesOrder {
   // Terminal marker: set when the daily batch decided NOT to re-defer this unwound order (a refund was made, or a shipment journaled
   // fully, while it was unwound), so it stops being a re-deferral candidate. Never cleared; the unwound record stays as it is.
   revenueRedeferralWithheldAt DateTime? @map("accounting_revenue_redeferral_withheld_at")
+  // Set by the operator's no-refund close of a partly shipped order whose invoice is gone (status COMPLETED, unshipped reservation released,
+  // open Allocated debit reversed). Durable: it survives COMPLETED -> DELIVERED, is the idempotency marker of the close, tells the nightly unwind to
+  // reverse the open Allocated debit (only a CANCELLED order or a marked one never ships its debit), and keeps the order out of the re-deferral.
+  noRefundClosedAt DateTime? @map("accounting_no_refund_closed_at")
   inventoryAllocatedDate DateTime?              @map("accounting_inventory_allocated_date") // Set by Group A2 — inventory reclassified to Allocated
   allocationBatchAmount  Decimal?  @db.Decimal(18, 4) @map("accounting_allocation_batch_amount") // Cost value reclassified
   // o3d-0qoo: the EXACT AccountingSyncLog.referenceId of the batch this row was staged into,

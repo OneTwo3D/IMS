@@ -1032,12 +1032,15 @@ async function wholeOrderAllocatedRelief(
   orderId: string,
 ): Promise<{ ok: true; total: Prisma.Decimal } | { ok: false; reason: string }> {
   const [shipments, refunds] = await Promise.all([
-    tx.shipment.findMany({ where: { orderId, shipmentJournalDate: { not: null } }, select: { id: true, allocatedReliefAmount: true } }),
+    tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
     // soft-delete exception (ledger cascade): a deleted refund's relief journal is still in the ledger.
     tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } }),
   ])
   let total = toDecimal(0)
   for (const shipment of shipments) {
+    // A dispatched shipment the daily batch has not journaled yet WILL relieve Allocated Inventory when it is journaled (Group B credits it without a cap),
+    // so reversing the whole open debit now would credit the same units twice. Refused (retry once it is journaled).
+    if (shipment.shipmentJournalDate == null) return { ok: false, reason: `dispatched shipment ${shipment.id} has not been journaled yet, and journaling it will relieve Allocated Inventory itself` }
     if (shipment.allocatedReliefAmount == null) return { ok: false, reason: `journaled shipment ${shipment.id} records no Allocated Inventory relief` }
     total = addMoney(total, shipment.allocatedReliefAmount)
   }
@@ -2446,12 +2449,12 @@ const POST_DISPATCH_ORDER_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'C
 export async function trimUnshippedAllocationsForRefundTx(
   tx: Prisma.TransactionClient,
   params: { orderId: string; noDemand: boolean; userId: string | null; cause?: string },
-): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[] }> {
+): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }> }> {
   const rows = await tx.orderAllocation.findMany({
     where: { orderId: params.orderId },
     select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true },
   })
-  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [] }
+  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [] }
 
   const lines = await tx.salesOrderLine.findMany({
     where: { orderId: params.orderId },
@@ -2484,7 +2487,7 @@ export async function trimUnshippedAllocationsForRefundTx(
     refundedByLine,
     noDemand: params.noDemand,
   })
-  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [] }
+  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [] }
 
   await lockStockLevels(tx, [...new Set(steps.map((step) => step.productId))], [...new Set(steps.map((step) => step.warehouseId))])
   for (const step of steps) {
@@ -2508,6 +2511,7 @@ export async function trimUnshippedAllocationsForRefundTx(
     trimmed: steps.length,
     syncProductIds: [...new Set(steps.map((step) => step.productId))],
     retiredPendingShipments: reconciliation.retired,
+    steps: steps.map((step) => ({ lineId: step.lineId, productId: step.productId, warehouseId: step.warehouseId, qty: toDecimal(step.qty) })),
   }
 }
 
@@ -2879,10 +2883,12 @@ export async function cancelSalesOrderFulfillmentState(
 
 /** The columns {@link isInvoiceGoneDeferral} and {@link assessNoRefundClose} read, selected together. */
 export const NO_REFUND_CLOSE_ORDER_SELECT = {
-  status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true,
+  status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
+  wmsOrderPush: { select: { state: true, externalOrderId: true } },
   accountingInvoiceId: true, revenueDeferralBasis: true, revenueDeferredDate: true,
   revenueDeferralUnwindOwedAt: true, revenueDeferralUnwoundAmount: true, revenueDeferralUnwindInvoiceId: true,
   shipments: { select: { status: true, shipmentJournalDate: true } },
+  lines: { select: { id: true, qty: true } },
 } as const satisfies Prisma.SalesOrderSelect
 
 /** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT}. */
@@ -2891,6 +2897,7 @@ export function noRefundCloseFacts(order: {
   accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
   revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
+  wmsOrderPush: { state: string; externalOrderId: string | null } | null
 }): NoRefundCloseFacts {
   return {
     status: order.status,
@@ -2898,6 +2905,7 @@ export function noRefundCloseFacts(order: {
     refundStatus: order.refundStatus,
     invoiceGone: isInvoiceGoneDeferral(order),
     shipments: order.shipments,
+    wmsLink: order.wmsOrderPush,
   }
 }
 
@@ -2933,7 +2941,8 @@ export type CloseWithoutRefundResult =
  *
  * It creates NO refund and NO credit note, and the status write is a direct one: COMPLETED has no edge from ALLOCATED /
  * PICKING / PACKING in the state machine, so this is the only door, and it is guarded by the predicate above.
- * Idempotent: a repeat on an order this already closed (recognised by its activity row) answers `already_closed`.
+ * Idempotent: a repeat on an order this already closed (recognised by `noRefundClosedAt`, which also survives COMPLETED -> DELIVERED) answers `already_closed`.
+ * `noRefundClosedAt` is also what tells the nightly unwind to reverse the open Allocated debit for this order and keeps it out of the re-deferral.
  */
 export async function closeOrderWithoutRefundInTx(
   tx: Prisma.TransactionClient,
@@ -2942,29 +2951,20 @@ export async function closeOrderWithoutRefundInTx(
   await lockSalesOrder(tx, input.orderId)
   const order = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: NO_REFUND_CLOSE_ORDER_SELECT })
   if (!order) throw new PermanentStatusTransitionError('Order not found')
-  if (order.status === 'COMPLETED') {
-    const earlier = await tx.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: input.orderId, action: NO_REFUND_CLOSE_ACTION }, select: { id: true } })
-    if (earlier) return { outcome: 'already_closed' }
-  }
+  // The durable marker: survives COMPLETED -> DELIVERED, so a repeat (a double click, a retried request) is a no-op whatever the status is now.
+  if (order.noRefundClosedAt) return { outcome: 'already_closed' }
   const verdict = assessNoRefundClose(noRefundCloseFacts(order))
   if (!verdict.eligible) throw new PermanentStatusTransitionError(verdict.reason)
   await assertNoSalesInvoicePostingInFlight(tx, input.orderId, new Date())
 
-  // Read BEFORE the trim: the rows carry the layers and units of the debit (see recordStandingAllocationDebitOnCancel), and the
-  // committed shipment lines say how much of each row has shipped.
+  // Read BEFORE the trim: the rows carry the layers and units of the debit (see recordStandingAllocationDebitOnCancel).
   const rows = await tx.orderAllocation.findMany({
     where: { orderId: input.orderId },
     select: { lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true },
   })
-  const committed = await tx.shipmentLine.findMany({
+  const committedLines = await tx.shipmentLine.findMany({
     where: { shipment: { orderId: input.orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
-    select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } },
-  })
-  const unshippedUnits = rows.flatMap((row) => {
-    const shipped = committed
-      .filter((line) => line.lineId === row.lineId && line.productId === row.productId && line.shipment.warehouseId === row.warehouseId)
-      .reduce((sum, line) => addMoney(sum, line.qty), toDecimal(0))
-    return reduceSnapshotByQty(parseCostLayerSnapshot(row.costLayerSnapshot), shipped)
+    select: { lineId: true, qty: true },
   })
 
   const trimmed = await trimUnshippedAllocationsForRefundTx(tx, {
@@ -2973,11 +2973,25 @@ export async function closeOrderWithoutRefundInTx(
     userId: input.userId,
     cause: 'the order being closed without a refund (its invoice is gone and the unshipped units will not ship)',
   })
+  // Nothing to release and nothing short: the order has nothing unshipped, it is not a partly shipped order to close this way.
+  const shippedByLine = new Map<string, Prisma.Decimal>()
+  for (const line of committedLines) shippedByLine.set(line.lineId, addMoney(shippedByLine.get(line.lineId) ?? toDecimal(0), line.qty))
+  const anyLineShort = order.lines.some((line) => toDecimal(line.qty).gt(shippedByLine.get(line.id) ?? toDecimal(0)))
+  if (trimmed.steps.length === 0 && trimmed.retiredPendingShipments.length === 0 && !anyLineShort) {
+    throw new PermanentStatusTransitionError('Everything on this order has already shipped, so there is nothing left to release. It completes through its shipments, not through this action.')
+  }
+  // The units of the unshipped part, from the trim's own plan: each step is what was taken off its row, and the row's snapshot less what
+  // stays (the row's remaining quantity) is those units.
+  const unshippedUnits = trimmed.steps.flatMap((step) => {
+    const row = rows.find((candidate) => candidate.lineId === step.lineId && candidate.productId === step.productId && candidate.warehouseId === step.warehouseId)
+    if (!row) return []
+    return reduceSnapshotByQty(parseCostLayerSnapshot(row.costLayerSnapshot), subtractMoney(toDecimal(row.qty), step.qty))
+  })
 
   const unwindOwed = order.revenueDeferralUnwoundAmount === null
   const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, [], {
     why: 'order closed without a refund after the invoice its revenue was deferred from was deleted or voided; the unshipped units will not ship',
-    // The unwind is still owed: it re-runs this whole-open-debit reversal for a COMPLETED order too, so a refusal here must not advise a hand-post.
+    // The unwind is still owed: it re-runs this whole-open-debit reversal for a closed order too, so a refusal here must not advise a hand-post.
     retriedByUnwind: unwindOwed,
   })
   if (reversal === 'not_reversed') {
@@ -2985,8 +2999,8 @@ export async function closeOrderWithoutRefundInTx(
   }
 
   await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
-  await tx.salesOrder.update({ where: { id: input.orderId }, data: { status: 'COMPLETED' } })
-  const releasedUnits = sumCostLayerSnapshotQty(unshippedUnits).toString()
+  await tx.salesOrder.update({ where: { id: input.orderId }, data: { status: 'COMPLETED', noRefundClosedAt: new Date() } })
+  const releasedUnits = trimmed.steps.reduce((sum, step) => addMoney(sum, step.qty), toDecimal(0)).toString()
   const reference = getSalesOrderReference({ id: input.orderId, orderNumber: order.orderNumber, externalOrderNumber: order.externalOrderNumber })
   // The activity row is the activity log entry the operator reads AND the marker that makes a repeat close a no-op; it commits with the status.
   await logActivityInTransaction(tx, {

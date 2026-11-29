@@ -20,6 +20,8 @@ export type NoRefundCloseFacts = {
   refundStatus: string
   /** `isInvoiceGoneDeferral` of the order's deferral columns. */
   invoiceGone: boolean
+  /** The order's warehouse push link, if any (state and whether the warehouse holds an order for it). */
+  wmsLink: { state: string; externalOrderId: string | null } | null
   /** Every shipment of the order. */
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | string | null }>
 }
@@ -54,5 +56,14 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
   if (facts.shipments.some((shipment) => shipment.status === 'PICKING' || shipment.status === 'PACKED')) {
     return { eligible: false, reason: 'A shipment of this order is being picked or packed. Dispatch it, or reopen it for repack and discard it, then close the order.' }
   }
+  if (facts.wmsLink && WMS_LINK_STATES_WITHOUT_LIVE_ORDER.has(facts.wmsLink.state) === false) {
+    return {
+      eligible: false,
+      reason: 'The warehouse still holds an order for this one, and the part that has not been despatched would stay live there. Cancel the remainder at the warehouse first (or let the warehouse finish it), then close the order here.',
+    }
+  }
   return { eligible: true }
 }
+
+/** Push-link states that leave NO live warehouse order behind: cancelled there, never created (payload invalid), or dead-lettered with no warehouse id. */
+const WMS_LINK_STATES_WITHOUT_LIVE_ORDER: ReadonlySet<string> = new Set(['CANCELLED', 'VALIDATION_FAILED', 'DEAD_LETTER'])

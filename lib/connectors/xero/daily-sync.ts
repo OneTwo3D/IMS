@@ -2937,6 +2937,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             orderNumber: true,
             externalOrderNumber: true,
             status: true,
+            noRefundClosedAt: true,
             unearnedRevenueAmount: true,
             revenueDeferralUnwoundAmount: true,
             revenueDeferralUnwindOwedAt: true,
@@ -2953,16 +2954,16 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
           const open = openInvoiceBasisDeferral(order)
           if (!open.ok) {
-            result.errors.push(`Group A1 unwind: order ${label}: the open deferral cannot be proved (${open.reason}); nothing was posted and the unwind stays owed${unwindRefusalAllocatedDebitNote(order.status)}`)
+            result.errors.push(`Group A1 unwind: order ${label}: the open deferral cannot be proved (${open.reason}); nothing was posted and the unwind stays owed${unwindRefusalAllocatedDebitNote(order)}`)
             continue
           }
           if (open.open.greaterThan(0) && !(order.revenueDeferredBatchRef && postedRefs.has(order.revenueDeferredBatchRef))) {
-            result.errors.push(withLedgerCheck(`Group A1 unwind: order ${label}: its deferral journal ${order.revenueDeferredBatchRef ?? '(none)'} is not known to have reached the ledger, so the £${open.open.toFixed(2)} is not reversed; check the Unearned Revenue account and post the release by hand if the deferral did post${unwindRefusalAllocatedDebitNote(order.status)}`))
+            result.errors.push(withLedgerCheck(`Group A1 unwind: order ${label}: its deferral journal ${order.revenueDeferredBatchRef ?? '(none)'} is not known to have reached the ledger, so the £${open.open.toFixed(2)} is not reversed; check the Unearned Revenue account and post the release by hand if the deferral did post${unwindRefusalAllocatedDebitNote(order)}`))
             continue
           }
           // Dated on the deferral journal's own day (the invoice's document day it was deferred on), so the reversal
           // lands where the invoice's void lands in Xero; subject to the lock rule like every batch journal.
-          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order.status) })
+          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
         }
         const dated = groupByPostingDate(ready, (row) => row.day, dateContext)
         for (const group of dated.groups) {
