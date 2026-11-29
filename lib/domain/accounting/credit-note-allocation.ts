@@ -276,6 +276,17 @@ export async function readCreditNoteSettlementFacts(
   if (!order) return null
 
   const self = entryId ? await client.accountingSyncLog.findUnique({ where: { id: entryId }, select: { id: true, createdAt: true } }) : null
+  // #1127 follow-up LOW-3: the in-flight rows are read BEFORE the proven-or-attempted ones, never after (and never in the same Promise.all, whose statements run in no order).
+  // A sibling that is PROCESSING at the first read and SYNCED at the second is then in one set or the other (they are merged by id below); read the other way
+  // round it fell between them (no longer in flight, not yet proven) and the first sizing missed its cash.
+  const inFlightSettlements = await client.accountingSyncLog.findMany({
+    where: {
+      connector: CREDIT_NOTE_ALLOCATION_CONNECTOR, type: 'CREDIT_NOTE_ALLOCATION', referenceType: 'SalesOrderRefund', referenceId: { not: refund.id },
+      payload: { path: ['orderId'], equals: order.id },
+      AND: [MAY_HAVE_REACHED_LEDGER_WHERE, inFlightBefore(self)],
+    },
+    select: { id: true, referenceId: true, payload: true },
+  })
   const [payments, invoicePaymentRows, creditNoteRows, invoiceRows, siblings, postedSettlements] = await Promise.all([
     client.payment.findMany({
       where: { orderId: order.id },
@@ -332,14 +343,7 @@ export async function readCreditNoteSettlementFacts(
       select: { id: true, referenceId: true, payload: true },
     }),
   ])
-  const inFlightSettlements = await client.accountingSyncLog.findMany({
-    where: {
-      connector: CREDIT_NOTE_ALLOCATION_CONNECTOR, type: 'CREDIT_NOTE_ALLOCATION', referenceType: 'SalesOrderRefund', referenceId: { not: refund.id },
-      payload: { path: ['orderId'], equals: order.id },
-      AND: [MAY_HAVE_REACHED_LEDGER_WHERE, inFlightBefore(self)],
-    },
-    select: { id: true, referenceId: true, payload: true },
-  })
+
 
   const receipts = payments.filter((p) => p.refundId === null && p.currency === order.currency)
   const refundPayments = payments.filter((p) => p.refundId === refund.id && p.currency === order.currency)
@@ -423,6 +427,11 @@ export function settledCashOutFacts(facts: CreditNoteSettlementFacts): CreditNot
 export type XeroCreditNoteWitness = {
   paidOutByRefund: ReadonlyMap<string, Decimal>
   unattributedPaidOut: Decimal
+  /**
+   * Cash on credit notes IMS did not raise that the witness tied to a sibling refund (named, or by an unambiguous total). It merges with IMS's own record of that refund
+   * only when the two figures are EQUAL (one payment, seen twice); any other figure is a different payment, so the two ADD.
+   */
+  attributedByRefund?: ReadonlyMap<string, Decimal>
 }
 
 /**
@@ -432,17 +441,22 @@ export type XeroCreditNoteWitness = {
  */
 export function withXeroCashOut(facts: CreditNoteSettlementFacts, witness: XeroCreditNoteWitness): CreditNoteSettlementFacts {
   const merge = (ims: ReadonlyMap<string, Decimal> | undefined, fallback: Decimal) => {
+    const attributed = witness.attributedByRefund ?? new Map<string, Decimal>()
     if (!ims) {
-      // A hand-built fact set with no per-refund figures: Xero's per-refund cash is added only where it exceeds what IMS counts in total.
+      // A hand-built fact set with no per-refund figures: Xero's per-refund cash is added only where it exceeds what IMS counts in total. Attributed cash is added in full.
       const xero = [...witness.paidOutByRefund.values()].reduce<Decimal>((sum, v) => addMoney(sum, v), toDecimal(0))
-      return addMoney(xero.gt(fallback) ? xero : fallback, witness.unattributedPaidOut)
+      const attributedTotal = [...attributed.values()].reduce<Decimal>((sum, v) => addMoney(sum, v), toDecimal(0))
+      return addMoney(addMoney(xero.gt(fallback) ? xero : fallback, attributedTotal), witness.unattributedPaidOut)
     }
-    const ids = new Set([...ims.keys(), ...witness.paidOutByRefund.keys()])
+    const ids = new Set([...ims.keys(), ...witness.paidOutByRefund.keys(), ...attributed.keys()])
     let total = toDecimal(0)
     for (const id of ids) {
       const a = ims.get(id) ?? toDecimal(0)
       const b = witness.paidOutByRefund.get(id) ?? toDecimal(0)
       total = addMoney(total, a.gt(b) ? a : b)
+      // Cash on a credit note IMS did not raise: the same payment as IMS's record only when the figures are equal; otherwise it is another payment and adds.
+      const c = attributed.get(id)
+      if (c !== undefined && !(c.eq(a) && !a.isZero())) total = addMoney(total, c)
     }
     return addMoney(total, witness.unattributedPaidOut)
   }
@@ -486,13 +500,26 @@ export function decideXeroCreditNoteWitness(input: {
   settlingCreditNoteId: string | null
   imsCreditNotes: ReadonlyMap<string, string>
   isDuplicate: (cn: WitnessCreditNote) => boolean
+  /**
+   * The order's refunds (the one being settled included: it is skipped), for attributing a credit note IMS did not raise to the sibling refund it credits. Without
+   * this every such credit note's cash is unattributed and is ADDED to the cap on top of whatever IMS recorded for the same refund.
+   */
+  siblings?: readonly WitnessSiblingRefund[]
+  /** The refund being settled (never a sibling). */
+  selfRefundId?: string
 }): XeroCreditNoteWitnessDecision {
   const known = new Map([...input.imsCreditNotes].map(([cn, refundId]) => [cn.trim().toLowerCase(), refundId]))
   const settling = input.settlingCreditNoteId?.trim().toLowerCase() ?? null
   const paidOutByRefund = new Map<string, Decimal>()
+  const attributedByRefund = new Map<string, Decimal>()
   let unattributed = toDecimal(0)
   const duplicates: WitnessCreditNote[] = []
-  for (const cn of input.creditNotes) {
+  const siblings = (input.siblings ?? []).filter((s) => s.refundId !== input.selfRefundId && s.deleted !== true)
+  const selfGross = (input.siblings ?? []).find((s) => s.refundId === input.selfRefundId)?.grossCents ?? null
+  // A fixed order (date, then id), so the pairing never depends on how Xero happened to list them.
+  const ordered = [...input.creditNotes].sort((x, y) => (x.date ?? '').localeCompare(y.date ?? '') || x.creditNoteId.localeCompare(y.creditNoteId))
+  const unknown: WitnessCreditNote[] = []
+  for (const cn of ordered) {
     if (cn.status === 'VOIDED' || cn.status === 'DELETED') continue
     const id = cn.creditNoteId.trim().toLowerCase()
     if (id === settling) continue
@@ -502,9 +529,64 @@ export function decideXeroCreditNoteWitness(input: {
       paidOutByRefund.set(imsRefund, addMoney(paidOutByRefund.get(imsRefund) ?? toDecimal(0), paid))
       continue
     }
-    if (input.isDuplicate(cn)) duplicates.push(cn)
-    else unattributed = addMoney(unattributed, paid)
+    if (input.isDuplicate(cn)) { duplicates.push(cn); continue }
+    unknown.push(cn)
   }
   if (duplicates.length > 0) return { kind: 'duplicate', creditNotes: duplicates }
-  return { kind: 'ok', witness: { paidOutByRefund, unattributedPaidOut: unattributed } }
+  const claimed = new Set<string>()
+  const attribution = attributeCreditNotesToSiblings(unknown, siblings, selfGross, claimed)
+  for (const cn of unknown) {
+    const paid = toDecimal(cn.paidOutCents).div(100)
+    const sibling = attribution.get(cn.creditNoteId)
+    if (sibling !== undefined) attributedByRefund.set(sibling, addMoney(attributedByRefund.get(sibling) ?? toDecimal(0), paid))
+    else unattributed = addMoney(unattributed, paid)
+  }
+  return { kind: 'ok', witness: { paidOutByRefund, unattributedPaidOut: unattributed, attributedByRefund } }
+}
+
+/** A refund of the order, as the witness attributes Xero credit notes to it. */
+export type WitnessSiblingRefund = {
+  refundId: string
+  externalRefundId: string | null
+  grossCents: number | null
+  /** The refund's own date (YYYY-MM-DD). */
+  refundedOn: string | null
+  deleted?: boolean
+  /** IMS recorded a credit note for it: that credit note's cash is attributed by id already, so an order-only credit note is never matched to it by total. */
+  hasImsCreditNote?: boolean
+}
+
+/**
+ * WHICH SIBLING REFUND DOES EACH CREDIT NOTE IMS DID NOT RAISE CREDIT? Pure. Attribution can only ever SHRINK what is counted (an attributed payment that equals IMS's
+ * record of the refund is one payment, not two), so it is made only where it cannot be wrong; everything else stays unattributed and is counted in full.
+ *   1. NAMED, first and for every credit note: one that names a sibling's storefront refund id credits that sibling (and claims it).
+ *   2. BY TOTAL, only when unambiguous both ways: exactly ONE unclaimed credit note IMS did not raise has that total on the order, exactly ONE eligible sibling (live, no IMS
+ *      credit note, not claimed, same gross, not dated after the credit note) has that gross, and the total is NOT also the gross of the refund being settled.
+ * Credit notes are taken in a fixed order (date, id) so the result never depends on the order Xero returned them in. Returns credit note id -> refund id.
+ */
+export function attributeCreditNotesToSiblings(
+  creditNotes: readonly Pick<WitnessCreditNote, 'creditNoteId' | 'total' | 'date' | 'byRefund'>[],
+  siblings: readonly WitnessSiblingRefund[],
+  selfGrossCents: number | null,
+  claimed: Set<string> = new Set(),
+): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const cn of creditNotes) {
+    const named = siblings.find((s) => s.externalRefundId !== null && cn.byRefund.includes(s.externalRefundId))
+    // A sibling with its OWN IMS credit note already shows IMS's payment on that credit note: a hand credit note naming it paid a SECOND time, so it stays unattributed (counted in full).
+    if (named && named.hasImsCreditNote !== true) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId) }
+  }
+  const rest = creditNotes.filter((cn) => !out.has(cn.creditNoteId) && cn.total !== null)
+  for (const cn of rest) {
+    const cents = Math.round(cn.total! * 100)
+    if (selfGrossCents !== null && cents === selfGrossCents) continue
+    if (rest.filter((other) => Math.round(other.total! * 100) === cents).length !== 1) continue
+    const eligible = siblings.filter((s) => !claimed.has(s.refundId) && s.hasImsCreditNote !== true && s.grossCents !== null && s.grossCents === cents && (cn.date == null || s.refundedOn === null || s.refundedOn <= cn.date))
+    // another live sibling of the same gross, claimed or not, makes the pairing a guess
+    const sameGross = siblings.filter((s) => s.deleted !== true && s.grossCents === cents).length
+    if (eligible.length !== 1 || sameGross !== 1) continue
+    out.set(cn.creditNoteId, eligible[0]!.refundId)
+    claimed.add(eligible[0]!.refundId)
+  }
+  return out
 }

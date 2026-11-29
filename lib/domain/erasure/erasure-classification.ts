@@ -96,8 +96,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
     retained: {
       reason: 'owner decision: the refund reason text is kept',
       deleteReason: 'owner decision (as for the refund reason): the reason an operator gave for deleting a refund is part of the audit record',
-      creditNoteNotDuplicate: 'o3d-pnc8p: the operator\'s own audit acknowledgements (name, reason, a Xero credit note id and number) that a credit note is not a duplicate; kept like the delete reason',
-      feeRepaymentAppliedNote: 'o3d-pnc8p: the operator\'s own audit note (with their name) on an open fee repayment, kept like the delete reason; never customer text',
+      creditNoteNotDuplicate: 'the operator\'s own audit acknowledgements (name, reason, a Xero credit note id and number) that a credit note is not a duplicate; kept like the delete reason',
+      feeRepaymentAppliedNote: 'the operator\'s own audit note (their name, then what they typed, at most 500 characters) on an open fee repayment, kept like the delete reason (owner decision: operator audit text is retained). It is operator-typed free text, so "no customer detail" is a convention the form asks for, NOT something IMS checks or enforces',
     },
   },
   // o3d-ngmt.22: the record that a refund recorded in error was deleted. Keyed to its order by id only (no foreign key, so it outlives a deleted order). Ids, a credit note number,

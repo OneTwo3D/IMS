@@ -1,7 +1,8 @@
 'use server'
 
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
-import { creditNoteBelongsTo, lookupSalesCreditNoteByNumber, readNotDuplicateAcks } from '@/lib/connectors/xero/order-credit-notes'
+import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
+import { creditNoteBelongsTo, lookupSalesCreditNoteByNumber, readNotDuplicateAcks, readSalesCreditNoteStatus } from '@/lib/connectors/xero/order-credit-notes'
 import { settleAccountingSyncRow } from '@/app/actions/accounting-settlement'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { Prisma } from '@/app/generated/prisma/client'
@@ -5515,21 +5516,87 @@ export async function acknowledgeCreditNoteNotDuplicate(refundId: string, credit
 export async function confirmCreditNoteIsThisRefunds(refundId: string, creditNoteId: string, reason: string): Promise<MutationResult> {
   try {
     await requirePermission('sync')
-    await requireFreshPermission('sales.refund')
+    const session = await requireFreshPermission('sales.refund')
     const why = typeof reason === 'string' ? reason.trim() : ''
     if (why === '') return { success: false, error: 'Say how this was established (for example "CN-11573 was raised by hand for refund 162752"). It is the audit record.' }
-    const refund = await db.salesOrderRefund.findFirst({ where: { id: refundId, deletedAt: null }, select: { id: true, creditNoteDuplicateHold: true } })
-    const hold = Array.isArray(refund?.creditNoteDuplicateHold) ? refund!.creditNoteDuplicateHold as Array<{ creditNoteId?: unknown; rowId?: unknown }> : []
+    if (why.length > ACKNOWLEDGEMENT_REASON_MAX) return { success: false, error: `Keep the reason under ${ACKNOWLEDGEMENT_REASON_MAX} characters.` }
+    const by = session.user.name?.trim() || session.user.email || session.user.id
+    const refund = await db.salesOrderRefund.findFirst({ where: { id: refundId, deletedAt: null }, select: { id: true, orderId: true, externalRefundId: true, accountingCreditNoteId: true, creditNoteDuplicateHold: true } })
+    const hold = Array.isArray(refund?.creditNoteDuplicateHold) ? refund!.creditNoteDuplicateHold as Array<Record<string, unknown>> : []
     const candidate = hold.find((cn) => typeof cn?.creditNoteId === 'string' && cn.creditNoteId.toLowerCase() === creditNoteId.trim().toLowerCase())
-    if (!candidate || typeof candidate.rowId !== 'string') return { success: false, error: 'This credit note is no longer held for that refund. Reload the page.' }
-    const row = await db.accountingSyncLog.findUnique({ where: { id: candidate.rowId }, select: { id: true, type: true, status: true, attemptRevision: true } })
+    if (!refund || !candidate || typeof candidate.rowId !== 'string') return { success: false, error: 'This credit note is no longer held for that refund. Reload the page.' }
+    const candidateId = candidate.creditNoteId as string
+    const row = await db.accountingSyncLog.findUnique({ where: { id: candidate.rowId }, select: { id: true, connector: true, type: true, status: true, attemptRevision: true } })
     if (!row) return { success: false, error: 'The sync row this hold named no longer exists. Reload the page.' }
+    // #1127 follow-up L3: the held credit note's status is read from Xero NOW (read only), not taken from the hold written when the row was held: a credit note voided since
+    // credits nothing, so settling the refund on it would leave the customer uncredited. Unknown is a refusal.
+    const standing = await readSalesCreditNoteStatus(candidateId)
+    const label = (candidate.creditNoteNumber as string | null | undefined) ?? candidateId
+    if (!standing.ok) return { success: false, error: `Nothing was recorded: IMS could not read credit note ${label} in Xero to confirm it still stands (${standing.error}). Try again shortly.` }
+    // Only a live sales credit note credits a refund: authorised or paid. Draft, submitted, voided and deleted ones do not; a supplier credit never does.
+    if (standing.type !== XERO_SALES_CREDIT_NOTE_TYPE) return { success: false, error: `Nothing was recorded: ${label} is not a sales credit note in Xero (${standing.type ?? 'no type stated'}), so it does not credit this refund.` }
+    if (standing.status !== 'AUTHORISED' && standing.status !== 'PAID') return { success: false, error: `Nothing was recorded: credit note ${standing.number ?? candidateId} is ${standing.status} in Xero, so it does not credit this refund yet or any more. Reload the page; the row is retried as usual.` }
+    // What the operator was shown must still be what Xero holds: the same total, and still this order's or this refund's by number or reference.
+    const heldTotal = typeof candidate.total === 'number' ? candidate.total : null
+    if (heldTotal !== null && (standing.total === null || Math.round(standing.total * 100) !== Math.round(heldTotal * 100))) {
+      return { success: false, error: `Nothing was recorded: credit note ${standing.number ?? candidateId} now totals ${standing.total ?? 'an unreadable amount'} in Xero, not the ${heldTotal} you were shown. Reload the page and decide again.` }
+    }
+    const links = await db.shoppingOrderLink.findMany({ where: { orderId: refund.orderId, connector: 'woocommerce' }, select: { externalOrderId: true } })
+    const siblings = await db.salesOrderRefund.findMany({ where: { orderId: refund.orderId }, select: { externalRefundId: true } })
+    const keys = { orderIds: links.map((link) => link.externalOrderId), refundIds: siblings.map((r) => r.externalRefundId).filter((id): id is number => id !== null).map(String) }
+    if (!creditNoteBelongsTo({ creditNoteId: candidateId, creditNoteNumber: standing.number ?? '', reference: standing.reference }, keys)) {
+      return { success: false, error: `Nothing was recorded: credit note ${standing.number ?? candidateId} in Xero names neither this order nor any of its refunds any more. Reload the page.` }
+    }
+    // MED-1: another refund that already holds this credit note id would break the one-refund-per-credit-note rule; refused BEFORE the row is settled.
+    if (row.type === 'CREDIT_NOTE') {
+      const clash = await db.salesOrderRefund.findFirst({ where: { accountingCreditNoteId: candidateId, id: { not: refundId } }, select: { id: true } })
+      if (clash) return { success: false, error: `Nothing was recorded: credit note ${standing.number ?? candidateId} is already recorded as another refund's credit note in IMS, so it cannot also be this refund's.` }
+    }
     const settled = row.type === 'CREDIT_NOTE'
-      ? await settleAccountingSyncRow(row.id, { outcome: 'POSTED', externalTransactionId: candidate.creditNoteId as string, observedStatus: row.status, observedAttemptRevision: row.attemptRevision })
-      : await settleAccountingSyncRow(row.id, { outcome: 'NOT_POSTED', reason: `Credit note ${candidate.creditNoteId as string} in Xero is this refund's credit note (${why}); IMS does not settle its own as well.`, observedStatus: row.status, observedAttemptRevision: row.attemptRevision })
+      ? await settleAccountingSyncRow(row.id, { outcome: 'POSTED', externalTransactionId: candidateId, observedStatus: row.status, observedAttemptRevision: row.attemptRevision })
+      : await settleAccountingSyncRow(row.id, { outcome: 'NOT_POSTED', reason: `Credit note ${candidateId} in Xero is this refund's credit note (${why}); IMS does not settle its own as well.`, observedStatus: row.status, observedAttemptRevision: row.attemptRevision })
     if (!settled.success) return { success: false, error: settled.error ?? 'The sync row could not be settled.' }
-    const rest = hold.filter((cn) => cn !== candidate)
-    await db.salesOrderRefund.update({ where: { id: refundId }, data: { creditNoteDuplicateHold: rest.length > 0 ? rest as Prisma.InputJsonValue : Prisma.DbNull } })
+    // #1127 follow-up L2/L3: one transaction under the refund's row lock, the hold re-read FRESH (never the pre-settlement copy), the operator's why and what they saw
+    // recorded on BOTH paths, and the refund given the credit note it was settled with so nothing raises another.
+    const raced = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "sales_order_refunds" WHERE id = ${refundId} FOR UPDATE`
+      const fresh = await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true, creditNoteDuplicateHold: true } })
+      const current = Array.isArray(fresh?.creditNoteDuplicateHold) ? fresh!.creditNoteDuplicateHold as Array<Record<string, unknown>> : []
+      const rest = current.filter((cn) => !(typeof cn?.creditNoteId === 'string' && cn.creditNoteId.toLowerCase() === candidateId.toLowerCase()))
+      const holder = row.type === 'CREDIT_NOTE' && fresh !== null && fresh.accountingCreditNoteId === null
+        ? await tx.salesOrderRefund.findFirst({ where: { accountingCreditNoteId: candidateId, id: { not: refundId } }, select: { id: true } })
+        : null
+      // A holder that appeared since the check above (a race) is recorded, never allowed to roll the audit back.
+      const adopt = row.type === 'CREDIT_NOTE' && fresh !== null && fresh.accountingCreditNoteId === null && holder === null
+      await tx.salesOrderRefund.update({
+        where: { id: refundId },
+        data: {
+          creditNoteDuplicateHold: rest.length > 0 ? rest as Prisma.InputJsonValue : Prisma.DbNull,
+          ...(adopt ? { accountingCreditNoteId: candidateId, accountingCreditNoteConnector: row.connector } : {}),
+        },
+      })
+      await logActivityInTransaction(tx, {
+        entityType: 'SALES_ORDER',
+        entityId: refund.orderId,
+        tag: 'accounting',
+        action: 'credit_note_confirmed_this_refunds',
+        level: 'WARNING',
+        description: `Credit note ${standing.number ?? candidateId} (${standing.status} in Xero) confirmed by ${by} as refund ${refund.externalRefundId ?? refund.id}'s own: ${why}. ${row.type === 'CREDIT_NOTE' ? 'IMS raises no credit note of its own for it.' : 'IMS neither allocates nor pays out its own credit note on top.'}`,
+        metadata: {
+          refundId, creditNoteId: candidateId, creditNoteNumber: standing.number, by, userId: session.user.id, reason: why,
+          syncLogId: row.id, syncType: row.type, rowStatusRead: row.status, attemptRevisionRead: row.attemptRevision,
+          // what the operator was shown when they decided: the held entry as listed, and Xero's status read when they confirmed
+          seen: { status: candidate.status ?? null, total: candidate.total ?? null, date: candidate.date ?? null }, xeroStatusNow: standing.status,
+          adoptedAsRefundCreditNote: adopt, adoptRefusedAnotherRefundHolds: holder !== null,
+        },
+        userId: session.user.id,
+      })
+      return holder !== null
+    })
+    if (raced) {
+      revalidatePath('/sync/exceptions')
+      return { success: false, error: `The sync row was settled with credit note ${standing.number ?? candidateId}, but another refund of this order took that credit note in IMS at the same moment, so this refund did NOT take it. The decision is recorded in the activity log. Open this refund's credit note on Sync exceptions and queue it again (or settle it by hand) once the accountant has decided which refund the credit note belongs to.` }
+    }
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {
