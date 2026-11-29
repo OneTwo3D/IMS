@@ -1,6 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
+import test, { after, mock } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { config } from 'dotenv'
 import * as realRegistryNs from '@/lib/connectors/wms/registry'
@@ -95,6 +95,14 @@ test('token shape: only characters the movement key accepts, stable per job+prod
   assert.notEqual(mintsoftAlignDownIdempotencyToken('a:b', 'x'), mintsoftAlignDownIdempotencyToken('a/b', 'x'))
 })
 
+// The tier's guard refuses a database that holds a `users` row, and it is checked as each file loads: this file's recipients must not outlive it.
+const createdUserIds: string[] = []
+after(async () => {
+  if (createdUserIds.length === 0) return
+  const { db } = await import('@/lib/db')
+  await db.user.deleteMany({ where: { id: { in: createdUserIds } } })
+})
+
 const PERMISSIVE_BREAKER = { alignDownMaxSkus: 1000, alignDownMaxPercent: 100, alignDownMaxValue: 1_000_000 }
 const CRON_KEY = 'cron_mintsoft_stock_sync_enabled'
 
@@ -108,6 +116,7 @@ async function seed(thresholds: Record<string, number>, opts: { syncFrequencyMin
   const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `${uid}-ad`, active: true }, select: { id: true } })
   const reason = await db.adjustmentReason.create({ data: { name: `align-down ${uid}`, accountCode: '5150', active: true }, select: { id: true } })
   const user = await db.user.create({ data: { email: `${uid}@align-down.test`, name: 'align-down recipient', role: 'ADMIN', active: true, passwordHash: 'x' }, select: { id: true } })
+  createdUserIds.push(user.id)
   const binding = await db.externalWmsBinding.create({
     data: {
       connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true,
