@@ -174,6 +174,9 @@ const SCOPE_RULES: Record<AccountingSyncType, ScopeRule> = {
   // for exactly that call, allocation-service.ts) in its payload. Two trims → two tokens → two keys. There
   // is no retry of a trim: a refused reversal is re-raised by a human, so "retries diverge" does not arise.
   ALLOCATION_REVERSAL: (params) => {
+    // The nightly unwind's own retry of an order's whole open debit (`_unwindRetry`) is ONE obligation per order, however many nights it takes:
+    // its refusal row reopens each night under one key and clears when a retry queues. (Every trim keeps its own token, below.)
+    if (params.payload?._unwindRetry === true) return 'reversal-unwind'
     const token = payloadString(params, '_reversalToken')
     return token ? `reversal:${token}` : ''
   },

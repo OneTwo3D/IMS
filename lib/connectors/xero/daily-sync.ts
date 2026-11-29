@@ -3075,12 +3075,18 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         if (attempts >= batchLimit) break
         attempts += 1
         const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
-        const reversal = await db.$transaction(async (tx) => {
-          const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
-          await lockSalesOrder(tx, order.id)
-          return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
-        })
-        if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+        // Each order in its own try: one that throws (a deadlock, a lock timeout, a bad row) is reported by name and the pass goes on to the next,
+        // so a single poisoned order cannot stop the retry for every other order every night.
+        try {
+          const reversal = await db.$transaction(async (tx) => {
+            const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+            await lockSalesOrder(tx, order.id)
+            return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
+          })
+          if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+        } catch (e) {
+          result.errors.push(`Group A1 Allocated reversal: order ${label}: the retry failed with an error (${String(e)}); the nightly run tries again, and the other orders were still retried`)
+        }
       }
       if (attempts >= batchLimit || page.length < 200) break
     }

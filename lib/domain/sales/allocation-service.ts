@@ -1469,6 +1469,8 @@ export async function reverseOrphanedAllocationPosting(
     referenceId: orderId,
     payload: {
       _reversalToken: reversalToken,
+      // The nightly unwind's whole-open-debit retry: one refusal key per order (see accountingPostingKey), so the row reopens nightly and clears when a retry queues.
+      ...(retriedByUnwind ? { _unwindRetry: true } : {}),
       date: businessDateYmd(new Date()),
       reference: `Allocation reversal: ${orderRef}`,
       narration: wholeOpenDebit
@@ -1488,11 +1490,13 @@ export async function reverseOrphanedAllocationPosting(
     recordRefusalAsOutstanding: true,
     // The inbox row's remedy must not tell the operator to post it by hand where the nightly unwind owns the reversal (or a later cancel / close /
     // refund / unwind would reverse a hand post again): fix the cause instead.
-    ...(retriedByUnwind || invoiceBasis
-      ? { refusalRemedyOverride: retriedByUnwind
-        ? 'Fix the cause the refusal names; the nightly unwind retries this reversal every night and is the only path for it. Do NOT post it by hand (it would be reversed a second time), and there is nothing to mark handled: the retry clears this row.'
-        : TRIM_NO_HAND_POST }
-      : {}),
+    ...(retriedByUnwind
+      ? {
+        refusalRemedyOverride: 'Fix the cause the refusal names; the nightly unwind retries this reversal every night and is the only path for it. Do NOT post it by hand (it would be reversed a second time), and there is nothing to mark handled: the retry clears this row.',
+        // No "Mark as handled": marking it would record a hand-post, which the nightly retry would then reverse again.
+        refusalKindOverride: 'allocation_reversal_unwind' as const,
+      }
+      : invoiceBasis ? { refusalRemedyOverride: TRIM_NO_HAND_POST } : {}),
   })
 
   const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null, retriedByUnwind, invoiceBasis)

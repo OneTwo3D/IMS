@@ -142,13 +142,22 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'PURCHASE_FX_VARIANCE', referenceType: 'PurchaseOrder', clearing: 'manual',
     how: 'IMS queues only what is still owed whenever the bill or its receipts change, or when `npm run purchase-fx:reconcile -- --po <order> --apply` is run; a copy keyed into the ledger by hand as well would be booked twice.',
   },
+  // Named by its refusing SITE only (the nightly unwind and its Allocated reversal retry pass `refusalKindOverride`); the enqueue's default for this posting
+  // is the manual kind below, never this one.
+  allocation_reversal_unwind: {
+    type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'auto',
+    how: 'The nightly unwind retries the order\'s whole open Allocated debit every night (one key per order); the row leaves this list when a retry queues. There is no button: the retry owns it.',
+  },
   allocation_reversal: {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'manual',
-    how: 'A trim\'s own reversal is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
+    how: 'A re-allocation trim\'s own reversal (an order the nightly unwind does not own) is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
   },
 } as const satisfies Record<string, KindSpec>
 
 export type PostingRefusalKind = keyof typeof POSTING_REFUSAL_KINDS
+
+/** Kinds only a refusing SITE names (through `refusalKindOverride`); `defaultPostingRefusalKind` never returns them, so they may share a posting with a markable kind. */
+export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind']
 
 /**
  * The kind a row recorded by the ENQUEUE ITSELF gets (the facade's chart/document refusal, and the

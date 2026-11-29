@@ -445,3 +445,12 @@ test('[o3d-j625 r13] every REUSED posting key is stable across payload contents,
     'COGS_JOURNAL is keyed on its own idempotency key, so successive journals have different keys and the '
     + 'suppression is correctly permanent for it')
 })
+
+test('the nightly unwind\'s Allocated reversal retry is ONE refusal key per order, however many nights and tokens it takes; a trim keeps its own', async () => {
+  const { accountingPostingKey } = await import('@/lib/accounting/posting-key')
+  const retry = (token: string, orderId = 'so-1') => accountingPostingKey({ type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, payload: { _reversalToken: token, _unwindRetry: true } } as never)
+  assert.deepEqual(retry('night-1'), retry('night-2'), 'two nights, two tokens, one key: the row reopens and a queued retry clears it')
+  assert.notDeepEqual(retry('night-1', 'so-1'), retry('night-1', 'so-2'), 'but one key per ORDER')
+  const trim = accountingPostingKey({ type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: 'so-1', payload: { _reversalToken: 'night-1' } } as never)
+  assert.notDeepEqual(trim, retry('night-1'), 'a trim of the same order is a different obligation')
+})

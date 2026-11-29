@@ -886,6 +886,43 @@ test('unpaid-invoice deferral: a MIXED batch of two cancelled, voided orders, on
   }
 })
 
+test('unpaid-invoice deferral: the Allocated reversal retry reports an order whose retry fails and still retries the next one', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const a = suffixOf()
+    const fxA = await seed(rig, a, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures.push(fxA)
+    const b = suffixOf()
+    const fxB = await seed(rig, b, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures.push(fxB)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, a)
+    await settleBatchJournals(rig, b)
+    await cancelOrder(rig, fxA.orderId, { automated: true })
+    await cancelOrder(rig, fxB.orderId, { automated: true })
+    assert.equal(await rig.markInvoiceBasisDeferralUnwindOwed(rig.db, { accountingInvoiceIds: [`INV-${a}`, `INV-${b}`] }, 'INVOICE_VOIDED'), 2)
+    // Both unwind (Unearned) with the ledger down, so both Allocated reversals are refused and left for the retry pass.
+    await rig.db.setting.deleteMany({ where: { key: 'plugin_xero_enabled' } })
+    await rig.runDailyBatchSync()
+    // The retry pass walks orders by id: make the FIRST one throw (a trigger rejects the reversal's write), the second is healthy.
+    const [first, second] = [fxA.orderId, fxB.orderId].sort()
+    await rig.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION t_retry_poison() RETURNS trigger AS $f$ BEGIN IF NEW.id = '${first}' AND NEW.accounting_allocation_reversal_amount IS NOT NULL THEN RAISE EXCEPTION 'poisoned order'; END IF; RETURN NEW; END $f$ LANGUAGE plpgsql`)
+    await rig.db.$executeRawUnsafe('CREATE TRIGGER t_retry_poison BEFORE UPDATE ON sales_orders FOR EACH ROW EXECUTE FUNCTION t_retry_poison()')
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    const run = await rig.runDailyBatchSync()
+    assert.ok(run.errors.some((error) => /Group A1 Allocated reversal: order/.test(error)), `the failing order is reported by name: ${JSON.stringify(run.errors)}`)
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: second } })).allocationReversalAmount), 40, 'the next order was still retried and credited')
+  } finally {
+    await rig.db.$executeRawUnsafe('DROP TRIGGER IF EXISTS t_retry_poison ON sales_orders')
+    await rig.db.$executeRawUnsafe('DROP FUNCTION IF EXISTS t_retry_poison()')
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 test('unpaid-invoice deferral: refund, then Xero void, then the REAL cancel: the A2 reversal is capped by the refund relief; 1210, 1200, 2100 and 4000 all net to zero', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []

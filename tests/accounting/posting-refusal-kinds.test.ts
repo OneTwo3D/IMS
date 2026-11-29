@@ -9,6 +9,9 @@ import {
   POSTING_REFUSAL_KINDS,
   defaultPostingRefusalKind,
   postingRefusalClearing,
+  postingRefusalMarkable,
+  SITE_NAMED_ONLY_KINDS,
+  type KindSpec,
   type PostingRefusalKind,
 } from '@/lib/domain/accounting/posting-refusal-kinds'
 
@@ -155,6 +158,8 @@ test('[o3d-j625 r7] no posting mixes an AUTO site with another, and where one di
   const clearingsByPosting = new Map<string, string[]>()
   for (const spec of Object.values(POSTING_REFUSAL_KINDS)) {
     const at = `${spec.type}|${spec.referenceType}`
+    // A kind only a refusing SITE names (never the enqueue's default) may share its posting with a markable one.
+    if ((SITE_NAMED_ONLY_KINDS as readonly string[]).includes(Object.keys(POSTING_REFUSAL_KINDS).find((k) => (POSTING_REFUSAL_KINDS as Record<string, KindSpec>)[k] === spec) as string)) continue
     clearingsByPosting.set(at, [...(clearingsByPosting.get(at) ?? []), spec.clearing])
   }
   assert.deepEqual(
@@ -253,6 +258,7 @@ test('[o3d-j625 r6 H4] the census FIRES on a computed or unknown kind', () => {
 // ---------------------------------------------------------------------------------------------------
 const AUTO_PROOFS: Record<string, Array<[string, string]>> = {
   tax_rate_sync: [['tests/accounting/posting-refusal-inbox.test.ts', '[o3d-j625 r6 H4] saving the tax rate again raises the SAME posting']],
+  allocation_reversal_unwind: [['tests/accounting/posting-refusal-key.test.ts', 'the nightly unwind\'s Allocated reversal retry is ONE refusal key per order']],
 }
 
 function testText(file: string): string {
@@ -427,4 +433,12 @@ test('[o3d-j625 r7] help-docs/xero-sync.md carries exactly the classification th
   assert.ok(a >= 0 && b > a, 'PRECONDITION: the generated block is in the doc')
   assert.equal(doc.slice(a, b + POSTING_REFUSAL_KINDS_DOC_END.length), renderPostingRefusalKindsDoc(),
     'the operator doc disagrees with posting-refusal-kinds.ts — regenerate it from renderPostingRefusalKindsDoc()')
+})
+
+test('the nightly unwind\'s Allocated reversal kind is AUTO, never markable (marking it handled would record a hand-post the retry reverses again), and never the enqueue default', () => {
+  assert.equal(postingRefusalClearing('allocation_reversal_unwind'), 'auto')
+  assert.equal(postingRefusalMarkable('allocation_reversal_unwind'), false, 'no Mark as handled button, and the server refuses it')
+  assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind'])
+  assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the default stays the manual kind for every other trim')
+  assert.equal(postingRefusalMarkable('allocation_reversal'), true)
 })
