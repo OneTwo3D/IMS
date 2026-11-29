@@ -3046,6 +3046,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     let cursor: string | undefined
     let attempts = 0
     for (;;) {
+      batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
       const page = await db.salesOrder.findMany({
         where: {
           revenueDeferralBasis: 'INVOICE',
