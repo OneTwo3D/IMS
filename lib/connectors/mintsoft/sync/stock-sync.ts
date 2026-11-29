@@ -2607,14 +2607,22 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
   let inventoryAccountForPlan: string | null = null
   let adjustmentWouldBeRefused = false
   if (alignDownReason?.active && alignDownReason?.accountCode) {
-    params.runMemo.settings ??= getAccountingSettings()
+    // A rejected read must not stay cached for the rest of the run: clear it so the next SKU asks again.
+    if (!params.runMemo.settings) {
+      const read = getAccountingSettings()
+      params.runMemo.settings = read
+      read.catch(() => { if (params.runMemo.settings === read) params.runMemo.settings = undefined })
+    }
     const accountingSettings = await params.runMemo.settings
     inventoryAccountForPlan = accountingSettings.inventoryAccount
     if (!inventoryAccountForPlan && accountingSettings.connector && params.delta < 0) {
       let verdictRead = params.runMemo.verdicts.get(accountingSettings.connector)
       if (!verdictRead) {
         verdictRead = accountingPostingVerdictForChart(accountingSettings.connector, 'INVENTORY_ADJUSTMENT')
-        params.runMemo.verdicts.set(accountingSettings.connector, verdictRead)
+        const connectorKey = accountingSettings.connector
+        const pending = verdictRead
+        params.runMemo.verdicts.set(connectorKey, pending)
+        pending.catch(() => { if (params.runMemo.verdicts.get(connectorKey) === pending) params.runMemo.verdicts.delete(connectorKey) })
       }
       const { verdict } = await verdictRead
       adjustmentWouldBeRefused = adjustmentPostingWouldBeRefused({
@@ -3148,15 +3156,27 @@ export async function runStockSyncForBinding(
     let alignDownBreaker: (AlignDownBreakerVerdict & { candidateCount: number; totalValue: number; candidateProductIds: Set<string>; candidateKey: string; limitsKey: string }) | null = null
     // The IMMEDIATELY PREVIOUS run of this binding, read once: the persistence gate needs it to be a COMPLETED run (its start is the evidence floor) and the
     // breaker's notification compares this run against its recorded state.
+    // Only runs that STARTED BEFORE this one count (a later-stamped row is never "previous"), and a binding-save HANDOVER job (a synthetic SUCCEEDED row
+    // that observed nothing) is skipped: it would otherwise sit between two real runs and re-arm everything.
     const previousJob = binding.stockSyncMode === 'ALIGN_TO_WMS'
-      ? await db.wmsSyncJob.findFirst({
-          where: { connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId: binding.warehouseId, id: { not: job.id } },
+      ? (await db.wmsSyncJob.findMany({
+          where: {
+            connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId: binding.warehouseId, id: { not: job.id },
+            startedAt: { lt: (await db.wmsSyncJob.findUniqueOrThrow({ where: { id: job.id }, select: { startedAt: true } })).startedAt },
+          },
           orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+          take: 10,
           select: { status: true, startedAt: true, summary: true },
-        })
+        })).find((row) => (row.summary as { handover?: boolean } | null)?.handover !== true) ?? null
       : null
     const previousRunCompleted = previousJob != null && (previousJob.status === 'SUCCEEDED' || previousJob.status === 'PARTIAL')
     const previousRunStartedAt = previousRunCompleted ? previousJob.startedAt : null
+    const previousBreakerSummary = previousRunCompleted
+      ? (previousJob.summary as { dryRun?: boolean; alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)
+      : null
+    const previousBreakerState = previousBreakerSummary?.alignDownBreaker
+      ? { ...previousBreakerSummary.alignDownBreaker, live: previousBreakerSummary.dryRun !== true }
+      : undefined
     const alignDownRunMemo = newAlignDownRunMemo()
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') {
       const breakerLines: Array<{ productId: string; sku: string; imsQty: number; wmsQty: number }> = []
@@ -3470,11 +3490,15 @@ export async function runStockSyncForBinding(
       })
       // A dry run writes nothing, so it only records the trip; a live run tells the recipients, but only on a STATE CHANGE: a held run still refreshes the
       // discrepancies, so an unchanged bad read would otherwise page the recipients every run. The WARNING row above is kept for every run.
-      const previousBreaker = previousRunCompleted ? (previousJob.summary as { alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)?.alignDownBreaker : undefined
-      const unchanged = previousBreaker?.tripped === true && previousBreaker.candidateKey === alignDownBreaker.candidateKey && previousBreaker.limitsKey === alignDownBreaker.limitsKey
+      // The previous trip only counts as "already notified" if that run was LIVE: a dry run records its keys but never notifies, and confirming the
+      // alignment creates no job, so the first live trip would otherwise look unchanged and page nobody while every live run is held.
+      const unchanged = previousBreakerState?.tripped === true && previousBreakerState.live && previousBreakerState.candidateKey === alignDownBreaker.candidateKey && previousBreakerState.limitsKey === alignDownBreaker.limitsKey
       if (!alignmentDryRun && !unchanged) {
         notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down held by the circuit breaker', `${binding.warehouse.code}: ${alignDownBreaker.reason}`)
       }
+    } else if (previousBreakerState?.tripped === true && previousBreakerState.live && binding.stockSyncMode === 'ALIGN_TO_WMS' && !alignmentDryRun) {
+      // The breaker tripped on the previous live run and has now cleared: say so once, so recipients know write-offs resume (this run's summary carries no trip, so it does not repeat).
+      notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down circuit breaker cleared', `${binding.warehouse.code}: the circuit breaker no longer holds align-downs; write-offs that pass the other checks resume.`)
     }
     const status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
     const summary: SyncSummary = {

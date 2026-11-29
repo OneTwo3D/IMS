@@ -245,26 +245,13 @@ export function MintsoftClient({ data, configured }: Props) {
     setReportRecipients('')
   }
 
-  // The form saves the WHOLE binding, so picking a warehouse that already has one must load what is saved: an empty form would wipe its thresholds,
-  // breaker limits, reason and recipients on save (and re-arm the alignment confirmation).
-  function preloadBindingForWarehouse(nextWarehouseId: string) {
-    const existing = data.bindings.find((binding) => binding.warehouseId === nextWarehouseId)
-    if (!existing) return
-    setExternalWarehouseId(existing.externalWarehouseId)
-    setBindingActive(existing.active ? 'true' : 'false')
-    setStockSyncMode(existing.stockSyncMode as 'DISABLED' | 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS')
-    setAlignDownReasonId(existing.alignDownReasonId ?? '')
-    setBundleSyncDirection(existing.bundleSyncDirection as 'DISABLED' | 'IMS_TO_WMS' | 'WMS_TO_IMS')
-    setReturnsMode(existing.returnsMode as 'DISABLED' | 'POLL' | 'WEBHOOK')
-    setSyncFrequencyMinutes(String(existing.syncFrequencyMinutes))
-    const thresholds = existing.discrepancyThresholds
-    setAbsoluteDelta(thresholds?.absoluteDelta != null ? String(thresholds.absoluteDelta) : '')
-    setPercentDelta(thresholds?.percentDelta != null ? String(thresholds.percentDelta) : '')
-    setAlignDownMaxSkus(thresholds?.alignDownMaxSkus != null ? String(thresholds.alignDownMaxSkus) : '')
-    setAlignDownMaxPercent(thresholds?.alignDownMaxPercent != null ? String(thresholds.alignDownMaxPercent) : '')
-    setAlignDownMaxValue(thresholds?.alignDownMaxValue != null ? String(thresholds.alignDownMaxValue) : '')
-    setReportRecipients(existing.reportRecipients.join('\n'))
+  // This dialog only CREATES a binding (it sends no id), so a warehouse that already has one cannot be saved from here: the dialog says so and points at the
+  // bindings table. Switching the warehouse starts the form afresh (keeping the chosen warehouse) so values typed for one warehouse never ride along to another.
+  function selectBindingWarehouse(nextWarehouseId: string) {
+    resetBindingForm()
+    setWarehouseId(nextWarehouseId)
   }
+  const boundWarehouseBinding = data.bindings.find((binding) => binding.warehouseId === warehouseId) ?? null
 
   function handleConnectionDialogOpenChange(open: boolean) {
     if (open) resetConnectionForm()
@@ -273,10 +260,7 @@ export function MintsoftClient({ data, configured }: Props) {
   }
 
   function handleBindingDialogOpenChange(open: boolean) {
-    if (open) {
-      resetBindingForm()
-      preloadBindingForWarehouse(defaultWarehouseId)
-    }
+    if (open) resetBindingForm()
     setIsBindingDialogOpen(open)
     if (!open) resetBindingForm()
   }
@@ -1321,7 +1305,7 @@ export function MintsoftClient({ data, configured }: Props) {
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label className="text-xs">IMS Warehouse</Label>
-              <Select value={warehouseId} onChange={(event) => { setWarehouseId(event.target.value); preloadBindingForWarehouse(event.target.value) }}>
+              <Select value={warehouseId} onChange={(event) => selectBindingWarehouse(event.target.value)}>
                 <option value="">Select a warehouse</option>
                 {data.warehouses.map((warehouse) => (
                   <option key={warehouse.id} value={warehouse.id}>
@@ -1329,6 +1313,11 @@ export function MintsoftClient({ data, configured }: Props) {
                   </option>
                 ))}
               </Select>
+              {boundWarehouseBinding ? (
+                <p className="text-xs font-medium text-destructive" role="alert">
+                  {boundWarehouseBinding.warehouseCode} already has a Mintsoft binding. This dialog only adds new bindings; change an existing one in the bindings table (its write-off reason, thresholds and sync buttons are there).
+                </p>
+              ) : null}
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">Connection State</Label>
@@ -1474,7 +1463,7 @@ export function MintsoftClient({ data, configured }: Props) {
             <Button
               type="button"
               onClick={handleCreateBinding}
-              disabled={isPending || !warehouseId || !externalWarehouseId.trim()}
+              disabled={isPending || !warehouseId || !externalWarehouseId.trim() || boundWarehouseBinding != null}
             >
               {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               Add Warehouse Binding
