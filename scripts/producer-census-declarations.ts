@@ -201,6 +201,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push the stock of the products the rewrite of an unpaid order (to WooCommerce\'s own edit, behind wc_order_amendment_unpaid_rewrite_enabled) released and re-reserved (after the rewrite commits); the same stock push an IMS edit of a confirmed order asks for.'),
   d('app/actions/sales.ts::applySalesOrderStatusTransition::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the stock of the products whose unshipped allocation was released when the order was closed as shipped, completed or delivered (after the closing commits).'),
+  d('app/actions/sales.ts::closeOrderWithoutRefund::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push the stock of the products whose unshipped allocation was released when a partly shipped order whose invoice is gone was closed without a refund (after the close commits). It pushes stock only: no order status reaches the storefront.'),
   d('app/actions/sales.ts::applySalesOrderStatusTransition::enqueueStockSync#2', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the stock of the products a draft finalisation just allocated (after the finalisation commits).'),
   d('app/actions/purchase-orders.ts::queuePurchaseOrderEmail::queueEmail#1', 'internal', 'supplier-purchase-order-email', 'operator-action', 'not-applicable',

@@ -49,6 +49,10 @@ import {
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
 import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-inventory-debit'
+import { logActivityInTransaction } from '@/lib/activity-log'
+import { getSalesOrderReference } from '@/lib/sales-order-display'
+import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
 import { proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import {
   assertNoSalesInvoicePostingInFlight,
@@ -2669,12 +2673,7 @@ export async function cancelSalesOrderFulfillmentState(
   // voided it, and the unwind is owed or done). There is no invoice left to credit, so a cancel needs no refund first
   // (one would credit a document that no longer exists: a second Sales reversal and a receivable credit), and the units
   // will never ship, so A2's debit is reversed here (DR Inventory / CR Allocated Inventory) instead of left standing.
-  const invoiceGoneDeferral = lockedOrder.revenueDeferralBasis === 'INVOICE'
-    && lockedOrder.revenueDeferredDate !== null
-    && (lockedOrder.revenueDeferralUnwindOwedAt !== null || lockedOrder.revenueDeferralUnwoundAmount !== null)
-    // ...and the order still names THAT invoice (voided in Xero) or none (deleted through IMS). A re-issued, live invoice
-    // is credited by a refund like any other, so the ordinary posted-invoice check applies to it.
-    && (lockedOrder.accountingInvoiceId === null || lockedOrder.accountingInvoiceId === lockedOrder.revenueDeferralUnwindInvoiceId)
+  const invoiceGoneDeferral = isInvoiceGoneDeferral(lockedOrder)
 
   // o3d-hqvrp.41: an invoice that already reached the ledger is not voided or credited by a cancellation,
   // and the deferral and allocation journals behind it stay too. A manual cancel is refused until the order
@@ -2874,6 +2873,144 @@ export async function cancelSalesOrderFulfillmentState(
     deletedShipmentCount: deletedShipments.count,
     releasedReservationScopes,
     repairedFalseShipped,
+  }
+}
+
+
+/** The columns {@link isInvoiceGoneDeferral} and {@link assessNoRefundClose} read, selected together. */
+export const NO_REFUND_CLOSE_ORDER_SELECT = {
+  status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true,
+  accountingInvoiceId: true, revenueDeferralBasis: true, revenueDeferredDate: true,
+  revenueDeferralUnwindOwedAt: true, revenueDeferralUnwoundAmount: true, revenueDeferralUnwindInvoiceId: true,
+  shipments: { select: { status: true, shipmentJournalDate: true } },
+} as const satisfies Prisma.SalesOrderSelect
+
+/** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT}. */
+export function noRefundCloseFacts(order: {
+  status: string; archived: boolean; refundStatus: string
+  accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
+  revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
+  shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
+}): NoRefundCloseFacts {
+  return {
+    status: order.status,
+    archived: order.archived,
+    refundStatus: order.refundStatus,
+    invoiceGone: isInvoiceGoneDeferral(order),
+    shipments: order.shipments,
+  }
+}
+
+export type CloseWithoutRefundResult =
+  | { outcome: 'already_closed' }
+  | {
+    outcome: 'closed'
+    previousStatus: string
+    /** What the Allocated Inventory reversal did (`reversed`, `nothing_open`, or `not_reversed` = refused and recorded). */
+    reversal: OrphanedReversalResult
+    releasedProductIds: string[]
+    releasedUnits: string
+    retiredPendingShipments: RetiredPendingShipment[]
+  }
+
+/**
+ * NO-REFUND CLOSE of a PARTLY SHIPPED order whose accounting invoice is gone (see lib/domain/sales/no-refund-close.ts for who
+ * qualifies). Owner ruling: the order becomes COMPLETED and the reservation is released.
+ *
+ * One transaction, under the order lock, mirroring the invoice-gone cancel:
+ *  1. re-read the order and judge it again under the lock (a page that showed the button may be stale); refused with a
+ *     permanent error naming why;
+ *  2. refuse while an invoice post is on the wire (`assertNoSalesInvoicePostingInFlight`);
+ *  3. give back the UNSHIPPED reservation (rows trimmed to what the dispatched shipments cover, stock reservation released,
+ *     pending drafts retired). Strict, unlike the status sync's best effort: an order that is COMPLETED while still holding
+ *     reservation is exactly the state this exists to end, so a failure rolls the whole close back;
+ *  4. reverse the open Allocated Inventory debit for the unshipped part (DR Inventory / CR Allocated Inventory) through
+ *     `reverseOrphanedAllocationPosting`'s whole-open-debit mode: proved, and capped by the recorded reversals AND every
+ *     journaled shipment's and refund's relief, so what shipped is never reversed. A REFUSED reversal files the standing-debit
+ *     record (layers and units of the unshipped part) and, while the revenue-deferral unwind is still owed, says the nightly
+ *     unwind retries it and nothing is to be hand-posted (the unwind reverses it for a COMPLETED order too);
+ *  5. retire any pending sales-invoice post (no invoice is to be raised for a closed order) and write status COMPLETED.
+ *
+ * It creates NO refund and NO credit note, and the status write is a direct one: COMPLETED has no edge from ALLOCATED /
+ * PICKING / PACKING in the state machine, so this is the only door, and it is guarded by the predicate above.
+ * Idempotent: a repeat on an order this already closed (recognised by its activity row) answers `already_closed`.
+ */
+export async function closeOrderWithoutRefundInTx(
+  tx: Prisma.TransactionClient,
+  input: { orderId: string; userId: string | null },
+): Promise<CloseWithoutRefundResult> {
+  await lockSalesOrder(tx, input.orderId)
+  const order = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: NO_REFUND_CLOSE_ORDER_SELECT })
+  if (!order) throw new PermanentStatusTransitionError('Order not found')
+  if (order.status === 'COMPLETED') {
+    const earlier = await tx.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: input.orderId, action: NO_REFUND_CLOSE_ACTION }, select: { id: true } })
+    if (earlier) return { outcome: 'already_closed' }
+  }
+  const verdict = assessNoRefundClose(noRefundCloseFacts(order))
+  if (!verdict.eligible) throw new PermanentStatusTransitionError(verdict.reason)
+  await assertNoSalesInvoicePostingInFlight(tx, input.orderId, new Date())
+
+  // Read BEFORE the trim: the rows carry the layers and units of the debit (see recordStandingAllocationDebitOnCancel), and the
+  // committed shipment lines say how much of each row has shipped.
+  const rows = await tx.orderAllocation.findMany({
+    where: { orderId: input.orderId },
+    select: { lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true },
+  })
+  const committed = await tx.shipmentLine.findMany({
+    where: { shipment: { orderId: input.orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
+    select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } },
+  })
+  const unshippedUnits = rows.flatMap((row) => {
+    const shipped = committed
+      .filter((line) => line.lineId === row.lineId && line.productId === row.productId && line.shipment.warehouseId === row.warehouseId)
+      .reduce((sum, line) => addMoney(sum, line.qty), toDecimal(0))
+    return reduceSnapshotByQty(parseCostLayerSnapshot(row.costLayerSnapshot), shipped)
+  })
+
+  const trimmed = await trimUnshippedAllocationsForRefundTx(tx, {
+    orderId: input.orderId,
+    noDemand: true,
+    userId: input.userId,
+    cause: 'the order being closed without a refund (its invoice is gone and the unshipped units will not ship)',
+  })
+
+  const unwindOwed = order.revenueDeferralUnwoundAmount === null
+  const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, [], {
+    why: 'order closed without a refund after the invoice its revenue was deferred from was deleted or voided; the unshipped units will not ship',
+    // The unwind is still owed: it re-runs this whole-open-debit reversal for a COMPLETED order too, so a refusal here must not advise a hand-post.
+    retriedByUnwind: unwindOwed,
+  })
+  if (reversal === 'not_reversed') {
+    await recordStandingAllocationDebitOnCancel(tx, input.orderId, unshippedUnits, { invoiceGone: true, unwindOwed })
+  }
+
+  await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
+  await tx.salesOrder.update({ where: { id: input.orderId }, data: { status: 'COMPLETED' } })
+  const releasedUnits = sumCostLayerSnapshotQty(unshippedUnits).toString()
+  const reference = getSalesOrderReference({ id: input.orderId, orderNumber: order.orderNumber, externalOrderNumber: order.externalOrderNumber })
+  // The activity row is the activity log entry the operator reads AND the marker that makes a repeat close a no-op; it commits with the status.
+  await logActivityInTransaction(tx, {
+    userId: input.userId,
+    entityType: 'SALES_ORDER',
+    entityId: input.orderId,
+    action: NO_REFUND_CLOSE_ACTION,
+    tag: 'sales',
+    level: reversal === 'not_reversed' ? 'WARNING' : 'INFO',
+    description:
+      `Closed order ${reference} without a refund: its accounting invoice is gone, part of it had shipped, and the remaining ${releasedUnits} unit(s) will not ship. `
+      + `Status ${order.status} -> COMPLETED; the unshipped reservation was released`
+      + (trimmed.retiredPendingShipments.length > 0 ? ` and ${trimmed.retiredPendingShipments.length} pending shipment draft(s) were retired` : '')
+      + `. Allocated Inventory reversal: ${reversal === 'reversed' ? 'queued (DR Inventory / CR Allocated Inventory)' : reversal === 'nothing_open' ? 'nothing was open' : 'REFUSED - see the allocation_reversal_* and standing-debit records on this order'}. `
+      + 'No refund or credit note was created and nothing was sent to the storefront.',
+    metadata: { orderNumber: reference, previousStatus: order.status, newStatus: 'COMPLETED', reversal, releasedUnits },
+  })
+  return {
+    outcome: 'closed',
+    previousStatus: order.status,
+    reversal,
+    releasedProductIds: trimmed.syncProductIds,
+    releasedUnits,
+    retiredPendingShipments: trimmed.retiredPendingShipments,
   }
 }
 

@@ -407,12 +407,42 @@ export async function findProvenRedeferrals(
 }
 
 /**
- * Appended to the nightly A1 unwind's refusal errors. A CANCELLED order's unwind also reverses the Allocated Inventory debit (Group A2:
- * DR Allocated Inventory / CR Inventory) the order still holds, so a refused unwind leaves that debit standing as well, and the operator
- * reading the error needs to know it. Empty for any other status.
+ * Unpaid-invoice deferral: is the invoice an INVOICE-basis deferral came from PROVEN gone? The deferral was made from an invoice
+ * (`INVOICE` basis, dated), the unwind is owed or done, and the order still names THAT invoice (voided in Xero) or none (deleted
+ * through IMS). A re-issued, live invoice is not "gone": it is credited by a refund like any other. ONE definition, shared by the
+ * cancel, the no-refund close of a partly shipped order and the stranded-Allocated check's readers.
+ */
+export function isInvoiceGoneDeferral(order: {
+  revenueDeferralBasis: string | null
+  revenueDeferredDate: Date | null
+  revenueDeferralUnwindOwedAt: Date | null
+  revenueDeferralUnwoundAmount: unknown
+  accountingInvoiceId: string | null
+  revenueDeferralUnwindInvoiceId: string | null
+}): boolean {
+  return order.revenueDeferralBasis === 'INVOICE'
+    && order.revenueDeferredDate !== null
+    && (order.revenueDeferralUnwindOwedAt !== null || order.revenueDeferralUnwoundAmount !== null)
+    && (order.accountingInvoiceId === null || order.accountingInvoiceId === order.revenueDeferralUnwindInvoiceId)
+}
+
+/**
+ * The statuses whose nightly A1 unwind ALSO reverses the order's open Allocated Inventory debit: the units will never ship.
+ * CANCELLED, and COMPLETED (an operator's no-refund close of a partly shipped order whose invoice is gone releases the
+ * unshipped units for good; a fully shipped COMPLETED order has no open debit, so the capped reversal finds nothing).
+ */
+export function unwindReversesAllocatedDebit(status: string): boolean {
+  return status === 'CANCELLED' || status === 'COMPLETED'
+}
+
+/**
+ * Appended to the nightly A1 unwind's refusal errors. A CANCELLED (or no-refund-closed) order's unwind also reverses the Allocated
+ * Inventory debit (Group A2: DR Allocated Inventory / CR Inventory) the order still holds, so a refused unwind leaves that debit
+ * standing as well, and the operator reading the error needs to know it. Empty for any other status.
  */
 export function unwindRefusalAllocatedDebitNote(status: string): string {
+  if (!unwindReversesAllocatedDebit(status)) return ''
   return status === 'CANCELLED'
     ? '; this order is cancelled, so its Allocated Inventory debit (DR Allocated Inventory / CR Inventory, Group A2) also stays standing until the unwind runs'
-    : ''
+    : '; this order was closed without a refund, so the Allocated Inventory debit (DR Allocated Inventory / CR Inventory, Group A2) for its unshipped units also stays standing until the unwind runs'
 }
