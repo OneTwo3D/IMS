@@ -222,13 +222,28 @@ test('planMintsoftAlignDown holds for an IGNORED discrepancy and for open orders
   assert.equal(planMintsoftAlignDown(baseInput({ unlinkedOrderQty: 0, ignoredDiscrepancy: false })).action, 'apply')
 })
 
-test('planMintsoftAlignDown: persistence evidence older than 2x the sync interval re-arms; within it applies', () => {
+test('planMintsoftAlignDown: the prior sighting must come from the immediately previous completed run (any wall-clock gap), else it re-arms', () => {
   const at = (minutesBeforeRun: number) => new Date(RUN_START.getTime() - minutesBeforeRun * 60_000)
-  const fresh = planMintsoftAlignDown(baseInput({ syncFrequencyMinutes: 60, priorDiscrepancy: { delta: -3, lastSeenAt: at(119) } }))
-  assert.equal(fresh.action, 'apply')
-  const stale = planMintsoftAlignDown(baseInput({ syncFrequencyMinutes: 60, priorDiscrepancy: { delta: -3, lastSeenAt: at(121) } }))
-  assert.equal(stale.action, 'hold')
-  assert.match((stale as { reason: string }).reason, /Re-armed/)
+  // an hourly cron whose real gap is about 120 minutes (interval plus run time, stamped at completion): the sighting is from the previous run
+  assert.equal(planMintsoftAlignDown(baseInput({ previousRunStartedAt: at(121), priorDiscrepancy: { delta: -3, lastSeenAt: at(120) } })).action, 'apply')
+  // a 15-minute frequency on a cron that runs hourly (and any other gap)
+  assert.equal(planMintsoftAlignDown(baseInput({ previousRunStartedAt: at(61), priorDiscrepancy: { delta: -3, lastSeenAt: at(60) } })).action, 'apply')
+  assert.equal(planMintsoftAlignDown(baseInput({ previousRunStartedAt: at(60 * 24 * 3), priorDiscrepancy: { delta: -3, lastSeenAt: at(60 * 24 * 3 - 1) } })).action, 'apply', 'a long gap between consecutive runs is still consecutive')
+  // sighted BEFORE the previous run started: that run did not see it (a skipped/failed run in between, or an old row)
+  const old = planMintsoftAlignDown(baseInput({ previousRunStartedAt: at(60), priorDiscrepancy: { delta: -3, lastSeenAt: at(61) } }))
+  assert.equal(old.action, 'hold')
+  assert.match((old as { reason: string }).reason, /Re-armed/)
+  // no previous completed run
+  const none = planMintsoftAlignDown(baseInput({ previousRunStartedAt: null }))
+  assert.equal(none.action, 'hold')
+  assert.match((none as { reason: string }).reason, /Re-armed/)
+})
+
+test('planMintsoftAlignDown tags the gate that decided an in-flight or unlinked hold, and no other', () => {
+  assert.equal((planMintsoftAlignDown(baseInput({ inFlightDispatchQty: 2 })) as { gate?: string }).gate, 'in_flight')
+  assert.equal((planMintsoftAlignDown(baseInput({ unlinkedOrderQty: 2 })) as { gate?: string }).gate, 'unlinked')
+  assert.equal((planMintsoftAlignDown(baseInput({ reservedQty: 9, inFlightDispatchQty: 0 })) as { gate?: string }).gate, undefined)
+  assert.equal((planMintsoftAlignDown(baseInput({ reasonConfigured: false, inFlightDispatchQty: 2, unlinkedOrderQty: 2 })) as { gate?: string }).gate, undefined, 'an earlier gate decided')
 })
 
 test('align-down circuit breaker: defaults, overrides, and each limit trips on its own', () => {

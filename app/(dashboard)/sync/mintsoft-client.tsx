@@ -245,6 +245,27 @@ export function MintsoftClient({ data, configured }: Props) {
     setReportRecipients('')
   }
 
+  // The form saves the WHOLE binding, so picking a warehouse that already has one must load what is saved: an empty form would wipe its thresholds,
+  // breaker limits, reason and recipients on save (and re-arm the alignment confirmation).
+  function preloadBindingForWarehouse(nextWarehouseId: string) {
+    const existing = data.bindings.find((binding) => binding.warehouseId === nextWarehouseId)
+    if (!existing) return
+    setExternalWarehouseId(existing.externalWarehouseId)
+    setBindingActive(existing.active ? 'true' : 'false')
+    setStockSyncMode(existing.stockSyncMode as 'DISABLED' | 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS')
+    setAlignDownReasonId(existing.alignDownReasonId ?? '')
+    setBundleSyncDirection(existing.bundleSyncDirection as 'DISABLED' | 'IMS_TO_WMS' | 'WMS_TO_IMS')
+    setReturnsMode(existing.returnsMode as 'DISABLED' | 'POLL' | 'WEBHOOK')
+    setSyncFrequencyMinutes(String(existing.syncFrequencyMinutes))
+    const thresholds = existing.discrepancyThresholds
+    setAbsoluteDelta(thresholds?.absoluteDelta != null ? String(thresholds.absoluteDelta) : '')
+    setPercentDelta(thresholds?.percentDelta != null ? String(thresholds.percentDelta) : '')
+    setAlignDownMaxSkus(thresholds?.alignDownMaxSkus != null ? String(thresholds.alignDownMaxSkus) : '')
+    setAlignDownMaxPercent(thresholds?.alignDownMaxPercent != null ? String(thresholds.alignDownMaxPercent) : '')
+    setAlignDownMaxValue(thresholds?.alignDownMaxValue != null ? String(thresholds.alignDownMaxValue) : '')
+    setReportRecipients(existing.reportRecipients.join('\n'))
+  }
+
   function handleConnectionDialogOpenChange(open: boolean) {
     if (open) resetConnectionForm()
     setIsConnectionDialogOpen(open)
@@ -252,7 +273,10 @@ export function MintsoftClient({ data, configured }: Props) {
   }
 
   function handleBindingDialogOpenChange(open: boolean) {
-    if (open) resetBindingForm()
+    if (open) {
+      resetBindingForm()
+      preloadBindingForWarehouse(defaultWarehouseId)
+    }
     setIsBindingDialogOpen(open)
     if (!open) resetBindingForm()
   }
@@ -696,6 +720,11 @@ export function MintsoftClient({ data, configured }: Props) {
                       {binding.stockSyncMode === 'ALIGN_TO_WMS' && !binding.alignmentConfirmedAt ? ' · Dry run only' : ''}
                       {binding.stockSyncMode === 'ALIGN_TO_WMS' ? (binding.alignDownReasonId ? ' · Align up + down' : ' · Align up only') : ''}
                     </div>
+                    {binding.stockSyncMode === 'ALIGN_TO_WMS' && binding.alignDownReasonId && (binding.discrepancyThresholds?.absoluteDelta == null || binding.discrepancyThresholds?.percentDelta == null) ? (
+                      <div className="mt-1 text-xs font-medium text-destructive" role="alert">
+                        Align-down is NOT running: it needs both the Absolute and the Percent Delta Threshold, and this binding has only one. Set both.
+                      </div>
+                    ) : null}
                     {binding.stockSyncMode === 'ALIGN_TO_WMS' ? (
                       <Select
                         className="mt-1 h-7 w-44 text-xs"
@@ -1292,7 +1321,7 @@ export function MintsoftClient({ data, configured }: Props) {
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label className="text-xs">IMS Warehouse</Label>
-              <Select value={warehouseId} onChange={(event) => setWarehouseId(event.target.value)}>
+              <Select value={warehouseId} onChange={(event) => { setWarehouseId(event.target.value); preloadBindingForWarehouse(event.target.value) }}>
                 <option value="">Select a warehouse</option>
                 {data.warehouses.map((warehouse) => (
                   <option key={warehouse.id} value={warehouse.id}>
@@ -1423,7 +1452,7 @@ export function MintsoftClient({ data, configured }: Props) {
                   <Input type="number" min="0" step="0.01" value={alignDownMaxValue} onChange={(event) => setAlignDownMaxValue(event.target.value)} placeholder="Max value (500)" />
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  If one run would write off more SKUs, a larger share of the SKUs checked, or more total value than these limits, every align-down in that run is held and the report recipients are notified. Blank uses the default shown.
+                  If one run would write off more SKUs, a larger share of the SKUs checked, or more total value than these limits, every align-down in that run is held and the report recipients are notified. Blank uses the default shown. The 10% default holds every run that would write off one SKU in ten, so a warehouse with fewer than about 10 SKUs, or one where a larger share is genuinely corrected, needs a higher percent.
                 </p>
               </div>
             ) : null}
