@@ -1,0 +1,4 @@
+### Test harness: crontab serialization test no longer races stdout against the FIFO announcement (tests)
+- `swapAfterPreparation` waits (bounded) for the shell party's `HELD=`/`PINNED=` lines instead of reading stdout once right after the FIFO announcement, which could lag under load; the per-root FIFOs are now rescued if anything before the application step throws.
+- `rescueFifos` takes the FIFO pair, drains the ready FIFO and only writes the go FIFO; shell-side park/announce timeouts now exit 124; `sh()` kills its whole process group and says so; a unit that both grants the cron spool and carries the not-granted marker now fails the policy test.
+- Root cause wording corrected: a failure between park and release left the child parked forever; the blocking threadpool `open` was a second mechanism.
