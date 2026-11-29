@@ -539,6 +539,7 @@ test('the Xero cut-off applies per ORDER: an order that began before it stays wh
     assert.ok(freshRef !== null && freshRef.startsWith('GRIR-'), `the order that began after the cut-off posts, got ${freshRef}`)
     assert.deepEqual(await amounts(logsBefore), [15])
     assert.ok(await s.db.activityLog.count({ where: { action: 'grir_pre_cutoff_movements_marked', level: 'WARNING' } }) >= 1, 'a WARNING activity entry records it')
+    assert.ok((await s.db.activityLog.findMany({ where: { action: 'grir_pre_cutoff_movements_marked' }, select: { metadata: true } })).some((row) => ((row.metadata as { poIds?: string[] } | null)?.poIds ?? []).includes(straddle.id)), 'the WARNING names the orders')
     // The goods arrive AFTER the floor: the order still began before it, so no reclass journal is ever built for it.
     const receiptAfter = await mk(straddle, 'receipt-after', midnight(Date.now()), '50')
     const second = await runDailyBatchSync()
@@ -560,6 +561,65 @@ test('the Xero cut-off applies per ORDER: an order that began before it stays wh
     for (const [k, v] of [[PRODUCER_HOLD_ENFORCED_ENV, saved.hold], [OUTBOUND_GRANT_ENV.xero, saved.grant], [PRODUCER_CUTOFF_ENV.xero, saved.cutoff]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
   }
 })
+
+/** Runs `body` with the producer hold enforced for Xero, a live grant and a cut-off `floor`, no lock date; restores everything after. */
+async function withXeroCutoff(floor: Date, body: () => Promise<void>) {
+  const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('@/lib/security/producer-disposition-constants')
+  const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
+  const saved = { hold: process.env[PRODUCER_HOLD_ENFORCED_ENV], grant: process.env[OUTBOUND_GRANT_ENV.xero], cutoff: process.env[PRODUCER_CUTOFF_ENV.xero] }
+  process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
+  process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
+  process.env[PRODUCER_CUTOFF_ENV.xero] = floor.toISOString().replace(/\.\d{3}Z$/, 'Z')
+  testLockDate = null
+  try { await body() } finally {
+    for (const [k, v] of [[PRODUCER_HOLD_ENFORCED_ENV, saved.hold], [OUTBOUND_GRANT_ENV.xero, saved.grant], [PRODUCER_CUTOFF_ENV.xero, saved.cutoff]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+  }
+}
+const grirNet = (logs: Array<{ payload: unknown }>) => logs.reduce((sum, l) => sum + (l.payload as { lines: Array<{ accountCode: string; debit?: number; credit?: number }> }).lines
+  .filter((x) => x.accountCode === '632').reduce((a, x) => a + (x.credit ?? 0) - (x.debit ?? 0), 0), 0)
+
+// [mutation: mark an order pre-cut-off on any pre-floor row regardless of a real GRIR- journal, or post the back-dated row on its own (pre-floor) date]
+for (const direction of ['receipt-first', 'bill-first'] as const) {
+  test(`an order already reclassed after the cut-off is not marked by a back-dated movement entered later (${direction}): it posts dated the floor day and GR/IR nets to zero`, async () => {
+    const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+    const midnight = (ms: number) => new Date(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00Z`)
+    const stamp = `${Date.now()}-${direction}`
+    const floor = new Date(Math.floor((Date.now() - 3 * 86400_000) / 1000) * 1000)
+    const floorDay = (() => { const t = midnight(floor.getTime()); if (t.getTime() < floor.getTime()) t.setUTCDate(t.getUTCDate() + 1); return t.toISOString().slice(0, 10) })()
+    const po = await seedPo(10, 5, prepaidSupplierId)
+    const mk = (type: 'RECEIPT' | 'BILL', key: string, day: Date, delta: string) => s.db.grirSubledgerMovement.create({
+      data: { poId: po.id, poLineId: po.lineId, supplierId: prepaidSupplierId, sourceType: type, idempotencyKey: `${key}-${stamp}`, sourceRef: key, qtyDelta: type === 'RECEIPT' ? '1' : '-1', baseDelta: delta, journalDate: day, occurredAt: day } as never,
+      select: { id: true },
+    })
+    const ref = async (id: string) => (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id }, select: { xeroBatchRef: true } })).xeroBatchRef
+    const [firstType, firstDelta, lateType, lateDelta] = direction === 'receipt-first' ? ['RECEIPT', '50', 'BILL', '-50'] as const : ['BILL', '-50', 'RECEIPT', '50'] as const
+    await withXeroCutoff(floor, async () => {
+      const logsBefore = (await grirLogs()).length
+      const first = await mk(firstType, 'after-floor', midnight(Date.now()), firstDelta)
+      const r1 = await runDailyBatchSync()
+      assert.equal(r1.errors.length, 0, r1.errors.join('; '))
+      assert.ok((await ref(first.id))?.startsWith('GRIR-'), 'the post-floor movement is reclassed under a real journal')
+      // The late movement is dated BEFORE the floor but entered now.
+      const late = await mk(lateType, 'back-dated', midnight(Date.now() - 10 * 86400_000), lateDelta)
+      const r2 = await runDailyBatchSync()
+      assert.equal(r2.errors.length, 0, r2.errors.join('; '))
+      assert.equal(r2.grirPreCutoff, undefined, 'the order is not marked pre-cut-off')
+      const lateRef = await ref(late.id)
+      assert.ok(lateRef !== null && lateRef.startsWith('GRIR-'), `reclassed, got ${lateRef}`)
+      const added = (await grirLogs()).slice(logsBefore)
+      assert.equal(added.length, 2)
+      const lateLog = added.find((l) => l.referenceId === lateRef)!
+      assert.equal(lateLog.status, 'PENDING', 'queued, not shadowed by the cut-off')
+      assert.equal((lateLog.payload as { date: string }).date, floorDay, 'dated the floor day, not the back-dated day')
+      assert.equal(grirNet(added), 0, 'GR/IR nets to zero')
+      // Nothing is re-read.
+      const r3 = await runDailyBatchSync()
+      assert.equal(r3.grirPreCutoff, undefined)
+      assert.equal((await grirLogs()).length, logsBefore + 2)
+      assert.equal(await unconsumed(), 0)
+    })
+  })
+}
 
 // [mutation: resolve a reused code last-wins]
 test('with posting ON a code shared by two active chart rows posts nothing and says so', async () => {

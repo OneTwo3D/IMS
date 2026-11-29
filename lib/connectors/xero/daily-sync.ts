@@ -1637,12 +1637,19 @@ async function stageGrirReclassJournals(
     // before the floor, the receipt after it). Every unconsumed movement of such an order, including ones written later, is marked terminally (not
     // posted, not re-read, so no catch-up journal and no starved window) and the order stays on the plain Stock in Transit treatment. The marker
     // records the floor it was made under; a LATER floor than a recorded one is refused (an operator must look), nothing marked.
+    //
+    // AN ORDER ALREADY RECLASSED UNDER A REAL JOURNAL IS NOT MARKED: once any of its movements was consumed by a GRIR- journal, the ledger holds that half
+    // of the order, and marking a later back-dated half (a bill dated before the floor but entered after go-live, goods received after the floor) would
+    // leave the first half's GR/IR credit uncleared for good. Such an order posts through the normal path below, a movement dated before the floor
+    // posted on the floor day (a journal dated before the floor is a pre-cut-off write the producer seam would shadow forever).
     const preCutoffFloor = grirOperationCutoffFloor()
+    let floorDay: string | null = null
     if (preCutoffFloor !== null) {
       const threshold = new Date(Date.UTC(preCutoffFloor.getUTCFullYear(), preCutoffFloor.getUTCMonth(), preCutoffFloor.getUTCDate()))
       if (threshold.getTime() < preCutoffFloor.getTime()) threshold.setUTCDate(threshold.getUTCDate() + 1)
+      floorDay = threshold.toISOString().slice(0, 10)
       const marker = `${GRIR_PRE_CUTOFF_MARKER}:${preCutoffFloor.toISOString()}`
-      let reported: { orders: number; count: number; net: string } | null = null
+      let reported: { orders: number; count: number; net: string; poIds: string[] } | null = null
       let refusedFloor: string | null = null
       await db.$transaction(async (tx) => {
         const recorded = await tx.grirSubledgerMovement.findMany({
@@ -1661,7 +1668,13 @@ async function stageGrirReclassJournals(
           distinct: ['poId'],
         })
         if (straddling.length === 0) return
-        const poIds = straddling.map((row) => row.poId)
+        const reclassed = new Set((await tx.grirSubledgerMovement.findMany({
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: { startsWith: 'GRIR-' }, poId: { in: straddling.map((row) => row.poId) } },
+          select: { poId: true },
+          distinct: ['poId'],
+        })).map((row) => row.poId))
+        const poIds = straddling.map((row) => row.poId).filter((id) => !reclassed.has(id))
+        if (poIds.length === 0) return
         const unconsumed = await tx.grirSubledgerMovement.findMany({
           where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, poId: { in: poIds } },
           select: { id: true, baseDelta: true, poId: true },
@@ -1671,14 +1684,15 @@ async function stageGrirReclassJournals(
           where: { id: { in: unconsumed.map((row) => row.id) }, xeroBatchRef: null },
           data: { xeroBatchRef: marker },
         })
-        reported = { orders: new Set(unconsumed.map((row) => row.poId)).size, count: unconsumed.length, net: netGrirMovements(unconsumed).toFixed(2) }
+        const markedPoIds = [...new Set(unconsumed.map((row) => row.poId))]
+        reported = { orders: markedPoIds.length, count: unconsumed.length, net: netGrirMovements(unconsumed).toFixed(2), poIds: markedPoIds }
       })
       if (refusedFloor !== null) {
         result.errors.push(`GR/IR movements were already marked as before the Xero cut-off under an EARLIER cut-off (${refusedFloor}) than the current one (${preCutoffFloor.toISOString()}). Nothing was marked or staged. Check the cut-off setting; see the GR/IR section of the installation guide for how a marking is undone.`)
         return
       }
       if (reported) {
-        const done: { orders: number; count: number; net: string } = reported
+        const done: { orders: number; count: number; net: string; poIds: string[] } = reported
         result.grirPreCutoff = { count: done.count, net: done.net, orders: done.orders }
         await logActivity({
           entityType: 'SYSTEM',
@@ -1700,7 +1714,8 @@ async function stageGrirReclassJournals(
         take: batchLimit + 1,
       }), batchLimit)
       if (window.rows.length === 0) return
-      const dated = groupByPostingDate(window.rows, (row) => businessDay(row.journalDate), context)
+      // A movement dated before the floor (only a back-dated one of an order already reclassed reaches here) posts on the floor day.
+      const dated = groupByPostingDate(window.rows, (row) => { const day = businessDay(row.journalDate); return floorDay !== null && day !== null && day !== undefined && day < floorDay ? floorDay : day }, context)
       for (const group of dated.groups) {
         const referenceId = buildGrirReclassReferenceId(group.date, group.rows.map((row) => row.id))
         const journal = buildGrirReclassJournal({
