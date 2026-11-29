@@ -99,7 +99,7 @@ import {
   type DailyBatchRecreateBucket,
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
-import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
 import {
@@ -2937,6 +2937,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             orderNumber: true,
             externalOrderNumber: true,
             status: true,
+            noRefundClosedAt: true,
             unearnedRevenueAmount: true,
             revenueDeferralUnwoundAmount: true,
             revenueDeferralUnwindOwedAt: true,
@@ -2953,16 +2954,16 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
           const open = openInvoiceBasisDeferral(order)
           if (!open.ok) {
-            result.errors.push(`Group A1 unwind: order ${label}: the open deferral cannot be proved (${open.reason}); nothing was posted and the unwind stays owed${unwindRefusalAllocatedDebitNote(order.status)}`)
+            result.errors.push(`Group A1 unwind: order ${label}: the open deferral cannot be proved (${open.reason}); nothing was posted and the unwind stays owed${unwindRefusalAllocatedDebitNote(order)}`)
             continue
           }
           if (open.open.greaterThan(0) && !(order.revenueDeferredBatchRef && postedRefs.has(order.revenueDeferredBatchRef))) {
-            result.errors.push(withLedgerCheck(`Group A1 unwind: order ${label}: its deferral journal ${order.revenueDeferredBatchRef ?? '(none)'} is not known to have reached the ledger, so the £${open.open.toFixed(2)} is not reversed; check the Unearned Revenue account and post the release by hand if the deferral did post${unwindRefusalAllocatedDebitNote(order.status)}`))
+            result.errors.push(withLedgerCheck(`Group A1 unwind: order ${label}: its deferral journal ${order.revenueDeferredBatchRef ?? '(none)'} is not known to have reached the ledger, so the £${open.open.toFixed(2)} is not reversed; check the Unearned Revenue account and post the release by hand if the deferral did post${unwindRefusalAllocatedDebitNote(order)}`))
             continue
           }
           // Dated on the deferral journal's own day (the invoice's document day it was deferred on), so the reversal
           // lands where the invoice's void lands in Xero; subject to the lock rule like every batch journal.
-          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: order.status === 'CANCELLED' })
+          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
         }
         const dated = groupByPostingDate(ready, (row) => row.day, dateContext)
         for (const group of dated.groups) {
@@ -2996,14 +2997,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               data: { revenueDeferralUnwoundAmount: row.amount, revenueDeferralUnwoundAt: new Date(), revenueDeferralUnwindRef: toDecimal(row.amount).greaterThan(0) ? referenceId : null },
             })
             if (stamped.count !== 1) throw new Error(`Group A1 unwind: order ${row.orderId} was unwound concurrently; the whole unwind is rolled back and retried next run`)
-            // A CANCELLED order never ships, so A2's debit for it would stand for good: reverse what is still open
+            // A CANCELLED (or no-refund-closed, COMPLETED) order never ships its unshipped units, so A2's debit for them would stand for good: reverse what is still open
             // (DR Inventory / CR Allocated Inventory), proved and capped by the one allocation-reversal implementation.
             if (row.cancelled) {
               const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
               // Already row-locked above (lockSalesOrders); this is the registered order lock the enqueue fence checks for.
               await lockSalesOrder(tx, row.orderId)
               await reverseOrphanedAllocationPosting(tx, row.orderId, [], {
-                why: 'the order was cancelled and the invoice its revenue was deferred from has been deleted or voided; the units will not ship',
+                why: 'the order was cancelled or closed without a refund and the invoice its revenue was deferred from has been deleted or voided; the unshipped units will not ship',
               })
             }
           }

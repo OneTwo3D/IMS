@@ -49,6 +49,10 @@ import {
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
 import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-inventory-debit'
+import { logActivityInTransaction } from '@/lib/activity-log'
+import { getSalesOrderReference } from '@/lib/sales-order-display'
+import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
 import { proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import {
   assertNoSalesInvoicePostingInFlight,
@@ -1028,12 +1032,15 @@ async function wholeOrderAllocatedRelief(
   orderId: string,
 ): Promise<{ ok: true; total: Prisma.Decimal } | { ok: false; reason: string }> {
   const [shipments, refunds] = await Promise.all([
-    tx.shipment.findMany({ where: { orderId, shipmentJournalDate: { not: null } }, select: { id: true, allocatedReliefAmount: true } }),
+    tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
     // soft-delete exception (ledger cascade): a deleted refund's relief journal is still in the ledger.
     tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } }),
   ])
   let total = toDecimal(0)
   for (const shipment of shipments) {
+    // A dispatched shipment the daily batch has not journaled yet WILL relieve Allocated Inventory when it is journaled (Group B credits it without a cap),
+    // so reversing the whole open debit now would credit the same units twice. Refused (retry once it is journaled).
+    if (shipment.shipmentJournalDate == null) return { ok: false, reason: `dispatched shipment ${shipment.id} has not been journaled yet, and journaling it will relieve Allocated Inventory itself` }
     if (shipment.allocatedReliefAmount == null) return { ok: false, reason: `journaled shipment ${shipment.id} records no Allocated Inventory relief` }
     total = addMoney(total, shipment.allocatedReliefAmount)
   }
@@ -2442,12 +2449,12 @@ const POST_DISPATCH_ORDER_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'C
 export async function trimUnshippedAllocationsForRefundTx(
   tx: Prisma.TransactionClient,
   params: { orderId: string; noDemand: boolean; userId: string | null; cause?: string },
-): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[] }> {
+): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }> }> {
   const rows = await tx.orderAllocation.findMany({
     where: { orderId: params.orderId },
     select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true },
   })
-  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [] }
+  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [] }
 
   const lines = await tx.salesOrderLine.findMany({
     where: { orderId: params.orderId },
@@ -2480,7 +2487,7 @@ export async function trimUnshippedAllocationsForRefundTx(
     refundedByLine,
     noDemand: params.noDemand,
   })
-  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [] }
+  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [] }
 
   await lockStockLevels(tx, [...new Set(steps.map((step) => step.productId))], [...new Set(steps.map((step) => step.warehouseId))])
   for (const step of steps) {
@@ -2504,6 +2511,7 @@ export async function trimUnshippedAllocationsForRefundTx(
     trimmed: steps.length,
     syncProductIds: [...new Set(steps.map((step) => step.productId))],
     retiredPendingShipments: reconciliation.retired,
+    steps: steps.map((step) => ({ lineId: step.lineId, productId: step.productId, warehouseId: step.warehouseId, qty: toDecimal(step.qty) })),
   }
 }
 
@@ -2669,12 +2677,7 @@ export async function cancelSalesOrderFulfillmentState(
   // voided it, and the unwind is owed or done). There is no invoice left to credit, so a cancel needs no refund first
   // (one would credit a document that no longer exists: a second Sales reversal and a receivable credit), and the units
   // will never ship, so A2's debit is reversed here (DR Inventory / CR Allocated Inventory) instead of left standing.
-  const invoiceGoneDeferral = lockedOrder.revenueDeferralBasis === 'INVOICE'
-    && lockedOrder.revenueDeferredDate !== null
-    && (lockedOrder.revenueDeferralUnwindOwedAt !== null || lockedOrder.revenueDeferralUnwoundAmount !== null)
-    // ...and the order still names THAT invoice (voided in Xero) or none (deleted through IMS). A re-issued, live invoice
-    // is credited by a refund like any other, so the ordinary posted-invoice check applies to it.
-    && (lockedOrder.accountingInvoiceId === null || lockedOrder.accountingInvoiceId === lockedOrder.revenueDeferralUnwindInvoiceId)
+  const invoiceGoneDeferral = isInvoiceGoneDeferral(lockedOrder)
 
   // o3d-hqvrp.41: an invoice that already reached the ledger is not voided or credited by a cancellation,
   // and the deferral and allocation journals behind it stay too. A manual cancel is refused until the order
@@ -2874,6 +2877,154 @@ export async function cancelSalesOrderFulfillmentState(
     deletedShipmentCount: deletedShipments.count,
     releasedReservationScopes,
     repairedFalseShipped,
+  }
+}
+
+
+/** The columns {@link isInvoiceGoneDeferral} and {@link assessNoRefundClose} read, selected together. */
+export const NO_REFUND_CLOSE_ORDER_SELECT = {
+  status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
+  wmsOrderPush: { select: { state: true, externalOrderId: true } },
+  accountingInvoiceId: true, revenueDeferralBasis: true, revenueDeferredDate: true,
+  revenueDeferralUnwindOwedAt: true, revenueDeferralUnwoundAmount: true, revenueDeferralUnwindInvoiceId: true,
+  shipments: { select: { status: true, shipmentJournalDate: true } },
+  lines: { select: { id: true, qty: true } },
+} as const satisfies Prisma.SalesOrderSelect
+
+/** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT}. */
+export function noRefundCloseFacts(order: {
+  status: string; archived: boolean; refundStatus: string
+  accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
+  revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
+  shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
+  wmsOrderPush: { state: string; externalOrderId: string | null } | null
+}): NoRefundCloseFacts {
+  return {
+    status: order.status,
+    archived: order.archived,
+    refundStatus: order.refundStatus,
+    invoiceGone: isInvoiceGoneDeferral(order),
+    shipments: order.shipments,
+    wmsLink: order.wmsOrderPush,
+  }
+}
+
+export type CloseWithoutRefundResult =
+  | { outcome: 'already_closed' }
+  | {
+    outcome: 'closed'
+    previousStatus: string
+    /** What the Allocated Inventory reversal did (`reversed`, `nothing_open`, or `not_reversed` = refused and recorded). */
+    reversal: OrphanedReversalResult
+    releasedProductIds: string[]
+    releasedUnits: string
+    retiredPendingShipments: RetiredPendingShipment[]
+  }
+
+/**
+ * NO-REFUND CLOSE of a PARTLY SHIPPED order whose accounting invoice is gone (see lib/domain/sales/no-refund-close.ts for who
+ * qualifies). Owner ruling: the order becomes COMPLETED and the reservation is released.
+ *
+ * One transaction, under the order lock, mirroring the invoice-gone cancel:
+ *  1. re-read the order and judge it again under the lock (a page that showed the button may be stale); refused with a
+ *     permanent error naming why;
+ *  2. refuse while an invoice post is on the wire (`assertNoSalesInvoicePostingInFlight`);
+ *  3. give back the UNSHIPPED reservation (rows trimmed to what the dispatched shipments cover, stock reservation released,
+ *     pending drafts retired). Strict, unlike the status sync's best effort: an order that is COMPLETED while still holding
+ *     reservation is exactly the state this exists to end, so a failure rolls the whole close back;
+ *  4. reverse the open Allocated Inventory debit for the unshipped part (DR Inventory / CR Allocated Inventory) through
+ *     `reverseOrphanedAllocationPosting`'s whole-open-debit mode: proved, and capped by the recorded reversals AND every
+ *     journaled shipment's and refund's relief, so what shipped is never reversed. A REFUSED reversal files the standing-debit
+ *     record (layers and units of the unshipped part) and, while the revenue-deferral unwind is still owed, says the nightly
+ *     unwind retries it and nothing is to be hand-posted (the unwind reverses it for a COMPLETED order too);
+ *  5. retire any pending sales-invoice post (no invoice is to be raised for a closed order) and write status COMPLETED.
+ *
+ * It creates NO refund and NO credit note, and the status write is a direct one: COMPLETED has no edge from ALLOCATED /
+ * PICKING / PACKING in the state machine, so this is the only door, and it is guarded by the predicate above.
+ * Idempotent: a repeat on an order this already closed (recognised by `noRefundClosedAt`, which also survives COMPLETED -> DELIVERED) answers `already_closed`.
+ * `noRefundClosedAt` is also what tells the nightly unwind to reverse the open Allocated debit for this order and keeps it out of the re-deferral.
+ */
+export async function closeOrderWithoutRefundInTx(
+  tx: Prisma.TransactionClient,
+  input: { orderId: string; userId: string | null },
+): Promise<CloseWithoutRefundResult> {
+  await lockSalesOrder(tx, input.orderId)
+  const order = await tx.salesOrder.findUnique({ where: { id: input.orderId }, select: NO_REFUND_CLOSE_ORDER_SELECT })
+  if (!order) throw new PermanentStatusTransitionError('Order not found')
+  // The durable marker: survives COMPLETED -> DELIVERED, so a repeat (a double click, a retried request) is a no-op whatever the status is now.
+  if (order.noRefundClosedAt) return { outcome: 'already_closed' }
+  const verdict = assessNoRefundClose(noRefundCloseFacts(order))
+  if (!verdict.eligible) throw new PermanentStatusTransitionError(verdict.reason)
+  await assertNoSalesInvoicePostingInFlight(tx, input.orderId, new Date())
+
+  // Read BEFORE the trim: the rows carry the layers and units of the debit (see recordStandingAllocationDebitOnCancel).
+  const rows = await tx.orderAllocation.findMany({
+    where: { orderId: input.orderId },
+    select: { lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true },
+  })
+  const committedLines = await tx.shipmentLine.findMany({
+    where: { shipment: { orderId: input.orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
+    select: { lineId: true, qty: true },
+  })
+
+  const trimmed = await trimUnshippedAllocationsForRefundTx(tx, {
+    orderId: input.orderId,
+    noDemand: true,
+    userId: input.userId,
+    cause: 'the order being closed without a refund (its invoice is gone and the unshipped units will not ship)',
+  })
+  // Nothing to release and nothing short: the order has nothing unshipped, it is not a partly shipped order to close this way.
+  const shippedByLine = new Map<string, Prisma.Decimal>()
+  for (const line of committedLines) shippedByLine.set(line.lineId, addMoney(shippedByLine.get(line.lineId) ?? toDecimal(0), line.qty))
+  const anyLineShort = order.lines.some((line) => toDecimal(line.qty).gt(shippedByLine.get(line.id) ?? toDecimal(0)))
+  if (trimmed.steps.length === 0 && trimmed.retiredPendingShipments.length === 0 && !anyLineShort) {
+    throw new PermanentStatusTransitionError('Everything on this order has already shipped, so there is nothing left to release. It completes through its shipments, not through this action.')
+  }
+  // The units of the unshipped part, from the trim's own plan: each step is what was taken off its row, and the row's snapshot less what
+  // stays (the row's remaining quantity) is those units.
+  const unshippedUnits = trimmed.steps.flatMap((step) => {
+    const row = rows.find((candidate) => candidate.lineId === step.lineId && candidate.productId === step.productId && candidate.warehouseId === step.warehouseId)
+    if (!row) return []
+    return reduceSnapshotByQty(parseCostLayerSnapshot(row.costLayerSnapshot), subtractMoney(toDecimal(row.qty), step.qty))
+  })
+
+  const unwindOwed = order.revenueDeferralUnwoundAmount === null
+  const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, [], {
+    why: 'order closed without a refund after the invoice its revenue was deferred from was deleted or voided; the unshipped units will not ship',
+    // The unwind is still owed: it re-runs this whole-open-debit reversal for a closed order too, so a refusal here must not advise a hand-post.
+    retriedByUnwind: unwindOwed,
+  })
+  if (reversal === 'not_reversed') {
+    await recordStandingAllocationDebitOnCancel(tx, input.orderId, unshippedUnits, { invoiceGone: true, unwindOwed })
+  }
+
+  await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
+  await tx.salesOrder.update({ where: { id: input.orderId }, data: { status: 'COMPLETED', noRefundClosedAt: new Date() } })
+  const releasedUnits = trimmed.steps.reduce((sum, step) => addMoney(sum, step.qty), toDecimal(0)).toString()
+  const reference = getSalesOrderReference({ id: input.orderId, orderNumber: order.orderNumber, externalOrderNumber: order.externalOrderNumber })
+  // The activity row is the activity log entry the operator reads AND the marker that makes a repeat close a no-op; it commits with the status.
+  await logActivityInTransaction(tx, {
+    userId: input.userId,
+    entityType: 'SALES_ORDER',
+    entityId: input.orderId,
+    action: NO_REFUND_CLOSE_ACTION,
+    tag: 'sales',
+    level: reversal === 'not_reversed' ? 'WARNING' : 'INFO',
+    description:
+      `Closed order ${reference} without a refund: its accounting invoice is gone, part of it had shipped, and the remaining ${releasedUnits} unit(s) will not ship. `
+      + `Status ${order.status} -> COMPLETED; the unshipped reservation was released`
+      + (trimmed.retiredPendingShipments.length > 0 ? ` and ${trimmed.retiredPendingShipments.length} pending shipment draft(s) were retired` : '')
+      + `. Allocated Inventory reversal: ${reversal === 'reversed' ? 'queued (DR Inventory / CR Allocated Inventory)' : reversal === 'nothing_open' ? 'nothing was open' : 'REFUSED - see the allocation_reversal_* and standing-debit records on this order'}. `
+      + 'No refund or credit note was created and nothing was sent to the storefront.',
+    metadata: { orderNumber: reference, previousStatus: order.status, newStatus: 'COMPLETED', reversal, releasedUnits },
+  })
+  return {
+    outcome: 'closed',
+    previousStatus: order.status,
+    reversal,
+    releasedProductIds: trimmed.syncProductIds,
+    releasedUnits,
+    retiredPendingShipments: trimmed.retiredPendingShipments,
   }
 }
 

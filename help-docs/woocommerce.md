@@ -315,7 +315,7 @@ The **Status Mapping** tab controls how WooCommerce statuses translate to One Tw
 | Cancelled | `cancelled` |
 | On Hold | `on-hold` |
 
-Other IMS status changes are not pushed back to WooCommerce. Releasing a hold in IMS is not pushed either: the WooCommerce order stays `on-hold` until you release it there.
+Other IMS status changes are not pushed back to WooCommerce. This includes **Close without refund** on a partly shipped order whose invoice is gone: the IMS order becomes Completed but WooCommerce is not told (a `completed` would email the customer), and a later WooCommerce `processing` does not move the IMS order back. Releasing a hold in IMS is not pushed either: the WooCommerce order stays `on-hold` until you release it there.
 
 The **Shipped** push fires when the order reaches Shipped in IMS — the last shipment on the order is shipped (in IMS or reported by the warehouse), or an operator sets the order to Shipped — and is sent **after** the shipment's tracking, so WooCommerce's completed email carries it. A partial shipment pushes tracking only.
 

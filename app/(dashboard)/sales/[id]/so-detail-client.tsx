@@ -27,7 +27,7 @@ import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuIte
 import {
   updateSalesOrderStatus, createRefund, retryRefundAccounting, cloneSalesOrder, deleteSalesOrder,
   updateSalesOrderNotes, updateSalesOrderAddressesAndNotes, generateInvoiceNumber,
-  addPayment, deletePayment, reverseLedgerPayment, releaseWithdrawalHold, previewReturnExchange,
+  addPayment, deletePayment, reverseLedgerPayment, releaseWithdrawalHold, closeOrderWithoutRefund, previewReturnExchange,
   type ReturnExchangeOffer, type ReturnExchangePreview, type SoDetail, type SoStatus,
 } from '@/app/actions/sales'
 import { sendSalesOrderEmail, sendInvoiceEmail } from '@/app/actions/email'
@@ -1470,6 +1470,22 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
     })
   }
 
+  function handleCloseWithoutRefund() {
+    if (!confirm(
+      'Close this order WITHOUT a refund?\n\n'
+      + 'Part of it has shipped and its accounting invoice has been voided or deleted, so there is no invoice to credit. '
+      + 'The order becomes COMPLETED, the units that have not shipped are released back to stock, and the Allocated Inventory held for them is reversed. '
+      + 'No refund or credit note is created and WooCommerce is not told. This cannot be undone.',
+    )) return
+    setError('')
+    startTransition(async () => {
+      const result = await closeOrderWithoutRefund(so.id)
+      if (!result.success) { setError(result.error ?? 'Failed'); return }
+      if (result.warning) setError(result.warning)
+      router.refresh()
+    })
+  }
+
   function handleClone() {
     startTransition(async () => {
       const result = await cloneSalesOrder(so.id)
@@ -1832,6 +1848,14 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={handleCancel} disabled={isPending}>
               <Ban className="h-4 w-4 mr-1" />Cancel
             </Button>
+          )}
+          {so.noRefundClose && (
+            // Only for a partly shipped order whose invoice is gone (it cannot be cancelled, and a refund has no invoice to credit).
+            <span title="Part of this order shipped and its invoice was voided or deleted. Close it without a refund: it becomes Completed and the unshipped units are released." className="inline-flex">
+              <Button variant="outline" size="sm" onClick={handleCloseWithoutRefund} disabled={isPending}>
+                <Ban className="h-4 w-4 mr-1" />Close without refund
+              </Button>
+            </span>
           )}
           {canDelete && (
             // The title lives on the wrapper, not the button: a disabled button swallows pointer

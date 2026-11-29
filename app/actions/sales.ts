@@ -176,14 +176,18 @@ import { PermanentStatusTransitionError, isPermanentStatusTransitionError } from
 import { headerTaxRateMismatch, resolveHeaderTaxRate, salesOrderMoneyRefusal } from '@/lib/domain/sales/sales-order-input-validation'
 import { markPaidRefusal } from '@/lib/domain/sales/mark-paid-guard'
 import { canTransitionSalesOrder } from '@/lib/domain/workflows/sales-order-state'
+import { NO_REFUND_CLOSE_FROM_STATUSES, assessNoRefundClose } from '@/lib/domain/sales/no-refund-close'
 import { readSingleXeroDocument } from '@/lib/connectors/xero/single-document'
 import { isPaymentStatusMismatch } from '@/lib/domain/sales/o2c-guards'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { paymentNotesForOrder } from '@/lib/domain/erasure/order-state'
 import {
   allocateSalesOrder,
+  NO_REFUND_CLOSE_ORDER_SELECT,
   cancelSalesOrderFulfillmentState,
+  closeOrderWithoutRefundInTx,
   lockSalesOrder,
+  noRefundCloseFacts,
   releaseOrderAllocationsForDeallocationInTx,
   releaseOrderAllocationsInTx,
   updateSalesOrderStatusUnderLock,
@@ -405,6 +409,11 @@ export type SoDetail = SoRow & {
    * all three.
    */
   settlement: SettlementVerdict
+  /**
+   * True when the order may be closed WITHOUT a refund (partly shipped, its accounting invoice voided or deleted; see
+   * lib/domain/sales/no-refund-close.ts). Decided from an unlocked read to show the button; the action decides again under the lock.
+   */
+  noRefundClose?: boolean
 }
 
 export type SoLineInput = {
@@ -1154,10 +1163,16 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   }
   const hasWooDutyTax = Object.values(wooDutyTax).some((v) => v !== null) || so.lines.some((l) => l.wcCustomsUnitValue != null)
 
+  const closeRow = NO_REFUND_CLOSE_FROM_STATUSES.has(so.status)
+    ? await db.salesOrder.findUnique({ where: { id }, select: NO_REFUND_CLOSE_ORDER_SELECT })
+    : null
+  const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow)).eligible : false
+
   return {
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     wooDutyTax: hasWooDutyTax ? wooDutyTax : null,
     settlement,
+    noRefundClose,
     customerId: so.customerId,
     updatedAt: so.updatedAt.toISOString(),
     discountTaxSplit: parseDiscountTaxSplit(so.discountTaxSplit),
@@ -2544,6 +2559,40 @@ export async function updateSalesOrderStatus(
   return applySalesOrderStatusTransition(id, targetStatus, extra, {
     pushStatusToWooCommerce: true,
   })
+}
+
+/**
+ * Close a PARTLY SHIPPED order WITHOUT a refund once its accounting invoice has been voided or deleted: status COMPLETED, the
+ * unshipped reservation released, the open Allocated Inventory debit of the unshipped part reversed (see
+ * `closeOrderWithoutRefundInTx` and lib/domain/sales/no-refund-close.ts for who qualifies). No refund and no credit note is
+ * created.
+ *
+ * Gated like every other order status change (`sales.process`). The status moves to COMPLETED in IMS only: IMS pushes only
+ * SHIPPED / CANCELLED / ON_HOLD to the storefront, and a WooCommerce `completed` is what emails the customer, so nothing is
+ * pushed here and the storefront order keeps the status it has (a later storefront `processing` is ignored for a COMPLETED order
+ * by the status sync's own state-machine check).
+ */
+export async function closeOrderWithoutRefund(id: string): Promise<{ success: boolean; error?: string; alreadyClosed?: boolean; warning?: string }> {
+  try {
+    const session = await requirePermission('sales.process')
+    const userId = session.user.id ?? null
+    const result = await db.$transaction((tx) => closeOrderWithoutRefundInTx(tx, { orderId: id, userId }), STOCK_TX_OPTIONS)
+    if (result.outcome === 'already_closed') return { success: true, alreadyClosed: true }
+    if (result.releasedProductIds.length > 0) {
+      try {
+        await enqueueStockSync(result.releasedProductIds, 'IMS_CHANGE')
+      } catch (syncError) {
+        console.error(syncError)
+      }
+    }
+    revalidatePath('/sales')
+    revalidatePath(`/sales/${id}`)
+    return result.reversal === 'not_reversed'
+      ? { success: true, warning: 'The order is closed and its reservation released, but the Allocated Inventory reversal was refused. See the order\'s activity for why and what to do.' }
+      : { success: true }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
+  }
 }
 
 export async function applySalesOrderStatusTransition(

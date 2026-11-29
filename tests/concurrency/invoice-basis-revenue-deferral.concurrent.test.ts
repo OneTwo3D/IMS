@@ -34,9 +34,9 @@ async function openRig() {
     import('@/lib/domain/accounting/invoice-basis-deferral'),
     import('@/lib/domain/accounting/invariants'),
   ])
-  const { cancelSalesOrderFulfillmentState } = await import('@/lib/domain/sales/allocation-service')
+  const { cancelSalesOrderFulfillmentState, closeOrderWithoutRefundInTx } = await import('@/lib/domain/sales/allocation-service')
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL!, max: 4 }) })
-  return { Prisma, db, appDb, createSalesOrderRefund, runDailyBatchSync, businessDay, completeAccountingDocumentDeletion, markInvoiceBasisDeferralUnwindOwed, collectAccountingInvariantRows, evaluateAccountingInvariantRows, cancelSalesOrderFulfillmentState }
+  return { Prisma, db, appDb, createSalesOrderRefund, runDailyBatchSync, businessDay, completeAccountingDocumentDeletion, markInvoiceBasisDeferralUnwindOwed, collectAccountingInvariantRows, evaluateAccountingInvariantRows, cancelSalesOrderFulfillmentState, closeOrderWithoutRefundInTx }
 }
 type Rig = Awaited<ReturnType<typeof openRig>>
 
@@ -138,6 +138,7 @@ async function clean(rig: Rig, fixtures: Fixture[]) {
     await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.shipmentLine.deleteMany({ where: { shipment: { orderId: fx.orderId } } }).catch(() => {})
     await db.shipment.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
+    await db.wmsOrderPushLink.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.orderAllocation.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.salesOrderLine.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.salesOrder.delete({ where: { id: fx.orderId } }).catch(() => {})
@@ -1143,6 +1144,321 @@ test('o3d-04dyj R3-3: a cancel whose Allocated reversal is REFUSED (no active ac
     assert.equal(standing.length, 1, 'the record of which layers and units stood was filed')
     assert.match(String(standing[0].description), /no refund will reverse this debit/, 'invoice-gone wording: no refund advice')
     assert.equal(await rig.db.orderAllocation.count({ where: { orderId: fx.orderId } }), 0, 'and the rows it describes are gone')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------------------------
+// No-refund close of a PARTLY SHIPPED order whose invoice is gone (owner ruling: COMPLETED, reservation released).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** 4 units allocated (A2 debited 40), 2 shipped and journaled (Group B relieved 20), then the invoice is deleted (deferral unwound) or voided (unwind owed). */
+async function partlyShippedInvoiceGone(rig: Rig, fixtures: Fixture[], how: 'deleted-and-unwound' | 'voided-unwind-owed' | 'invoice-stands') {
+  await clean(rig, [])
+  await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+  const suffix = suffixOf()
+  const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+  fixtures.push(fx)
+  assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+  await settleBatchJournals(rig, suffix)
+  await fx.ship(2, noonDaysAgo(2))
+  assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+  await settleBatchJournals(rig, suffix)
+  assert.equal(net(await journals(rig), '1210'), 20, 'A2 debited 40, the shipment relieved 20: 20 is open')
+  if (how === 'deleted-and-unwound') {
+    await rig.db.accountingDocumentDeletion.create({
+      data: { kind: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: fx.orderId, documentId: fx.orderId, externalDocumentId: `INV-${suffix}`, originalNumber: `INV-${suffix}`, releasedNumber: `INV-${suffix}-X`, targetStatus: 'VOIDED' },
+    })
+    assert.equal(await rig.completeAccountingDocumentDeletion(`INV-${suffix}`), 'completed')
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+  } else if (how === 'voided-unwind-owed') {
+    await voidInvoice(rig, suffix)
+  }
+  // The shipped 2 units are gone from stock; the other 2 are still reserved.
+  await rig.db.stockLevel.updateMany({ where: { productId: fx.productId }, data: { quantity: 2, reservedQty: 2 } })
+  await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+  return { fx, suffix }
+}
+
+function closeOrder(rig: Rig, orderId: string) {
+  return rig.appDb.$transaction((tx) => rig.closeOrderWithoutRefundInTx(tx as never, { orderId, userId: null }), { timeout: 30_000 })
+}
+
+test('no-refund close: partly shipped, invoice deleted: COMPLETED, reservation released, only the UNSHIPPED part of Allocated reversed, no refund, stranded check clears', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    const before = rig.evaluateAccountingInvariantRows(await rig.collectAccountingInvariantRows(rig.db as never)).filter((f) => f.orderId === fx.orderId && f.code === 'invoice_basis_allocation_stranded')
+    assert.equal(before.length, 1, 'before the close the partly shipped order is reported as holding a stranded Allocated debit')
+
+    const result = await closeOrder(rig, fx.orderId)
+    assert.equal(result.outcome, 'closed')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.status, 'COMPLETED')
+    assert.equal(Number(order.allocationReversalAmount), 20, 'capped by the shipment relief: only the unshipped 2 units x 10')
+    const all = await journals(rig)
+    assertBalanced(all, 'closed')
+    assert.equal(net(all, '1210'), 0, 'Allocated Inventory nets to zero')
+    assert.equal(await rig.db.salesOrderRefund.count({ where: { orderId: fx.orderId } }), 0, 'no refund')
+    assert.equal(await rig.db.accountingSyncLog.count({ where: { referenceType: 'SalesOrder', referenceId: fx.orderId, type: { in: ['CREDIT_NOTE', 'CREDIT_NOTE_ALLOCATION'] } } }), 0, 'no credit note')
+    const stock = await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId } })
+    assert.equal(Number(stock.reservedQty), 0, 'the unshipped reservation was released')
+    const rows = await rig.db.orderAllocation.findMany({ where: { orderId: fx.orderId } })
+    assert.equal(rows.reduce((sum, row) => sum + Number(row.qty), 0), 2, 'the allocation row keeps only what the dispatched shipment covers')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: fx.orderId, action: 'closed_without_refund_invoice_gone' } }), 1, 'activity entry')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: fx.orderId, action: 'allocation_debit_standing_on_cancel' } }), 0)
+    assert.deepEqual(allocStranded(rig, await rig.collectAccountingInvariantRows(rig.db as never), fx.orderId), [], 'the stranded-Allocated check no longer reports the order')
+    assert.equal(rig.evaluateAccountingInvariantRows(await rig.collectAccountingInvariantRows(rig.db as never)).filter((f) => f.orderId === fx.orderId && f.code === 'invoice_basis_allocation_stranded').length, 0)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close: two concurrent closes and a repeat: exactly one closes, one reversal is raised, the rest are no-ops', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    const results = await Promise.all([closeOrder(rig, fx.orderId), closeOrder(rig, fx.orderId)])
+    assert.deepEqual(results.map((r) => r.outcome).sort(), ['already_closed', 'closed'])
+    assert.deepEqual((await closeOrder(rig, fx.orderId)).outcome, 'already_closed', 'a later repeat is a no-op too')
+    const reversals = await rig.db.accountingSyncLog.count({ where: { type: 'ALLOCATION_REVERSAL', referenceId: fx.orderId, status: { not: 'CANCELLED' } } })
+    assert.equal(reversals, 1, 'one Allocated reversal only')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.allocationReversalAmount), 20)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: fx.orderId, action: 'closed_without_refund_invoice_gone' } }), 1)
+    assert.equal(net(await journals(rig), '1210'), 0)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close: invoice voided, unwind STILL OWED: the close reverses the unshipped debit, then the nightly unwind posts the deferral unwind and does NOT credit Allocated again', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'voided-unwind-owed')
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+    assert.equal(net(await journals(rig), '1210'), 0, 'reversed at the close')
+    const run = await rig.runDailyBatchSync()
+    assert.deepEqual(run.errors, [])
+    const all = await journals(rig)
+    assertBalanced(all, 'close then unwind')
+    assert.equal(net(all, '1210'), 0, 'the unwind capped its own Allocated reversal at what is open (nothing): no double credit')
+    assert.equal(net(all, '2100'), 0, 'Unearned Revenue nets to zero')
+    assert.equal(net(all, '4000'), 0, 'Sales nets to zero')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.allocationReversalAmount), 20)
+    assert.deepEqual(allocStranded(rig, await rig.collectAccountingInvariantRows(rig.db as never), fx.orderId), [])
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close: reversal REFUSED (no ledger) while the unwind is owed: no hand-post advice anywhere; the nightly unwind then reverses it for the COMPLETED order', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'voided-unwind-owed')
+    await rig.db.setting.deleteMany({ where: { key: 'plugin_xero_enabled' } })
+    const result = await closeOrder(rig, fx.orderId)
+    assert.equal(result.outcome, 'closed')
+    if (result.outcome === 'closed') assert.equal(result.reversal, 'not_reversed')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.status, 'COMPLETED', 'closed and released all the same')
+    const rows = await rig.db.activityLog.findMany({ where: { entityId: fx.orderId, action: { in: ['allocation_reversal_unproved', 'allocation_debit_standing_on_cancel', 'closed_without_refund_invoice_gone'] } } })
+    assert.ok(rows.some((row) => row.action === 'allocation_debit_standing_on_cancel'), 'the standing-debit record is filed')
+    const handPost = /Post (CR|DR) [^.]* by hand|Post the DR Inventory \/ CR Allocated Inventory reversal by hand|Reverse by hand|post the journal by hand/
+    for (const row of rows) assert.doesNotMatch(String(row.description), handPost, `${row.action}: no hand-post instruction while the unwind is owed`)
+    assert.match(String(rows.find((row) => row.action === 'allocation_debit_standing_on_cancel')?.description), /£20\.00/, 'the record carries the unshipped part only (2 x 10), not the whole 40')
+
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    const all = await journals(rig)
+    assert.equal(net(all, '1210'), 0, 'the unwind reversed the open Allocated debit of the COMPLETED order')
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount), 20)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close: refused when the invoice still stands, and when nothing has shipped', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'invoice-stands')
+    await assert.rejects(closeOrder(rig, fx.orderId), /invoice still stands.*refund/)
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.status, 'ALLOCATED')
+    assert.equal(order.allocationReversalAmount, null, 'nothing reversed')
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId } })).reservedQty), 2, 'nothing released')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+  const rig2 = await openRig()
+  const fixtures2: Fixture[] = []
+  try {
+    await clean(rig2, [])
+    await setup(rig2, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig2, suffix, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures2.push(fx)
+    assert.deepEqual((await rig2.runDailyBatchSync()).errors, [])
+    await voidInvoice(rig2, suffix)
+    await assert.rejects(closeOrder(rig2, fx.orderId), /Nothing on this order has shipped.*cancelled/)
+  } finally {
+    await clean(rig2, fixtures2)
+    await close(rig2)
+  }
+})
+
+test('no-refund close H1: an ORDINARY order whose invoice was voided, whose last shipment goes out and which Woo completes (status COMPLETED, no marker) is NOT reversed by the unwind: Group B relieves Allocated once', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    assert.equal(net(await journals(rig), '1210'), 40)
+    await voidInvoice(rig, suffix) // the unwind is owed, not yet run
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    await fx.ship(4) // the whole order ships; the batch has not journaled it
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'COMPLETED' } }) // Woo completed
+    const run = await rig.runDailyBatchSync()
+    assert.deepEqual(run.errors, [])
+    const all = await journals(rig)
+    assertBalanced(all, 'ordinary completed')
+    assert.equal(net(all, '1210'), 0, 'Allocated credited once (by Group B), not twice')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.allocationReversalAmount, null, 'the unwind raised no Allocated reversal for an ordinary COMPLETED order')
+    assert.equal(order.noRefundClosedAt, null)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close H1: the whole-open-debit reversal REFUSES while a dispatched shipment is not yet journaled (the cancel path is protected too)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'voided-unwind-owed')
+    await fx.ship(1, noonDaysAgo(0)) // dispatched after the last batch: not journaled
+    const { reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+    const outcome = await rig.appDb.$transaction((tx) => reverseOrphanedAllocationPosting(tx as never, fx.orderId, [], { why: 'test' }), { timeout: 30_000 })
+    assert.equal(outcome, 'not_reversed')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.allocationReversalAmount, null)
+    assert.match(String((await rig.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'allocation_reversal_unproved' } }))?.description), /not been journaled yet/)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close H2: refused while the warehouse still holds a live order for it; a cancelled push link does not block', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'MS-1', state: 'SYNCED' } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Cancel the remainder at the warehouse first/)
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).status, 'ALLOCATED')
+    await rig.db.wmsOrderPushLink.update({ where: { orderId: fx.orderId }, data: { state: 'CANCELLED' } })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await rig.db.wmsOrderPushLink.deleteMany({ where: { connector: 'mintsoft', externalOrderId: 'MS-1' } }).catch(() => {})
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close M1/M2: a re-issued invoice after the close is NOT re-deferred, and the marker survives COMPLETED -> DELIVERED (repeat is a no-op)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx, suffix } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+    assert.ok((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).noRefundClosedAt, 'the durable marker is set')
+    await reissue(rig, fx, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    assert.equal((await journals(rig)).filter((j) => /re-deferral/i.test(j.narration)).length, 0, 'no re-deferral for a closed order')
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'DELIVERED' } })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'already_closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close L9: a partial refund of an unshipped unit first: the reversal is capped by shipment AND refund relief (40 - 20 - the refund recorded relief)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await fx.ship(2, noonDaysAgo(2))
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    const refund = await rig.createSalesOrderRefund(rig.db, {
+      orderId: fx.orderId,
+      lines: [{ lineId: fx.lineId, productId: fx.productId, description: 'ib', qty: 1, totalBase: 100 }],
+      reason: 'Line cancelled', creditNotePrefix: `IB${suffix.slice(0, 6)}r-`,
+      accountingSettings, activeAccountingConnector: 'xero',
+    })
+    assert.equal(refund.success, true)
+    if (!refund.success) return
+    await rig.db.salesOrderRefund.update({ where: { id: refund.createdRefund.id }, data: { accountingRetryRequired: false } })
+    const refundRelief = Number((await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refund.createdRefund.id } })).allocatedReliefAmount ?? 0)
+    await voidInvoice(rig, suffix)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await rig.db.stockLevel.updateMany({ where: { productId: fx.productId }, data: { quantity: 2, reservedQty: 2 } })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.allocationReversalAmount), 20 - refundRelief, 'capped by the shipment relief (20) and whatever relief the refund recorded')
+    assert.equal(order.status, 'COMPLETED')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close L6: an order whose goods have all shipped has nothing to release: refused, nothing changed', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const suffix = suffixOf()
+    const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(5), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, suffix)
+    await fx.ship(4, noonDaysAgo(2))
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await voidInvoice(rig, suffix)
+    await assert.rejects(closeOrder(rig, fx.orderId), /nothing left to release/)
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(order.status, 'ALLOCATED')
+    assert.equal(order.noRefundClosedAt, null)
   } finally {
     await clean(rig, fixtures)
     await close(rig)

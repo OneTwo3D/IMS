@@ -267,6 +267,6 @@ test('o3d-04dyj R2-5: the candidate read starts from the unpaid ORDERS touched s
 
 test('the unwind refusal errors name the Allocated Inventory debit of a CANCELLED order only', async () => {
   const { unwindRefusalAllocatedDebitNote } = await import('@/lib/domain/accounting/invoice-basis-deferral')
-  assert.match(unwindRefusalAllocatedDebitNote('CANCELLED'), /Allocated Inventory debit \(DR Allocated Inventory \/ CR Inventory, Group A2\) also stays standing/)
-  assert.equal(unwindRefusalAllocatedDebitNote('ALLOCATED'), '')
+  assert.match(unwindRefusalAllocatedDebitNote({ status: 'CANCELLED' }), /Allocated Inventory debit \(DR Allocated Inventory \/ CR Inventory, Group A2\) also stays standing/)
+  assert.equal(unwindRefusalAllocatedDebitNote({ status: 'ALLOCATED' }), '')
 })
