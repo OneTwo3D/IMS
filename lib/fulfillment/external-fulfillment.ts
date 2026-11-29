@@ -1341,24 +1341,11 @@ export async function applyExternalFulfillmentUpdate(
     }
   }
 
-  // The shipments THIS warehouse despatch drove to SHIPPED are recorded against the link (one application per shipment), so that "what the warehouse was sent has
+  // The shipments this warehouse despatch accounts for are recorded against the link (one application per shipment), so that "what the warehouse was sent has
   // been despatched" can later be proven from the warehouse's own despatches and not from any shipment that happens to sit in the same IMS warehouse. Additive and
-  // best effort: a failed write never fails the despatch (the close of an order then simply keeps refusing).
-  if (update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source) && shippedInBatch.length > 0) {
-    try {
-      const appliedLink = await db.wmsOrderPushLink.findUnique({ where: { orderId: order.id }, select: { id: true, scopeVersion: true } })
-      if (appliedLink) {
-        for (const shipmentId of shippedInBatch) {
-          await db.wmsDespatchApplication.upsert({
-            where: { idempotencyKey: `${appliedLink.id}:shipment:${shipmentId}` },
-            create: { linkId: appliedLink.id, scopeVersion: appliedLink.scopeVersion, idempotencyKey: `${appliedLink.id}:shipment:${shipmentId}`, shipmentIds: [shipmentId] },
-            update: {},
-          })
-        }
-      }
-    } catch (recordError) {
-      console.error('[external-fulfillment] could not record the warehouse despatch against its link:', recordError)
-    }
+  // best effort: a failed write never fails the despatch (the close of an order then simply keeps refusing), and a re-poll repairs a record that is missing.
+  if (update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source)) {
+    await recordWholeOrderDespatchApplications(db, order.id, [...shippedInBatch])
   }
 
   // The whole batch is applied: only now is "the order still owes more" a fact (an order that reached SHIPPED in the batch gets the dispatched e-mail, not a partial one).
@@ -1469,4 +1456,52 @@ export async function applyExternalFulfillmentUpdate(
   // push is retried instead of being lost for good (o3d-zvec.15).
 
   return { success: true }
+}
+
+/**
+ * Record, against the order's whole-order push link, the shipments a warehouse despatch accounts for: the ones this call drove to SHIPPED (`drivenShipmentIds`)
+ * and the ones already SHIPPED in the warehouse's own IMS warehouse since the link was created (a re-poll, or a crash after the shipment committed but before
+ * its record was written, must repair a missing record). A shipment shipped before the link existed, one in another warehouse, or one without a shipped time is
+ * not recorded. One idempotent upsert per shipment, each in its own try/catch so one failure never skips the rest or fails the despatch. Nothing is recorded
+ * for an order with no link or a split (MIXED) link, whose scoped despatch writes its own application.
+ */
+export async function recordWholeOrderDespatchApplications(
+  client: Pick<typeof db, 'wmsOrderPushLink' | 'shipment' | 'salesOrder' | 'wmsDespatchApplication'>,
+  orderId: string,
+  drivenShipmentIds: readonly string[],
+): Promise<void> {
+  let link: { id: string; scopeVersion: number }
+  let already: string[] = []
+  try {
+    const row = await client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { id: true, scopeVersion: true, scopeMode: true, createdAt: true, pushWarehouseId: true } })
+    if (!row || row.scopeMode === 'MIXED') return
+    link = { id: row.id, scopeVersion: row.scopeVersion }
+    try {
+      const orderRow = await client.salesOrder.findUnique({ where: { id: orderId }, select: { shipFromWarehouseId: true } })
+      const warehouseId = row.pushWarehouseId ?? orderRow?.shipFromWarehouseId ?? null
+      const rows = await client.shipment.findMany({
+        where: { orderId, status: 'SHIPPED', id: { notIn: [...drivenShipmentIds] }, shippedAt: { gte: row.createdAt }, ...(warehouseId ? { warehouseId } : {}) },
+        select: { id: true },
+      })
+      already = rows.map((shipment) => shipment.id)
+    } catch (readError) {
+      console.error('[external-fulfillment] could not read the already-shipped shipments to record against the link:', readError)
+    }
+  } catch (readError) {
+    console.error('[external-fulfillment] could not read the push link to record the warehouse despatch against:', readError)
+    return
+  }
+  const candidates = [...new Set([...drivenShipmentIds, ...already])]
+  for (const shipmentId of candidates) {
+    const idempotencyKey = `${link.id}:shipment:${shipmentId}`
+    try {
+      await client.wmsDespatchApplication.upsert({
+        where: { idempotencyKey },
+        create: { linkId: link.id, scopeVersion: link.scopeVersion, idempotencyKey, shipmentIds: [shipmentId] },
+        update: {},
+      })
+    } catch (recordError) {
+      console.error('[external-fulfillment] could not record the warehouse despatch of a shipment against its link:', recordError)
+    }
+  }
 }
