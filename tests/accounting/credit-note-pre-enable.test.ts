@@ -440,8 +440,6 @@ test('[#1127 R1 L6] BOTH runners route a settlement wait through its own hand-ba
   const check = create.indexOf('const duplicateRefusal = await salesCreditNoteDuplicateRefusal(entryId, referenceType, referenceId, payload)')
   assert.ok(check > 0 && check < create.indexOf("lease.fenceBeforeRemoteWrite('credit-note')"), 'the duplicate check runs before the fence')
   assert.ok(create.includes('if (duplicateRefusal) return duplicateRefusal'))
-  const fn = src.slice(src.indexOf('async function salesCreditNoteDuplicateRefusal('))
-  assert.match(fn.slice(0, 900), /const checkOn = await isCreditNoteDuplicateCheckEnabled\(db\)\n  if \(checkOn === false\) return null/, 'behind its switch, read through the system-switches registry')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -744,13 +742,85 @@ test('[ta0oi L1] a failed switch read keeps the last good value; with none it is
   resetCreditNoteDuplicateCheckCache()
 })
 
-test('[ta0oi r1 LOW-2] the create path holds the credit note back (a wait, no retry spent) when the switch is unknown, and runs no Xero read', async () => {
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
-  const fn = src.slice(src.indexOf('async function salesCreditNoteDuplicateRefusal('), src.indexOf('async function salesCreditNoteDuplicateRefusal(') + 2500)
-  const unknown = fn.indexOf('checkOn === null')
-  assert.ok(unknown > 0 && unknown < fn.indexOf('readOrderCreditNotesFromXero'), 'decided before any Xero read')
-  assert.match(fn.slice(unknown, unknown + 900), /notPosted: \{ reason: 'awaiting-budget'/)
+const REFUSAL_NOW = Date.parse('2026-11-29T12:00:00Z')
+const DAY = 86_400_000
+const REFUSAL_ROW = { attemptRevision: 1, retryCount: 0 }
+/** Deps that FAIL the test on any Xero read or any db read: the unknown-switch path must reach none of them. */
+const noReads = (over: Record<string, unknown> = {}) => ({
+  now: () => REFUSAL_NOW,
+  readRefund: async () => { throw new Error('refund read while the switch is unknown') },
+  readKeys: async () => { throw new Error('keys read while the switch is unknown') },
+  readFromXero: async () => { throw new Error('LIVE XERO READ while the switch is unknown') },
+  recordHold: async () => { throw new Error('hold written while the switch is unknown') },
+  ...over,
+}) as never
+
+test('[rkqqb R2-LOW-2/LOW-4] create path, switch unknown: a dedicated awaiting-switch wait (no retry spent, 30 min), no Xero read, and it is a settlement wait with its own delay and evidence action', async () => {
+  const p = await import('@/lib/connectors/xero/sync-processor')
+  const r = await p.salesCreditNoteDuplicateRefusal('row-1', 'SalesOrderRefund', 'ref-1', {} as never, noReads({ readSwitch: async () => null, awaitingSwitchEvidence: async () => [] }))
+  assert.equal(r?.success, false)
+  assert.equal(r?.notPosted?.reason, 'awaiting-switch')
+  assert.equal(r?.notPosted?.retryDelayMs, p.AWAITING_SWITCH_RETRY_DELAY_MS)
+  assert.equal(r?.notPosted?.recordEvidence, true, 'the first wait leaves evidence')
+  assert.equal(p.isSettlementWait('awaiting-switch'), true)
+  assert.equal(p.handsBackUnsentWithoutAttempt('awaiting-switch'), true)
+  assert.equal(p.unsentHandBackDelayMs('awaiting-switch'), p.AWAITING_SWITCH_RETRY_DELAY_MS)
+  assert.equal(p.AWAITING_SWITCH_EVIDENCE_ACTION, 'xero_sync_awaiting_switch_before_post')
+  // Off: nothing, no read either.
+  assert.equal(await p.salesCreditNoteDuplicateRefusal('row-1', 'SalesOrderRefund', 'ref-1', {} as never, noReads({ readSwitch: async () => false })), null)
+})
+
+test('[rkqqb R2-LOW-1] unknown switch: evidence once a day, and after 3 days of continuous waiting the row FAILS for a person (no wait), still with no Xero read', async () => {
+  const p = await import('@/lib/connectors/xero/sync-processor')
+  const at = (hoursAgo: number) => new Date(REFUSAL_NOW - hoursAgo * 3_600_000)
+  const run = (evidence: Date[]) => p.salesCreditNoteDuplicateRefusal('row-1', 'SalesOrderRefund', 'ref-1', {} as never, noReads({ readSwitch: async () => null, awaitingSwitchEvidence: async () => evidence }))
+  const sameDay = await run([at(2)])
+  assert.equal(sameDay?.notPosted?.reason, 'awaiting-switch')
+  assert.equal(sameDay?.notPosted?.recordEvidence, false, 'evidence already written today')
+  const nextDay = await run([at(25)])
+  assert.equal(nextDay?.notPosted?.recordEvidence, true, 'a day on: one more evidence row')
+  const young = await run([at(50), at(26), at(2)])
+  assert.equal(young?.notPosted?.reason, 'awaiting-switch', 'under 3 days: still waiting')
+  const old = await run([at(24 * 3 + 1), at(49), at(25)])
+  assert.equal(old?.success, false)
+  assert.equal(old?.notPosted, undefined, 'failed, not another wait')
+  assert.match(old?.error ?? '', /3 days/)
+  assert.match(old?.error ?? '', /retry this row/i)
+  assert.deepEqual(p.unknownSwitchWaitVerdict([], REFUSAL_NOW), { fail: false, recordEvidence: true })
+  assert.equal(p.unknownSwitchWaitVerdict([new Date(REFUSAL_NOW - 4 * DAY)], REFUSAL_NOW).fail, false, 'one old row alone is not continuous waiting')
+})
+
+test('[rkqqb R2-LOW-1] a missing switch definition is a programming error: the read throws instead of reporting unknown', async () => {
+  const sw = await import('@/lib/domain/settings/system-switches')
+  const o = await import('@/lib/connectors/xero/order-credit-notes')
+  assert.ok(sw.findSwitch(o.CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY), 'the definition exists')
+  const src = (await import('node:fs')).readFileSync('lib/connectors/xero/order-credit-notes.ts', 'utf8')
+  const fn = src.slice(src.indexOf('export async function isCreditNoteDuplicateCheckEnabled('))
+  assert.match(fn.slice(0, 700), /if \(!def\) throw new Error\(/)
+})
+
+test('[rkqqb R2-LOW-4] the create path records the duplicate hold (found, or cleared) with the refund and row ids, and refuses naming the credit note', async () => {
+  const p = await import('@/lib/connectors/xero/sync-processor')
+  const held: Array<[string, string, unknown]> = []
+  const xeroCn = { creditNoteId: 'cn-x', creditNoteNumber: 'CN-9', reference: 'SC-158700', status: 'AUTHORISED', total: 40, date: '2026-11-12', byOrder: [], byRefund: ['158700'] }
+  const keys = { keys: {}, imsCreditNotes: new Map(), externalRefundIdOf: new Map([['ref-1', '158700']]), refunds: [refundKey({ id: 'ref-1', creditNoteId: null })] }
+  const deps = (creditNotes: unknown[]) => ({
+    now: () => REFUSAL_NOW, readSwitch: async () => true,
+    readRefund: async () => ({ orderId: 'o-1', statedGrossForeign: null, order: { currency: 'GBP' } }),
+    readKeys: async () => keys, readFromXero: async () => ({ ok: true, creditNotes }), readRow: async () => REFUSAL_ROW,
+    recordHold: async (refundId: string, rowId: string, found: unknown) => { held.push([refundId, rowId, found]) },
+  }) as never
+  const dup = await p.salesCreditNoteDuplicateRefusal('row-1', 'SalesOrderRefund', 'ref-1', { orderTotal: 40 } as never, deps([xeroCn]))
+  assert.equal(dup?.success, false)
+  assert.match(dup?.error ?? '', /Xero already holds/)
+  assert.equal(held.length, 1)
+  assert.equal(held[0]![0], 'ref-1')
+  assert.equal(held[0]![1], 'row-1')
+  assert.deepEqual((held[0]![2] as Array<{ creditNoteId: string }>).map((c) => c.creditNoteId), ['cn-x'])
+  const none = await p.salesCreditNoteDuplicateRefusal('row-1', 'SalesOrderRefund', 'ref-1', { orderTotal: 40 } as never, deps([]))
+  assert.equal(none, null)
+  assert.equal(held.length, 2)
+  assert.deepEqual(held[1]![2], [], 'nothing found: the hold is cleared')
 })
 
 test('[ta0oi L3] recordDuplicateHold writes under the refund row lock, and leaves out a credit note acknowledged meanwhile', async () => {
