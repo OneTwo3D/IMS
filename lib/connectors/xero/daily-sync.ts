@@ -865,6 +865,13 @@ export function takeDailyBatchWindow<T>(
  */
 type DailyBatchRecreateVerdict = { blocked: boolean; refusal: string | null }
 
+const ALLOCATED_REVERSAL_WHY = 'the order was cancelled or closed without a refund and the invoice its revenue was deferred from has been deleted or voided; the unshipped units will not ship'
+
+/** The nightly run's error when the Allocated reversal of a cancelled or closed order was refused: the cause is fixed, never a hand-post. */
+function allocatedReversalRefusedError(label: string): string {
+  return `Group A1 Allocated reversal: order ${label}: the Allocated Inventory reversal for its unshipped units was refused (see the allocation_reversal_* record on the order for why); the nightly run retries it every night until it is raised. Fix the cause named in that record; do NOT post the reversal by hand (the nightly run is the only path for it and would reverse it a second time)`
+}
+
 /** Codex round 17: the refusal for a daily batch whose cancelled/failed row was settled BY HAND as posted. Pure, so the operator wording is rendered by the tests. */
 export function dailyBatchAssertedRefusal(type: string, describeAsserted: string): string {
   return withLedgerCheck(`Daily batch ${type} not recreated: ${describeAsserted} — that row was settled BY HAND as ` +
@@ -3002,6 +3009,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
   // for what is still open, dated the day the invoice went (subject to the lock rule), one journal per date, and records
   // the pounds and the journal on the order in the same transaction. A figure that cannot be proved is refused and
   // reported; the order stays owed. Only INVOICE-basis orders are ever marked, so with none this reads nothing else.
+  const reversalAttemptedOrderIds = new Set<string>()
   groupA1UnwindSkip: try {
     batchLock.assertHeld('Group A1 (deferral unwind)')
     if (lockBlocked) break groupA1UnwindSkip
@@ -3013,6 +3021,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     })
     if (owed.length > 0) {
       const unwindPlans: Array<{ date: string; rows: Array<{ orderId: string; amount: string }>; referenceId: string; movedFromLockedDays: string[] }> = []
+      const refusedReversals: Array<{ orderId: string; label: string }> = []
       await db.$transaction(async (tx) => {
         await lockSalesOrders(tx, owed.map((row) => row.id).sort())
         const orders = await tx.salesOrder.findMany({
@@ -3034,7 +3043,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         })
         const refs = orders.map((order) => order.revenueDeferredBatchRef).filter((ref): ref is string => !!ref)
         const postedRefs = await deferralJournalsThatMayHavePosted(tx, refs)
-        const ready: Array<{ orderId: string; amount: string; day: string | null; cancelled: boolean }> = []
+        const ready: Array<{ orderId: string; label: string; amount: string; day: string | null; cancelled: boolean }> = []
         for (const order of orders) {
           const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
           const open = openInvoiceBasisDeferral(order)
@@ -3048,7 +3057,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           }
           // Dated on the deferral journal's own day (the invoice's document day it was deferred on), so the reversal
           // lands where the invoice's void lands in Xero; subject to the lock rule like every batch journal.
-          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
+          ready.push({ orderId: order.id, label, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
         }
         const dated = groupByPostingDate(ready, (row) => row.day, dateContext)
         for (const group of dated.groups) {
@@ -3082,24 +3091,92 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               data: { revenueDeferralUnwoundAmount: row.amount, revenueDeferralUnwoundAt: new Date(), revenueDeferralUnwindRef: toDecimal(row.amount).greaterThan(0) ? referenceId : null },
             })
             if (stamped.count !== 1) throw new Error(`Group A1 unwind: order ${row.orderId} was unwound concurrently; the whole unwind is rolled back and retried next run`)
-            // A CANCELLED (or no-refund-closed, COMPLETED) order never ships its unshipped units, so A2's debit for them would stand for good: reverse what is still open
-            // (DR Inventory / CR Allocated Inventory), proved and capped by the one allocation-reversal implementation.
+            // A CANCELLED (or no-refund-closed, COMPLETED) order never ships its unshipped units, so A2's debit for them would stand for good: reverse what
+            // is still open (DR Inventory / CR Allocated Inventory), proved and capped by the one allocation-reversal implementation. The Unearned Revenue
+            // unwind above is posted and stamped whatever this answers (a permanent refusal must not hold the deferral in Unearned Revenue for ever); a
+            // refused reversal is its OWN obligation, retried every night by the Allocated reversal retry below and reported until it is raised.
             if (row.cancelled) {
               const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
               // Already row-locked above (lockSalesOrders); this is the registered order lock the enqueue fence checks for.
               await lockSalesOrder(tx, row.orderId)
-              await reverseOrphanedAllocationPosting(tx, row.orderId, [], {
-                why: 'the order was cancelled or closed without a refund and the invoice its revenue was deferred from has been deleted or voided; the unshipped units will not ship',
+              const reversal = await reverseOrphanedAllocationPosting(tx, row.orderId, [], {
+                why: ALLOCATED_REVERSAL_WHY,
+                retriedByUnwind: true,
               })
+              if (reversal === 'not_reversed') refusedReversals.push({ orderId: row.orderId, label: row.label })
+              reversalAttemptedOrderIds.add(row.orderId)
             }
           }
           unwindPlans.push({ date: group.date, rows: group.rows, referenceId, movedFromLockedDays: group.movedFromLockedDays })
         }
       })
       for (const plan of unwindPlans) await reportLockedPeriodMoves('A1', plan.date, plan.movedFromLockedDays, lockDate)
+      for (const refused of refusedReversals) result.errors.push(allocatedReversalRefusedError(refused.label))
     }
   } catch (e) {
     result.errors.push(`Group A1 unwind error: ${String(e)}`)
+  }
+
+  // --- Allocated reversal retry: the nightly unwind is the ONLY path for the Allocated reversal ---
+  //
+  // A cancelled (or closed-without-refund) order whose invoice-based deferral has been unwound still holds whatever of A2's Allocated Inventory
+  // debit nothing has relieved. The unwind above attempts that reversal in its own run; a refusal (no ledger, accounts not mapped, a relief that
+  // cannot be read, an unproved debit, a dispatched shipment not yet journaled, not queued) used to be recorded and then never tried again. Nobody
+  // posts it by hand (a hand-posted journal is not recorded by IMS and the reversal would be raised again), so every night this retries it for each
+  // such order with an open debit; the reversal is proved and capped at what is open, so a retry that finds nothing open raises nothing, and a
+  // stuck one is reported here every night until the cause is fixed. Independent of the Unearned Revenue unwind: that is stamped whatever this does.
+  groupAllocatedRetrySkip: try {
+    batchLock.assertHeld('Group A1 (Allocated reversal retry)')
+    if (lockBlocked) break groupAllocatedRetrySkip
+    let cursor: string | undefined
+    let attempts = 0
+    for (;;) {
+      batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
+      const page = await db.salesOrder.findMany({
+        where: {
+          revenueDeferralBasis: 'INVOICE',
+          revenueDeferralUnwoundAmount: { not: null },
+          inventoryAllocatedDate: { not: null },
+          OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
+        },
+        select: {
+          id: true, orderNumber: true, externalOrderNumber: true, allocationBatchAmount: true, allocationReversalAmount: true,
+          shipments: { select: { allocatedReliefAmount: true } },
+          refunds: { select: { allocatedReliefAmount: true } },
+        },
+        orderBy: { id: 'asc' },
+        take: 200,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      })
+      if (page.length === 0) break
+      cursor = page[page.length - 1].id
+      const open = page.filter((order) => {
+        if (reversalAttemptedOrderIds.has(order.id)) return false
+        let remaining = toDecimal(order.allocationBatchAmount ?? 0).sub(toDecimal(order.allocationReversalAmount ?? 0))
+        for (const row of [...order.shipments, ...order.refunds]) remaining = remaining.sub(toDecimal(row.allocatedReliefAmount ?? 0))
+        return remaining.greaterThan('0.01')
+      })
+      for (const order of open) {
+        if (attempts >= batchLimit) break
+        attempts += 1
+        const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
+        // Each order in its own try: one that throws (a deadlock, a lock timeout, a bad row) is reported by name and the pass goes on to the next,
+        // so a single poisoned order cannot stop the retry for every other order every night.
+        try {
+          const reversal = await db.$transaction(async (tx) => {
+            const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+            await lockSalesOrder(tx, order.id)
+            return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
+          })
+          if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+        } catch (e) {
+          result.errors.push(`Group A1 Allocated reversal: order ${label}: the retry failed with an error (${String(e)}); the nightly run tries again, and the other orders were still retried`)
+        }
+      }
+      if (attempts >= batchLimit || page.length < 200) break
+    }
+  } catch (e) {
+    result.errors.push(`Group A1 Allocated reversal retry error: ${String(e)}`)
   }
 
   // --- Group A1 (re-deferral): the order was re-invoiced after its unwind ---

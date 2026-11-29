@@ -440,15 +440,18 @@ export function unwindReversesAllocatedDebit(order: { status: string; noRefundCl
 }
 
 /**
- * Appended to the nightly A1 unwind's refusal errors. A CANCELLED (or no-refund-closed) order's unwind also reverses the Allocated
- * Inventory debit (Group A2: DR Allocated Inventory / CR Inventory) the order still holds, so a refused unwind leaves that debit
- * standing as well, and the operator reading the error needs to know it. Empty for any other order.
+ * Appended to the nightly A1 unwind's refusal errors. A CANCELLED (or no-refund-closed) order's unwind also reverses whatever of the
+ * Allocated Inventory debit (Group A2) the order still holds open, in the same run, so a refused unwind leaves that reversal owed too and
+ * the operator reading the error needs to know it AND that the unwind is the only path: it must not be posted by hand (the unwind would
+ * reverse it a second time). The reversal is retried by the same nightly run once the cause named in the error is fixed. Empty for any
+ * other order, whose open debit the unwind does not touch.
  */
 export function unwindRefusalAllocatedDebitNote(order: { status: string; noRefundClosedAt?: Date | null }): string {
+  const tail = ' reverses any of its Allocated Inventory debit that is still open in the same run once the cause above is fixed; do NOT post that reversal by hand (the unwind is the only path for it and would reverse it a second time)'
   if (order.status === 'CANCELLED') {
-    return '; this order is cancelled, so its Allocated Inventory debit (DR Allocated Inventory / CR Inventory, Group A2) also stays standing until the unwind runs'
+    return `; this order is cancelled, so the nightly unwind${tail}`
   }
   return (order.noRefundClosedAt ?? null) !== null
-    ? '; this order was closed without a refund, so the Allocated Inventory debit (DR Allocated Inventory / CR Inventory, Group A2) for its unshipped units also stays standing until the unwind runs'
+    ? `; this order was closed without a refund, so the nightly unwind${tail}`
     : ''
 }
