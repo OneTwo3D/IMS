@@ -2875,14 +2875,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
 
       {/* Receipts */}
       {/* Linked Freight / Landed Cost POs */}
-      {showCosts && po.linkedFreightPos.length > 0 && (
+      {po.linkedFreightPos.length > 0 && (
         <div className="rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
             Linked Landed Cost POs ({po.linkedFreightPos.length})
-            <span className="ml-auto text-xs text-muted-foreground font-normal">
+            {showCosts && <span className="ml-auto text-xs text-muted-foreground font-normal">
               Total landed cost: {baseMoney(po.totalLandedCostBase)}
-            </span>
+            </span>}
           </div>
           <div className="divide-y">
             {po.linkedFreightPos.map((fl) => (
@@ -2893,11 +2893,11 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                   </a>
                   <div className="flex items-center gap-3 text-xs">
                     <span className="text-muted-foreground">{fl.freightPo.supplierName}</span>
-                    <span className="font-mono font-medium">{baseMoney(fl.freightPo.totalBase)}</span>
+                    {showCosts && <span className="font-mono font-medium">{baseMoney(fl.freightPo.totalBase)}</span>}
                     <span className="text-muted-foreground">({fl.method})</span>
                   </div>
                 </div>
-                {fl.freightPo.costLines.map((cl, i) => (
+                {showCosts && fl.freightPo.costLines.map((cl, i) => (
                   <div key={i} className="flex items-center justify-between text-xs text-muted-foreground pl-4">
                     <span>{cl.description}</span>
                     <span className="font-mono">{baseMoney(cl.amountBase)}</span>

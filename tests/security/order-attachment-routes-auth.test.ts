@@ -75,9 +75,9 @@ test('an unknown order type is 404 and the id never reaches a lookup', async () 
 const MATRIX: Array<{ role: string; purchase: [boolean, boolean]; sales: [boolean, boolean] }> = [
   { role: 'ADMIN', purchase: [true, true], sales: [true, true] },
   { role: 'MANAGER', purchase: [true, true], sales: [true, true] },
-  { role: 'WAREHOUSE', purchase: [true, true], sales: [true, true] }, // receive / process
+  { role: 'WAREHOUSE', purchase: [false, false], sales: [true, true] }, // purchase attachments carry supplier prices: need inventory.prices
   { role: 'FINANCE', purchase: [true, true], sales: [true, false] }, // purchasing.create; sales has refund only
-  { role: 'READONLY', purchase: [true, false], sales: [true, false] },
+  { role: 'READONLY', purchase: [false, false], sales: [true, false] },
   { role: 'SUPPLIER', purchase: [false, false], sales: [false, false] }, // an external principal: no internal key
 ]
 
@@ -103,7 +103,7 @@ test('permission matrix: view gates download, edit gates upload and delete, per 
 })
 
 test('download: an attachment with nosniff, no-store and the verified type, found by (order, id); a forged stored name cannot leave the directory', async () => {
-  session = as('READONLY')
+  session = as('FINANCE')
   mkdirSync(path.join(privateRoot, 'order-attachments'), { recursive: true })
   const storedName = '0b7f3f5e-1c2d-4e8a-9b6c-1234567890ab.pdf'
   writeFileSync(path.join(privateRoot, 'order-attachments', storedName), PDF)
