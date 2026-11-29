@@ -432,6 +432,14 @@ export type XeroCreditNoteWitness = {
    * only when the two figures are EQUAL (one payment, seen twice); any other figure is a different payment, so the two ADD.
    */
   attributedByRefund?: ReadonlyMap<string, Decimal>
+  /**
+   * Cash on credit notes IMS did not raise that NAME a sibling's storefront refund id (the tie is stated, not inferred). Against IMS's own record `a` of that refund's cash
+   * and Xero's `c`: figures within a cent are one payment (the larger counts); any other pair ADDS, because it may be two payments (IMS recorded a gateway refund, a hand
+   * credit note names the refund for a separate bank refund). Settling short, for an operator to look at, is the safe side. Unequal figures from a by-total tie ADD too.
+   */
+  namedByRefund?: ReadonlyMap<string, Decimal>
+  /** Credit notes that paid cash out and were tied to no refund (partial, one-cent-off, ambiguous, another currency): counted in full, listed so an operator sees them. */
+  unattributedCreditNotes?: ReadonlyArray<{ creditNoteId: string; creditNoteNumber: string | null; paidOut: Decimal }>
 }
 
 /**
@@ -442,13 +450,14 @@ export type XeroCreditNoteWitness = {
 export function withXeroCashOut(facts: CreditNoteSettlementFacts, witness: XeroCreditNoteWitness): CreditNoteSettlementFacts {
   const merge = (ims: ReadonlyMap<string, Decimal> | undefined, fallback: Decimal) => {
     const attributed = witness.attributedByRefund ?? new Map<string, Decimal>()
+    const named = witness.namedByRefund ?? new Map<string, Decimal>()
     if (!ims) {
       // A hand-built fact set with no per-refund figures: Xero's per-refund cash is added only where it exceeds what IMS counts in total. Attributed cash is added in full.
       const xero = [...witness.paidOutByRefund.values()].reduce<Decimal>((sum, v) => addMoney(sum, v), toDecimal(0))
-      const attributedTotal = [...attributed.values()].reduce<Decimal>((sum, v) => addMoney(sum, v), toDecimal(0))
+      const attributedTotal = [...attributed.values(), ...named.values()].reduce<Decimal>((sum, v) => addMoney(sum, v), toDecimal(0))
       return addMoney(addMoney(xero.gt(fallback) ? xero : fallback, attributedTotal), witness.unattributedPaidOut)
     }
-    const ids = new Set([...ims.keys(), ...witness.paidOutByRefund.keys(), ...attributed.keys()])
+    const ids = new Set([...ims.keys(), ...witness.paidOutByRefund.keys(), ...attributed.keys(), ...named.keys()])
     let total = toDecimal(0)
     for (const id of ids) {
       const a = ims.get(id) ?? toDecimal(0)
@@ -457,6 +466,10 @@ export function withXeroCashOut(facts: CreditNoteSettlementFacts, witness: XeroC
       // Cash on a credit note IMS did not raise: the same payment as IMS's record only when the figures are equal; otherwise it is another payment and adds.
       const c = attributed.get(id)
       if (c !== undefined && !(c.eq(a) && !a.isZero())) total = addMoney(total, c)
+      // A credit note that NAMES the refund: max(IMS's figure, Xero's). `a` is already in the total, so only an excess over it is added.
+      // One payment seen twice only when the figures RECONCILE (within a cent); any other difference may be a genuine second payment (a gateway refund IMS recorded plus a bank refund on the hand credit note), so it ADDS and the refund settles short.
+      const n = named.get(id)
+      if (n !== undefined) total = addMoney(total, n.minus(a).abs().lte(0.01) ? (n.gt(a) ? n.minus(a) : toDecimal(0)) : n)
     }
     return addMoney(total, witness.unattributedPaidOut)
   }
@@ -475,6 +488,8 @@ export type WitnessCreditNote = {
   status: string
   total: number | null
   date?: string | null
+  /** The credit note's currency (upper case); null/absent when Xero stated none. */
+  currency?: string | null
   byOrder: readonly string[]
   byRefund: readonly string[]
   paidOutCents: number
@@ -507,11 +522,15 @@ export function decideXeroCreditNoteWitness(input: {
   siblings?: readonly WitnessSiblingRefund[]
   /** The refund being settled (never a sibling). */
   selfRefundId?: string
+  /** The order's currency: a credit note in another currency is never paired to a sibling by total (the figures are not comparable). */
+  orderCurrency?: string
 }): XeroCreditNoteWitnessDecision {
   const known = new Map([...input.imsCreditNotes].map(([cn, refundId]) => [cn.trim().toLowerCase(), refundId]))
   const settling = input.settlingCreditNoteId?.trim().toLowerCase() ?? null
   const paidOutByRefund = new Map<string, Decimal>()
   const attributedByRefund = new Map<string, Decimal>()
+  const namedByRefund = new Map<string, Decimal>()
+  const unattributedCreditNotes: Array<{ creditNoteId: string; creditNoteNumber: string | null; paidOut: Decimal }> = []
   let unattributed = toDecimal(0)
   const duplicates: WitnessCreditNote[] = []
   const siblings = (input.siblings ?? []).filter((s) => s.refundId !== input.selfRefundId && s.deleted !== true)
@@ -534,14 +553,20 @@ export function decideXeroCreditNoteWitness(input: {
   }
   if (duplicates.length > 0) return { kind: 'duplicate', creditNotes: duplicates }
   const claimed = new Set<string>()
-  const attribution = attributeCreditNotesToSiblings(unknown, siblings, selfGross, claimed)
+  const namedIds = new Set<string>()
+  const attribution = attributeCreditNotesToSiblings(unknown, siblings, selfGross, claimed, namedIds, input.orderCurrency ?? null)
   for (const cn of unknown) {
     const paid = toDecimal(cn.paidOutCents).div(100)
     const sibling = attribution.get(cn.creditNoteId)
-    if (sibling !== undefined) attributedByRefund.set(sibling, addMoney(attributedByRefund.get(sibling) ?? toDecimal(0), paid))
-    else unattributed = addMoney(unattributed, paid)
+    if (sibling !== undefined) {
+      const bucket = namedIds.has(cn.creditNoteId) ? namedByRefund : attributedByRefund
+      bucket.set(sibling, addMoney(bucket.get(sibling) ?? toDecimal(0), paid))
+    } else {
+      unattributed = addMoney(unattributed, paid)
+      if (cn.paidOutCents > 0) unattributedCreditNotes.push({ creditNoteId: cn.creditNoteId, creditNoteNumber: cn.creditNoteNumber, paidOut: paid })
+    }
   }
-  return { kind: 'ok', witness: { paidOutByRefund, unattributedPaidOut: unattributed, attributedByRefund } }
+  return { kind: 'ok', witness: { paidOutByRefund, unattributedPaidOut: unattributed, attributedByRefund, namedByRefund, unattributedCreditNotes } }
 }
 
 /** A refund of the order, as the witness attributes Xero credit notes to it. */
@@ -562,23 +587,30 @@ export type WitnessSiblingRefund = {
  *   1. NAMED, first and for every credit note: one that names a sibling's storefront refund id credits that sibling (and claims it).
  *   2. BY TOTAL, only when unambiguous both ways: exactly ONE unclaimed credit note IMS did not raise has that total on the order, exactly ONE eligible sibling (live, no IMS
  *      credit note, not claimed, same gross, not dated after the credit note) has that gross, and the total is NOT also the gross of the refund being settled.
+ *    A credit note that is partial, one cent off, in another currency or ambiguous stays unattributed: counted in full and listed on the witness (`unattributedCreditNotes`).
  * Credit notes are taken in a fixed order (date, id) so the result never depends on the order Xero returned them in. Returns credit note id -> refund id.
  */
 export function attributeCreditNotesToSiblings(
-  creditNotes: readonly Pick<WitnessCreditNote, 'creditNoteId' | 'total' | 'date' | 'byRefund'>[],
+  creditNotes: readonly Pick<WitnessCreditNote, 'creditNoteId' | 'total' | 'date' | 'byRefund' | 'currency'>[],
   siblings: readonly WitnessSiblingRefund[],
   selfGrossCents: number | null,
   claimed: Set<string> = new Set(),
+  /** Filled with the ids of the credit notes tied to a sibling by NAME (the others were paired by total). */
+  namedOut: Set<string> = new Set(),
+  /** The order's currency: a credit note stated in another currency is never paired by total. */
+  orderCurrency: string | null = null,
 ): Map<string, string> {
   const out = new Map<string, string>()
   for (const cn of creditNotes) {
     const named = siblings.find((s) => s.externalRefundId !== null && cn.byRefund.includes(s.externalRefundId))
     // A sibling with its OWN IMS credit note already shows IMS's payment on that credit note: a hand credit note naming it paid a SECOND time, so it stays unattributed (counted in full).
-    if (named && named.hasImsCreditNote !== true) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId) }
+    if (named && named.hasImsCreditNote !== true) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId); namedOut.add(cn.creditNoteId) }
   }
   // A credit note that names ANY refund is that refund's (or counted in full): it never falls through to a pairing by total with another sibling.
   const rest = creditNotes.filter((cn) => !out.has(cn.creditNoteId) && cn.total !== null && cn.byRefund.length === 0)
   for (const cn of rest) {
+    // L5: the sibling's gross is in the order's currency; a credit note in another one has an unrelated figure.
+    if (orderCurrency !== null && cn.currency != null && cn.currency.toUpperCase() !== orderCurrency.toUpperCase()) continue
     const cents = Math.round(cn.total! * 100)
     if (selfGrossCents !== null && cents === selfGrossCents) continue
     if (rest.filter((other) => Math.round(other.total! * 100) === cents).length !== 1) continue
