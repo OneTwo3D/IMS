@@ -49,12 +49,36 @@ test('createReorderMOs inherits the latest order currency through resolveProduct
 test('createReorderMOs lists the fx-skipped products in the skipped result and the audit row', async () => {
   const src = await read('app/actions/forecasting.ts')
   const fn = body(src, 'export async function createReorderMOs', 'return { success: true, moCount, skipped }')
-  assert.match(fn, /skipped\.push\(\.\.\.fxSkipped\)/)
+  assert.match(fn, /skipped\.push\(\.\.\.fxSkipped, \.\.\.fxLookupFailures\)/)
   // reorder 'created' activity carries the same fx provenance as the dialog path
   assert.match(body(fn, "action: 'created'", 'moCount += 1'), /\.\.\.productionOrderFxActivityMetadata\(fx\)/)
+})
+
+test('a throwing rate lookup is its own reason with the error detail, logged at ERROR, and fails the run when every candidate failed that way', async () => {
+  const src = await read('app/actions/forecasting.ts')
+  const fn = body(src, 'export async function createReorderMOs', 'return { success: true, moCount, skipped }')
+  const catchBlock = body(fn, '} catch (e) {\n        const detail', 'if (!fx.ok)')
+  assert.match(catchBlock, /level: 'ERROR'/)
+  assert.match(catchBlock, /reason: 'fx_lookup_failed', detail/)
+  assert.doesNotMatch(catchBlock, /fx_rate_unavailable/)
+  assert.match(fn, /fxLookupFailures\.length === toCreate\.length[\s\S]*?success: false/)
+})
+
+test('the reorder client shows the skip detail in the skipped note', async () => {
+  const src = await read('app/(dashboard)/analytics/reorder/reorder-actions-client.tsx')
+  assert.match(src, /s\.reason\.replace\(\/_\/g, ' '\)\}\$\{s\.detail \? `: \$\{s\.detail\}` : ''\}/)
 })
 
 test('no Number() in the production-order rate path (the Decimal rate is stored and parsed exactly)', async () => {
   const src = await read('lib/domain/manufacturing/production-order-fx.ts')
   assert.doesNotMatch(src.replace(/\/\*[\s\S]*?\*\//g, ''), /(?<!to)Number\(/)
+})
+
+test('getCurrencies computes `usable` with the real resolver; the dialog uses the pure decision, a rejected-currency backstop, and drops a late pre-fill', async () => {
+  const actions = await read('app/actions/currencies.ts')
+  assert.match(body(actions, 'export async function getCurrencies', 'export async function getFormFxRate'), /resolveFxRatesToBase\(db[\s\S]*?usable: c\.code === baseCurrency \|\| outcomes\.get\(c\.code\)\?\.ok === true/)
+  const dialog = await read('app/(dashboard)/manufacturing/manufacturing-client.tsx')
+  assert.match(dialog, /decideCurrencyDefault\(/)
+  assert.match(dialog, /fx\?\.state === 'missing'[\s\S]*?setRejectedCurrencies/)
+  assert.match(dialog, /let cancelled = false\n\s+getLastManufacturer[\s\S]*?!cancelled && id && !manufacturerPickedRef\.current/)
 })

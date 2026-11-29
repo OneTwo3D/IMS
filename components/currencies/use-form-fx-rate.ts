@@ -12,9 +12,12 @@ import { missingFormFxRate, type FormFxRate } from '@/lib/currencies/form-fx-rat
 export function useFormFxRate(initial: FormFxRate | null) {
   const [fx, setFx] = useState<FormFxRate | null>(initial)
   const seq = useRef(0)
+  // The currency the current `fx` was requested for (null until the first load); lets a caller tell a rate that still belongs to the previous currency.
+  const [fxFor, setFxFor] = useState<string | null>(null)
 
   const load = useCallback((currency: string, isBase: boolean, onResolved?: (r: FormFxRate) => void, fixed?: FormFxRate) => {
     const n = ++seq.current
+    setFxFor(currency)
     if (isBase || fixed) {
       const r: FormFxRate = fixed ?? { state: 'base' }
       setFx(r)
@@ -36,5 +39,5 @@ export function useFormFxRate(initial: FormFxRate | null) {
       })
   }, [])
 
-  return { fx, load }
+  return { fx, fxFor, load }
 }

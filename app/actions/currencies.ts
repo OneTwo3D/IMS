@@ -8,7 +8,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { getBaseCurrencyCode, getFallbackCurrencyMeta, resolveBaseCurrencyCode } from '@/lib/base-currency'
-import { getFxRateToBase } from '@/lib/currencies/fx-lookup'
+import { getFxRateToBase, resolveFxRatesToBase } from '@/lib/currencies/fx-lookup'
 import type { FormFxRate } from '@/lib/currencies/form-fx-rate'
 import { formFxRateFromError } from '@/lib/currencies/form-fx-rate-server'
 import { fetchAllFxRatesInternal } from '@/lib/currencies/fx-refresh'
@@ -28,6 +28,8 @@ export type CurrencyRow = {
   isBaseCurrency: boolean
   latestRate: number | null // 1 GBP = X of this currency
   rateDate: string | null
+  /** True when the real lookup (getFxRateToBase: FX source setting included) can rate this currency now. Base is always usable. */
+  usable: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -48,6 +50,13 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
       },
     },
   })
+  // `usable` comes from the same resolver Create uses (the FX source setting applies, so an ECB-only currency under Aelia is not usable). It never throws: a failed lookup leaves every foreign currency unusable.
+  let outcomes = new Map<string, { ok: boolean }>()
+  try {
+    outcomes = await resolveFxRatesToBase(db, { currencies: rows.map((c) => c.code).filter((code) => code !== baseCurrency), asOf: new Date(), baseCurrency })
+  } catch (error) {
+    console.error('getCurrencies: FX usability lookup failed', error)
+  }
   const mapped: CurrencyRow[] = rows.map((c) => ({
     code: c.code,
     name: c.name,
@@ -57,6 +66,7 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
     isBaseCurrency: c.code === baseCurrency,
     latestRate: c.fxRates[0] ? Number(c.fxRates[0].rate) : null,
     rateDate: c.fxRates[0]?.fetchedAt?.toISOString() ?? null,
+    usable: c.code === baseCurrency || outcomes.get(c.code)?.ok === true,
   }))
   if (!mapped.some((c) => c.code === baseCurrency)) {
     const fallback = getFallbackCurrencyMeta(baseCurrency)
@@ -69,6 +79,7 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
       isBaseCurrency: true,
       latestRate: 1,
       rateDate: null,
+      usable: true,
     })
   }
   return mapped
