@@ -504,6 +504,14 @@ test('[HIGH-1 D] two siblings of equal gross: nothing is paired by total, whatev
   assert.equal(cashOut([b, a], sibs, { 'r-xeroom': 40, 'r-b': 10 }), 100, 'the same sum in the other order')
 })
 
+test('[R2 HIGH-1] a sibling WITH its own IMS credit note paid 40 plus a hand credit note naming it paid 40 is 80 out, never merged', () => {
+  const sib = sibling({ hasImsCreditNote: true })
+  const hand = xeroCn('hand', { byOrder: [], byRefund: ['158690'] })
+  assert.equal(attributeCreditNotesToSiblings([hand], [sib], SELF_GROSS).size, 0)
+  assert.equal(cashOut([hand], [sib], { 'r-xeroom': 40 }), 80)
+  assert.equal(cashOut([hand], [sibling()], { 'r-xeroom': 40 }), 40, 'without an IMS credit note the same figure is one payment')
+})
+
 test('[MED-3] credit notes that NAME a sibling are attributed first and claim it: a by-total credit note cannot take a sibling a named one owns', () => {
   const sibs = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', grossCents: 1200 })]
   const named = xeroCn('named', { byOrder: [], byRefund: ['158690'], total: 12, paidOutCents: 1200 })

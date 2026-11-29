@@ -305,7 +305,7 @@ test('[#1127 R1 MED-1/MED-2] the confirmation refuses before settling: a credit 
   creditNoteReference = (await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { externalRefundId: true } })).externalRefundId!.toString()
   // another refund of the order already holds that credit note id
   const other = await f.db.salesOrderRefund.create({
-    data: { orderId: f.order.id, totalForeign: 1, totalBase: 1, creditNoteNumber: `CN-other-${randomUUID().slice(0, 6)}`, externalRefundId: Math.floor(Math.random() * 1_000_000_000) + 1_000_000_000, accountingCreditNoteId: 'held-cn' },
+    data: { orderId: f.order.id, totalForeign: 1, totalBase: 1, creditNoteNumber: `CN-other-${randomUUID().slice(0, 6)}`, externalRefundId: Math.floor(Math.random() * 100_000_000) + 1_500_000_000, accountingCreditNoteId: 'held-cn' },
     select: { id: true },
   })
   const clash = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')
@@ -313,4 +313,31 @@ test('[#1127 R1 MED-1/MED-2] the confirmation refuses before settling: a credit 
   assert.match(String(clash.error), /already recorded as another refund's credit note/)
   await untouched()
   await f.db.salesOrderRefund.delete({ where: { id: other.id } })
+})
+
+test('[#1127 R2 MED-2] a holder that appears after the check, before the adoption: the row stays settled, the audit is written, and the answer is a FAILURE with the instruction', SKIP, async (t) => {
+  const f = await fixtures(t)
+  const actions = await import('@/app/actions/sync-exceptions')
+  creditNoteStatus = 'AUTHORISED'
+  const row = await heldRefund(f, 'CREDIT_NOTE')
+  const realFind = f.db.salesOrderRefund.findFirst.bind(f.db.salesOrderRefund)
+  let made: string | null = null
+  ;(f.db.salesOrderRefund as { findFirst: unknown }).findFirst = async (args: { where?: { accountingCreditNoteId?: string } }) => {
+    const result = await (realFind as (a: unknown) => Promise<unknown>)(args)
+    if (args?.where?.accountingCreditNoteId === 'held-cn' && made === null) {
+      const other = await f.db.salesOrderRefund.create({ data: { orderId: f.order.id, totalForeign: 1, totalBase: 1, creditNoteNumber: `CN-race-${randomUUID().slice(0, 6)}`, externalRefundId: Math.floor(Math.random() * 100_000_000) + 1_800_000_000, accountingCreditNoteId: 'held-cn' }, select: { id: true } })
+      made = other.id
+    }
+    return result
+  }
+  t.after(() => { (f.db.salesOrderRefund as { findFirst: unknown }).findFirst = realFind })
+  const done = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')
+  assert.equal(done.success, false)
+  assert.match(String(done.error), /did NOT take it/)
+  assert.equal((await f.db.accountingSyncLog.findUniqueOrThrow({ where: { id: row.id } })).status, 'SYNCED')
+  assert.equal((await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true } })).accountingCreditNoteId, null)
+  const logs = await f.db.activityLog.findMany({ where: { entityId: f.order.id, action: 'credit_note_confirmed_this_refunds' }, select: { metadata: true } })
+  assert.equal(logs.length, 1)
+  assert.equal((logs[0]!.metadata as { adoptRefusedAnotherRefundHolds: boolean }).adoptRefusedAnotherRefundHolds, true)
+  if (made) await f.db.salesOrderRefund.delete({ where: { id: made } })
 })

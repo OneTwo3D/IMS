@@ -573,7 +573,8 @@ export function attributeCreditNotesToSiblings(
   const out = new Map<string, string>()
   for (const cn of creditNotes) {
     const named = siblings.find((s) => s.externalRefundId !== null && cn.byRefund.includes(s.externalRefundId))
-    if (named) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId) }
+    // A sibling with its OWN IMS credit note already shows IMS's payment on that credit note: a hand credit note naming it paid a SECOND time, so it stays unattributed (counted in full).
+    if (named && named.hasImsCreditNote !== true) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId) }
   }
   const rest = creditNotes.filter((cn) => !out.has(cn.creditNoteId) && cn.total !== null)
   for (const cn of rest) {

@@ -5558,7 +5558,7 @@ export async function confirmCreditNoteIsThisRefunds(refundId: string, creditNot
     if (!settled.success) return { success: false, error: settled.error ?? 'The sync row could not be settled.' }
     // #1127 follow-up L2/L3: one transaction under the refund's row lock, the hold re-read FRESH (never the pre-settlement copy), the operator's why and what they saw
     // recorded on BOTH paths, and the refund given the credit note it was settled with so nothing raises another.
-    await db.$transaction(async (tx) => {
+    const raced = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "sales_order_refunds" WHERE id = ${refundId} FOR UPDATE`
       const fresh = await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true, creditNoteDuplicateHold: true } })
       const current = Array.isArray(fresh?.creditNoteDuplicateHold) ? fresh!.creditNoteDuplicateHold as Array<Record<string, unknown>> : []
@@ -5591,7 +5591,12 @@ export async function confirmCreditNoteIsThisRefunds(refundId: string, creditNot
         },
         userId: session.user.id,
       })
+      return holder !== null
     })
+    if (raced) {
+      revalidatePath('/sync/exceptions')
+      return { success: false, error: `The sync row was settled with credit note ${standing.number ?? candidateId}, but another refund of this order took that credit note in IMS at the same moment, so this refund did NOT take it. The decision is recorded in the activity log. Open this refund's credit note on Sync exceptions and queue it again (or settle it by hand) once the accountant has decided which refund the credit note belongs to.` }
+    }
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {
