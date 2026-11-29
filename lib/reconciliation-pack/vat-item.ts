@@ -39,7 +39,7 @@
  *   the sum of line taxBase (its recorded base amount) of orders by invoice instant, not CANCELLED, not archived (the IMS VAT report's
  *   own population), less, on an order booked under the per-rate discount split (SalesOrder.discountTaxSplit), the VAT of each discount
  *   line its invoice posts, worked out as Xero does (merged by code, the invoice's own parts, 2dp VAT per part, base by the order's rate) on that rate
- *   (an order without the split is read as before: no discount VAT on the IMS side); Xero = the sum of line TaxAmount of AUTHORISED and PAID sales invoices by invoice date, lines on the configured
+ *   (an order without the split is read as before: no discount VAT on the IMS side; the code of each group is the invoice's: the group's rate code, else the code of the one ACTIVE rate the order names, then the reverse-charge swap, and VAT on a group whose code has no single verified owner is VAT_MAPPING_UNVERIFIED); Xero = the sum of line TaxAmount of AUTHORISED and PAID sales invoices by invoice date, lines on the configured
  *   shipping account left out, a foreign invoice DIVIDED by Xero's own CurrencyRate (1 base = X document-currency, the same convention as fxRateToBase: connectors/xero/fx.ts); WooCommerce = the sum of tax-line totals of
  *   orders in processing, completed and refunded by GMT creation date, a non-GBP order divided by the fxRateToBase (1 base = X foreign) IMS recorded on the
  *   linked order (the storefront records none). Each key is rounded to the penny, half up; a key whose total is zero in a system is not
@@ -85,7 +85,7 @@ import type { ItemInput } from '@/lib/reconciliation-pack/report'
 import type { XeroBinding } from '@/lib/reconciliation-pack/xero-credentials'
 import { makeXeroWalker, readXeroBaseCurrency, readXeroInvoices, type XeroGetPort, type XeroSourceOptions } from '@/lib/reconciliation-pack/xero-source'
 import { readWooOrderTaxes, type WooGetPort, type WooSourceOptions } from '@/lib/reconciliation-pack/woo-source'
-import { invoiceDiscountParts, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
+import { discountSplitEntryTaxType, invoiceDiscountParts, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 
 export const VAT_ITEM_IDS = ['R12'] as const
 export type VatItemId = (typeof VAT_ITEM_IDS)[number]
@@ -168,6 +168,10 @@ type RateCatalogue = {
   ownerOf(taxType: string): string | null
   /** The Xero tax type a rate is posted on (its own accounting tax code), or null. */
   typeOf(rateId: string | null): string | null
+  /** Whether the rate exists (a rate deleted since the split was stored keeps the code the split holds). */
+  known(rateId: string | null): boolean
+  /** The ACTIVE rate a name finds, only when exactly one does (the invoice's lookup is by name; two of one name cannot be told apart), else null. */
+  activeByName(name: string | null): string | null
 }
 
 function buildCatalogue(rates: readonly TaxRateRow[], reportTypes: ReadonlyMap<string, string | null>): RateCatalogue {
@@ -200,6 +204,14 @@ function buildCatalogue(rates: readonly TaxRateRow[], reportTypes: ReadonlyMap<s
     },
     typeOf(rateId) {
       return rateId === null ? null : byId.get(rateId)?.accountingTaxType ?? null
+    },
+    known(rateId) {
+      return rateId !== null && byId.has(rateId)
+    },
+    activeByName(name) {
+      if (name === null) return null
+      const named = rates.filter((rate) => rate.active && rate.name === name)
+      return named.length === 1 ? named[0]!.id : null
     },
   }
 }
@@ -323,12 +335,17 @@ async function runR12(context: VatItemContext): Promise<ItemInput> {
     if (split === null) continue
     const fx = parseDecimalStrict(row.fxRateToBase)
     if (fx === null || !fx.gt(0)) return inconclusive([LEDGER], 'BAD_VALUE')
+    // The code each entry is posted on, by the invoice's own derivation (discountSplitEntryTaxType): the group's rate code as it is NOW (a rate gone keeps the code the split holds), else the code of the
+    // ACTIVE rate the order names (the lines with no rate code of their own fell back to it), then the reverse-charge swap. An entry with no code at all keeps a key of its own (never merged).
+    const orderDefaultTaxType = catalogue.typeOf(catalogue.activeByName(row.orderRateName))
     const parts = invoiceDiscountParts({
       split,
       lineAmountsIncludeTax: row.amountsIncludeVat,
       totalAmount: total.toNumber(),
-      // The code each entry is posted on: its rate's own accounting tax code (the invoice reads it from the rate now), else a key of its own so an entry with no rate never merges.
-      taxTypeOf: (entry) => catalogue.typeOf(entry.taxRateId),
+      taxTypeOf: (entry) => discountSplitEntryTaxType(
+        { accountingTaxType: catalogue.known(entry.taxRateId) ? catalogue.typeOf(entry.taxRateId) : entry.accountingTaxType, reverseCharge: entry.reverseCharge },
+        { orderDefaultTaxType, reverseChargeSalesTaxType: taxes.reverseCharge.sales },
+      ),
     })
     if (parts === null) return inconclusive([LEDGER], 'BAD_VALUE')
     const rateOfPart = new Map<string | null, number>()
@@ -337,8 +354,9 @@ async function runR12(context: VatItemContext): Promise<ItemInput> {
       const vatRate = D(String(rateOfPart.get(part.taxRateId) ?? 0))
       const taxForeign = (row.amountsIncludeVat ? D(String(part.amount)).mul(vatRate).div(vatRate.add(1)) : D(String(part.amount)).mul(vatRate)).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
       if (taxForeign.isZero()) continue
-      // Each part's VAT is a constituent figure: on a rate with no verified place it makes the item unverified, whatever it nets to.
-      const place = catalogue.place(part.taxRateId)
+      // Each part's VAT is a constituent figure: on a code with no verified place it makes the item unverified, whatever it nets to. The place is that of the ONE rate that owns the code the part is
+      // posted on (a reverse-charge code, a code shared by two rates or one no rate owns has none), never of the rate of the first entry merged into it.
+      const place = part.taxType === null ? null : catalogue.place(catalogue.ownerOf(part.taxType))
       if (place === null) return inconclusive([LEDGER], 'VAT_MAPPING_UNVERIFIED')
       imsRows += 1
       add(imsSums, { period: row.period, ...place }, taxForeign.div(fx).neg())

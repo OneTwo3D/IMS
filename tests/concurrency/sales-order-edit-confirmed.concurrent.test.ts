@@ -291,6 +291,17 @@ test('sales_order_discount_tax_apportion_enabled ON: a mixed-rate order with a d
   const payload = await payloadOf(on.order!.id)
   assert.equal(payload.discountAmount, 60)
   assert.deepEqual(payload.discountParts!.map((p) => [p.taxType, p.amount]), [['OUTPUT2', 20], ['ADRED5', 20], ['ADZERO', 20]])
+  // The invoice payload ITSELF, asserted directly for a split order: each part names the rate its code was read from (the binding a credit note later prices by), the lines carry the same codes and rate ids,
+  // and the parts add up to the one discount the document carries (the header fields stay the order default's, as the single-line treatment would send them).
+  const standardId = (await db.taxRate.findFirstOrThrow({ where: { name: w.rateName }, select: { id: true } })).id
+  const full = payload as unknown as { discountParts: Array<Record<string, unknown>>; lines: Array<Record<string, unknown>> }
+  assert.deepEqual(full.discountParts, [
+    { amount: 20, taxType: 'OUTPUT2', taxRateId: standardId, taxRateBasis: 'sales_line' },
+    { amount: 20, taxType: 'ADRED5', taxRateId: five, taxRateBasis: 'sales_line' },
+    { amount: 20, taxType: 'ADZERO', taxRateId: zero, taxRateBasis: 'sales_line' },
+  ])
+  assert.deepEqual(full.lines.map((l) => [l.taxType, l.taxRateId, l.unitAmount]), [['OUTPUT2', standardId, 100], ['ADRED5', five, 100], ['ADZERO', zero, 100]])
+  assert.equal(full.discountParts.reduce((sum, p) => sum + Number(p.amount), 0), payload.discountAmount, 'the parts add up to the discount')
   const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: on.order!.id }, select: { taxForeign: true, discountTaxSplit: true } })
   assert.equal(Number(stored.taxForeign), 25 + 1 - 5, 'lines 20 + 5 + 0, shipping 1, less 4 + 1 + 0 of discount VAT')
   assert.equal((stored.discountTaxSplit as unknown[]).length, 3)
@@ -426,9 +437,17 @@ test('sales_order_discount_tax_apportion_enabled ON: a draft saved while its rat
 
   // Accounting sync OFF (R-LOW-1): no invoice is queued, so there is nothing to refuse; another draft of the same shape finalises.
   const otherId = await saved()
-  await db.setting.upsert({ where: { key: 'xero_sync_enabled' }, create: { key: 'xero_sync_enabled', value: 'false' }, update: { value: 'false' } })
-  const syncOff = await updateSalesOrderStatus(otherId, 'PROCESSING')
-  await db.setting.upsert({ where: { key: 'xero_sync_enabled' }, create: { key: 'xero_sync_enabled', value: 'true' }, update: { value: 'true' } })
+  // The switch goes back to the value it HAD (not a hard-coded 'true'), and also when the finalisation throws.
+  const priorSync = await db.setting.findUnique({ where: { key: 'xero_sync_enabled' }, select: { value: true } })
+  let syncOff: Awaited<ReturnType<typeof updateSalesOrderStatus>>
+  try {
+    await db.setting.upsert({ where: { key: 'xero_sync_enabled' }, create: { key: 'xero_sync_enabled', value: 'false' }, update: { value: 'false' } })
+    syncOff = await updateSalesOrderStatus(otherId, 'PROCESSING')
+  } finally {
+    if (priorSync) await db.setting.update({ where: { key: 'xero_sync_enabled' }, data: { value: priorSync.value } })
+    else await db.setting.deleteMany({ where: { key: 'xero_sync_enabled' } })
+  }
+  assert.equal((await db.setting.findUnique({ where: { key: 'xero_sync_enabled' }, select: { value: true } }))?.value, priorSync?.value, 'the switch is back to its prior value')
   assert.equal(syncOff.success, true, syncOff.error)
   assert.equal(await db.accountingSyncLog.count({ where: { referenceId: otherId } }), 0, 'nothing was queued while sync was off')
 
