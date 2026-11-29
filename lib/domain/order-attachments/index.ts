@@ -11,15 +11,17 @@ import { removeOrderAttachmentFiles } from '@/lib/order-attachment-storage'
  */
 export type OrderAttachmentKind = 'purchase' | 'sales'
 
-export const ORDER_ATTACHMENT_PERMISSIONS: Readonly<Record<OrderAttachmentKind, { view: Permission; edit: readonly Permission[] }>> = {
-  // View is the module's own key. Edit is the key that creates and edits that order type, plus the key the warehouse holds for receiving (purchase)
+export const ORDER_ATTACHMENT_PERMISSIONS: Readonly<Record<OrderAttachmentKind, { view: readonly Permission[]; edit: readonly Permission[] }>> = {
+  // View is the module's own key. ALL listed view keys are required. Purchase attachments (supplier quotes, pro-formas) carry supplier prices, so
+  // they also need `inventory.prices` (the key that hides purchase prices from Warehouse and Read-only): without it the list, the download and the
+  // upload are refused on the server. Edit is the key that creates and edits that order type, plus the key the warehouse holds for receiving (purchase)
   // or processing (sales), because packing lists and delivery notes are the warehouse's documents.
-  purchase: { view: 'purchasing', edit: ['purchasing.create', 'purchasing.receive'] },
-  sales: { view: 'sales', edit: ['sales.create', 'sales.process'] },
+  purchase: { view: ['purchasing', 'inventory.prices'], edit: ['purchasing.create', 'purchasing.receive'] },
+  sales: { view: ['sales'], edit: ['sales.create', 'sales.process'] },
 }
 
 export function canViewOrderAttachments(role: string, kind: OrderAttachmentKind): boolean {
-  return hasPermission(role, ORDER_ATTACHMENT_PERMISSIONS[kind].view)
+  return ORDER_ATTACHMENT_PERMISSIONS[kind].view.every((permission) => hasPermission(role, permission))
 }
 
 export function canEditOrderAttachments(role: string, kind: OrderAttachmentKind): boolean {

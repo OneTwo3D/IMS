@@ -96,8 +96,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     invoices: po.invoices.map((inv) => ({ lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalBase: il.totalBase })) })),
   })
 
-  // Supporting documents: shown to anyone who can see purchase orders, editable by those who can edit them (the routes re-check both).
-  const attachments = session && canViewOrderAttachments(session.user.role, 'purchase') ? await listOrderAttachments('purchase', id) : []
+  // Supporting documents (supplier quotes and pro-formas carry prices): shown only to a role that holds the purchase-price permission as well as purchasing, editable by those who can edit them (the routes re-check both).
+  const canViewAttachments = !!session && canViewOrderAttachments(session.user.role, 'purchase')
+  const attachments = canViewAttachments ? await listOrderAttachments('purchase', id) : []
   const canEditAttachments = !!session && canEditOrderAttachments(session.user.role, 'purchase')
 
   // Per-event FX rates for purchasing (o3d-hqvrp.51): the Xero prepayment rate card, only while the switch is on and for a foreign order.
@@ -130,7 +131,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
         <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
       )}
       <PoPegsCard pegs={pegs} lineLabels={pegLineLabels} />
-      <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} />
+      {canViewAttachments && (
+        <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} />
+      )}
     </div>
   )
 }

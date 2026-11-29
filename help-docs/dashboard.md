@@ -134,6 +134,8 @@ A row of six small tiles under the charts:
 | **Shipping** | Shipping charged in the selected period. |
 | **Comp. Orders** | The number of orders in the comparison period, with its net sales beneath (marked when a return could not be subtracted). |
 
+**Who sees cost figures.** COGS, profit, margin, Inventory Value and the Open POs and incoming-PO values are shown only to roles that hold the inventory prices permission (`inventory.prices`: Administrator, Manager, Finance), the same permission that hides costs elsewhere in IMS. For Warehouse and Read-only users those figures are withheld by the server, not just hidden on the page.
+
 ## Recent Orders
 
 A feed of the ten latest sales orders, showing order number, customer, total, status and date. Click any order to open its detail page; **View all** opens the sales order list.

@@ -89,11 +89,43 @@ test('getSalesOrders: COGS and margin withheld (null, costsHidden) for WAREHOUSE
   }
 })
 
-test('getSalesOrder: order and line COGS/margin withheld without inventory.prices (source wiring; the row mapping is covered above)', async () => {
+function soDetailRow() {
+  return {
+    ...soRow(),
+    customerId: null, updatedAt: new Date('2026-01-02'), discountTaxSplit: null, billingAddress: null, shippingAddress: null, iossNumber: null, deliveryTerm: null,
+    wclcDutyComponent: null, wclcTaxComponent: null, wclcHandlingComponent: null,
+    lines: [{
+      id: 'sl1', productId: 'p1', sku: 'SKU-1', description: null, qty: '2', unitPriceForeign: '50', unitPriceBase: '50', discountStr: null, discountAmount: '0',
+      taxForeign: '0', taxBase: '0', totalForeign: '100', totalBase: '100', cogsBase: String(SENTINEL), taxRateId: null, exchangeForRefundId: null, taxRate: null,
+      wcCustomsUnitValue: null, product: { imageUrl: null, type: 'SIMPLE', oversellAllowed: true, parent: null },
+    }],
+    refunds: [], payments: [],
+  }
+}
+
+test('getSalesOrder: order and line COGS/margin are null for WAREHOUSE / READONLY and real for value roles (behavioural, through the action)', async () => {
+  fixtures.salesOrder = { findUnique: (args) => ((args as { select?: { lines?: unknown } }).select?.lines ? soDetailRow() : null) }
+  const { getSalesOrder } = await import('../app/actions/sales.ts')
+  for (const r of NO_COST_ROLES) {
+    role = r
+    const so = await getSalesOrder('so1')
+    assert.ok(so, r)
+    assert.equal(so!.costsHidden, true, r)
+    assert.equal(so!.cogsBase, null, r)
+    assert.equal(so!.profitMarginPercent, null, r)
+    assert.equal(so!.lines[0]!.cogsBase, null, r)
+    assert.equal(so!.lines[0]!.totalBase, 100, `${r}: revenue is not a cost figure`)
+  }
+  for (const r of COST_ROLES) {
+    role = r
+    const so = await getSalesOrder('so1')
+    assert.equal(so!.costsHidden, false, r)
+    assert.equal(so!.lines[0]!.cogsBase, SENTINEL, r)
+  }
+})
+
+test('getSalesOrder: the detail UI keys its cost display on costsHidden', async () => {
   const fs = await import('node:fs')
-  const src = fs.readFileSync(new URL('../app/actions/sales.ts', import.meta.url), 'utf8')
-  assert.ok(src.includes('...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow))'))
-  assert.ok(src.includes('canSeeCosts ? mapLine(l) : { ...mapLine(l), cogsBase: null }'))
   const ui = fs.readFileSync(new URL('../app/(dashboard)/sales/[id]/so-detail-client.tsx', import.meta.url), 'utf8')
   assert.ok(ui.includes('!so.costsHidden'))
   const list = fs.readFileSync(new URL('../app/(dashboard)/sales/so-list-client.tsx', import.meta.url), 'utf8')
@@ -261,4 +293,80 @@ test('receivePurchaseOrder: the floored-landed-credit warning carries no figures
   const sentence = /: a negative landed cost on this receipt was larger than the goods cost, so some lines were costed at zero\. Ask a purchasing user to review the order\./
   assert.ok(sentence.test(src))
   assert.ok(!/costed at zero[^`]*\$\{/.test(src.slice(src.indexOf('Ask a purchasing user') - 200, src.indexOf('Ask a purchasing user') + 50)))
+})
+
+// ---- follow-ups: attachments, linked landed-cost refs, dashboard gate, products export ----
+
+test('PO supporting attachments need the purchase-price permission: Warehouse and Read-only cannot list, download or upload them', async () => {
+  const { canViewOrderAttachments, canEditOrderAttachments } = await import('../lib/domain/order-attachments/index.ts')
+  for (const r of NO_COST_ROLES) {
+    assert.equal(canViewOrderAttachments(r, 'purchase'), false, `${r} view`)
+    assert.equal(canEditOrderAttachments(r, 'purchase'), false, `${r} edit`)
+    // Sales attachments (delivery notes) are not priced supplier documents: unchanged.
+    assert.equal(canViewOrderAttachments(r, 'sales'), true, `${r} sales view`)
+  }
+  for (const r of COST_ROLES) assert.equal(canViewOrderAttachments(r, 'purchase'), true, `${r} view`)
+  const fs = await import('node:fs')
+  const page = fs.readFileSync(new URL('../app/(dashboard)/purchase-orders/[id]/page.tsx', import.meta.url), 'utf8')
+  assert.ok(page.includes("{canViewAttachments && ("), 'the card is not rendered at all without the view permission')
+})
+
+test('PO detail: the Linked Landed Cost POs panel shows references without amounts when costs are hidden', async () => {
+  const fs = await import('node:fs')
+  const ui = fs.readFileSync(new URL('../app/(dashboard)/purchase-orders/[id]/po-detail-client.tsx', import.meta.url), 'utf8')
+  assert.ok(!ui.includes('{showCosts && po.linkedFreightPos.length > 0 && ('), 'the panel is no longer hidden entirely')
+  assert.ok(ui.includes('{po.linkedFreightPos.length > 0 && ('))
+  assert.ok(ui.includes('{showCosts && <span className="ml-auto text-xs text-muted-foreground font-normal">'))
+  assert.ok(ui.includes('{showCosts && <span className="font-mono font-medium">{baseMoney(fl.freightPo.totalBase)}</span>}'))
+  assert.ok(ui.includes('{showCosts && fl.freightPo.costLines.map('))
+})
+
+test('dashboard cost figures use the same permission as every other cost surface (inventory.prices)', async () => {
+  const { canViewDashboardCostFigures } = await import('../lib/security/dashboard-cost-redaction.ts')
+  const { ROLES, hasPermission } = await import('../lib/permissions.ts')
+  for (const r of ROLES) assert.equal(canViewDashboardCostFigures(r), hasPermission(r, 'inventory.prices'), r)
+  const fs = await import('node:fs')
+  const src = fs.readFileSync(new URL('../lib/security/dashboard-cost-redaction.ts', import.meta.url), 'utf8')
+  assert.ok(!src.includes('sales-analytics-access'), 'no second permission source')
+})
+
+test('GET /api/export/products: the cost-layer read is skipped without inventory.prices, and inventoryValue is blank', async () => {
+  const includes: Array<Record<string, unknown>> = []
+  fixtures.product = {
+    findMany: (args) => {
+      const a = args as { include: Record<string, unknown>; where?: { id?: { gt: string } } }
+      includes.push(a.include)
+      if (a.where?.id?.gt) return []
+      return [{
+        id: 'p1', sku: 'A', name: 'A', description: null, type: 'SIMPLE', parentId: null, barcode: null, mpn: null, countryOfOrigin: null, preferredSupplierLocked: false,
+        weight: null, widthCm: null, heightCm: null, depthCm: null, salesPriceBase: null, salePriceBase: null, salesPriceTaxInclusive: false, stockUnit: 'pcs',
+        oversellAllowed: true, imageUrl: null, active: true, lifecycleStatus: 'ACTIVE', category: null, parent: null, preferredSupplier: null,
+        stockLevels: [{ quantity: '3' }], productComponents: [],
+        ...(a.include.costLayers ? { costLayers: [{ remainingQty: '2', unitCostBase: String(SENTINEL) }] } : {}),
+      }]
+    },
+  }
+  fixtures.customFieldDefinition = { findMany: () => [] }
+  const { GET } = await import('../app/api/export/products/route.ts')
+  for (const r of NO_COST_ROLES) {
+    role = r
+    includes.length = 0
+    const text = await (await GET(new Request('http://localhost/api/export/products'))).text()
+    assert.ok(includes.length > 0, r)
+    for (const inc of includes) assert.equal('costLayers' in inc, false, `${r}: cost layers not read`)
+    assert.ok(!text.includes('7654'), `${r}: no cost figure in the file`)
+  }
+  for (const r of COST_ROLES) {
+    role = r
+    includes.length = 0
+    const text = await (await GET(new Request('http://localhost/api/export/products'))).text()
+    assert.ok(includes.some((inc) => 'costLayers' in inc), r)
+    assert.ok(text.includes('15308.64'), `${r}: inventory value present`)
+  }
+})
+
+test('ASN controls on the PO page are Sync-role only (documented): the read needs sync while creating needs purchasing.receive', async () => {
+  const fs = await import('node:fs')
+  const asn = fs.readFileSync(new URL('../app/actions/wms-asn.ts', import.meta.url), 'utf8')
+  assert.ok(asn.includes('Sync-role only'), 'the sync-only read is a recorded decision, not an oversight')
 })

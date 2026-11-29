@@ -31,22 +31,27 @@ const REQUIRED_HEADERS = ['sku', 'name']
 
 const EXPORT_BATCH_SIZE = 500
 
-const PRODUCT_INCLUDE = {
+const BASE_PRODUCT_INCLUDE = {
   category: { select: { name: true } },
   parent: { select: { sku: true } },
   preferredSupplier: { select: { id: true, name: true } },
   stockLevels: { select: { quantity: true } },
-  costLayers: {
-    where: { remainingQty: { gt: 0 } },
-    select: { remainingQty: true, unitCostBase: true },
-  },
   productComponents: {
     select: { qty: true, component: { select: { sku: true } } },
     orderBy: { sortOrder: 'asc' },
   },
 } as const
 
-type ProductBatch = Array<Awaited<ReturnType<typeof db.product.findMany<{ include: typeof PRODUCT_INCLUDE }>>>[number]>
+// Cost layers are read only for a caller holding inventory.prices: without it inventoryValue is blanked anyway, so the layers are never loaded.
+const COST_LAYERS_INCLUDE = {
+  costLayers: {
+    where: { remainingQty: { gt: 0 } },
+    select: { remainingQty: true, unitCostBase: true },
+  },
+} as const
+const PRODUCT_INCLUDE_WITH_COSTS = { ...BASE_PRODUCT_INCLUDE, ...COST_LAYERS_INCLUDE } as const
+
+type ProductBatch = Array<Awaited<ReturnType<typeof db.product.findMany<{ include: typeof PRODUCT_INCLUDE_WITH_COSTS }>>>[number]> | Array<Awaited<ReturnType<typeof db.product.findMany<{ include: typeof BASE_PRODUCT_INCLUDE }>>>[number] & { costLayers?: undefined }>
 
 export async function GET(req: Request) {
   const session = await requireApiAuth()
@@ -82,10 +87,11 @@ export async function GET(req: Request) {
    * created or deleted while the export runs may or may not appear, and a row shows the values as of its own batch. Within a batch the rows
    * are sorted by sku, so the file is sku-ordered inside each batch of 500 (not across batches).
    */
+  const includeCostLayers = hasPermission(session.user.role, 'inventory.prices')
   const loadBatch = async (afterId: string | null) => {
     const batch = (await db.product.findMany({
       where: afterId === null ? {} : { id: { gt: afterId } },
-      include: PRODUCT_INCLUDE,
+      include: includeCostLayers ? PRODUCT_INCLUDE_WITH_COSTS : BASE_PRODUCT_INCLUDE,
       orderBy: { id: 'asc' },
       take: EXPORT_BATCH_SIZE,
     }))
@@ -145,7 +151,7 @@ export async function GET(req: Request) {
       lifecycleStatus: p.lifecycleStatus,
       components: componentsStr,
       totalStock: p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0).toFixed(2),
-      inventoryValue: p.costLayers
+      inventoryValue: (p.costLayers ?? [])
         .reduce((s, c) => s + Number(c.remainingQty) * Number(c.unitCostBase), 0)
         .toFixed(2),
       ...Object.fromEntries(customFields.map((f) => [customFieldCsvHeader(f.key), customValues.get(p.id)?.get(f.id) ?? ''])),
