@@ -2,7 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react'
 import { getFormFxRate } from '@/app/actions/currencies'
-import { missingFormFxRate, type FormFxRate } from '@/lib/currencies/form-fx-rate'
+import type { FormFxRate } from '@/lib/currencies/form-fx-rate'
 
 /**
  * The exchange rate state of a PO / sales-order form. `fx` is null while a rate is being fetched (submit stays blocked).
@@ -33,7 +33,7 @@ export function useFormFxRate(initial: FormFxRate | null) {
       })
       .catch(() => {
         if (n !== seq.current) return
-        const r = { ...missingFormFxRate(currency), message: `Could not read the exchange rate for ${currency}. Try picking the currency again.` }
+        const r: FormFxRate = { state: 'missing', currency, lookupFailed: true, message: `Could not read the exchange rate for ${currency}. Try picking the currency again.` }
         setFx(r)
         onResolved?.(r)
       })

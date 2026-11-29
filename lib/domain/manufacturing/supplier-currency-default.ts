@@ -1,5 +1,5 @@
 /** The slice of a currency row the default needs. `usable` is the server's verdict from the real FX lookup (which applies the FX source setting). */
-export type DefaultableCurrency = { code: string; usable: boolean }
+export type DefaultableCurrency = { code: string; usable?: boolean }
 
 /**
  * The currency the create-order dialog may default to for a manufacturer: the manufacturer's own currency, but only when picking it will not
@@ -20,7 +20,7 @@ export function supplierCurrencyDefault(input: {
   if (code === input.baseCurrency.trim().toUpperCase()) return code
   if (input.rejected?.has(code)) return null
   const row = input.currencies.find((c) => c.code === code)
-  return row?.usable ? code : null
+  return row?.usable === true ? code : null
 }
 
 export type CurrencyDefaultDecision =
@@ -56,4 +56,26 @@ export function decideCurrencyDefault(input: {
     return { action: 'none' }
   }
   return input.currencySource ? { action: 'reset' } : { action: 'none' }
+}
+
+/**
+ * The missing-rate backstop: a currency that was defaulted from a manufacturer and whose rate then comes back missing goes back to base,
+ * and the operator is told why (a silent revert would look like the manufacturer's currency was ignored). A rate that could not be READ
+ * (`lookupFailed`, a transient fault) is not proof the currency has no rate, so it neither reverts nor rejects the currency for the dialog.
+ */
+export function missingRateBackstop(input: {
+  touched: boolean
+  currencySource: string | null
+  /** The rate in hand belongs to the current currency (not a previous one). */
+  fxCurrent: boolean
+  fx: { state: string; lookupFailed?: boolean } | null
+  currency: string
+  baseCurrency: string
+}): { action: 'revert'; reject: string; note: string } | null {
+  if (input.touched || !input.currencySource || !input.fxCurrent || input.fx?.state !== 'missing' || input.fx.lookupFailed) return null
+  return {
+    action: 'revert',
+    reject: input.currency,
+    note: `${input.currencySource}'s currency ${input.currency} has no exchange rate, so the order is left in ${input.baseCurrency}.`,
+  }
 }
