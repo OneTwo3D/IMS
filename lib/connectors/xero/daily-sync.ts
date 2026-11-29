@@ -1668,8 +1668,16 @@ async function stageGrirReclassJournals(
           distinct: ['poId'],
         })
         if (straddling.length === 0) return
+        // An order that carries a PRE-CUTOFF marking is never "reclassed", whatever else it holds: a movement that slipped past the marking (committed
+        // between a marking and the window read) and was stamped GRIR- must not turn the order into one the batch posts from now on.
+        const candidateIds = straddling.map((row) => row.poId)
+        const markedBefore = new Set((await tx.grirSubledgerMovement.findMany({
+          where: { xeroBatchRef: { startsWith: `${GRIR_PRE_CUTOFF_MARKER}:` }, poId: { in: candidateIds } },
+          select: { poId: true },
+          distinct: ['poId'],
+        })).map((row) => row.poId))
         const reclassed = new Set((await tx.grirSubledgerMovement.findMany({
-          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: { startsWith: 'GRIR-' }, poId: { in: straddling.map((row) => row.poId) } },
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: { startsWith: 'GRIR-' }, poId: { in: candidateIds.filter((id) => !markedBefore.has(id)) } },
           select: { poId: true },
           distinct: ['poId'],
         })).map((row) => row.poId))
@@ -1707,8 +1715,14 @@ async function stageGrirReclassJournals(
     }
     const moves: Array<{ date: string; movedFromLockedDays: string[] }> = []
     await db.$transaction(async (tx) => {
+      // A movement of an order already marked pre-cut-off (written after the marking above, before this read) is not posted: the next run marks it.
+      const markedOrders = preCutoffFloor === null ? [] : (await tx.grirSubledgerMovement.findMany({
+        where: { xeroBatchRef: { startsWith: `${GRIR_PRE_CUTOFF_MARKER}:` } },
+        select: { poId: true },
+        distinct: ['poId'],
+      })).map((row) => row.poId)
       const window = takeDailyBatchWindow(await tx.grirSubledgerMovement.findMany({
-        where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null },
+        where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, ...(markedOrders.length > 0 ? { poId: { notIn: markedOrders } } : {}) },
         select: { id: true, baseDelta: true, journalDate: true },
         orderBy: [{ journalDate: 'asc' }, { id: 'asc' }],
         take: batchLimit + 1,

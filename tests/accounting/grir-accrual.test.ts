@@ -622,6 +622,37 @@ for (const direction of ['receipt-first', 'bill-first'] as const) {
   })
 }
 
+// [mutation: drop the marked-order exclusion from the window read, or count a marked order as reclassed]
+test('a movement that slips into an order already marked pre-cut-off (the race) is marked on the next run, never posted', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const midnight = (ms: number) => new Date(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00Z`)
+  const stamp = Date.now()
+  const floor = new Date(Math.floor((Date.now() - 3 * 86400_000) / 1000) * 1000)
+  const po = await seedPo(10, 5, prepaidSupplierId)
+  const mk = (key: string, day: Date, delta: string, batchRef: string | null) => s.db.grirSubledgerMovement.create({
+    data: { poId: po.id, poLineId: po.lineId, supplierId: prepaidSupplierId, sourceType: 'RECEIPT', idempotencyKey: `${key}-${stamp}`, sourceRef: key, qtyDelta: '1', baseDelta: delta, journalDate: day, occurredAt: day, xeroBatchRef: batchRef } as never,
+    select: { id: true },
+  })
+  const ref = async (id: string) => (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id }, select: { xeroBatchRef: true } })).xeroBatchRef
+  await withXeroCutoff(floor, async () => {
+    const known = new Set((await grirLogs()).map((l) => l.id))
+    // The order is already marked; a post-floor movement then appears unconsumed (the state the race leaves behind).
+    await mk('marked', midnight(Date.now() - 10 * 86400_000), '-50', `PRE-CUTOFF:${floor.toISOString()}`)
+    // The race already posted one such movement under a GRIR- journal: it must not make the marked order look reclassed.
+    await mk('slipped-posted', midnight(Date.now()), '3', 'GRIR-test-slip')
+    const slipped = await mk('slipped', midnight(Date.now()), '50', null)
+    const r1 = await runDailyBatchSync()
+    assert.equal(r1.errors.length, 0, r1.errors.join('; '))
+    assert.equal(await ref(slipped.id), `PRE-CUTOFF:${floor.toISOString()}`, 'marked, not posted')
+    assert.equal((await grirLogs()).filter((l) => !known.has(l.id)).length, 0, 'no journal was staged for it')
+    // And the order stays marked: a later movement is marked too, never treated as an order reclassed under a journal.
+    const later = await mk('later', midnight(Date.now()), '5', null)
+    await runDailyBatchSync()
+    assert.equal(await ref(later.id), `PRE-CUTOFF:${floor.toISOString()}`)
+    assert.equal((await grirLogs()).filter((l) => !known.has(l.id)).length, 0)
+  })
+})
+
 // [mutation: resolve a reused code last-wins]
 test('with posting ON a code shared by two active chart rows posts nothing and says so', async () => {
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
