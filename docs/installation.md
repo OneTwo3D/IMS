@@ -1397,7 +1397,9 @@ Whole-order warehouse despatch records (`wms_despatch_applications`) now carry t
 ```sql
 SELECT count(*) AS unstamped_without_read_back
 FROM wms_despatch_applications a
+JOIN wms_order_push_links l ON l.id = a.link_id
 WHERE a.external_order_id IS NULL
+  AND l.scope_mode IS DISTINCT FROM 'MIXED'
   AND NOT EXISTS (SELECT 1 FROM wms_order_push_items i WHERE i.link_id = a.link_id);
 ```
 

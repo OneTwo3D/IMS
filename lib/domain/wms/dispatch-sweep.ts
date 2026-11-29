@@ -1598,6 +1598,8 @@ export async function reconcileOneOrder(
       // back, nothing is applied from the survivor this pass, and the next sweep judges the link as it now is.
       return { action: 'pending', reason: 'The link changed while the merge was being followed (it was cancelled, released or re-pointed); nothing was applied this pass', unresolved: true }
     }
+    // The link now holds the survivor: the despatch applied below is the survivor's, and its record is stamped with (and only written for) that warehouse order.
+    candidate = { ...candidate, externalOrderId: status.externalOrderId }
   }
   const effectiveOrderNumber = status.externalOrderNumber || candidate.externalOrderNumber
 

@@ -166,3 +166,24 @@ test('the sweep hands the apply the warehouse order its candidate was read with 
   await reconcileOneOrder(deps(legacy), candidate, status({ tracking: [t(null)] }))
   assert.equal((legacy[0].options as { despatchExternalOrderId?: string } | undefined)?.despatchExternalOrderId, undefined, 'a legacy link with no warehouse order id stamps nothing')
 })
+
+test('a merge repointed and applied in the same pass hands the apply the SURVIVOR warehouse order (the link now holds it), for a single and a split survivor', async () => {
+  const read = { ...candidate, externalOrderId: 'M-1' }
+  const merged = { isMerged: true, externalOrderId: 'M-S', externalOrderNumber: 'WC-1001+WC-1002', mergedOrderNumbers: ['WC-1001', 'WC-1002'] }
+  const repoints: string[] = []
+  const single: Array<{ options: unknown }> = []
+  await reconcileOneOrder(deps(single, { repointLink: async (_id, to) => { repoints.push(to.externalOrderId) } }), read, status(merged))
+  assert.deepEqual(repoints, ['M-S'])
+  assert.equal((single[0].options as { despatchExternalOrderId?: string }).despatchExternalOrderId, 'M-S')
+  const split: Array<{ options: unknown }> = []
+  await reconcileOneOrder(
+    deps(split, { repointLink: async () => {}, fetchOrderParts: async () => [part(1, [t('2026-07-30T10:00:00')]), part(2, [t('2026-07-31T23:50:00')])], fetchPartItems: async () => [{ sku: 'A', qty: 1 }] }),
+    read,
+    status({ ...merged, isSplit: true, partCount: 2 }),
+  )
+  assert.equal((split[0].options as { despatchExternalOrderId?: string }).despatchExternalOrderId, 'M-S')
+  // A refused repoint applies nothing, so nothing is stamped.
+  const refused: Array<{ options: unknown }> = []
+  await reconcileOneOrder(deps(refused, { repointLink: async () => false }), read, status(merged))
+  assert.equal(refused.length, 0)
+})
