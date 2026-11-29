@@ -5,6 +5,7 @@ import { ChevronLeft } from 'lucide-react'
 import { getPurchaseOrder, getSupplierLastPrices } from '@/app/actions/purchase-orders'
 import { getRejectedAccountingDocumentUpdateWarnings } from '@/app/actions/accounting-sync'
 import { getWmsPurchaseOrderAsnState } from '@/app/actions/wms-asn'
+import { unsupportedWmsAsnState } from '@/lib/connectors/wms/asn-types'
 import { getSuppliers } from '@/app/actions/suppliers'
 import { listProducts } from '@/app/actions/products'
 import { getWarehouses } from '@/app/actions/stock'
@@ -53,7 +54,8 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     getSetting('shipping_carriers'),
     getAccountingSettings(),
     isIntegrationPluginEnabled('xero'),
-    getWmsPurchaseOrderAsnState(id),
+    // The ASN read needs `sync`, which Warehouse and Read-only lack: calling it unguarded threw and broke the whole page for them. Without it the order simply shows no ASN controls.
+    session && hasPermission(session.user.role, 'sync') ? getWmsPurchaseOrderAsnState(id) : Promise.resolve(unsupportedWmsAsnState(null)),
     isPurchaseOrderEmailEnabled(),
   ])
 
@@ -101,7 +103,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
   // Per-event FX rates for purchasing (o3d-hqvrp.51): the Xero prepayment rate card, only while the switch is on and for a foreign order.
   const baseCurrency = await getBaseCurrencyCode()
   const showPrepaymentFx = po.currency.toUpperCase() !== baseCurrency.toUpperCase() && await isPurchaseEventFxEnabled(db)
-  const prepaymentFx = showPrepaymentFx ? await getPurchaseOrderFxView(id) : null
+  const prepaymentFxFull = showPrepaymentFx ? await getPurchaseOrderFxView(id) : null
+  // The locked prepayment's TOTAL is a supplier payment amount: withheld here, on the server, without inventory.prices (the rate and receipts stay).
+  const prepaymentFx = prepaymentFxFull && !showMargin && prepaymentFxFull.lock ? { ...prepaymentFxFull, lock: { ...prepaymentFxFull.lock, prepaymentTotal: '' } } : prepaymentFxFull
   // Per-event FX (step 3b): a new bill's lines are prefilled at the PO goods unit cost after the header discount (the price its stock part is billed
   // at), so a bill keyed as prefilled carries no price variance equal to the discount.
   const billUnitPrefillForeign = showPrepaymentFx
@@ -121,7 +125,7 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
       </div>
-      <PoDetailClient po={po} suppliers={suppliers} products={products} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} />
+      <PoDetailClient po={po} suppliers={suppliers} products={products} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} />
       {showPrepaymentFx && (
         <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
       )}

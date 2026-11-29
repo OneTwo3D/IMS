@@ -2809,7 +2809,7 @@ export async function receivePurchaseOrder(
   options?: { confirmWarehouseDivergence?: boolean; idempotencyToken?: string },
 ): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
   try {
-    await requirePermission('purchasing.receive')
+    const receiveSession = await requirePermission('purchasing.receive')
     const po = await db.purchaseOrder.findUnique({
       where: { id },
       select: {
@@ -3503,11 +3503,16 @@ export async function receivePurchaseOrder(
     // operator is told in the result and the durable WARNING is written now, AFTER the commit.
     const warnings: string[] = [...receiptLocations.warnings]
     if (receiptResult.creditFloorEntries.length > 0) {
-      warnings.push(await logFlooredLandedCredit({
+      const floorMessage = await logFlooredLandedCredit({
         purchaseOrderId: id,
         context: `PO ${po.reference} receipt`,
         entries: receiptResult.creditFloorEntries,
-      }))
+      })
+      // The full text states amounts (the credit and the unabsorbed cost): the activity log keeps it, but a caller without inventory.prices
+      // (Warehouse) is told only that it happened.
+      warnings.push(hasPermission(receiveSession.user.role, 'inventory.prices')
+        ? floorMessage
+        : `PO ${po.reference}: a negative landed cost on this receipt was larger than the goods cost, so some lines were costed at zero. Ask a purchasing user to review the order.`)
     }
     // MED-5: a foreign receipt that fell back to the table rate while Xero sync is on (Xero holds no prepayment with the PO number as its Reference).
     const fxFallbackWarning = await reportPurchaseFxFallback(receiptResult.fxValuation, 'manual receipt')

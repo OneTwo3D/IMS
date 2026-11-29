@@ -102,6 +102,10 @@ type Props = {
   canEditLineNotes?: boolean
   /** The signed-in user holds `purchasing.approve` (the server re-checks it, and that they are not the order's creator). */
   canApprove?: boolean
+  /** purchasing.create: the Edit and Edit Costs buttons. The server re-checks; this only stops offering a button that would be refused. */
+  canCreate?: boolean
+  /** purchasing.invoice: the Create Bill and Edit bill buttons. */
+  canInvoice?: boolean
   currentUserId?: string
   /** Supplier SKU per product id, from the supplier's product mapping (getSupplierLastPrices). */
   supplierSkus?: Record<string, string | null>
@@ -2107,7 +2111,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2318,7 +2322,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
               </Button>
             )
           )}
-          {canEdit && !editing && (
+          {canCreate && canEdit && !editing && (
             <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
               <Pencil className="h-4 w-4 mr-1" />Edit
             </Button>
@@ -2389,12 +2393,12 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
               <Undo2 className="h-4 w-4 mr-1" />Return Items
             </Button>
           )}
-          {accountingAvailable && canBill && (
+          {canInvoice && accountingAvailable && canBill && (
             <Button variant="outline" size="sm" onClick={() => setShowBill(true)} disabled={isPending}>
               <Receipt className="h-4 w-4 mr-1" />Create Bill
             </Button>
           )}
-          {po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
+          {canCreate && po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
             <Button variant="outline" size="sm" onClick={() => setShowEditFreight(true)} disabled={isPending}>
               <Pencil className="h-4 w-4 mr-1" />Edit Costs
             </Button>
@@ -3161,7 +3165,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                           <ExternalLink className="h-3 w-3" />Accounting
                         </a>
                       )}
-                      {!inv.paidAt && (
+                      {canInvoice && !inv.paidAt && (
                         <>
                           <Button
                             variant="outline"

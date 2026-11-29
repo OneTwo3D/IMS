@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
   if (!hasPermission(session.user.role, 'purchasing')) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   // Supplier prices are cost figures: without inventory.prices (Warehouse, Read-only) the price and discount columns stay in the file
-  // (so a template or an import mapping still lines up) but are blank, and no cost is read.
+  // (so a template or an import mapping still lines up) but are blank. The line price and discount columns are not selected from the database; the order-level discount is read with the order row and blanked on output.
   const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
 
   if (req.nextUrl.searchParams.get('template')) {
