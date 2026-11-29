@@ -9,6 +9,7 @@ import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconc
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { reversalRecordVerdict } from '@/lib/domain/sales/refund-reversal-record'
 
@@ -1190,8 +1191,10 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
           orderId: order.id,
           message: withLedgerCheck(openAllocated > 0
             ? `Sales order ${label} ${state} and the invoice its revenue was deferred from is gone, but £${openAllocated.toFixed(2)} of Group A2's Allocated Inventory debit is still open (the recorded debit less every reversal, shipment relief and refund relief). ${unwindStillOwed
-              // The unwind has been owed past the window: it reverses this debit itself, so a hand-post is only right once it is known not to run.
-              ? `The revenue-deferral unwind for this order is still owed (since ${owedSince!.toISOString().slice(0, 10)}); see the nightly unwind error for why it has not run. The unwind reverses this debit itself, so post DR Inventory / CR Allocated Inventory by hand for that figure only once you have confirmed the unwind will not run, and only if the debit is real`
+              // The unwind has been owed past the window. It is the ONLY path for this reversal (it reverses the whole open debit itself), so
+              // there is nothing to post by hand: a hand-posted journal would be reversed a second time when it finally runs. The finding names
+              // the causes and how to fix them instead, and keeps reporting for as long as the unwind is owed.
+              ? `The revenue-deferral unwind for this order has been owed since ${businessDay(owedSince) ?? 'an unknown date'} and has not run; the nightly unwind reverses this debit itself and is the only path for it, so do NOT post DR Inventory / CR Allocated Inventory by hand (the unwind would reverse it a second time when it runs). Fix the cause so the next nightly run can: the Group A1 unwind error on the daily-sync result names it. The usual ones are that the open deferral cannot be proved, that its deferral journal is not known to have reached the ledger, that the Allocated Inventory reversal was refused (see the allocation_reversal_* record on this order: no ledger, accounts not mapped, the connector not posting this journal type, an unproved debit), or that the accounting lock date reaches today (the whole batch then stages nothing). This finding keeps reporting until the unwind has run${reinvoiced ? '. A refund (credit note) of its new live invoice also relieves the debit: if one is coming, wait for it' : ''}`
               : unjournaledDispatch
               ? 'A dispatched shipment of this order has not been journaled yet and journaling it relieves part of this debit itself: post NOTHING by hand until the daily batch has journaled it and this order still reports'
               : neverShips

@@ -53,7 +53,7 @@ const accountingSyncRows: WrittenAccountingSync[] = []
  * shape production takes with no connector configured — the call returns, nothing is written, and
  * nothing is thrown.
  */
-let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' = 'writes'
+let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' = 'writes'
 
 /**
  * o3d-i0o6: the connector the ALLOCATION_REVERSAL would be raised on, as `@/lib/accounting` reports
@@ -87,7 +87,7 @@ const ACCOUNTING_ACCOUNTS: Record<string, { inventoryAccount: string; allocatedI
   'retired-ledger': { inventoryAccount: '730', allocatedInventoryAccount: '731' },
 }
 
-function resetAccountingQueue(outcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' = 'writes'): void {
+function resetAccountingQueue(outcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' = 'writes'): void {
   queuedAccountingSyncs.length = 0
   accountingSyncRows.length = 0
   accountingEnqueueOutcome = outcome
@@ -122,6 +122,10 @@ mock.module('@/lib/accounting', {
     queueAccountingSyncTx: async (_tx: unknown, params: QueuedAccountingSync) => {
       queuedAccountingSyncs.push(params)
       if (accountingEnqueueOutcome === 'silent-no-op') return false
+      if (accountingEnqueueOutcome === 'not-configured') {
+        ;(params as { reportOutcome?: (o: unknown) => void }).reportOutcome?.({ queued: false, reason: 'not-configured', connector: params.connector ?? null })
+        return false
+      }
       // o3d-i0o6 — THE RESOLUTION PRODUCTION MAKES, MADE HERE. A PINNED caller names the ledger and
       // the row is written under it; an UNPINNED one leaves the enqueue to resolve the active
       // connector AT THIS MOMENT, which is after the caller's own read and is the whole race. Then
@@ -5352,6 +5356,8 @@ test('o3d-0i5y r11: cancelling an order RECORDS the Group A2 debit its deleted r
     40,
     'and machine-readable, so a later repair does not have to parse prose',
   )
+  assert.doesNotMatch(String(recorded[0].description), /Reverse by hand/, 'the ordinary path no longer advises a hand-posted reversal')
+  assert.match(String(recorded[0].description), /Do NOT post the reversal by hand/, 'a later void plus the nightly unwind would reverse a hand-posted one again')
   assert.deepEqual(
     queuedAccountingSyncs,
     [],
@@ -5441,9 +5447,11 @@ async function cancelInvoiceGoneOrder(deferral: Record<string, unknown>): Promis
 test('invoice-gone cancel, reversal refused, unwind STILL OWED: the record says the nightly unwind retries and to post nothing by hand', async () => {
   const description = await cancelInvoiceGoneOrder({})
   assert.match(description, /unwind for this order is still owed and the nightly unwind retries this reversal/)
-  assert.match(description, /Post NOTHING by hand until the nightly unwind has run/)
-  assert.match(description, /credited a second time by the unwind/)
+  assert.match(description, /do NOT post the reversal by hand/)
+  assert.match(description, /the nightly unwind is the only path for it/)
+  assert.match(description, /fix the cause/)
   assert.doesNotMatch(description, /no refund will reverse this debit\. Post DR Inventory/)
+  assert.doesNotMatch(description, /only if it has run and the order still reports/, 'no "then post it by hand" escape hatch')
 })
 
 type CancelScenario = {
@@ -5451,7 +5459,7 @@ type CancelScenario = {
   connector?: { id: string } | null
   journal?: boolean
   pendingShipment?: boolean
-  enqueue?: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only'
+  enqueue?: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured'
   snapshot?: Array<Record<string, string>>
 }
 
@@ -5508,7 +5516,7 @@ for (const [name, action, scenario] of OWED_SCENARIOS) {
     for (const row of rows) assert.doesNotMatch(row.description, handPost, `${row.action}: no hand-post instruction`)
     for (const row of rows.filter((entry) => /^allocation_(reversal|debit_standing)/.test(entry.action))) {
       assert.match(row.description, /nightly unwind retries this reversal/, `${row.action}: names the unwind as the retry`)
-      assert.match(row.description, /post NOTHING by hand until it has run|Post NOTHING by hand until the nightly unwind has run/, `${row.action}: says to post nothing by hand`)
+      assert.match(row.description, /do NOT post the reversal by hand/, `${row.action}: says not to hand-post`)
     }
   })
 
@@ -5521,6 +5529,17 @@ for (const [name, action, scenario] of OWED_SCENARIOS) {
   })
 }
 
+test('invoice-gone cancel, unwind OWED, the connector does not post this journal type: the record does not promise a retry that is futile, and still rules out the hand-post', async () => {
+  const rows = await cancelInvoiceGoneOrderRows({ journal: true, enqueue: 'not-configured' })
+  const unqueued = rows.filter((row) => row.action === 'allocation_reversal_unqueued')
+  assert.equal(unqueued.length, 1)
+  const text = unqueued[0].description.replace(/\s+/g, ' ')
+  assert.match(text, /will be refused again until the accounting connector posts this journal type/)
+  assert.match(text, /Do NOT post the reversal by hand/)
+  assert.doesNotMatch(text, /nightly unwind retries this reversal for whatever is still open/, 'the generic "it retries" note would send the operator to wait')
+  assert.doesNotMatch(text, /Post DR Inventory \/ CR Allocated Inventory for this amount by hand/)
+})
+
 test('invoice-gone cancel with the order still naming the voided invoice (voided in Xero), unwind owed: the records say the unwind retries', async () => {
   const rows = await cancelInvoiceGoneOrderRows({ connector: null, deferral: { accountingInvoiceId: 'INV-1', revenueDeferralUnwindInvoiceId: 'INV-1', revenueDeferralUnwindReason: 'INVOICE_VOIDED' } })
   const refusal = rows.filter((row) => row.action === 'allocation_reversal_unproved')
@@ -5529,14 +5548,14 @@ test('invoice-gone cancel with the order still naming the voided invoice (voided
   assert.doesNotMatch(refusal[0].description, /Post the DR Inventory/)
   const standing = rows.filter((row) => row.action === 'allocation_debit_standing_on_cancel')
   assert.equal(standing.length, 1)
-  assert.match(standing[0].description, /Post NOTHING by hand until the nightly unwind has run/)
+  assert.match(standing[0].description, /do NOT post the reversal by hand/)
 })
 
 test('invoice-gone cancel, reversal refused, deferral ALREADY unwound: the record keeps the hand-post advice', async () => {
   const description = await cancelInvoiceGoneOrder({ revenueDeferralUnwoundAmount: '400' })
   assert.match(description, /no refund will reverse this debit/)
   assert.match(description, /Post DR Inventory \/ CR Allocated Inventory by hand for what is still open/)
-  assert.doesNotMatch(description, /Post NOTHING by hand/)
+  assert.doesNotMatch(description, /do NOT post the reversal by hand/)
 })
 
 test('o3d-0i5y r11: a warehouse move KEEPS a landed-cost correction that lands between the plan and the rewrite', async () => {

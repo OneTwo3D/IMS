@@ -2949,7 +2949,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         })
         const refs = orders.map((order) => order.revenueDeferredBatchRef).filter((ref): ref is string => !!ref)
         const postedRefs = await deferralJournalsThatMayHavePosted(tx, refs)
-        const ready: Array<{ orderId: string; amount: string; day: string | null; cancelled: boolean }> = []
+        const ready: Array<{ orderId: string; label: string; amount: string; day: string | null; cancelled: boolean }> = []
         for (const order of orders) {
           const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
           const open = openInvoiceBasisDeferral(order)
@@ -2963,9 +2963,31 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           }
           // Dated on the deferral journal's own day (the invoice's document day it was deferred on), so the reversal
           // lands where the invoice's void lands in Xero; subject to the lock rule like every batch journal.
-          ready.push({ orderId: order.id, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
+          ready.push({ orderId: order.id, label, amount: open.open.toFixed(2), day: dailyBatchReferenceDate(order.revenueDeferredBatchRef, 'A1') ?? businessDay(order.revenueDeferralUnwindOwedAt), cancelled: unwindReversesAllocatedDebit(order) })
         }
-        const dated = groupByPostingDate(ready, (row) => row.day, dateContext)
+        // A CANCELLED (or no-refund-closed) order never ships its unshipped units, so A2's debit for them would stand for good: reverse what is
+        // still open (DR Inventory / CR Allocated Inventory), proved and capped by the one allocation-reversal implementation. The nightly unwind
+        // is the ONLY path for that reversal (nobody posts it by hand), so it runs BEFORE the order is stamped unwound and a refusal leaves the
+        // order OWED: nothing is stamped, the refusal is reported, and the next nightly run tries again. Stamping first would have recorded the
+        // unwind as done with the debit still standing and nothing left to retry it.
+        const settled: typeof ready = []
+        for (const row of ready) {
+          if (row.cancelled) {
+            const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+            // Already row-locked above (lockSalesOrders); this is the registered order lock the enqueue fence checks for.
+            await lockSalesOrder(tx, row.orderId)
+            const reversal = await reverseOrphanedAllocationPosting(tx, row.orderId, [], {
+              why: 'the order was cancelled or closed without a refund and the invoice its revenue was deferred from has been deleted or voided; the unshipped units will not ship',
+              retriedByUnwind: true,
+            })
+            if (reversal === 'not_reversed') {
+              result.errors.push(`Group A1 unwind: order ${row.label}: the Allocated Inventory reversal for its unshipped units was refused (see the allocation_reversal_* record on the order for why), so nothing was stamped and the unwind stays owed; the next nightly run tries again. Fix the cause named in that record; do NOT post the reversal by hand (the nightly unwind is the only path for it and would reverse it a second time)`)
+              continue
+            }
+          }
+          settled.push(row)
+        }
+        const dated = groupByPostingDate(settled, (row) => row.day, dateContext)
         for (const group of dated.groups) {
           const total = group.rows.reduce((sum, row) => addMoney(sum, row.amount), toDecimal(0))
           const referenceId = buildDailyBatchReferenceId('A1', group.date, group.rows.map((row) => `deferral-unwind:${row.orderId}`))
@@ -2997,16 +3019,6 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               data: { revenueDeferralUnwoundAmount: row.amount, revenueDeferralUnwoundAt: new Date(), revenueDeferralUnwindRef: toDecimal(row.amount).greaterThan(0) ? referenceId : null },
             })
             if (stamped.count !== 1) throw new Error(`Group A1 unwind: order ${row.orderId} was unwound concurrently; the whole unwind is rolled back and retried next run`)
-            // A CANCELLED (or no-refund-closed, COMPLETED) order never ships its unshipped units, so A2's debit for them would stand for good: reverse what is still open
-            // (DR Inventory / CR Allocated Inventory), proved and capped by the one allocation-reversal implementation.
-            if (row.cancelled) {
-              const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
-              // Already row-locked above (lockSalesOrders); this is the registered order lock the enqueue fence checks for.
-              await lockSalesOrder(tx, row.orderId)
-              await reverseOrphanedAllocationPosting(tx, row.orderId, [], {
-                why: 'the order was cancelled or closed without a refund and the invoice its revenue was deferred from has been deleted or voided; the unshipped units will not ship',
-              })
-            }
           }
           unwindPlans.push({ date: group.date, rows: group.rows, referenceId, movedFromLockedDays: group.movedFromLockedDays })
         }
