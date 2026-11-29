@@ -291,8 +291,25 @@ test('amend: a line fully shipped by hand is left out of the amendment; an order
   assert.equal(called, 0)
 })
 
-test('payload: a quantity that is not whole is refused before it goes on the wire, fractional order lines included', () => {
-  assert.throws(() => buildPushInput(candidate({ lines: [{ id: 'l1', sku: 'A', qty: 2.5, taxForeign: 1, totalForeign: 5, description: 'W' }] }) as never, '301'), /not a whole number/)
+test('payload: a fractional order line with NOTHING shipped is sent as before (the connector skips its item reconcile on purpose); a fractional quantity left after shipped units is refused', () => {
+  const lines = [{ id: 'l1', sku: 'A', qty: 2.5, taxForeign: 1, totalForeign: 5, description: 'W' }]
+  assert.equal(buildPushInput(candidate({ lines }) as never, '301').lines[0]!.quantity, 2.5)
+  assert.equal(buildPushInput(candidate({ lines, preShipped: shipped() }) as never, '301').lines[0]!.quantity, 2.5)
+  assert.throws(() => buildPushInput(candidate({ lines, preShipped: shipped(['l1', 1]) }) as never, '301'), /not a whole number/)
+})
+
+test('reader (split link): with no read-back of the current warehouse order, an own-warehouse hand shipment cannot be told from its despatch: unreadable (fail closed)', async () => {
+  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', pushedAt: new Date('2026-11-20T00:00:00Z'), scopeMode: 'MIXED', pushWarehouseId: 'wh-1', createdAt: new Date('2026-11-01T00:00:00Z') }
+  const client = {
+    ...(fakeClient({ shipments: [ship('hand', 2, { shippedAt: new Date('2026-11-03T00:00:00Z') })], link }) as object),
+    wmsOrderPushItem: { aggregate: async () => ({ _min: { createdAt: null } }) },
+  } as never
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.equal(read.ok, false)
+  assert.match(read.ok ? '' : read.reason, /never read back|could not be counted/)
+  // Another warehouse's shipment alone is still readable.
+  const other = { ...(fakeClient({ shipments: [ship('o', 1, { warehouseId: 'wh-2' })], link }) as object), wmsOrderPushItem: { aggregate: async () => ({ _min: { createdAt: null } }) } } as never
+  assert.equal((await readPreShippedUnits(other, ['so-1'])).get('so-1')!.ok, true)
 })
 
 test('split warehouse: a line with no stock tracked subtracts what shipped from ANY warehouse; a part with an unreadable entry throws', () => {
@@ -310,13 +327,18 @@ test('amend: all shipped raises a HIGH row telling a person to cancel the wareho
     order: { ...candidate({ preShipped: shipped(['l1', 5], ['l2', 2]) }), shipFromWarehouseId: 'wh-1', sentSkuByLine: { l1: { own: 'A', sent: 'A', qty: 3 }, l2: { own: 'B', sent: 'B', qty: 2 } } } as never,
   }
   const { port, refusals, updates } = makePort({ updatable: [link] })
+  let replaced = 0
+  port.setLineIdsUnsafe = async () => ({ token: 't', wasUnsafe: false })
+  port.replaceOrderItems = async () => { replaced += 1 }
   const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id, i) => { sent.push(i); return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', port, { now: NOW })
   assert.equal(r.updated, 1)
   assert.deepEqual(sent[0]!.lines.map((l) => [l.sku, l.quantity]), [['A', 3], ['B', 2]], 'the lines the warehouse already holds')
+  assert.equal(sent[0]!.headerOnly, true, 'the connector must not reconcile the warehouse order\'s items')
   assert.equal(refusals.length, 2, 'the row is raised before the header amendment and again after it (the applied amendment closes rows)')
   assert.equal(refusals.every((x) => x.severity === 'HIGH'), true)
   assert.match(String(refusals[0]!.detail), /cancel the warehouse order/)
   assert.equal(updates.some((u) => u.data.sentLineSkus !== undefined), false, 'a header amendment does not rewrite the line record')
+  assert.equal(replaced, 0, 'the stored warehouse line ids are not replaced by an empty snapshot')
 })
 
 test('amend: an unreadable shipped read gates only the line set: the header still amends on the recorded lines', async () => {

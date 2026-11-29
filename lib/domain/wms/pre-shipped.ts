@@ -133,10 +133,20 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
     }
     // Split links with a warehouse order: when the current warehouse order's lines were first read back.
     const episodeStart = new Map<string, Date>()
+    // Split links whose current warehouse order's lines were never read back: its own despatch cannot be told from a hand shipment by time.
+    const noReadBack = new Set<string>()
     for (const link of links) {
       if (link.scopeMode !== 'MIXED' || !link.externalOrderId) continue
       const first = await c.wmsOrderPushItem.aggregate({ where: { linkId: link.id, externalOrderId: link.externalOrderId }, _min: { createdAt: true } })
-      episodeStart.set(link.id, first._min.createdAt ?? link.createdAt)
+      if (first._min.createdAt) episodeStart.set(link.id, first._min.createdAt)
+      else noReadBack.add(link.id)
+    }
+    const cannotTell = new Map<string, string>()
+    for (const shipment of withGoods) {
+      const link = linkByOrder.get(shipment.orderId)
+      if (link && noReadBack.has(link.id) && link.pushWarehouseId && shipment.warehouseId === link.pushWarehouseId && !drivenByLink.get(link.id)?.has(shipment.id)) {
+        cannotTell.set(shipment.orderId, 'the warehouse order\'s lines were never read back, so a shipment from its warehouse cannot be told from the warehouse\'s own despatch')
+      }
     }
     const counted = withGoods.filter((shipment) => {
       const link = linkByOrder.get(shipment.orderId)
@@ -151,6 +161,7 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
     const lineById = new Map(lines.map((line) => [line.id, line]))
     const graph = await loadFulfillmentProductGraph(client as never, lines.map((line) => line.productId).filter((id): id is string => !!id))
     for (const id of ids) {
+      if (cannotTell.has(id)) { out.set(id, { ok: false, reason: preShippedUnreadableReason(cannotTell.get(id)!) }); continue }
       const mine = counted.filter((shipment) => shipment.orderId === id)
       const units: PreShippedUnit[] = []
       let failed: string | null = null

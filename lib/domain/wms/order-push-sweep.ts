@@ -665,7 +665,8 @@ export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, 
     const shipped = (line.id && shippedByLine?.get(line.id)) || 0
     const quantity = Math.max(0, orderedQty - refunded - shipped)
     // A quantity that is not whole is never put on the wire (a fractional kit count, a fractional order line).
-    if (quantity > 0 && Math.abs(quantity - Math.round(quantity)) > 1e-6) throw new Error(`Not sent: line ${line.sku} would go to the WMS with a quantity of ${quantity}, which is not a whole number; a person has to correct the order or its shipments.`)
+    // Only where units shipped (a fractional line with nothing shipped is pushed as it always was; the connector skips its item reconcile on purpose).
+    if (shipped > 0 && quantity > 0 && Math.abs(quantity - Math.round(quantity)) > 1e-6) throw new Error(`Not sent: line ${line.sku} would go to the WMS with a quantity of ${quantity}, which is not a whole number; a person has to correct the order or its shipments.`)
     if (quantity <= 0) {
       if (shipped > 0 && orderedQty - refunded > 0) droppedAsShipped = true
       continue
@@ -3896,7 +3897,7 @@ export async function runWmsOrderPushSweepCore(
             // Only the LINE SET is gated when everything has shipped or the shipped units cannot be counted: a header change (address, service, notes) still reaches
             // the warehouse on the lines it already holds (the link's record). The standing row stays (it is raised again after the amendment is applied).
             if (!(lineSetError instanceof AllShippedError || lineSetError instanceof PreShippedUnreadableError) || (scope && scope.mode !== 'FULL')) throw lineSetError
-            const held = applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, undefined, { recordedLines: true }), link)
+            const held = { ...applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, undefined, { recordedLines: true }), link), headerOnly: true }
             await recordUnbuildableAmendment(link, amendOrder, lineSetError)
             lineGateError = lineSetError
             headerOnly = true
@@ -3992,7 +3993,13 @@ export async function runWmsOrderPushSweepCore(
         // re-read, and when that cannot be had (the read-back failed, was not exactly what IMS sent, or could not be written) the OLD
         // snapshot is DELETED: a stale one would let a later merged-order removal delete the old lines and miss an added one. With no
         // snapshot the removal falls back to the operator notice.
-        if (update.updated) {
+        if (update.updated && lineGateError) {
+          // A header-only amendment touched no line: the recorded line ids stay as they are, and the mark this attempt set is cleared.
+          if (lineToken) {
+            if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken).catch(() => {})
+            else await port.setLineIdsUnsafe?.(link.id, false, lineToken).catch(() => {})
+          }
+        } else if (update.updated) {
           const orderId = link.order.id
           const externalOrderId = link.externalOrderId
           try {
