@@ -7,6 +7,7 @@ import { logActivity } from '@/lib/activity-log'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { productionOrderFxActivityMetadata, productionOrderFxCreateData, resolveProductionOrderFx } from '@/lib/domain/manufacturing/production-order-fx'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync } from '@/lib/shopping'
 import { queueAccountingSyncTx, getAccountingSettings, accountingPostingVerdictForChart, type AccountingSettings } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
@@ -1507,10 +1508,14 @@ export type ManufacturingOrderDetail = {
     shortageQty: number | null
   }[]
   manufacturingCostLines: ManufacturingCostLineRow[]
+  /** True when the caller lacks inventory.prices: the overhead cost lines are withheld (empty). */
+  costsHidden: boolean
 }
 
 export async function getManufacturingOrder(id: string): Promise<ManufacturingOrderDetail | null> {
-  await requireInternalUser()
+  const session = await requireInternalUser()
+  // Manufacturing overhead (labour, machine, ...) is a cost figure: Warehouse and Read-only run the floor without seeing it.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const o = await db.productionOrder.findUnique({
     where: { id },
     select: {
@@ -1550,13 +1555,15 @@ export async function getManufacturingOrder(id: string): Promise<ManufacturingOr
       },
       warehouse: { select: { id: true, name: true, code: true } },
       manufacturer: { select: { id: true, name: true, email: true } },
-      manufacturingCostLines: {
+      // Not read at all without inventory.prices.
+      ...(canSeeCosts ? { manufacturingCostLines: {
         select: { id: true, description: true, amountForeign: true, amountBase: true, accountCode: true, sortOrder: true },
-        orderBy: { sortOrder: 'asc' },
-      },
+        orderBy: { sortOrder: 'asc' as const },
+      } } : {}),
     },
   })
   if (!o) return null
+  const costLines = 'manufacturingCostLines' in o ? (o.manufacturingCostLines as Array<{ id: string; description: string; amountForeign: unknown; amountBase: unknown; accountCode: string | null; sortOrder: number }>) : []
 
   // audit-H6: a started order's reservation/consumption is governed by the frozen
   // snapshot, not the live BOM. Display the snapshot's components/quantities so the
@@ -1657,7 +1664,8 @@ export async function getManufacturingOrder(id: string): Promise<ManufacturingOr
         shortageQty: Math.max(0, requiredQty - availableForOrder),
       }
     }),
-    manufacturingCostLines: o.manufacturingCostLines.map((l) => ({
+    costsHidden: !canSeeCosts,
+    manufacturingCostLines: costLines.map((l) => ({
       id: l.id,
       description: l.description,
       amountForeign: Number(l.amountForeign),
@@ -1688,7 +1696,9 @@ export type ManufacturingCostLineInput = {
 }
 
 export async function getManufacturingCostLines(productionOrderId: string): Promise<ManufacturingCostLineRow[]> {
+  // Cost lines are cost figures: same permission that guards writing them (updateManufacturingCostLines), so Warehouse is refused.
   await requirePermission('manufacturing')
+  await requirePermission('inventory.prices')
   const rows = await db.manufacturingCostLine.findMany({
     where: { productionOrderId },
     orderBy: { sortOrder: 'asc' },

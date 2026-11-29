@@ -1227,7 +1227,8 @@ export type ProductSupplierRow = {
   supplierId: string
   supplierName: string
   supplierSku: string | null
-  lastUnitCost: string   // in supplier currency, formatted
+  /** In supplier currency, formatted. null = withheld: the caller lacks inventory.prices (supplier purchase prices are cost figures). */
+  lastUnitCost: string | null
   currency: string
   currencySymbol: string
   baseEquivalent: string | null  // null = no FX rate stored
@@ -1237,7 +1238,28 @@ export type ProductSupplierRow = {
 }
 
 export async function getProductSuppliers(productId: string): Promise<ProductSupplierRow[]> {
-  await requireInternalUser()
+  const session = await requireInternalUser()
+  // Supplier purchase prices (and their base-currency equivalents) are cost figures: Warehouse and Read-only still see WHICH suppliers
+  // carry the product and their SKUs, but the price, FX rate and base equivalent are withheld here, before any FX lookup runs.
+  if (!hasPermission(session.user.role, 'inventory.prices')) {
+    const plain = await db.supplierProduct.findMany({
+      where: { productId },
+      select: { supplierId: true, supplierSku: true, currency: true, updatedAt: true, supplier: { select: { name: true } } },
+      orderBy: { updatedAt: 'desc' },
+    })
+    return plain.map((r) => ({
+      supplierId: r.supplierId,
+      supplierName: r.supplier.name,
+      supplierSku: r.supplierSku,
+      lastUnitCost: null,
+      currency: r.currency,
+      currencySymbol: r.currency,
+      baseEquivalent: null,
+      fxRate: null,
+      fxFetchedAt: null,
+      updatedAt: r.updatedAt,
+    }))
+  }
   const rows = await db.supplierProduct.findMany({
     where: { productId },
     include: {

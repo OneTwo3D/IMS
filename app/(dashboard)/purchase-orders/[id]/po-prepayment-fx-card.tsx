@@ -71,7 +71,7 @@ export function PoPrepaymentFxCard({
         {lock ? (
           <p>
             Goods are received at <span className="font-medium tabular-nums">1 {baseCurrency} = {lock.rateToBase} {lock.currency}</span>, the rate of
-            Xero prepayment {lock.xeroPrepaymentId} of {lock.prepaymentDate} ({lock.currency} {lock.prepaymentTotal}).
+            Xero prepayment {lock.xeroPrepaymentId} of {lock.prepaymentDate}{lock.prepaymentTotal ? ` (${lock.currency} ${lock.prepaymentTotal}).` : '.'}
             {lock.used ? ' Receipts have been valued at it, so it is fixed.' : ' No receipt has used it yet.'}
           </p>
         ) : (

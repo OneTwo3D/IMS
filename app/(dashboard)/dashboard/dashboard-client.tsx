@@ -619,7 +619,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                   <p className="text-[10px] text-muted-foreground truncate">{po.supplierName} &middot; {po.lineCount} lines</p>
                 </div>
                 <div className="text-right shrink-0">
-                  <span className="tabular-nums text-sm font-mono font-medium">{fmtBaseFull(po.totalBase)}</span>
+                  {costFiguresVisible && <span className="tabular-nums text-sm font-mono font-medium">{fmtBaseFull(po.totalBase)}</span>}
                   <p className="text-[10px] text-muted-foreground">
                     {po.expectedDelivery ? (() => {
                       const daysAway = Math.round((new Date(po.expectedDelivery).getTime() - Date.now()) / 86400000)
@@ -644,7 +644,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
         <Card className="p-3 text-center">
           <p className="text-[10px] text-muted-foreground">Open POs</p>
           <p className="text-lg font-bold">{kpi.openPurchaseOrders}</p>
-          <p className="text-[10px] text-muted-foreground">{fmtBase(kpi.openPOValue)}</p>
+          {costFiguresVisible && <p className="text-[10px] text-muted-foreground">{fmtBase(kpi.openPOValue)}</p>}
         </Card>
         {costFiguresVisible && (
         <Card className="p-3 text-center">
