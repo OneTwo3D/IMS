@@ -1821,7 +1821,7 @@ echo "RC=\${rc}"
     // acquisition is taken on. Derived from the run, never typed.
     const pinned = await waitForMatch(() => shellOut, /^PINNED=(\S+)$/m, 'the shell party\'s PINNED= line')
     assert.ok(pinned && pinned[1] === shellInode,
-      `the inode held must be the inode pinned at preparation: ${shellOut}`)
+      `the inode held must be the inode pinned at preparation: ${shellOut}${shellErr}`)
     // PRECONDITION: the shell really is holding an flock right now, measured from outside with
     // `--timeout 0` so the answer carries no timing assumption.
     assert.equal(await lockIsFreeAt(lockFile), false,
