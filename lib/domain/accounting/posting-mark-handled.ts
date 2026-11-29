@@ -393,7 +393,7 @@ async function loadRefusalUnderItsKey(
         ok: false,
         code: 'not_markable',
         message: row.kind && row.kind in POSTING_REFUSAL_KINDS
-          ? `IMS clears this row itself when the posting is queued, so it cannot be marked handled. ${POSTING_REFUSAL_KINDS[row.kind as PostingRefusalKind].how}`
+          ? `This row cannot be marked handled or taken for hand posting: IMS clears this row itself. ${POSTING_REFUSAL_KINDS[row.kind as PostingRefusalKind].how}`
           : 'This row does not say which kind of refusal it is, so it cannot be marked handled.',
       },
     }

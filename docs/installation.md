@@ -1472,6 +1472,38 @@ For Xero specifically, at go-live (the **GR/IR (received not billed) liability**
 - [ ] **No opening balance on production.** Do not run `scripts/grir-opening-balance.ts` there (it refuses without `--allow-production`). **This protection applies only while the producer hold is enforced for Xero and Xero is in its live phase (a cut-off instant is in force).** With no cut-off the batch has nothing to measure against: when the hold is not enforced it posts every unconsumed movement (when the hold is enforced the producer seam decides, and the batch still marks nothing), so set the cut-off before switching GR/IR posting on. The cut-off is applied **per order**: an order with any GR/IR movement dated before the cut-off day stays whole on the plain Stock in Transit treatment (its later movements too, so no residual is left); only orders that began on or after the cut-off are reclassed. **An order that already has a movement reclassed under a real `GRIR-` journal is never marked**: a back-dated movement entered later (a supplier invoice dated before the cut-off, goods received after it) is posted through the normal path, its journal dated the cut-off day instead of the earlier day (a journal dated before the cut-off would be refused by the hold for ever), so the GR/IR credit already posted clears. (Cut-over note: a bill dated before the cut-off but entered after go-live is shadowed by the producer seam, so Stock in Transit stays out by that bill until the system that owns pre-cut-over bills posts it; GR/IR nets to zero.) The batch marks the movements of such orders `xero_batch_ref = 'PRE-CUTOFF:<cut-off instant>'` (terminal: never posted, never re-read), writes a WARNING activity `grir_pre_cutoff_movements_marked` with the order and movement count and the net, and refuses (error, nothing marked or staged) if the current cut-off is later than one already recorded. Check the first journal against the GR/IR report before the next batch.
 - [ ] **Undoing a pre-cut-off marking** (only after the owner decides, for example because the cut-off was set wrongly): on the database, `UPDATE grir_subledger_movements SET xero_batch_ref = NULL WHERE xero_batch_ref LIKE 'PRE-CUTOFF:%'` (narrow it by `po_id` or by the floor in the marker for a subset), taken inside a transaction and checked by reading the rows back first; the next batch then treats them as unconsumed again, **and, if the same cut-off is still in force, marks them again** (the marking is judged from the movement dates, not from a stored decision), so undo it only together with changing or removing the cut-off. Do it with GR/IR posting off, and only when the Stock in Transit balance has been reviewed, because re-posting those orders changes it.
 
+- [ ] **Before switching on the unpaid-invoice revenue deferral** (`xero_defer_unpaid_invoiced_revenue_enabled`), run these two read-only checks on the database; both must return **0 rows**. The nightly unwind is the only path for the Allocated Inventory reversal of an order whose revenue was deferred from its invoice, so there must be no older exception-inbox row on such an order that someone could still mark handled (rows written before the reversal rows were made unmarkable), and no unwound cancelled or closed order still holding an open Allocated debit. An open row is cleared by fixing its cause and letting the nightly run reverse it; do not mark it handled or post it by hand. A row already marked handled by hand means a journal was posted outside IMS that the nightly reversal could credit a second time: take it to the owner before switching on.
+
+  1. Open allocation-reversal refusal rows on INVOICE-basis orders (any status), and any such row already marked handled by hand:
+
+     ```sql
+     SELECT r.id, r."referenceId" AS order_id, o.status, r.kind, r."scope", r.resolution
+     FROM accounting_posting_refusals r
+     JOIN sales_orders o ON o.id = r."referenceId"
+     WHERE r.type = 'ALLOCATION_REVERSAL' AND r."referenceType" = 'SalesOrder'
+       AND (r."resolvedAt" IS NULL OR r.resolution = 'handled_manually')
+       AND o.accounting_revenue_deferral_basis = 'INVOICE';
+     ```
+
+  2. Unwound, cancelled or closed INVOICE-basis orders whose Group A2 Allocated debit is still open (the same arithmetic the nightly retry uses):
+
+     ```sql
+     SELECT o.id AS order_id, o.status,
+            COALESCE(o.accounting_allocation_batch_amount, 0)
+              - COALESCE(o.accounting_allocation_reversal_amount, 0)
+              - COALESCE((SELECT SUM(s.accounting_allocated_relief_amount) FROM shipments s WHERE s."orderId" = o.id), 0)
+              - COALESCE((SELECT SUM(f.accounting_allocated_relief_amount) FROM sales_order_refunds f WHERE f."orderId" = o.id), 0) AS open_a2_debit
+     FROM sales_orders o
+     WHERE o.accounting_revenue_deferral_basis = 'INVOICE'
+       AND o.accounting_revenue_deferral_unwound_amount IS NOT NULL
+       AND o.accounting_inventory_allocated_date IS NOT NULL
+       AND (o.status = 'CANCELLED' OR o.accounting_no_refund_closed_at IS NOT NULL)
+       AND COALESCE(o.accounting_allocation_batch_amount, 0)
+             - COALESCE(o.accounting_allocation_reversal_amount, 0)
+             - COALESCE((SELECT SUM(s.accounting_allocated_relief_amount) FROM shipments s WHERE s."orderId" = o.id), 0)
+             - COALESCE((SELECT SUM(f.accounting_allocated_relief_amount) FROM sales_order_refunds f WHERE f."orderId" = o.id), 0) > 0.01;
+     ```
+
 ### Security
 
 - [ ] Admin user has 2FA enabled (TOTP or passkey).
@@ -6154,7 +6186,7 @@ The same best-effort recording applies to every shadow (hold, cancel and amend o
 
 Accepted residual: the held create writes its record without taking the order lock, while the delete guard reads the record under it. If an operator turns `PRODUCER_HOLD_ENFORCED_DESTINATIONS` off in the milliseconds between a sweep deciding to shadow an order and committing that record, and the same order is deleted in that window, the order can be deleted and a record then exists for an order that is gone. This needs a deliberate rollback and a coincident delete; the create pass itself re-derives its decision under the order lock. Operator rule: after turning the hold OFF, run `npm run outbound:status` (its shadow-unrecorded count surfaces any leftovers) and do not delete orders until a full order-push sweep has completed.
 
-Open findings (misreports not fixed here, all only while a hold is enforced; the census pins their number): `queueAccountingSyncTx` classifies a shadow as no prior attempt, so after the hold is switched off the same posting is created live beside the shadow (a design decision about what a shadow occupies); `computePreview` and `runDailyBatchSync` (in its Group B pass, `runGroupB`) report a shadowed unearned-revenue reversal as "cancelled but may have posted" while the true-up is itself shadowed; `applyWcCouponCorrection`, `wcCouponCorrectionNeedsLedgerAdjustment`, `buildWcCouponLedgerHandoff` and the `report` of the coupon back-fill CLI treat a shadowed revenue-deferral batch as a posted journal in their hand-off text and, for a pre-cutoff pending batch row, decline for ever; `evaluateAccountingInvariantRows` can report a standing critical for an order stamped by a shadowed batch whose chargeback credit note was shadowed; `reverseOrphanedAllocationPosting` tells the operator to post a reversal by hand for a shadowed Group A2 journal (the proof refuses correctly, and no shadow of the reversal is recorded); `getOpenAsnPendingQty` and `processBookedInEvent` do not know of warehouse ASNs made by hand while ASN creation is shadowed, so a downward stock alignment is not held for receipt timing and a booked-in callback for such an ASN ends as a dead receipt event. Also noted, not shadow defects: the daily-batch history page shows the oldest row of a date and type, and the credit-note allocation sweep examines the oldest 200 credit notes only.
+Open findings (misreports not fixed here, all only while a hold is enforced; the census pins their number): `queueAccountingSyncTx` classifies a shadow as no prior attempt, so after the hold is switched off the same posting is created live beside the shadow (a design decision about what a shadow occupies); `computePreview` and `runDailyBatchSync` (in its Group B pass, `runGroupB`) report a shadowed unearned-revenue reversal as "cancelled but may have posted" while the true-up is itself shadowed; `applyWcCouponCorrection`, `wcCouponCorrectionNeedsLedgerAdjustment`, `buildWcCouponLedgerHandoff` and the `report` of the coupon back-fill CLI treat a shadowed revenue-deferral batch as a posted journal in their hand-off text and, for a pre-cutoff pending batch row, decline for ever; `evaluateAccountingInvariantRows` can report a standing critical for an order stamped by a shadowed batch whose chargeback credit note was shadowed; `reverseOrphanedAllocationPostingInner` (the body of `reverseOrphanedAllocationPosting`) tells the operator to post a reversal by hand for a shadowed Group A2 journal (the proof refuses correctly, and no shadow of the reversal is recorded); `getOpenAsnPendingQty` and `processBookedInEvent` do not know of warehouse ASNs made by hand while ASN creation is shadowed, so a downward stock alignment is not held for receipt timing and a booked-in callback for such an ASN ends as a dead receipt event. Also noted, not shadow defects: the daily-batch history page shows the oldest row of a date and type, and the credit-note allocation sweep examines the oldest 200 credit notes only.
 
 
 

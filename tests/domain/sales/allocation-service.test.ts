@@ -17,6 +17,7 @@ type QueuedAccountingSync = {
    * observe a credit being queued against a connector its proof was not made on.
    */
   connector?: string
+  refusalKindOverride?: string
   payload: {
     _reversalToken?: string
     lines?: Array<{ accountCode: string; debit?: number; credit?: number }>
@@ -2814,6 +2815,8 @@ test('MED-1: a refused re-allocation trim on an INVOICE-basis order says no hand
     await allocateSalesOrder(createClient(state), { orderId: 'order-1' })
     const text = String(activityLogWrites.find((row) => row.action === 'allocation_reversal_unqueued')?.description).replace(/\s+/g, ' ')
     assert.match(text, /cancel, close without refund, refund or revenue-deferral unwind/i, `${basis}: names the later reversal`)
+    // The inbox row: an INVOICE-basis trim is raised under the site-named, non-markable kind (no Mark as handled, no hand-post claim); any other trim keeps the manual default.
+    assert.equal(queuedAccountingSyncs[0].refusalKindOverride, expectNoHandPost ? 'allocation_reversal_trim' : undefined, `${basis}: the kind the refused trim is recorded under`)
     if (expectNoHandPost) {
       assert.match(text, /Do NOT post this reversal by hand/)
       assert.doesNotMatch(text, /Post DR Inventory \/ CR Allocated Inventory for this amount by hand/)

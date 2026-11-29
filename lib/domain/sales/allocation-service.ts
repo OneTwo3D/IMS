@@ -72,6 +72,7 @@ import { applyPegCapsToStockMap, applyPegHoldsToStockMap, evaluateOrderPegsInTx,
 import { LEDGER_STANDING_SELECT, isShadowedObligation, workSlotStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { addMoney, roundQuantity, subtractMoney, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { withSavepoint } from '@/lib/db/savepoint'
+import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import {
   accountedAllocationQty,
@@ -1076,7 +1077,7 @@ const LATER_REVERSAL_WARNING =
 /** The same, for an order whose revenue was deferred from its invoice: no hand-post at all (the owner ruling). */
 const TRIM_NO_HAND_POST =
   'Do NOT post this reversal by hand: this order\'s revenue was deferred from its invoice, and the whole open debit, this included, is reversed by '
-  + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind. Resolve the cause named above instead.'
+  + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind, and its inbox row stands until one of them does. Resolve the cause named above instead.'
 
 /**
  * REVERSE THE PART OF GROUP A2'S DEBIT THIS REWRITE ORPHANED (o3d-0i5y r9).
@@ -1160,6 +1161,21 @@ const TRIM_NO_HAND_POST =
  * (o3d-0i5y r10 — the manual editor and the deallocation teardown both call it now).
  */
 export async function reverseOrphanedAllocationPosting(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  orphaned: CostLayerSnapshotEntry[],
+  wholeOpenDebit?: { why: string; retriedByUnwind?: boolean },
+): Promise<OrphanedReversalResult> {
+  const result = await reverseOrphanedAllocationPostingInner(tx, orderId, orphaned, wholeOpenDebit)
+  // The order's whole open debit is now reversed (queued) or was not open: the refusal rows only that reversal can discharge (the nightly unwind's
+  // retry row, an INVOICE-basis trim's row) are cleared here. A refused answer leaves them standing.
+  if (wholeOpenDebit && (result === 'reversed' || result === 'nothing_open')) {
+    await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, orderId, { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
+  }
+  return result
+}
+
+async function reverseOrphanedAllocationPostingInner(
   tx: Prisma.TransactionClient,
   orderId: string,
   orphaned: CostLayerSnapshotEntry[],
@@ -1496,7 +1512,9 @@ export async function reverseOrphanedAllocationPosting(
         // No "Mark as handled": marking it would record a hand-post, which the nightly retry would then reverse again.
         refusalKindOverride: 'allocation_reversal_unwind' as const,
       }
-      : invoiceBasis ? { refusalRemedyOverride: TRIM_NO_HAND_POST } : {}),
+      // A trim on an INVOICE-basis order: a site-named kind with no Mark as handled and no hand-post claim (the server refuses both). The row clears when
+      // the order's whole-open reversal queues or finds nothing open.
+      : invoiceBasis ? { refusalRemedyOverride: TRIM_NO_HAND_POST, refusalKindOverride: 'allocation_reversal_trim' as const } : {}),
   })
 
   const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null, retriedByUnwind, invoiceBasis)

@@ -547,7 +547,7 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Queues STOCK_IN_TRANSIT and COGS_JOURNAL for landed cost.'),
   d('lib/domain/purchasing/purchase-invoice-update-sync.ts::maybeQueuePurchaseInvoiceUpdate::queueAccountingSyncTx#1', 'xero', 'purchase.bill', 'queue-producer', 'required',
     'Queues PURCHASE_INVOICE_UPDATE when a posted bill changes.'),
-  d('lib/domain/sales/allocation-service.ts::reverseOrphanedAllocationPosting::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
+  d('lib/domain/sales/allocation-service.ts::reverseOrphanedAllocationPostingInner::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues ALLOCATION_REVERSAL for an orphaned allocation posting.'),
   d('lib/domain/sales/refund-reservation-release-outbox.ts::scheduleRefundReservationReleaseOutbox::enqueueIntegrationOutbox#1', 'internal', 'refund-reservation-release', 'queue-producer', 'not-applicable',
     'Internal: releases a stock reservation after a refund.'),
