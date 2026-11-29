@@ -337,7 +337,7 @@ const remapCandidate = (over: Partial<WmsPushCandidate> = {}) => candidate({ sku
 test('o3d-jtfy7: a MIXED record is built from the lines of the scope that was sent (their SKU), not from the order lines re-read since', () => {
   // The line's SKU was edited between the scope read (A) and the order reload (A2): the wire carried A.
   const order = candidate({ lines: [{ id: 'l1', sku: 'A2', qty: 2, taxForeign: 4, totalForeign: 20, description: 'Widget' }, { id: 'l2', sku: 'B', qty: 1, taxForeign: 2, totalForeign: 10, description: 'Gadget' }] })
-  assert.deepEqual(sentLineSkusOf(order as never, MIXED), { l1: { own: 'A', sent: 'A' } })
+  assert.deepEqual(sentLineSkusOf(order as never, MIXED), { l1: { own: 'A', sent: 'A', qty: 1 } })
   assert.deepEqual(buildPushInput(order as never, '301', MIXED).lines.map((l) => l.sku), ['A'])
 })
 
@@ -348,8 +348,8 @@ test('o3d-jtfy7: a failed create write that followed an accepted push records th
   await runWmsOrderPushSweepCore(connector(), 'mintsoft', port, { now: NOW })
   assert.equal(upserts.length, 2)
   assert.equal(upserts[1].create.state, 'PENDING_VERIFY')
-  assert.deepEqual(upserts[1].create.sentLineSkus, { l1: { own: 'A', sent: 'B' } })
-  assert.deepEqual(upserts[1].update.sentLineSkus, { l1: { own: 'A', sent: 'B' } })
+  assert.deepEqual(upserts[1].create.sentLineSkus, { l1: { own: 'A', sent: 'B', qty: 1 } })
+  assert.deepEqual(upserts[1].update.sentLineSkus, { l1: { own: 'A', sent: 'B', qty: 1 } })
 })
 
 test('o3d-jtfy7: a partially applied amendment records the SKU of each line it had already added, so the retry does not re-derive it from the flag', async () => {
@@ -358,12 +358,12 @@ test('o3d-jtfy7: a partially applied amendment records the SKU of each line it h
   const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}, ['B']) } }), 'mintsoft', port, { now: NOW })
   assert.equal(r.failed, 1)
   const failure = updates.find((u) => typeof u.data.lastError === 'string' && /items failed/.test(u.data.lastError))
-  assert.deepEqual(failure?.data.sentLineSkus, { l1: { own: 'A', sent: 'B' } })
+  assert.deepEqual(failure?.data.sentLineSkus, { l1: { own: 'A', sent: 'B', qty: 1 } })
 })
 
 test('o3d-jtfy7: the partial-amendment record keeps the entries already held, adds only absent lines whose SKU was added, and is null when nothing was added', () => {
   const order = remapCandidate({ lines: [{ id: 'l1', sku: 'A', productId: 'p1', qty: 1, taxForeign: 0, totalForeign: 10, description: 'W' }, { id: 'l2', sku: 'C', productId: 'p2', qty: 1, taxForeign: 0, totalForeign: 10, description: 'X' }], sentSkuByLine: { l2: { own: 'C', sent: 'C' } } })
-  assert.deepEqual(addedSkuRecord(order as never, undefined, [' B ']), { l1: { own: 'A', sent: 'B' }, l2: { own: 'C', sent: 'C' } })
+  assert.deepEqual(addedSkuRecord(order as never, undefined, [' B ']), { l1: { own: 'A', sent: 'B', qty: 1 }, l2: { own: 'C', sent: 'C' } })
   assert.equal(addedSkuRecord(order as never, undefined, []), null)
   assert.equal(addedSkuRecord(order as never, undefined, ['C']), null, 'a line the record already holds is not touched')
 })

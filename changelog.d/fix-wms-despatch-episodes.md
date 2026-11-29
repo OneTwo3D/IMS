@@ -1,0 +1,4 @@
+### No-refund close: warehouse despatch records bound to one warehouse order (WMS)
+- No-refund close: the warehouse despatch record of a whole-order push now belongs to one warehouse order. After a re-push, replay or adoption gives the order a new warehouse order, the earlier one's despatch records no longer let the close release stock the new warehouse order may still ship. The self-repair of a lost record is bounded by when the current warehouse order was created and does nothing without a known warehouse.
+- No-refund close: the quantity the warehouse was sent per line is now recorded when IMS creates or amends the warehouse order and used as it stands (a refused amendment, or a refund made or deleted afterwards, no longer changes what the close requires). Orders sent before this keep the old, fail-closed rule.
+- A warehouse despatch whose record cannot be written now logs one warning on the order, and a concurrent duplicate write counts as success.

@@ -4855,6 +4855,10 @@ model WmsDespatchApplication {
   scopeVersion   Int      @map("scope_version")
   idempotencyKey String   @unique @map("idempotency_key")
   shipmentIds    Json     @map("shipment_ids")
+  /// The warehouse order this despatch came from (the link's externalOrderId when it was recorded). A whole-order link counts only the applications of its CURRENT
+  /// warehouse order: a re-push, replay or adoption gives the link a new warehouse order, and the earlier one's records then prove nothing. Null = recorded before this
+  /// column existed (never counts; the next poll of the warehouse's despatch stamps it).
+  externalOrderId String? @map("external_order_id")
   appliedAt      DateTime @default(now()) @map("applied_at")
 
   link           WmsOrderPushLink @relation(fields: [linkId], references: [id], onDelete: Cascade)

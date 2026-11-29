@@ -202,7 +202,7 @@ const OPEN_ROW: Row = { productId: 'p1', warehouseId: 'wh-1', status: 'OPEN', im
 test('o3d-gzszk (MED 1): created as A while the rename row is OPEN, the row then RESOLVES, flag ON: the next amendment still sends A, so the real planner plans no delete or add', async () => {
   const r = await createThenAmendRecorded({ createRows: [OPEN_ROW], createOptions: ON, linkSkuAtCreate: 'A', amendRows: [history()], amendOptions: ON, linkSkuAtAmend: 'B' })
   assert.deepEqual(r.created!.lines.map((l) => l.sku), ['A'], 'precondition: the OPEN row let the old SKU through and the create sent A (no remap entry while the warehouse is not confirmed)')
-  assert.deepEqual(r.stored, { l1: { own: 'A', sent: 'A' } })
+  assert.deepEqual(r.stored, { l1: { own: 'A', sent: 'A', qty: 2 } })
   assert.deepEqual(r.amended!.lines.map((l) => l.sku), ['A'], 'the recorded sent SKU wins over the (now resolved) remap')
   assert.deepEqual(planMintsoftItemAmendments(itemsOf(r.created!) as never, r.amended!.lines), [], 'no item DELETE and no item PUT on the live order')
 })
@@ -216,7 +216,7 @@ test('o3d-gzszk (MED 1, control): the same order WITHOUT the record (created bef
 test('o3d-gzszk (MED 2): flag ON, create as B, flag turned OFF, amend: the amendment still sends B, so the real planner plans no delete or add', async () => {
   const r = await createThenAmendRecorded({ createRows: [history()], createOptions: ON, amendRows: [history()], amendOptions: {} })
   assert.deepEqual(r.created!.lines.map((l) => l.sku), ['B'])
-  assert.deepEqual(r.stored, { l1: { own: 'A', sent: 'B' } })
+  assert.deepEqual(r.stored, { l1: { own: 'A', sent: 'B', qty: 2 } })
   assert.deepEqual(r.amended!.lines.map((l) => l.sku), ['B'])
   assert.deepEqual(planMintsoftItemAmendments(itemsOf(r.created!) as never, r.amended!.lines), [])
 })
