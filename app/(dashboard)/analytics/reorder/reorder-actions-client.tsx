@@ -1,5 +1,6 @@
 'use client'
 
+import { formatReorderSkipNote } from '@/lib/domain/manufacturing/reorder-mo-fx'
 import { useCallback, useEffect, useMemo, useRef, useTransition, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Hammer, ShoppingCart } from 'lucide-react'
@@ -97,13 +98,10 @@ export function ReorderActionsToolbar({
         }
         if (bom.length > 0) {
           const result = await createReorderMOs(bom, { filters })
-          const skipped = result.skipped ?? []
-          const skipNote = result.success && skipped.length > 0
-            ? ` (skipped ${skipped.length}: ${skipped.map((s) => `${s.sku} — ${s.reason.replace(/_/g, ' ')}${s.detail ? `: ${s.detail}` : ''}`).join(', ')})`
-            : ''
+          const skipNote = formatReorderSkipNote(result.skipped ?? [])
           parts.push(result.success
             ? `${result.moCount} draft MO${result.moCount === 1 ? '' : 's'}${skipNote}`
-            : `MO generation failed: ${result.error ?? 'unknown error'}`)
+            : `MO generation failed: ${result.error ?? 'unknown error'}${skipNote}`)
         }
         setMessage(parts.length > 0 ? `Created ${parts.join(' · ')}` : 'Nothing to generate')
         clear()

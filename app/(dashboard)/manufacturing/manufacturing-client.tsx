@@ -34,7 +34,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import { getCurrencies, type CurrencyRow } from '@/app/actions/currencies'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
-import { decideCurrencyDefault } from '@/lib/domain/manufacturing/supplier-currency-default'
+import { decideCurrencyDefault, missingRateBackstop } from '@/lib/domain/manufacturing/supplier-currency-default'
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
@@ -285,6 +285,8 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // The currency follows the manufacturer until the user picks one themselves; currencySource is the manufacturer it was last set from.
   const [currencyTouched, setCurrencyTouched] = useState(false)
   const [currencySource, setCurrencySource] = useState<string | null>(null)
+  // Why a manufacturer's currency was not applied (its rate is missing), shown under the currency so the revert is not silent.
+  const [currencyNote, setCurrencyNote] = useState<string | null>(null)
   // Defaulted currencies whose rate came back missing: not defaulted to again (the lookup the table said was usable disagreed).
   const [rejectedCurrencies, setRejectedCurrencies] = useState<ReadonlySet<string>>(new Set())
   const { fx, fxFor, load: loadFxRate } = useFormFxRate({ state: 'base' })
@@ -302,7 +304,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // Load reference data
   useEffect(() => {
     // Currencies load on their own: a failure there leaves the order in the base currency instead of emptying the whole dialog.
-    getCurrencies(true).then(setCurrencies).catch(() => { setCurrenciesFailed(true) })
+    getCurrencies(true, { withUsable: true }).then(setCurrencies).catch(() => { setCurrenciesFailed(true) })
     Promise.all([getBomProducts(), getWarehouses(), getSuppliers()]).then(([p, w, s]) => {
       setBomProducts(p)
       setWarehouses(w)
@@ -352,6 +354,8 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // When product changes, preselect last manufacturer
   useEffect(() => {
     if (!selectedProduct) return
+    // A manufacturer picked for the previous product must not block this product's last-manufacturer pre-fill.
+    manufacturerPickedRef.current = false
     let cancelled = false
     getLastManufacturer(selectedProduct.id).then((id) => {
       if (!cancelled && id && !manufacturerPickedRef.current) setManufacturerId(id)
@@ -371,6 +375,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   function handleCurrencyPick(code: string) {
     setCurrencyTouched(true)
     setCurrencySource(null)
+    setCurrencyNote(null)
     setCurrency(code)
   }
 
@@ -392,14 +397,20 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   if (decision.action === 'set') {
     setCurrency(decision.currency)
     setCurrencySource(decision.source)
+    setCurrencyNote(null)
   } else if (decision.action === 'reset') {
     setCurrency(baseCurrency.code)
     setCurrencySource(null)
-  } else if (!currencyTouched && currencySource && fxCurrent && fx?.state === 'missing') {
-    // Backstop: a defaulted currency the lookup cannot rate after all goes back to base instead of leaving Create blocked.
-    setRejectedCurrencies(new Set(rejectedCurrencies).add(currency))
-    setCurrency(baseCurrency.code)
-    setCurrencySource(null)
+  } else {
+    // Backstop: a defaulted currency the lookup cannot rate after all goes back to base instead of leaving Create blocked, with a visible note.
+    // A rate that could not be read at all (a transient fault) does not count as "no rate".
+    const backstop = missingRateBackstop({ touched: currencyTouched, currencySource, fxCurrent, fx, currency, baseCurrency: baseCurrency.code })
+    if (backstop) {
+      setRejectedCurrencies(new Set(rejectedCurrencies).add(backstop.reject))
+      setCurrency(baseCurrency.code)
+      setCurrencySource(null)
+      setCurrencyNote(backstop.note)
+    }
   }
 
   const baseCode = baseCurrency.code
@@ -664,6 +675,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
               </div>
               <FxRateNotice fx={fx} />
               {currencySource && <p className="text-xs text-muted-foreground">Currency set from {currencySource}</p>}
+              {currencyNote && !currencySource && <p className="text-xs text-amber-600">{currencyNote}</p>}
               {currenciesFailed && <p className="text-xs text-muted-foreground">Other currencies could not be loaded, so this order can only be raised in {baseCurrency.code}. Reopen the dialog to try again.</p>}
             </div>
 
