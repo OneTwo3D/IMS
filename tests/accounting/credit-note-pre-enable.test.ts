@@ -512,6 +512,14 @@ test('[R2 HIGH-1] a sibling WITH its own IMS credit note paid 40 plus a hand cre
   assert.equal(cashOut([hand], [sibling()], { 'r-xeroom': 40 }), 40, 'without an IMS credit note the same figure is one payment')
 })
 
+test('[ig7mb] a credit note naming a refund never falls through to a by-total pairing with another sibling: hand CN names R (own IMS credit note) paid 25, Xeroom-era S of gross 25 IMS-paid 25 -> 50 out', () => {
+  const r = sibling({ refundId: 'r-r', externalRefundId: '158691', grossCents: 9000, hasImsCreditNote: true })
+  const sib = sibling({ refundId: 'r-s', externalRefundId: '158692', grossCents: 2500 })
+  const hand = xeroCn('hand', { byOrder: [], byRefund: ['158691'], total: 25, paidOutCents: 2500 })
+  assert.equal(attributeCreditNotesToSiblings([hand], [r, sib], SELF_GROSS + 1).size, 0)
+  assert.equal(cashOut([hand], [r, sib], { 'r-r': 0, 'r-s': 25 }), 50)
+})
+
 test('[MED-3] credit notes that NAME a sibling are attributed first and claim it: a by-total credit note cannot take a sibling a named one owns', () => {
   const sibs = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', grossCents: 1200 })]
   const named = xeroCn('named', { byOrder: [], byRefund: ['158690'], total: 12, paidOutCents: 1200 })
