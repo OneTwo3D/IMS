@@ -41,8 +41,8 @@ test('createReorderMOs inherits the latest order currency through resolveProduct
   const src = await read('app/actions/forecasting.ts')
   const fn = body(src, 'export async function createReorderMOs', 'return { success: true, moCount, skipped }')
   assert.match(fn, /select: \{ outputProductId: true, warehouseId: true, manufacturerId: true, currency: true \}/)
-  assert.match(fn, /resolveProductionOrderFx\(db, \{ currency: latest\?\.currency, baseCurrency/)
-  assert.match(fn, /if \(!fx\.ok\) \{[\s\S]*?fx_rate_unavailable[\s\S]*?continue/)
+  assert.match(fn, /resolveReorderCandidateFx\(candidate, \(\) => resolveProductionOrderFx\(db, \{ currency: latest\?\.currency, baseCurrency/)
+  assert.match(fn, /outcome\.kind === 'unavailable'\) \{[\s\S]*?fxSkipped\.push\(outcome\.skip\)[\s\S]*?continue/)
   assert.match(fn, /\.\.\.productionOrderFxCreateData\(fx, baseCurrency\)/)
 })
 
@@ -54,19 +54,20 @@ test('createReorderMOs lists the fx-skipped products in the skipped result and t
   assert.match(body(fn, "action: 'created'", 'moCount += 1'), /\.\.\.productionOrderFxActivityMetadata\(fx\)/)
 })
 
-test('a throwing rate lookup is its own reason with the error detail, logged at ERROR, and fails the run when every candidate failed that way', async () => {
+test('a throwing rate lookup is its own reason (sanitised detail), one aggregated ERROR row, the skip log is written even on a failed run', async () => {
   const src = await read('app/actions/forecasting.ts')
   const fn = body(src, 'export async function createReorderMOs', 'return { success: true, moCount, skipped }')
-  const catchBlock = body(fn, '} catch (e) {\n        const detail', 'if (!fx.ok)')
-  assert.match(catchBlock, /level: 'ERROR'/)
-  assert.match(catchBlock, /reason: 'fx_lookup_failed', detail/)
-  assert.doesNotMatch(catchBlock, /fx_rate_unavailable/)
-  assert.match(fn, /fxLookupFailures\.length === toCreate\.length[\s\S]*?success: false/)
+  assert.match(fn, /outcome\.kind === 'failed'[\s\S]*?fxLookupFailures\.push\(outcome\.skip\)/)
+  assert.match(fn, /summariseReorderFxRun\(\{ moCount, failures: fxLookupFailures \}\)/)
+  assert.match(fn, /level: 'ERROR'/)
+  // the skip log precedes the failure return
+  assert.ok(fn.indexOf("action: 'reorder_mos_skipped'") < fn.indexOf('if (fxRun.error) return { success: false'))
 })
 
-test('the reorder client shows the skip detail in the skipped note', async () => {
+test('the reorder client shows the grouped skip note, also when the run failed', async () => {
   const src = await read('app/(dashboard)/analytics/reorder/reorder-actions-client.tsx')
-  assert.match(src, /s\.reason\.replace\(\/_\/g, ' '\)\}\$\{s\.detail \? `: \$\{s\.detail\}` : ''\}/)
+  assert.match(src, /const skipNote = formatReorderSkipNote\(result\.skipped \?\? \[\]\)/)
+  assert.match(src, /`MO generation failed: \$\{result\.error \?\? 'unknown error'\}\$\{skipNote\}`/)
 })
 
 test('no Number() in the production-order rate path (the Decimal rate is stored and parsed exactly)', async () => {
@@ -74,11 +75,21 @@ test('no Number() in the production-order rate path (the Decimal rate is stored 
   assert.doesNotMatch(src.replace(/\/\*[\s\S]*?\*\//g, ''), /(?<!to)Number\(/)
 })
 
-test('getCurrencies computes `usable` with the real resolver; the dialog uses the pure decision, a rejected-currency backstop, and drops a late pre-fill', async () => {
+test('getCurrencies computes `usable` with the real resolver only on request; the dialog asks for it, uses the pure decision and backstop, resets the picked flag per product and drops a late pre-fill', async () => {
   const actions = await read('app/actions/currencies.ts')
-  assert.match(body(actions, 'export async function getCurrencies', 'export async function getFormFxRate'), /resolveFxRatesToBase\(db[\s\S]*?usable: c\.code === baseCurrency \|\| outcomes\.get\(c\.code\)\?\.ok === true/)
+  const fn = body(actions, 'export async function getCurrencies', 'export async function getFormFxRate')
+  assert.match(fn, /if \(options\.withUsable\) \{\s+try \{\s+outcomes = await resolveFxRatesToBase\(db/)
+  assert.match(fn, /options\.withUsable \? \{ usable: c\.code === baseCurrency \|\| outcomes\.get\(c\.code\)\?\.ok === true \}/)
   const dialog = await read('app/(dashboard)/manufacturing/manufacturing-client.tsx')
+  assert.match(dialog, /getCurrencies\(true, \{ withUsable: true \}\)/)
   assert.match(dialog, /decideCurrencyDefault\(/)
-  assert.match(dialog, /fx\?\.state === 'missing'[\s\S]*?setRejectedCurrencies/)
+  assert.match(dialog, /missingRateBackstop\(\{[\s\S]*?setRejectedCurrencies[\s\S]*?setCurrencyNote\(backstop\.note\)/)
+  assert.match(dialog, /manufacturerPickedRef\.current = false\n\s+let cancelled = false\n\s+getLastManufacturer/)
   assert.match(dialog, /let cancelled = false\n\s+getLastManufacturer[\s\S]*?!cancelled && id && !manufacturerPickedRef\.current/)
+})
+
+test('the other getCurrencies callers do not ask for the usable verdict', async () => {
+  for (const rel of ['app/(dashboard)/sales/page.tsx', 'app/(dashboard)/purchase-orders/page.tsx', 'app/(dashboard)/sync/page.tsx']) {
+    assert.doesNotMatch(await read(rel), /withUsable/)
+  }
 })

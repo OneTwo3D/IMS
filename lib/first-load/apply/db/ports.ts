@@ -19,6 +19,7 @@ import { createExecutor } from './execute'
 import { createJournal, loadFacts, setFactOnce } from './journal'
 import { judgeStockExtractedAt } from '../manifest'
 import { OPENING_STOCK_CUTOFF_FACT } from '@/lib/first-load/opening-stock-cutoff'
+import { SKU_RENAMES_SHA256_FACT, skuRenamesDigestOf } from '@/lib/first-load/sku-renames-fact'
 import { db } from '@/lib/db'
 import { StepLockError, type StepLock } from '../orchestrate'
 import { withRunLease, withStepLock } from './lock'
@@ -128,6 +129,13 @@ export function createDbPorts(prepared: PreparedRun, options: DbPortsOptions): A
           if (options.restorePoint) await setFactOnce(RESTORE_POINT_FACT, options.restorePoint)
         } catch {
           throw new ObservationError(DATABASE_READ_FAILED)
+        }
+      }
+      // The digest of the sku-renames list this load ran with (the prepared report's own input), recorded once with the first step: the pack's R14 compares it with the list its export manifest names.
+      if (problems.length === 0 && phase === 'step-start') {
+        const renamesDigest = skuRenamesDigestOf(prepared.report)
+        if (renamesDigest !== null) {
+          try { await setFactOnce(SKU_RENAMES_SHA256_FACT, renamesDigest) } catch { throw new ObservationError(DATABASE_READ_FAILED) }
         }
       }
       // Just before the first OPENING-STOCK write, with every rail holding: the instant the Qoblex stock was EXTRACTED (the manifest's stockExtractedAt, bound into the digest), recorded once (o3d-hqvrp.92).

@@ -28,15 +28,19 @@ export type CurrencyRow = {
   isBaseCurrency: boolean
   latestRate: number | null // 1 GBP = X of this currency
   rateDate: string | null
-  /** True when the real lookup (getFxRateToBase: FX source setting included) can rate this currency now. Base is always usable. */
-  usable: boolean
+  /** Only when the caller asked for it (`withUsable`): true when the real lookup (getFxRateToBase: FX source setting included) can rate this currency now. Base is always usable. */
+  usable?: boolean
 }
 
 // ---------------------------------------------------------------------------
 // Queries
 // ---------------------------------------------------------------------------
 
-export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
+/**
+ * `withUsable` adds the per-currency `usable` verdict, which costs one FX resolver read: only the callers that need it (the manufacturing-order
+ * dialog) ask for it, so the hot pages that list currencies stay on the plain query.
+ */
+export async function getCurrencies(activeOnly = true, options: { withUsable?: boolean } = {}): Promise<CurrencyRow[]> {
   await requireInternalUser()
   const baseCurrency = await getBaseCurrencyCode()
   const rows = await db.currency.findMany({
@@ -52,10 +56,12 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
   })
   // `usable` comes from the same resolver Create uses (the FX source setting applies, so an ECB-only currency under Aelia is not usable). It never throws: a failed lookup leaves every foreign currency unusable.
   let outcomes = new Map<string, { ok: boolean }>()
-  try {
-    outcomes = await resolveFxRatesToBase(db, { currencies: rows.map((c) => c.code).filter((code) => code !== baseCurrency), asOf: new Date(), baseCurrency })
-  } catch (error) {
-    console.error('getCurrencies: FX usability lookup failed', error)
+  if (options.withUsable) {
+    try {
+      outcomes = await resolveFxRatesToBase(db, { currencies: rows.map((c) => c.code).filter((code) => code !== baseCurrency), asOf: new Date(), baseCurrency })
+    } catch (error) {
+      console.error('getCurrencies: FX usability lookup failed', error)
+    }
   }
   const mapped: CurrencyRow[] = rows.map((c) => ({
     code: c.code,
@@ -66,7 +72,7 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
     isBaseCurrency: c.code === baseCurrency,
     latestRate: c.fxRates[0] ? Number(c.fxRates[0].rate) : null,
     rateDate: c.fxRates[0]?.fetchedAt?.toISOString() ?? null,
-    usable: c.code === baseCurrency || outcomes.get(c.code)?.ok === true,
+    ...(options.withUsable ? { usable: c.code === baseCurrency || outcomes.get(c.code)?.ok === true } : {}),
   }))
   if (!mapped.some((c) => c.code === baseCurrency)) {
     const fallback = getFallbackCurrencyMeta(baseCurrency)
@@ -79,7 +85,7 @@ export async function getCurrencies(activeOnly = true): Promise<CurrencyRow[]> {
       isBaseCurrency: true,
       latestRate: 1,
       rateDate: null,
-      usable: true,
+      ...(options.withUsable ? { usable: true } : {}),
     })
   }
   return mapped

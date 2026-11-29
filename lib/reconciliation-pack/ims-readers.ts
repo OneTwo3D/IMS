@@ -180,7 +180,7 @@ export type PoRow = { id: string; reference: string; status: string; currency: s
  * per ATTEMPT, so `created` alone is not the run's total after a resume; `emitted` (= created + updated + skippedExisting + failed, orchestrate.ts:353) is the number of orders in the
  * step's file, every one of them present when the run is VERIFIED. So `journalEmitted` (with `journalFailed` = 0) is what the number of distinct attributed orders must equal.
  */
-export type FirstLoadProvenance = { runId: string; status: string; journalEmitted: number | null; journalFailed: number | null; attributed: string[]; attributedExisting: number }
+export type FirstLoadProvenance = { runId: string; status: string; journalEmitted: number | null; journalFailed: number | null; attributed: string[]; attributedExisting: number; /** The SHA-256 of the sku-renames list the first load ran with, recorded by the apply on the run record's facts; null when none was recorded (no list, or a run from before the fact). */ skuRenamesSha256?: string | null }
 /**
  * The central exchange-rate table (fx_rates, fed by lib/currencies/fx-refresh.ts): 1 unit of the base currency (GBP) = `rate` units of
  * `currency`, as fetched at `fetchedAt`. Every row from the base currency is read (a cap is CAP_EXCEEDED); nothing is picked here: the item
@@ -712,7 +712,7 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
   },
 
   async firstLoadProvenance(tx) {
-    const runs = await tx.query(`SELECT run_id, status, steps->'purchase-orders'->>'emitted' AS emitted, steps->'purchase-orders'->>'failed' AS failed FROM first_load_apply_runs`)
+    const runs = await tx.query(`SELECT run_id, status, steps->'purchase-orders'->>'emitted' AS emitted, steps->'purchase-orders'->>'failed' AS failed, facts->>'skuRenamesSha256' AS renames_sha256 FROM first_load_apply_runs`)
     if (runs.length > 1) throw new Unreadable('DUPLICATE_KEY')
     if (runs.length === 0) return null
     const runId = text(runs[0]!.run_id, 'SOURCE_UNREADABLE')
@@ -723,7 +723,10 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
     const attributed = rows.map((row) => text(row.id))
     unique(attributed, (id) => id)
     const existing = attributed.length === 0 ? [{ n: '0' }] : await tx.query(`SELECT count(*)::text AS n FROM purchase_orders WHERE id = ANY($1::text[])`, [attributed])
-    return { runId, status, journalEmitted, journalFailed, attributed, attributedExisting: count(existing[0]!.n) }
+    const recorded = runs[0]!.renames_sha256
+    if (recorded !== null && recorded !== undefined && (typeof recorded !== 'string' || !/^[0-9a-f]{64}$/.test(recorded))) throw new Unreadable('SOURCE_UNREADABLE')
+    const skuRenamesSha256 = typeof recorded === 'string' ? recorded : null
+    return { runId, status, journalEmitted, journalFailed, attributed, attributedExisting: count(existing[0]!.n), skuRenamesSha256 }
   },
 
   async fxRates(tx) {

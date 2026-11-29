@@ -71,3 +71,43 @@ export function buildGrirReclassJournal(input: {
     narration: `GR/IR reclass: ${input.rowCount} sub-ledger movement(s), net ${received ? '+' : '-'}${amount.toFixed(2)} (${received ? 'received not billed rose: Stock in Transit to GR/IR' : 'billed or returned: GR/IR to Stock in Transit'}).${input.lockedPeriodNote ?? ''}`,
   }
 }
+
+/** Xero chart account types that are a liability: the GR/IR clearing account must be one of these. */
+const GRIR_LIABILITY_TYPES: ReadonlySet<string> = new Set(['CURRLIAB', 'LIABILITY', 'TERMLIAB'])
+
+export type GrirChartAccount = { code: string; type: string; active: boolean }
+
+/**
+ * WHY THE RECLASS MAY NOT POST, or null when the mapping is safe. A journal naming a code that is not in the cached Xero chart would be refused by
+ * Xero (or, worse, land on a different account the owner later creates under that code), so with GR/IR posting on, both accounts must be ACTIVE
+ * accounts of the stored chart, the GR/IR account must be a liability and it must not be the Stock in Transit account (that journal would move nothing).
+ * An empty chart (never synced) refuses too: nothing can be verified, and the movements simply wait.
+ */
+export function grirAccountMappingRefusal(input: {
+  transitAccount: string
+  grirAccount: string
+  chart: ReadonlyArray<GrirChartAccount>
+}): string | null {
+  const tail = 'No GR/IR reclass journal was staged and the movements wait. Fix the mapping (Sync > Xero > Account Mapping), or switch GR/IR posting off (Sync > Xero > Sub-Ledger).'
+  if (input.chart.length === 0) {
+    return `GR/IR posting is switched on but the Xero chart of accounts has not been synced, so the GR/IR and Stock in Transit accounts cannot be checked. ${tail}`
+  }
+  if (input.grirAccount === input.transitAccount) {
+    return `The GR/IR account "${input.grirAccount}" must differ from the Stock in Transit account. ${tail}`
+  }
+  const rowsFor = (code: string) => input.chart.filter((account) => account.code.trim() === code)
+  const transitRows = rowsFor(input.transitAccount)
+  if (transitRows.length === 0) return `The Stock in Transit account "${input.transitAccount}" is not in the Xero chart of accounts. ${tail}`
+  const transitActive = transitRows.filter((account) => account.active)
+  if (transitActive.length === 0) return `The Stock in Transit account "${input.transitAccount}" is not active in Xero. ${tail}`
+  if (transitActive.length > 1) return `The Stock in Transit account "${input.transitAccount}" is shared by more than one active account in the stored Xero chart (a reused code); sync the chart of accounts again. ${tail}`
+  const grirRows = rowsFor(input.grirAccount)
+  if (grirRows.length === 0) return `The GR/IR account "${input.grirAccount}" is not in the Xero chart of accounts (create it in Xero, sync the chart of accounts, then map it). ${tail}`
+  const grirActive = grirRows.filter((account) => account.active)
+  if (grirActive.length === 0) return `The GR/IR account "${input.grirAccount}" is not active in Xero. ${tail}`
+  if (grirActive.length > 1) return `The GR/IR account "${input.grirAccount}" is shared by more than one active account in the stored Xero chart (a reused code); sync the chart of accounts again. ${tail}`
+  if (!GRIR_LIABILITY_TYPES.has(grirActive[0]!.type)) {
+    return `The GR/IR account "${input.grirAccount}" is a ${grirActive[0]!.type} account in Xero; it must be a liability (for example a Current Liability). ${tail}`
+  }
+  return null
+}

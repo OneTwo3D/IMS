@@ -8,7 +8,8 @@
 export type FormFxRate =
   | { state: 'base' }
   | { state: 'ok'; rate: number; fetchedAt: string; source: string; manualOverride: boolean }
-  | { state: 'missing'; currency: string; message: string }
+  /** `lookupFailed` is set when the rate could not be read at all (a transient fault), as opposed to the table having no rate: callers must not treat it as proof the currency has no rate. */
+  | { state: 'missing'; currency: string; message: string; lookupFailed?: boolean }
 
 /** Where an admin can add or pin a rate. */
 export const FX_RATES_SETTINGS_PATH = '/settings/accounting'

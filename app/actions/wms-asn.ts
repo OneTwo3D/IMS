@@ -95,6 +95,9 @@ function asnUnavailable(resolved: ResolvedWmsAsn): WmsCreateAsnResult {
 
 export async function getWmsPurchaseOrderAsnState(poId: string): Promise<WmsPurchaseOrderAsnState> {
   // mintsoft-sync.ts:getMintsoftPurchaseOrderAsnState → requireMintsoftReadAccess() → requirePermission('sync')
+  // DECISION: the ASN state on a purchase order is Sync-role only. Warehouse holds purchasing.receive (enough to create an ASN through the action
+  // below) but not `sync`, so on the PO page it sees no ASN controls (the page does not call this read for it); it books goods in through the
+  // normal receive flow instead. Documented in help-docs/purchasing.md.
   await requirePermission('sync')
   const resolved = await resolveWmsAsn()
   if (!resolved.actions) return unsupportedWmsAsnState(resolved.label)

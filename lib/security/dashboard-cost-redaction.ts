@@ -1,13 +1,14 @@
-import { canAccessSalesAnalytics } from '@/lib/security/sales-analytics-access'
+import { hasPermission } from '@/lib/permissions'
 
 /**
  * The dashboard is open to every internal role that holds `dashboard` (Warehouse, Read-only and Finance included),
- * but its COGS, profit, margin and inventory-value figures are the numbers the Gross Margin report restricts to
- * Admin, Manager and Finance. Those figures are withheld on the server for everyone else, so a Read-only user cannot
- * read them off the action response even though the page hides the cards.
+ * but its COGS, profit, margin, inventory-value and open-PO-value figures are cost figures, gated by `inventory.prices`: the one
+ * permission every other cost surface (stock reports, PO prices, product cost layers, product export) uses. Those figures are
+ * withheld on the server for everyone else, so a Read-only user cannot read them off the action response even though the page
+ * hides the cards.
  */
 export function canViewDashboardCostFigures(role: string | null | undefined): boolean {
-  return role ? canAccessSalesAnalytics(role) : false
+  return role ? hasPermission(role, 'inventory.prices') : false
 }
 
 type KpiCostFields = {

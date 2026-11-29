@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decideCurrencyDefault, supplierCurrencyDefault, type CurrencyDefaultDecision } from '@/lib/domain/manufacturing/supplier-currency-default'
+import { decideCurrencyDefault, missingRateBackstop, supplierCurrencyDefault, type CurrencyDefaultDecision } from '@/lib/domain/manufacturing/supplier-currency-default'
 
 const currencies = [
   { code: 'EUR', usable: true },
@@ -39,3 +39,21 @@ const rows: { name: string; input: Parameters<typeof decideCurrencyDefault>[0]; 
   { name: 'still loading: never touched', input: { ...base, loading: true, supplier: acme }, expected: { action: 'none' } },
 ]
 for (const r of rows) test(`decideCurrencyDefault: ${r.name}`, () => assert.deepEqual(decideCurrencyDefault(r.input), r.expected))
+
+const backstopBase = { touched: false, currencySource: 'Acme', fxCurrent: true, fx: { state: 'missing' }, currency: 'EUR', baseCurrency: 'GBP' }
+
+test('backstop reverts a defaulted currency whose rate is missing and says so, naming manufacturer, currency and base', () => {
+  const r = missingRateBackstop(backstopBase)
+  assert.equal(r?.action, 'revert')
+  assert.equal(r?.reject, 'EUR')
+  assert.match(r?.note ?? '', /Acme's currency EUR has no exchange rate, so the order is left in GBP/)
+})
+
+test('backstop does nothing for a transient lookup failure, a user pick, a non-defaulted currency, a stale rate or a rate that is there', () => {
+  assert.equal(missingRateBackstop({ ...backstopBase, fx: { state: 'missing', lookupFailed: true } }), null)
+  assert.equal(missingRateBackstop({ ...backstopBase, touched: true }), null)
+  assert.equal(missingRateBackstop({ ...backstopBase, currencySource: null }), null)
+  assert.equal(missingRateBackstop({ ...backstopBase, fxCurrent: false }), null)
+  assert.equal(missingRateBackstop({ ...backstopBase, fx: { state: 'ok' } }), null)
+  assert.equal(missingRateBackstop({ ...backstopBase, fx: null }), null)
+})

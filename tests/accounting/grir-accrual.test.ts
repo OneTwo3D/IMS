@@ -23,7 +23,8 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidate
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
 // The daily batch imports the Xero books lock date at the start of a run; offline, and not what this file tests.
-mock.module('@/lib/connectors/xero/books-lock-date', { namedExports: { refreshXeroBooksLockDate: async () => ({ lockDate: null, refreshed: false }) } })
+let testLockDate: string | null = null
+mock.module('@/lib/connectors/xero/books-lock-date', { namedExports: { refreshXeroBooksLockDate: async () => ({ lockDate: testLockDate, refreshed: false }) } })
 
 let s: Scratch
 let productId: string
@@ -362,12 +363,20 @@ test('the report: figures by supplier and order, billed-not-received for a prepa
 async function setSettings(values: Record<string, string>) {
   for (const [key, value] of Object.entries(values)) await s.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
 }
+async function seedChart(accounts: Array<{ id: string; code: string; name: string; type: string; active?: boolean }>) {
+  await s.db.accountingAccount.deleteMany({ where: { connector: 'xero' } })
+  for (const a of accounts) await s.db.accountingAccount.create({ data: { connector: 'xero', externalAccountId: a.id, code: a.code, name: a.name, type: a.type, active: a.active ?? true } })
+}
 const grirLogs = () => s.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' }, select: { id: true, status: true, referenceId: true, payload: true } })
 const unconsumed = () => s.db.grirSubledgerMovement.count({ where: { xeroBatchRef: null, sourceType: { not: 'BILL_PRICE_VARIANCE' } } })
 
 // [mutation: read the setting with the wrong default, or stage before checking it]
 test('with GR/IR posting OFF (the default) the daily batch posts nothing and stamps nothing, while the sub-ledger keeps accruing', async () => {
   await setSettings({ plugin_xero_enabled: 'true', xero_sync_enabled: 'true', xero_transit_account: '631', xero_grir_account: '632' })
+  await seedChart([
+    { id: 'acc-631', code: '631', name: 'Stock in Transit', type: 'CURRENT' },
+    { id: 'acc-632', code: '632', name: 'GR/IR', type: 'CURRLIAB' },
+  ])
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const po = await seedPo(10, 12)
   assert.equal((await receive(po, 10)).success, true)
@@ -464,6 +473,106 @@ test('with posting ON and the GR/IR account unmapped the run reports it and cons
   assert.equal(result.grirReclassJournals, 0)
   assert.ok(result.errors.some((e) => /GR\/IR account/.test(e)), result.errors.join('; '))
   assert.ok(await unconsumed() > 0, 'the rows wait for the mapping')
+})
+
+// [mutation: skip the chart check, or read the mapping from anything but the cached chart]
+test('with posting ON a GR/IR code that is not a live liability account of the cached chart posts nothing, says why, and consumes nothing; the right mapping posts', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const po = await seedPo(10, 3)
+  assert.equal((await receive(po, 10)).success, true)
+  const waiting = await unconsumed()
+  const logsBefore = (await grirLogs()).length
+  const cases: Array<{ code: string; chart: Parameters<typeof seedChart>[0]; message: RegExp }> = [
+    { code: '999', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB' }], message: /GR\/IR account "999".*not in the Xero chart/ },
+    { code: '632', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB', active: false }], message: /GR\/IR account "632".*not active/ },
+    { code: '632', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'EXPENSE' }], message: /liability/ },
+    { code: '632', chart: [], message: /chart of accounts has not been synced/ },
+  ]
+  for (const c of cases) {
+    await setSettings({ xero_grir_account: c.code })
+    await seedChart(c.chart)
+    const result = await runDailyBatchSync()
+    assert.equal(result.grirReclassJournals, 0)
+    assert.ok(result.errors.some((e) => c.message.test(e)), result.errors.join('; '))
+    assert.equal(await unconsumed(), waiting, 'the movements wait')
+    assert.equal((await grirLogs()).length, logsBefore, 'no journal row of any status')
+  }
+  await setSettings({ xero_grir_account: '632' })
+  await seedChart([{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB' }])
+  const ok = await runDailyBatchSync()
+  assert.equal(ok.errors.length, 0, ok.errors.join('; '))
+  assert.ok((ok.grirReclassJournals ?? 0) >= 1)
+  assert.equal(await unconsumed(), 0)
+})
+
+// [mutation: judge the cut-off per movement instead of per order, ignore the floor, leave the pre-cut-off rows unconsumed, mark them but still post them, or drop the floor from the marker]
+test('the Xero cut-off applies per ORDER: an order that began before it stays whole on Stock in Transit (even for a movement written later, even with a lock date after the floor); an order fully after it posts; a later cut-off than a recorded one is refused', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('@/lib/security/producer-disposition-constants')
+  const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
+  const midnight = (ms: number) => new Date(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00Z`)
+  const stamp = Date.now()
+  const floor = new Date(Math.floor((Date.now() - 2 * 86400_000) / 1000) * 1000)
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const straddle = await seedPo(10, 5, prepaidSupplierId)
+  const fresh = await seedPo(10, 3)
+  const mk = (po: Po, key: string, day: Date, delta: string) => s.db.grirSubledgerMovement.create({
+    data: { poId: po.id, poLineId: po.lineId, supplierId: prepaidSupplierId, sourceType: 'RECEIPT', idempotencyKey: `${key}-${stamp}`, sourceRef: key, qtyDelta: '1', baseDelta: delta, journalDate: day, occurredAt: day } as never,
+    select: { id: true },
+  })
+  const ref = async (id: string) => (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id }, select: { xeroBatchRef: true } })).xeroBatchRef
+  const amounts = async (since: number) => (await grirLogs()).slice(since).map((l) => { const lines = (l.payload as { lines: Array<{ debit?: number; credit?: number }> }).lines; return Math.max(...lines.map((x) => x.debit ?? x.credit ?? 0)) })
+  // The prepaid bill (a debit) is dated before the floor; the goods arrive after it.
+  const billBefore = await mk(straddle, 'bill-before', midnight(Date.now() - 5 * 86400_000), '-50')
+  const freshAfter = await mk(fresh, 'fresh-after', midnight(Date.now()), '15')
+  const logsBefore = (await grirLogs()).length
+  const saved = { hold: process.env[PRODUCER_HOLD_ENFORCED_ENV], grant: process.env[OUTBOUND_GRANT_ENV.xero], cutoff: process.env[PRODUCER_CUTOFF_ENV.xero] }
+  process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
+  process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
+  process.env[PRODUCER_CUTOFF_ENV.xero] = iso(floor)
+  testLockDate = new Date(Date.now() - 86400_000).toISOString().slice(0, 10)
+  try {
+    const first = await runDailyBatchSync()
+    assert.deepEqual(first.grirPreCutoff, { count: 1, net: '-50.00', orders: 1 })
+    assert.equal(await ref(billBefore.id), `PRE-CUTOFF:${floor.toISOString()}`, 'terminally marked, with the floor it was marked under')
+    const freshRef = await ref(freshAfter.id)
+    assert.ok(freshRef !== null && freshRef.startsWith('GRIR-'), `the order that began after the cut-off posts, got ${freshRef}`)
+    assert.deepEqual(await amounts(logsBefore), [15])
+    assert.ok(await s.db.activityLog.count({ where: { action: 'grir_pre_cutoff_movements_marked', level: 'WARNING' } }) >= 1, 'a WARNING activity entry records it')
+    // The goods arrive AFTER the floor: the order still began before it, so no reclass journal is ever built for it.
+    const receiptAfter = await mk(straddle, 'receipt-after', midnight(Date.now()), '50')
+    const second = await runDailyBatchSync()
+    assert.deepEqual(second.grirPreCutoff, { count: 1, net: '50.00', orders: 1 })
+    assert.equal(await ref(receiptAfter.id), `PRE-CUTOFF:${floor.toISOString()}`)
+    assert.deepEqual(await amounts(logsBefore), [15], 'still only the order that began after the cut-off')
+    const third = await runDailyBatchSync()
+    assert.equal(third.grirPreCutoff, undefined, 'not re-read')
+    // A LATER cut-off than the recorded one: refused, nothing marked, nothing staged.
+    const another = await mk(straddle, 'another-after', midnight(Date.now()), '7')
+    process.env[PRODUCER_CUTOFF_ENV.xero] = iso(new Date(Date.now() - 86400_000))
+    const refused = await runDailyBatchSync()
+    assert.ok(refused.errors.some((e) => /EARLIER cut-off/.test(e)), refused.errors.join('; '))
+    assert.equal(await ref(another.id), null, 'nothing was marked')
+    assert.deepEqual(await amounts(logsBefore), [15])
+    await s.db.grirSubledgerMovement.delete({ where: { id: another.id } })
+  } finally {
+    testLockDate = null
+    for (const [k, v] of [[PRODUCER_HOLD_ENFORCED_ENV, saved.hold], [OUTBOUND_GRANT_ENV.xero, saved.grant], [PRODUCER_CUTOFF_ENV.xero, saved.cutoff]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+  }
+})
+
+// [mutation: resolve a reused code last-wins]
+test('with posting ON a code shared by two active chart rows posts nothing and says so', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  await setSettings({ xero_grir_account: '632' })
+  await seedChart([{ id: 'd1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'd2', code: '632', name: 'G', type: 'CURRLIAB' }, { id: 'd3', code: '632', name: 'Old', type: 'EXPENSE' }])
+  const po = await seedPo(10, 2)
+  assert.equal((await receive(po, 10)).success, true)
+  const waiting = await unconsumed()
+  const result = await runDailyBatchSync()
+  assert.equal(result.grirReclassJournals, 0)
+  assert.ok(result.errors.some((e) => /more than one active/.test(e)), result.errors.join('; '))
+  assert.equal(await unconsumed(), waiting)
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------

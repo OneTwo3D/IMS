@@ -2964,20 +2964,27 @@ export const NO_REFUND_CLOSE_ORDER_SELECT = {
   shipments: { select: { status: true, shipmentJournalDate: true } },
 } as const satisfies Prisma.SalesOrderSelect
 
+/** A refund recorded within this long before the link was last sent may have missed the payload (the order is read, then the send time stamped): it does not reduce what the warehouse was sent. */
+export const SENT_REFUND_SAFETY_MS = 60_000
+
 /**
  * Has everything the warehouse was SENT been despatched, as proven by the warehouse's own despatch applications?
  *
- * Evidence is ONLY the shipments named by the link's `WmsDespatchApplication` rows (the shipments a warehouse despatch drove to SHIPPED, for a mixed scope
- * at the current scope version, for a whole-order link every application): a shipment IMS created or shipped by hand, one from before the push, or units
- * that came back do not count, whatever warehouse they are from. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
- * order lines named in `sentLineSkus` at their ordered quantity. Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
+ * Evidence is ONLY the shipments named by the link's `WmsDespatchApplication` rows (for a mixed scope at the current scope version, for a whole-order link
+ * every application). A whole-order application exists only after the warehouse despatched the WHOLE warehouse order and every refusal in the despatch
+ * passed (quantity fence, foreign-warehouse check, shipment transitions); it is written for the shipments that despatch drove to SHIPPED and for same-warehouse
+ * shipments already SHIPPED since the link was created, and a later poll rewrites a lost one. A shipment shipped before the link existed, one in another
+ * warehouse, and units that came back (not subtracted) do not change that. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
+ * order lines named in `sentLineSkus` at their ordered quantity LESS the units refunded when the push was built (the push sends ordered minus refunded; only
+ * a refund recorded at least {@link SENT_REFUND_SAFETY_MS} before the link was last sent counts, so a refund the warehouse may not have seen never lowers the
+ * cover that is required). Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
  * what those shipments carried for that line. Anything that cannot be established (no record of what was sent, no application, a line or recipe that is
  * unknown) reads as NOT despatched: the close then keeps refusing.
  */
 export async function wmsSentScopeDespatched(
   client: Prisma.TransactionClient | typeof db,
   link: {
-    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown
+    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null
     scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
   },
   orderId: string,
@@ -2987,10 +2994,27 @@ export async function wmsSentScopeDespatched(
     where: { orderId },
     select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
   })
+  const refundedByLine = new Map<string, Prisma.Decimal>()
+  if (!mixed && link.pushedAt) {
+    const refunds = await client.salesOrderRefund.findMany({
+      where: { orderId, deletedAt: null, createdAt: { lte: new Date(link.pushedAt.getTime() - SENT_REFUND_SAFETY_MS) } },
+      select: { lines: { select: { salesOrderLineId: true, qty: true } } },
+    })
+    for (const refund of refunds) {
+      for (const refundLine of refund.lines) {
+        if (!refundLine.salesOrderLineId) continue
+        refundedByLine.set(refundLine.salesOrderLineId, (refundedByLine.get(refundLine.salesOrderLineId) ?? toDecimal(0)).add(toDecimal(refundLine.qty as never)))
+      }
+    }
+  }
   const sent: Array<{ lineId: string; qty: Prisma.Decimal }> = mixed
     ? link.scopeLines.filter((line) => line.scopeVersion === link.scopeVersion).map((line) => ({ lineId: line.orderLineId, qty: toDecimal(line.quantity as never) }))
     : (link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>) : [])
-      .map((lineId) => ({ lineId, qty: toDecimal(lines.find((line) => line.id === lineId)?.qty ?? 0) }))
+      .map((lineId) => {
+        const ordered = toDecimal(lines.find((line) => line.id === lineId)?.qty ?? 0)
+        const covered = ordered.sub(refundedByLine.get(lineId) ?? toDecimal(0))
+        return { lineId, qty: covered.lt(0) ? toDecimal(0) : covered }
+      })
   if (sent.length === 0) return false
   const applications = await client.wmsDespatchApplication.findMany({
     where: { linkId: link.id, ...(mixed ? { scopeVersion: link.scopeVersion } : {}) },
