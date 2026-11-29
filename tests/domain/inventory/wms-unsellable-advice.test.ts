@@ -34,7 +34,7 @@ test('aligned only when align-down can run; otherwise ALIGNED_MANUAL with the re
     [{ alignDownReason: null }, /no align-down reason/],
     [{ alignDownReason: { active: false, accountCode: '5150' } }, /reason is inactive/],
     [{ alignDownReason: { active: true, accountCode: null } }, /reason has no account/],
-    [{ thresholdsConfigured: false }, /no discrepancy thresholds/],
+    [{ thresholdsConfigured: false }, /both discrepancy thresholds/],
   ]
   for (const [patch, why] of cases) {
     const route = wmsWriteOffRoute({ ...READY, ...patch })
@@ -89,16 +89,16 @@ test('several bindings: their route when they agree, UNKNOWN when they disagree 
 })
 
 test('the server facts: a binding of a disabled connector counts as inactive; the cron being off gives Sync now; thresholds need a number', () => {
-  const row = { connector: 'wms-x', active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), discrepancyThresholds: { absoluteDelta: 5 }, alignDownReason: { active: true, accountCode: '5150' }, connection: { active: true } }
+  const row = { connector: 'wms-x', active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), discrepancyThresholds: { absoluteDelta: 5, percentDelta: 10 }, alignDownReason: { active: true, accountCode: '5150' }, connection: { active: true } }
   const ctx = (over: Partial<WriteOffRouteContext> = {}): WriteOffRouteContext => ({ enabledConnectors: ['wms-x'], inventoryAccountMissing: false, stockSyncScheduled: { 'wms-x': true }, ...over })
   assert.equal(routeForBinding(row, ctx()).mode, 'ALIGNED')
   assert.equal(routeForBinding(row, ctx({ enabledConnectors: [] })).mode, 'IMS_MASTER')
   assert.equal(routeForBinding({ ...row, connection: { active: false } }, ctx()).mode, 'IMS_MASTER')
   assert.deepEqual(routeForBinding(row, ctx({ stockSyncScheduled: {} })), { mode: 'ALIGNED_SYNC_NOW' }, 'a cron that is off (or not registered) still aligns from Sync now')
   assert.equal(stockSyncCronSlug('wms-x'), 'wms-x-stock-sync')
-  assert.equal(thresholdsConfigured({ absoluteDelta: 5 }), true)
-  assert.equal(thresholdsConfigured({ percentDelta: '2.5' }), true)
-  for (const value of [null, {}, { absoluteDelta: null, percentDelta: null }, [], 'x']) assert.equal(thresholdsConfigured(value as never), false)
+  assert.equal(thresholdsConfigured({ absoluteDelta: 5, percentDelta: 10 }), true)
+  assert.equal(thresholdsConfigured({ absoluteDelta: 5, percentDelta: '2.5' }), true)
+  for (const value of [null, {}, { absoluteDelta: 5 }, { percentDelta: '2.5' }, { absoluteDelta: null, percentDelta: null }, [], 'x']) assert.equal(thresholdsConfigured(value as never), false)
 })
 
 test('ALIGNED: the 3PL writes it off, a later sync books it; no IMS adjustment (it would be booked back as a gain); holds are named', () => {
