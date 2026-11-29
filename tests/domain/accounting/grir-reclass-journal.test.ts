@@ -56,3 +56,17 @@ test('the GR/IR mapping is refused with a reason unless both codes are active ac
   assert.match(check('632', '777')!, /Stock in Transit account "777".*not in the Xero chart of accounts/)
   assert.match(check('632', '631', [])!, /chart of accounts has not been synced/)
 })
+
+// [mutation: resolve a duplicated code last-wins, or compare untrimmed chart codes]
+test('a mapped code shared by more than one ACTIVE chart row is refused (a reused code), an archived duplicate is ignored, and chart codes are trimmed', () => {
+  const dup = [
+    { code: '631', type: 'CURRENT', active: true },
+    { code: '632', type: 'CURRLIAB', active: true },
+    { code: '632', type: 'EXPENSE', active: true },
+  ]
+  assert.match(grirAccountMappingRefusal({ transitAccount: '631', grirAccount: '632', chart: dup })!, /GR\/IR account "632".*more than one active/)
+  const archivedDup = [dup[0]!, dup[1]!, { code: '632', type: 'EXPENSE', active: false }]
+  assert.equal(grirAccountMappingRefusal({ transitAccount: '631', grirAccount: '632', chart: archivedDup }), null)
+  assert.match(grirAccountMappingRefusal({ transitAccount: '631', grirAccount: '632', chart: [dup[0]!, dup[1]!, { code: '631', type: 'CURRENT', active: true }] })!, /Stock in Transit account "631".*more than one active/)
+  assert.equal(grirAccountMappingRefusal({ transitAccount: '631', grirAccount: '632', chart: [{ code: ' 631 ', type: 'CURRENT', active: true }, { code: '632 ', type: 'CURRLIAB', active: true }] }), null)
+})

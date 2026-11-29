@@ -15,8 +15,8 @@
 
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
-import { xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
-import { readProducerEnforcement } from '@/lib/security/producer-seam'
+import { destinationAndOperationForSyncType, xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { producerOperationCutoffFloor, readProducerEnforcement } from '@/lib/security/producer-seam'
 import { createHash } from 'node:crypto'
 
 import { db } from '@/lib/db'
@@ -761,6 +761,8 @@ export type XeroDailyBatchResult = {
   grirReclassJournals?: number
   /** GR/IR reclass journals the producer hold recorded as shadows this run (their source rows stay unconsumed). */
   grirReclassShadowed?: number
+  /** GR/IR movements whose own event day is before the Xero cut-off: marked terminally (never posted, never re-read), with their net (credit-positive). */
+  grirPreCutoff?: { count: number; net: string }
 }
 
 export function resolveXeroDailyBatchLimit(value = process.env.XERO_DAILY_BATCH_LIMIT): number {
@@ -1586,6 +1588,16 @@ async function reportNegativeBasisRefusals(
  * and, when the journal was actually queued, the transit sub-ledger records the Stock in Transit movement the journal makes (a shadow moves nothing in
  * the ledger, so it records nothing there). A failure never aborts the batch: the postings above already committed.
  */
+/** The terminal `xeroBatchRef` of a GR/IR movement that predates the Xero cut-off: consumed without a journal. */
+const GRIR_PRE_CUTOFF_MARKER = 'PRE-CUTOFF'
+
+/** The cut-off floor of the GR/IR reclass operation (the producer seam's own answer for its sync type), or null when none is in force. */
+function grirOperationCutoffFloor(): Date | null {
+  const target = destinationAndOperationForSyncType('DAILY_BATCH_GRIR_RECLASS')
+  if (!target || target.destination !== 'xero') return xeroCutoffFloor()
+  return producerOperationCutoffFloor('xero', target.operation as never)
+}
+
 async function stageGrirReclassJournals(
   settings: Awaited<ReturnType<typeof getXeroSettings>>,
   baseCurrency: string,
@@ -1619,6 +1631,25 @@ async function stageGrirReclassJournals(
     if (lockBlocksRun(context)) {
       await reportLockBlocksRun('GR/IR', context.lockDate)
       return
+    }
+    // NO OPENING BALANCE: a movement whose own event day (before any lock re-dating) is before the Xero cut-off belongs to the books of the writer that
+    // owned Xero then. It is marked terminally (not posted, not re-read, so it neither becomes a catch-up journal nor starves the oldest-first window).
+    const preCutoffFloor = grirOperationCutoffFloor()
+    if (preCutoffFloor !== null) {
+      const threshold = new Date(Date.UTC(preCutoffFloor.getUTCFullYear(), preCutoffFloor.getUTCMonth(), preCutoffFloor.getUTCDate()))
+      if (threshold.getTime() < preCutoffFloor.getTime()) threshold.setUTCDate(threshold.getUTCDate() + 1)
+      await db.$transaction(async (tx) => {
+        const before = await tx.grirSubledgerMovement.findMany({
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, journalDate: { lt: threshold } },
+          select: { id: true, baseDelta: true },
+        })
+        if (before.length === 0) return
+        await tx.grirSubledgerMovement.updateMany({
+          where: { id: { in: before.map((row) => row.id) }, xeroBatchRef: null },
+          data: { xeroBatchRef: GRIR_PRE_CUTOFF_MARKER },
+        })
+        result.grirPreCutoff = { count: before.length, net: netGrirMovements(before).toFixed(2) }
+      })
     }
     const moves: Array<{ date: string; movedFromLockedDays: string[] }> = []
     await db.$transaction(async (tx) => {

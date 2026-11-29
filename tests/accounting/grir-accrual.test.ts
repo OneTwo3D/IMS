@@ -504,6 +504,53 @@ test('with posting ON a GR/IR code that is not a live liability account of the c
   assert.equal(await unconsumed(), 0)
 })
 
+// [mutation: ignore the cut-off floor, or leave the pre-cut-off rows unconsumed, or mark them but still post them]
+test('a movement whose own event day is before the Xero cut-off is never posted and never re-read, even when the lock date would move it past the cut-off; a later movement still posts', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('@/lib/security/producer-disposition-constants')
+  const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
+  const old = await s.db.grirSubledgerMovement.findFirstOrThrow({ where: { xeroBatchRef: { not: null } }, select: { poId: true, poLineId: true, supplierId: true, sourceType: true } })
+  const midnight = (ms: number) => new Date(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00Z`)
+  const oldDay = midnight(Date.now() - 5 * 86400_000)
+  const floor = new Date(Date.now() - 2 * 86400_000)
+  const mk = (key: string, day: Date, delta: string) => s.db.grirSubledgerMovement.create({ data: { poId: old.poId, poLineId: old.poLineId, supplierId: old.supplierId, sourceType: 'RECEIPT', idempotencyKey: key, sourceRef: key, qtyDelta: '1', baseDelta: delta, journalDate: day, occurredAt: day } as never, select: { id: true } })
+  const pre = await mk(`pre-cutoff-${Date.now()}`, oldDay, '40')
+  const post = await mk(`post-cutoff-${Date.now()}`, midnight(Date.now()), '15')
+  const logsBefore = (await grirLogs()).length
+  const saved = { hold: process.env[PRODUCER_HOLD_ENFORCED_ENV], grant: process.env[OUTBOUND_GRANT_ENV.xero], cutoff: process.env[PRODUCER_CUTOFF_ENV.xero] }
+  process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
+  process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
+  process.env[PRODUCER_CUTOFF_ENV.xero] = floor.toISOString().replace(/\.\d{3}Z$/, 'Z')
+  try {
+    const first = await runDailyBatchSync()
+    assert.deepEqual(first.grirPreCutoff, { count: 1, net: '40.00' }, 'the pre-cut-off movement is reported with its net')
+    const row = await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id: pre.id }, select: { xeroBatchRef: true } })
+    assert.equal(row.xeroBatchRef, 'PRE-CUTOFF')
+    const added = (await grirLogs()).slice(logsBefore)
+    assert.equal(JSON.stringify(added.map((l) => l.payload)).includes('"credit":40'), false, 'no journal carries the pre-cut-off value')
+    const second = await runDailyBatchSync()
+    assert.equal(second.grirPreCutoff, undefined, 'not re-read')
+    const postRef = (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id: post.id }, select: { xeroBatchRef: true } })).xeroBatchRef
+    assert.ok(postRef !== 'PRE-CUTOFF' && (postRef === null || postRef.startsWith('GRIR-')), `the later movement is handled by the normal path, got ${postRef}`)
+  } finally {
+    for (const [k, v] of [[PRODUCER_HOLD_ENFORCED_ENV, saved.hold], [OUTBOUND_GRANT_ENV.xero, saved.grant], [PRODUCER_CUTOFF_ENV.xero, saved.cutoff]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+  }
+})
+
+// [mutation: resolve a reused code last-wins]
+test('with posting ON a code shared by two active chart rows posts nothing and says so', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  await setSettings({ xero_grir_account: '632' })
+  await seedChart([{ id: 'd1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'd2', code: '632', name: 'G', type: 'CURRLIAB' }, { id: 'd3', code: '632', name: 'Old', type: 'EXPENSE' }])
+  const po = await seedPo(10, 2)
+  assert.equal((await receive(po, 10)).success, true)
+  const waiting = await unconsumed()
+  const result = await runDailyBatchSync()
+  assert.equal(result.grirReclassJournals, 0)
+  assert.ok(result.errors.some((e) => /more than one active/.test(e)), result.errors.join('; '))
+  assert.equal(await unconsumed(), waiting)
+})
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The stage opening balance
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------

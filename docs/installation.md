@@ -1452,9 +1452,9 @@ For WooCommerce specifically:
 
 For Xero specifically, at go-live (the **GR/IR (received not billed) liability**, owner step; IMS never switches it on by itself):
 
-- [ ] The owner creates a **GR/IR** account in Xero (type Current Liability), refreshes the chart in IMS (Sync > Xero > Sync Chart of Accounts), and maps it as **GR/IR (goods received, not invoiced)** (`xero_grir_account`, Settings > Accounting > Xero). It must differ from Stock in Transit. The usual balance is **billed not received (a debit)**, because every supplier purchase is prepaid, and the volumes are small.
-- [ ] Then, and only then, the owner switches **GR/IR accrual posting** (`grir_xero_posting_enabled`) on. If either account is blank, not in the stored chart, not active, or the GR/IR account is not a liability, the daily batch stages nothing, consumes nothing and reports the reason in its errors; nothing reaches Xero.
-- [ ] **No opening balance on production.** Do not run `scripts/grir-opening-balance.ts` there (it refuses without `--allow-production`). The first switch-on posts only the movements the sub-ledger recorded since it began, which on a reinstalled production start at go-live. Check the first journal's net against the GR/IR report before the next batch.
+- [ ] The owner creates a **GR/IR** account in Xero (type Current Liability), refreshes the chart in IMS (Sync > Xero > Sync Chart of Accounts), and maps it as **GR/IR (goods received, not invoiced)** (`xero_grir_account`, Sync > Xero > Account Mapping). It must differ from Stock in Transit. The usual balance is **billed not received (a debit)**, because every supplier purchase is prepaid, and the volumes are small.
+- [ ] Then, and only then, the owner switches **GR/IR accrual posting** (`grir_xero_posting_enabled`, Sync > Xero > Sub-Ledger) on. If either account is blank, not in the stored chart, not active, or the GR/IR account is not a liability, the daily batch stages nothing, consumes nothing and reports the reason in its errors; nothing reaches Xero.
+- [ ] **No opening balance on production.** Do not run `scripts/grir-opening-balance.ts` there (it refuses without `--allow-production`). The daily batch itself never posts a movement whose event day is before the Xero cut-off (the live-from instant); it marks such movements as before the cut-off and reports their count and net. The first journal covers only movements from the cut-off on. Check it against the GR/IR report before the next batch.
 
 ### Security
 
