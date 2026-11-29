@@ -184,22 +184,25 @@ test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a no
     } as never],
   }).filter((f) => f.code === 'invoice_basis_allocation_stranded').map((f) => f.message)[0] ?? ''
   const cancelled = message({})
-  assert.match(cancelled, /Nothing will relieve it/)
+  assert.match(cancelled, /retries the Allocated reversal for this order every night/)
+  assert.match(cancelled, /Do NOT post DR Inventory \/ CR Allocated Inventory by hand/)
   assert.match(cancelled, /no refund is involved, as there is no invoice left to credit/)
   const partly = message({ status: 'ALLOCATED' })
   assert.match(partly, /do NOT post anything/, 'it may still ship: a hand-posted reversal would credit it twice')
-  assert.match(partly, /Only if the units will never ship/)
-  assert.doesNotMatch(partly, /Nothing will relieve it/)
+  // HIGH-2: the way out for units that will never ship is the order's own Cancel / Close without refund, never a hand-post.
+  assert.match(partly, /Cancel the order \(or Close it without a refund if it is partly shipped\): that reverses the open debit automatically/)
+  assert.match(partly, /Do NOT post DR Inventory \/ CR Allocated Inventory by hand/)
+  assert.doesNotMatch(partly, /Only if the units will never ship|Nothing will relieve it/)
   const reinvoiced = message({ status: 'ALLOCATED', accountingInvoiceId: 'INV-2' })
   assert.doesNotMatch(reinvoiced, /no invoice left to credit/, 'a re-invoiced order has a live invoice again')
   assert.doesNotMatch(reinvoiced, /no refund is involved/)
   // LOW-D: a re-invoiced order's debit is relieved by a refund or cancel of the new live invoice.
-  assert.match(reinvoiced, /refund \(credit note\) of its new live invoice also relieves it: if one is coming, post nothing by hand/)
+  assert.match(reinvoiced, /refund \(credit note\) of its new live invoice also relieves the debit: if one is coming, wait for it/)
   assert.doesNotMatch(reinvoiced, /or cancel/)
   const reinvoicedCancelled = message({ accountingInvoiceId: 'INV-2' })
-  assert.match(reinvoicedCancelled, /refund \(credit note\) of its new live invoice relieves it: if one is coming, post NOTHING by hand/)
+  assert.match(reinvoicedCancelled, /refund \(credit note\) of its new live invoice also relieves the debit: if one is coming, wait for it/)
   assert.doesNotMatch(reinvoicedCancelled, /or cancel/)
-  assert.match(reinvoicedCancelled, /Otherwise post DR Inventory/, 'no capital Post mid-sentence')
+  assert.doesNotMatch(reinvoicedCancelled, /Otherwise post DR Inventory/)
   assert.doesNotMatch(reinvoicedCancelled, /Nothing will relieve it/)
 })
 

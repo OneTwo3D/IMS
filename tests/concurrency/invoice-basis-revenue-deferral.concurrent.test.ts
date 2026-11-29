@@ -798,7 +798,7 @@ test('unpaid-invoice deferral: deleted and then RE-ISSUED: the new invoice re-de
   }
 })
 
-test('unpaid-invoice deferral: cancelled, then voided, and the Allocated reversal is REFUSED at the nightly unwind: nothing is stamped, the unwind stays owed and says so, every night retries, and the first run after the cause is fixed clears it', { skip }, async () => {
+test('unpaid-invoice deferral: cancelled, then voided, and the Allocated reversal is REFUSED: the Unearned unwind is still posted and stamped, the reversal is its own obligation retried every night, and credited exactly once when the cause is fixed', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
   try {
@@ -814,31 +814,72 @@ test('unpaid-invoice deferral: cancelled, then voided, and the Allocated reversa
 
     // The cause: no accounting connector is active, so the Allocated reversal cannot be proved or raised.
     await rig.db.setting.deleteMany({ where: { key: 'plugin_xero_enabled' } })
-    for (const night of [1, 2]) {
-      const run = await rig.runDailyBatchSync()
-      const unwindErrors = run.errors.filter((error) => /Group A1 unwind: order/.test(error))
-      assert.equal(unwindErrors.length, 1, `night ${night}: the refusal is reported`)
-      assert.match(unwindErrors[0], /Allocated Inventory reversal for its unshipped units was refused/)
-      assert.match(unwindErrors[0], /the unwind stays owed; the next nightly run tries again/)
-      assert.match(unwindErrors[0], /do NOT post the reversal by hand/)
-      const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
-      assert.equal(order.revenueDeferralUnwoundAmount, null, `night ${night}: nothing stamped unwound, so the owed unwind keeps retrying`)
-      assert.ok(order.revenueDeferralUnwindOwedAt, 'still owed')
-      assert.equal((await journals(rig)).filter((j) => /unwind/i.test(j.narration)).length, 0, 'no deferral-unwind journal while the reversal is refused')
-    }
-    assert.equal(net(await journals(rig), '1210'), 40, 'the debit still stands')
+    const night1 = await rig.runDailyBatchSync()
+    const refusal1 = night1.errors.filter((error) => /Group A1 Allocated reversal: order/.test(error))
+    assert.equal(refusal1.length, 1, JSON.stringify(night1.errors))
+    assert.match(refusal1[0], /retries it every night until it is raised/)
+    assert.match(refusal1[0], /do NOT post the reversal by hand/)
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
+    assert.equal(Number(order.revenueDeferralUnwoundAmount), 400, 'the Unearned Revenue unwind is stamped whatever the Allocated reversal answered')
+    const afterNight1 = await journals(rig)
+    assert.equal(net(afterNight1, '2100'), 0, 'Unearned nets to zero: the deferral unwind posted')
+    assert.equal(net(afterNight1, '1210'), 40, 'the Allocated debit still stands')
+    assert.equal(Number(order.allocationReversalAmount ?? 0), 0)
 
-    // The cause is fixed: the next nightly run unwinds the deferral AND reverses the Allocated debit, once.
+    // Night 2: the retry runs for the unwound order, is refused again and is reported again, once; no second unwind.
+    const night2 = await rig.runDailyBatchSync()
+    assert.equal(night2.errors.filter((error) => /Group A1 Allocated reversal: order/.test(error)).length, 1, JSON.stringify(night2.errors))
+    assert.equal((await journals(rig)).filter((j) => /unwind/i.test(j.narration)).length, 1, 'the deferral unwind posted once')
+
+    // The cause is fixed: the next nightly run raises the reversal, exactly once.
     await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
     const fixed = await rig.runDailyBatchSync()
     assert.deepEqual(fixed.errors, [])
     const all = await journals(rig)
-    assertBalanced(all, 'unwind after the cause was fixed')
+    assertBalanced(all, 'retry after the cause was fixed')
     assert.equal(net(all, '1210'), 0, 'Allocated Inventory nets to zero')
-    assert.equal(net(all, '2100'), 0, 'Unearned Revenue nets to zero')
     assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount), 40)
     assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
     assert.equal(net(await journals(rig), '1210'), 0, 'a further night credits nothing again')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('unpaid-invoice deferral: a MIXED batch of two cancelled, voided orders, one whose Allocated reversal is refused: the good one journals and stamps in full, the refused one is stamped for Unearned and retried', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const a = suffixOf()
+    const fxA = await seed(rig, a, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures.push(fxA)
+    const b = suffixOf()
+    const fxB = await seed(rig, b, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+    fixtures.push(fxB)
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    await settleBatchJournals(rig, a)
+    await settleBatchJournals(rig, b)
+    await cancelOrder(rig, fxA.orderId, { automated: true })
+    await cancelOrder(rig, fxB.orderId, { automated: true })
+    // Order B's A2 debit is no longer proved posted: its reversal is refused.
+    const orderB = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fxB.orderId } })
+    assert.ok(orderB.allocationBatchSyncLogId, 'fixture: B had an A2 journal recorded')
+    await rig.db.salesOrder.update({ where: { id: fxB.orderId }, data: { allocationBatchSyncLogId: 'missing-a2-journal', allocationBatchPasses: [] } })
+    assert.equal(await rig.markInvoiceBasisDeferralUnwindOwed(rig.db, { accountingInvoiceIds: [`INV-${a}`, `INV-${b}`] }, 'INVOICE_VOIDED'), 2)
+
+    const run = await rig.runDailyBatchSync()
+    const refused = run.errors.filter((error) => /Group A1 Allocated reversal: order/.test(error))
+    assert.equal(refused.length, 1, JSON.stringify(run.errors))
+    const stampedA = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fxA.orderId } })
+    const stampedB = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fxB.orderId } })
+    assert.equal(Number(stampedA.revenueDeferralUnwoundAmount), 400, 'the good order is stamped')
+    assert.equal(Number(stampedA.allocationReversalAmount), 40, 'and its Allocated debit is reversed')
+    assert.equal(Number(stampedB.revenueDeferralUnwoundAmount), 400, 'the refused order is stamped for Unearned too')
+    assert.equal(Number(stampedB.allocationReversalAmount ?? 0), 0, 'but its Allocated reversal is not raised')
+    assert.equal(net(await journals(rig), '2100'), 0, 'both deferral unwinds posted')
   } finally {
     await clean(rig, fixtures)
     await close(rig)
@@ -1189,7 +1230,7 @@ test('o3d-04dyj R3-3: a cancel whose Allocated reversal is REFUSED (no active ac
     await rig.appDb.$transaction((tx) => rig.cancelSalesOrderFulfillmentState(tx as never, { orderId: fx.orderId }), { timeout: 30_000 })
     const standing = await rig.db.activityLog.findMany({ where: { entityId: fx.orderId, action: 'allocation_debit_standing_on_cancel' } })
     assert.equal(standing.length, 1, 'the record of which layers and units stood was filed')
-    assert.match(String(standing[0].description), /no refund will reverse this debit/, 'invoice-gone wording: no refund advice')
+    assert.match(String(standing[0].description), /do NOT post the reversal by hand/i, 'invoice-gone wording: the nightly run retries it, no hand-post and no refund advice')
     assert.equal(await rig.db.orderAllocation.count({ where: { orderId: fx.orderId } }), 0, 'and the rows it describes are gone')
   } finally {
     await clean(rig, fixtures)
@@ -1409,7 +1450,7 @@ test('no-refund close H1: the whole-open-debit reversal REFUSES while a dispatch
     const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
     assert.equal(order.allocationReversalAmount, null)
     assert.match(String((await rig.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'allocation_reversal_unproved' } }))?.description), /not been journaled yet/)
-    assert.match(String((await rig.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'allocation_reversal_unproved' } }))?.description), /Wait for the daily batch to journal that shipment.*Stranded Allocated check/)
+    assert.match(String((await rig.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'allocation_reversal_unproved' } }))?.description), /wait for the daily batch to journal it.*Do NOT post/)
     assert.doesNotMatch(String((await rig.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'allocation_reversal_unproved' } }))?.description), /by hand for what is still open/)
   } finally {
     await clean(rig, fixtures)

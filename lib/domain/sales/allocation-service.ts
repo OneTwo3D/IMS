@@ -967,7 +967,7 @@ async function recordStandingAllocationDebitOnCancel(
   orderId: string,
   records: CostLayerSnapshotEntry[],
   /** o3d-04dyj MED-4: the order's invoice is gone (deleted or voided), so no refund will ever reverse this debit. */
-  options: { invoiceGone?: boolean; unwindOwed?: boolean } = {},
+  options: { invoiceGone?: boolean; invoiceBasisDeferred?: boolean } = {},
 ): Promise<void> {
   if (records.length === 0) return
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(records)
@@ -988,21 +988,19 @@ async function recordStandingAllocationDebitOnCancel(
         + 'Inventory stands against this order and nothing downstream will relieve it: the units will '
         + 'not ship (Group B credits only what dispatches) and they were not refunded. The allocation '
         + 'rows carrying that record are deleted by this cancellation, so it is recorded here instead. '
-        + (options.invoiceGone && options.unwindOwed
-          // The revenue-deferral unwind is still owed: the nightly unwind re-runs this same reversal for the whole open debit and is the
-          // ONLY path for it; a journal posted by hand would be reversed a second time by that run.
+        + (options.invoiceGone
+          // The invoice is gone, so the revenue-deferral unwind is owed or has run, and the nightly unwind is the ONLY path for this reversal:
+          // it retries it every night. A journal posted by hand would be reversed a second time by that run.
           ? 'The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
             + `revenue was deferred from is gone. ${UNWIND_RETRIES_REVERSAL_NOTE}`
-          : options.invoiceGone
-          ? withLedgerCheck('The automatic reversal was REFUSED (see the allocation_reversal_* record on this order for why), and the invoice its '
-            + 'revenue was deferred from is gone, so no refund will reverse this debit. Post DR Inventory / CR Allocated Inventory '
-            + 'by hand for what is still open (the recorded debit less any shipment, refund or earlier reversal relief) if the debit is real.')
+          : options.invoiceBasisDeferred
+          ? 'NO reversal journal was raised here — the refund side of this contra owns it (o3d-o97): a full refund of this order reverses '
+            + 'whatever of the A2 debit is still open, and if its invoice is later deleted or voided the nightly revenue-deferral unwind '
+            + 'reverses the whole open debit itself. Do NOT post the reversal by hand: a hand-posted journal would be reversed a second time.'
           : 'NO reversal journal was raised here — the refund side of this contra owns it (o3d-o97): a '
             + 'full refund of this order reverses whatever of the A2 debit is still open. The order still '
-            + 'carries its A2 stamp and recorded debit, so that repair remains available. Do NOT post the reversal by hand: '
-            + 'if the order\'s invoice is later deleted or voided, the nightly revenue-deferral unwind reverses the whole open debit '
-            + 'itself and a hand-posted journal would be reversed a second time. The stranded Allocated check keeps reporting this '
-            + 'order while the debit stands.')
+            + 'carries its A2 stamp and recorded debit, so that repair remains available. Reverse by hand, '
+            + 'or through a refund, if the debit is real and no refund is coming.')
         + (unevidenced.length > 0
           ? ` ${unevidencedQty.toString()} of those unit(s) carry no record of what was posted for them `
             + `(cost layer(s) ${[...new Set(unevidenced.map((entry) => entry.costLayerId))].join(', ')}) `
@@ -1063,9 +1061,22 @@ export type OrphanedReversalResult = 'reversed' | 'nothing_open' | 'not_reversed
 
 /** The refusal records' advice while the revenue-deferral unwind is still owed on an invoice-gone cancelled order. */
 const UNWIND_RETRIES_REVERSAL_NOTE =
-  'The revenue-deferral unwind for this order is still owed and the nightly unwind retries this reversal for whatever is still open: '
-  + 'fix the cause named above so that it can run, and do NOT post the reversal by hand (the nightly unwind is the only path for it, '
-  + 'and it would reverse the same debit a second time). Until then the order stays reported.'
+  'The nightly unwind is the only path for this reversal and it retries it every night for whatever is still open (the order is cancelled or '
+  + 'closed without a refund and its revenue-deferral unwind is owed or has run): fix the cause named above so that it can run, and do NOT post the '
+  + 'reversal by hand (the nightly unwind is the only path for it, and it would reverse the same debit a second time). Until then the order stays reported.'
+
+/**
+ * A re-allocation trim whose reversal is refused is NOT retried by anything on its own, but EVERY later cancel, close without refund, refund and
+ * revenue-deferral unwind of the order reverses the whole open debit, trim included. A journal posted by hand is not recorded by IMS, so it would be
+ * reversed again by whichever of them runs.
+ */
+const LATER_REVERSAL_WARNING =
+  'Any later cancel, close without refund, refund or revenue-deferral unwind of this order reverses the whole open debit, so a manual journal for the same debit '
+  + 'would be reversed a second time.'
+/** The same, for an order whose revenue was deferred from its invoice: no hand-post at all (the owner ruling). */
+const TRIM_NO_HAND_POST =
+  'Do NOT post this reversal by hand: this order\'s revenue was deferred from its invoice, and the whole open debit, this included, is reversed by '
+  + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind. Resolve the cause named above instead.'
 
 /**
  * REVERSE THE PART OF GROUP A2'S DEBIT THIS REWRITE ORPHANED (o3d-0i5y r9).
@@ -1169,6 +1180,13 @@ export async function reverseOrphanedAllocationPosting(
 ): Promise<OrphanedReversalResult> {
   if (orphaned.length === 0 && !wholeOpenDebit) return 'nothing_open'
   const retriedByUnwind = wholeOpenDebit?.retriedByUnwind === true
+  // An order whose revenue was deferred from its invoice can have a LATER cancel / close / refund / unwind reverse the whole open debit, so a hand
+  // post is ruled out for it even where nothing retries this particular reversal (a re-allocation trim). Every other order: the hand-post stays, warned.
+  const invoiceBasis = !retriedByUnwind
+    && (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { revenueDeferralBasis: true } }))?.revenueDeferralBasis === 'INVOICE'
+  const refusalAdvice = (handPost: string): string => (retriedByUnwind
+    ? UNWIND_RETRIES_REVERSAL_NOTE
+    : invoiceBasis ? TRIM_NO_HAND_POST : `${handPost} ${LATER_REVERSAL_WARNING}`)
 
   const { posted, unevidenced } = sumPostedCostLayerSnapshot(orphaned)
   if (unevidenced.length > 0) {
@@ -1187,7 +1205,7 @@ export async function reverseOrphanedAllocationPosting(
           + `(cost layer(s) ${[...new Set(unevidenced.map((entry) => entry.costLayerId))].join(', ')}). `
           + 'No Allocated Inventory reversal was raised for them — the amount cannot be established '
           + 'from the allocation pin, which a landed-cost revaluation rewrites. '
-          + (retriedByUnwind ? UNWIND_RETRIES_REVERSAL_NOTE : 'Reverse by hand if the debit is real.'),
+          + refusalAdvice('Reverse by hand if the debit is real.'),
       },
     })
   }
@@ -1235,9 +1253,7 @@ export async function reverseOrphanedAllocationPosting(
           + `${orderId} carrying £${snapshotText} of what Group A2 recorded posting for them, but `
           + `NO Allocated Inventory reversal was raised: the accounting connector this reversal would be `
           + `raised on cannot be established, so there is no way to tell whether it is the ledger A2 debited. `
-          + (retriedByUnwind
-            ? UNWIND_RETRIES_REVERSAL_NOTE
-            : `Post the DR Inventory / CR Allocated Inventory reversal by hand if the debit is real and in these books.`)),
+          + refusalAdvice('Post the DR Inventory / CR Allocated Inventory reversal by hand if the debit is real and in these books.')),
       },
     })
     return 'not_reversed'
@@ -1332,10 +1348,8 @@ export async function reverseOrphanedAllocationPosting(
           + `Allocated Inventory reversal was raised: ${proof.reason}. An amount recorded beside the units `
           + `says how many pounds they carried, never that a journal posted them or which ledger it posted `
           + `them to (o3d-o97 r3), and a credit raised on that alone moves money that was never there. `
-          + (retriedByUnwind
-            ? UNWIND_RETRIES_REVERSAL_NOTE
-            : `Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} £`
-              + `${snapshotText} by hand if the debit is real and in these books.`)),
+          + refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} £`
+            + `${snapshotText} by hand if the debit is real and in these books.`)),
       },
     })
     // 'none': Group A2 never staged the order (or debited 0), so no debit stands and nothing was left unreversed.
@@ -1368,12 +1382,12 @@ export async function reverseOrphanedAllocationPosting(
           description: withLedgerCheck(
             `Order ${orderRef}: ${wholeOpenDebit.why}, but NO Allocated Inventory reversal was raised: ${relief.reason}, so how much of `
             + `the £${proof.recordedDebit.toFixed(2)} Group A2 debited is still open cannot be established. `
-            + (relief.wait
+            + (retriedByUnwind || invoiceBasis
+              ? `${relief.wait ? 'A dispatched shipment is not journaled yet: wait for the daily batch to journal it. ' : ''}${refusalAdvice('')}`
+              : relief.wait
               // A dispatched shipment the daily batch has not journaled yet will relieve part of this debit itself: a hand-post now would be credited twice.
-              ? 'Wait for the daily batch to journal that shipment; then post by hand only what the Stranded Allocated check reports for this order.'
-              : retriedByUnwind
-              ? UNWIND_RETRIES_REVERSAL_NOTE
-              : `Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`),
+              ? `Wait for the daily batch to journal that shipment; then post by hand only what the Stranded Allocated check reports for this order. ${LATER_REVERSAL_WARNING}`
+              : refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`)),
           ),
         },
       })
@@ -1472,9 +1486,16 @@ export async function reverseOrphanedAllocationPosting(
     // standing in Allocated Inventory — was recorded only on the Activity page. Written inside THIS
     // transaction, so it commits with the trim that made the debt real.
     recordRefusalAsOutstanding: true,
+    // The inbox row's remedy must not tell the operator to post it by hand where the nightly unwind owns the reversal (or a later cancel / close /
+    // refund / unwind would reverse a hand post again): fix the cause instead.
+    ...(retriedByUnwind || invoiceBasis
+      ? { refusalRemedyOverride: retriedByUnwind
+        ? 'Fix the cause the refusal names; the nightly unwind retries this reversal every night and is the only path for it. Do NOT post it by hand (it would be reversed a second time), and there is nothing to mark handled: the retry clears this row.'
+        : TRIM_NO_HAND_POST }
+      : {}),
   })
 
-  const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null, retriedByUnwind)
+  const wasQueued = await assertAllocationReversalQueued(tx, orderId, reversalToken, amount, orphaned, proof.provedOnConnector, reversalOutcome.outcome ?? null, retriedByUnwind, invoiceBasis)
   if (!wasQueued) return 'not_reversed'
 
   // o3d-0i5y r12 / o3d-xlk7 — AND THE CREDIT IS RECORDED WHERE THE REFUND'S OPEN BALANCE LOOKS.
@@ -1571,6 +1592,8 @@ async function assertAllocationReversalQueued(
   enqueueOutcome: AccountingEnqueueOutcome | null,
   /** The nightly revenue-deferral unwind retries this reversal (an invoice-gone cancel with the unwind still owed): no hand-post advice. */
   retriedByUnwind = false,
+  /** A trim on an order deferred from its invoice: nothing retries it, but a later cancel / close / refund / unwind reverses the whole open debit, so no hand-post. */
+  invoiceBasis = false,
 ): Promise<boolean> {
   const row = await tx.accountingSyncLog.findFirst({
     where: {
@@ -1616,7 +1639,9 @@ async function assertAllocationReversalQueued(
               + 'can run. Do NOT post the reversal by hand (the nightly unwind is the only path for it, and it would reverse the same debit '
               + 'a second time). Until then the order stays reported. '
             : `${UNWIND_RETRIES_REVERSAL_NOTE} `
-          : 'Post DR Inventory / CR Allocated Inventory for this amount by hand. ')
+          : invoiceBasis
+          ? `${TRIM_NO_HAND_POST} `
+          : `Post DR Inventory / CR Allocated Inventory for this amount by hand. ${LATER_REVERSAL_WARNING} `)
         + (enqueueOutcome?.reason === 'refused'
           ? 'The accounting queue REFUSED it: the ledger this reversal was proved against is no longer '
             + 'the active one, or its chart of accounts and the pinned ledger disagree. Switching the '
@@ -2808,21 +2833,23 @@ export async function cancelSalesOrderFulfillmentState(
     const cancelledUnits = currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot))
     const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, cancelledUnits, {
       why: 'order cancelled after the invoice its revenue was deferred from was deleted or voided; the units will not ship',
-      // The unwind is still owed: it re-runs this whole-open-debit reversal, so a refusal here must not advise a hand-post.
-      retriedByUnwind: lockedOrder.revenueDeferralUnwoundAmount === null,
+      // The invoice is gone: the unwind (owed) or the nightly Allocated reversal retry (already unwound) re-runs this whole-open-debit reversal
+      // every night, so a refusal here must not advise a hand-post.
+      retriedByUnwind: true,
     })
     // o3d-04dyj R3-3 / MED-4: the reversal REFUSES (no connector, accounts unmapped, a relief that cannot be read, an unproved
     // debit, not queued) rather than throwing, and the allocation rows this cancel deletes next were the only statement of
     // which layers and units the debit stood for. Only a REFUSED reversal files that record: a reversal that succeeded, or
     // found nothing open because shipments, refunds or earlier reversals had relieved it all, leaves no standing debit (the
     // order's recorded debit less its reversals alone would overstate it and raise a false warning). Invoice-gone wording:
-    // no refund is coming for this order, so the advice is the hand-posted reversal, never "refund it".
-    if (reversal === 'not_reversed') await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits, { invoiceGone: true, unwindOwed: lockedOrder.revenueDeferralUnwoundAmount === null })
+    // no refund is coming for this order, so the advice is to fix the cause (the nightly unwind retries the reversal), never "refund it" and never a hand-post.
+    if (reversal === 'not_reversed') await recordStandingAllocationDebitOnCancel(tx, input.orderId, cancelledUnits, { invoiceGone: true })
   } else {
     await recordStandingAllocationDebitOnCancel(
       tx,
       input.orderId,
       currentAllocs.flatMap((alloc) => parseCostLayerSnapshot(alloc.costLayerSnapshot)),
+      { invoiceBasisDeferred: lockedOrder.revenueDeferralBasis === 'INVOICE' },
     )
   }
   await tx.orderAllocation.deleteMany({ where: { orderId: input.orderId } })
@@ -3108,14 +3135,14 @@ export async function closeOrderWithoutRefundInTx(
     return subtractShippedLayers(parseCostLayerSnapshot(row.costLayerSnapshot), shipped)
   })
 
-  const unwindOwed = order.revenueDeferralUnwoundAmount === null
   const reversal = await reverseOrphanedAllocationPosting(tx, input.orderId, [], {
     why: 'order closed without a refund after the invoice its revenue was deferred from was deleted or voided; the unshipped units will not ship',
-    // The unwind is still owed: it re-runs this whole-open-debit reversal for a closed order too, so a refusal here must not advise a hand-post.
-    retriedByUnwind: unwindOwed,
+    // The nightly unwind (owed) or Allocated reversal retry (already unwound) re-runs this whole-open-debit reversal for a closed order too, so a
+    // refusal here must not advise a hand-post.
+    retriedByUnwind: true,
   })
   if (reversal === 'not_reversed') {
-    await recordStandingAllocationDebitOnCancel(tx, input.orderId, unshippedUnits, { invoiceGone: true, unwindOwed })
+    await recordStandingAllocationDebitOnCancel(tx, input.orderId, unshippedUnits, { invoiceGone: true })
   }
 
   await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())

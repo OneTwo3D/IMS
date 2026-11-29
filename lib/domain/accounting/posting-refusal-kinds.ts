@@ -144,7 +144,7 @@ export const POSTING_REFUSAL_KINDS = {
   },
   allocation_reversal: {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'manual',
-    how: 'Each reversal belongs to one trim of the order\'s allocations and is never raised again.',
+    how: 'A trim\'s own reversal is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
   },
 } as const satisfies Record<string, KindSpec>
 

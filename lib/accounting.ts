@@ -563,6 +563,8 @@ async function refuseUnattributableChart(params: {
    * local change instead — see reportPostingNotQueued.
    */
   recordRefusalAsOutstanding?: boolean
+  /** Replaces the site-default remedy on the inbox row this refusal records (a site that must not advise a hand-post). */
+  refusalRemedyOverride?: string
   /**
    * o3d-j625 r5 (review HIGH 1/2/3) — the key this refusal's row is written under, derived by
    * {@link accountingPostingKey} from these same params. Required whenever a row may be written.
@@ -732,13 +734,13 @@ async function refuseUnattributableChart(params: {
  * of counting it twice (review M-5).
  */
 async function recordRefusalIfAsked(
-  params: { recordRefusalAsOutstanding?: boolean; posting?: AccountingPostingKey; refusalClient?: { client: PostingRefusalClient; withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> }; decidedAt?: Date },
+  params: { recordRefusalAsOutstanding?: boolean; refusalRemedyOverride?: string; posting?: AccountingPostingKey; refusalClient?: { client: PostingRefusalClient; withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> }; decidedAt?: Date },
   given: Omit<Parameters<typeof recordAccountingPostingRefusal>[2], 'kind'>,
 ): Promise<boolean> {
   if (!params.recordRefusalAsOutstanding || !params.posting) return false
   // o3d-j625 r6 (review H4): the enqueue does not know which SITE called it, so it records the posting's
   // default kind; the site's own report (a merge) names the real one where a posting has several.
-  const record = { ...given, kind: defaultPostingRefusalKind(params.posting.type, params.posting.referenceType) }
+  const record = { ...given, ...(params.refusalRemedyOverride ? { remedy: params.refusalRemedyOverride } : {}), kind: defaultPostingRefusalKind(params.posting.type, params.posting.referenceType) }
   if (params.refusalClient) {
     await recordAccountingPostingRefusal(params.refusalClient.client, params.posting, record, {
       withSavepoint: params.refusalClient.withSavepoint,
@@ -1348,6 +1350,7 @@ export async function queueAccountingSyncTx(
      * abort it (review M-14) — so it shares the commit that made the debt real.
      */
     recordRefusalAsOutstanding?: boolean
+    refusalRemedyOverride?: string
   },
 ): Promise<boolean> {
   // o3d-j625 r5 (review HIGH 1/2/3): one key, derived from these params, used by the refusal record and by
