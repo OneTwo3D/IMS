@@ -24,6 +24,7 @@ import {
   readOrderCreditNoteKeys,
   xeroDocumentDate,
   matchOrderCreditNote,
+  digitRuns,
   orderCreditNoteSearchWhere,
   readOrderCreditNotesFromXero,
   isCreditNoteDuplicateCheckEnabled,
@@ -440,7 +441,7 @@ test('[#1127 R1 L6] BOTH runners route a settlement wait through its own hand-ba
   assert.ok(check > 0 && check < create.indexOf("lease.fenceBeforeRemoteWrite('credit-note')"), 'the duplicate check runs before the fence')
   assert.ok(create.includes('if (duplicateRefusal) return duplicateRefusal'))
   const fn = src.slice(src.indexOf('async function salesCreditNoteDuplicateRefusal('))
-  assert.match(fn.slice(0, 600), /if \(!\(await isCreditNoteDuplicateCheckEnabled\(db\)\)\) return null/, 'behind its switch, read through the system-switches registry')
+  assert.match(fn.slice(0, 900), /const checkOn = await isCreditNoteDuplicateCheckEnabled\(db\)\n  if \(checkOn === false\) return null/, 'behind its switch, read through the system-switches registry')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -525,19 +526,18 @@ test('[ig7mb] a credit note naming a refund never falls through to a by-total pa
   assert.equal(cashOut([unnamed], [r, sib], { 'r-r': 0, 'r-s': 30 }), 30, 'CONTROL: the same credit note naming no refund IS paired with S by total (one payment)')
 })
 
-test('[ta0oi MED-1] a credit note that NAMES a sibling without an IMS credit note counts max(IMS, Xero): a smaller Xero figure is not added on top, a larger one adds only its excess; by-total ties keep adding', () => {
+test('[ta0oi MED-1/LOW-1] a credit note that NAMES a sibling without an IMS credit note is one payment with IMS\'s figure only when they reconcile (within a cent); any other pair ADDS', () => {
   const named = (paid: number, id = 'hand') => xeroCn(id, { byOrder: [], byRefund: ['158690'], total: 40, paidOutCents: paid })
   assert.equal(cashOut([named(4000)], [sibling()], { 'r-xeroom': 40 }), 40, 'equal: one payment')
-  assert.equal(cashOut([named(3000)], [sibling()], { 'r-xeroom': 40 }), 40, 'Xero 30 against IMS 40 (Xeroom allocation 10): 40, not 70')
-  assert.equal(cashOut([named(3999)], [sibling()], { 'r-xeroom': 40 }), 40, '39.99 against 40: 40, not 79.99')
-  assert.equal(cashOut([named(5000)], [sibling()], { 'r-xeroom': 40 }), 50, 'Xero 50 against IMS 40: the excess 10 adds')
+  assert.equal(cashOut([named(3999)], [sibling()], { 'r-xeroom': 40 }), 40, '39.99 against 40: within a cent, one payment')
+  assert.equal(cashOut([named(4001)], [sibling()], { 'r-xeroom': 40 }), 40.01, '40.01 against 40: one payment, the larger counts')
+  // a genuine second payment: gateway refund 40 recorded in IMS, a separate 30 bank refund on the hand credit note naming it: 70 out, never 40
+  assert.equal(cashOut([named(3000)], [sibling()], { 'r-xeroom': 40 }), 70)
+  assert.equal(cashOut([named(5000)], [sibling()], { 'r-xeroom': 40 }), 90)
   assert.equal(cashOut([named(3000)], [sibling()], { 'r-xeroom': 0 }), 30, 'IMS recorded nothing: Xero\'s figure')
-  assert.equal(cashOut([named(3000, 'a'), named(3000, 'b')], [sibling()], { 'r-xeroom': 40 }), 60, 'two credit notes naming it sum (60) against IMS 40: 60')
-  // by total (a guess, not a stated tie): the conservative ADD stays
-  assert.equal(cashOut([xeroCn('t', { paidOutCents: 3000 })], [sibling()], { 'r-xeroom': 40 }), 70)
-  // a sibling WITH its own IMS credit note: a hand credit note naming it is a second payment, in full
+  assert.equal(cashOut([named(3000, 'a'), named(3000, 'b')], [sibling()], { 'r-xeroom': 40 }), 100)
+  assert.equal(cashOut([xeroCn('t', { paidOutCents: 3000 })], [sibling()], { 'r-xeroom': 40 }), 70, 'by total: adds')
   assert.equal(cashOut([named(3000)], [sibling({ hasImsCreditNote: true })], { 'r-xeroom': 40 }), 70)
-  // hand-built facts with no per-refund figures: named cash is added in full (nothing to compare it with)
   const d = siblingWitness([named(3000)], [sibling()])
   assert.ok(d.kind === 'ok')
   assert.equal(withXeroCashOut(facts({ priorCashOut: toDecimal(40), priorCashOutSettled: toDecimal(40) }), d.witness).priorCashOut.toNumber(), 70)
@@ -626,6 +626,8 @@ test('[LOW-8] the credit note being settled is not read on its own (one Xero cal
 })
 
 test('[L1] the duplicate-check switch is read through the registry', async () => {
+  const { resetCreditNoteDuplicateCheckCache } = await import('@/lib/connectors/xero/order-credit-notes')
+  resetCreditNoteDuplicateCheckCache()
   const store = (value: string | null | Error) => ({ setting: { findUnique: async () => { if (value instanceof Error) throw value; return value === null ? null : { value } } } })
   assert.equal(await isCreditNoteDuplicateCheckEnabled(store(null)), false, 'unset: the registry default (off)')
   assert.equal(await isCreditNoteDuplicateCheckEnabled(store('true')), true)
@@ -668,19 +670,73 @@ test('[ta0oi LOW-1] replacement wording is wider (moved, applied to, new order),
   assert.deepEqual(namedIds('Order 2 for 157026'), ['2', '157026'], 'no wording: every run')
   const keys = { orderIds: ['158671'], refundIds: ['162752'] }
   const hit = (reference: string) => matchOrderCreditNote({ CreditNoteID: 'x', CreditNoteNumber: 'CN-1', Reference: reference }, keys)
-  assert.equal(hit('Jane Smith +44 7700 158671'), null, 'international phone number')
-  assert.equal(hit('Jane 07700 158671'), null, 'national phone number')
-  assert.equal(hit('Call 01632 162752'), null, 'refund id inside a phone number')
+  // a phone-shaped span that carries a KNOWN id keeps it (a false hold is cheap, a missed credit note could credit twice); without a known id it is set aside
+  assert.deepEqual(hit('Jane Smith +44 7700 158671')?.byOrder, ['158671'])
+  assert.deepEqual(digitRuns('Jane Smith +44 7700 158671'), [])
+  assert.deepEqual(digitRuns('Jane 07700 158671'), [])
+  assert.equal(matchOrderCreditNote({ CreditNoteID: 'x', CreditNoteNumber: 'CN-1', Reference: 'Jane +44 7700 900123' }, keys), null)
   assert.deepEqual(hit('Order 158671 call 07700 900123')?.byOrder, ['158671'], 'the id beside a phone number still matches')
   assert.equal(hit('15867100'), null, 'a longer run is not the id')
   assert.deepEqual(hit('WC158671')?.byOrder, ['158671'])
 })
 
-test('[ta0oi L1] a failed switch read keeps the last good value; with none it is ON (the guard stays up)', async () => {
+test('[ta0oi r1 MED-1] the phone-number rule never eats a real id: bounded shapes, and a run equal to a known id is kept', () => {
+  const ids = (reference: string, keys: { orderIds: string[]; refundIds: string[] }) => {
+    const m = matchOrderCreditNote({ CreditNoteID: 'x', CreditNoteNumber: 'CN-1', Reference: reference }, keys)
+    return m === null ? null : [...m.byOrder, ...m.byRefund].sort()
+  }
+  const k = { orderIds: [] as string[], refundIds: ['161212'] }
+  for (const reference of ['Jane +44 7700 900123 161212', '+447700900123 / 161212', '+5 161212 161213', '0161 161212', 'Ref 012 161212 refund', '07700 900123 161212']) {
+    assert.deepEqual(ids(reference, k), ['161212'], reference)
+  }
+  assert.deepEqual(ids('order 161212 +10.00/-5.00 162000', { orderIds: ['162000'], refundIds: ['161212'] }), ['161212', '162000'])
+  assert.deepEqual(ids('+5 161212 161213', { orderIds: ['161213'], refundIds: ['161212'] }), ['161212', '161213'])
+  // keep: an id that sits inside a phone-shaped span is still matched
+  assert.deepEqual(ids('Jane +44 16121 161212', k), ['161212'])
+  // the lookalike without a known id stays set aside
+  assert.deepEqual(digitRuns('Jane +44 7700 900123 161212'), ['161212'])
+  assert.deepEqual(digitRuns('Jane +44 7700 900123'), [])
+  assert.deepEqual(digitRuns('call 01632 960 123'), [])
+})
+
+test('[ta0oi r1 LOW-5] replacement words are whole words', () => {
+  assert.deepEqual(namedIds('Order 2 of 162199 reexchanged 157026x'), ['2', '162199', '157026'], 'no word boundary hit: every run')
+  assert.deepEqual(namedIds('Order 2 of 162199 Replacement 157026'), ['162199', '157026'])
+  assert.deepEqual(namedIds('Order 2 of 162199 unmoved 157026'), ['2', '162199', '157026'], '"unmoved" is not "moved"')
+  assert.deepEqual(namedIds('Order 2 of 162199 moved 157026'), ['162199', '157026'])
+})
+
+test('[ta0oi r1 LOW-4] writeDuplicateHoldLocked: locks first, leaves out a credit note acknowledged meanwhile, clears when nothing is left', async () => {
+  const { writeDuplicateHoldLocked } = await import('@/lib/connectors/xero/sync-processor')
+  const run = async (acks: unknown, hold: Array<{ creditNoteId: string }>) => {
+    const calls: string[] = []
+    let written: unknown = 'unset'
+    const tx = {
+      $queryRaw: async (strings: TemplateStringsArray) => { calls.push(`lock:${strings.join('?')}`); return [] },
+      salesOrderRefund: {
+        findUnique: async () => { calls.push('read'); return { creditNoteNotDuplicate: acks } },
+        updateMany: async (args: { data: { creditNoteDuplicateHold: unknown } }) => { calls.push('write'); written = args.data.creditNoteDuplicateHold; return {} },
+      },
+    }
+    await writeDuplicateHoldLocked(tx as never, 'r1', hold)
+    return { calls, written }
+  }
+  const ack = [{ creditNoteId: 'CN-A', creditNoteNumber: null, by: 'x', reason: 'r', at: 'now' }]
+  const r1 = await run(ack, [{ creditNoteId: 'cn-a' }, { creditNoteId: 'cn-b' }])
+  assert.match(r1.calls[0]!, /FOR UPDATE/)
+  assert.deepEqual(r1.calls.slice(1), ['read', 'write'])
+  assert.deepEqual(r1.written, [{ creditNoteId: 'cn-b' }], 'the acknowledged one (any case) is left out')
+  const r2 = await run(ack, [{ creditNoteId: 'CN-A' }])
+  assert.notDeepEqual(r2.written, [], 'nothing left: the hold is cleared (DbNull), not an empty list')
+  const r3 = await run(null, [{ creditNoteId: 'cn-a' }])
+  assert.deepEqual(r3.written, [{ creditNoteId: 'cn-a' }], 'no acknowledgements: written as computed')
+})
+
+test('[ta0oi L1] a failed switch read keeps the last good value; with none it is UNKNOWN (null): the create is held and retried, never run unchecked or checked blind', async () => {
   const { resetCreditNoteDuplicateCheckCache } = await import('@/lib/connectors/xero/order-credit-notes')
   const store = (value: string | null | Error) => ({ setting: { findUnique: async () => { if (value instanceof Error) throw value; return value === null ? null : { value } } } })
   resetCreditNoteDuplicateCheckCache()
-  assert.equal(await isCreditNoteDuplicateCheckEnabled(store(new Error('reset'))), true, 'never read, unreadable: the check runs')
+  assert.equal(await isCreditNoteDuplicateCheckEnabled(store(new Error('reset'))), null, 'never read, unreadable: unknown')
   assert.equal(await isCreditNoteDuplicateCheckEnabled(store(null)), false, 'read off')
   assert.equal(await isCreditNoteDuplicateCheckEnabled(store(new Error('reset'))), false, 'unreadable after a good OFF reading: OFF, as last known')
   assert.equal(await isCreditNoteDuplicateCheckEnabled(store('true')), true)
@@ -688,12 +744,18 @@ test('[ta0oi L1] a failed switch read keeps the last good value; with none it is
   resetCreditNoteDuplicateCheckCache()
 })
 
+test('[ta0oi r1 LOW-2] the create path holds the credit note back (a wait, no retry spent) when the switch is unknown, and runs no Xero read', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
+  const fn = src.slice(src.indexOf('async function salesCreditNoteDuplicateRefusal('), src.indexOf('async function salesCreditNoteDuplicateRefusal(') + 2500)
+  const unknown = fn.indexOf('checkOn === null')
+  assert.ok(unknown > 0 && unknown < fn.indexOf('readOrderCreditNotesFromXero'), 'decided before any Xero read')
+  assert.match(fn.slice(unknown, unknown + 900), /notPosted: \{ reason: 'awaiting-budget'/)
+})
+
 test('[ta0oi L3] recordDuplicateHold writes under the refund row lock, and leaves out a credit note acknowledged meanwhile', async () => {
   const { readFileSync } = await import('node:fs')
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   const fn = src.slice(src.indexOf('async function recordDuplicateHold('), src.indexOf('const DUPLICATE_HOLD_REMEDY'))
-  assert.match(fn, /\$transaction/)
-  assert.match(fn, /FROM "sales_order_refunds" WHERE id = \$\{refundId\} FOR UPDATE/)
-  assert.match(fn, /creditNoteNotDuplicate/)
-  assert.ok(fn.indexOf('FOR UPDATE') < fn.indexOf('updateMany'), 'locked before the write')
+  assert.match(fn, /\$transaction\(\(tx\) => writeDuplicateHoldLocked\(tx, refundId, hold\)\)/)
 })

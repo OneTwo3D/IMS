@@ -434,8 +434,8 @@ export type XeroCreditNoteWitness = {
   attributedByRefund?: ReadonlyMap<string, Decimal>
   /**
    * Cash on credit notes IMS did not raise that NAME a sibling's storefront refund id (the tie is stated, not inferred). Against IMS's own record `a` of that refund's cash
-   * and Xero's `c` the refund counts max(a, c): equal is one payment, a smaller `c` is not added on top (it would settle short on a figure two systems state differently),
-   * a larger `c` adds only its excess. Unequal figures from a by-total tie keep ADDING (the tie is a guess, so the conservative reading stands).
+   * and Xero's `c`: figures within a cent are one payment (the larger counts); any other pair ADDS, because it may be two payments (IMS recorded a gateway refund, a hand
+   * credit note names the refund for a separate bank refund). Settling short, for an operator to look at, is the safe side. Unequal figures from a by-total tie ADD too.
    */
   namedByRefund?: ReadonlyMap<string, Decimal>
   /** Credit notes that paid cash out and were tied to no refund (partial, one-cent-off, ambiguous, another currency): counted in full, listed so an operator sees them. */
@@ -467,8 +467,9 @@ export function withXeroCashOut(facts: CreditNoteSettlementFacts, witness: XeroC
       const c = attributed.get(id)
       if (c !== undefined && !(c.eq(a) && !a.isZero())) total = addMoney(total, c)
       // A credit note that NAMES the refund: max(IMS's figure, Xero's). `a` is already in the total, so only an excess over it is added.
+      // One payment seen twice only when the figures RECONCILE (within a cent); any other difference may be a genuine second payment (a gateway refund IMS recorded plus a bank refund on the hand credit note), so it ADDS and the refund settles short.
       const n = named.get(id)
-      if (n !== undefined && n.gt(a)) total = addMoney(total, n.minus(a))
+      if (n !== undefined) total = addMoney(total, n.minus(a).abs().lte(0.01) ? (n.gt(a) ? n.minus(a) : toDecimal(0)) : n)
     }
     return addMoney(total, witness.unattributedPaidOut)
   }

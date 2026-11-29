@@ -64,16 +64,28 @@ export type CreditNoteMatch = {
 }
 
 /** A reference that speaks of another order replacing, moving or re-applying this one: the long ids it names may be another order's (the replacement's, or the original's). */
-const REPLACEMENT_WORDS = /replac|re-?ship|re-?send|exchange|moved|applied to|new order/i
+const REPLACEMENT_WORDS = /\b(?:replac\w*|re-?ship\w*|re-?send\w*|exchange\w*|moved|applied to|new order)\b/i
 
 /**
- * Phone numbers (an international `+44 ...` form, or a UK national number: 0, then 9 or 10 digits in at most three groups). Their digit groups are not ids: a customer's
- * phone in a Reference ("Jane 07700 158671") would otherwise match an order or refund of the same digits. Order ids never start with 0, so a national number cannot be an id.
+ * Phone numbers, in BOUNDED group shapes so a match never runs into the id that follows it: an international `+CC area number` (`+44 7700 900123`, with spaces or hyphens
+ * between at most three groups of 1-3, 3-5 and 5-6 digits), the unspaced `+447700900123` (10-14 digits), or a UK national number (0 then 9-10 digits, spaced as
+ * `01632 960 123`). Order ids never start with 0. A run inside one of these spans that EQUALS a known order or refund id is kept regardless (see digitRuns): a false
+ * match only costs a hold, a missed one could credit the customer twice.
  */
-const PHONE_LIKE = /\+\d[\d ()./-]{7,}\d|\b0\d{2,4}[ -]?\d{3}[ -]?\d{3,4}\b/g
+const PHONE_LIKE = /\+\d{1,3}[ -]\d{3,5}[ -]\d{5,6}\b|\+\d{10,14}\b|\b0\d{3,4}[ -]\d{3}[ -]\d{3,4}\b|\b0\d{4}[ -]\d{6}\b|\b0\d{9,10}\b/g
 
-/** Every whole digit run in a text, phone numbers set aside (a longer reference never matches a shorter id: runs are whole). */
-export const digitRuns = (text: string | null): string[] => (text ?? '').replace(PHONE_LIKE, ' ').match(/\d+/g) ?? []
+/**
+ * Every whole digit run in a text, phone numbers set aside (a longer reference never matches a shorter id: runs are whole). `keep`: ids that are known (the order's and its
+ * refunds'); a run equal to one is kept even inside a phone-shaped span, so a genuine id is never lost to a lookalike.
+ */
+export const digitRuns = (text: string | null, keep: ReadonlySet<string> = new Set()): string[] => {
+  const raw = text ?? ''
+  const stripped = raw.replace(PHONE_LIKE, (span) => {
+    const kept = (span.match(/\d+/g) ?? []).filter((run) => keep.has(run))
+    return kept.length > 0 ? ` ${kept.join(' ')} ` : ' '
+  })
+  return stripped.match(/\d+/g) ?? []
+}
 
 /**
  * The runs of a Reference or Number that may name an ORDER (#1127 follow-up LOW-2). Order ids share one sequence with every WordPress post, so an order id inside another
@@ -82,8 +94,8 @@ export const digitRuns = (text: string | null): string[] => (text ?? '').replace
  * credit note for the order that actually owns it, the unsafe direction); only short runs ("Order 2 of 162199") are dropped. REFUND ids are never restricted: refunds
  * share the same sequence, so a refund id anywhere in a text is that refund's. Pure.
  */
-export function namedIds(text: string | null): string[] {
-  const runs = digitRuns(text)
+export function namedIds(text: string | null, keep: ReadonlySet<string> = new Set()): string[] {
+  const runs = digitRuns(text, keep)
   if (runs.length === 0 || text === null) return []
   if (!REPLACEMENT_WORDS.test(text)) return runs
   const long = runs.filter((run) => run.length >= 5)
@@ -100,8 +112,9 @@ export function matchOrderCreditNote(
   if (typeof row.Type === 'string' && row.Type.toUpperCase() !== XERO_SALES_CREDIT_NOTE_TYPE) return null
   const number = typeof row.CreditNoteNumber === 'string' && row.CreditNoteNumber.trim() !== '' ? row.CreditNoteNumber.trim() : null
   const reference = typeof row.Reference === 'string' && row.Reference.trim() !== '' ? row.Reference.trim() : null
-  const orderRuns = new Set([...namedIds(reference), ...namedIds(number)])
-  const refundRuns = new Set([...digitRuns(reference), ...digitRuns(number)])
+  const known = new Set([...keys.orderIds, ...keys.refundIds])
+  const orderRuns = new Set([...namedIds(reference, known), ...namedIds(number, known)])
+  const refundRuns = new Set([...digitRuns(reference, known), ...digitRuns(number, known)])
   const byOrder = keys.orderIds.filter((orderId) => orderRuns.has(orderId))
   const byRefund = keys.refundIds.filter((refundId) => refundRuns.has(refundId) || (number !== null && number.toUpperCase() === `SC-${refundId}`))
   if (byOrder.length === 0 && byRefund.length === 0) return null
@@ -337,19 +350,19 @@ export function resetCreditNoteDuplicateCheckCache(): void { lastGoodDuplicateCh
 /**
  * Is the duplicate check on? Read through the system-switches registry (the one definition of what a stored value means: ON only for the exact string `true`).
  *
- * A read that FAILS keeps the last good value this process read; with none it is ON. The check is a GUARD against crediting the customer twice (a credit note raised by
- * Xeroom or by hand), so an unreadable switch must not silently switch it off: the first version counted a failed read as off, and a database hiccup then let a create
- * through unchecked. ON is the safe side: the check only READS Xero and refuses a create it cannot clear (the row is retried), whereas OFF can send a second credit note.
+ * A read that FAILS keeps the last good value this process read; with none the answer is UNKNOWN (null). The check is a GUARD against crediting the customer twice, so an
+ * unreadable switch must not silently switch it off (the first version counted a failed read as off); and it must not be assumed ON either, because it makes live Xero
+ * reads that an installation with the switch off has not enabled. The caller therefore holds the create back and tries it again later (no retry spent).
  */
-export async function isCreditNoteDuplicateCheckEnabled(client: { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }): Promise<boolean> {
+export async function isCreditNoteDuplicateCheckEnabled(client: { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }): Promise<boolean | null> {
   const def = findSwitch(CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY)
-  if (!def) return true
+  if (!def) return null
   try {
     const row = await client.setting.findUnique({ where: { key: def.key }, select: { value: true } })
     lastGoodDuplicateCheck = effectiveValue(def, row?.value) === 'true'
     return lastGoodDuplicateCheck
   } catch {
-    return lastGoodDuplicateCheck ?? true
+    return lastGoodDuplicateCheck
   }
 }
 
