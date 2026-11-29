@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Prisma } from '@/app/generated/prisma/client'
 import { roundQuantity, type Decimal } from '@/lib/domain/math/decimal'
 import type { WmsStockLine } from '@/lib/connectors/wms/types'
@@ -10,6 +11,17 @@ import {
   requirePurchaseOrderLineResidualQty,
   type PurchaseOrderLineResidualQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
+
+/**
+ * Idempotency token for one align-down write-off: stable per (sync job, product), so a retry of the same job
+ * re-derives the same key and cannot book the unit off twice. `manualStockAdjustmentMovementKey` only accepts
+ * `[A-Za-z0-9._-]`, so the parts are joined with '.', and an id holding anything else is replaced by a hash of
+ * itself (never stripped: stripping could make two different ids collide).
+ */
+export function mintsoftAlignDownIdempotencyToken(jobId: string, productId: string): string {
+  const part = (value: string) => (/^[A-Za-z0-9_-]+$/.test(value) ? value : `h-${createHash('sha256').update(value).digest('hex').slice(0, 32)}`)
+  return `mintsoft-align-down.${part(jobId)}.${part(productId)}`
+}
 
 type ThresholdConfig = {
   absoluteDelta: number | null

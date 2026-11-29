@@ -17,6 +17,7 @@ import {
   consolidateMintsoftStockLines,
   hasMintsoftThresholdBreach,
   mintsoftAlignDownReasonState,
+  mintsoftAlignDownIdempotencyToken,
   adjustmentPostingWouldBeRefused,
   planMintsoftAlignDown,
   planMintsoftAlignmentAllocations,
@@ -2681,7 +2682,7 @@ async function applyMintsoftAlignDownForProduct(params: {
       note: `Mintsoft Align To WMS: aligned down from ${formatQuantity(params.imsQty)} to ${formatQuantity(params.wmsQty)}`,
       referenceType: 'WmsSyncJob',
       referenceId: params.jobId,
-      idempotencyToken: `mintsoft-align-down:${params.jobId}:${params.productId}`,
+      idempotencyToken: mintsoftAlignDownIdempotencyToken(params.jobId, params.productId),
     })
 
     return {
