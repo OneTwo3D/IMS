@@ -3,6 +3,8 @@ import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type La
 import { alignmentThresholdsKey } from '@/lib/domain/wms/alignment-dry-run'
 import { createHash, randomUUID } from 'crypto'
 import { resolveCronMaxGap } from '@/lib/cron-rate-limit'
+import { getAllCronJobs } from '@/lib/cron-registry'
+import { resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -2558,6 +2560,8 @@ type AlignDownParams = {
   runStartedAt: Date
   /** When the immediately previous COMPLETED run of this binding started (null = none), read once per run. See `previousRunStartedAt` on the plan input. */
   previousRunStartedAt: Date | null
+  /** Set when the cron schedule is unreadable: the plan holds with this reason. */
+  scheduleHoldReason?: string | null
   /** Per-run memo of the accounting reads (settings and posting verdict are the same for every SKU of a run). */
   runMemo: AlignDownRunMemo
 }
@@ -2659,6 +2663,7 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
     unlinkedOrderQty: inFlightDispatch.unlinkedQty,
     ignoredDiscrepancy: ignoredDiscrepancy != null,
     previousRunStartedAt: params.previousRunStartedAt,
+    ...(params.scheduleHoldReason ? { scheduleHoldReason: params.scheduleHoldReason } : {}),
     priorDiscrepancy: priorDiscrepancy
       ? {
           delta: priorDiscrepancy.delta == null ? null : Number(priorDiscrepancy.delta),
@@ -2680,6 +2685,7 @@ async function evaluateAlignDownRunBreaker(input: {
   lines: Array<{ productId: string; sku: string; imsQty: number; wmsQty: number }>
   skusChecked: number
   previousRunStartedAt: Date | null
+  scheduleHoldReason?: string | null
   runMemo: AlignDownRunMemo
   /** Keeps the run's lease alive: the pre-pass reads several tables per SKU and can outlast the heartbeat interval on a large warehouse. */
   refreshLease: () => Promise<void>
@@ -2693,7 +2699,7 @@ async function evaluateAlignDownRunBreaker(input: {
     if (delta >= 0) continue
     const { decision } = await evaluateMintsoftAlignDown({
       binding: input.binding, jobId: '', productId: line.productId, sku: line.sku, delta, imsQty: line.imsQty, wmsQty: line.wmsQty, dryRun: true, runStartedAt: input.runStartedAt,
-      previousRunStartedAt: input.previousRunStartedAt, runMemo: input.runMemo,
+      previousRunStartedAt: input.previousRunStartedAt, scheduleHoldReason: input.scheduleHoldReason, runMemo: input.runMemo,
     })
     if (decision.action !== 'apply') continue
     candidateCount += 1
@@ -2721,12 +2727,21 @@ const STOCK_SYNC_CRON_SCHEDULE_KEY = 'cron_mintsoft_stock_sync_schedule'
  * Settings > System schedule, else the registry default. Fails closed: an unreadable saved schedule, or a settings read that errors, is `ok: false`.
  */
 async function resolveAlignDownEvidenceWindow(syncFrequencyMinutes: number): Promise<{ ok: true; minutes: number } | { ok: false; reason: string }> {
+  const job = getAllCronJobs().find((j) => j.slug === STOCK_SYNC_CRON_SLUG)
   let saved: string | null
+  let enabledRow: string | null
+  let legacyRow: string | null = null
   try {
     saved = (await db.setting.findUnique({ where: { key: STOCK_SYNC_CRON_SCHEDULE_KEY }, select: { value: true } }))?.value ?? null
+    enabledRow = (await db.setting.findUnique({ where: { key: `cron_${job?.settingKey ?? 'mintsoft_stock_sync'}_enabled` }, select: { value: true } }))?.value ?? null
+    if (job?.legacyEnabledKey) legacyRow = (await db.setting.findUnique({ where: { key: job.legacyEnabledKey }, select: { value: true } }))?.value ?? null
   } catch {
     return { ok: false, reason: 'the schedule setting could not be read' }
   }
+  // A cron that is OFF (as the crontab builder resolves it) never fires: runs are manual, so the schedule says nothing about their spacing and the
+  // old one-hour gap term applies.
+  const cronOn = resolveCronEnablement({ canonical: enabledRow, legacy: legacyRow, hasLegacyKey: Boolean(job?.legacyEnabledKey), defaultEnabled: job?.defaultEnabled ?? false })
+  if (!cronOn) return { ok: true, minutes: alignDownEvidenceWindowMinutes(syncFrequencyMinutes, 60 * 60_000)! }
   const gap = resolveCronMaxGap(STOCK_SYNC_CRON_SLUG, saved)
   if (!gap.ok) return { ok: false, reason: gap.reason }
   const minutes = alignDownEvidenceWindowMinutes(syncFrequencyMinutes, gap.maxGapMs)
@@ -2754,7 +2769,9 @@ async function findBreakerSourceJob(warehouseId: string, currentJobId: string, j
     })
     const found = rows.find((row) => {
       const summary = row.summary as { dryRun?: boolean; handover?: boolean } | null
-      return summary?.dryRun !== true && !(summary?.handover === true && row.triggeredBy === 'manual:alignment-exit')
+      // An alignment-exit handover is NOT skipped here (unlike the previous-run choice): leaving the mode ends the breaker episode, so the first trip
+      // after re-confirmation notifies again; any handover carries no breaker state.
+      return summary?.dryRun !== true
     })
     if (found) return found
     if (rows.length < BREAKER_STATE_PAGE) return null
@@ -3244,9 +3261,9 @@ export async function runStockSyncForBinding(
     const alignDownRearm: { reason: string } | null = evidenceWindow && !evidenceWindow.ok
       ? { reason: `Align-down did not act: the stock-sync cron schedule could not be read (${evidenceWindow.reason}), so the age of the previous run cannot be judged; fix the schedule in Settings > System.` }
       : previousRunTooOld && previousJob != null && evidenceWindowMinutes != null
-        ? { reason: `Previous run too old: it started ${Math.round(previousAgeMs / 60_000)} minutes ago, beyond the ${evidenceWindowMinutes} minutes this binding allows (3 sync intervals plus the longest gap of the cron schedule); align-down re-armed instead of acting on it.` }
+        ? { reason: `Previous run too old: it started ${Math.round(previousAgeMs / 60_000)} minutes ago, beyond the ${evidenceWindowMinutes} minutes this binding allows (3 sync intervals plus the longest gap of the cron schedule, at most 26 hours, and never over 48 hours in all); align-down re-armed instead of acting on it.` }
         : null
-    // The breaker's notification state comes from the latest LIVE COMPLETED run (a FAILED run in between, or a dry run, carries no notification state).
+    // The breaker's notification state comes from the latest LIVE COMPLETED run (a FAILED run in between, or a dry run, carries no notification state; any handover, including alignment-exit, is a barrier).
     const breakerSourceJob = binding.stockSyncMode === 'ALIGN_TO_WMS' ? await findBreakerSourceJob(binding.warehouseId, job.id, jobStartedAt) : null
     const previousBreakerState = (breakerSourceJob?.summary as { alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)?.alignDownBreaker
     const alignDownRunMemo = newAlignDownRunMemo()
@@ -3258,7 +3275,7 @@ export async function runStockSyncForBinding(
         breakerLines.push({ productId: product.id, sku: product.sku, imsQty: Number(stockLevelByProductId.get(product.id)?.quantity ?? 0), wmsQty: line.onHand })
       }
       // `skusChecked` is every line the run checks, resolvable or not.
-      alignDownBreaker = await evaluateAlignDownRunBreaker({ binding, runStartedAt, lines: breakerLines, skusChecked: stockLines.length, previousRunStartedAt, runMemo: alignDownRunMemo, refreshLease: () => refreshLease() })
+      alignDownBreaker = await evaluateAlignDownRunBreaker({ binding, runStartedAt, lines: breakerLines, skusChecked: stockLines.length, previousRunStartedAt, scheduleHoldReason: alignDownRearm && evidenceWindow && !evidenceWindow.ok ? alignDownRearm.reason : null, runMemo: alignDownRunMemo, refreshLease: () => refreshLease() })
       await refreshLease(true)
     }
     // Per-event FX (MED-B): one memo for the whole sweep, so an order is asked about its Xero prepayment at most once however many products it carries.
@@ -3406,6 +3423,7 @@ export async function runStockSyncForBinding(
             dryRun: alignmentDryRun,
             runStartedAt,
             previousRunStartedAt,
+            scheduleHoldReason: alignDownRearm && evidenceWindow && !evidenceWindow.ok ? alignDownRearm.reason : null,
             runMemo: alignDownRunMemo,
             breakerHoldReason: alignDownBreaker?.tripped ? alignDownBreaker.reason : null,
             allowedProductIds: alignDownBreaker ? alignDownBreaker.candidateProductIds : null,

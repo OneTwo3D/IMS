@@ -173,6 +173,13 @@ async function withCronSchedule(value: string, fn: () => Promise<void>) {
     else await db.setting.deleteMany({ where: { key: SCHEDULE_KEY } })
   }
 }
+const ENABLED_KEY = 'cron_mintsoft_stock_sync_enabled'
+/** The stock-sync cron setting ON (the schedule only counts while the cron is on) for the duration of `fn`; the outer withCronOff restores it. */
+async function withCronOn(fn: () => Promise<void>) {
+  const { db } = await import('@/lib/db')
+  await db.setting.upsert({ where: { key: ENABLED_KEY }, create: { key: ENABLED_KEY, value: 'true' }, update: { value: 'true' } })
+  await fn()
+}
 async function lastJob(t: { db: Awaited<ReturnType<typeof seed>>['db']; warehouse: { id: string } }) {
   return t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: [{ startedAt: 'desc' }, { id: 'desc' }] })
 }
@@ -524,13 +531,13 @@ test('the previous-run allowance follows the cron schedule in force: a 2-hourly 
   const gapMinutes = 120
   // 2-hourly: window 3*15 + 120 = 165 > 120, so the second run writes off and the summary carries no re-arm reason
   const slow = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
-  await withCronOff(async () => withCronSchedule('0 */2 * * *', async () => {
+  await withCronOff(async () => withCronOn(async () => withCronSchedule('0 */2 * * *', async () => {
     await run(slow.binding.id)
     await ageEverything(slow, gapMinutes)
     await run(slow.binding.id)
     for (const row of slow.rows) assert.equal(await qty(slow, row.SKU), row.TotalStockLevel, `${row.SKU} written off on a 2-hourly cron`)
     assert.equal(((await lastJob(slow)).summary as { alignDownRearm?: unknown }).alignDownRearm, undefined, 'no re-arm reason on the summary')
-  }))
+  })))
   // the same gap on the default hourly cron is "too old" (window 105): re-arms, and the job summary says why
   const fast = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
   await withCronOff(async () => {
@@ -547,13 +554,14 @@ test('the previous-run allowance follows the cron schedule in force: a 2-hourly 
 test('an unreadable cron schedule fails safe: align-down does not fire, the job summary says why, and fixing the schedule releases it', SKIP, async () => {
   const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
   await withCronOff(async () => {
-    await withCronSchedule('whenever', async () => {
+    await withCronOn(async () => withCronSchedule('whenever', async () => {
       await run(t.binding.id)
       await run(t.binding.id)
       await assertNothingBooked(t, 'unreadable schedule')
       const summary = (await lastJob(t)).summary as { alignDownRearm?: { reason: string } }
       assert.match(summary.alignDownRearm?.reason ?? '', /cron schedule could not be read/)
-    })
+      for (const message of await discrepancyMessages(t)) assert.match(message, /cron schedule could not be read/, 'the per-discrepancy hold says why too')
+    }))
     await run(t.binding.id) // default schedule again: re-armed by the previous run's sightings, so this one writes off
     for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once the schedule is readable`)
   })
@@ -655,5 +663,74 @@ test('the pre-pass keeps the run lease alive: a heartbeat lands between SKUs onc
     const prePassReads = heartbeatWatch.seen.slice(0, t.rows.length)
     const distinct = new Set(prePassReads.filter((v): v is string => v != null))
     assert.ok(distinct.size >= 2, `the RUNNING job's heartbeatAt moved during the pre-pass (saw ${distinct.size} distinct values over ${prePassReads.length} pre-pass reads)`)
+  })
+})
+
+test('the schedule only counts while the cron is ON: with the cron OFF a weekly or unreadable schedule is ignored and the old one-hour gap term applies', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => withCronSchedule('whenever', async () => {
+    await run(t.binding.id)
+    await ageEverything(t, 60) // inside 3*15 + 60 = 105
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off: the unreadable schedule of an OFF cron is not consulted`)
+    assert.equal(((await lastJob(t)).summary as { alignDownRearm?: unknown }).alignDownRearm, undefined)
+  }))
+  const slow = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => withCronSchedule('0 */2 * * *', async () => {
+    await run(slow.binding.id)
+    await ageEverything(slow, 120) // a 2-hourly schedule would allow this, but the cron is OFF: window 105
+    await run(slow.binding.id)
+    await assertNothingBooked(slow, 'cron off, 120 minutes')
+    assert.match(((await lastJob(slow)).summary as { alignDownRearm?: { reason: string } }).alignDownRearm?.reason ?? '', /Previous run too old/)
+  }))
+})
+
+test('caps: a daily cron (incl. a 25h DST day) still fires; a weekly cron is capped at 26h so a 28h-old previous run re-arms', SKIP, async () => {
+  const daily = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => withCronOn(async () => withCronSchedule('30 3 * * *', async () => {
+    await run(daily.binding.id)
+    await ageEverything(daily, 25 * 60)
+    await run(daily.binding.id)
+    for (const row of daily.rows) assert.equal(await qty(daily, row.SKU), row.TotalStockLevel, `${row.SKU} written off across a 25h DST day`)
+  })))
+  const weekly = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => withCronOn(async () => withCronSchedule('0 3 * * 1', async () => {
+    await run(weekly.binding.id)
+    await ageEverything(weekly, 28 * 60) // beyond 3*15 + 26h
+    await run(weekly.binding.id)
+    await assertNothingBooked(weekly, 'weekly cron, 28h old')
+    assert.match(((await lastJob(weekly)).summary as { alignDownRearm?: { reason: string } }).alignDownRearm?.reason ?? '', /Previous run too old/)
+  })))
+})
+
+test('a settings read that throws fails safe: no align-down, summary and hold name the reason', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    const { db } = await import('@/lib/db')
+    const original = db.setting.findUnique
+    ;(db.setting as { findUnique: unknown }).findUnique = (args: { where: { key?: string } }, ...rest: unknown[]) => (
+      args?.where?.key === SCHEDULE_KEY ? Promise.reject(new Error('settings unavailable')) : (original as (...a: unknown[]) => unknown).call(db.setting, args, ...rest)
+    )
+    try {
+      await run(t.binding.id)
+      await run(t.binding.id)
+    } finally { (db.setting as { findUnique: unknown }).findUnique = original }
+    await assertNothingBooked(t, 'settings read throws')
+    assert.match(((await lastJob(t)).summary as { alignDownRearm?: { reason: string } }).alignDownRearm?.reason ?? '', /schedule setting could not be read/)
+  })
+})
+
+test('an alignment-exit handover is a breaker-state barrier: the first trip after leaving and re-entering Align To WMS notifies again', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 })
+  const count = (re: RegExp) => notifications.filter((n) => n.userId === t.userId && re.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // arms
+    await run(t.binding.id) // trips: notifies
+    assert.equal(count(/held by the circuit breaker/), 1)
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date(), triggeredBy: 'manual:alignment-exit', summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await run(t.binding.id) // the exit handover is skipped as "previous run", so this trips on the earlier run's sightings
+    assert.equal(count(/held by the circuit breaker/), 2, 'the trip after the exit handover is a new episode and notifies')
   })
 })
