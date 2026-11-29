@@ -576,7 +576,8 @@ export function attributeCreditNotesToSiblings(
     // A sibling with its OWN IMS credit note already shows IMS's payment on that credit note: a hand credit note naming it paid a SECOND time, so it stays unattributed (counted in full).
     if (named && named.hasImsCreditNote !== true) { out.set(cn.creditNoteId, named.refundId); claimed.add(named.refundId) }
   }
-  const rest = creditNotes.filter((cn) => !out.has(cn.creditNoteId) && cn.total !== null)
+  // A credit note that names ANY refund is that refund's (or counted in full): it never falls through to a pairing by total with another sibling.
+  const rest = creditNotes.filter((cn) => !out.has(cn.creditNoteId) && cn.total !== null && cn.byRefund.length === 0)
   for (const cn of rest) {
     const cents = Math.round(cn.total! * 100)
     if (selfGrossCents !== null && cents === selfGrossCents) continue
