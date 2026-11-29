@@ -17,6 +17,9 @@ const stockMap = parseColumnMap(readFileSync(path.join(NATIVE, 'maps', 'qoblex-s
 const lines = readFileSync(path.join(NATIVE, 'stock-on-hand.csv'), 'utf8').split('\r\n').filter((l) => l !== '')
 // the fixture's clean template row (synthetic): columns are Product, Sku, Barcode, State, Brand, Product Type, ...
 const TEMPLATE = lines.find((l) => l.includes('"SYN-1001"'))!
+// column positions come from the fixture's header row, never hard-coded: the first Quantity is the all-warehouses total, the next ones are the warehouse blocks in order
+const QTY_AT = lines[1].replace(/^\uFEFF/, '').split(',').map((h, i) => [h.replace(/"/g, ''), i] as const).filter(([h]) => h === 'Quantity').map(([, i]) => i)
+const [TOTAL_AT, MIL1_AT, CAMBRIDGE_AT, RESTOCK_AT] = QTY_AT
 const row = (sku: string, state: string, type: string, name = `Name of ${sku}`) =>
   TEMPLATE.replace('"Synthetic widget A","SYN-1001","","Active","Unknown","simple"', `"${name}","${sku}","","${state}","Unknown","${type}"`)
 const csv = (...extra: string[]) => Buffer.from([lines[0], lines[1], ...extra, ''].join('\r\n'))
@@ -182,9 +185,9 @@ test('ghost rows: a typed row and an Unknown row of one SKU keep the typed one a
   assert.equal(lots.notes![0].zero, false, 'a ghost holding stock is not zero')
   // a total of 0 over warehouse cells that cancel is NOT zero: the cells are carried in the note
   const cells = ghost.slice(1, -1).split('","')
-  cells[15] = '0.000000'
-  cells[22] = '5.000000'
-  cells[29] = '-5.000000'
+  cells[TOTAL_AT] = '0.000000'
+  cells[MIL1_AT] = '5.000000'
+  cells[CAMBRIDGE_AT] = '-5.000000'
   const cancelling = stock(csv(typed, cells.map((c) => `"${c}"`).join(',')))
   precondition(t, 'cancelling ghost reported', cancelling.notes?.length ?? 0)
   assert.equal(cancelling.notes![0].zero, false)
@@ -195,6 +198,34 @@ test('ghost rows: a typed row and an Unknown row of one SKU keep the typed one a
   const twoGhosts = stock(csv(row('GH-3', 'Active', 'Unknown'), row('GH-3', 'Active', 'Unknown')))
   assert.deepEqual(twoGhosts.rejected.map((r) => r.code), ['DUPLICATE_SOURCE_ROW', 'DUPLICATE_SOURCE_ROW'])
   assert.equal(twoGhosts.notes?.length, 0)
+})
+
+// [mutation: the stock-holding ghost is reported as INFO again, or the WARNING omits the SKU, the locations or the quantities]
+test('ghost rows: a dropped ghost that holds stock is a WARNING naming its SKU, locations and quantities; a genuinely zero ghost stays INFO', (t) => {
+  const typed = row('GW-1', 'Active', 'simple', 'Synthetic typed')
+  const ghostRow = (sku: string, total: string, cells: Record<number, string> = {}) => {
+    const c = row(sku, 'Active', 'Unknown', 'Synthetic ghost').slice(1, -1).split('","')
+    c[TOTAL_AT] = total
+    for (const [i, v] of Object.entries(cells)) c[Number(i)] = v
+    return c.map((x) => `"${x}"`).join(',')
+  }
+    const holding = stock(csv(typed, ghostRow('GW-1', '7.000000')))
+  precondition(t, 'holding ghost reported', holding.notes?.length ?? 0)
+  const cancel = stock(csv(row('GW-2', 'Active', 'simple'), ghostRow('GW-2', '0.000000', { [MIL1_AT]: '5.000000', [CAMBRIDGE_AT]: '-5.000000', [RESTOCK_AT]: '0.000000' })))
+  const zero = stock(csv(row('GW-3', 'Active', 'simple'), ghostRow('GW-3', '', { [MIL1_AT]: '', [CAMBRIDGE_AT]: '', [RESTOCK_AT]: '' })))
+  assert.equal(zero.notes![0].zero, true, 'the zero fixture is a genuinely zero ghost')
+  const result = run({ products: ds('products', [product('GW-1'), product('GW-2'), product('GW-3')]), 'stock-lots': { ...holding, notes: [...holding.notes!, ...cancel.notes!, ...zero.notes!] } })
+  const ghosts = result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED')
+  assert.equal(ghosts.length, 3)
+  const bySku = (sku: string) => ghosts.find((f) => f.message.includes(`SKU ${sku}`))!
+  assert.equal(bySku('GW-1').severity, 'WARNING')
+  assert.match(bySku('GW-1').message, /holds stock/)
+  assert.match(bySku('GW-1').message, /quantity 7\.000000/)
+  assert.equal(bySku('GW-2').severity, 'WARNING')
+  assert.match(bySku('GW-2').message, /=5\.000000; .*=-5\.000000/, 'the locations and quantities are named')
+  assert.equal(bySku('GW-3').severity, 'INFO')
+  assert.doesNotMatch(bySku('GW-3').message, /holds stock/)
+  assert.equal(result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED_STOCK_COUNT').length, 1)
 })
 
 // [mutation: the KIT decision does not suppress the stock, or the report line is missing]

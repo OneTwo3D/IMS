@@ -2615,7 +2615,14 @@ export function prepare(input: PrepareInput): PrepareResult {
     for (const rejection of dataset.rejected) {
       run.add(name, rejection.line, `line ${rejection.line}`, 'REJECTED', rejection.code, rejection.reason)
     }
-    for (const note of dataset.notes ?? []) run.find('INFO', note.code, `${name}: ${note.reason}`, name)
+    // A dropped ghost row that holds stock (a non-zero total or non-zero warehouse cells) is dropped all the same (owner ruling) but visibly: WARNING with SKU, locations and quantities. A genuinely zero ghost stays INFO.
+    let ghostStock = 0
+    for (const note of dataset.notes ?? []) {
+      const holdsStock = note.code === 'GHOST_ROW_DROPPED' && note.zero === false
+      if (holdsStock) ghostStock += 1
+      run.find(holdsStock ? 'WARNING' : 'INFO', note.code, `${name}: ${holdsStock ? 'STOCK DROPPED, the ghost row holds stock that is not loaded: ' : ''}${note.reason}${holdsStock ? '; the ghost row holds stock, check it against the typed row before the load' : ''}`, name, note.sku ? [note.sku] : undefined)
+    }
+    if (ghostStock > 0) run.find('WARNING', 'GHOST_ROW_DROPPED_STOCK_COUNT', `${name}: ${ghostStock} ghost row(s) holding stock (a non-zero total or non-zero warehouse quantities) were dropped and their stock is not loaded; each is listed above with its SKU, warehouse cells and quantity`, name)
     const blankAsZero = (dataset.notes ?? []).filter((note) => note.code === 'BLANK_STOCK_AS_ZERO').length
     if (blankAsZero > 0) run.find('INFO', 'BLANK_STOCK_AS_ZERO_COUNT', `${name}: ${blankAsZero} stock row(s) stated no total and only blank or zero warehouse cells and were loaded as 0 on hand by the map's blankStockIsZero (owner ruling); each is listed above`, name)
     for (const replaced of dataset.superseded) run.add(name, replaced.line, replaced.key, 'EXCLUDED', 'SUPERSEDED_BY_LATER_FILE', replaced.reason)

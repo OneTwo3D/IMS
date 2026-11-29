@@ -17,6 +17,7 @@
  */
 
 import type { CompareEntry } from '@/lib/reconciliation-pack/compare'
+import { skuKey } from '@/lib/first-load/validate'
 import { keyToken, type KeyPart } from '@/lib/reconciliation-pack/identity'
 import type { QoblexReadEvidence } from '@/lib/reconciliation-pack/qoblex-source'
 
@@ -41,10 +42,23 @@ export function stockEvidenceEntries(evidence: QoblexReadEvidence): CompareEntry
  * it), so a rename whose FROM spelling IMS still holds is flagged: the first load renamed it, so IMS should hold only TO.
  */
 export function renameBindingEntries(evidence: QoblexReadEvidence, imsSkus: ReadonlySet<string>): CompareEntry[] {
+  // SKUs compare case-insensitively (the first load's own key), so IMS holding `old-1` still holds the FROM `OLD-1`.
+  const held = new Set([...imsSkus].map((s) => skuKey(s)))
   return [...evidence.skuRenames]
-    .filter((rename) => rename.cells > 0 && imsSkus.has(rename.from))
+    .filter((rename) => rename.cells > 0 && held.has(skuKey(rename.from)))
     .sort((a, b) => a.from.localeCompare(b.from))
     .map((rename) => listed([sku(rename.from), sku('qoblex-sku-rename-from-in-ims'), sku(rename.to)], null))
+}
+
+/**
+ * R14: the digest of the renames list the export manifest names against the digest the first load recorded at apply. `recorded` is null when the run record holds none (no list, a run from
+ * before the fact, or the section unread): nothing is judged then and the by-SKU check above stays the only binding. A list whose digest differs is not the list the first load ran with.
+ */
+export function renameDigestBinding(evidence: QoblexReadEvidence, recorded: string | null): { differs: boolean; entries: CompareEntry[] } {
+  const named = evidence.skuRenamesSha256 ?? null
+  if (named === null || recorded === null) return { differs: false, entries: [] }
+  if (named !== recorded) return { differs: true, entries: [] }
+  return { differs: false, entries: [listed([sku('qoblex-sku-renames-digest'), sku('matches-first-load')], null)] }
 }
 
 /** R14 (presence): the ghost rows of the products part, the rows each part skipped, and the first load's renames. No values. */
