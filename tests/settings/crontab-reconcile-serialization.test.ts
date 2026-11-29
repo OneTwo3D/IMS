@@ -2,20 +2,23 @@ import assert from 'node:assert/strict'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
-import { createReadStream } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { mock } from 'node:test'
@@ -130,6 +133,8 @@ const CRONTAB_LOCK_DIRNAME_EXPECTED = 'locks'
 const CRONTAB_FILE = join(HARNESS, 'crontab.txt')
 const JOURNAL = join(HARNESS, 'journal.txt')
 const WRITE_GATE = join(HARNESS, 'gate-armed')
+/** Every shell-side FIFO read/announce is wrapped in `timeout` this long, so no orphan outlives a failed test. */
+const FIFO_CHILD_BOUND_S = 120
 const READY_FIFO = join(HARNESS, 'ready.fifo')
 const GO_FIFO = join(HARNESS, 'go.fifo')
 /**
@@ -228,8 +233,8 @@ else
 fi
 if [ -f '${WRITE_GATE}' ]; then
   rm -f '${WRITE_GATE}'
-  echo parked > '${READY_FIFO}'
-  head -n 1 '${GO_FIFO}' > /dev/null
+  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo parked > '${READY_FIFO}'"
+  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null
 fi
 # \$OTI_TEST_CRONTAB_WRITE puts the WRITE into the states a real crontab reaches, unset meaning the
 # ordinary one so every test written before this knob behaves exactly as it did. \`drop\` is the
@@ -252,7 +257,9 @@ function sh(script: string): Promise<{ code: number | null; stdout: string; stde
     let stderr = ''
     proc.stdout.on('data', (c) => { stdout += String(c) })
     proc.stderr.on('data', (c) => { stderr += String(c) })
-    proc.on('close', (code) => resolve({ code, stdout, stderr }))
+    // A harness helper that never returns would hang the whole file; bound it and say so.
+    const bound = setTimeout(() => { proc.kill('SIGKILL') }, 120_000)
+    proc.on('close', (code) => { clearTimeout(bound); resolve({ code, stdout, stderr }) })
   })
 }
 
@@ -325,27 +332,82 @@ function awaitExit(child: ChildProcess, what: string): Promise<number | null> {
  * before reaching its `echo` nothing else ever will.
  */
 function awaitFifo(path: string, what = path): Promise<string> {
+  // NEVER A BLOCKING open(2). `createReadStream(fifo)` opens on a libuv threadpool thread and that
+  // open does not return until a writer exists; closing the stream does not cancel it. A writer that
+  // never arrives therefore leaked a thread that nothing could free, and node would not exit with it
+  // pending, so a failed wait became a hung process. O_NONBLOCK makes the open return at once and the
+  // wait a poll that this function owns, and can abandon.
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK)
+  const deadline = Date.now() + WAIT_BOUND_MS
+  const buffer = Buffer.alloc(256)
   return new Promise((resolve, reject) => {
-    const stream = createReadStream(path)
-    const bound = setTimeout(() => {
-      stream.close()
-      reject(new Error(
-        `nothing announced itself on ${what} within ${WAIT_BOUND_MS}ms, so the child that was `
-        + 'supposed to park there never reached its announcement.',
-      ))
-    }, WAIT_BOUND_MS)
-    let data = ''
-    stream.on('data', (chunk) => {
-      data += String(chunk)
-      clearTimeout(bound)
-      stream.close()
-      resolve(data)
-    })
-    stream.on('error', (error) => {
-      clearTimeout(bound)
-      reject(error)
-    })
+    const poll = () => {
+      let n = 0
+      try {
+        n = readSync(fd, buffer, 0, buffer.length, null)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') {
+          closeSync(fd)
+          reject(error)
+          return
+        }
+      }
+      if (n > 0) {
+        closeSync(fd)
+        resolve(buffer.subarray(0, n).toString())
+        return
+      }
+      if (Date.now() >= deadline) {
+        closeSync(fd)
+        reject(new Error(
+          `nothing announced itself on ${what} within ${WAIT_BOUND_MS}ms, so the child that was `
+          + 'supposed to park there never reached its announcement.',
+        ))
+        return
+      }
+      setTimeout(poll, 10)
+    }
+    poll()
   })
+}
+
+/**
+ * Release a child parked on a FIFO read. Bounded and never a blocking open: `writeFile(fifo)` blocks
+ * its threadpool thread until a reader exists, so a parked child that had already died (or timed
+ * out) hung the process there for good. O_NONBLOCK|O_WRONLY fails with ENXIO while nobody reads, so
+ * this retries until the reader is there or WAIT_BOUND_MS passes, then fails by name.
+ */
+async function releaseFifo(path: string, what = path): Promise<void> {
+  const deadline = Date.now() + WAIT_BOUND_MS
+  for (;;) {
+    try {
+      const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)
+      try { writeSync(fd, 'go\n') } finally { closeSync(fd) }
+      return
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error
+      if (Date.now() >= deadline) {
+        throw new Error(`nobody was reading ${what} within ${WAIT_BOUND_MS}ms, so there was no parked child to release.`)
+      }
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+}
+
+/**
+ * Free anything still parked on the shared FIFOs. Opening O_RDWR never blocks, counts as both a
+ * reader (releasing a child blocked opening for write) and a writer (releasing one blocked reading),
+ * so a test that failed between "parked" and "released" cannot leave a child, or the next test's
+ * handoff, blocked on it.
+ */
+function rescueFifos(): void {
+  for (const path of [READY_FIFO, GO_FIFO]) {
+    try {
+      const fd = openSync(path, fsConstants.O_RDWR | fsConstants.O_NONBLOCK)
+      try { writeSync(fd, 'go\n') } catch { /* buffer full or nobody left: nothing to free */ }
+      closeSync(fd)
+    } catch { /* the FIFO is gone with the harness */ }
+  }
 }
 
 function crontabText(): string {
@@ -491,7 +553,12 @@ test.beforeEach(() => {
   delete process.env.OTI_CRONTAB_LOCK_WAIT_MS
 })
 
+test.afterEach(() => {
+  rescueFifos()
+})
+
 test.after(() => {
+  rescueFifos()
   rmSync(HARNESS, { recursive: true, force: true })
 })
 
@@ -524,7 +591,7 @@ test('[o3d-batch-ret] a crontab write STILL IN FLIGHT keeps the exclusion, and t
   assert.equal(await lockIsFree(), false, 'the crontab lock must still be held while the child writes')
   assert.equal(snapshots.length, 1, 'so B still has not re-read the settings')
 
-  await writeFile(GO_FIFO, 'go\n')
+  await releaseFifo(GO_FIFO)
   const [aResult, bResult] = await Promise.all([a, b])
 
   // THE ASSERTION THE DEFECT FAILS. The last committed state says backups are ON, so a scheduled
@@ -579,7 +646,7 @@ test('[o3d-batch-ret] the crontab child inherits the lock descriptor, so the exc
   const { withCrontabReconcileLock } = await import('@/lib/crontab-reconcile-lock')
   let child: ReturnType<typeof spawn> | null = null
   const outcome = await withCrontabReconcileLock(async (lock) => {
-    child = spawn('bash', ['-c', `head -n 1 '${GO_FIFO}' > /dev/null`], {
+    child = spawn('bash', ['-c', `timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null`], {
       stdio: ['ignore', 'ignore', 'ignore', lock.fd],
     })
     return 'spawned'
@@ -589,7 +656,7 @@ test('[o3d-batch-ret] the crontab child inherits the lock descriptor, so the exc
   assert.equal(await lockIsFree(), false,
     'the lock must still be held by the child that inherited the descriptor')
 
-  await writeFile(GO_FIFO, 'go\n')
+  await releaseFifo(GO_FIFO)
   await awaitExit(child!, 'the child holding the inherited lock descriptor')
   assert.equal(await lockIsFree(), true, 'and it is released once that child exits')
 })
@@ -767,7 +834,7 @@ test('[o3d-batch-ret] a SHELL ENTRYPOINT cannot take the crontab lock while the 
 
 test('[o3d-batch-ret] an APPLICATION reconciliation is refused while a SHELL ENTRYPOINT holds the crontab lock', async () => {
   const holder = spawn('bash', ['-c', shellLockProbe(
-    `  echo held > '${READY_FIFO}'\n  head -n 1 '${GO_FIFO}' > /dev/null`, 30)],
+    `  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo held > '${READY_FIFO}'"\n  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null`, 30)],
   { stdio: ['ignore', 'ignore', 'pipe'] })
   await awaitFifo(READY_FIFO)
   assert.equal(await lockIsFree(), false, 'the shell entrypoint holds the lock')
@@ -784,7 +851,7 @@ test('[o3d-batch-ret] an APPLICATION reconciliation is refused while a SHELL ENT
   assert.equal(result.status === 'post-commit-failed' && result.step, 'scheduler')
   assert.match(result.status === 'post-commit-failed' ? result.error : '', /Another crontab reconciliation is still running/)
 
-  await writeFile(GO_FIFO, 'go\n')
+  await releaseFifo(GO_FIFO)
   await awaitExit(holder, 'the shell entrypoint holding the crontab lock')
 
   // Once the entrypoint is out, the application reconciles normally — the refusal was the
@@ -882,7 +949,7 @@ test('[o3d-batch-ret] a lock file REPLACED mid-wait does not leave the reconcili
   // `touch`es it precisely so the inode survives a re-run), but "nothing does" is what every one of
   // these findings has been about.
   const holder = spawn('bash', ['-c', shellLockProbe(
-    `  echo held > '${READY_FIFO}'\n  head -n 1 '${GO_FIFO}' > /dev/null`, 30)],
+    `  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo held > '${READY_FIFO}'"\n  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null`, 30)],
   { stdio: ['ignore', 'ignore', 'pipe'] })
   await awaitFifo(READY_FIFO)
 
@@ -900,7 +967,7 @@ test('[o3d-batch-ret] a lock file REPLACED mid-wait does not leave the reconcili
   })
 
   await sh(`mv '${LOCK_FILE}' '${LOCK_FILE}.replaced' && touch '${LOCK_FILE}'`)
-  await writeFile(GO_FIFO, 'go\n')
+  await releaseFifo(GO_FIFO)
   await awaitExit(holder, 'the shell entrypoint queued ahead of the replaced lock file')
   await pending
 
@@ -1697,8 +1764,8 @@ prepare_crontab_lock
 echo "PINNED=$(LC_ALL=C stat -L -c '%d:%i' "/proc/self/fd/\${CRONTAB_LOCK_FD}")"
 body() {
   echo "HELD=$(LC_ALL=C stat -L -c '%d:%i' "/proc/self/fd/\${CRONTAB_LOCK_FD}")"
-  echo ready > '${ready}'
-  head -n 1 '${go}' > /dev/null
+  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo ready > '${ready}'"
+  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${go}' > /dev/null
 }
 rc=0
 with_crontab_lock body || rc=$?
@@ -1767,7 +1834,7 @@ echo "RC=\${rc}"
 
     // …and release the shell, then ask the SAME acquisition again. A refusal that would also have
     // happened with nothing holding anything proves nothing about exclusion.
-    await writeFile(go, 'go\n')
+    await releaseFifo(go)
     await awaitExit(shell, `the shell party in ${root}`)
     const after = await withCrontabReconcileLock(async (lock) => {
       appInodeAfterShell = `${fstatSync(lock.fd).dev}:${fstatSync(lock.fd).ino}`
@@ -1782,7 +1849,7 @@ echo "RC=\${rc}"
     if (savedState === undefined) delete process.env.STATE_DIRECTORY
     else process.env.STATE_DIRECTORY = savedState
     if (shell.exitCode === null && shell.signalCode === null) {
-      await writeFile(go, 'go\n').catch(() => {})
+      await releaseFifo(go).catch(() => {})
       await awaitExit(shell, `the shell party in ${root}`).catch(() => {})
     }
     chmodSync(namespaceRoot, 0o755)
@@ -3630,8 +3697,8 @@ fi
 src="$1"
 if [ -f '${WRITE_GATE}' ]; then
   rm -f '${WRITE_GATE}'
-  echo parked > '${READY_FIFO}'
-  head -n 1 '${GO_FIFO}' > /dev/null
+  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo parked > '${READY_FIFO}'"
+  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null
 fi
 if [ "$src" = "-" ]; then cat > '${CRONTAB_FILE}'; else cat "$src" > '${CRONTAB_FILE}'; fi
 `)
@@ -3699,7 +3766,7 @@ async function reconcileInsideTheCutoverWindow(fenceCall: string) {
   delete process.env.OTI_CRONTAB_LOCK_WAIT_MS
   const crontabDuringWindow = crontabText()
 
-  await writeFile(GO_FIFO, 'go\n')
+  await releaseFifo(GO_FIFO)
   const fenceCode = await awaitExit(fence, 'the cutover fence parked mid-write')
 
   const restore = await sh(cutoverProgram('CRON_FENCED=true\nunfence_cron'))
@@ -7767,9 +7834,12 @@ test('[o3d-jjdm] the shipped unit grants the cron spool WITHOUT relaxing NoNewPr
   const e2e = readFileSync(join(REPO_ROOT, 'deploy/systemd/ims-e2e-dev.service'), 'utf8')
   assert.doesNotMatch(e2e, /^SupplementaryGroups=crontab$/m,
     'the e2e unit must not be able to rewrite the host crontab')
-  assert.match(e2e, /o3d-jjdm/,
+  assert.match(e2e, CRON_SPOOL_NOT_GRANTED_MARKER,
     'and the omission must be recorded as deliberate, or someone will copy the stage unit over it')
 })
+
+/** The project's own marker for a unit that deliberately does not grant the cron spool. */
+const CRON_SPOOL_NOT_GRANTED_MARKER = /^#\s*cron-spool:\s*not granted\s*$/m
 
 test('[o3d-jjdm] every unit this repo ships that hardens with NoNewPrivileges has DECIDED about the cron spool', async () => {
   // THE REGRESSION THIS EXISTS FOR. The defect is not a bug in a line of code — it is a unit that
@@ -7804,14 +7874,14 @@ test('[o3d-jjdm] every unit this repo ships that hardens with NoNewPrivileges ha
     const nonRoot = /^User=(?!root$)\S+/m.test(text)
     if (!nonRoot || !/^NoNewPrivileges=(true|yes|1)$/m.test(text)) continue
     const grants = /^SupplementaryGroups=.*\bcrontab\b/m.test(text)
-    const decided = text.includes('o3d-jjdm')
+    const decided = CRON_SPOOL_NOT_GRANTED_MARKER.test(text)
     if (!grants && !decided) offenders.push(name)
   }
   assert.deepEqual(offenders, [],
     'these units run the app as a non-root user under NoNewPrivileges=true, which makes the kernel '
     + 'ignore the setgid bit on /usr/bin/crontab, so the in-app Scheduler cannot read or write the '
     + 'crontab under them. Either grant SupplementaryGroups=crontab (plus ReadWritePaths for the '
-    + 'spool if ProtectSystem is strict), or record the decision not to by naming o3d-jjdm in the '
+    + 'spool if ProtectSystem is strict), or record the decision not to with a `# cron-spool: not granted` comment in the '
     + `unit — do not leave it undecided:\n${offenders.join('\n')}`)
 
   // AND THE RULE IS NOT VACUOUS: it must actually have examined units, and at least one of them
