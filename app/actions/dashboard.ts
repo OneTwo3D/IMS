@@ -660,5 +660,8 @@ export async function getDashboardData(
 
   const safeTopProducts = topProducts.map(projectTopProduct) as TopProduct[]
   const visible = costFiguresVisible ? { kpi, chartData, topProducts: safeTopProducts } : redactDashboardCostFigures({ kpi, chartData, topProducts: safeTopProducts })
-  return { ...visible, recentOrders, incomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode], costFiguresVisible }
+  // Purchase order values are supplier-cost figures too: withheld (0) with the other cost figures, and the page draws no amount for them.
+  if (!costFiguresVisible) visible.kpi = { ...visible.kpi, openPOValue: 0 }
+  const shownIncomingPOs = costFiguresVisible ? incomingPOs : incomingPOs.map((po) => ({ ...po, totalBase: 0 }))
+  return { ...visible, recentOrders, incomingPOs: shownIncomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode], costFiguresVisible }
 }

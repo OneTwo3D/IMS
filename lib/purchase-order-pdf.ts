@@ -162,8 +162,9 @@ export async function renderPurchaseOrderPdf(
   po: PurchaseOrderDocument,
   branding: Branding,
   tpl: TemplateNoteFields | null,
-  opts: { timeZone: string; title?: string },
+  opts: { timeZone: string; title?: string; /** false = the unpriced copy (no unit costs, line totals or totals block); default true. */ showCosts?: boolean },
 ): Promise<Buffer> {
+  const showCosts = opts.showCosts !== false
   const long = { day: 'numeric', month: 'long', year: 'numeric' } as const
   const money = (n: number) => formatMoney(n, po.currencySymbol, po.currencySymbolPosition)
   const { doc } = createPdfDocument({ title: opts.title ?? `Purchase Order — ${po.reference}` })
@@ -194,15 +195,15 @@ export async function renderPurchaseOrderPdf(
   doc.y += 4
 
   const flags = poLayoutFlags(po.lines)
-  const columns: PdfTableColumn[] = poDocumentColumns(po.currencySymbol, flags)
-  drawTable(doc, columns, poDocumentRows(po.lines, { ...flags, formatDate: (d) => formatCalendarDate(d, { day: 'numeric', month: 'short', year: 'numeric' }) }), branding)
+  const columns: PdfTableColumn[] = poDocumentColumns(po.currencySymbol, { ...flags, showCosts })
+  drawTable(doc, columns, poDocumentRows(po.lines, { ...flags, showCosts, formatDate: (d) => formatCalendarDate(d, { day: 'numeric', month: 'short', year: 'numeric' }) }), branding)
 
   // Totals block, right-aligned under the last column.
   doc.y += 6
   const right = 50 + columns.reduce((s, c) => s + c.width, 0)
   const labelW = 230
   const amountW = 90
-  for (const row of poTotalsRows(po.totals, money)) {
+  for (const row of showCosts ? poTotalsRows(po.totals, money) : []) {
     if (doc.y > 760) doc.addPage()
     doc.font(row.strong ? 'Helvetica-Bold' : 'Helvetica').fontSize(row.strong ? 10 : 9).fillColor(row.muted ? '#888888' : '#000000')
     const y = doc.y
@@ -228,10 +229,10 @@ export async function renderPurchaseOrderPdf(
 }
 
 /** Load and draw a real order. Null when the order does not exist. */
-export async function buildPurchaseOrderPdf(id: string): Promise<{ buffer: Buffer; reference: string } | null> {
+export async function buildPurchaseOrderPdf(id: string, opts: { showCosts?: boolean } = {}): Promise<{ buffer: Buffer; reference: string } | null> {
   const po = await loadPurchaseOrderDocument(id)
   if (!po) return null
   const [branding, tpl, timeZone] = await Promise.all([getBranding(), loadPurchaseOrderTemplate(), getDisplayTimeZone()])
-  const buffer = await renderPurchaseOrderPdf(po, branding, tpl, { timeZone })
+  const buffer = await renderPurchaseOrderPdf(po, branding, tpl, { timeZone, showCosts: opts.showCosts })
   return { buffer, reference: po.reference }
 }

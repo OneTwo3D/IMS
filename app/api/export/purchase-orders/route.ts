@@ -36,6 +36,10 @@ export async function GET(req: NextRequest) {
   if (session instanceof NextResponse) return session
   if (!hasPermission(session.user.role, 'purchasing')) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
+  // Supplier prices are cost figures: without inventory.prices (Warehouse, Read-only) the price and discount columns stay in the file
+  // (so a template or an import mapping still lines up) but are blank, and no cost is read.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
+
   if (req.nextUrl.searchParams.get('template')) {
     return csvResponse(buildTemplateCsv(HEADERS, REQUIRED_HEADERS), 'purchase-orders-template.csv')
   }
@@ -49,9 +53,7 @@ export async function GET(req: NextRequest) {
         orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
         select: {
           qty: true,
-          unitCostForeign: true,
-          discountAmount: true,
-          discountStr: true,
+          ...(canSeeCosts ? { unitCostForeign: true, discountAmount: true, discountStr: true } : {}),
           expectedDelivery: true,
           taxRate: { select: { name: true, rate: true } },
           product: { select: { sku: true } },
@@ -71,9 +73,9 @@ export async function GET(req: NextRequest) {
         destinationWarehouseCode: po.destinationWarehouse?.code ?? '',
         sku: l.product.sku,
         qty: Number(l.qty),
-        unitCostForeign: Number(l.unitCostForeign).toFixed(6),
-        lineDiscountForeign: Number(l.discountAmount ?? 0).toFixed(4),
-        lineDiscountStr: l.discountStr ?? '',
+        unitCostForeign: canSeeCosts && 'unitCostForeign' in l ? Number(l.unitCostForeign).toFixed(6) : '',
+        lineDiscountForeign: canSeeCosts && 'discountAmount' in l ? Number(l.discountAmount ?? 0).toFixed(4) : '',
+        lineDiscountStr: canSeeCosts && 'discountStr' in l ? (l.discountStr ?? '') : '',
         taxRateName: l.taxRate?.name ?? '',
         taxRateValue: l.taxRate ? Number(l.taxRate.rate).toFixed(4) : '',
         orderTaxRateName: po.taxRateName ?? '',
@@ -84,7 +86,7 @@ export async function GET(req: NextRequest) {
         supplierRef: po.supplierRef ?? '',
         expectedDelivery: po.expectedDelivery?.toISOString().slice(0, 10),
         lineExpectedDelivery: l.expectedDelivery?.toISOString().slice(0, 10) ?? '',
-        orderDiscountForeign: Number(po.discountAmount ?? 0).toFixed(4),
+        orderDiscountForeign: canSeeCosts ? Number(po.discountAmount ?? 0).toFixed(4) : '',
         notes: po.notes ?? '',
         createdOn: po.createdAt.toISOString().slice(0, 10),
       })

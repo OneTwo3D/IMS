@@ -24,6 +24,8 @@ export async function GET(
   if (!hasPermission(session.user.role, 'manufacturing')) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   const { id } = await params
+  // Overhead cost lines are cost figures: the PDF omits the section for roles without inventory.prices (Warehouse), and nothing is read for it.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
 
   const order = await db.productionOrder.findUnique({
     where: { id },
@@ -63,14 +65,15 @@ export async function GET(
           country: true,
         },
       },
-      manufacturingCostLines: {
+      ...(canSeeCosts ? { manufacturingCostLines: {
         select: { description: true, amountForeign: true, accountCode: true, sortOrder: true },
-        orderBy: { sortOrder: 'asc' },
-      },
+        orderBy: { sortOrder: 'asc' as const },
+      } } : {}),
     },
   })
 
   if (!order) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  const costLines = 'manufacturingCostLines' in order ? order.manufacturingCostLines : []
 
   const tz = await getDisplayTimeZone()
   const branding = await getBranding()
@@ -155,7 +158,7 @@ export async function GET(
   drawTable(doc, columns, rows, branding)
 
   // Manufacturing cost lines (per-run overhead)
-  if (order.manufacturingCostLines.length > 0) {
+  if (costLines.length > 0) {
     doc.y += 12
     doc.font('Helvetica-Bold').fontSize(9).fillColor('#333').text('Manufacturing Costs:', 50, doc.y)
     doc.y += 8
@@ -166,7 +169,7 @@ export async function GET(
       { label: `Amount (${order.currency})`, width: 105, align: 'right' },
     ]
     let costTotal = 0
-    const costRows = order.manufacturingCostLines.map((l, i) => {
+    const costRows = costLines.map((l, i) => {
       const amt = Number(l.amountForeign)
       costTotal += amt
       return [

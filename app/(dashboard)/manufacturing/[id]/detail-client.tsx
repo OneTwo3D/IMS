@@ -310,7 +310,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
       </div>
 
       {/* Manufacturing-cost lines (per-run overhead) */}
-      <ManufacturingCostLinesEditor
+      {!order.costsHidden && <ManufacturingCostLinesEditor
         productionOrderId={order.id}
         reference={order.reference}
         currency={order.currency}
@@ -319,7 +319,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
         initialLines={order.manufacturingCostLines}
         isCompleted={order.status === 'COMPLETED'}
         canEdit={order.status !== 'CANCELLED'}
-      />
+      />}
 
       {/* Components table */}
       <Card className="p-4">

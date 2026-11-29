@@ -575,24 +575,26 @@ export default async function ProductDetailPage({
                         Ref: {s.supplierSku}
                       </div>
                     )}
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono font-medium">
-                        {s.lastUnitCost}{s.currencySymbol}
-                      </span>
-                      {s.baseEquivalent && s.currency !== baseCurrency.code && (
-                        <span className="font-mono text-muted-foreground text-xs">
-                          ({fmtBase(Number(s.baseEquivalent))})
-                          {s.fxRate && (
-                            <span className="ml-1 opacity-60">
-                              @ {s.fxRate}
-                            </span>
-                          )}
+                    {s.lastUnitCost != null && (
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-medium">
+                          {s.lastUnitCost}{s.currencySymbol}
                         </span>
-                      )}
-                      {s.currency === baseCurrency.code && (
-                        <span className="font-mono text-muted-foreground text-xs">{fmtBase(Number(s.baseEquivalent))}</span>
-                      )}
-                    </div>
+                        {s.baseEquivalent && s.currency !== baseCurrency.code && (
+                          <span className="font-mono text-muted-foreground text-xs">
+                            ({fmtBase(Number(s.baseEquivalent))})
+                            {s.fxRate && (
+                              <span className="ml-1 opacity-60">
+                                @ {s.fxRate}
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        {s.currency === baseCurrency.code && (
+                          <span className="font-mono text-muted-foreground text-xs">{fmtBase(Number(s.baseEquivalent))}</span>
+                        )}
+                      </div>
+                    )}
                     {s.fxFetchedAt && s.currency !== baseCurrency.code && (
                       <div className="text-xs text-muted-foreground opacity-60">
                         Rate as of {formatDateTime(s.fxFetchedAt, { dateStyle: 'short' }, tz)}
