@@ -177,6 +177,18 @@ export function sanitizeMintsoftThresholds(input: {
   } satisfies Prisma.InputJsonObject
 }
 
+/**
+ * HOW OLD THE PREVIOUS RUN MAY BE and still count as "the run before" for align-down's persistence evidence (minutes).
+ * Three sync intervals plus the LONGEST gap the cron schedule leaves between two firings: a binding is only due once its frequency has
+ * passed AND the cron has fired, so with a 2-hourly cron and a 15-minute frequency consecutive runs are ~120 minutes apart, which a
+ * fixed 60-minute allowance (the hourly default) would call "too old" on every run, so align-down would re-arm forever and never write off.
+ * Null when the cron schedule is unknown: the caller must NOT fire align-down on evidence whose age it cannot judge.
+ */
+export function alignDownEvidenceWindowMinutes(syncFrequencyMinutes: number, cronMaxGapMs: number | null): number | null {
+  if (cronMaxGapMs == null || !Number.isFinite(cronMaxGapMs) || cronMaxGapMs <= 0) return null
+  return 3 * Math.max(1, syncFrequencyMinutes) + Math.ceil(cronMaxGapMs / 60_000)
+}
+
 export function isMintsoftBindingDue(
   lastStockSyncAt: Date | null,
   syncFrequencyMinutes: number,

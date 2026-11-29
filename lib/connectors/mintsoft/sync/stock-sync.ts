@@ -2,6 +2,7 @@ import { asnHasReceiptEvidence, readAlignUpReceiptEvidenceEnabled } from '@/lib/
 import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type LandedFloorCogsResult } from '@/lib/domain/purchasing/landed-floor-cogs'
 import { alignmentThresholdsKey } from '@/lib/domain/wms/alignment-dry-run'
 import { createHash, randomUUID } from 'crypto'
+import { resolveCronMaxGap } from '@/lib/cron-rate-limit'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -13,6 +14,7 @@ import { recreateTransferCostLayersFromSnapshotSlice } from '@/lib/domain/invent
 import { notify } from '@/lib/notifications'
 import { getWmsConnector } from '@/lib/connectors/wms/registry'
 import {
+  alignDownEvidenceWindowMinutes,
   collectMissingInWmsCandidates,
   consolidateMintsoftStockLines,
   hasMintsoftThresholdBreach,
@@ -172,6 +174,8 @@ type SyncSummary = {
   dryRun?: boolean
   alignmentCorrections?: number
   alignmentPreviews?: number
+  /** PRESENT ONLY WHEN THE RUN RE-ARMED ALIGN-DOWN FOR A SCHEDULE REASON (previous run too old, or the cron schedule unreadable): why. */
+  alignDownRearm?: { reason: string }
   /** PRESENT ONLY WHEN THE PER-RUN ALIGN-DOWN CIRCUIT BREAKER TRIPPED: every align-down of the run was held. */
   alignDownBreaker?: { tripped: true; candidateCount: number; totalValue: number; reason: string; candidateKey: string; limitsKey: string }
 }
@@ -2709,6 +2713,55 @@ async function evaluateAlignDownRunBreaker(input: {
   return { ...verdict, candidateCount, totalValue: totalValue.toNumber(), candidateProductIds, candidateKey, limitsKey }
 }
 
+const STOCK_SYNC_CRON_SLUG = 'mintsoft-stock-sync'
+const STOCK_SYNC_CRON_SCHEDULE_KEY = 'cron_mintsoft_stock_sync_schedule'
+
+/**
+ * The evidence window for align-down's "previous run" (see alignDownEvidenceWindowMinutes), from the stock-sync cron schedule IN FORCE: the saved
+ * Settings > System schedule, else the registry default. Fails closed: an unreadable saved schedule, or a settings read that errors, is `ok: false`.
+ */
+async function resolveAlignDownEvidenceWindow(syncFrequencyMinutes: number): Promise<{ ok: true; minutes: number } | { ok: false; reason: string }> {
+  let saved: string | null
+  try {
+    saved = (await db.setting.findUnique({ where: { key: STOCK_SYNC_CRON_SCHEDULE_KEY }, select: { value: true } }))?.value ?? null
+  } catch {
+    return { ok: false, reason: 'the schedule setting could not be read' }
+  }
+  const gap = resolveCronMaxGap(STOCK_SYNC_CRON_SLUG, saved)
+  if (!gap.ok) return { ok: false, reason: gap.reason }
+  const minutes = alignDownEvidenceWindowMinutes(syncFrequencyMinutes, gap.maxGapMs)
+  return minutes == null ? { ok: false, reason: 'the schedule has no usable interval' } : { ok: true, minutes }
+}
+
+/**
+ * The run whose recorded breaker state the current run compares against: the latest LIVE COMPLETED run that started before this one. A dry run or a
+ * FAILED run in between carries no notification state, so they are skipped; an `alignment-exit` handover is skipped like everywhere else.
+ * Scanned in pages back to BREAKER_STATE_LOOKBACK_DAYS rather than a fixed handful of rows: an unconfirmed binding records one dry run per sync
+ * interval until it is confirmed (a dry run is evidence for a week), so ten rows is only ~2.5 hours at a 15-minute frequency, after which a
+ * still-tripped breaker would look new and page the recipients again. Older state than the lookback is stale and a fresh page is acceptable.
+ */
+const BREAKER_STATE_LOOKBACK_DAYS = 14
+const BREAKER_STATE_PAGE = 100
+async function findBreakerSourceJob(warehouseId: string, currentJobId: string, jobStartedAt: Date) {
+  const floor = new Date(jobStartedAt.getTime() - BREAKER_STATE_LOOKBACK_DAYS * 24 * 60 * 60_000)
+  let before = jobStartedAt
+  for (;;) {
+    const rows = await db.wmsSyncJob.findMany({
+      where: { connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId, id: { not: currentJobId }, startedAt: { lt: before, gte: floor }, status: { in: ['SUCCEEDED', 'PARTIAL'] } },
+      orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+      take: BREAKER_STATE_PAGE,
+      select: { startedAt: true, summary: true, triggeredBy: true },
+    })
+    const found = rows.find((row) => {
+      const summary = row.summary as { dryRun?: boolean; handover?: boolean } | null
+      return summary?.dryRun !== true && !(summary?.handover === true && row.triggeredBy === 'manual:alignment-exit')
+    })
+    if (found) return found
+    if (rows.length < BREAKER_STATE_PAGE) return null
+    before = rows[rows.length - 1]!.startedAt
+  }
+}
+
 async function applyMintsoftAlignDownForProduct(params: AlignDownParams & { breakerHoldReason?: string | null; allowedProductIds?: ReadonlySet<string> | null }): Promise<{
   applied: boolean
   dryRun: boolean
@@ -3179,12 +3232,22 @@ export async function runStockSyncForBinding(
       : []
     const previousJob = previousRows[0] ?? null
     const previousRunCompleted = previousJob != null && (previousJob.status === 'SUCCEEDED' || previousJob.status === 'PARTIAL')
-    // A previous run older than 3 sync intervals plus an hour of cron interval is not "the run before" (a binding left idle, or a cron switched off):
-    // re-arm rather than treat weeks-old evidence as consecutive.
-    const previousRunTooOld = previousJob != null && jobStartedAt.getTime() - previousJob.startedAt.getTime() > (3 * Math.max(1, binding.syncFrequencyMinutes) + 60) * 60_000
-    const previousRunStartedAt = previousRunCompleted && !previousRunTooOld ? previousJob.startedAt : null
+    // A previous run older than 3 sync intervals plus the LONGEST gap of the stock-sync cron schedule is not "the run before" (a binding left idle, or
+    // a cron switched off): re-arm rather than treat weeks-old evidence as consecutive. The gap comes from the schedule actually in force (a 2-hourly
+    // cron makes consecutive runs ~120 minutes apart); when it cannot be read the evidence's age cannot be judged, so align-down does not fire.
+    const evidenceWindow = binding.stockSyncMode === 'ALIGN_TO_WMS' ? await resolveAlignDownEvidenceWindow(binding.syncFrequencyMinutes) : null
+    const evidenceWindowMinutes = evidenceWindow?.ok ? evidenceWindow.minutes : null
+    const previousAgeMs = previousJob != null ? jobStartedAt.getTime() - previousJob.startedAt.getTime() : 0
+    const previousRunTooOld = previousJob != null && evidenceWindowMinutes != null && previousAgeMs > evidenceWindowMinutes * 60_000
+    const previousRunStartedAt = previousRunCompleted && evidenceWindowMinutes != null && !previousRunTooOld ? previousJob.startedAt : null
+    // Surfaced on the job summary so an operator can see WHY a run only re-armed instead of writing off.
+    const alignDownRearm: { reason: string } | null = evidenceWindow && !evidenceWindow.ok
+      ? { reason: `Align-down did not act: the stock-sync cron schedule could not be read (${evidenceWindow.reason}), so the age of the previous run cannot be judged; fix the schedule in Settings > System.` }
+      : previousRunTooOld && previousJob != null && evidenceWindowMinutes != null
+        ? { reason: `Previous run too old: it started ${Math.round(previousAgeMs / 60_000)} minutes ago, beyond the ${evidenceWindowMinutes} minutes this binding allows (3 sync intervals plus the longest gap of the cron schedule); align-down re-armed instead of acting on it.` }
+        : null
     // The breaker's notification state comes from the latest LIVE COMPLETED run (a FAILED run in between, or a dry run, carries no notification state).
-    const breakerSourceJob = previousRows.find((row) => (row.status === 'SUCCEEDED' || row.status === 'PARTIAL') && (row.summary as { dryRun?: boolean } | null)?.dryRun !== true) ?? null
+    const breakerSourceJob = binding.stockSyncMode === 'ALIGN_TO_WMS' ? await findBreakerSourceJob(binding.warehouseId, job.id, jobStartedAt) : null
     const previousBreakerState = (breakerSourceJob?.summary as { alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)?.alignDownBreaker
     const alignDownRunMemo = newAlignDownRunMemo()
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') {
@@ -3487,6 +3550,14 @@ export async function runStockSyncForBinding(
 
     await refreshLease(true)
     let notifiedUsers = await notifyThresholdBreaches(binding, thresholdBreaches)
+    if (evidenceWindow && !evidenceWindow.ok) {
+      // Align-down is held on every run while the schedule is unreadable: the WARNING row says why (the job summary carries the same text).
+      await logActivity({
+        entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_align_down_schedule_unreadable',
+        description: `Mintsoft align-down held for ${binding.warehouse.code}: ${alignDownRearm?.reason ?? 'the stock-sync cron schedule could not be read'}`,
+        metadata: { bindingId: binding.id, jobId: job.id, dryRun: alignmentDryRun }, level: 'WARNING', resolveUser: false,
+      })
+    }
     if (alignDownBreaker?.tripped) {
       await logActivity({
         entityType: 'SYNC',
@@ -3520,6 +3591,7 @@ export async function runStockSyncForBinding(
       dryRun: alignmentDryRun,
       alignmentCorrections: counters.corrected,
       alignmentPreviews: counters.alignmentPreviews,
+      ...(alignDownRearm ? { alignDownRearm } : {}),
       ...(alignDownBreaker?.tripped ? { alignDownBreaker: { tripped: true, candidateCount: alignDownBreaker.candidateCount, totalValue: alignDownBreaker.totalValue, reason: alignDownBreaker.reason, candidateKey: alignDownBreaker.candidateKey, limitsKey: alignDownBreaker.limitsKey } } : {}),
     }
 

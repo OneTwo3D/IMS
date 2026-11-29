@@ -33,6 +33,12 @@ mock.module('@/lib/notifications', { namedExports: { notify: async (n: { userId:
 
 // LOW-3 seam: right after the PLAN of the next align-down for `sku` has read its inputs, a reservation lands (as a concurrent order would), so
 // only the under-lock re-check can see it. The pre-pass and the plan each make one non-transactional call; the under-lock re-check is the tx one.
+// Post-pre-pass seam: after the pre-pass's FIRST non-transactional read for `productId`, the order holding it (unlinked) is removed, so the later plan sees it released.
+const releaseAfterPrePass: { productId: string | null; orderId: string | null; calls: number } = { productId: null, orderId: null, calls: 0 }
+// Lease seam: records the RUNNING job's heartbeatAt at every non-transactional in-flight read, and pushes Date.now forward so the heartbeat interval has passed.
+const heartbeatWatch: { warehouseId: string | null; seen: Array<string | null>; advanceMs: number } = { warehouseId: null, seen: [], advanceMs: 0 }
+const realDateNow = Date.now.bind(Date)
+Date.now = () => realDateNow() + heartbeatWatch.advanceMs
 const reserveAfterPlan: { productId: string | null; warehouseId: string | null; calls: number } = { productId: null, warehouseId: null, calls: 0 }
 // LOW-4 seam: an accounting system is connected, posts inventory adjustments, and has NO inventory account mapped.
 const accountingOverride: { noInventoryAccount: boolean } = { noInventoryAccount: false }
@@ -44,6 +50,15 @@ mock.module('@/lib/connectors/mintsoft/sync/in-flight-dispatch', {
       const result = await realInFlightNs.loadInFlightDispatch(...args)
       const input = args[1]
       const { db } = await import('@/lib/db')
+      if (releaseAfterPrePass.productId === input.productId && args[0] === db) {
+        releaseAfterPrePass.calls += 1
+        if (releaseAfterPrePass.calls === 1) await db.orderAllocation.deleteMany({ where: { orderId: releaseAfterPrePass.orderId! } })
+      }
+      if (heartbeatWatch.warehouseId === input.warehouseId && args[0] === db) {
+        const running = await db.wmsSyncJob.findFirst({ where: { warehouseId: input.warehouseId, status: 'RUNNING' }, select: { summary: true } })
+        heartbeatWatch.seen.push(((running?.summary ?? null) as { heartbeatAt?: string } | null)?.heartbeatAt ?? null)
+        heartbeatWatch.advanceMs += 31_000
+      }
       if (reserveAfterPlan.productId === input.productId && args[0] === db) {
         reserveAfterPlan.calls += 1
         if (reserveAfterPlan.calls === 2) {
@@ -147,6 +162,19 @@ async function withCronOff(fn: () => Promise<void>) {
     if (saved) await db.setting.update({ where: { key: CRON_KEY }, data: { value: saved.value } })
     else await db.setting.deleteMany({ where: { key: CRON_KEY } })
   }
+}
+const SCHEDULE_KEY = 'cron_mintsoft_stock_sync_schedule'
+async function withCronSchedule(value: string, fn: () => Promise<void>) {
+  const { db } = await import('@/lib/db')
+  const saved = await db.setting.findUnique({ where: { key: SCHEDULE_KEY } })
+  await db.setting.upsert({ where: { key: SCHEDULE_KEY }, create: { key: SCHEDULE_KEY, value }, update: { value } })
+  try { await fn() } finally {
+    if (saved) await db.setting.update({ where: { key: SCHEDULE_KEY }, data: { value: saved.value } })
+    else await db.setting.deleteMany({ where: { key: SCHEDULE_KEY } })
+  }
+}
+async function lastJob(t: { db: Awaited<ReturnType<typeof seed>>['db']; warehouse: { id: string } }) {
+  return t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: [{ startedAt: 'desc' }, { id: 'desc' }] })
 }
 async function run(bindingId: string) {
   const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
@@ -487,5 +515,145 @@ test('cleared notice only after a write-off applied; a FAILED run mid-trip does 
     for (const row of t.rows) await t.db.stockLevel.update({ where: { productId_warehouseId: { productId: t.productIds[row.SKU]!, warehouseId: t.warehouse.id } }, data: { quantity: String(row.TotalStockLevel) } })
     await run(t.binding.id)
     assert.equal(count(/circuit breaker cleared/), 0, 'cleared is sent only when a write-off applied')
+  })
+})
+
+// ---- follow-ups: schedule-derived evidence window, breaker-state lookback, edge and handover tests ----
+
+test('the previous-run allowance follows the cron schedule in force: a 2-hourly cron with freq 15 (~120 min between runs) still fires; an hourly one would not', SKIP, async () => {
+  const gapMinutes = 120
+  // 2-hourly: window 3*15 + 120 = 165 > 120, so the second run writes off and the summary carries no re-arm reason
+  const slow = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => withCronSchedule('0 */2 * * *', async () => {
+    await run(slow.binding.id)
+    await ageEverything(slow, gapMinutes)
+    await run(slow.binding.id)
+    for (const row of slow.rows) assert.equal(await qty(slow, row.SKU), row.TotalStockLevel, `${row.SKU} written off on a 2-hourly cron`)
+    assert.equal(((await lastJob(slow)).summary as { alignDownRearm?: unknown }).alignDownRearm, undefined, 'no re-arm reason on the summary')
+  }))
+  // the same gap on the default hourly cron is "too old" (window 105): re-arms, and the job summary says why
+  const fast = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 15 })
+  await withCronOff(async () => {
+    await run(fast.binding.id)
+    await ageEverything(fast, gapMinutes)
+    await run(fast.binding.id)
+    await assertNothingBooked(fast, 'previous run too old on an hourly cron')
+    const summary = (await lastJob(fast)).summary as { alignDownRearm?: { reason: string } }
+    assert.match(summary.alignDownRearm?.reason ?? '', /Previous run too old/)
+    assert.match(summary.alignDownRearm?.reason ?? '', /105 minutes/)
+  })
+})
+
+test('an unreadable cron schedule fails safe: align-down does not fire, the job summary says why, and fixing the schedule releases it', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await withCronSchedule('whenever', async () => {
+      await run(t.binding.id)
+      await run(t.binding.id)
+      await assertNothingBooked(t, 'unreadable schedule')
+      const summary = (await lastJob(t)).summary as { alignDownRearm?: { reason: string } }
+      assert.match(summary.alignDownRearm?.reason ?? '', /cron schedule could not be read/)
+    })
+    await run(t.binding.id) // default schedule again: re-armed by the previous run's sightings, so this one writes off
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once the schedule is readable`)
+  })
+})
+
+test('just outside the allowance: freq 60 at 241 minutes re-arms (240 is the edge), and the reason names it', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 60 })
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await ageEverything(t, 241)
+    await run(t.binding.id)
+    await assertNothingBooked(t, '241 minutes')
+    assert.match(((await lastJob(t)).summary as { alignDownRearm?: { reason: string } }).alignDownRearm?.reason ?? '', /Previous run too old: it started 241 minutes ago, beyond the 240 minutes/)
+  })
+})
+
+test('a manual:deactivate handover (the trigger the deactivate action writes) is a barrier like manual:disable; so is a legacy handover with a null triggeredBy', SKIP, async () => {
+  for (const triggeredBy of ['manual:deactivate', null] as const) {
+    const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+    await withCronOff(async () => {
+      await run(t.binding.id) // arms
+      await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date(), triggeredBy, summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      await run(t.binding.id)
+      await assertNothingBooked(t, `handover (${String(triggeredBy)}) is a barrier`)
+      for (const message of await discrepancyMessages(t)) assert.match(message, /Re-armed/)
+      await run(t.binding.id)
+      for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off by the run after the barrier (${String(triggeredBy)})`)
+    })
+  }
+})
+
+test('breaker state is found beyond a long run of dry runs: a still-tripped breaker does not re-page after 12 dry runs in between', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 })
+  const count = (re: RegExp) => notifications.filter((n) => n.userId === t.userId && re.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // arms
+    await run(t.binding.id) // live trip: notifies once
+    assert.equal(count(/held by the circuit breaker/), 1)
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { alignmentConfirmedAt: null } })
+    for (let i = 0; i < 12; i += 1) await run(t.binding.id) // 12 dry runs, each recorded without notification state
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { alignmentConfirmedAt: new Date() } })
+    await run(t.binding.id) // live again, same candidates and limits
+    assert.equal(count(/held by the circuit breaker/), 1, 'the live trip older than 10 dry runs is still the state compared against')
+  })
+})
+
+test('realistic dry run -> confirm -> apply: a breaker that only ever tripped in DRY runs sends no "cleared" notice when the confirmed run writes off', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 }, { unconfirmed: true })
+  const count = (re: RegExp) => notifications.filter((n) => n.userId === t.userId && re.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // dry: arms
+    await run(t.binding.id) // dry: trips, recorded only
+    assert.equal(((await lastJob(t)).summary as { alignDownBreaker?: { tripped: boolean } }).alignDownBreaker?.tripped, true)
+    // the operator reviews, raises the limit and confirms
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { alignmentConfirmedAt: new Date(), discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER } } })
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off by the first confirmed run`)
+    assert.equal(count(/circuit breaker/), 0, 'no held notice (dry trips never notify) and no cleared notice (nothing live to clear)')
+  })
+})
+
+test('the post-pre-pass eligibility guard: a SKU that becomes eligible only after the breaker pre-pass waits for the next run', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const late = t.rows[3]!
+  const id = `${t.uid}LATE`
+  await t.db.salesOrder.create({
+    data: {
+      id, orderNumber: `IMSTEST-${id}`, status: 'PACKING', currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10,
+      lines: { create: [{ id: `${id}L`, productId: t.productIds[late.SKU], sku: late.SKU, description: late.SKU, qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, cogsBase: 0 }] },
+    },
+  })
+  await t.db.orderAllocation.create({ data: { orderId: id, lineId: `${id}L`, productId: t.productIds[late.SKU], warehouseId: t.warehouse.id, qty: '1' } })
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms
+    // The unlinked-order hold clears right after the pre-pass looked at `late` (its first non-transactional in-flight read).
+    releaseAfterPrePass.productId = t.productIds[late.SKU]!
+    releaseAfterPrePass.orderId = id
+    releaseAfterPrePass.calls = 0
+    try { await run(t.binding.id) } finally { releaseAfterPrePass.productId = null }
+    assert.equal(await qty(t, late.SKU), late.TotalStockLevel + 2, 'not written off: it was not in the set the breaker approved')
+    for (const row of t.rows.filter((r) => r !== late)) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off`)
+    await run(t.binding.id) // the next run counts it and writes it off
+    assert.equal(await qty(t, late.SKU), late.TotalStockLevel, 'written off on the next run')
+  })
+})
+
+test('the pre-pass keeps the run lease alive: a heartbeat lands between SKUs once the heartbeat interval has passed', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms (so the next run's pre-pass has candidates to walk)
+    heartbeatWatch.warehouseId = t.warehouse.id
+    heartbeatWatch.seen = []
+    heartbeatWatch.advanceMs = 0
+    try { await run(t.binding.id) } finally { heartbeatWatch.warehouseId = null; heartbeatWatch.advanceMs = 0 }
+    // Only the first reads count: with one candidate per SKU they are the pre-pass's (the apply phase refreshes the lease on its own).
+    const prePassReads = heartbeatWatch.seen.slice(0, t.rows.length)
+    const distinct = new Set(prePassReads.filter((v): v is string => v != null))
+    assert.ok(distinct.size >= 2, `the RUNNING job's heartbeatAt moved during the pre-pass (saw ${distinct.size} distinct values over ${prePassReads.length} pre-pass reads)`)
   })
 })
