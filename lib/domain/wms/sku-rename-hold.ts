@@ -82,17 +82,21 @@ export function confirmedWarehouseSku(productSku: string | null | undefined, lin
 export type SkuRemapEntry = { sku: string; earlier: string[] }
 export type SkuRemap = Readonly<Record<string, SkuRemapEntry>>
 
-/** The SKU actually sent for each order line (WmsOrderPushLink.sentLineSkus): per line id, the snapshot SKU it carried and the SKU put on the wire. */
-export type SentLineSkus = Readonly<Record<string, { own: string; sent: string }>>
+/**
+ * The SKU actually sent for each order line (WmsOrderPushLink.sentLineSkus): per line id, the snapshot SKU it carried, the SKU put on the wire and, since the
+ * quantity was recorded, the quantity the warehouse order was last SENT for that line (written only with a create or an applied line amendment, so it is what the
+ * warehouse holds; absent on a record written before it existed).
+ */
+export type SentLineSkus = Readonly<Record<string, { own: string; sent: string; qty?: number }>>
 
 /** Read the stored JSON back; anything malformed is dropped entry by entry (a missing record means "fall back to the remap"). */
 export function parseSentLineSkus(value: unknown): SentLineSkus | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-  const out: Record<string, { own: string; sent: string }> = {}
+  const out: Record<string, { own: string; sent: string; qty?: number }> = {}
   for (const [lineId, entry] of Object.entries(value as Record<string, unknown>)) {
     if (!entry || typeof entry !== 'object') continue
-    const { own, sent } = entry as Record<string, unknown>
-    if (typeof own === 'string' && typeof sent === 'string' && sent !== '') out[lineId] = { own, sent }
+    const { own, sent, qty } = entry as Record<string, unknown>
+    if (typeof own === 'string' && typeof sent === 'string' && sent !== '') out[lineId] = { own, sent, ...(typeof qty === 'number' && Number.isFinite(qty) && qty >= 0 ? { qty } : {}) }
   }
   return Object.keys(out).length > 0 ? out : undefined
 }

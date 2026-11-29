@@ -1207,6 +1207,9 @@ test('update: an applied amendment (header POST carries WarehouseId) stamps push
   const refused = makePort({ updatable: [link] })
   await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ updated: false, status: 'NOT_NEW' }) }), 'mintsoft', refused.port, { now: NOW })
   assert.equal('pushWarehouseId' in refused.updates[0].data, false, 'a refused amendment moved nothing')
+  assert.equal('sentLineSkus' in refused.updates[0].data, false, 'a refused amendment leaves the record of what the warehouse was sent (and its quantities) untouched, though pushedAt is bumped')
+  const sentRecord = applied.updates[0].data.sentLineSkus as Record<string, { qty?: number }>
+  assert.ok(Object.values(sentRecord).every((entry) => typeof entry.qty === 'number'), 'an applied amendment records the quantity it sent per line')
 })
 
 test('update: a past-NEW order is not amended but pushedAt is bumped (no futile retries)', async () => {

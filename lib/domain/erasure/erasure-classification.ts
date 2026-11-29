@@ -190,7 +190,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   WmsDespatchApplication: {
     // One row per applied warehouse despatch: an idempotency key built from IDs and the shipment ids shipped. No person is named. Deleted with its link (cascade).
     erased: [],
-    notPersonal: ['linkId', 'idempotencyKey', 'shipmentIds'],
+    notPersonal: ['linkId', 'idempotencyKey', 'shipmentIds', 'externalOrderId'],
     retained: {},
   },
   WmsOperatorTask: {
