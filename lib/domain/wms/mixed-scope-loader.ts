@@ -7,7 +7,7 @@ import { isMirroredFeeLine } from '@/lib/domain/wms/mirrored-fee-line'
 import { readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
 import { computeMixedScope, type MixedScope, type ScopeLineInput } from '@/lib/domain/wms/mixed-scope'
 
-type ScopeReadClient = Pick<typeof db, 'salesOrder' | 'orderAllocation' | 'shipment' | 'salesOrderRefundLine' | 'wmsOrderPushLink' | 'wmsOrderPushScopeLine' | 'wmsDespatchApplication' | 'salesOrderLine'>
+type ScopeReadClient = Pick<typeof db, 'salesOrder' | 'orderAllocation' | 'shipment' | 'salesOrderRefundLine' | 'wmsOrderPushLink' | 'wmsOrderPushScopeLine' | 'wmsDespatchApplication' | 'salesOrderLine' | 'wmsOrderPushItem'>
 
 /** A stored money figure (major units, any numeric form) as whole minor units of the order currency, half-up. Unreadable reads as 0. */
 function minor(value: unknown, minorUnits: number): number {

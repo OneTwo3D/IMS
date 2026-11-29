@@ -109,7 +109,7 @@ test('create: a line shipped in full is left out, refunds add to the shipped uni
   assert.throws(() => d.sweep.buildPushInput(all, '301'), /already shipped outside the warehouse/)
 })
 
-test('amend: shipments of the CURRENT warehouse order\'s despatch and those after the last send are not subtracted; a hand shipment before it is', { skip }, async (t) => {
+test('amend: the CURRENT warehouse order\'s despatch is not subtracted; hand shipments are, before or after the last send (a refused amendment moves pushedAt)', { skip }, async (t) => {
   const d = await deps()
   const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
   t.after(() => cleanup(d, s))
@@ -117,13 +117,13 @@ test('amend: shipments of the CURRENT warehouse order\'s despatch and those afte
   await shipLine(d, s, s.line1, s.productId, 2, at(1)) // by hand before the send
   const driven = await shipLine(d, s, s.line1, s.productId, 1, at(5)) // the warehouse's own despatch
   await d.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion: 0, idempotencyKey: `${linkId}:shipment:${driven.id}`, shipmentIds: [driven.id], externalOrderId: 'wo-2' } })
-  await shipLine(d, s, s.line1, s.productId, 1, at(20)) // after the last send
+  await shipLine(d, s, s.line1, s.productId, 1, at(20)) // by hand after the last send: counted (no time bound for a whole-order link)
   const earlier = await shipLine(d, s, s.line2, s.product2Id, 1, at(2)) // an EARLIER warehouse order's despatch still counts as shipped
   await d.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion: 0, idempotencyKey: `${linkId}:shipment:${earlier.id}`, shipmentIds: [earlier.id], externalOrderId: 'wo-1' } })
   const order = await orderFor(d, s, true)
-  assert.deepEqual(d.sweep.buildPushInput(order, '301').lines.map((l) => [l.sku, l.quantity]), [[`P-${s.tag}`, 3], [`Q-${s.tag}`, 1]])
+  assert.deepEqual(d.sweep.buildPushInput(order, '301').lines.map((l) => [l.sku, l.quantity]), [[`P-${s.tag}`, 2], [`Q-${s.tag}`, 1]])
   assert.deepEqual(d.sweep.sentLineSkusOf(order), {
-    [s.line1]: { own: `P-${s.tag}`, sent: `P-${s.tag}`, qty: 3 },
+    [s.line1]: { own: `P-${s.tag}`, sent: `P-${s.tag}`, qty: 2 },
     [s.line2]: { own: `Q-${s.tag}`, sent: `Q-${s.tag}`, qty: 1 },
   })
 })
@@ -173,6 +173,24 @@ test('unreadable shipped units fail closed: a shipment line whose good the line 
   await shipLine(d, s, s.line1, s.product2Id, 1, at(1)) // a Gadget on the Widget line
   const order = await orderFor(d, s, false)
   assert.throws(() => d.sweep.buildPushInput(order, '301'), /could not be counted/)
-  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line1, productId: s.productId, warehouseId: s.otherId, qty: 5 } })
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line1, productId: s.productId, warehouseId: s.warehouseId, qty: 4 } })
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line1, productId: s.productId, warehouseId: s.otherId, qty: 1 } })
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line2, productId: s.product2Id, warehouseId: s.warehouseId, qty: 2 } })
   await assert.rejects(() => d.loader.loadMixedScopeForOrder(d.db, s.orderId, s.warehouseId), /could not be counted/)
+})
+
+test('split warehouse: a retried partly applied despatch (the warehouse\'s own shipment, no record yet, pushedAt bumped since) is not subtracted as a hand shipment; a hand shipment before the warehouse order was read back is', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line1, productId: s.productId, warehouseId: s.warehouseId, qty: 3 } })
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line1, productId: s.productId, warehouseId: s.otherId, qty: 2 } })
+  await d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: s.line2, productId: s.product2Id, warehouseId: s.warehouseId, qty: 2 } })
+  const linkId = await makeLink(d, s, { externalOrderId: 'wo-1', scopeMode: 'MIXED', scopeVersion: 1, pushWarehouseId: s.warehouseId, pushedAt: at(50) })
+  await d.db.wmsOrderPushItem.create({ data: { linkId, externalOrderId: 'wo-1', externalItemId: 'i1', sku: `P-${s.tag}`, quantity: 3, createdAt: at(5) } })
+  await shipLine(d, s, s.line1, s.productId, 1, at(2)) // by hand, before the warehouse order was read back
+  await shipLine(d, s, s.line1, s.productId, 2, at(10)) // the warehouse's own despatch, applied but its record not written
+  const scope = await d.loader.loadMixedScopeForOrder(d.db, s.orderId, s.warehouseId)
+  assert.equal(scope?.mode, 'MIXED')
+  assert.deepEqual(scope?.mode === 'MIXED' && scope.lines.map((l) => [l.lineId === s.line1 ? 'l1' : 'l2', l.quantity]), [['l1', 2], ['l2', 2]])
 })

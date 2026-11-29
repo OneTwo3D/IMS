@@ -165,7 +165,7 @@ export type ComputeMixedScopeInput = {
    * Units of each line already shipped OUTSIDE the warehouse before this part is built, per IMS warehouse (see pre-shipped.ts). The part sends what is allocated to its
    * warehouse LESS what was shipped from that warehouse, so the warehouse is never asked to ship a unit that has already gone. Absent = none.
    */
-  preShipped?: Array<{ lineId: string; warehouseId: string; units: number }>
+  preShipped?: Array<{ lineId: string; warehouseId: string; units: number; unreadable?: string }>
   money: ScopeOrderMoney
   /**
    * Q2 FROZEN: whether the part carries the shipping, as decided when the part was FIRST sent (null/absent: decide now from the shipments). A later ship by
@@ -221,18 +221,24 @@ export function computeMixedScope(input: ComputeMixedScopeInput): MixedScope {
   // Units per line per part. Parts: the WMS warehouse (index 0) then the other warehouses in id order.
   const parts = [wmsWarehouseId, ...[...otherWarehouses].sort()]
   // Units of a line the WMS part would send but that already shipped from its warehouse by hand: not sent again.
-  const shippedFromWms = (lineId: string): number => (input.preShipped ?? []).filter((entry) => entry.lineId === lineId && entry.warehouseId === wmsWarehouseId).reduce((sum, entry) => sum + toNumber(entry.units), 0)
+  // `warehouseId` '*' entries sum every warehouse: they apply to a line IMS holds no stock for (no other part owns it). An entry that could not be counted throws: the caller fails closed.
+  const shippedFor = (lineId: string, warehouseId: string): number => (input.preShipped ?? []).filter((entry) => entry.lineId === lineId && entry.warehouseId === warehouseId).reduce((sum, entry) => {
+    if (entry.unreadable) throw new Error(entry.unreadable)
+    return sum + toNumber(entry.units)
+  }, 0)
+  const shippedFromWms = (lineId: string): number => shippedFor(lineId, wmsWarehouseId)
   let shippedAwayFromWms = false
   const unitsFor = (line: ScopeLineInput): number[] => {
     const info = perLine.get(line.lineId)
-    const shipped = shippedFromWms(line.lineId)
     if (!info) {
+      const shippedAny = shippedFor(line.lineId, '*')
       // A line IMS holds no stock for (or fully refunded): the WMS part sends what the full push would (net of refunds) and no other part owns it.
       const demand = Math.max(0, line.orderedQty - line.refundedQty)
-      const left = Math.max(0, demand - shipped)
-      if (shipped > EPS && demand > EPS && left <= EPS) shippedAwayFromWms = true
+      const left = Math.max(0, demand - shippedAny)
+      if (shippedAny > EPS && demand > EPS && left <= EPS) shippedAwayFromWms = true
       return parts.map((_, index) => (index === 0 ? left : 0))
     }
+    const shipped = shippedFromWms(line.lineId)
     return parts.map((warehouseId, index) => {
       const units = Math.min(info.byWarehouse.get(warehouseId) ?? 0, info.demand)
       if (index !== 0) return units

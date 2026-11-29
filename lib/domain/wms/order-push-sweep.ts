@@ -28,7 +28,7 @@ import { withOrderPushSweepLockOrSkip } from './dispatch-sweep-lock'
 import { removalNoteKey, REMOVAL_NOTE_KEY_PREFIX, parseRemovalNote, serializeRemovalNote, type WmsRemovalNoteObligation, type RemovalNoteItem } from './removal-note-obligation'
 import { scrubWmsError } from './error-scrub'
 import { isSkuRenameRemapEnabled } from '@/lib/domain/wms/sku-rename-remap-flag'
-import { ALL_SHIPPED_REASON, preShippedByLine, requirePreShippedByLine, withPreShipped, type PreShippedRead } from '@/lib/domain/wms/pre-shipped'
+import { ALL_SHIPPED_REASON, AllShippedError, PreShippedUnreadableError, preShippedByLine, requirePreShippedByLine, withPreShipped, type PreShippedRead } from '@/lib/domain/wms/pre-shipped'
 import { lineSkuMissingAtWarehouse, normaliseSkuForHold, sentSkuForLine, SKU_RENAME_HOLD_REASON_PREFIX, skuRenameHoldReason, withSkuRenameHolds, parseSentLineSkus, type SentLineSkus, type SkuRemap, type SkuRenameHold } from '@/lib/domain/wms/sku-rename-hold'
 import { amendmentSeverity, classifyAmendmentLineChange, recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type AmendmentLineChange, type RefusedActionInput } from '@/lib/domain/refused-actions'
 import { raiseRefundRemainderTasks } from './refund-remainder'
@@ -664,6 +664,8 @@ export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, 
     // Units already shipped outside the warehouse before this build are not sent again (see pre-shipped.ts); a line left with nothing is dropped like a refunded one.
     const shipped = (line.id && shippedByLine?.get(line.id)) || 0
     const quantity = Math.max(0, orderedQty - refunded - shipped)
+    // A quantity that is not whole is never put on the wire (a fractional kit count, a fractional order line).
+    if (quantity > 0 && Math.abs(quantity - Math.round(quantity)) > 1e-6) throw new Error(`Not sent: line ${line.sku} would go to the WMS with a quantity of ${quantity}, which is not a whole number; a person has to correct the order or its shipments.`)
     if (quantity <= 0) {
       if (shipped > 0 && orderedQty - refunded > 0) droppedAsShipped = true
       continue
@@ -692,7 +694,7 @@ export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, 
     throw new Error(NO_GOODS_TO_PUSH_REASON)
   }
   // Nothing left to send because what was not refunded has all shipped already: never create (or amend to) an empty warehouse order.
-  if (pushLines.length === 0 && droppedAsShipped) throw new Error(ALL_SHIPPED_REASON)
+  if (pushLines.length === 0 && droppedAsShipped) throw new AllShippedError(ALL_SHIPPED_REASON)
   return pushLines
 }
 
@@ -799,7 +801,21 @@ export function applyLinkCourierForm(
 export const ERASED_ORDER_PUSH_REASON =
   'This order\'s personal data has been erased, so it is not sent to the warehouse. Nothing was sent.'
 
-export function buildPushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope): WmsOrderPushInput {
+/** The lines a warehouse order already holds, rebuilt from the link's record (`sentSkuByLine` with a quantity per line) at the order's current unit prices: what a header-only amendment sends when the current line set cannot be built. Null when the record cannot give every line. */
+export function recordedPushLines(order: OrderForPush): WmsOrderPushLine[] | null {
+  const recorded = order.sentSkuByLine
+  if (!recorded || Object.keys(recorded).length === 0) return null
+  const out: WmsOrderPushLine[] = []
+  for (const [lineId, entry] of Object.entries(recorded)) {
+    const line = order.lines.find((candidate) => candidate.id === lineId)
+    if (!line || typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || entry.qty <= 0) return null
+    const orderedQty = num(line.qty) || 1
+    out.push({ sku: entry.sent, quantity: entry.qty, unitPriceExVat: num(line.totalForeign) / orderedQty, unitPriceVat: num(line.taxForeign) / orderedQty, description: line.description || null })
+  }
+  return out
+}
+
+export function buildPushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope, opts?: { recordedLines?: boolean }): WmsOrderPushInput {
   if (order.erasedAt) throw new Error(ERASED_ORDER_PUSH_REASON)
   const recipient = resolvePushRecipient(order)
   // Refuse BEFORE anything is claimed or sent: an empty street is not a destination (builds on local data only).
@@ -829,7 +845,9 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
     discountExVat: num(order.discountAmount),
     discountVat: 0,
     // A MIXED part is already net of what was shipped from the warehouse it serves (the scope read does it), so the whole-order build is not netted again (and cannot refuse for it).
-    lines: buildLines(order.lines, refundedQtyByLine(order), order.skuRenameHolds, order.skuRemap, order.sentSkuByLine, scope?.mode === 'MIXED' ? undefined : requirePreShippedByLine(order.preShipped)),
+    lines: opts?.recordedLines
+      ? (recordedPushLines(order) ?? (() => { throw new Error('The warehouse order\'s lines are not recorded, so a change that leaves them as they are cannot be built') })())
+      : buildLines(order.lines, refundedQtyByLine(order), order.skuRenameHolds, order.skuRemap, order.sentSkuByLine, scope?.mode === 'MIXED' ? undefined : requirePreShippedByLine(order.preShipped)),
   }
   if (scope?.mode !== 'MIXED') return input
   const minorFactor = 10 ** currencyMinorUnits(order.currency)
@@ -838,7 +856,10 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
     totalVat: scope.vatMinor / minorFactor,
     shippingExVat: scope.shippingMinor / minorFactor,
     discountExVat: scope.discountMinor / minorFactor,
-    lines: scope.lines.map((line) => ({
+    lines: scope.lines.map((line) => {
+      if (Math.abs(line.quantity - Math.round(line.quantity)) > 1e-6) throw new Error(`Not sent: line ${line.sku} would go to the WMS with a quantity of ${line.quantity}, which is not a whole number; a person has to correct the order's allocation or its shipments.`)
+      return line
+    }).map((line) => ({
       // The same per-line SKU as the whole-order build (the scope line names its order line).
       sku: sentSkuForLine({ id: line.lineId, sku: line.sku, productId: order.lines.find((l) => l.id === line.lineId)?.productId }, order.skuRemap, order.sentSkuByLine),
       quantity: line.quantity,
@@ -1660,7 +1681,9 @@ export async function runWmsOrderPushSweepCore(
         permanence: 'RETRYABLE',
         severity,
         intent: { orderNumber: link.order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
-        detail: `IMS could not build this order's change for the warehouse, so nothing was sent and the warehouse order may be out of date: ${scrubWmsError(error, 'unknown reason')}`,
+        detail: error instanceof AllShippedError
+          ? `Every unit of this order has already shipped outside the warehouse, but the warehouse order still holds units: cancel the warehouse order in the warehouse system (IMS does not cancel it) so nothing ships twice. Changes to the order's address and service still reach the warehouse order.`
+          : `IMS could not build this order's change for the warehouse, so nothing was sent for its lines and the warehouse order may be out of date: ${scrubWmsError(error, 'unknown reason')}`,
         now: now(),
       })
     } catch (recordError) {
@@ -3865,8 +3888,20 @@ export async function runWmsOrderPushSweepCore(
         amendService = amendOrder.shippingService
         amendedOrder = amendOrder
         let input: WmsOrderPushInput
+        let lineGateError: unknown = null
         try {
-          input = applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, scope), link)
+          try {
+            input = applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, scope), link)
+          } catch (lineSetError) {
+            // Only the LINE SET is gated when everything has shipped or the shipped units cannot be counted: a header change (address, service, notes) still reaches
+            // the warehouse on the lines it already holds (the link's record). The standing row stays (it is raised again after the amendment is applied).
+            if (!(lineSetError instanceof AllShippedError || lineSetError instanceof PreShippedUnreadableError) || (scope && scope.mode !== 'FULL')) throw lineSetError
+            const held = applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, undefined, { recordedLines: true }), link)
+            await recordUnbuildableAmendment(link, amendOrder, lineSetError)
+            lineGateError = lineSetError
+            headerOnly = true
+            input = held
+          }
         } catch (buildError) {
           // THE CHANGE CANNOT EVEN BE BUILT (a store-credit review, a removed street, a line with no SKU): nothing is sent and the link stays due, so it
           // is retried every sweep. That used to leave only a lastError on a SYNCED link, which no one looks at while the warehouse works from stale
@@ -3876,7 +3911,7 @@ export async function runWmsOrderPushSweepCore(
           throw buildError
         }
         // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
-        await closeUnbuildableAmendment(link.order.id)
+        if (!lineGateError) await closeUnbuildableAmendment(link.order.id)
         input = await resolveConnectorPushInput(connector, input)
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
@@ -3974,7 +4009,11 @@ export async function runWmsOrderPushSweepCore(
         // A REFUSED AMENDMENT IS RECORDED BEFORE THE LINK ADVANCES (o3d-zvec.8 / zvec.10): pushedAt is bumped below so IMS does not hammer the warehouse, but
         // that used to erase the fact that a change was outstanding. The refusal is now a durable row with the full intent and the warehouse status, so it
         // is visible on Sync > Exceptions and ages into an alert. If it cannot be written this throws and the link stays due. NO warehouse comment is written.
-        if (update.updated) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
+        if (update.updated) {
+          await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
+          // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
+          if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
+        }
         else await recordRefusedAmendment(link, input, update.status)
         // Bump pushedAt either way so we don't re-attempt until the next change;
         // a non-NEW WMS order can no longer be amended (inbound webhooks aside).

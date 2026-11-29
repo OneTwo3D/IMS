@@ -4,3 +4,4 @@
 - Fail closed: if the shipped units cannot be counted (a read that fails, a quantity that is not a number, shipped goods the line is not made of) nothing is sent for that order.
 - Split-warehouse orders: the part is net of the units shipped by hand from the warehouse it serves; a part left empty by shipped units is shown as needing a person.
 - Help docs (Sales) and the Mintsoft operations notes describe the rule and its limits.
+- Review round 1: a kit counts only exact whole kits (uneven, partial or fractional components are unreadable and nothing is sent for the lines), a quantity that is not whole is never sent, a whole-order link has no time bound on hand shipments, a split link excludes its own warehouse's shipments since the warehouse order was read back, an amend with everything shipped raises a HIGH "cancel the warehouse order" row while header changes still go through, and a pre-deploy query is documented.

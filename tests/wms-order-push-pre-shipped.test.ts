@@ -20,7 +20,7 @@ import { recordingTaskPort } from './helpers/operator-task-port.ts'
  */
 const NOW = () => new Date('2026-11-29T10:00:00.000Z')
 const BINDINGS = [{ warehouseId: 'wh-1', externalWarehouseId: '301' }]
-const shipped = (...units: Array<[string, number]>): PreShippedRead => ({ ok: true, units: units.map(([lineId, n]) => ({ lineId, warehouseId: 'wh-1', units: n })) })
+const shipped = (...units: Array<[string, number]>): PreShippedRead => ({ ok: true, units: units.flatMap(([lineId, n]) => [{ lineId, warehouseId: 'wh-1', units: n }, { lineId, warehouseId: '*', units: n }]) })
 
 function candidate(overrides: Partial<WmsPushCandidate> = {}): WmsPushCandidate {
   return {
@@ -124,7 +124,7 @@ function fakeClient(opts: { shipments: Row[]; link?: Row | null; applications?: 
   } as never
 }
 const ship = (id: string, qty: number, over: Row = {}) => ({ id, orderId: 'so-1', warehouseId: 'wh-1', shippedAt: new Date('2026-11-01T10:00:00Z'), lines: [{ lineId: 'l1', productId: 'pA', qty }], ...over })
-const unitsOf = async (client: never) => { const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!; return read.ok ? [...preShippedByLine(read)] : read }
+const unitsOf = async (client: never) => { const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!; return read.ok && !read.units.some((u) => u.unreadable && u.warehouseId === '*') ? [...preShippedByLine(read)] : { ok: false, reason: read.ok ? read.units.find((u) => u.unreadable && u.warehouseId === '*')!.unreadable : read.reason } }
 
 test('reader: shipped units are summed per line; no shipment, or none with goods, reads as none', async () => {
   assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2), ship('s2', 1)] })), [['l1', 3]])
@@ -138,21 +138,42 @@ test('reader: the warehouse\'s own despatch of the CURRENT warehouse order is no
   assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2), ship('s2', 3), ship('s3', 1)], link, applications: apps })), [['l1', 3]])
 })
 
-test('reader: on an amendment a shipment after the last send is not subtracted; one with no shipped time is', async () => {
-  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', pushedAt: new Date('2026-11-10T00:00:00Z') }
-  const read = await unitsOf(fakeClient({ shipments: [ship('s1', 2), ship('late', 4, { shippedAt: new Date('2026-11-11T00:00:00Z') }), ship('undated', 1, { shippedAt: null })], link }))
-  assert.deepEqual(read, [['l1', 3]])
-  // A create (no warehouse order yet) has no such bound.
-  const create = { id: 'k1', orderId: 'so-1', externalOrderId: null, pushedAt: new Date('2026-11-10T00:00:00Z') }
-  assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2), ship('late', 4, { shippedAt: new Date('2026-11-11T00:00:00Z') })], link: create })), [['l1', 6]])
+test('reader (whole-order link): no time bound at all: a hand shipment after the last send (pushedAt is bumped by refused amendments too) is subtracted; the current warehouse order\'s despatch is not', async () => {
+  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', pushedAt: new Date('2026-11-10T00:00:00Z'), scopeMode: 'FULL', pushWarehouseId: 'wh-1', createdAt: new Date('2026-11-01T00:00:00Z') }
+  const apps = [{ linkId: 'k1', externalOrderId: 'wo-1', shipmentIds: ['driven'] }]
+  const read = await unitsOf(fakeClient({ shipments: [ship('s1', 2), ship('late', 4, { shippedAt: new Date('2026-11-11T00:00:00Z') }), ship('undated', 1, { shippedAt: null }), ship('driven', 9)], link, applications: apps }))
+  assert.deepEqual(read, [['l1', 7]])
 })
 
-test('reader: a kit counts the whole units its shipped components make up; a shipped good the recipe does not name is unreadable', async () => {
-  const kit = { id: 'l1', productId: 'kit', fulfillmentRequirements: { version: 1, productId: 'kit', requirements: [{ productId: 'c1', factor: '1' }, { productId: 'c2', factor: '2' }] } }
-  const comp = (id: string, rows: Array<[string, number]>) => ({ id, orderId: 'so-1', warehouseId: 'wh-1', shippedAt: new Date('2026-11-01T00:00:00Z'), lines: rows.map(([productId, qty]) => ({ lineId: 'l1', productId, qty })) })
-  assert.deepEqual(await unitsOf(fakeClient({ shipments: [comp('s1', [['c1', 3], ['c2', 4]])], lines: [kit] })), [['l1', 2]])
-  const stray = await unitsOf(fakeClient({ shipments: [comp('s1', [['zzz', 1]])], lines: [kit] }))
-  assert.equal((stray as { ok?: boolean }).ok, false)
+test('reader (split link): the link\'s own warehouse shipments shipped after the current warehouse order was read back are the warehouse\'s own (a retried partial apply), whatever pushedAt says; earlier ones and other warehouses\' still count', async () => {
+  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', pushedAt: new Date('2026-11-20T00:00:00Z'), scopeMode: 'MIXED', pushWarehouseId: 'wh-1', createdAt: new Date('2026-11-01T00:00:00Z') }
+  const client = {
+    ...(fakeClient({ shipments: [ship('hand', 2, { shippedAt: new Date('2026-11-03T00:00:00Z') }), ship('own', 3, { shippedAt: new Date('2026-11-12T00:00:00Z') }), ship('other', 1, { warehouseId: 'wh-2', shippedAt: new Date('2026-11-13T00:00:00Z') })], link }) as object),
+    wmsOrderPushItem: { aggregate: async () => ({ _min: { createdAt: new Date('2026-11-05T00:00:00Z') } }) },
+  } as never
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  assert.deepEqual(read.ok && read.units.filter((u) => u.warehouseId !== '*').map((u) => [u.warehouseId, u.units]).sort(), [['wh-1', 2], ['wh-2', 1]])
+})
+
+const kitLine = { id: 'l1', productId: 'kit', fulfillmentRequirements: { version: 1, productId: 'kit', requirements: [{ productId: 'c1', factor: '1' }, { productId: 'c2', factor: '2' }] } }
+const comp = (id: string, rows: Array<[string, number]>, warehouseId = 'wh-1') => ({ id, orderId: 'so-1', warehouseId, shippedAt: new Date('2026-11-01T00:00:00Z'), lines: rows.map(([productId, qty]) => ({ lineId: 'l1', productId, qty })) })
+
+test('reader (kit): components that make up exactly whole kits count those kits, summed across shipments and across warehouses (a split kit is counted whole)', async () => {
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [comp('s1', [['c1', 3], ['c2', 6]])], lines: [kitLine] })), [['l1', 3]])
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [comp('s1', [['c1', 2]]), comp('s2', [['c2', 4]], 'wh-2')], lines: [kitLine] })), [['l1', 2]], 'c1 from one warehouse, c2 from another: 2 whole kits')
+})
+
+test('reader (kit): fail closed on an uneven kit (3 of c1 but 4 of c2 needs 6: components may ship twice), a fractional count, and a good the recipe does not name', async () => {
+  for (const rows of [[['c1', 3], ['c2', 4]], [['c1', 3.5], ['c2', 7]], [['c1', 1]], [['zzz', 1]]] as Array<Array<[string, number]>>) {
+    const read = await unitsOf(fakeClient({ shipments: [comp('s1', rows)], lines: [kitLine] }))
+    assert.equal((read as { ok?: boolean }).ok, false, JSON.stringify(rows))
+    assert.match((read as { reason: string }).reason, /already shipped could not be counted/)
+  }
+})
+
+test('reader (plain line): a fractional shipped quantity is unreadable too (never a fraction on the wire)', async () => {
+  assert.equal(((await unitsOf(fakeClient({ shipments: [ship('s1', 1.5)] }))) as { ok?: boolean }).ok, false)
 })
 
 test('reader: fails closed on a read that errors or a quantity that is not a number: every order of the batch is unreadable', async () => {
@@ -267,5 +288,53 @@ test('amend: a line fully shipped by hand is left out of the amendment; an order
   const original = console.error
   console.error = () => {}
   try { await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { called += 1; return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', second.port, { now: NOW }) } finally { console.error = original }
+  assert.equal(called, 0)
+})
+
+test('payload: a quantity that is not whole is refused before it goes on the wire, fractional order lines included', () => {
+  assert.throws(() => buildPushInput(candidate({ lines: [{ id: 'l1', sku: 'A', qty: 2.5, taxForeign: 1, totalForeign: 5, description: 'W' }] }) as never, '301'), /not a whole number/)
+})
+
+test('split warehouse: a line with no stock tracked subtracts what shipped from ANY warehouse; a part with an unreadable entry throws', () => {
+  const lines = [{ lineId: 'l1', sku: 'A', description: 'W', orderedQty: 5, refundedQty: 0, netMinor: 5000, vatMinor: 0, requirements: [], isFee: false }, { lineId: 'l2', sku: 'B', description: 'G', orderedQty: 1, refundedQty: 0, netMinor: 1000, vatMinor: 0, requirements: [{ productId: 'pB', perUnit: '1' }], isFee: false }]
+  const base = { lines, allocations: [{ lineId: 'l2', productId: 'pB', warehouseId: 'wh-1', qty: 1 }, { lineId: 'l2', productId: 'pB', warehouseId: 'wh-2', qty: 0.5 }], shipments: [], money: { discountMinor: 0, shippingMinor: 0, totalVatMinor: 0 }, minorFactor: 100, wmsWarehouseId: 'wh-1' }
+  const scope = computeMixedScope({ ...base, preShipped: [{ lineId: 'l1', warehouseId: 'wh-2', units: 2 }, { lineId: 'l1', warehouseId: '*', units: 2 }] } as never)
+  assert.equal(scope.mode === 'MIXED' && scope.lines.find((l) => l.lineId === 'l1')!.quantity, 3)
+  assert.throws(() => computeMixedScope({ ...base, preShipped: [{ lineId: 'l2', warehouseId: 'wh-1', units: 1, unreadable: 'Not sent: x' }] } as never), /Not sent: x/)
+})
+
+test('amend: all shipped raises a HIGH row telling a person to cancel the warehouse order, and the header changes still reach the warehouse on the lines it holds', async () => {
+  const sent: WmsOrderPushInput[] = []
+  const link: WmsPushUpdateLink = {
+    id: 'link-1', externalOrderId: 'wms-1',
+    order: { ...candidate({ preShipped: shipped(['l1', 5], ['l2', 2]) }), shipFromWarehouseId: 'wh-1', sentSkuByLine: { l1: { own: 'A', sent: 'A', qty: 3 }, l2: { own: 'B', sent: 'B', qty: 2 } } } as never,
+  }
+  const { port, refusals, updates } = makePort({ updatable: [link] })
+  const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id, i) => { sent.push(i); return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', port, { now: NOW })
+  assert.equal(r.updated, 1)
+  assert.deepEqual(sent[0]!.lines.map((l) => [l.sku, l.quantity]), [['A', 3], ['B', 2]], 'the lines the warehouse already holds')
+  assert.equal(refusals.length, 2, 'the row is raised before the header amendment and again after it (the applied amendment closes rows)')
+  assert.equal(refusals.every((x) => x.severity === 'HIGH'), true)
+  assert.match(String(refusals[0]!.detail), /cancel the warehouse order/)
+  assert.equal(updates.some((u) => u.data.sentLineSkus !== undefined), false, 'a header amendment does not rewrite the line record')
+})
+
+test('amend: an unreadable shipped read gates only the line set: the header still amends on the recorded lines', async () => {
+  const sent: WmsOrderPushInput[] = []
+  const unreadable: PreShippedRead = { ok: false, reason: 'Not sent: the units of this order that have already shipped could not be counted (db); nothing was sent to the WMS.' }
+  const link: WmsPushUpdateLink = { id: 'link-1', externalOrderId: 'wms-1', order: { ...candidate({ preShipped: unreadable }), shipFromWarehouseId: 'wh-1', sentSkuByLine: { l1: { own: 'A', sent: 'A', qty: 3 }, l2: { own: 'B', sent: 'B', qty: 2 } } } as never }
+  const { port } = makePort({ updatable: [link] })
+  const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id, i) => { sent.push(i); return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', port, { now: NOW })
+  assert.equal(r.updated, 1)
+  assert.deepEqual(sent[0]!.lines.map((l) => [l.sku, l.quantity]), [['A', 3], ['B', 2]])
+})
+
+test('amend: with no recorded quantity to rebuild from, an unbuildable line set sends nothing', async () => {
+  let called = 0
+  const link: WmsPushUpdateLink = { id: 'link-1', externalOrderId: 'wms-1', order: { ...candidate({ preShipped: shipped(['l1', 5], ['l2', 2]) }), shipFromWarehouseId: 'wh-1' } as never }
+  const { port } = makePort({ updatable: [link] })
+  const original = console.error
+  console.error = () => {}
+  try { await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { called += 1; return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', port, { now: NOW }) } finally { console.error = original }
   assert.equal(called, 0)
 })
