@@ -30,6 +30,8 @@ const XERO_RATE_DECIMALS = 6
 // Decimal(18,6) leaves 12 integer digits: a rate of 10^12 or more cannot be
 // held, so it is not a usable rate (as a rate that rounds to zero is not).
 const XERO_RATE_LIMIT = 1e12
+// The largest rate whose six-place scaling (n * 10^6) is still an exact double (2^53 / 10^6).
+const MAX_EXACT_SCALED = Number.MAX_SAFE_INTEGER / 10 ** XERO_RATE_DECIMALS
 
 /**
  * Translate IMS's `fxRateToBase` (1 base = X doc-ccy) into Xero's
@@ -44,7 +46,12 @@ export function imsRateToXeroCurrencyRate(rateToBase: number | undefined | null)
   if (!Number.isFinite(n) || n <= 0) return undefined
   if (n >= XERO_RATE_LIMIT) return undefined
   const factor = 10 ** XERO_RATE_DECIMALS
-  return Math.round(n * factor) / factor
+  // Up to 2^53 / 10^6 (about 9.0e9) `n * factor` is an exact integer-valued double and Math.round is exact. Above it the product has lost
+  // low digits, so rounding it adds float noise (944797076533.8433 came out as ...8431); `toFixed` rounds the stored value itself.
+  const rounded = n < MAX_EXACT_SCALED ? Math.round(n * factor) / factor : Number(n.toFixed(XERO_RATE_DECIMALS))
+  // The limit is checked on the ROUNDED value too: a rate just under 10^12 must not round up to a value Decimal(18,6) cannot hold.
+  if (rounded >= XERO_RATE_LIMIT) return undefined
+  return rounded
 }
 
 /**

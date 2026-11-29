@@ -32,6 +32,19 @@ test('handles JPY-scale rates (a large rate) without losing magnitude', () => {
   assert.equal(imsRateToXeroCurrencyRate(190.1234567), 190.123457)
 })
 
+test('a very large rate keeps its six places exactly: no float noise from scaling past 2^53, and the 10^12 limit holds on the rounded value', () => {
+  // n * 10^6 is beyond 2^53 here; Math.round(n * 1e6) / 1e6 gave ...8431, ...06 and ...0015 for these three.
+  assert.equal(imsRateToXeroCurrencyRate(944797076533.8433), 944797076533.8433)
+  assert.equal(imsRateToXeroCurrencyRate(359999441016.05994), 359999441016.05994)
+  assert.equal(imsRateToXeroCurrencyRate(126064260819.00148), 126064260819.00148)
+  // Just under the limit is held; the limit itself (and the double just above it) is not a rate Decimal(18,6) can hold.
+  assert.equal(imsRateToXeroCurrencyRate(999_999_999_999.9999), 999_999_999_999.9999)
+  assert.equal(imsRateToXeroCurrencyRate(1e12), undefined)
+  assert.equal(imsRateToXeroCurrencyRate(999_999_999_999.99999999), undefined, 'the literal is the double 10^12')
+  // An ordinary rate is rounded as before.
+  assert.equal(imsRateToXeroCurrencyRate(1.2500005), 1.250001)
+})
+
 test('returns undefined for missing, zero, negative, and non-finite rates', () => {
   assert.equal(imsRateToXeroCurrencyRate(undefined), undefined)
   assert.equal(imsRateToXeroCurrencyRate(null), undefined)
