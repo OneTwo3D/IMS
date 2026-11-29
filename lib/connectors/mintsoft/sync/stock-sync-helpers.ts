@@ -593,7 +593,7 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     return {
       action: 'hold',
       reason: priorIsStale
-        ? 'Re-armed: the previous sighting of this delta is older than two sync intervals, so it is not evidence. Will auto-correct on the next sync run if the same delta is seen again.'
+        ? 'Re-armed: the previous sighting of this delta is older than two sync intervals and is not evidence; a later pass must see the same delta again before align-down acts on it.'
         : 'Armed: will auto-correct on the next sync run if the same delta persists (in-flight dispatches get one cycle to land).',
     }
   }
