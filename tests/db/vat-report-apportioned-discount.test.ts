@@ -92,3 +92,42 @@ test('[db] VAT report: an apportioned order discount comes off each rate row; th
   assert.equal(Number(credit.taxableBase), -80)
   assert.equal(later.rows.some((r) => r.taxRateName === 'No tax rate' && r.side === 'sales' && Number(r.taxableBase) === 20), false, 'the discount reversal did not land on the "No tax rate" row')
 })
+
+// [mutation: the CANCELLED filter or a London-midnight bound dropped from the report's sales population]
+test('[db] VAT report: a split order is in the period by the London day of its document date, to the instant, and a CANCELLED split order is not in it', { skip }, async (t) => {
+  const { db, mod } = await load()
+  const sfx = randomUUID().slice(0, 8)
+  const rate = await db.taxRate.create({ data: { name: `AB-${sfx}`, rate: '0.2', accountingTaxType: `ABOUT-${sfx}`, countryCode: 'ZZ' }, select: { id: true } })
+  const product = await db.product.create({ data: { sku: `AB-${sfx}`, name: 'ab', type: 'SIMPLE' }, select: { id: true } })
+  const entry = { taxRateId: rate.id, accountingTaxType: 'x', reverseCharge: false, rate: 0.2, netForeign: 10, taxForeign: 2, netBase: 10, taxBase: 2 }
+  const orderIds: string[] = []
+  // July 2026 is BST (UTC+1): London 1 July 00:00 is 2026-06-30T23:00:00Z, and London 1 August 00:00 is 2026-07-31T23:00:00Z. Each order: 100 at 20% less a 10 discount split onto the rate (VAT 20 - 2 = 18, base 90).
+  const mk = async (label: string, createdAt: string, status: 'PROCESSING' | 'CANCELLED' = 'PROCESSING') => {
+    const o = await db.salesOrder.create({
+      data: {
+        orderNumber: `AB-${label}-${randomUUID().slice(0, 6)}`, status, currency: 'GBP', fxRateToBase: '1', shippingAddress: { country: 'ZZ' },
+        subtotalForeign: '100', discountAmount: '10', totalForeign: '108', subtotalBase: '100', taxForeign: '18', taxBase: '18', totalBase: '108',
+        discountTaxSplit: [entry] as object, externalCreatedAt: new Date(createdAt), invoicedAt: new Date(createdAt),
+        lines: { create: [{ productId: product.id, sku: `AB-${sfx}`, description: 'l', qty: '1', unitPriceForeign: '100', unitPriceBase: '100', taxForeign: '20', taxBase: '20', totalForeign: '100', totalBase: '100', taxRateId: rate.id }] },
+      },
+      select: { id: true },
+    })
+    orderIds.push(o.id)
+  }
+  t.after(async () => {
+    await db.salesOrderLine.deleteMany({ where: { orderId: { in: orderIds } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: orderIds } } })
+    await db.product.deleteMany({ where: { id: product.id } })
+    await db.taxRate.deleteMany({ where: { id: rate.id } })
+  })
+  await mk('first-instant', '2026-06-30T23:00:00Z')
+  await mk('last-instant', '2026-07-31T22:59:59Z')
+  await mk('just-before', '2026-06-30T22:59:59Z')
+  await mk('just-after', '2026-07-31T23:00:00Z')
+  await mk('cancelled', '2026-07-15T10:00:00Z', 'CANCELLED')
+  const report = await mod.getVatReport({ dateFrom: '2026-07-01', dateTo: '2026-07-31' }, { paginate: false })
+  const row = report.rows.find((r) => r.taxRateName === `AB-${sfx}` && r.side === 'sales')!
+  // Only the two orders on the London days 1 and 31 July count: 2 x (20 - 2) of VAT on 2 x (100 - 10) of base. The cancelled order and the two just outside the days are in no figure.
+  assert.equal(Number(row.taxBase), 36)
+  assert.equal(Number(row.taxableBase), 180)
+})

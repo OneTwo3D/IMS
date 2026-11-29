@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { R12_CLOSE_LAG_DAYS, R12_VERIFIED_CATEGORIES, getPackItem, itemNeedsVendor } from '../../lib/reconciliation-pack/constants.ts'
 import { R12_LEGS, r12ClosedPeriods, runVatItem } from '../../lib/reconciliation-pack/vat-item.ts'
-import { buildDiscountTaxSplit, invoiceDiscountParts } from '../../lib/domain/sales/discount-tax-split.ts'
+import { buildDiscountTaxSplit } from '../../lib/domain/sales/discount-tax-split.ts'
 import {
   BOUNDARIES, wooTotalTax, MAPPINGS, noSleep, REPORT_TYPES, R_DE_OSS, R_GB, R_IE, TENANT, binding, invoice, provenStore, rate, sale, standard, wooOrder, type ImsFixture,
 } from './vat-fixtures.ts'
@@ -559,6 +559,40 @@ test('A PART THE INVOICE POSTS NO LINE FOR (its merged amount rounds to no posit
   assert.deepEqual(reasons(await run(discounted([{ period: '2026-09', orderId: 'so-1', discount: '26.0000', split: merged }]).ctx)), ['pass'])
 })
 
+/** September with GB goods VAT 100.00 and IE 20.00 before the discount; Xero holds the discount lines given (account 270) and WooCommerce the net of them. */
+function discountEstate(splits: NonNullable<ImsFixture['discountSplits']>, xeroDiscount: Array<{ type: string; tax: number }>, woo: { gb: string; ie: string }, imsExtra: Partial<ImsFixture> = {}) {
+  return standard({
+    ims: { sales: [sale('2026-09', 'rGB', '100.00', 3), sale('2026-09', 'rIE', '20.00', 1)], discountAccount: '270', discountSplits: splits, ...imsExtra },
+    xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 100 }, { type: 'OUTPUT9', tax: 20 }, ...xeroDiscount.map((d) => ({ ...d, account: '270' }))])],
+    woo: { processing: [wooOrder(101, '2026-09-10T09:30:00', [[11, woo.gb], [12, woo.ie]])] },
+  })
+}
+
+// [mutation: the order-default fallback removed from the part's code / the ambiguity guard removed]
+test('A NO-RATE GROUP IS POSTED ON THE ORDER DEFAULT RATE\'S CODE, as the invoice posts it: it merges with that rate\'s part and is judged on it; with no active default rate (or two of one name) it stays VAT_MAPPING_UNVERIFIED', async () => {
+  const split = JSON.stringify([entryOf('rGB', 0.2, 20), entryOf(null, 0.2, 6)])
+  const rows = (name: string | null) => [{ period: '2026-09', orderId: 'so-1', discount: '26.0000', orderRateName: name, split }]
+  const gbStd = { ...R_GB, name: 'GB standard' }
+  const ieStd = { ...R_IE, name: 'IE standard' }
+  const estate = (name: string | null, rates: typeof R_GB[]) => discountEstate(rows(name), [{ type: 'OUTPUT2', tax: -5.2 }], { gb: '94.80', ie: '20.00' }, { rates })
+  // The invoice carries ONE discount line on OUTPUT2 (20.00 + 6.00 merged, VAT 5.20): IMS takes 5.20 off GB and the item passes.
+  assert.deepEqual(reasons(await run(estate('GB standard', [gbStd, ieStd, R_DE_OSS]).ctx)), ['pass'])
+  // No default rate named, one that matches no rate, an inactive one: the no-rate group has no code to post on and its 1.20 of VAT has no verified place.
+  assert.deepEqual(reasons(await run(estate(null, [gbStd, ieStd, R_DE_OSS]).ctx)), ['inconclusive', 'VAT_MAPPING_UNVERIFIED'])
+  assert.deepEqual(reasons(await run(estate('Nobody', [gbStd, ieStd, R_DE_OSS]).ctx)), ['inconclusive', 'VAT_MAPPING_UNVERIFIED'])
+  assert.deepEqual(reasons(await run(estate('GB standard', [{ ...gbStd, active: false }, ieStd, R_DE_OSS]).ctx)), ['inconclusive', 'VAT_MAPPING_UNVERIFIED'])
+  // Two active rates of one name: which one the invoice used is not provable.
+  assert.deepEqual(reasons(await run(estate('GB standard', [gbStd, { ...ieStd, name: 'GB standard' }, R_DE_OSS]).ctx)), ['inconclusive', 'VAT_MAPPING_UNVERIFIED'])
+})
+
+// [mutation: the reverse-charge swap removed from the part's code]
+test('A REVERSE-CHARGE GROUP IS POSTED ON THE REVERSE-CHARGE CODE, which R12 cannot place: VAT on it is VAT_MAPPING_UNVERIFIED (never counted on the rate\'s own key); with no VAT on it, it is harmless', async () => {
+  const split = (rate: number) => JSON.stringify([entryOf('rGB', 0.2, 20), { ...entryOf('rIE', rate, 6), reverseCharge: true }])
+  const estate = (rate: number, sales: string) => discountEstate([{ period: '2026-09', orderId: 'so-1', discount: '26.0000', split: split(rate) }], [{ type: 'OUTPUT2', tax: -4 }], { gb: '96.00', ie: '20.00' }, { reverseCharge: { sales, purchase: '' } })
+  assert.deepEqual(reasons(await run(estate(0.23, 'RCSALE').ctx)), ['inconclusive', 'VAT_MAPPING_UNVERIFIED'])
+  assert.deepEqual(reasons(await run(estate(0, 'RCSALE').ctx)), ['pass'], 'a reverse-charge part with no VAT adds nothing')
+})
+
 // [mutation: the VAT-inclusive basis ignored / the order's rate ignored]
 test('THE BASES: VAT-inclusive lines take the part\'s VAT OUT of its gross amount at 2dp, and a foreign order is put in base by its own rate, exactly as Xero\'s document is', async () => {
   // Inclusive GBP: the discount parts are gross (net + VAT): GB 24.00 (20.00 + 4.00) and IE 7.38 (6.00 + 1.38), 31.38 in all; Xero takes 24.00 x 0.2 / 1.2 = 4.00 and 7.38 x 0.23 / 1.23 = 1.38.
@@ -581,31 +615,32 @@ test('THE BASES: VAT-inclusive lines take the part\'s VAT OUT of its gross amoun
   assert.ok(!keys(item, 'bothDiffer').some((k) => k.startsWith('ims-xero')), JSON.stringify(item))
 })
 
-test('END TO END FROM THE INVOICE PARTS: a split built by the write model, posted as invoiceDiscountParts with Xero working out each part\'s VAT at 2dp, reconciles on R12 with no rounding residue (the IMS side prices the parts the same way)', async () => {
+// [mutation: the IMS side's own per-part pricing diverges from Xero's (the 4dp taxBase back in; the rounding penny moved off the largest part)]
+test('END TO END, NOT SELF-CONFIRMING: a split built by the write model reconciles on R12 against a Xero ledger and WooCommerce figures written down by hand (never derived from invoiceDiscountParts or from the R12 code), to the penny', async () => {
   // A 26.00 discount over GB goods at 20% and IE goods at 23%, shares 17.3333 and 8.6667 (the write model's allocation), GBP, exclusive.
   const split = buildDiscountTaxSplit({
     lines: [{ taxRateId: 'rGB', accountingTaxType: 'OUTPUT2', reverseCharge: false, rate: 0.2 }, { taxRateId: 'rIE', accountingTaxType: 'OUTPUT9', reverseCharge: false, rate: 0.23 }],
     shares: ['17.3333', '8.6667'], fxRate: 1, totalNetForeign: 26, totalTaxForeign: 5.46, totalNetBase: 26, totalTaxBase: 5.46,
   })
-  const parts = invoiceDiscountParts({ split, lineAmountsIncludeTax: false, totalAmount: 26, taxTypeOf: (e) => e.accountingTaxType })!
-  assert.deepEqual(parts.map((p) => [p.taxType, p.amount]), [['OUTPUT2', 17.33], ['OUTPUT9', 8.67]])
-  // Xero prices each exclusive discount line itself, rounded to the penny: 3.466 -> 3.47 and 1.9941 -> 1.99 (IMS holds 3.4667 and 1.9933).
-  const xeroDiscount = parts.map((p) => ({ type: p.taxType!, tax: -Number((Math.round(p.amount * (p.taxType === 'OUTPUT2' ? 20 : 23)) / 100).toFixed(2)) }))
-  assert.deepEqual(xeroDiscount.map((d) => d.tax), [-3.47, -1.99])
-  // The estate: the sale rows stay 100.00 / 20.00 of goods VAT, Xero holds the discount lines above, WooCommerce reports the net of them (60 - 3.47 = 56.53, 20 - 1.99 = 18.01).
-  const item = await standard({
+  // What the write model stored, pinned as literals: the 4dp figures that differ from Xero's pennies (3.4667 / 1.9933 against 3.47 / 1.99).
+  assert.deepEqual(split.map((e) => [e.taxRateId, e.netForeign, e.taxForeign]), [['rGB', 17.3333, 3.4667], ['rIE', 8.6667, 1.9933]])
+  // The Xero ledger, written by hand the way Xero prices an exclusive invoice: each discount line to the penny. 17.33 x 20% = 3.466 -> 3.47; 8.67 x 23% = 1.9941 -> 1.99. (The two parts 17.33 + 8.67 are the 26.00 of the discount.)
+  // WooCommerce reports the net of them: GB 60.00 - 3.47 = 56.53, IE 20.00 - 1.99 = 18.01.
+  const estate = standard({
     ims: { sales: [sale('2026-09', 'rGB', '100.00', 3), sale('2026-09', 'rIE', '20.00', 1), sale('2026-08', 'rGB', '50.00', 2)], discountAccount: '270', discountSplits: [{ period: '2026-09', orderId: 'so-1', discount: '26.0000', split: JSON.stringify(split) }] },
     xero: [
-      invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }, { type: 'OUTPUT9', tax: 20 }, ...xeroDiscount.map((d) => ({ ...d, account: '270' }))]),
+      invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }, { type: 'OUTPUT9', tax: 20 }, { type: 'OUTPUT2', tax: -3.47, account: '270' }, { type: 'OUTPUT9', tax: -1.99, account: '270' }]),
       invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]),
       invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }]),
     ],
     woo: { processing: [wooOrder(101, '2026-09-10T09:30:00', [[11, '56.53'], [12, '18.01']]), wooOrder(102, '2026-09-21T10:00:00', [[11, '40.00']]), wooOrder(103, '2026-08-12T10:00:00', [[11, '50.00']])] },
-  }).ctx
-  const result = await run(item)
+  })
+  const result = await run(estate.ctx)
   assert.deepEqual(reasons(result), ['pass'], JSON.stringify(result))
-  assert.ok(keys(result, 'bothEqual').includes('ims-xero|2026-09|GB|domestic'), JSON.stringify(result))
-  assert.ok(keys(result, 'bothEqual').includes('ims-xero|2026-09|IE|domestic'), JSON.stringify(result))
+  // The figures themselves, literal: GB 100.00 - 3.47 = 96.53 and IE 20.00 - 1.99 = 18.01 on the IMS-Xero leg, equal to the penny on both sides.
+  const figure = (key: string) => (result.entries?.bothEqual ?? []).find((e) => e.key === key) as { ims: string | null; vendor: string | null } | undefined
+  assert.deepEqual([figure('ims-xero|2026-09|GB|domestic')?.ims, figure('ims-xero|2026-09|GB|domestic')?.vendor], ['96.53', '96.53'], JSON.stringify(result))
+  assert.deepEqual([figure('ims-xero|2026-09|IE|domestic')?.ims, figure('ims-xero|2026-09|IE|domestic')?.vendor], ['18.01', '18.01'], JSON.stringify(result))
 })
 
 // [mutation: the IMS side back on the 4dp taxBase of the split]

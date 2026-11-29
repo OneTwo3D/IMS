@@ -28,7 +28,9 @@ export type ImsFixture = {
   mappings?: TaxMappingRow[]
   sales?: VatSalesRow[]
   /** The order's rate and VAT basis default to a GBP order with VAT-exclusive lines. */
-  discountSplits?: Array<Omit<ImsVat['discountSplits'][number], 'fxRateToBase' | 'amountsIncludeVat'> & Partial<Pick<ImsVat['discountSplits'][number], 'fxRateToBase' | 'amountsIncludeVat'>>>
+  discountSplits?: Array<Omit<ImsVat['discountSplits'][number], 'fxRateToBase' | 'amountsIncludeVat' | 'orderRateName'> & Partial<Pick<ImsVat['discountSplits'][number], 'fxRateToBase' | 'amountsIncludeVat' | 'orderRateName'>>>
+  /** The two reverse-charge tax-type settings (a blank value disables the swap). */
+  reverseCharge?: { sales: string; purchase: string }
   boundaries?: PopulationBoundaries
   baseCurrency?: string
   store?: XeroTaxRateStore
@@ -57,7 +59,7 @@ export function imsPort(fixture: ImsFixture = {}): { calls: ImsReadOptions[]; im
         baseCurrency: fixture.baseCurrency ?? 'GBP',
         window: options.vatWindow ?? { from: '2000-01-01', toExclusive: '2000-02-01' },
         sales: fixture.sales ?? [],
-        discountSplits: (fixture.discountSplits ?? []).map((row) => ({ fxRateToBase: '1.00000000', amountsIncludeVat: false, ...row })),
+        discountSplits: (fixture.discountSplits ?? []).map((row) => ({ fxRateToBase: '1.00000000', amountsIncludeVat: false, orderRateName: null, ...row })),
         xeroTenantId: fixture.xeroTenantId === undefined ? TENANT : fixture.xeroTenantId,
         xeroReportTypes: fixture.reportTypes ?? REPORT_TYPES,
         shippingAccount: fixture.shippingAccount ?? '260',
@@ -68,7 +70,7 @@ export function imsPort(fixture: ImsFixture = {}): { calls: ImsReadOptions[]; im
       }
       const values: Record<string, unknown> = {
         boundaries: fixture.boundaries ?? BOUNDARIES,
-        taxes: { rates: fixture.rates ?? [R_GB, R_IE, R_DE_OSS], mappings: fixture.mappings ?? MAPPINGS, componentTaxTypes: [], componentRates: [], reverseCharge: { sales: '', purchase: '' } },
+        taxes: { rates: fixture.rates ?? [R_GB, R_IE, R_DE_OSS], mappings: fixture.mappings ?? MAPPINGS, componentTaxTypes: [], componentRates: [], reverseCharge: fixture.reverseCharge ?? { sales: '', purchase: '' } },
         xeroTaxRates: fixture.store ?? provenStore(),
         vat,
       }
