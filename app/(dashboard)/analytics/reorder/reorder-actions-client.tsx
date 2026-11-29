@@ -99,7 +99,7 @@ export function ReorderActionsToolbar({
           const result = await createReorderMOs(bom, { filters })
           const skipped = result.skipped ?? []
           const skipNote = result.success && skipped.length > 0
-            ? ` (skipped ${skipped.length}: ${skipped.map((s) => `${s.sku} — ${s.reason.replace(/_/g, ' ')}`).join(', ')})`
+            ? ` (skipped ${skipped.length}: ${skipped.map((s) => `${s.sku} — ${s.reason.replace(/_/g, ' ')}${s.detail ? `: ${s.detail}` : ''}`).join(', ')})`
             : ''
           parts.push(result.success
             ? `${result.moCount} draft MO${result.moCount === 1 ? '' : 's'}${skipNote}`

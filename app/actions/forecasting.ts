@@ -693,14 +693,27 @@ export async function createReorderMOs(
     const baseCurrency = await getBaseCurrencyCode()
     let moCount = 0
     const fxSkipped: ReorderMoSkip[] = []
+    const fxLookupFailures: ReorderMoSkip[] = []
     for (const candidate of toCreate) {
       const latest = latestByProduct.get(candidate.productId)
-      // A lookup that throws (not a refusal) skips this product too, so MOs already raised in this run are still reported.
+      // A lookup that throws (not a refusal) is a different failure from "no rate": it skips this product with its own reason and detail, logged at
+      // ERROR, so MOs already raised in this run are still reported. If every candidate failed that way the run fails instead of reporting success.
       let fx: Awaited<ReturnType<typeof resolveProductionOrderFx>>
       try {
         fx = await resolveProductionOrderFx(db, { currency: latest?.currency, baseCurrency, asOf: new Date() })
       } catch (e) {
-        fx = { ok: false, error: `Rate lookup failed: ${e instanceof Error ? e.message : String(e)}` }
+        const detail = e instanceof Error ? e.message : String(e)
+        console.error(`createReorderMOs: FX lookup failed for ${candidate.sku}`, e)
+        await logActivity({
+          entityType: 'SYSTEM',
+          action: 'reorder_mo_fx_lookup_failed',
+          tag: 'manufacturing',
+          level: 'ERROR',
+          description: `Reorder MO creation: rate lookup failed for ${candidate.sku} (${latest?.currency ?? baseCurrency}): ${detail}`,
+          metadata: { productId: candidate.productId, currency: latest?.currency ?? null },
+        })
+        fxLookupFailures.push({ productId: candidate.productId, sku: candidate.sku, reason: 'fx_lookup_failed', detail })
+        continue
       }
       if (!fx.ok) {
         fxSkipped.push({ productId: candidate.productId, sku: candidate.sku, reason: 'fx_rate_unavailable', detail: fx.error })
@@ -733,7 +746,11 @@ export async function createReorderMOs(
 
     // audit-M-mfg #3: surface skipped products (no active BOM / no warehouse /
     // recent duplicate) so the operator knows why fewer MOs were created.
-    skipped.push(...fxSkipped)
+    skipped.push(...fxSkipped, ...fxLookupFailures)
+    // Every candidate failed in the lookup itself: that is a systematic fault, not a set of skipped products, so the run fails.
+    if (toCreate.length > 0 && fxLookupFailures.length === toCreate.length) {
+      return { success: false, moCount: 0, skipped, error: `Rate lookup failed for every product (${fxLookupFailures[0].detail ?? 'unknown error'}). No orders were created.` }
+    }
     if (skipped.length > 0) {
       await logActivity({
         entityType: 'SYSTEM',

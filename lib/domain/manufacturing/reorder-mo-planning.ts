@@ -14,6 +14,8 @@ export type ReorderMoSkipReason =
   | 'recent_draft_exists'
   /** The latest order's foreign currency has no usable table rate (or is inactive): the draft is not raised at an invented rate of 1. */
   | 'fx_rate_unavailable'
+  /** The rate lookup itself threw (database / regime error), which is not the same as "no rate": `detail` carries the error. */
+  | 'fx_lookup_failed'
 
 export type ReorderMoSkip = {
   productId: string

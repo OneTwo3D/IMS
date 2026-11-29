@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect, useCallback } from 'react'
+import { useState, useTransition, useEffect, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   Search, Plus, Download, Filter, ChevronLeft, ChevronRight,
@@ -34,7 +34,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import { getCurrencies, type CurrencyRow } from '@/app/actions/currencies'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
-import { supplierCurrencyDefault } from '@/lib/domain/manufacturing/supplier-currency-default'
+import { decideCurrencyDefault } from '@/lib/domain/manufacturing/supplier-currency-default'
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
@@ -285,8 +285,14 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // The currency follows the manufacturer until the user picks one themselves; currencySource is the manufacturer it was last set from.
   const [currencyTouched, setCurrencyTouched] = useState(false)
   const [currencySource, setCurrencySource] = useState<string | null>(null)
-  const { fx, load: loadFxRate } = useFormFxRate({ state: 'base' })
-  const fxRate = fx ? usableRate(fx) : null
+  // Defaulted currencies whose rate came back missing: not defaulted to again (the lookup the table said was usable disagreed).
+  const [rejectedCurrencies, setRejectedCurrencies] = useState<ReadonlySet<string>>(new Set())
+  const { fx, fxFor, load: loadFxRate } = useFormFxRate({ state: 'base' })
+  // The currency the rate in `fx` was requested for. Right after a render-time default the rate is still the previous currency's, so it counts as not loaded.
+  const fxCurrent = (fxFor ?? baseCurrency.code) === currency
+  const fxRate = fx && fxCurrent ? usableRate(fx) : null
+  // A manual manufacturer pick: the late last-manufacturer pre-fill must not overwrite it.
+  const manufacturerPickedRef = useRef(false)
 
   // Computed stock info
   const [maxUnits, setMaxUnits] = useState<number | null>(null)
@@ -346,9 +352,11 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // When product changes, preselect last manufacturer
   useEffect(() => {
     if (!selectedProduct) return
+    let cancelled = false
     getLastManufacturer(selectedProduct.id).then((id) => {
-      if (id) setManufacturerId(id)
+      if (!cancelled && id && !manufacturerPickedRef.current) setManufacturerId(id)
     }).catch(() => {})
+    return () => { cancelled = true }
   }, [selectedProduct])
 
   const filteredProducts = bomProducts.filter((p) => {
@@ -371,23 +379,34 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // will not block Create (the base currency, or an active currency whose row carries a usable table rate). A manufacturer with no such
   // currency puts back the base currency the default had replaced.
   // Adjusted while rendering (like the stock reset above); the rate itself is read by the effect below once the currency has changed.
-  if (!currencyTouched && !loading) {
-    const supplier = manufacturerId ? suppliers.find((s) => s.id === manufacturerId) : undefined
-    const target = supplier ? supplierCurrencyDefault({ supplierCurrency: supplier.currency, baseCurrency: baseCurrency.code, currencies }) : null
-    if (supplier && target && target !== currency) {
-      setCurrency(target)
-      setCurrencySource(supplier.name)
-    } else if (!target && currencySource) {
-      setCurrency(baseCurrency.code)
-      setCurrencySource(null)
-    }
+  const decision = decideCurrencyDefault({
+    touched: currencyTouched,
+    loading,
+    supplier: manufacturerId ? suppliers.find((s) => s.id === manufacturerId) : undefined,
+    baseCurrency: baseCurrency.code,
+    currencies,
+    rejected: rejectedCurrencies,
+    currency,
+    currencySource,
+  })
+  if (decision.action === 'set') {
+    setCurrency(decision.currency)
+    setCurrencySource(decision.source)
+  } else if (decision.action === 'reset') {
+    setCurrency(baseCurrency.code)
+    setCurrencySource(null)
+  } else if (!currencyTouched && currencySource && fxCurrent && fx?.state === 'missing') {
+    // Backstop: a defaulted currency the lookup cannot rate after all goes back to base instead of leaving Create blocked.
+    setRejectedCurrencies(new Set(rejectedCurrencies).add(currency))
+    setCurrency(baseCurrency.code)
+    setCurrencySource(null)
   }
 
   const baseCode = baseCurrency.code
   useEffect(() => { loadFxRate(currency, currency === baseCode) }, [currency, baseCode, loadFxRate])
 
   function handleCreate() {
-    if (!selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx)) return
+    if (!selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx) || !fxCurrent) return
     setError(null)
     startTransition(async () => {
       const result = await createManufacturingOrder({
@@ -518,7 +537,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 <Label className="text-xs">Manufacturer (optional)</Label>
                 <select
                   value={manufacturerId}
-                  onChange={(e) => setManufacturerId(e.target.value)}
+                  onChange={(e) => { manufacturerPickedRef.current = true; setManufacturerId(e.target.value) }}
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
                 >
                   <option value="">None / In-house</option>
@@ -671,7 +690,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
           <Button
             onClick={handleCreate}
-            disabled={isPending || !selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx)}
+            disabled={isPending || !selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx) || !fxCurrent}
           >
             {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
             Create Order
