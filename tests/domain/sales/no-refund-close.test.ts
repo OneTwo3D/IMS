@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assessNoRefundClose, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
+import { assessNoRefundClose, createNeverDispatched, type NoRefundCloseFacts, type NoRefundCloseWmsLink } from '@/lib/domain/sales/no-refund-close'
+import { provesNoRemoteWmsCall, wmsCreateOutcomeIsAmbiguous, wmsOrderMayExist } from '@/lib/domain/wms/order-push-sweep'
 import { isInvoiceGoneDeferral, unwindReversesAllocatedDebit, unwindRefusalAllocatedDebitNote } from '@/lib/domain/accounting/invoice-basis-deferral'
 
 const journaled = new Date('2026-11-20T12:00:00Z')
+function link(over: Partial<NoRefundCloseWmsLink> = {}): NoRefundCloseWmsLink {
+  return { state: 'SYNCED', externalOrderId: 'M-1', attempts: 1, pushedAt: journaled, despatchSettledAt: null, scopeOpen: false, undespatchedScope: false, ...over }
+}
 function facts(over: Partial<NoRefundCloseFacts> = {}): NoRefundCloseFacts {
   return {
     status: 'ALLOCATED', archived: false, refundStatus: 'NONE', invoiceGone: true, wmsLink: null,
@@ -25,8 +29,14 @@ const REFUSALS: Array<[string, Partial<NoRefundCloseFacts>, RegExp]> = [
   ['a dispatched shipment not yet journaled', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: null }] }, /not been journaled yet/],
   ['a shipment being picked', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PICKING', shipmentJournalDate: null }] }, /picked or packed/],
   ['a shipment packed', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PACKED', shipmentJournalDate: null }] }, /picked or packed/],
-  ['a live warehouse order still holds the remainder', { wmsLink: { state: 'SYNCED', externalOrderId: 'M-1' } }, /Cancel the remainder at the warehouse first/],
-  ['a warehouse create still pending', { wmsLink: { state: 'PENDING_CREATE', externalOrderId: null } }, /warehouse still holds/],
+  ['a plain SYNCED link (not despatch-settled)', { wmsLink: link() }, /has not finished despatching/],
+  ['a MERGED link not despatch-settled', { wmsLink: link({ state: 'MERGED' }) }, /has not finished despatching/],
+  ['a warehouse create still pending', { wmsLink: link({ state: 'PENDING_CREATE', externalOrderId: null, pushedAt: null, attempts: 0 }) }, /has not finished despatching/],
+  ['settled but part of the sent scope undespatched', { wmsLink: link({ despatchSettledAt: journaled, undespatchedScope: true }) }, /Check with the warehouse first/],
+  ['settled but the sent scope changed afterwards', { wmsLink: link({ despatchSettledAt: journaled, scopeOpen: true }) }, /Check with the warehouse first/],
+  ['DEAD_LETTER with a warehouse id recorded', { wmsLink: link({ state: 'DEAD_LETTER' }) }, /Check with the warehouse first/],
+  ['DEAD_LETTER after a create was dispatched (no id learned)', { wmsLink: link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 3 }) }, /Check with the warehouse first/],
+  ['VALIDATION_FAILED that may have reached the warehouse', { wmsLink: link({ state: 'VALIDATION_FAILED', attempts: 1, externalOrderId: null, pushedAt: null }) }, /Check with the warehouse first/],
   ['already refunded in full', { refundStatus: 'FULL' }, /refunded in full/],
   ['on hold', { status: 'ON_HOLD' }, /Release the hold/],
   ['already completed', { status: 'COMPLETED' }, /COMPLETED/],
@@ -43,9 +53,22 @@ for (const [name, over, pattern] of REFUSALS) {
   })
 }
 
-test('a cancelled, invalid or dead-lettered push link leaves no live warehouse order, so it does not block', () => {
-  for (const state of ['CANCELLED', 'VALIDATION_FAILED', 'DEAD_LETTER']) {
-    assert.deepEqual(assessNoRefundClose(facts({ wmsLink: { state, externalOrderId: null }, shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }] })), { eligible: true }, state)
+test('a push link that leaves no live warehouse order does not block', () => {
+  const shipped = [{ status: 'SHIPPED', shipmentJournalDate: journaled }]
+  for (const wmsLink of [
+    link({ state: 'CANCELLED' }),
+    link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 0 }),
+    link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, attempts: 0 }),
+    link({ state: 'SYNCED', despatchSettledAt: journaled }),
+    link({ state: 'MERGED', despatchSettledAt: journaled }),
+  ]) assert.deepEqual(assessNoRefundClose(facts({ wmsLink, shipments: shipped })), { eligible: true }, wmsLink.state)
+})
+
+test('createNeverDispatched agrees with the push sweep\'s own answers (wmsOrderMayExist / wmsCreateOutcomeIsAmbiguous / provesNoRemoteWmsCall)', () => {
+  for (const externalOrderId of [null, 'M-1']) for (const pushedAt of [null, journaled]) for (const attempts of [0, 1, 3]) {
+    const row = { externalOrderId, pushedAt, attempts }
+    assert.equal(createNeverDispatched(row), !wmsOrderMayExist(row) && !wmsCreateOutcomeIsAmbiguous(row), JSON.stringify(row))
+    assert.equal(createNeverDispatched(row), provesNoRemoteWmsCall({ ...row, state: 'VALIDATION_FAILED' }), JSON.stringify(row))
   }
 })
 

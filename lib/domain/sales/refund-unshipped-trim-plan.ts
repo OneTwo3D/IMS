@@ -99,3 +99,30 @@ export function planUnshippedTrim(input: {
   }
   return steps
 }
+
+/**
+ * Does the order still OWE units that no committed shipment covers? Per line and per component requirement (a kit owes its components):
+ * needed = factor x max(0, lineQty - refundedQty); shipped = what committed shipments of that line carry for that component. A line with no requirements
+ * (a fee or note line, or one whose recipe is unknown) owes nothing measurable and is skipped. Pure; the same arithmetic as the trim plan's `keep`.
+ */
+export function unshippedDemandRemains(input: {
+  lines: readonly TrimLine[]
+  committed: readonly TrimCommittedRow[]
+  refundedByLine: ReadonlyMap<string, DecimalInput>
+}): boolean {
+  for (const line of input.lines) {
+    const factorByProduct = new Map<string, Prisma.Decimal>()
+    for (const requirement of line.requirements) {
+      factorByProduct.set(requirement.productId, (factorByProduct.get(requirement.productId) ?? new Prisma.Decimal(0)).add(requirement.factor))
+    }
+    if (factorByProduct.size === 0) continue
+    const remainingUnits = Prisma.Decimal.max(0, toDecimal(line.qty).sub(toDecimal(input.refundedByLine.get(line.id) ?? 0)))
+    for (const [productId, factor] of factorByProduct) {
+      const shipped = input.committed
+        .filter((row) => row.lineId === line.id && row.productId === productId)
+        .reduce((sum, row) => sum.add(toDecimal(row.qty)), new Prisma.Decimal(0))
+      if (factor.mul(remainingUnits).sub(shipped).gt(EPSILON)) return true
+    }
+  }
+  return false
+}

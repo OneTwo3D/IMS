@@ -21,14 +21,36 @@ export type NoRefundCloseFacts = {
   /** `isInvoiceGoneDeferral` of the order's deferral columns. */
   invoiceGone: boolean
   /** The order's warehouse push link, if any (state and whether the warehouse holds an order for it). */
-  wmsLink: { state: string; externalOrderId: string | null } | null
+  wmsLink: NoRefundCloseWmsLink | null
   /** Every shipment of the order. */
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | string | null }>
 }
 
+/**
+ * What the close needs to know about the order's warehouse push link. `attempts` / `pushedAt` / `externalOrderId` are the three columns of
+ * `wmsOrderMayExist` / `wmsCreateOutcomeIsAmbiguous` (lib/domain/wms/order-push-sweep.ts, which this pure module cannot import without a cycle; a test pins
+ * `createNeverDispatched` to those two functions). `despatchSettledAt` and the scope facts say whether the warehouse still holds anything for this order.
+ */
+export type NoRefundCloseWmsLink = {
+  state: string
+  externalOrderId: string | null
+  attempts: number
+  pushedAt: Date | string | null
+  despatchSettledAt: Date | string | null
+  /** The link's scope changed locally and the change has not been sent, or it is frozen because it could not be: the warehouse's picture of this order is not IMS's. */
+  scopeOpen: boolean
+  /** The order's mixed-warehouse scope for this link still has units no despatch has covered (read from the scope lines and the shipments of the push warehouse). */
+  undespatchedScope: boolean
+}
+
+/** No warehouse order exists AND no create was ever dispatched (same answer as `!wmsOrderMayExist && !wmsCreateOutcomeIsAmbiguous`). */
+export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'externalOrderId' | 'attempts' | 'pushedAt'>): boolean {
+  return link.externalOrderId === null && link.pushedAt === null && link.attempts === 0
+}
+
 export type NoRefundCloseAssessment = { eligible: true } | { eligible: false; reason: string }
 
-/** Marker on the activity row the close writes: a repeated close of an already-closed order is recognised by it. */
+/** The `action` of the activity-log entry the close writes. It is only the entry the operator reads: a repeated close is recognised by the durable `noRefundClosedAt` column, not by this row. */
 export const NO_REFUND_CLOSE_ACTION = 'closed_without_refund_invoice_gone'
 
 export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAssessment {
@@ -56,14 +78,29 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
   if (facts.shipments.some((shipment) => shipment.status === 'PICKING' || shipment.status === 'PACKED')) {
     return { eligible: false, reason: 'A shipment of this order is being picked or packed. Dispatch it, or reopen it for repack and discard it, then close the order.' }
   }
-  if (facts.wmsLink && WMS_LINK_STATES_WITHOUT_LIVE_ORDER.has(facts.wmsLink.state) === false) {
+  const link = facts.wmsLink
+  if (link) {
+    // CANCELLED: the warehouse order was withdrawn. VALIDATION_FAILED / DEAD_LETTER leave nothing behind ONLY when no warehouse order exists and no create was
+    // ever dispatched: the push sweep also parks DEAD_LETTER when a real warehouse order may exist (a cancel it could not confirm, a merged or foreign id, an exhausted
+    // verify), and a closed order leaves the dispatch poll, so a later despatch would never be seen.
+    if (link.state === 'CANCELLED') return { eligible: true }
+    if (link.state === 'VALIDATION_FAILED' || link.state === 'DEAD_LETTER') {
+      if (createNeverDispatched(link)) return { eligible: true }
+      return {
+        eligible: false,
+        reason: 'The warehouse push for this order failed or was parked, but it may already have created an order there (an id is recorded, a create was dispatched, or a cancel was not confirmed). Check with the warehouse first: if it holds no order for this one, cancel or clear the push, then close the order here.',
+      }
+    }
+    // SYNCED / MERGED with the warehouse's part despatched and applied: nothing more will come from it and IMS never cancels it there, so it is not "live"
+    // unless the scope changed or part of it is still undespatched.
+    if ((link.state === 'SYNCED' || link.state === 'MERGED') && link.despatchSettledAt && !link.scopeOpen && !link.undespatchedScope) return { eligible: true }
     return {
       eligible: false,
-      reason: 'The warehouse still holds an order for this one, and the part that has not been despatched would stay live there. Cancel the remainder at the warehouse first (or let the warehouse finish it), then close the order here.',
+      reason: link.despatchSettledAt && (link.scopeOpen || link.undespatchedScope)
+        ? 'The warehouse has despatched its part, but part of what IMS sent it has not been despatched (or the sent scope changed afterwards). Check with the warehouse first, then close the order here.'
+        : 'The warehouse still holds an order for this one that has not finished despatching, and the part not despatched would stay live there. Let the warehouse finish it, or have it cancelled at the warehouse, then close the order here.',
     }
   }
   return { eligible: true }
 }
 
-/** Push-link states that leave NO live warehouse order behind: cancelled there, never created (payload invalid), or dead-lettered with no warehouse id. */
-const WMS_LINK_STATES_WITHOUT_LIVE_ORDER: ReadonlySet<string> = new Set(['CANCELLED', 'VALIDATION_FAILED', 'DEAD_LETTER'])
