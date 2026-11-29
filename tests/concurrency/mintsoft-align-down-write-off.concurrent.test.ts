@@ -108,7 +108,7 @@ const CRON_KEY = 'cron_mintsoft_stock_sync_enabled'
 
 /** A confirmed ALIGN_TO_WMS binding over the five probe SKUs, IMS holding two units more than Mintsoft for each (so every SKU wants a 2-unit, 20-value write-off). */
 // percentDelta 101: the zero-stock probe SKU is a 100% delta and the check is inclusive, so 101 keeps every SKU inside the per-SKU cap.
-async function seed(thresholds: Record<string, number>, opts: { syncFrequencyMinutes?: number } = {}) {
+async function seed(thresholds: Record<string, number>, opts: { syncFrequencyMinutes?: number; unconfirmed?: boolean } = {}) {
   loadEnv()
   const { db } = await import('@/lib/db')
   const uid = randomUUID().replace(/-/g, '')
@@ -120,7 +120,7 @@ async function seed(thresholds: Record<string, number>, opts: { syncFrequencyMin
   const binding = await db.externalWmsBinding.create({
     data: {
       connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true,
-      stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReasonId: reason.id, discrepancyThresholds: thresholds,
+      stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: opts.unconfirmed ? null : new Date(), alignDownReasonId: reason.id, discrepancyThresholds: thresholds,
       reportRecipients: [`${uid}@align-down.test`], ...(opts.syncFrequencyMinutes ? { syncFrequencyMinutes: opts.syncFrequencyMinutes } : {}),
     },
     select: { id: true },
@@ -385,5 +385,42 @@ test('breaker notification is on state change only: a 3rd identical tripped run 
     await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 3 } } })
     await run(t.binding.id)
     assert.equal(mine(), 2, 'changed limits are a state change')
+  })
+})
+
+test('dry run trips, then confirm: the first LIVE trip notifies (a dry run never did), the next identical live trip is silent, and clearing notifies once', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 }, { unconfirmed: true })
+  const count = (re: RegExp) => notifications.filter((n) => n.userId === t.userId && re.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // dry run: arms
+    await run(t.binding.id) // dry run: trips (recorded, never notified)
+    const dry = await t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: { startedAt: 'desc' } })
+    assert.equal((dry.summary as { alignDownBreaker?: { tripped: boolean }; dryRun?: boolean } | null)?.alignDownBreaker?.tripped, true)
+    assert.equal(count(/circuit breaker/), 0, 'a dry run does not notify')
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { alignmentConfirmedAt: new Date() } }) // confirming creates no job
+    await run(t.binding.id)
+    assert.equal(count(/held by the circuit breaker/), 1, 'the first live trip notifies although the dry run recorded the same keys')
+    await run(t.binding.id)
+    assert.equal(count(/held by the circuit breaker/), 1, 'the next identical live trip is silent')
+    await assertNothingBooked(t, 'held live runs')
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER } } })
+    await run(t.binding.id) // limits raised: not tripped, still armed from the held run, so it writes off
+    assert.equal(count(/circuit breaker cleared/), 1, 'clearing notifies once')
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once cleared`)
+    await run(t.binding.id)
+    assert.equal(count(/circuit breaker cleared/), 1, 'and only once')
+  })
+})
+
+test('previous run selection: a binding-save handover job and a later-stamped job are not "the previous run"', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date(), summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'FAILED', warehouseId: t.warehouse.id, startedAt: new Date(Date.now() + 3_600_000), finishedAt: new Date(Date.now() + 3_600_000) } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off: neither row displaced the real previous run`)
   })
 })
