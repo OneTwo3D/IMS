@@ -65,6 +65,12 @@ export type ExternalFulfillmentUpdate = {
    * The caller sends it only while `wms_despatch_quantity_check_enabled` is on. See lib/fulfillment/despatch-quantity-check.ts.
    */
   despatchedQuantities?: ReadonlyArray<DespatchQuantity>
+  /**
+   * WMS source only: the warehouse order (the link's `externalOrderId` as the caller read it) whose despatch this is. The despatch record against the push link
+   * is stamped with THIS id, and nothing is recorded when the link has since moved to another warehouse order (a re-push while the despatch was applied) or when
+   * the caller did not say (fail closed: the close keeps refusing until a poll that knows writes it).
+   */
+  despatchExternalOrderId?: string | null
 }
 
 /**
@@ -1345,7 +1351,7 @@ export async function applyExternalFulfillmentUpdate(
   // been despatched" can later be proven from the warehouse's own despatches and not from any shipment that happens to sit in the same IMS warehouse. Additive and
   // best effort: a failed write never fails the despatch (the close of an order then simply keeps refusing), and a re-poll repairs a record that is missing.
   if (update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source)) {
-    await recordWholeOrderDespatchApplications(db, order.id, [...shippedInBatch])
+    await recordWholeOrderDespatchApplications(db, order.id, [...shippedInBatch], update.despatchExternalOrderId ?? null)
   }
 
   // The whole batch is applied: only now is "the order still owes more" a fact (an order that reached SHIPPED in the batch gets the dispatched e-mail, not a partial one).
@@ -1460,35 +1466,56 @@ export async function applyExternalFulfillmentUpdate(
 
 /**
  * Record, against the order's whole-order push link, the shipments a warehouse despatch accounts for: the ones this call drove to SHIPPED (`drivenShipmentIds`)
- * and the ones already SHIPPED in the warehouse's own IMS warehouse since the link was created (a re-poll, or a crash after the shipment committed but before
- * its record was written, must repair a missing record). A shipment shipped before the link existed, one in another warehouse, or one without a shipped time is
- * not recorded. One idempotent upsert per shipment, each in its own try/catch so one failure never skips the rest or fails the despatch. Nothing is recorded
- * for an order with no link or a split (MIXED) link, whose scoped despatch writes its own application.
+ * and the ones already SHIPPED in the warehouse's own IMS warehouse since THIS warehouse order was created (a re-poll, or a crash after the shipment committed
+ * but before its record was written, must repair a missing record). Every record carries the warehouse order whose despatch is being applied (`despatchExternalOrderId`, which must still be the link's current one): a re-push,
+ * replay or adoption gives the link a new warehouse order, and the earlier one's records never count for it (see wmsSentScopeDespatched). The repair is bounded
+ * by the last applied read-back of the current warehouse order's lines (WmsOrderPushItem, recreated on every applied amendment), not by when the link was claimed: a shipment from before the warehouse order
+ * existed (hand-shipped, or the earlier warehouse order's), one in another warehouse, or one without a shipped time is not recorded; with no warehouse to scope
+ * by, or no read-back of the order's lines, nothing is repaired (only the driven shipments are recorded). One idempotent upsert per shipment, each in its own
+ * try/catch so one failure never skips the rest or fails the despatch (a concurrent writer's unique violation is the outcome wanted); a failure writes ONE
+ * warning to the activity log. Nothing is recorded for an order with no link or a split (MIXED) link, whose scoped despatch writes its own application.
  */
 export async function recordWholeOrderDespatchApplications(
-  client: Pick<typeof db, 'wmsOrderPushLink' | 'shipment' | 'salesOrder' | 'wmsDespatchApplication'>,
+  client: Pick<typeof db, 'wmsOrderPushLink' | 'shipment' | 'salesOrder' | 'wmsDespatchApplication' | 'wmsOrderPushItem'>,
   orderId: string,
   drivenShipmentIds: readonly string[],
+  despatchExternalOrderId: string | null,
 ): Promise<void> {
-  let link: { id: string; scopeVersion: number }
+  let link: { id: string; scopeVersion: number; externalOrderId: string }
   let already: string[] = []
+  let failures = 0
+  let firstError: unknown = null
   try {
-    const row = await client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { id: true, scopeVersion: true, scopeMode: true, createdAt: true, pushWarehouseId: true } })
-    if (!row || row.scopeMode === 'MIXED') return
-    link = { id: row.id, scopeVersion: row.scopeVersion }
+    const row = await client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { id: true, scopeVersion: true, scopeMode: true, externalOrderId: true, pushWarehouseId: true } })
+    // No warehouse order on the link = no episode to record against.
+    if (!row || row.scopeMode === 'MIXED' || !row.externalOrderId) return
+    // The despatch being applied belongs to the warehouse order the caller read. If the link has moved on (re-push, replay, adoption) or the caller cannot say,
+    // its shipments are NOT evidence for the link's current warehouse order: record nothing, and say so.
+    if (!despatchExternalOrderId || despatchExternalOrderId !== row.externalOrderId) {
+      await warnDespatchRecordFailed(orderId, 1, new Error(despatchExternalOrderId ? 'the push link moved to another warehouse order while the despatch was applied' : 'the despatch did not say which warehouse order it came from'))
+      return
+    }
+    link = { id: row.id, scopeVersion: row.scopeVersion, externalOrderId: despatchExternalOrderId }
     try {
       const orderRow = await client.salesOrder.findUnique({ where: { id: orderId }, select: { shipFromWarehouseId: true } })
       const warehouseId = row.pushWarehouseId ?? orderRow?.shipFromWarehouseId ?? null
-      const rows = await client.shipment.findMany({
-        where: { orderId, status: 'SHIPPED', id: { notIn: [...drivenShipmentIds] }, shippedAt: { gte: row.createdAt }, ...(warehouseId ? { warehouseId } : {}) },
-        select: { id: true },
-      })
-      already = rows.map((shipment) => shipment.id)
+      const episode = await client.wmsOrderPushItem.aggregate({ where: { linkId: row.id, externalOrderId: row.externalOrderId }, _min: { createdAt: true } })
+      const episodeStart = episode._min.createdAt ?? null
+      if (warehouseId && episodeStart) {
+        const rows = await client.shipment.findMany({
+          where: { orderId, status: 'SHIPPED', id: { notIn: [...drivenShipmentIds] }, shippedAt: { gte: episodeStart }, warehouseId },
+          select: { id: true },
+        })
+        already = rows.map((shipment) => shipment.id)
+      }
     } catch (readError) {
       console.error('[external-fulfillment] could not read the already-shipped shipments to record against the link:', readError)
+      failures += 1
+      firstError ??= readError
     }
   } catch (readError) {
     console.error('[external-fulfillment] could not read the push link to record the warehouse despatch against:', readError)
+    await warnDespatchRecordFailed(orderId, 1, readError)
     return
   }
   const candidates = [...new Set([...drivenShipmentIds, ...already])]
@@ -1497,11 +1524,34 @@ export async function recordWholeOrderDespatchApplications(
     try {
       await client.wmsDespatchApplication.upsert({
         where: { idempotencyKey },
-        create: { linkId: link.id, scopeVersion: link.scopeVersion, idempotencyKey, shipmentIds: [shipmentId] },
-        update: {},
+        create: { linkId: link.id, scopeVersion: link.scopeVersion, idempotencyKey, shipmentIds: [shipmentId], externalOrderId: link.externalOrderId },
+        // A re-record re-stamps the row (a pre-column row, or one the earlier warehouse order wrote for a shipment this despatch now accounts for); a pre-column row with no read-back items to bound the repair is never re-recorded.
+        update: { externalOrderId: link.externalOrderId },
       })
     } catch (recordError) {
+      if ((recordError as { code?: string } | null)?.code === 'P2002') continue
       console.error('[external-fulfillment] could not record the warehouse despatch of a shipment against its link:', recordError)
+      failures += 1
+      firstError ??= recordError
     }
+  }
+  if (failures > 0) await warnDespatchRecordFailed(orderId, failures, firstError)
+}
+
+/** One WARNING per despatch whose record could not be written in full: the order's no-refund close keeps refusing until a later poll writes it, and the operator should know why. */
+async function warnDespatchRecordFailed(orderId: string, failures: number, error: unknown): Promise<void> {
+  try {
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action: 'wms_despatch_record_failed',
+      tag: 'sync',
+      level: 'WARNING',
+      description: `The warehouse despatch was applied but ${failures} part(s) of its record against the push link could not be written; closing the order without a refund keeps refusing until the next poll of the warehouse writes it`,
+      metadata: { failures, error: error instanceof Error ? error.message : 'unknown error' },
+      resolveUser: false,
+    })
+  } catch (logError) {
+    console.error('[external-fulfillment] could not log the failed despatch record:', logError)
   }
 }

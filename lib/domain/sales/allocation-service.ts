@@ -2995,14 +2995,18 @@ export const SENT_REFUND_SAFETY_MS = 60_000
  * warehouse, and units that came back (not subtracted) do not change that. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
  * order lines named in `sentLineSkus` at their ordered quantity LESS the units refunded when the push was built (the push sends ordered minus refunded; only
  * a refund recorded at least {@link SENT_REFUND_SAFETY_MS} before the link was last sent counts, so a refund the warehouse may not have seen never lowers the
- * cover that is required). Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
+ * cover that is required). That timestamp rule is only the FALLBACK, for a link whose record carries no per-line quantity: a record written with a create or an
+ * applied line amendment names the quantity SENT per line (`sentLineSkus[line].qty`), which is used as it stands, so neither a refused amendment (the warehouse order
+ * is past NEW) nor a refund recorded since can lower or raise what is required, and a refund deleted afterwards does not leave the close refusing forever. A whole-order
+ * link counts only the applications of its CURRENT warehouse order (`externalOrderId`): a re-push, replay or adoption gives it a new warehouse order, and the
+ * earlier one's records prove nothing about it. Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
  * what those shipments carried for that line. Anything that cannot be established (no record of what was sent, no application, a line or recipe that is
  * unknown) reads as NOT despatched: the close then keeps refusing.
  */
 export async function wmsSentScopeDespatched(
   client: Prisma.TransactionClient | typeof db,
   link: {
-    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null
+    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null; externalOrderId: string | null
     scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
   },
   orderId: string,
@@ -3012,8 +3016,15 @@ export async function wmsSentScopeDespatched(
     where: { orderId },
     select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
   })
+  const recorded = !mixed && link.sentLineSkus && typeof link.sentLineSkus === 'object' ? (link.sentLineSkus as Record<string, { qty?: unknown } | null>) : {}
+  const sentQtyOf = (lineId: string): Prisma.Decimal | null => {
+    const qty = recorded[lineId]?.qty
+    return typeof qty === 'number' && Number.isFinite(qty) && qty >= 0 ? toDecimal(qty) : null
+  }
+  // Whole-order evidence belongs to ONE warehouse order: without one on the link there is nothing to prove against.
+  if (!mixed && !link.externalOrderId) return false
   const refundedByLine = new Map<string, Prisma.Decimal>()
-  if (!mixed && link.pushedAt) {
+  if (!mixed && link.pushedAt && Object.keys(recorded).some((lineId) => sentQtyOf(lineId) === null)) {
     const refunds = await client.salesOrderRefund.findMany({
       where: { orderId, deletedAt: null, createdAt: { lte: new Date(link.pushedAt.getTime() - SENT_REFUND_SAFETY_MS) } },
       select: { lines: { select: { salesOrderLineId: true, qty: true } } },
@@ -3029,13 +3040,15 @@ export async function wmsSentScopeDespatched(
     ? link.scopeLines.filter((line) => line.scopeVersion === link.scopeVersion).map((line) => ({ lineId: line.orderLineId, qty: toDecimal(line.quantity as never) }))
     : (link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>) : [])
       .map((lineId) => {
+        const recordedQty = sentQtyOf(lineId)
+        if (recordedQty) return { lineId, qty: recordedQty }
         const ordered = toDecimal(lines.find((line) => line.id === lineId)?.qty ?? 0)
         const covered = ordered.sub(refundedByLine.get(lineId) ?? toDecimal(0))
         return { lineId, qty: covered.lt(0) ? toDecimal(0) : covered }
       })
   if (sent.length === 0) return false
   const applications = await client.wmsDespatchApplication.findMany({
-    where: { linkId: link.id, ...(mixed ? { scopeVersion: link.scopeVersion } : {}) },
+    where: { linkId: link.id, ...(mixed ? { scopeVersion: link.scopeVersion } : { externalOrderId: link.externalOrderId }) },
     select: { shipmentIds: true },
   })
   const shipmentIds = [...new Set(applications.flatMap((application) => (Array.isArray(application.shipmentIds) ? application.shipmentIds : []).filter((id): id is string => typeof id === 'string')))]

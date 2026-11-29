@@ -1515,7 +1515,9 @@ test('no-refund close H2: refused while the warehouse still holds a live order f
 
 /** Records that the warehouse's own despatch drove these shipments to SHIPPED (what the close accepts as proof). */
 async function recordWmsDespatch(rig: Rig, linkId: string, scopeVersion: number, shipmentIds: string[], key: string) {
-  await rig.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion, idempotencyKey: key, shipmentIds } })
+  // Stamped with the link's current warehouse order, as the writer does: a whole-order link counts only the applications of its current warehouse order.
+  const { externalOrderId } = await rig.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: linkId }, select: { externalOrderId: true } })
+  await rig.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion, idempotencyKey: key, shipmentIds, externalOrderId } })
 }
 
 test('no-refund close M-A/M-B (mixed scope): only the despatch application\'s shipments count; DEAD_LETTER only when no create was ever dispatched', { skip }, async () => {
@@ -1609,6 +1611,10 @@ test('no-refund close MED-1: a whole-order link with sent units undespatched, or
     await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[0].id], `${link.id}:shipment:${shipments[0].id}`)
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first|has not finished despatching/)
     assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).status, 'ALLOCATED')
+    // Both shipments recorded, then the order is pushed again (a new warehouse order on the same link): the earlier order's records prove nothing.
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[1].id], `${link.id}:shipment:${shipments[1].id}`)
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { externalOrderId: 'MS-F-REPUSH' } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first|has not finished despatching/)
   } finally {
     await clean(rig, fixtures)
     await close(rig)

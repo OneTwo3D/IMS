@@ -832,23 +832,26 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
 
 /**
  * The SKU actually sent for each order line, for the link's record (WmsOrderPushLink.sentLineSkus): every goods line the payload carried (a MIXED scope: the
- * lines of the scope), keyed by line id. Decided by sentSkuForLine, so it is exactly what buildPushInput put on the wire.
+ * lines of the scope), keyed by line id, with the quantity sent for the line (ordered less refunded, as buildLines puts it on the wire). Decided by
+ * sentSkuForLine, so it is exactly what buildPushInput put on the wire. Written ONLY with a create or an applied line amendment (never with a refused one).
  */
-export function sentLineSkusOf(order: OrderForPush, scope?: MixedScope): Record<string, { own: string; sent: string }> {
-  const out: Record<string, { own: string; sent: string }> = {}
+export function sentLineSkusOf(order: OrderForPush, scope?: MixedScope): Record<string, { own: string; sent: string; qty?: number }> {
+  const out: Record<string, { own: string; sent: string; qty?: number }> = {}
   if (scope?.mode === 'MIXED') {
     // The record is built from the exact lines buildPushInput sent (the scope's lines, with the scope line's own SKU), not from the order's lines.
     for (const line of scope.lines) {
       if (!line.lineId || !line.sku) continue
-      out[line.lineId] = { own: line.sku, sent: sentSkuForLine({ id: line.lineId, sku: line.sku, productId: order.lines.find((l) => l.id === line.lineId)?.productId }, order.skuRemap, order.sentSkuByLine) }
+      const qty = Number(line.quantity)
+      out[line.lineId] = { own: line.sku, sent: sentSkuForLine({ id: line.lineId, sku: line.sku, productId: order.lines.find((l) => l.id === line.lineId)?.productId }, order.skuRemap, order.sentSkuByLine), ...(Number.isFinite(qty) && qty >= 0 ? { qty } : {}) }
     }
     return out
   }
   const refunded = refundedQtyByLine(order)
   for (const line of order.lines) {
     if (!line.id || !line.sku || isMirroredFeeLine(line)) continue
-    if (Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0)) <= 0) continue
-    out[line.id] = { own: line.sku, sent: sentSkuForLine(line, order.skuRemap, order.sentSkuByLine) }
+    const sentQty = Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0))
+    if (sentQty <= 0) continue
+    out[line.id] = { own: line.sku, sent: sentSkuForLine(line, order.skuRemap, order.sentSkuByLine), qty: sentQty }
   }
   return out
 }
@@ -857,16 +860,17 @@ export function sentLineSkusOf(order: OrderForPush, scope?: MixedScope): Record<
  * The link's record after a PARTIALLY applied amendment: the record it already holds plus the lines the failed attempt had already added (their `addedSkus`
  * are what was put on the wire), keyed by line id. Null when nothing is to be added. Lines the record already holds under the same snapshot SKU are not touched.
  */
-export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefined, addedSkus: readonly string[]): Record<string, { own: string; sent: string }> | null {
+export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefined, addedSkus: readonly string[]): Record<string, { own: string; sent: string; qty?: number }> | null {
   if (addedSkus.length === 0) return null
   const added = new Set(addedSkus.map((sku) => normaliseSkuForHold(sku)))
-  const out: Record<string, { own: string; sent: string }> = { ...(order.sentSkuByLine ?? {}) }
+  const out: Record<string, { own: string; sent: string; qty?: number }> = { ...(order.sentSkuByLine ?? {}) }
   let changed = false
   for (const [lineId, entry] of Object.entries(sentLineSkusOf(order, scope))) {
     const held = out[lineId]
     if (held && normaliseSkuForHold(held.own) === normaliseSkuForHold(entry.own)) continue
     if (!added.has(normaliseSkuForHold(entry.sent))) continue
-    out[lineId] = entry
+    // The quantity is NOT carried over from the plan: a partly applied amendment never proved what the warehouse holds, so the line has no recorded quantity and the close falls back (fail closed).
+    out[lineId] = { own: entry.own, sent: entry.sent }
     changed = true
   }
   return changed ? out : null
@@ -917,7 +921,7 @@ type LinkWrite = {
   courierForm?: string | null
   courierFormName?: string | null
   /** The SKU sent for each order line (see WmsOrderPushLink.sentLineSkus). Written with the create and with every applied line amendment; null clears it (a link bound to a warehouse order with no record of what it was sent). */
-  sentLineSkus?: Record<string, { own: string; sent: string }> | null
+  sentLineSkus?: Record<string, { own: string; sent: string; qty?: number }> | null
   totalMismatchPence?: number | null
   dispatchFailureCount?: number
   dispatchLastError?: string | null
