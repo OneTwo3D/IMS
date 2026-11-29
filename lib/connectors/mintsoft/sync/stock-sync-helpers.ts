@@ -431,8 +431,14 @@ export type MintsoftAlignDownInput = {
   unlinkedOrderQty?: number
   /** An IGNORED QTY_MISMATCH discrepancy exists for this product in this warehouse: an operator excluded it, so align-down leaves it alone. */
   ignoredDiscrepancy?: boolean
-  /** The binding's stock sync interval; the persistence evidence must have been seen within twice this before the run start. */
-  syncFrequencyMinutes?: number
+  /**
+   * When the IMMEDIATELY PREVIOUS COMPLETED run of this binding started (read once per run). The persistence evidence must come from that run:
+   * the prior discrepancy's `lastSeenAt` must be at or after it. `null` = there is no previous completed run (the last one failed, or this is the
+   * first), so the sighting cannot be "the same delta on the run before" and the run re-arms. `undefined` = not supplied (the check is skipped).
+   * A wall-clock window (the old 2x sync frequency) was wrong both ways: a cron whose gap is the interval plus run time (about 2x at freq 60) sat on
+   * its edge, and a frequency below the cron interval never fired.
+   */
+  previousRunStartedAt?: Date | string | null
   /**
    * The OPEN QTY_MISMATCH discrepancy recorded by a PREVIOUS run, read BEFORE this
    * run upserts it. Null when this is the first run that sees the mismatch.
@@ -487,7 +493,7 @@ export function adjustmentPostingWouldBeRefused(params: {
 
 export type MintsoftAlignDownDecision =
   | { action: 'apply'; qty: number }
-  | { action: 'hold'; reason: string }
+  | { action: 'hold'; reason: string; /** The gate that decided, for the gates whose hold rows are logged separately. */ gate?: 'in_flight' | 'unlinked' }
 
 /**
  * Decide whether a NEGATIVE Mintsoft delta (IMS holds more than the WMS — the
@@ -571,6 +577,7 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     return {
       action: 'hold',
       reason: `${input.inFlightDispatchQty} unit(s) of this product are despatched at the WMS but not yet recorded as shipped in IMS — the lower Mintsoft balance is that despatch, not shrinkage. Align-down resumes once the despatch is recorded.`,
+      gate: 'in_flight',
     }
   }
 
@@ -578,6 +585,7 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     return {
       action: 'hold',
       reason: `${input.unlinkedOrderQty} unit(s) of this product are allocated to open orders with no IMS push link to Mintsoft (an order the woo-mintsoft bridge sent may already be despatched at the WMS but not yet recorded as shipped in IMS). Align-down resumes once those orders are shipped, cancelled or linked.`,
+      gate: 'unlinked',
     }
   }
 
@@ -585,15 +593,17 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
   const priorSeenAt = prior ? new Date(prior.lastSeenAt).getTime() : null
   const runStart = new Date(input.runStartedAt).getTime()
   const priorMatchesCurrentDelta = prior?.delta != null && Math.abs(prior.delta - input.delta) < 0.0001
-  // The evidence must be RECENT: seen within ~2 sync intervals before this run started. An OPEN row from days ago (or from before a deploy
-  // that stopped every run refreshing it) is not "the same delta two runs in a row"; it re-arms instead.
-  const maxAgeMs = input.syncFrequencyMinutes != null && input.syncFrequencyMinutes > 0 ? input.syncFrequencyMinutes * 2 * 60_000 : null
-  const priorIsStale = maxAgeMs != null && priorSeenAt != null && runStart - priorSeenAt > maxAgeMs
+  // The evidence must come from the IMMEDIATELY PREVIOUS COMPLETED run of this binding: the prior sighting's lastSeenAt is at or after that run's start.
+  // An OPEN row older than that run (left from days ago, or from before a failed/skipped run that never refreshed it) is not "the same delta on two
+  // runs in a row"; it re-arms. No previous completed run at all re-arms too.
+  const hasRunBasis = input.previousRunStartedAt !== undefined
+  const previousRunStart = input.previousRunStartedAt ? new Date(input.previousRunStartedAt).getTime() : null
+  const priorIsStale = hasRunBasis && priorSeenAt != null && (previousRunStart == null || priorSeenAt < previousRunStart)
   if (!prior || priorSeenAt == null || priorSeenAt >= runStart || !priorMatchesCurrentDelta || priorIsStale) {
     return {
       action: 'hold',
       reason: priorIsStale
-        ? 'Re-armed: the previous sighting of this delta is older than two sync intervals and is not evidence; a later pass must see the same delta again before align-down acts on it.'
+        ? 'Re-armed: the previous sighting of this delta did not come from the immediately preceding completed sync run, so it is not evidence; a later pass must see the same delta again on consecutive runs before align-down acts on it.'
         : 'Armed: will auto-correct on the next sync run if the same delta persists (in-flight dispatches get one cycle to land).',
     }
   }

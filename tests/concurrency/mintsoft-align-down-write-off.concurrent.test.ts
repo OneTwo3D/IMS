@@ -277,7 +277,7 @@ test('an open allocated order with no IMS push link (a woo-mintsoft bridge order
   })
 })
 
-test('stale persistence evidence re-arms instead of writing off: an OPEN discrepancy last seen beyond 2x the sync interval is not "the same delta twice"', SKIP, async () => {
+test('stale persistence evidence re-arms instead of writing off: an OPEN discrepancy older than the previous run is not "the same delta twice"', SKIP, async () => {
   const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 60 })
   await withCronOff(async () => {
     await run(t.binding.id) // arms
@@ -335,5 +335,55 @@ test('no inventory account mapped (accounting connected) holds align-down even w
       await assertNothingBooked(t, 'no inventory account')
       for (const message of await discrepancyMessages(t)) assert.match(message, /no inventory account is mapped/)
     } finally { accountingOverride.noInventoryAccount = false }
+  })
+})
+
+test('cadence: the sighting only has to come from the immediately previous completed run, whatever the wall-clock gap (hourly cron at freq 60 ~120 min, freq 15)', SKIP, async () => {
+  for (const [freq, gapMinutes] of [[60, 121], [15, 61], [15, 30]] as const) {
+    const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: freq })
+    await withCronOff(async () => {
+      await run(t.binding.id) // arms
+      await assertNothingBooked(t, `arming (freq ${freq})`)
+      // age the previous run and its sightings together, as a real gap would
+      const shift = (d: Date) => new Date(d.getTime() - gapMinutes * 60_000)
+      for (const j of await t.db.wmsSyncJob.findMany({ where: { warehouseId: t.warehouse.id } })) await t.db.wmsSyncJob.update({ where: { id: j.id }, data: { startedAt: shift(j.startedAt), finishedAt: j.finishedAt ? shift(j.finishedAt) : null } })
+      for (const d of await t.db.wmsStockDiscrepancy.findMany({ where: { warehouseId: t.warehouse.id } })) await t.db.wmsStockDiscrepancy.update({ where: { id: d.id }, data: { lastSeenAt: shift(d.lastSeenAt) } })
+      await run(t.binding.id)
+      for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `freq ${freq}, gap ${gapMinutes}: ${row.SKU} written off on the second run`)
+    })
+  }
+})
+
+test('cadence: a failed run between the arming run and this one re-arms, and the run after fires', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'FAILED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date() } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await run(t.binding.id)
+    await assertNothingBooked(t, 'run after a failed run')
+    for (const message of await discrepancyMessages(t)) assert.match(message, /Re-armed/)
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once consecutive runs saw it`)
+  })
+})
+
+test('breaker notification is on state change only: a 3rd identical tripped run sends nothing new; changed limits notify again', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 })
+  const mine = () => notifications.filter((n) => n.userId === t.userId && /circuit breaker/.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // arms
+    await run(t.binding.id) // trips: notifies
+    assert.equal(mine(), 1)
+    await run(t.binding.id) // same trip again
+    await run(t.binding.id)
+    assert.equal(mine(), 1, 'an unchanged trip does not notify again')
+    const job = await t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: { startedAt: 'desc' } })
+    assert.equal((job.summary as { alignDownBreaker?: { tripped: boolean } } | null)?.alignDownBreaker?.tripped, true, 'still recorded on every run')
+    await assertNothingBooked(t, 'held runs')
+    await t.db.externalWmsBinding.update({ where: { id: t.binding.id }, data: { discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 3 } } })
+    await run(t.binding.id)
+    assert.equal(mine(), 2, 'changed limits are a state change')
   })
 })
