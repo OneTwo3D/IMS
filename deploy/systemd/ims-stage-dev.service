@@ -49,7 +49,8 @@ RestrictRealtime=true
 LockPersonality=true
 # NOTE: no MemoryDenyWriteExecute (breaks the V8 JIT).
 
-# Deliberately no `SupplementaryGroups=crontab` (o3d-jjdm); the stage host's installed unit has none either. Under
+# cron-spool: not granted
+# Deliberately no `SupplementaryGroups=crontab`; the stage host's installed unit has none either. Under
 # NoNewPrivileges=true the setgid transition on /usr/bin/crontab does not happen, so a Settings -> System -> Scheduler
 # save fails with a permission error under this unit and the host crontab is managed by hand (or by install.sh /
 # deploy.sh as root). To let the in-app Scheduler write it, add `SupplementaryGroups=crontab` and re-run

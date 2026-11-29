@@ -90,7 +90,7 @@ ReadWritePaths=/opt/ims/onetwo3d-ims/.next
 ReadWritePaths=/opt/ims/onetwo3d-ims/uploads
 ReadWritePaths=/opt/ims/onetwo3d-ims/public/uploads
 
-# --- The cron spool the Scheduler writes (o3d-jjdm) ---
+# --- The cron spool the Scheduler writes ---
 #
 # WITHOUT THESE TWO LINES THE SCHEDULER CANNOT READ OR WRITE THE CRONTAB UNDER THIS UNIT, and every
 # Settings -> System -> Scheduler save fails. Measured on the deployment host, same binary, three

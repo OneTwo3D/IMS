@@ -39,6 +39,10 @@ compiles routes on first request (auth.setup then flakes past Playwright timeout
 ballooned to multi-GB caches. **Cost:** a code/schema/prisma change is NOT hot-reloaded — you
 must rebuild and restart (below). A test-only change needs neither.
 
+The unit deliberately does **not** grant `SupplementaryGroups=crontab` (the e2e suite would reach
+the host's real crontab); the unit file records that with a `# cron-spool: not granted` comment,
+which the unit-policy test in `tests/settings/crontab-reconcile-serialization.test.ts` accepts.
+
 ## Running the suite
 
 ```bash
