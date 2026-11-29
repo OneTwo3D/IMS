@@ -594,7 +594,8 @@ for (const direction of ['receipt-first', 'bill-first'] as const) {
     const ref = async (id: string) => (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id }, select: { xeroBatchRef: true } })).xeroBatchRef
     const [firstType, firstDelta, lateType, lateDelta] = direction === 'receipt-first' ? ['RECEIPT', '50', 'BILL', '-50'] as const : ['BILL', '-50', 'RECEIPT', '50'] as const
     await withXeroCutoff(floor, async () => {
-      const logsBefore = (await grirLogs()).length
+      const knownLogs = new Set((await grirLogs()).map((l) => l.id))
+      const logsBefore = knownLogs.size
       const first = await mk(firstType, 'after-floor', midnight(Date.now()), firstDelta)
       const r1 = await runDailyBatchSync()
       assert.equal(r1.errors.length, 0, r1.errors.join('; '))
@@ -606,7 +607,7 @@ for (const direction of ['receipt-first', 'bill-first'] as const) {
       assert.equal(r2.grirPreCutoff, undefined, 'the order is not marked pre-cut-off')
       const lateRef = await ref(late.id)
       assert.ok(lateRef !== null && lateRef.startsWith('GRIR-'), `reclassed, got ${lateRef}`)
-      const added = (await grirLogs()).slice(logsBefore)
+      const added = (await grirLogs()).filter((l) => !knownLogs.has(l.id))
       assert.equal(added.length, 2)
       const lateLog = added.find((l) => l.referenceId === lateRef)!
       assert.equal(lateLog.status, 'PENDING', 'queued, not shadowed by the cut-off')
