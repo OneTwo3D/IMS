@@ -29,7 +29,7 @@ export type NoRefundCloseFacts = {
 /**
  * What the close needs to know about the order's warehouse push link. `attempts` / `pushedAt` / `externalOrderId` are the three columns of
  * `wmsOrderMayExist` / `wmsCreateOutcomeIsAmbiguous` (lib/domain/wms/order-push-sweep.ts, which this pure module cannot import without a cycle; a test pins
- * `createNeverDispatched` to those two functions). `despatchSettledAt` and the scope facts say whether the warehouse still holds anything for this order.
+ * `createNeverDispatched` to those two functions). `sentScopeDespatched` says whether the warehouse still holds anything for this order.
  */
 export type NoRefundCloseWmsLink = {
   state: string
@@ -39,8 +39,11 @@ export type NoRefundCloseWmsLink = {
   despatchSettledAt: Date | string | null
   /** The link's scope changed locally and the change has not been sent, or it is frozen because it could not be: the warehouse's picture of this order is not IMS's. */
   scopeOpen: boolean
-  /** The order's mixed-warehouse scope for this link still has units no despatch has covered (read from the scope lines and the shipments of the push warehouse). */
-  undespatchedScope: boolean
+  /**
+   * Everything the warehouse was sent (the mixed scope's lines, or a whole-order push's sent lines) has been despatched, per component requirement, by the
+   * shipments the link's own despatch applications name (`wmsSentScopeDespatched`). False when that cannot be proven.
+   */
+  sentScopeDespatched: boolean
 }
 
 /** No warehouse order exists AND no create was ever dispatched (same answer as `!wmsOrderMayExist && !wmsCreateOutcomeIsAmbiguous`). */
@@ -93,11 +96,11 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
     }
     // SYNCED / MERGED with the warehouse's part despatched and applied: nothing more will come from it and IMS never cancels it there, so it is not "live"
     // unless the scope changed or part of it is still undespatched.
-    if ((link.state === 'SYNCED' || link.state === 'MERGED') && link.despatchSettledAt && !link.scopeOpen && !link.undespatchedScope) return { eligible: true }
+    if ((link.state === 'SYNCED' || link.state === 'MERGED') && link.sentScopeDespatched && !link.scopeOpen) return { eligible: true }
     return {
       eligible: false,
-      reason: link.despatchSettledAt && (link.scopeOpen || link.undespatchedScope)
-        ? 'The warehouse has despatched its part, but part of what IMS sent it has not been despatched (or the sent scope changed afterwards). Check with the warehouse first, then close the order here.'
+      reason: link.despatchSettledAt || link.sentScopeDespatched || link.scopeOpen
+        ? 'IMS cannot show that everything the warehouse was sent has been despatched (part of it is undespatched, the sent scope changed afterwards, or the despatch was not recorded against this order). Check with the warehouse first, then close the order here.'
         : 'The warehouse still holds an order for this one that has not finished despatching, and the part not despatched would stay live there. Let the warehouse finish it, or have it cancelled at the warehouse, then close the order here.',
     }
   }
