@@ -1387,23 +1387,29 @@ test('no-refund close H2: refused while the warehouse still holds a live order f
   }
 })
 
-test('no-refund close M-A/M-B: settled-and-nothing-left allowed; settled with undespatched scope refused; DEAD_LETTER only when no create was ever dispatched', { skip }, async () => {
+/** Records that the warehouse's own despatch drove these shipments to SHIPPED (what the close accepts as proof). */
+async function recordWmsDespatch(rig: Rig, linkId: string, scopeVersion: number, shipmentIds: string[], key: string) {
+  await rig.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion, idempotencyKey: key, shipmentIds } })
+}
+
+test('no-refund close M-A/M-B (mixed scope): only the despatch application\'s shipments count; DEAD_LETTER only when no create was ever dispatched', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
   try {
     const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
-    const shipment = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { warehouseId: true } })
+    const shipment = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { id: true, warehouseId: true } })
     const link = await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'MS-1', state: 'SYNCED', attempts: 1, pushedAt: new Date(), scopeMode: 'MIXED', scopeVersion: 1, pushWarehouseId: shipment.warehouseId, despatchSettledAt: new Date() } })
-    // The warehouse was sent all 4 units but only 2 have shipped from it: undespatched scope -> refused.
+    // The warehouse was sent all 4 units but only 2 have shipped: undespatched even with the settled stamp and the application -> refused.
     await rig.db.wmsOrderPushScopeLine.create({ data: { linkId: link.id, scopeVersion: 1, orderLineId: fx.lineId, sku: 'x', quantity: 4 } })
+    await recordWmsDespatch(rig, link.id, 1, [shipment.id], `${link.id}:1`)
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
-    // Scope covers exactly what shipped: settled and nothing left -> allowed.
+    // Plain SYNCED (not settled, nothing proven) is refused.
     await rig.db.wmsOrderPushScopeLine.updateMany({ where: { linkId: link.id }, data: { quantity: 2 } })
-    // Plain SYNCED (not settled) is refused.
+    await rig.db.wmsDespatchApplication.deleteMany({ where: { linkId: link.id } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
     await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { despatchSettledAt: null } })
     await assert.rejects(closeOrder(rig, fx.orderId), /has not finished despatching/)
-    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { despatchSettledAt: new Date() } })
-    // DEAD_LETTER with a create dispatched (attempts) or an id: refused.
+    // DEAD_LETTER with an id recorded, or with a create dispatched: refused.
     await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { state: 'DEAD_LETTER' } })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
     await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 2 } })
@@ -1417,15 +1423,66 @@ test('no-refund close M-A/M-B: settled-and-nothing-left allowed; settled with un
   }
 })
 
-test('no-refund close M-B: a settled link whose scope covers exactly what shipped lets the close through', { skip }, async () => {
+test('no-refund close M-B (mixed scope): a scope the application\'s shipments cover exactly lets the close through; a hand shipment from the same warehouse does not count', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
   try {
     const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
-    const shipment = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { warehouseId: true } })
+    const shipment = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { id: true, warehouseId: true } })
     const link = await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'MS-2', state: 'SYNCED', attempts: 1, pushedAt: new Date(), scopeMode: 'MIXED', scopeVersion: 1, pushWarehouseId: shipment.warehouseId, despatchSettledAt: new Date() } })
     await rig.db.wmsOrderPushScopeLine.create({ data: { linkId: link.id, scopeVersion: 1, orderLineId: fx.lineId, sku: 'x', quantity: 2 } })
+    // The 2 shipped units were a manual IMS shipment from the same warehouse: the application names none -> refused.
+    await recordWmsDespatch(rig, link.id, 1, [], `${link.id}:1`)
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    await rig.db.wmsDespatchApplication.deleteMany({ where: { linkId: link.id } })
+    await recordWmsDespatch(rig, link.id, 1, [shipment.id], `${link.id}:1`)
     assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+/** A partly shipped order with a SECOND line the warehouse was never sent and IMS never shipped; line 1 (4 units) is fully shipped across two shipments, both journaled. */
+async function fullScopePartlySent(rig: Rig, fixtures: Fixture[]) {
+  const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+  await rig.db.salesOrderLine.create({ data: { orderId: fx.orderId, productId: fx.productId, description: 'unsent', qty: 3, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 0, taxBase: 0, totalForeign: 30, totalBase: 30 } })
+  await fx.ship(2, noonDaysAgo(1))
+  assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+  await settleBatchJournals(rig, 'full')
+  const shipments = await rig.db.shipment.findMany({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { id: true, warehouseId: true } })
+  assert.equal(shipments.length, 2)
+  const link = await rig.db.wmsOrderPushLink.create({
+    data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'MS-F', state: 'SYNCED', attempts: 1, pushedAt: new Date(), pushWarehouseId: shipments[0].warehouseId, sentLineSkus: { [fx.lineId]: { own: 'x', sent: 'x' } } },
+  })
+  return { fx, link, shipments }
+}
+
+test('no-refund close MED-1: a whole-order (FULL scope) link, partly sent, with all SENT units despatched by recorded warehouse despatches, lets the close through', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx, link, shipments } = await fullScopePartlySent(rig, fixtures)
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[0].id], `${link.id}:shipment:${shipments[0].id}`)
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[1].id], `${link.id}:shipment:${shipments[1].id}`)
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close MED-1: a whole-order link with sent units undespatched, or only a hand shipment from the same warehouse, or no recorded despatch, is refused', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx, link, shipments } = await fullScopePartlySent(rig, fixtures)
+    // No recorded warehouse despatch at all: the shipments could be hand shipments from the push warehouse.
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first|has not finished despatching/)
+    // One despatch recorded: 2 of the 4 sent units.
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[0].id], `${link.id}:shipment:${shipments[0].id}`)
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first|has not finished despatching/)
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).status, 'ALLOCATED')
   } finally {
     await clean(rig, fixtures)
     await close(rig)
@@ -1502,7 +1559,7 @@ test('no-refund close L6: an order whose goods have all shipped has nothing to r
     await fx.ship(4, noonDaysAgo(2))
     assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
     await voidInvoice(rig, suffix)
-    await assert.rejects(closeOrder(rig, fx.orderId), /nothing left to release/)
+    await assert.rejects(closeOrder(rig, fx.orderId), /Nothing is left on this order to release/)
     const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
     assert.equal(order.status, 'ALLOCATED')
     assert.equal(order.noRefundClosedAt, null)

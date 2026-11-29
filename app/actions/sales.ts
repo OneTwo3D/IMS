@@ -188,6 +188,7 @@ import {
   closeOrderWithoutRefundInTx,
   lockSalesOrder,
   noRefundCloseFacts,
+  wmsSentScopeDespatched,
   releaseOrderAllocationsForDeallocationInTx,
   releaseOrderAllocationsInTx,
   updateSalesOrderStatusUnderLock,
@@ -1166,7 +1167,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const closeRow = NO_REFUND_CLOSE_FROM_STATUSES.has(so.status)
     ? await db.salesOrder.findUnique({ where: { id }, select: NO_REFUND_CLOSE_ORDER_SELECT })
     : null
-  const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow)).eligible : false
+  const closeScopeDespatched = closeRow?.wmsOrderPush ? await wmsSentScopeDespatched(db, closeRow.wmsOrderPush, id) : false
+  const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow, closeScopeDespatched)).eligible : false
 
   return {
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),

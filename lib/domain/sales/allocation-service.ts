@@ -2916,63 +2916,106 @@ export const NO_REFUND_CLOSE_ORDER_SELECT = {
   status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
   wmsOrderPush: {
     select: {
-      state: true, externalOrderId: true, attempts: true, pushedAt: true, despatchSettledAt: true,
+      id: true, state: true, externalOrderId: true, attempts: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
     },
   },
   accountingInvoiceId: true, revenueDeferralBasis: true, revenueDeferredDate: true,
   revenueDeferralUnwindOwedAt: true, revenueDeferralUnwoundAmount: true, revenueDeferralUnwindInvoiceId: true,
-  shipments: { select: { status: true, shipmentJournalDate: true, warehouseId: true, lines: { select: { lineId: true, qty: true } } } },
+  shipments: { select: { status: true, shipmentJournalDate: true } },
 } as const satisfies Prisma.SalesOrderSelect
 
-/** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT}. */
+/**
+ * Has everything the warehouse was SENT been despatched, as proven by the warehouse's own despatch applications?
+ *
+ * Evidence is ONLY the shipments named by the link's `WmsDespatchApplication` rows (the shipments a warehouse despatch drove to SHIPPED, for a mixed scope
+ * at the current scope version, for a whole-order link every application): a shipment IMS created or shipped by hand, one from before the push, or units
+ * that came back do not count, whatever warehouse they are from. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
+ * order lines named in `sentLineSkus` at their ordered quantity. Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
+ * what those shipments carried for that line. Anything that cannot be established (no record of what was sent, no application, a line or recipe that is
+ * unknown) reads as NOT despatched: the close then keeps refusing.
+ */
+export async function wmsSentScopeDespatched(
+  client: Prisma.TransactionClient | typeof db,
+  link: {
+    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown
+    scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
+  },
+  orderId: string,
+): Promise<boolean> {
+  const mixed = link.scopeMode === 'MIXED'
+  const lines = await client.salesOrderLine.findMany({
+    where: { orderId },
+    select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
+  })
+  const sent: Array<{ lineId: string; qty: Prisma.Decimal }> = mixed
+    ? link.scopeLines.filter((line) => line.scopeVersion === link.scopeVersion).map((line) => ({ lineId: line.orderLineId, qty: toDecimal(line.quantity as never) }))
+    : (link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>) : [])
+      .map((lineId) => ({ lineId, qty: toDecimal(lines.find((line) => line.id === lineId)?.qty ?? 0) }))
+  if (sent.length === 0) return false
+  const applications = await client.wmsDespatchApplication.findMany({
+    where: { linkId: link.id, ...(mixed ? { scopeVersion: link.scopeVersion } : {}) },
+    select: { shipmentIds: true },
+  })
+  const shipmentIds = [...new Set(applications.flatMap((application) => (Array.isArray(application.shipmentIds) ? application.shipmentIds : []).filter((id): id is string => typeof id === 'string')))]
+  if (shipmentIds.length === 0) return false
+  const shipped = await client.shipmentLine.findMany({
+    where: { shipmentId: { in: shipmentIds }, shipment: { orderId, status: 'SHIPPED' } },
+    select: { lineId: true, productId: true, qty: true },
+  })
+  const graph = await loadFulfillmentProductGraph(client as never, lines.map((line) => line.productId).filter((id): id is string => !!id))
+  for (const entry of sent) {
+    const line = lines.find((candidate) => candidate.id === entry.lineId)
+    if (!line || !line.productId) return false
+    const requirements = lineFulfillmentRequirements(
+      { id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements },
+      graph,
+    )
+    if (requirements.length === 0) return false
+    const factorByProduct = new Map<string, Prisma.Decimal>()
+    for (const requirement of requirements) {
+      factorByProduct.set(requirement.productId, (factorByProduct.get(requirement.productId) ?? toDecimal(0)).add(requirement.factor))
+    }
+    for (const [productId, factor] of factorByProduct) {
+      const carried = shipped
+        .filter((row) => row.lineId === entry.lineId && row.productId === productId)
+        .reduce((sum, row) => addMoney(sum, row.qty), toDecimal(0))
+      if (factor.mul(entry.qty).sub(carried).gt(ALLOCATION_EPSILON_DECIMAL)) return false
+    }
+  }
+  return true
+}
+
+/** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT} (and, for a warehouse link, {@link wmsSentScopeDespatched}). */
 export function noRefundCloseFacts(order: {
   status: string; archived: boolean; refundStatus: string
   accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
   revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
-  shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null; warehouseId: string; lines: ReadonlyArray<{ lineId: string; qty: unknown }> }>
+  shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
   wmsOrderPush: {
     state: string; externalOrderId: string | null; attempts: number; pushedAt: Date | null; despatchSettledAt: Date | null
-    scopeMode: string | null; scopeVersion: number; pushWarehouseId: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
-    scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
+    scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
   } | null
-}): NoRefundCloseFacts {
+}, sentScopeDespatched: boolean): NoRefundCloseFacts {
   const link = order.wmsOrderPush
-  let wmsLink: NoRefundCloseFacts['wmsLink'] = null
-  if (link) {
-    // What the warehouse was sent (the link's CURRENT scope version) against what its warehouse's shipments have carried, per order line. A mixed scope
-    // names the lines and quantities of this warehouse's part; units of that part not covered by a SHIPPED shipment from the push warehouse are still live
-    // there. A full-scope link has no scope lines: once settled, the whole warehouse order has been despatched. Kits ship as components, so a kit line's
-    // scope quantity is never covered one-for-one and reads as undespatched: refused, never wrongly allowed.
-    let undespatchedScope = false
-    if (link.scopeMode === 'MIXED') {
-      for (const scopeLine of link.scopeLines.filter((line) => line.scopeVersion === link.scopeVersion)) {
-        const shipped = order.shipments
-          .filter((shipment) => shipment.status === 'SHIPPED' && shipment.warehouseId === link.pushWarehouseId)
-          .flatMap((shipment) => shipment.lines)
-          .filter((line) => line.lineId === scopeLine.orderLineId)
-          .reduce((sum, line) => addMoney(sum, line.qty as never), toDecimal(0))
-        if (toDecimal(scopeLine.quantity as never).sub(shipped).gt(ALLOCATION_EPSILON_DECIMAL)) undespatchedScope = true
-      }
-    }
-    wmsLink = {
-      state: link.state,
-      externalOrderId: link.externalOrderId,
-      attempts: link.attempts,
-      pushedAt: link.pushedAt,
-      despatchSettledAt: link.despatchSettledAt,
-      scopeOpen: link.scopeDirtyAt !== null || link.scopeFrozenAt !== null,
-      undespatchedScope,
-    }
-  }
   return {
     status: order.status,
     archived: order.archived,
     refundStatus: order.refundStatus,
     invoiceGone: isInvoiceGoneDeferral(order),
     shipments: order.shipments,
-    wmsLink,
+    wmsLink: link
+      ? {
+        state: link.state,
+        externalOrderId: link.externalOrderId,
+        attempts: link.attempts,
+        pushedAt: link.pushedAt,
+        despatchSettledAt: link.despatchSettledAt,
+        scopeOpen: link.scopeDirtyAt !== null || link.scopeFrozenAt !== null,
+        sentScopeDespatched,
+      }
+      : null,
   }
 }
 
@@ -3020,7 +3063,8 @@ export async function closeOrderWithoutRefundInTx(
   if (!order) throw new PermanentStatusTransitionError('Order not found')
   // The durable marker: survives COMPLETED -> DELIVERED, so a repeat (a double click, a retried request) is a no-op whatever the status is now.
   if (order.noRefundClosedAt) return { outcome: 'already_closed' }
-  const verdict = assessNoRefundClose(noRefundCloseFacts(order))
+  const sentScopeDespatched = order.wmsOrderPush ? await wmsSentScopeDespatched(tx, order.wmsOrderPush, input.orderId) : false
+  const verdict = assessNoRefundClose(noRefundCloseFacts(order, sentScopeDespatched))
   if (!verdict.eligible) throw new PermanentStatusTransitionError(verdict.reason)
   await assertNoSalesInvoicePostingInFlight(tx, input.orderId, new Date())
 
@@ -3043,7 +3087,7 @@ export async function closeOrderWithoutRefundInTx(
   // Nothing to release and nothing owed: the order has nothing unshipped, it is not a partly shipped order to close this way. The trim plan decides
   // it per requirement (a kit owes its components, fee and note lines owe nothing, refunded units are not owed).
   if (trimmed.steps.length === 0 && trimmed.retiredPendingShipments.length === 0 && !trimmed.demandRemains) {
-    throw new PermanentStatusTransitionError('Everything on this order has already shipped, so there is nothing left to release. It completes through its shipments, not through this action.')
+    throw new PermanentStatusTransitionError('Nothing is left on this order to release or to ship: everything it still owed has shipped or been refunded. Closing without a refund frees unshipped units and there are none, so this action does nothing here; complete the order through its shipments (set it to Shipped) instead.')
   }
   // The units of the unshipped part, from the trim's own plan: each step is what was taken off its row. Which cost layers they stood in is the row's pinned
   // snapshot LESS what the dispatched shipments of that row actually consumed (their own snapshots: same layer first, then FIFO for a layer dispatch took

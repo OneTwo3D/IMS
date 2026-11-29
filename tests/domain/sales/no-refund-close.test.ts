@@ -6,7 +6,7 @@ import { isInvoiceGoneDeferral, unwindReversesAllocatedDebit, unwindRefusalAlloc
 
 const journaled = new Date('2026-11-20T12:00:00Z')
 function link(over: Partial<NoRefundCloseWmsLink> = {}): NoRefundCloseWmsLink {
-  return { state: 'SYNCED', externalOrderId: 'M-1', attempts: 1, pushedAt: journaled, despatchSettledAt: null, scopeOpen: false, undespatchedScope: false, ...over }
+  return { state: 'SYNCED', externalOrderId: 'M-1', attempts: 1, pushedAt: journaled, despatchSettledAt: null, scopeOpen: false, sentScopeDespatched: false, ...over }
 }
 function facts(over: Partial<NoRefundCloseFacts> = {}): NoRefundCloseFacts {
   return {
@@ -29,11 +29,12 @@ const REFUSALS: Array<[string, Partial<NoRefundCloseFacts>, RegExp]> = [
   ['a dispatched shipment not yet journaled', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: null }] }, /not been journaled yet/],
   ['a shipment being picked', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PICKING', shipmentJournalDate: null }] }, /picked or packed/],
   ['a shipment packed', { shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PACKED', shipmentJournalDate: null }] }, /picked or packed/],
+  ['a settled stamp alone proves nothing was left', { wmsLink: link({ despatchSettledAt: journaled }) }, /Check with the warehouse first/],
   ['a plain SYNCED link (not despatch-settled)', { wmsLink: link() }, /has not finished despatching/],
   ['a MERGED link not despatch-settled', { wmsLink: link({ state: 'MERGED' }) }, /has not finished despatching/],
   ['a warehouse create still pending', { wmsLink: link({ state: 'PENDING_CREATE', externalOrderId: null, pushedAt: null, attempts: 0 }) }, /has not finished despatching/],
-  ['settled but part of the sent scope undespatched', { wmsLink: link({ despatchSettledAt: journaled, undespatchedScope: true }) }, /Check with the warehouse first/],
-  ['settled but the sent scope changed afterwards', { wmsLink: link({ despatchSettledAt: journaled, scopeOpen: true }) }, /Check with the warehouse first/],
+  ['settled but part of the sent scope undespatched', { wmsLink: link({ despatchSettledAt: journaled, sentScopeDespatched: false }) }, /Check with the warehouse first/],
+  ['settled but the sent scope changed afterwards', { wmsLink: link({ despatchSettledAt: journaled, sentScopeDespatched: true, scopeOpen: true }) }, /Check with the warehouse first/],
   ['DEAD_LETTER with a warehouse id recorded', { wmsLink: link({ state: 'DEAD_LETTER' }) }, /Check with the warehouse first/],
   ['DEAD_LETTER after a create was dispatched (no id learned)', { wmsLink: link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 3 }) }, /Check with the warehouse first/],
   ['VALIDATION_FAILED that may have reached the warehouse', { wmsLink: link({ state: 'VALIDATION_FAILED', attempts: 1, externalOrderId: null, pushedAt: null }) }, /Check with the warehouse first/],
@@ -59,8 +60,9 @@ test('a push link that leaves no live warehouse order does not block', () => {
     link({ state: 'CANCELLED' }),
     link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 0 }),
     link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, attempts: 0 }),
-    link({ state: 'SYNCED', despatchSettledAt: journaled }),
-    link({ state: 'MERGED', despatchSettledAt: journaled }),
+    link({ state: 'SYNCED', despatchSettledAt: journaled, sentScopeDespatched: true }),
+    link({ state: 'MERGED', despatchSettledAt: journaled, sentScopeDespatched: true }),
+    link({ state: 'SYNCED', despatchSettledAt: null, sentScopeDespatched: true }), // whole-order link: no settled stamp in the default mode
   ]) assert.deepEqual(assessNoRefundClose(facts({ wmsLink, shipments: shipped })), { eligible: true }, wmsLink.state)
 })
 

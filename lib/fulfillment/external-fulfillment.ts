@@ -1341,6 +1341,26 @@ export async function applyExternalFulfillmentUpdate(
     }
   }
 
+  // The shipments THIS warehouse despatch drove to SHIPPED are recorded against the link (one application per shipment), so that "what the warehouse was sent has
+  // been despatched" can later be proven from the warehouse's own despatches and not from any shipment that happens to sit in the same IMS warehouse. Additive and
+  // best effort: a failed write never fails the despatch (the close of an order then simply keeps refusing).
+  if (update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source) && shippedInBatch.length > 0) {
+    try {
+      const appliedLink = await db.wmsOrderPushLink.findUnique({ where: { orderId: order.id }, select: { id: true, scopeVersion: true } })
+      if (appliedLink) {
+        for (const shipmentId of shippedInBatch) {
+          await db.wmsDespatchApplication.upsert({
+            where: { idempotencyKey: `${appliedLink.id}:shipment:${shipmentId}` },
+            create: { linkId: appliedLink.id, scopeVersion: appliedLink.scopeVersion, idempotencyKey: `${appliedLink.id}:shipment:${shipmentId}`, shipmentIds: [shipmentId] },
+            update: {},
+          })
+        }
+      }
+    } catch (recordError) {
+      console.error('[external-fulfillment] could not record the warehouse despatch against its link:', recordError)
+    }
+  }
+
   // The whole batch is applied: only now is "the order still owes more" a fact (an order that reached SHIPPED in the batch gets the dispatched e-mail, not a partial one).
   await flushPartialEmails()
 
