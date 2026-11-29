@@ -1077,7 +1077,7 @@ const LATER_REVERSAL_WARNING =
 /** The same, for an order whose revenue was deferred from its invoice: no hand-post at all (the owner ruling). */
 const TRIM_NO_HAND_POST =
   'Do NOT post this reversal by hand: this order\'s revenue was deferred from its invoice, and the whole open debit, this included, is reversed by '
-  + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind. Resolve the cause named above instead.'
+  + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind, and its inbox row stands until one of them does. Resolve the cause named above instead.'
 
 /**
  * REVERSE THE PART OF GROUP A2'S DEBIT THIS REWRITE ORPHANED (o3d-0i5y r9).

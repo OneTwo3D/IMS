@@ -258,7 +258,7 @@ test('[o3d-j625 r6 H4] the census FIRES on a computed or unknown kind', () => {
 // ---------------------------------------------------------------------------------------------------
 const AUTO_PROOFS: Record<string, Array<[string, string]>> = {
   tax_rate_sync: [['tests/accounting/posting-refusal-inbox.test.ts', '[o3d-j625 r6 H4] saving the tax rate again raises the SAME posting']],
-  allocation_reversal_trim: [['tests/concurrency/invoice-basis-revenue-deferral.concurrent.test.ts', 'allocated reversal inbox: an INVOICE-basis trim\'s refused row clears when the order\'s whole-open reversal QUEUES or returns nothing_open; a manual-kind row is left alone']],
+  allocation_reversal_trim: [['tests/concurrency/invoice-basis-revenue-deferral.concurrent.test.ts', 'allocated reversal inbox: an INVOICE-basis trim\'s refused row clears when the order\'s whole-open reversal QUEUES or returns nothing_open; an unclaimed manual row clears too, a CLAIMED one never']],
   allocation_reversal_unwind: [['tests/accounting/posting-refusal-key.test.ts', 'the nightly unwind\'s Allocated reversal retry is ONE refusal key per order']],
 }
 

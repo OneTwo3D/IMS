@@ -524,6 +524,7 @@ test('the nightly unwind\'s and an INVOICE-basis trim\'s Allocated reversal rows
     const claim = await claimClaim(`rev-${kind}`)
     assert.equal(ok(claim), false, `${kind}: the claim is refused`)
     assert.match(errorOf(claim), /clears this row itself/)
+    if (kind === 'allocation_reversal_trim') assert.match(errorOf(claim), /stands until one of them reverses it or finds nothing open/, 'the trim row says what ends it')
     const marked = await mark(`rev-${kind}`)
     assert.equal(ok(marked), false, `${kind}: the mark is refused`)
     assert.equal(refusals[0]!.resolvedAt, null)
