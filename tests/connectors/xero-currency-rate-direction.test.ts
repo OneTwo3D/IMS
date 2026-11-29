@@ -24,13 +24,16 @@ import { toDecimal } from '@/lib/domain/math/decimal'
  *     figure IMS books (amount / fxRateToBase). The reconciliation pack's read helper (R12) divides the same way.
  *  3. EVERY SENDER: the invoice, bill and supplier credit note builders and the payment/refund rate function (sales credit notes and payments
  *     are driven end to end in xero-foreign-document-rate.test.ts and xero-payment-currency-rate.test.ts) carry the rate as is.
- *  4. CENSUS: every place in lib/ that writes a Xero `CurrencyRate` field is listed, each takes its value from the one helper in fx.ts, and no
+ *  4. CENSUS: every place in lib/, app/ and scripts/ that writes a Xero `CurrencyRate` field is listed per write (file and expression), each takes its value from the one helper in fx.ts, and no
  *     reciprocal of a rate (`1 / rate` or `Decimal(1).div(rate)`) appears anywhere in lib/, app/ or scripts/.
  *
  * Named mutations (each shown red, restored from a copy):
  *  a  helper-inverts        imsRateToXeroCurrencyRate returns 1 / rate again: arms 1, 2 and 3 go red
  *  b  r12-multiplies        xeroDocumentAmountToBase multiplies by the rate again: arm 2 goes red
  *  c  sender-bypasses       a builder computes its own CurrencyRate (e.g. `1 / data.currencyRateToBase`): the census arm goes red
+ *  d  bare-reciprocal       bills.ts builds `toDecimal(1).div(data.fx ?? 1)` (a divisor not spelled like a rate) and writes a value computed from it: the per-write
+ *                           census and the bare-reciprocal census go red (the qualified reciprocal census alone let this through)
+ *  e  write-in-app          `{ CurrencyRate: 1 / 2 }` added to a file in app/: the per-write census goes red (it used to scan lib/ only)
  */
 
 // ---- 1. recorded Xero payloads -------------------------------------------------------------------------------------------------------
@@ -122,28 +125,62 @@ function code(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
 }
 
-/** Every write of a Xero `CurrencyRate` field in lib/ (an object key or a property assignment), by file, and the exact count. */
-const EXPECTED_CURRENCY_RATE_WRITES: Record<string, number> = {
-  'lib/connectors/xero/bills.ts': 1,
-  'lib/connectors/xero/credit-notes.ts': 3,
-  'lib/connectors/xero/invoices.ts': 1,
-  'lib/connectors/xero/sync-processor.ts': 2,
+/** What a `CurrencyRate` write looks like: a property assignment or an object key (`?:` in a type declaration is not a write). Captures the written expression. */
+const CURRENCY_RATE_WRITE = /(?:\.CurrencyRate\s*=(?!=)\s*|\bCurrencyRate\s*:\s*)([^,;}\n]+)/g
+
+/**
+ * EVERY write of a Xero `CurrencyRate` field in lib/, app/ and scripts/ (an object key or a property assignment), PER WRITE: the file and the exact
+ * expression written. Each expression is a rate that came out of `xeroCurrencyRateOrRefuse` (checked below), so a write of `1 / x` or of a
+ * rate computed in place is a different expression, and a new write is a new line here.
+ */
+const EXPECTED_CURRENCY_RATE_WRITES: Record<string, string[]> = {
+  'lib/connectors/xero/bills.ts': ['xeroCurrencyRate'],
+  'lib/connectors/xero/credit-notes.ts': ['xeroCurrencyRate', 'xeroCurrencyRate', 'params.currencyRate'],
+  'lib/connectors/xero/invoices.ts': ['xeroCurrencyRate'],
+  'lib/connectors/xero/sync-processor.ts': ['paymentRate.currencyRate', 'billPaymentRate.currencyRate'],
 }
 
-test('CENSUS: every Xero CurrencyRate write in lib/ is listed, and each file takes the value from the fx.ts helper', () => {
-  const files = tsFiles(join(ROOT, 'lib'))
-  const found: Record<string, number> = {}
-  for (const file of files) {
-    const rel = relative(ROOT, file)
-    const n = (code(readFileSync(file, 'utf8')).match(/(?:\.CurrencyRate\s*=(?!=)|\bCurrencyRate\s*:)/g) ?? []).length
-    if (n > 0) found[rel] = n
+/** Where each written expression takes its value from: a pattern the file (or, for a parameter, its caller) must contain. */
+const RATE_PROVENANCE: Record<string, { file: string; pattern: RegExp; why: string }> = {
+  xeroCurrencyRate: { file: '', pattern: /const\s+xeroCurrencyRate\s*=\s*xeroCurrencyRateOrRefuse\s*\(/, why: 'is assigned from xeroCurrencyRateOrRefuse' },
+  'params.currencyRate': { file: 'lib/connectors/xero/sync-processor.ts', pattern: /currencyRate:\s*rate\.currencyRate/, why: 'is passed in by the refund-payment caller from xeroPaymentCurrencyRate' },
+  'paymentRate.currencyRate': { file: '', pattern: /const\s+paymentRate\s*=\s*await\s+xeroPaymentCurrencyRate\s*\(/, why: 'comes from xeroPaymentCurrencyRate' },
+  'billPaymentRate.currencyRate': { file: '', pattern: /const\s+billPaymentRate\s*=\s*await\s+xeroPaymentCurrencyRate\s*\(/, why: 'comes from xeroPaymentCurrencyRate' },
+}
+
+test('CENSUS: every Xero CurrencyRate write in lib/, app/ and scripts/ is listed with its expression, and each expression comes from the fx.ts helper', () => {
+  const found: Record<string, string[]> = {}
+  let scanned = 0
+  for (const dir of ['lib', 'app', 'scripts']) {
+    for (const file of tsFiles(join(ROOT, dir))) {
+      scanned += 1
+      const rel = relative(ROOT, file)
+      const writes = [...code(readFileSync(file, 'utf8')).matchAll(CURRENCY_RATE_WRITE)].map((m) => m[1]!.trim())
+      if (writes.length > 0) found[rel] = writes
+    }
   }
-  console.log(`precondition: ${files.length} lib files scanned, ${Object.values(found).reduce((a, b) => a + b, 0)} CurrencyRate writes in ${Object.keys(found).length} files`)
-  assert.ok(files.length > 200, 'the scan saw the library')
-  assert.deepEqual(found, EXPECTED_CURRENCY_RATE_WRITES, 'a new CurrencyRate write must take its value from xeroCurrencyRateOrRefuse and be listed here')
-  for (const rel of Object.keys(EXPECTED_CURRENCY_RATE_WRITES)) {
-    assert.match(code(readFileSync(join(ROOT, rel), 'utf8')), /xeroCurrencyRateOrRefuse\s*\(/, `${rel} takes its rate from the one helper`)
+  console.log(`precondition: ${scanned} files scanned, ${Object.values(found).reduce((a, b) => a + b.length, 0)} CurrencyRate writes in ${Object.keys(found).length} files`)
+  assert.ok(scanned > 400, 'the scan saw lib, app and scripts')
+  assert.deepEqual(found, EXPECTED_CURRENCY_RATE_WRITES, 'a new CurrencyRate write must take its value from xeroCurrencyRateOrRefuse and be listed here with its expression')
+  for (const [rel, expressions] of Object.entries(EXPECTED_CURRENCY_RATE_WRITES)) {
+    const text = code(readFileSync(join(ROOT, rel), 'utf8'))
+    for (const expression of new Set(expressions)) {
+      const provenance = RATE_PROVENANCE[expression]
+      assert.ok(provenance, `${rel}: no provenance rule for the written expression "${expression}"`)
+      const source = provenance.file === '' ? text : code(readFileSync(join(ROOT, provenance.file), 'utf8'))
+      assert.match(source, provenance.pattern, `${rel}: "${expression}" ${provenance.why}`)
+    }
   }
+  // The payment rate function is the only source of the two payment expressions, and it takes its value from the helper.
+  const processor = code(readFileSync(join(ROOT, 'lib/connectors/xero/sync-processor.ts'), 'utf8'))
+  const paymentFn = processor.slice(processor.indexOf('async function xeroPaymentCurrencyRate('))
+  assert.match(paymentFn.slice(0, paymentFn.indexOf('\n}\n')), /xeroCurrencyRateOrRefuse\s*\(/, 'xeroPaymentCurrencyRate takes its rate from the one helper')
+  // The writer regex catches what it is for (so a clean census is not a vacuous one), and not a type declaration or a comparison.
+  const wrote = (text: string) => [...text.matchAll(new RegExp(CURRENCY_RATE_WRITE.source, 'g'))].map((m) => m[1]!.trim())
+  assert.deepEqual(wrote('invoice.CurrencyRate = toDecimal(1).div(r).toNumber()'), ['toDecimal(1).div(r).toNumber()'])
+  assert.deepEqual(wrote("{ Account: a, CurrencyRate: 1 / rate, Reference: r }"), ['1 / rate'])
+  assert.deepEqual(wrote('CurrencyRate?: number'), [])
+  assert.deepEqual(wrote('if (x.CurrencyRate === 1) {}'), [])
 })
 
 /**
@@ -156,6 +193,44 @@ const RECIPROCAL_PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ['1 / rate', /\b1\s*\/\s*\(?\s*[A-Za-z_$][\w$.!?]*(?:[Rr]ate|ToBase)\b/g],
   ['Decimal(1).div(rate)', /\b(?:Decimal|toDecimal)\(\s*1\s*\)\.div\(\s*[^)]*(?:[Rr]ate|ToBase)\b/g],
 ]
+
+/**
+ * WHERE A RATE IS HANDLED, NO RECIPROCAL AT ALL. The qualified patterns above cannot see `Decimal(1).div(x)` when `x` is not spelled like a rate
+ * (the mutation `toDecimal(1).div(data.fx)` in bills.ts passed them). In the files that build, convert or guard a Xero rate there is no
+ * legitimate bare `Decimal(1).div(` (a minor unit or an equal share is built elsewhere), so here the bare forms are refused: `Decimal(1).div(`,
+ * `1 / x` and `.pow(-1)`. Every file of the Xero connector is covered, with the two domain files that read or stamp the document rate.
+ */
+const RATE_HANDLING_FILES = [
+  ...readdirSync(join(ROOT, 'lib/connectors/xero')).filter((name) => name.endsWith('.ts')).map((name) => `lib/connectors/xero/${name}`),
+  'lib/domain/accounting/foreign-currency-rate-guard.ts',
+  'lib/domain/purchasing/purchase-bill-fx.ts',
+]
+const BARE_RECIPROCAL_PATTERNS: ReadonlyArray<[string, RegExp]> = [
+  ['Decimal(1).div(', /\b(?:Decimal|toDecimal)\(\s*1\s*\)\s*\.div\(/g],
+  ['1 / x', /(?<![\w.])1\s*\/\s*[A-Za-z_$(]/g],
+  ['.pow(-1)', /\.pow\(\s*-\s*1\s*\)/g],
+]
+
+test('CENSUS: no reciprocal of any kind in the files that build, convert or guard a Xero rate', () => {
+  assert.ok(RATE_HANDLING_FILES.length > 15, `the Xero connector files were listed (${RATE_HANDLING_FILES.length})`)
+  assert.ok(RATE_HANDLING_FILES.includes('lib/connectors/xero/bills.ts') && RATE_HANDLING_FILES.includes('lib/connectors/xero/fx.ts'))
+  for (const rel of RATE_HANDLING_FILES) {
+    const text = code(readFileSync(join(ROOT, rel), 'utf8'))
+    for (const [name, pattern] of BARE_RECIPROCAL_PATTERNS) {
+      const hits = text.match(pattern)
+      assert.equal(hits, null, `${rel} (${name}): ${hits?.join(', ')}`)
+    }
+  }
+  // The patterns catch what they are for, including the spelling the qualified census missed.
+  const matches = (i: number, text: string) => new RegExp(BARE_RECIPROCAL_PATTERNS[i]![1].source).test(text)
+  assert.ok(matches(0, 'const x = toDecimal(1).div(data.fx)'), 'a divisor not spelled like a rate')
+  assert.ok(matches(0, 'new Prisma.Decimal( 1 )\n  .div(foo)'))
+  assert.ok(matches(1, 'const x = 1 / data.fx'))
+  assert.ok(matches(1, 'x = 1/(a)'))
+  assert.ok(!matches(1, 'x = 21 / 3 + a.1 / b'), 'a longer number is not a one')
+  assert.ok(matches(2, 'rate.pow(-1)'))
+  assert.ok(!matches(0, 'toDecimal(10).div(rate)'), 'a quotient with a numerator that is not one')
+})
 
 test('CENSUS: no reciprocal of a rate anywhere in lib/, app/ or scripts/, and the helper itself does not divide', () => {
   const dirs = ['lib', 'app', 'scripts']
