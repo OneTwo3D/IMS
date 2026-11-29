@@ -9,7 +9,7 @@ import { logActivity } from '@/lib/activity-log'
 import { REORDER_ELIGIBLE_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
-import { productionOrderFxCreateData, resolveProductionOrderFx } from '@/lib/domain/manufacturing/production-order-fx'
+import { productionOrderFxActivityMetadata, productionOrderFxCreateData, resolveProductionOrderFx } from '@/lib/domain/manufacturing/production-order-fx'
 import { claimedActiveBomIdsByProduct, partitionReorderMoCandidates, type ReorderMoSkip } from '@/lib/domain/manufacturing/reorder-mo-planning'
 import {
   earliestLineDelivery,
@@ -695,9 +695,15 @@ export async function createReorderMOs(
     const fxSkipped: ReorderMoSkip[] = []
     for (const candidate of toCreate) {
       const latest = latestByProduct.get(candidate.productId)
-      const fx = await resolveProductionOrderFx(db, { currency: latest?.currency, baseCurrency, asOf: new Date() })
+      // A lookup that throws (not a refusal) skips this product too, so MOs already raised in this run are still reported.
+      let fx: Awaited<ReturnType<typeof resolveProductionOrderFx>>
+      try {
+        fx = await resolveProductionOrderFx(db, { currency: latest?.currency, baseCurrency, asOf: new Date() })
+      } catch (e) {
+        fx = { ok: false, error: `Rate lookup failed: ${e instanceof Error ? e.message : String(e)}` }
+      }
       if (!fx.ok) {
-        fxSkipped.push({ productId: candidate.productId, sku: candidate.sku, reason: 'fx_rate_unavailable' })
+        fxSkipped.push({ productId: candidate.productId, sku: candidate.sku, reason: 'fx_rate_unavailable', detail: fx.error })
         continue
       }
       const reference = `MO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
@@ -720,7 +726,7 @@ export async function createReorderMOs(
         tag: 'manufacturing',
         action: 'created',
         description: `Created draft MO ${reference} for ${candidate.sku} from reorder report (qty ${candidate.qtyPlanned})`,
-        metadata: { productId: candidate.productId, bomId: candidate.bomId, qtyPlanned: candidate.qtyPlanned, source: 'reorder_report' },
+        metadata: { productId: candidate.productId, bomId: candidate.bomId, qtyPlanned: candidate.qtyPlanned, source: 'reorder_report', ...productionOrderFxActivityMetadata(fx) },
       })
       moCount += 1
     }
@@ -734,7 +740,7 @@ export async function createReorderMOs(
         action: 'reorder_mos_skipped',
         tag: 'manufacturing',
         level: 'WARNING',
-        description: `Reorder MO creation skipped ${skipped.length} product(s): ${skipped.map((s) => `${s.sku} (${s.reason})`).join(', ')}.`,
+        description: `Reorder MO creation skipped ${skipped.length} product(s): ${skipped.map((s) => `${s.sku} (${s.reason}${s.detail ? `: ${s.detail}` : ''})`).join(', ')}.`,
         metadata: { skipped },
       })
     }

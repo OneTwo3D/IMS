@@ -15,7 +15,13 @@ export type ReorderMoSkipReason =
   /** The latest order's foreign currency has no usable table rate (or is inactive): the draft is not raised at an invented rate of 1. */
   | 'fx_rate_unavailable'
 
-export type ReorderMoSkip = { productId: string; sku: string; reason: ReorderMoSkipReason }
+export type ReorderMoSkip = {
+  productId: string
+  sku: string
+  reason: ReorderMoSkipReason
+  /** Why, when the reason alone is not enough (the fx refusal text). */
+  detail?: string
+}
 
 export type ReorderMoToCreate = {
   productId: string

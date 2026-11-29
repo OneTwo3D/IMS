@@ -8,7 +8,7 @@ export type ProductionOrderFxClient = FxLookupClient & {
 }
 
 export type ProductionOrderFxInput = {
-  /** The order currency chosen at create. Blank / undefined means "not chosen": the caller keeps the schema defaults (base currency, rate 1). */
+  /** The order currency chosen at create. Blank / undefined means "not chosen": the caller records the organisation's base currency at the schema default rate of 1. */
   currency: unknown
   baseCurrency: string
   asOf: Date
