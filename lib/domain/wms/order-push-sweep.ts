@@ -28,6 +28,7 @@ import { withOrderPushSweepLockOrSkip } from './dispatch-sweep-lock'
 import { removalNoteKey, REMOVAL_NOTE_KEY_PREFIX, parseRemovalNote, serializeRemovalNote, type WmsRemovalNoteObligation, type RemovalNoteItem } from './removal-note-obligation'
 import { scrubWmsError } from './error-scrub'
 import { isSkuRenameRemapEnabled } from '@/lib/domain/wms/sku-rename-remap-flag'
+import { ALL_SHIPPED_REASON, preShippedByLine, requirePreShippedByLine, withPreShipped, type PreShippedRead } from '@/lib/domain/wms/pre-shipped'
 import { lineSkuMissingAtWarehouse, normaliseSkuForHold, sentSkuForLine, SKU_RENAME_HOLD_REASON_PREFIX, skuRenameHoldReason, withSkuRenameHolds, parseSentLineSkus, type SentLineSkus, type SkuRemap, type SkuRenameHold } from '@/lib/domain/wms/sku-rename-hold'
 import { amendmentSeverity, classifyAmendmentLineChange, recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type AmendmentLineChange, type RefusedActionInput } from '@/lib/domain/refused-actions'
 import { raiseRefundRemainderTasks } from './refund-remainder'
@@ -465,6 +466,8 @@ type OrderForPush = {
   /** The SKU sent for each line when the warehouse order was created/last amended (the link's record). Set on AMENDMENT paths only; see sentSkuForLine. */
   sentSkuByLine?: SentLineSkus
   refunds?: Array<{ lines: Array<{ salesOrderLineId: string | null; qty: unknown }> }>
+  /** Units of the order's lines already shipped before this build, outside the warehouse (see pre-shipped.ts): subtracted from the quantity sent. Absent = none known (a hand-built port); an unreadable read refuses the build. */
+  preShipped?: PreShippedRead
   /** The business-event time of the order (paid, else created): the producer-side hold's obligation time. Read-only evidence; absent in a hand-built port. */
   paidAt?: Date | null
   createdAt?: Date | null
@@ -581,6 +584,13 @@ export function totalGuardExclusion(
   return null
 }
 
+/** Units left out of the payload per line: refunded plus already shipped outside the warehouse (both are goods the expected total no longer carries). */
+function withheldQtyByLine(order: OrderForPush): Map<string, number> {
+  const map = new Map(refundedQtyByLine(order))
+  for (const [lineId, units] of preShippedByLine(order.preShipped)) map.set(lineId, (map.get(lineId) ?? 0) + units)
+  return map
+}
+
 export function payloadTotalMismatchPence(order: OrderForPush, input: WmsOrderPushInput): number | null {
   if (totalGuardExclusion(order, 'payload')) return null
   try {
@@ -593,8 +603,8 @@ export function payloadTotalMismatchPence(order: OrderForPush, input: WmsOrderPu
       // Fee lines are not pushed (see mirrored-fee-line.ts), so the order total they are part of is balanced by
       // withholding their NET from the expected side. Their VAT is NOT withheld: it is inside `totalVat`, which the
       // payload sends in full (the plugin's TotalVat is WooCommerce's total tax), so it sits on both sides already.
-      withheldGoodsGross: withheldGoodsGross(goodsLines, refundedQtyByLine(order)).add(feeLinesNet(feeLines)),
-      withheldLineCount: withheldLineCount(goodsLines, refundedQtyByLine(order)),
+      withheldGoodsGross: withheldGoodsGross(goodsLines, withheldQtyByLine(order)).add(feeLinesNet(feeLines)),
+      withheldLineCount: withheldLineCount(goodsLines, withheldQtyByLine(order)),
       withheldNetOnlyLineCount: feeLines.length,
       payload: input,
       pricesIncludeVat: order.pricesIncludeVat,
@@ -632,8 +642,9 @@ type CandidateLine = {
  */
 export const NO_GOODS_TO_PUSH_REASON = 'Sales order has only fee lines (no goods to fulfil); cannot push to WMS'
 
-export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, number>, skuRenameHolds?: ReadonlyArray<SkuRenameHold>, skuRemap?: SkuRemap, sentSkuByLine?: SentLineSkus): WmsOrderPushLine[] {
+export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, number>, skuRenameHolds?: ReadonlyArray<SkuRenameHold>, skuRemap?: SkuRemap, sentSkuByLine?: SentLineSkus, shippedByLine?: Map<string, number>): WmsOrderPushLine[] {
   const pushLines: WmsOrderPushLine[] = []
+  let droppedAsShipped = false
   const heldSkus: string[] = []
   for (const line of lines) {
     // A mirrored WooCommerce FEE line is not goods: never an order item (see mirrored-fee-line.ts). Skipped BEFORE the
@@ -650,8 +661,13 @@ export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, 
     // orthogonal to the lifecycle status now). Net by the line's refunded qty; a fully
     // refunded line is dropped from the payload entirely.
     const refunded = (line.id && refundedByLine?.get(line.id)) || 0
-    const quantity = Math.max(0, orderedQty - refunded)
-    if (quantity <= 0) continue
+    // Units already shipped outside the warehouse before this build are not sent again (see pre-shipped.ts); a line left with nothing is dropped like a refunded one.
+    const shipped = (line.id && shippedByLine?.get(line.id)) || 0
+    const quantity = Math.max(0, orderedQty - refunded - shipped)
+    if (quantity <= 0) {
+      if (shipped > 0 && orderedQty - refunded > 0) droppedAsShipped = true
+      continue
+    }
     // A line that WILL be sent with a SKU the warehouse does not hold for a product with an open rename row holds the whole order (see sku-rename-hold.ts). Fee lines and fully refunded lines are skipped above.
     // The SKU on the wire is sentSkuForLine's (the same for create and amendment; identity unless the remap setting is on).
     const sku = sentSkuForLine(line, skuRemap, sentSkuByLine)
@@ -675,6 +691,8 @@ export function buildLines(lines: CandidateLine[], refundedByLine?: Map<string, 
   if (pushLines.length === 0 && lines.length > 0 && lines.every((line) => isMirroredFeeLine(line))) {
     throw new Error(NO_GOODS_TO_PUSH_REASON)
   }
+  // Nothing left to send because what was not refunded has all shipped already: never create (or amend to) an empty warehouse order.
+  if (pushLines.length === 0 && droppedAsShipped) throw new Error(ALL_SHIPPED_REASON)
   return pushLines
 }
 
@@ -810,7 +828,8 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
     ...(shippingVatDerived > 0 ? { shippingVatDerived } : {}),
     discountExVat: num(order.discountAmount),
     discountVat: 0,
-    lines: buildLines(order.lines, refundedQtyByLine(order), order.skuRenameHolds, order.skuRemap, order.sentSkuByLine),
+    // A MIXED part is already net of what was shipped from the warehouse it serves (the scope read does it), so the whole-order build is not netted again (and cannot refuse for it).
+    lines: buildLines(order.lines, refundedQtyByLine(order), order.skuRenameHolds, order.skuRemap, order.sentSkuByLine, scope?.mode === 'MIXED' ? undefined : requirePreShippedByLine(order.preShipped)),
   }
   if (scope?.mode !== 'MIXED') return input
   const minorFactor = 10 ** currencyMinorUnits(order.currency)
@@ -832,7 +851,7 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
 
 /**
  * The SKU actually sent for each order line, for the link's record (WmsOrderPushLink.sentLineSkus): every goods line the payload carried (a MIXED scope: the
- * lines of the scope), keyed by line id, with the quantity sent for the line (ordered less refunded, as buildLines puts it on the wire). Decided by
+ * lines of the scope), keyed by line id, with the quantity sent for the line (ordered less refunded and less the units already shipped outside the warehouse, as buildLines puts it on the wire). Decided by
  * sentSkuForLine, so it is exactly what buildPushInput put on the wire. Written ONLY with a create or an applied line amendment (never with a refused one).
  */
 export function sentLineSkusOf(order: OrderForPush, scope?: MixedScope): Record<string, { own: string; sent: string; qty?: number }> {
@@ -847,9 +866,11 @@ export function sentLineSkusOf(order: OrderForPush, scope?: MixedScope): Record<
     return out
   }
   const refunded = refundedQtyByLine(order)
+  // The quantity sent is net of the units already shipped outside the warehouse, as buildLines put it on the wire; a line left with nothing was not sent.
+  const shipped = preShippedByLine(order.preShipped)
   for (const line of order.lines) {
     if (!line.id || !line.sku || isMirroredFeeLine(line)) continue
-    const sentQty = Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0))
+    const sentQty = Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0) - (shipped.get(line.id) ?? 0))
     if (sentQty <= 0) continue
     out[line.id] = { own: line.sku, sent: sentSkuForLine(line, order.skuRemap, order.sentSkuByLine), qty: sentQty }
   }
@@ -1617,7 +1638,7 @@ export async function runWmsOrderPushSweepCore(
           // warehouse order carries (the open row's wmsValue): the rename itself is not a change of lines.
           const heldAs = new Map((renameHold ? (order.skuRenameHolds ?? []) : []).flatMap((hold) => (hold.wmsValue ? [[hold.productId, hold.wmsValue] as const] : [])))
           const skuAsRecorded = new Map(order.lines.map((l) => [sentSkuForLine(l, order.skuRemap, order.sentSkuByLine), heldAs.get(l.productId ?? '') ?? sentSkuForLine(l, order.skuRemap, order.sentSkuByLine)] as const))
-          const wanted = buildLines(order.lines, refundedQtyByLine(order), undefined, order.skuRemap, order.sentSkuByLine).map((line) => ({ sku: skuAsRecorded.get(line.sku) ?? line.sku, quantity: Number(line.quantity) }))
+          const wanted = buildLines(order.lines, refundedQtyByLine(order), undefined, order.skuRemap, order.sentSkuByLine, requirePreShippedByLine(order.preShipped)).map((line) => ({ sku: skuAsRecorded.get(line.sku) ?? line.sku, quantity: Number(line.quantity) }))
           const recorded = port.readOrderItems ? await port.readOrderItems(link.id).catch(() => null) : null
           lineChange = classifyAmendmentLineChange(wanted, recorded)
         } catch {
@@ -4603,10 +4624,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       if (rotation) {
         // Held walk: id order from the cursor. A short page ends the walk and the sweep clears the cursor, so the next tick starts at the head.
         const tail = await db.salesOrder.findMany({ where: { AND: [where, rotation.afterId ? { id: { gt: rotation.afterId } } : {}] }, select, take: limit, orderBy: { id: 'asc' } })
-        return await withSkuRenameHolds(db, shape(tail as never) as unknown as Array<{ lines: CandidateLine[] }>, undefined, await remapOptions(connector)) as never
+        return await withPreShipped(db, await withSkuRenameHolds(db, shape(tail as never) as unknown as Array<{ id: string; lines: CandidateLine[] }>, undefined, await remapOptions(connector))) as never
       }
       const rows = await db.salesOrder.findMany({ where, select, take: limit, orderBy: { updatedAt: 'asc' } })
-      return await withSkuRenameHolds(db, rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0 })), undefined, await remapOptions(connector)) as never
+      return await withPreShipped(db, await withSkuRenameHolds(db, rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0 })), undefined, await remapOptions(connector))) as never
     },
     async claimForCreate(orderId, connector, attemptedAt, paidNotBefore) {
       // o3d-1izw — THE WRITE-SITE GUARD. This transaction is the one that mints AMBIGUOUS_CREATE,
@@ -4862,7 +4883,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       })
       // A mixed-warehouse amendment is sent to the link's push warehouse, which is the warehouse whose rename row holds it.
       const sentTo = new Map(links.map((link) => [link.order.id, link.scopeMode === 'MIXED' ? (link.pushWarehouseId ?? link.order.shipFromWarehouseId) : link.order.shipFromWarehouseId]))
-      const heldOrders = await withSkuRenameHolds(db, links.map((link) => link.order), (order) => sentTo.get(order.id), await remapOptions(connector))
+      const heldOrders = await withPreShipped(db, await withSkuRenameHolds(db, links.map((link) => link.order), (order) => sentTo.get(order.id), await remapOptions(connector)))
       // The SKUs sent are the link's record: the amendment is built from them whatever the remap setting is now.
       return links.map(({ sentLineSkus, ...link }, index) => ({ ...link, order: { ...heldOrders[index]!, sentSkuByLine: parseSentLineSkus(sentLineSkus) } }))
     },
@@ -4909,7 +4930,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         // The TRUE total, so the sweep can say what it did not get to this tick.
         db.wmsOrderPushLink.count({ where }),
       ])
-      const heldOrders = await withSkuRenameHolds(db, rows.map((row) => row.order), undefined, await remapOptions(connector))
+      const heldOrders = await withPreShipped(db, await withSkuRenameHolds(db, rows.map((row) => row.order), undefined, await remapOptions(connector)))
       return { links: rows.map((row, index) => ({ ...row, order: heldOrders[index]! })), total }
     },
     async ambiguousCreateLinks(connector, boundWarehouseIds, limit, paidNotBefore) {
@@ -4941,7 +4962,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         }),
         db.wmsOrderPushLink.count({ where }),
       ])
-      const heldOrders = await withSkuRenameHolds(db, rows.map((row) => row.order), undefined, await remapOptions(connector))
+      const heldOrders = await withPreShipped(db, await withSkuRenameHolds(db, rows.map((row) => row.order), undefined, await remapOptions(connector)))
       return { links: rows.map((row, index) => ({ ...row, order: heldOrders[index]! })), total }
     },
     // o3d-bjc.8: PENDING_VERIFY is deliberately NOT cancellable or holdable.
@@ -5125,7 +5146,9 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         await lockSalesOrder(tx, orderId)
         const fresh = await tx.salesOrder.findUnique({ where: { id: orderId }, select: ORDER_PUSH_SELECT })
         if (!fresh) return null
-        const [held] = await withSkuRenameHolds(tx, [fresh], (order) => sentToWarehouseId ?? order.shipFromWarehouseId, remap)
+        const [heldRead] = await withSkuRenameHolds(tx, [fresh], (order) => sentToWarehouseId ?? order.shipFromWarehouseId, remap)
+        // The units shipped outside the warehouse, read under the same order lock as the payload's other fields.
+        const [held] = await withPreShipped(tx, [heldRead!])
         // An amendment is built from the SKUs recorded as sent; a create never is (a re-created warehouse order is a fresh send). Explicit key: this
         // result is spread over the list read.
         const record = forAmendment ? await tx.wmsOrderPushLink.findUnique({ where: { orderId }, select: { sentLineSkus: true } }) : null

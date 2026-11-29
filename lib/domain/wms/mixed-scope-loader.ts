@@ -4,9 +4,10 @@ import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-poli
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirementQuantities } from '@/lib/products/fulfillment-requirement-snapshot'
 import { isMirroredFeeLine } from '@/lib/domain/wms/mirrored-fee-line'
+import { readPreShippedUnits } from '@/lib/domain/wms/pre-shipped'
 import { computeMixedScope, type MixedScope, type ScopeLineInput } from '@/lib/domain/wms/mixed-scope'
 
-type ScopeReadClient = Pick<typeof db, 'salesOrder' | 'orderAllocation' | 'shipment' | 'salesOrderRefundLine' | 'wmsOrderPushLink' | 'wmsOrderPushScopeLine'>
+type ScopeReadClient = Pick<typeof db, 'salesOrder' | 'orderAllocation' | 'shipment' | 'salesOrderRefundLine' | 'wmsOrderPushLink' | 'wmsOrderPushScopeLine' | 'wmsDespatchApplication' | 'salesOrderLine'>
 
 /** A stored money figure (major units, any numeric form) as whole minor units of the order currency, half-up. Unreadable reads as 0. */
 function minor(value: unknown, minorUnits: number): number {
@@ -65,6 +66,9 @@ export async function loadMixedScopeForOrder(
     if (!refundLine.salesOrderLineId) continue
     refunded.set(refundLine.salesOrderLineId, (refunded.get(refundLine.salesOrderLineId) ?? 0) + toDecimal(refundLine.qty).toNumber())
   }
+  // Units already shipped outside the warehouse (see pre-shipped.ts): an unreadable read throws, so the caller fails closed and never sends units that may have gone.
+  const preShipped = (await readPreShippedUnits(client, [orderId])).get(orderId)
+  if (!preShipped || !preShipped.ok) throw new Error(preShipped && !preShipped.ok ? preShipped.reason : 'the shipped units of the order could not be read')
   const trackedProductIds = order.lines
     .filter((line) => !!line.productId && isStockTrackedProductType(line.product?.type))
     .map((line) => line.productId as string)
@@ -93,6 +97,7 @@ export async function loadMixedScopeForOrder(
     allocations: allocations.map((alloc) => ({ lineId: alloc.lineId, productId: alloc.productId, warehouseId: alloc.warehouseId, qty: alloc.qty.toString() })),
     shipments: shipments.map((shipment) => ({ id: shipment.id, warehouseId: shipment.warehouseId, status: String(shipment.status), lineCount: shipment._count.lines })),
     shippingCarried: recorded?.scopeShippingCarried ?? null,
+    preShipped: preShipped.units,
     money: {
       discountMinor: minor(order.discountAmount, minorUnits),
       shippingMinor: minor(order.shippingForeign, minorUnits),
