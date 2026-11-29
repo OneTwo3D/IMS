@@ -413,14 +413,79 @@ test('dry run trips, then confirm: the first LIVE trip notifies (a dry run never
   })
 })
 
-test('previous run selection: a binding-save handover job and a later-stamped job are not "the previous run"', SKIP, async () => {
+test('previous run selection: an alignment-exit handover job and a later-stamped job are not "the previous run"', SKIP, async () => {
   const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
   await withCronOff(async () => {
     await run(t.binding.id) // arms
-    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date(), summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date(), summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 }, triggeredBy: 'manual:alignment-exit' } })
     await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'FAILED', warehouseId: t.warehouse.id, startedAt: new Date(Date.now() + 3_600_000), finishedAt: new Date(Date.now() + 3_600_000) } })
     await new Promise((resolve) => setTimeout(resolve, 20))
     await run(t.binding.id)
     for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off: neither row displaced the real previous run`)
+  })
+})
+
+async function ageEverything(t: Seeded, minutes: number) {
+  const shift = (d: Date) => new Date(d.getTime() - minutes * 60_000)
+  for (const j of await t.db.wmsSyncJob.findMany({ where: { warehouseId: t.warehouse.id } })) await t.db.wmsSyncJob.update({ where: { id: j.id }, data: { startedAt: shift(j.startedAt), finishedAt: j.finishedAt ? shift(j.finishedAt) : null } })
+  for (const d of await t.db.wmsStockDiscrepancy.findMany({ where: { warehouseId: t.warehouse.id } })) await t.db.wmsStockDiscrepancy.update({ where: { id: d.id }, data: { lastSeenAt: shift(d.lastSeenAt) } })
+}
+
+test('reactivation: a disable handover is a barrier, and a previous run older than 3x frequency + 60 min re-arms; normal cadence is unaffected', SKIP, async () => {
+  // 1. deactivate (manual:disable handover) -> weeks idle -> reactivate: the first run re-arms, the second fires
+  const barrier = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(barrier.binding.id) // arms
+    await barrier.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: barrier.warehouse.id, startedAt: new Date(), finishedAt: new Date(), triggeredBy: 'manual:disable', summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+    await ageEverything(barrier, 21 * 24 * 60)
+    await run(barrier.binding.id)
+    await assertNothingBooked(barrier, 'first run after reactivation')
+    for (const message of await discrepancyMessages(barrier)) assert.match(message, /Re-armed/)
+    await run(barrier.binding.id)
+    for (const row of barrier.rows) assert.equal(await qty(barrier, row.SKU), row.TotalStockLevel, `${row.SKU} written off by the second run`)
+  })
+  // 1b. the barrier alone (handover just written, nothing aged) re-arms too
+  const fresh = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(fresh.binding.id)
+    await fresh.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId: fresh.warehouse.id, startedAt: new Date(), finishedAt: new Date(), triggeredBy: 'manual:disable', summary: { handover: true, snapshotCount: 0, openDiscrepancies: 0 } } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await run(fresh.binding.id)
+    await assertNothingBooked(fresh, 'barrier')
+  })
+  // 2. no handover at all, but the previous run is weeks old: re-arms
+  const idle = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await run(idle.binding.id)
+    await ageEverything(idle, 21 * 24 * 60)
+    await run(idle.binding.id)
+    await assertNothingBooked(idle, 'weeks-old previous run')
+  })
+  // 3. normal cadence: freq 60 with a 239 min gap (just inside 3x60+60) still fires
+  const normal = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 60 })
+  await withCronOff(async () => {
+    await run(normal.binding.id)
+    await ageEverything(normal, 239)
+    await run(normal.binding.id)
+    for (const row of normal.rows) assert.equal(await qty(normal, row.SKU), row.TotalStockLevel, `${row.SKU} written off at the edge of the window`)
+  })
+})
+
+test('cleared notice only after a write-off applied; a FAILED run mid-trip does not re-page', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 })
+  const count = (re: RegExp) => notifications.filter((n) => n.userId === t.userId && re.test(n.title)).length
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // arms
+    await run(t.binding.id) // trips
+    assert.equal(count(/held by the circuit breaker/), 1)
+    await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'FAILED', warehouseId: t.warehouse.id, startedAt: new Date(), finishedAt: new Date() } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await run(t.binding.id) // same trip again after a failed run: still silent (state read from the latest live completed run)
+    assert.equal(count(/held by the circuit breaker/), 1, 'a FAILED run mid-trip does not re-page')
+    // nothing left to write off (IMS now equals Mintsoft): the run is not tripped but wrote nothing, so no "cleared" notice
+    for (const row of t.rows) await t.db.stockLevel.update({ where: { productId_warehouseId: { productId: t.productIds[row.SKU]!, warehouseId: t.warehouse.id } }, data: { quantity: String(row.TotalStockLevel) } })
+    await run(t.binding.id)
+    assert.equal(count(/circuit breaker cleared/), 0, 'cleared is sent only when a write-off applied')
   })
 })

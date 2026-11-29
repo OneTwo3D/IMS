@@ -295,6 +295,8 @@ type StockSyncReservation =
     binding: SyncBinding
     jobId: string | null
     leaseToken?: string
+    /** When the reserved job started (set with `leaseToken`). */
+    startedAt?: Date
     skippedReason?: string
   }
 
@@ -508,6 +510,7 @@ async function reserveStockSyncJob(
       binding,
       jobId: job.id,
       leaseToken,
+      startedAt: heartbeatAt,
     } satisfies StockSyncReservation
   })
 }
@@ -3036,6 +3039,8 @@ export async function runStockSyncForBinding(
   }
 
   let thresholdBreaches = 0
+  // Align-downs actually written this run (the breaker's "cleared" notice is sent only after one).
+  let alignDownApplied = 0
   // Storefront stock enqueues that failed after an applied alignment (the store may keep the old quantity, after an align-down a higher one), and those the hold refused.
   let stockEnqueueFailures = 0
   let stockEnqueueHeld = 0
@@ -3156,27 +3161,31 @@ export async function runStockSyncForBinding(
     let alignDownBreaker: (AlignDownBreakerVerdict & { candidateCount: number; totalValue: number; candidateProductIds: Set<string>; candidateKey: string; limitsKey: string }) | null = null
     // The IMMEDIATELY PREVIOUS run of this binding, read once: the persistence gate needs it to be a COMPLETED run (its start is the evidence floor) and the
     // breaker's notification compares this run against its recorded state.
-    // Only runs that STARTED BEFORE this one count (a later-stamped row is never "previous"), and a binding-save HANDOVER job (a synthetic SUCCEEDED row
-    // that observed nothing) is skipped: it would otherwise sit between two real runs and re-arm everything.
-    const previousJob = binding.stockSyncMode === 'ALIGN_TO_WMS'
+    // Only runs that STARTED BEFORE this one count (a later-stamped row is never "previous"). A synthetic handover row (a SUCCEEDED job that observed
+    // nothing, written when the binding is saved away from Align To WMS) is skipped ONLY for `manual:alignment-exit` (leaving the mode and coming back).
+    // A `manual:disable` handover (deactivating the binding) is kept as a BARRIER: it becomes the previous run, no sighting is newer than it, so the first
+    // run after reactivation re-arms instead of writing off on weeks-old evidence.
+    const jobStartedAt = reservation.startedAt as Date
+    const previousRows = binding.stockSyncMode === 'ALIGN_TO_WMS'
       ? (await db.wmsSyncJob.findMany({
           where: {
             connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId: binding.warehouseId, id: { not: job.id },
-            startedAt: { lt: (await db.wmsSyncJob.findUniqueOrThrow({ where: { id: job.id }, select: { startedAt: true } })).startedAt },
+            startedAt: { lt: jobStartedAt },
           },
           orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
           take: 10,
-          select: { status: true, startedAt: true, summary: true },
-        })).find((row) => (row.summary as { handover?: boolean } | null)?.handover !== true) ?? null
-      : null
+          select: { status: true, startedAt: true, summary: true, triggeredBy: true },
+        })).filter((row) => !((row.summary as { handover?: boolean } | null)?.handover === true && row.triggeredBy === 'manual:alignment-exit'))
+      : []
+    const previousJob = previousRows[0] ?? null
     const previousRunCompleted = previousJob != null && (previousJob.status === 'SUCCEEDED' || previousJob.status === 'PARTIAL')
-    const previousRunStartedAt = previousRunCompleted ? previousJob.startedAt : null
-    const previousBreakerSummary = previousRunCompleted
-      ? (previousJob.summary as { dryRun?: boolean; alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)
-      : null
-    const previousBreakerState = previousBreakerSummary?.alignDownBreaker
-      ? { ...previousBreakerSummary.alignDownBreaker, live: previousBreakerSummary.dryRun !== true }
-      : undefined
+    // A previous run older than 3 sync intervals plus an hour of cron interval is not "the run before" (a binding left idle, or a cron switched off):
+    // re-arm rather than treat weeks-old evidence as consecutive.
+    const previousRunTooOld = previousJob != null && jobStartedAt.getTime() - previousJob.startedAt.getTime() > (3 * Math.max(1, binding.syncFrequencyMinutes) + 60) * 60_000
+    const previousRunStartedAt = previousRunCompleted && !previousRunTooOld ? previousJob.startedAt : null
+    // The breaker's notification state comes from the latest LIVE COMPLETED run (a FAILED run in between, or a dry run, carries no notification state).
+    const breakerSourceJob = previousRows.find((row) => (row.status === 'SUCCEEDED' || row.status === 'PARTIAL') && (row.summary as { dryRun?: boolean } | null)?.dryRun !== true) ?? null
+    const previousBreakerState = (breakerSourceJob?.summary as { alignDownBreaker?: { tripped?: boolean; candidateKey?: string; limitsKey?: string } } | null)?.alignDownBreaker
     const alignDownRunMemo = newAlignDownRunMemo()
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') {
       const breakerLines: Array<{ productId: string; sku: string; imsQty: number; wmsQty: number }> = []
@@ -3342,6 +3351,7 @@ export async function runStockSyncForBinding(
           if (alignDown.stockEnqueue === 'failed') stockEnqueueFailures += 1
           else if (alignDown.stockEnqueue === 'held') stockEnqueueHeld += 1
           if (alignDown.applied) {
+            alignDownApplied += 1
             counters.corrected += 1
             await resolveOpenDiscrepancies(binding, product.id, product.sku)
             logRows.push({
@@ -3492,12 +3502,12 @@ export async function runStockSyncForBinding(
       // discrepancies, so an unchanged bad read would otherwise page the recipients every run. The WARNING row above is kept for every run.
       // The previous trip only counts as "already notified" if that run was LIVE: a dry run records its keys but never notifies, and confirming the
       // alignment creates no job, so the first live trip would otherwise look unchanged and page nobody while every live run is held.
-      const unchanged = previousBreakerState?.tripped === true && previousBreakerState.live && previousBreakerState.candidateKey === alignDownBreaker.candidateKey && previousBreakerState.limitsKey === alignDownBreaker.limitsKey
+      const unchanged = previousBreakerState?.tripped === true && previousBreakerState.candidateKey === alignDownBreaker.candidateKey && previousBreakerState.limitsKey === alignDownBreaker.limitsKey
       if (!alignmentDryRun && !unchanged) {
         notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down held by the circuit breaker', `${binding.warehouse.code}: ${alignDownBreaker.reason}`)
       }
-    } else if (previousBreakerState?.tripped === true && previousBreakerState.live && binding.stockSyncMode === 'ALIGN_TO_WMS' && !alignmentDryRun) {
-      // The breaker tripped on the previous live run and has now cleared: say so once, so recipients know write-offs resume (this run's summary carries no trip, so it does not repeat).
+    } else if (previousBreakerState?.tripped === true && binding.stockSyncMode === 'ALIGN_TO_WMS' && !alignmentDryRun && alignDownApplied > 0) {
+      // The breaker tripped on the latest live completed run and this run has now written off (so it has really cleared): say so once, so recipients know write-offs resume (this run's summary carries no trip, so it does not repeat).
       notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down circuit breaker cleared', `${binding.warehouse.code}: the circuit breaker no longer holds align-downs; write-offs that pass the other checks resume.`)
     }
     const status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
