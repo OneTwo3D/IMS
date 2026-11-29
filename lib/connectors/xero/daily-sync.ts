@@ -15,8 +15,8 @@
 
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
-import { xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
-import { readProducerEnforcement } from '@/lib/security/producer-seam'
+import { destinationAndOperationForSyncType, xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { producerOperationCutoffFloor, readProducerEnforcement } from '@/lib/security/producer-seam'
 import { createHash } from 'node:crypto'
 
 import { db } from '@/lib/db'
@@ -85,7 +85,7 @@ import {
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
-import { buildGrirReclassJournal, buildGrirReclassReferenceId, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
+import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
@@ -761,6 +761,8 @@ export type XeroDailyBatchResult = {
   grirReclassJournals?: number
   /** GR/IR reclass journals the producer hold recorded as shadows this run (their source rows stay unconsumed). */
   grirReclassShadowed?: number
+  /** GR/IR movements whose own event day is before the Xero cut-off: marked terminally (never posted, never re-read), with their net (credit-positive). */
+  grirPreCutoff?: { count: number; net: string; orders: number }
 }
 
 export function resolveXeroDailyBatchLimit(value = process.env.XERO_DAILY_BATCH_LIMIT): number {
@@ -1586,6 +1588,16 @@ async function reportNegativeBasisRefusals(
  * and, when the journal was actually queued, the transit sub-ledger records the Stock in Transit movement the journal makes (a shadow moves nothing in
  * the ledger, so it records nothing there). A failure never aborts the batch: the postings above already committed.
  */
+/** The terminal `xeroBatchRef` of a GR/IR movement that predates the Xero cut-off: consumed without a journal. */
+const GRIR_PRE_CUTOFF_MARKER = 'PRE-CUTOFF'
+
+/** The cut-off floor of the GR/IR reclass operation (the producer seam's own answer for its sync type), or null when none is in force. */
+function grirOperationCutoffFloor(): Date | null {
+  const target = destinationAndOperationForSyncType('DAILY_BATCH_GRIR_RECLASS')
+  if (!target || target.destination !== 'xero') return xeroCutoffFloor()
+  return producerOperationCutoffFloor('xero', target.operation as never)
+}
+
 async function stageGrirReclassJournals(
   settings: Awaited<ReturnType<typeof getXeroSettings>>,
   baseCurrency: string,
@@ -1602,9 +1614,82 @@ async function stageGrirReclassJournals(
       result.errors.push('GR/IR posting is switched on but the Stock in Transit account or the GR/IR account (setting xero_grir_account) is not mapped, so no GR/IR reclass journal was staged. Map both accounts, or switch GR/IR posting off.')
       return
     }
+    // Both codes must be live accounts of the cached chart (GR/IR a liability): a bad mapping posts nothing, never to a wrong account.
+    const chartRows = await db.accountingAccount.findMany({
+      where: { connector: 'xero', code: { not: null } },
+      select: { code: true, type: true, active: true },
+    })
+    const refusal = grirAccountMappingRefusal({
+      transitAccount,
+      grirAccount,
+      chart: chartRows.flatMap((row) => (row.code === null ? [] : [{ code: row.code, type: row.type, active: row.active }])),
+    })
+    if (refusal) {
+      result.errors.push(refusal)
+      return
+    }
     if (lockBlocksRun(context)) {
       await reportLockBlocksRun('GR/IR', context.lockDate)
       return
+    }
+    // NO OPENING BALANCE, PER ORDER: an order with any GR/IR movement whose own event day (before any lock re-dating) is before the Xero cut-off belongs
+    // to the books of the writer that owned Xero then, WHOLE: reclassing only its later half would leave a residual that never clears (a prepaid bill
+    // before the floor, the receipt after it). Every unconsumed movement of such an order, including ones written later, is marked terminally (not
+    // posted, not re-read, so no catch-up journal and no starved window) and the order stays on the plain Stock in Transit treatment. The marker
+    // records the floor it was made under; a LATER floor than a recorded one is refused (an operator must look), nothing marked.
+    const preCutoffFloor = grirOperationCutoffFloor()
+    if (preCutoffFloor !== null) {
+      const threshold = new Date(Date.UTC(preCutoffFloor.getUTCFullYear(), preCutoffFloor.getUTCMonth(), preCutoffFloor.getUTCDate()))
+      if (threshold.getTime() < preCutoffFloor.getTime()) threshold.setUTCDate(threshold.getUTCDate() + 1)
+      const marker = `${GRIR_PRE_CUTOFF_MARKER}:${preCutoffFloor.toISOString()}`
+      let reported: { orders: number; count: number; net: string } | null = null
+      let refusedFloor: string | null = null
+      await db.$transaction(async (tx) => {
+        const recorded = await tx.grirSubledgerMovement.findMany({
+          where: { xeroBatchRef: { startsWith: `${GRIR_PRE_CUTOFF_MARKER}:` } },
+          select: { xeroBatchRef: true },
+          distinct: ['xeroBatchRef'],
+        })
+        const earlier = recorded.map((row) => row.xeroBatchRef!.slice(GRIR_PRE_CUTOFF_MARKER.length + 1)).find((iso) => {
+          const ms = Date.parse(iso)
+          return !Number.isFinite(ms) || ms < preCutoffFloor.getTime()
+        })
+        if (earlier !== undefined) { refusedFloor = earlier; return }
+        const straddling = await tx.grirSubledgerMovement.findMany({
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, journalDate: { lt: threshold } },
+          select: { poId: true },
+          distinct: ['poId'],
+        })
+        if (straddling.length === 0) return
+        const poIds = straddling.map((row) => row.poId)
+        const unconsumed = await tx.grirSubledgerMovement.findMany({
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, poId: { in: poIds } },
+          select: { id: true, baseDelta: true, poId: true },
+        })
+        if (unconsumed.length === 0) return
+        await tx.grirSubledgerMovement.updateMany({
+          where: { id: { in: unconsumed.map((row) => row.id) }, xeroBatchRef: null },
+          data: { xeroBatchRef: marker },
+        })
+        reported = { orders: new Set(unconsumed.map((row) => row.poId)).size, count: unconsumed.length, net: netGrirMovements(unconsumed).toFixed(2) }
+      })
+      if (refusedFloor !== null) {
+        result.errors.push(`GR/IR movements were already marked as before the Xero cut-off under an EARLIER cut-off (${refusedFloor}) than the current one (${preCutoffFloor.toISOString()}). Nothing was marked or staged. Check the cut-off setting; see the GR/IR section of the installation guide for how a marking is undone.`)
+        return
+      }
+      if (reported) {
+        const done: { orders: number; count: number; net: string } = reported
+        result.grirPreCutoff = { count: done.count, net: done.net, orders: done.orders }
+        await logActivity({
+          entityType: 'SYSTEM',
+          action: 'grir_pre_cutoff_movements_marked',
+          tag: 'sync',
+          level: 'WARNING',
+          description: `GR/IR: ${done.count} movement(s) of ${done.orders} order(s), net ${done.net}, belong to orders that began before the Xero cut-off (${preCutoffFloor.toISOString()}). IMS does not post them; they stay on Stock in Transit.`,
+          metadata: { ...done, cutoff: preCutoffFloor.toISOString() },
+          resolveUser: false,
+        }).catch(() => { /* a report that cannot be written must not change what the batch did */ })
+      }
     }
     const moves: Array<{ date: string; movedFromLockedDays: string[] }> = []
     await db.$transaction(async (tx) => {
