@@ -6,6 +6,7 @@ import {
   planCreditNoteSettlement,
   refundPaymentCap,
   settledCashOutFacts,
+  attributeToSibling,
   withXeroCashOut,
   type CreditNoteSettlementFacts,
   type WitnessCreditNote,
@@ -25,6 +26,9 @@ import {
   matchOrderCreditNote,
   orderCreditNoteSearchWhere,
   readOrderCreditNotesFromXero,
+  isCreditNoteDuplicateCheckEnabled,
+  namedIds,
+  readSalesCreditNoteStatus,
 } from '@/lib/connectors/xero/order-credit-notes'
 import { SYSTEM_SWITCH_KEYS } from '@/lib/domain/settings/system-switches'
 
@@ -436,5 +440,110 @@ test('[#1127 R1 L6] BOTH runners route a settlement wait through its own hand-ba
   assert.ok(check > 0 && check < create.indexOf("lease.fenceBeforeRemoteWrite('credit-note')"), 'the duplicate check runs before the fence')
   assert.ok(create.includes('if (duplicateRefusal) return duplicateRefusal'))
   const fn = src.slice(src.indexOf('async function salesCreditNoteDuplicateRefusal('))
-  assert.match(fn.slice(0, 600), /CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY[\s\S]*if \(flag\?\.value !== 'true'\) return null/, 'behind its switch, exact "true" only')
+  assert.match(fn.slice(0, 600), /if \(!\(await isCreditNoteDuplicateCheckEnabled\(db\)\)\) return null/, 'behind its switch, read through the system-switches registry')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// #1127 follow-ups
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+const sibling = (over: Record<string, unknown> = {}) => ({ refundId: 'r-xeroom', externalRefundId: '158690', grossCents: 4000, refundedOn: '2026-11-05', hasImsCreditNote: false, ...over })
+const siblingWitness = (creditNotes: WitnessCreditNote[], siblings: ReturnType<typeof sibling>[]) => {
+  const c = ctx({ refunds: [refundKey({}), ...siblings.map((x) => refundKey({ id: x.refundId, externalRefundId: x.externalRefundId, creditNoteId: null, grossCents: x.grossCents, refundedOn: x.refundedOn }))] })
+  return decideXeroCreditNoteWitness({
+    creditNotes, settlingCreditNoteId: 'cn-self', imsCreditNotes: c.imsCreditNotes, isDuplicate: (x) => duplicateVerdict({ ...x, date: x.date ?? null }, c) === 'duplicate',
+    siblings, selfRefundId: 'r-self',
+  })
+}
+
+test('[M7] a Xeroom-era sibling refund whose credit note IMS does not know: IMS recorded its 40 payment AND Xero shows 40 on the order-only credit note: ONE 40 out, not two (receipts 50 leaves 10)', () => {
+  const orderOnly = cn({ creditNoteId: 'xeroom-1', creditNoteNumber: 'CN-11001', reference: '158671-Jane Doe', byOrder: ['158671'], total: 40, date: '2026-11-06', paidOutCents: 4000 })
+  const unattributed = witness([orderOnly], ctx({ refunds: [refundKey({}), refundKey({ id: 'r-xeroom', externalRefundId: '158690', creditNoteId: null, grossCents: 1000 })] }))
+  assert.ok(unattributed.kind === 'ok')
+  const f = facts({ priorCashOut: toDecimal(40), priorCashOutSettled: toDecimal(40), cashOutByRefund: new Map([['r-xeroom', toDecimal(40)]]), cashOutSettledByRefund: new Map([['r-xeroom', toDecimal(40)]]) })
+  assert.equal(withXeroCashOut(f, unattributed.witness).priorCashOut.toNumber(), 80, 'PRECONDITION (the old behaviour, no sibling attribution): counted twice')
+  const decision = siblingWitness([orderOnly], [sibling()])
+  assert.ok(decision.kind === 'ok')
+  assert.equal(decision.witness.unattributedPaidOut.toNumber(), 0)
+  assert.equal(decision.witness.paidOutByRefund.get('r-xeroom')!.toNumber(), 40)
+  const merged = withXeroCashOut(f, decision.witness)
+  assert.equal(merged.priorCashOut.toNumber(), 40, 'the larger of IMS\'s and Xero\'s figure for that refund, once')
+  assert.equal(refundPaymentCap(merged, 50).toNumber(), 10)
+})
+
+test('[M7] attribution: a credit note naming the sibling\'s refund id; an order-only one by total and date; never a sibling that has its own IMS credit note, another total, or a credit note dated before the refund; one credit note per sibling', () => {
+  const claimed = new Set<string>()
+  assert.equal(attributeToSibling({ total: 12, date: null, byRefund: ['158690'] }, [sibling()], claimed), 'r-xeroom', 'named')
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-06', byRefund: [] }, [sibling()], new Set()), 'r-xeroom', 'by total and date')
+  assert.equal(attributeToSibling({ total: 39, date: '2026-11-06', byRefund: [] }, [sibling()], new Set()), null, 'another total')
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-01', byRefund: [] }, [sibling()], new Set()), null, 'dated before the refund')
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-06', byRefund: [] }, [sibling({ hasImsCreditNote: true })], new Set()), null, 'its own credit note is attributed by id already')
+  const two = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', refundedOn: '2026-11-07' })]
+  const taken = new Set<string>()
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), 'r-xeroom')
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), 'r-b', 'the second equal credit note goes to the second sibling')
+  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), null, 'and a third has nobody')
+})
+
+test('[LOW-2] ids are claimed in ORDER CONTEXT: a replacement order\'s id in another order\'s reference is not that order\'s', () => {
+  assert.deepEqual(namedIds('157021-Jane Doe'), ['157021'])
+  assert.deepEqual(namedIds('157021 replaced by 157026'), ['157021'], 'the replacement is not named')
+  assert.deepEqual(namedIds('Replacement 157026 for 157021'), ['157026'], 'a replacement text claims only its leading id')
+  assert.deepEqual(namedIds('Order 158671 refund 161212'), ['158671', '161212'], 'a marked second id is named')
+  assert.deepEqual(namedIds('Xeroom 158671 ref #161212'), ['158671', '161212'])
+  assert.deepEqual(namedIds('see also 161212'), ['161212'], 'the leading run is always named')
+  assert.deepEqual(namedIds('999 see also 161212'), ['999'], 'a bare later id is not')
+  assert.deepEqual(namedIds(null), [])
+  const keys = { orderIds: ['157026'], refundIds: [] as string[] }
+  assert.equal(matchOrderCreditNote({ CreditNoteID: 'c', CreditNoteNumber: 'CN-11394', Reference: '157021-Name replaced by 157026' }, keys), null, 'order 157026 does not own the credit note for 157021')
+  assert.deepEqual(matchOrderCreditNote({ CreditNoteID: 'd', CreditNoteNumber: 'CN-11395', Reference: '157026-Name' }, keys)?.byOrder, ['157026'])
+  assert.deepEqual(matchOrderCreditNote({ CreditNoteID: 'e', CreditNoteNumber: 'sc-162752', Reference: null }, { orderIds: [], refundIds: ['162752'] })?.byRefund, ['162752'], 'SC- matches in any case when returned')
+})
+
+test('[LOW-8] the credit note being settled is not read on its own (one Xero call saved), and stays out of the cash', async () => {
+  const xero = fakeXero(
+    [
+      { CreditNoteID: 'self-cn', CreditNoteNumber: 'SC-161212', Reference: '161212', Status: 'AUTHORISED', Type: 'ACCRECCREDIT', Total: 40 },
+      { CreditNoteID: 'x1', CreditNoteNumber: 'CN-11001', Reference: '158671-Jane', Status: 'PAID', Type: 'ACCRECCREDIT', CurrencyCode: 'GBP', Total: 40 },
+    ],
+    { x1: { CreditNoteID: 'x1', CurrencyCode: 'GBP', Total: 40, Status: 'PAID', Payments: [{ Amount: 40 }] } },
+  )
+  const read = await readOrderCreditNotesFromXero({ orderIds: ['158671'], refundIds: ['161212'] }, 'GBP', { ...xero, skipCreditNoteId: 'SELF-CN' })
+  assert.equal(read.ok, true)
+  assert.deepEqual(xero.calls.filter((c) => !c.startsWith('CreditNotes?')), ['CreditNotes/x1'])
+})
+
+test('[L1] the duplicate-check switch is read through the registry, and a failed read is OFF (never a retry spent)', async () => {
+  const store = (value: string | null | Error) => ({ setting: { findUnique: async () => { if (value instanceof Error) throw value; return value === null ? null : { value } } } })
+  assert.equal(await isCreditNoteDuplicateCheckEnabled(store(null)), false, 'unset: the registry default (off)')
+  assert.equal(await isCreditNoteDuplicateCheckEnabled(store('true')), true)
+  assert.equal(await isCreditNoteDuplicateCheckEnabled(store('TRUE')), false, 'exact string only')
+  assert.equal(await isCreditNoteDuplicateCheckEnabled(store(new Error('connection reset'))), false)
+})
+
+test('[L3] the held credit note\'s Xero status is read by id (read only); unreadable is unknown, never a status', async () => {
+  const get = (data: unknown, ok = true) => async <T,>() => ({ ok, status: ok ? 200 : 500, data: data as T, ...(ok ? {} : { error: 'boom' }) })
+  assert.deepEqual(await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'cn-1', Status: 'voided', CreditNoteNumber: 'CN-9' }] }) }), { ok: true, status: 'VOIDED', number: 'CN-9' })
+  assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({}, false) })).ok, false)
+  assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'cn-1' }] }) })).ok, false, 'no status stated')
+  assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'other', Status: 'PAID' }] }) })).ok, false, 'another document is not this one')
+})
+
+test('[LOW-1] the where-clause stays within what the header says: Reference.Contains and the exact SC- number; the header no longer claims CN numbers are digit-searched', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('lib/connectors/xero/order-credit-notes.ts', 'utf8')
+  assert.match(src, /CREDIT NOTE NUMBER is NOT searched by digits/)
+  assert.match(src, /new to the codebase and has not been verified against live Xero/)
+  const where = orderCreditNoteSearchWhere({ orderIds: ['1'], refundIds: ['2'] })
+  assert.ok(!/CreditNoteNumber\.Contains/.test(where))
+})
+
+test('[LOW-3] the in-flight settlements are read BEFORE the proven-or-attempted ones, and not in the same Promise.all', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('lib/domain/accounting/credit-note-allocation.ts', 'utf8')
+  const fn = src.slice(src.indexOf('export async function readCreditNoteSettlementFacts('))
+  const inFlight = fn.indexOf('const inFlightSettlements = await')
+  const posted = fn.indexOf('postedSettlements] = await Promise.all')
+  assert.ok(inFlight > 0 && posted > inFlight, 'in-flight first')
+  assert.ok(!fn.slice(posted).slice(0, 4000).includes('inFlightSettlements = await'), 'and not after')
 })

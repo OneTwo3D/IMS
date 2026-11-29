@@ -73,7 +73,7 @@ import {
 } from '@/lib/connectors/accounting-connection-provenance'
 import { withAccountingPostingIntent } from '@/lib/connectors/accounting-posting-intent'
 import { xeroUploadAttachment, xeroPost, type XeroBoundedCall } from './api'
-import { CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY, creditNoteCreateDuplicates, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
+import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
 import { accountingBankAccountBelongsTo, accountingPostingKey, lookupPaymentAccount, getPaymentAccountMap } from '@/lib/accounting'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { parsePaymentAccountMap } from '@/lib/accounting/payment-account-map'
@@ -6545,8 +6545,7 @@ const DUPLICATE_HOLD_REMEDY = 'Decide in Xero, with the accountant, which credit
  */
 async function salesCreditNoteDuplicateRefusal(entryId: string, referenceType: string, referenceId: string, payload: SyncPayload): Promise<EntryResult | null> {
   if (referenceType !== 'SalesOrderRefund') return null
-  const flag = await db.setting.findUnique({ where: { key: CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY }, select: { value: true } })
-  if (flag?.value !== 'true') return null
+  if (!(await isCreditNoteDuplicateCheckEnabled(db))) return null
   // soft-delete exception: the credit note of a refund is built by id.
   const refund = await db.salesOrderRefund.findUnique({ where: { id: referenceId }, select: { orderId: true, statedGrossForeign: true, order: { select: { currency: true } } } })
   if (!refund) return { success: false, error: 'Not sent: the refund this credit note is for could not be read, so IMS could not check Xero for a credit note already raised for it.' }
@@ -6792,7 +6791,7 @@ async function processCreditNoteAllocation(args: {
   // paying out IMS's own would credit the customer twice). Cash paid out on the order's other credit notes, Xeroom-era or by hand, is merged into the cash out the
   // cap counts. Unreadable is a refusal: nothing is sent.
   const witnessKeys = await readOrderCreditNoteKeys(db, facts.order.id)
-  const witnessRead = await readOrderCreditNotesFromXero(witnessKeys.keys, facts.order.currency, { spend: () => spendSettlementXeroCalls(1) })
+  const witnessRead = await readOrderCreditNotesFromXero(witnessKeys.keys, facts.order.currency, { spend: () => spendSettlementXeroCalls(1), skipCreditNoteId: creditNoteId })
   if (!witnessRead.ok) {
     if (witnessRead.budget) return waitFor('awaiting-budget', `Not sent yet: ${witnessRead.error}; it is offered again later.`)
     return { success: false, error: `Nothing was sent: ${witnessRead.error}. Before a settlement IMS reads the order's other credit notes in Xero; the row is retried.` }
@@ -6800,6 +6799,8 @@ async function processCreditNoteAllocation(args: {
   const dupCtx = duplicateContextFor({ refundId: referenceId, keys: witnessKeys, totalCents: typeof balances.creditNoteTotal === 'number' ? Math.round(balances.creditNoteTotal * 100) : null, creditNoteNumber: null })
   const witnessDecision = decideXeroCreditNoteWitness({
     creditNotes: witnessRead.creditNotes, settlingCreditNoteId: creditNoteId, imsCreditNotes: witnessKeys.imsCreditNotes,
+    selfRefundId: referenceId,
+    siblings: witnessKeys.refunds.map((r) => ({ refundId: r.id, externalRefundId: r.externalRefundId, grossCents: r.grossCents, refundedOn: r.refundedOn, deleted: r.deleted, hasImsCreditNote: r.creditNoteId !== null || r.imsRaisesCreditNote === true })),
     isDuplicate: (cn) => duplicateVerdict({ ...cn, date: cn.date ?? null }, dupCtx) === 'duplicate',
   })
   await recordDuplicateHold(referenceId, entryId, witnessDecision.kind === 'duplicate' ? witnessDecision.creditNotes : [])

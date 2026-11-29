@@ -30,6 +30,11 @@ const liveCreditNotes = new Set(['CN-11629'])
 const lookups: string[] = []
 /** The Reference the found credit note carries (#1127 R2 L4: it must name the order or the refund). */
 let foundReference: string | null = null
+/** What the (mocked, read-only) Xero status read of the held credit note answers; null = the read fails. */
+let creditNoteStatus: string | null = 'AUTHORISED'
+const statusReads: string[] = []
+/** Runs inside the status read: a change another writer makes after the action read the hold and before it writes. */
+let afterStatusRead: (() => Promise<void>) | null = null
 let lookupMocked = false
 /** Registered before the actions module is first imported (the first fixture call). Not at top level: this tier compiles to CommonJS. */
 async function mockLookup() {
@@ -39,6 +44,11 @@ async function mockLookup() {
   mock.module('@/lib/connectors/xero/order-credit-notes', {
     namedExports: {
       ...realCreditNotes,
+      readSalesCreditNoteStatus: async (id: string) => {
+        statusReads.push(id)
+        await afterStatusRead?.()
+        return creditNoteStatus === null ? { ok: false, error: 'HTTP 503' } : { ok: true, status: creditNoteStatus, number: `N-${id}` }
+      },
       lookupSalesCreditNoteByNumber: async (number: string) => {
         lookups.push(number)
         return { ok: true, found: liveCreditNotes.has(number) ? [{ creditNoteId: `id-${number}`, status: 'AUTHORISED', reference: foundReference, total: 3 }] : [] }
@@ -184,4 +194,87 @@ test('[#1127 R2 MED-6] the VAT-only hold closes with "no credit note needed", it
   const closed = await f.db.shoppingSyncLog.findUniqueOrThrow({ where: { id: vat.id } })
   assert.equal(closed.status, 'SYNCED')
   assert.match(closed.errorMessage ?? '', /no credit note needed: invoice 141\.30 is zero-rated in Xero/)
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// #1127 follow-ups L2/L3: "It is this refund's" (confirmCreditNoteIsThisRefunds)
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+async function heldRefund(f: Awaited<ReturnType<typeof fixtures>>, type: 'CREDIT_NOTE' | 'CREDIT_NOTE_ALLOCATION', held: string[] = ['held-cn']) {
+  const row = await f.db.accountingSyncLog.create({
+    data: { connector: 'xero', type, status: 'FAILED', referenceType: 'SalesOrderRefund', referenceId: f.refund.id, payload: {}, attemptRevision: 1, retryCount: 1, errorMessage: 'held as a possible duplicate' },
+    select: { id: true },
+  })
+  await f.db.salesOrderRefund.update({
+    where: { id: f.refund.id },
+    data: { creditNoteDuplicateHold: held.map((id) => ({ creditNoteId: id, creditNoteNumber: `N-${id}`, status: 'AUTHORISED', total: 17.08, date: '2026-11-20', rowId: row.id })) },
+  })
+  return row
+}
+
+test('[#1127 follow-up L2/L3] "It is this refund\'s" on a held CREATE: Xero is read now, the row is settled, the refund takes the credit note, the hold is cleared from a FRESH read, and the why is recorded with what the operator saw', SKIP, async (t) => {
+  const f = await fixtures(t)
+  const actions = await import('@/app/actions/sync-exceptions')
+  creditNoteStatus = 'AUTHORISED'; statusReads.length = 0
+  const row = await heldRefund(f, 'CREDIT_NOTE', ['held-cn', 'other-cn'])
+  assert.equal((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', '  ')).success, false, 'a why is required')
+  assert.equal((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'x'.repeat(501))).success, false, 'and bounded')
+  const done = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'CN raised by hand for this refund, confirmed with the accountant')
+  assert.equal(done.success, true, JSON.stringify(done))
+  assert.deepEqual(statusReads, ['held-cn'], 'the held credit note\'s status was read from Xero once')
+  const settled = await f.db.accountingSyncLog.findUniqueOrThrow({ where: { id: row.id } })
+  assert.equal(settled.status, 'SYNCED')
+  assert.equal(settled.externalTransactionId, 'held-cn')
+  const refund = await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true, accountingCreditNoteConnector: true, creditNoteDuplicateHold: true } })
+  assert.equal(refund.accountingCreditNoteId, 'held-cn', 'L3: the refund holds the credit note it was settled with')
+  assert.equal(refund.accountingCreditNoteConnector, 'xero')
+  assert.deepEqual((refund.creditNoteDuplicateHold as Array<{ creditNoteId: string }>).map((c) => c.creditNoteId), ['other-cn'], 'only the confirmed one leaves the hold')
+  const logs = await f.db.activityLog.findMany({ where: { entityId: f.order.id, action: 'credit_note_confirmed_this_refunds' }, select: { userId: true, metadata: true } })
+  assert.equal(logs.length, 1, 'L2: the POSTED path records the why')
+  assert.equal(logs[0]!.userId, session.user.id)
+  const meta = logs[0]!.metadata as { reason: string; seen: { status: string; total: number }; rowStatusRead: string; attemptRevisionRead: number; xeroStatusNow: string }
+  assert.equal(meta.reason, 'CN raised by hand for this refund, confirmed with the accountant')
+  assert.deepEqual([meta.seen.status, meta.seen.total, meta.rowStatusRead, meta.attemptRevisionRead, meta.xeroStatusNow], ['AUTHORISED', 17.08, 'FAILED', 1, 'AUTHORISED'])
+})
+
+test('[#1127 follow-up L2] the hold update reads FRESH: a hold entry added while the settlement ran survives the confirmation', SKIP, async (t) => {
+  const f = await fixtures(t)
+  const actions = await import('@/app/actions/sync-exceptions')
+  creditNoteStatus = 'AUTHORISED'
+  const row = await heldRefund(f, 'CREDIT_NOTE_ALLOCATION', ['held-cn'])
+  // an entry for a second credit note arrives after the action read the hold and before it writes (the duplicate check re-recording the hold)
+  const { db } = f
+  afterStatusRead = async () => {
+    afterStatusRead = null
+    await db.salesOrderRefund.update({ where: { id: f.refund.id }, data: { creditNoteDuplicateHold: [
+      { creditNoteId: 'held-cn', creditNoteNumber: 'N-held-cn', status: 'AUTHORISED', total: 17.08, date: null, rowId: row.id },
+      { creditNoteId: 'late-cn', creditNoteNumber: 'N-late', status: 'AUTHORISED', total: 1, date: null, rowId: row.id },
+    ] } })
+  }
+  t.after(() => { afterStatusRead = null })
+  const done = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'raised by hand')
+  assert.equal(done.success, true, JSON.stringify(done))
+  const refund = await db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true, creditNoteDuplicateHold: true } })
+  assert.deepEqual((refund.creditNoteDuplicateHold as Array<{ creditNoteId: string }>).map((c) => c.creditNoteId), ['late-cn'], 'the stale pre-settlement copy did not overwrite the fresh hold')
+  assert.equal(refund.accountingCreditNoteId, null, 'an allocation hold does not give the refund a credit note id (IMS has its own)')
+  assert.equal((await db.accountingSyncLog.findUniqueOrThrow({ where: { id: row.id } })).status, 'CANCELLED')
+})
+
+test('[#1127 follow-up L3] a held credit note that Xero now shows VOIDED, or cannot be read, settles NOTHING', SKIP, async (t) => {
+  const f = await fixtures(t)
+  const actions = await import('@/app/actions/sync-exceptions')
+  const row = await heldRefund(f, 'CREDIT_NOTE')
+  creditNoteStatus = 'VOIDED'
+  const voided = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'raised by hand')
+  assert.equal(voided.success, false)
+  assert.match(String(voided.error), /VOIDED in Xero, so it does not credit this refund/)
+  creditNoteStatus = null
+  const unread = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'raised by hand')
+  assert.equal(unread.success, false)
+  assert.match(String(unread.error), /could not read credit note/)
+  creditNoteStatus = 'AUTHORISED'
+  assert.equal((await f.db.accountingSyncLog.findUniqueOrThrow({ where: { id: row.id } })).status, 'FAILED', 'the row is untouched')
+  const refund = await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true } })
+  assert.equal(refund.accountingCreditNoteId, null)
+  assert.equal(await f.db.activityLog.count({ where: { entityId: f.order.id, action: 'credit_note_confirmed_this_refunds' } }), 0)
 })

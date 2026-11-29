@@ -14,6 +14,13 @@ import test from 'node:test'
 const ROOTS = ['lib', 'app']
 const DEFINITION = 'lib/domain/accounting/money-attempt-provenance.ts'
 const GATE = /UNCLAIMED_ATTEMPT_REVISION|attemptRevision === 0|STAMPED_MONEY_TYPES|isMoneyMoving|MoneyPost/
+/**
+ * The source with its comments removed (#1127 follow-up L4): a gate named only in a comment, or in a string, is not a gate. Block comments and line comments go; a `//`
+ * inside a string literal is not told from a comment, which can only remove MORE text and so can only make this scan stricter.
+ */
+export function stripComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+}
 /** Readers whose whole function serves one money type (its name says which), so the type is the gate. */
 const MONEY_ONLY_FUNCTIONS = new Set(['lib/domain/accounting/invoice-payment-capacity.ts::guardInvoicePaymentCapacity'])
 
@@ -51,7 +58,7 @@ test('[#1127 R2] every reader of attemptProvenNeverMade / ATTEMPT_PROVEN_NEVER_M
         const fn = enclosing(src, match.index!)
         const site = `${file}::${fn.name}`
         sites.push(site)
-        if (!GATE.test(fn.body) && !MONEY_ONLY_FUNCTIONS.has(site)) ungated.push(site)
+        if (!GATE.test(stripComments(fn.body)) && !MONEY_ONLY_FUNCTIONS.has(site)) ungated.push(site)
       }
     }
   }
@@ -64,4 +71,12 @@ test('[#1127 R2] the refund delete reads "never attempted" through its own predi
   const fn = enclosing(src, src.indexOf('function neverAttempted(') + 'function neverAttempted('.length)
   assert.equal(fn.name, 'neverAttempted')
   assert.match(fn.body, /STAMPED_MONEY_TYPES[\s\S]*attemptRevision === UNCLAIMED_ATTEMPT_REVISION/)
+})
+
+test('[#1127 follow-up L4] a gate that is only MENTIONED (in a comment) does not satisfy the census', () => {
+  const body = 'function reader() {\n  // STAMPED_MONEY_TYPES would gate this one day\n  /* attemptRevision === 0 */\n  return attemptProvenNeverMade(row)\n}'
+  assert.equal(GATE.test(body), true, 'the old test passed on the comments alone')
+  assert.equal(GATE.test(stripComments(body)), false, 'comments are not code')
+  const gated = 'function reader() {\n  if (!STAMPED_MONEY_TYPES.has(type)) return false // money only\n  return attemptProvenNeverMade(row)\n}'
+  assert.equal(GATE.test(stripComments(gated)), true)
 })

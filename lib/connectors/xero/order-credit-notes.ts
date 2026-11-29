@@ -8,8 +8,18 @@
  *
  * HOW A CREDIT NOTE IS TIED TO THE ORDER. Xeroom references its credit notes `<order id>-<name>`; hand-raised ones often carry the WooCommerce REFUND id instead
  * (CN-11453 '161212', CN-11573 '162752'); o3d-store-credit-refund numbers its own `SC-<refund id>`. Order and refund ids share one id sequence, so a number is
- * unambiguous. A credit note matches when a whole digit run in its Reference (or its number) is the order id or ANY refund id of the order, or its number is
- * `SC-<refund id>`. A digit run, never a prefix: `1586710` is not order 158671.
+ * unambiguous as to WHICH id it is, but it is not unambiguous as to WHOSE: every WordPress post (orders, refunds, products, pages) draws from the same sequence, so a
+ * replacement order's id can sit in another order's reference (the credit note for 157021 that says it was replaced by 157026).
+ *
+ * WHAT THE SEARCH FINDS (what Xero is asked) AND WHAT THE MATCH ACCEPTS (what IMS then keeps) ARE DIFFERENT, AND ONLY THE FIRST BOUNDS WHAT IS SEEN:
+ *   - SEARCH: `Reference.Contains("<id>")` for the order id and every refund id, and `CreditNoteNumber == "SC-<refund id>"` (exact text, exact case as IMS writes it).
+ *     The CREDIT NOTE NUMBER is NOT searched by digits: a credit note whose number carries an id but whose Reference does not is never returned (Xero's `Contains` on
+ *     CreditNoteNumber was not tried; see the checklist in docs/installation.md). `Reference.Contains` is new to the codebase and has not been verified against live Xero
+ *     (the same checklist): it is a check to make BEFORE either switch is turned on, and this module never calls live Xero by itself.
+ *   - MATCH (matchOrderCreditNote, on what the search returned): the id is the Reference's LEADING digit run, or follows an `order` / `refund` / `#` marker in a reference
+ *     that does not speak of a replacement; the Number counts by its leading digit run (`SC-162752`, `CN-11453`) or, for `SC-<refund id>`, exactly (case-insensitive: a
+ *     lower-case `sc-` number that Xero's search did not return is still matched if it is returned some other way). A whole digit run, never a prefix: `1586710` is not
+ *     order 158671.
  *
  * WHAT IS COUNTED. Only PAYMENTS on a credit note are cash out (a refund paid out of the bank). An ALLOCATION of a credit note to an invoice moves no cash, and a
  * credit note allocated to a REPLACEMENT order's invoice is correct, not a double credit (CN-11394 -> 157026, CN-11421 -> 159884): it is never counted as cash.
@@ -25,6 +35,7 @@ import { xeroGet } from './api'
 import { readSingleXeroDocument } from './single-document'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from './credit-notes'
 import { PAGE_SIZE } from './invoice-delta'
+import { effectiveValue, findSwitch } from '@/lib/domain/settings/system-switches'
 
 /** More matched credit notes than this is refused rather than read one by one (an order with this many credit notes needs a person). */
 export const MAX_MATCHED_CREDIT_NOTES = 20
@@ -52,7 +63,27 @@ export type CreditNoteMatch = {
   byRefund: string[]
 }
 
-const digitRuns = (text: string | null): string[] => (text ?? '').match(/\d+/g) ?? []
+/** A reference that speaks of another order replacing this one: the ids it names after its first are not this order's. */
+const REPLACEMENT_WORDS = /replac|re-?ship|re-?send|exchange/i
+
+type DigitRun = { value: string; index: number }
+const digitRunsAt = (text: string | null): DigitRun[] => [...(text ?? '').matchAll(/\d+/g)].map((m) => ({ value: m[0], index: m.index ?? 0 }))
+
+/**
+ * The ids a Reference or a Number names, in ORDER CONTEXT (#1127 follow-up LOW-2): the leading digit run, plus any run introduced by an `order` / `refund` / `ref` / `#`
+ * marker, the latter only in a text that does not speak of a replacement. A bare id elsewhere in the text is not claimed (the credit note for 157021 saying it was
+ * replaced by 157026 does not name 157026). Pure.
+ */
+export function namedIds(text: string | null): string[] {
+  const runs = digitRunsAt(text)
+  if (runs.length === 0 || text === null) return []
+  const out = [runs[0]!.value]
+  if (REPLACEMENT_WORDS.test(text)) return out
+  for (const run of runs.slice(1)) {
+    if (/(?:\border|\brefund|\bref|#)\s*[:#.-]?\s*$/i.test(text.slice(0, run.index))) out.push(run.value)
+  }
+  return out
+}
 
 /** The credit note's tie to the order, or null when it names neither the order nor any of its refunds. Pure. */
 export function matchOrderCreditNote(
@@ -64,7 +95,7 @@ export function matchOrderCreditNote(
   if (typeof row.Type === 'string' && row.Type.toUpperCase() !== XERO_SALES_CREDIT_NOTE_TYPE) return null
   const number = typeof row.CreditNoteNumber === 'string' && row.CreditNoteNumber.trim() !== '' ? row.CreditNoteNumber.trim() : null
   const reference = typeof row.Reference === 'string' && row.Reference.trim() !== '' ? row.Reference.trim() : null
-  const runs = new Set([...digitRuns(reference), ...digitRuns(number)])
+  const runs = new Set([...namedIds(reference), ...namedIds(number)])
   const byOrder = keys.orderIds.filter((orderId) => runs.has(orderId))
   const byRefund = keys.refundIds.filter((refundId) => runs.has(refundId) || (number !== null && number.toUpperCase() === `SC-${refundId}`))
   if (byOrder.length === 0 && byRefund.length === 0) return null
@@ -135,7 +166,13 @@ type Get = <T>(path: string) => Promise<{ ok: boolean; status: number; data?: T;
 export async function readOrderCreditNotesFromXero(
   keys: OrderCreditNoteKeys,
   currency: string,
-  deps: { get?: Get; /** o3d-0lpnb R1 H1: spends one call from the run's Xero budget; false = none left (nothing is asked). */ spend?: () => boolean | Promise<boolean> } = {},
+  deps: {
+    get?: Get
+    /** o3d-0lpnb R1 H1: spends one call from the run's Xero budget; false = none left (nothing is asked). */
+    spend?: () => boolean | Promise<boolean>
+    /** The credit note being settled: the caller never counts it, so it is not read on its own (one Xero call saved per settlement). It stays in the result with nothing paid out. */
+    skipCreditNoteId?: string | null
+  } = {},
 ): Promise<OrderCreditNotesResult> {
   const spend = deps.spend ?? (() => true)
   const get: Get = deps.get ?? ((path) => xeroGet(path))
@@ -169,7 +206,12 @@ export async function readOrderCreditNotesFromXero(
     return { ok: false, error: `Xero holds ${live.length} live credit notes naming this order or its refunds, more than IMS reads one by one (${MAX_MATCHED_CREDIT_NOTES})` }
   }
   const out: OrderCreditNoteRead[] = matches.filter((match) => isDeadCreditNote(match.status)).map((match) => ({ ...match, paidOutCents: 0 }))
+  const skip = deps.skipCreditNoteId?.trim().toLowerCase() ?? null
   for (const match of live) {
+    if (skip !== null && match.creditNoteId.trim().toLowerCase() === skip) {
+      out.push({ ...match, paidOutCents: 0 })
+      continue
+    }
     let one: Awaited<ReturnType<Get>>
     if (!(await spend())) return { ok: false, budget: true, error: 'today\'s Xero call budget for credit-note settlements is spent' }
     try {
@@ -281,6 +323,22 @@ export async function readOrderCreditNoteKeys(client: OrderCreditNoteKeyReader, 
 /** The system switch (lib/domain/settings/system-switches.ts) for the check made before IMS CREATES a sales credit note. ON only for the exact string `true`. */
 export const CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY = 'xero_credit_note_duplicate_check_enabled'
 
+/**
+ * Is the duplicate check on? Read through the system-switches registry (the one definition of what a stored value means: ON only for the exact string `true`). A read
+ * that fails is OFF (#1127 follow-up L1): with the switch off every sales credit note create made this one read, and a database hiccup on it spent a retry of a row that
+ * does not depend on the check. The check is advisory ahead of a create; it never blocks the create it is not asked to make.
+ */
+export async function isCreditNoteDuplicateCheckEnabled(client: { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }): Promise<boolean> {
+  const def = findSwitch(CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY)
+  if (!def) return false
+  try {
+    const row = await client.setting.findUnique({ where: { key: def.key }, select: { value: true } })
+    return effectiveValue(def, row?.value) === 'true'
+  } catch {
+    return false
+  }
+}
+
 /** Everything the duplicate test reads about the refund being decided and its order. */
 export type DuplicateContext = {
   self: {
@@ -386,6 +444,29 @@ export async function lookupSalesCreditNoteByNumber(
     .map((row) => ({ creditNoteId: row.CreditNoteID as string, status: typeof row.Status === 'string' ? row.Status.toUpperCase() : 'UNKNOWN', reference: typeof row.Reference === 'string' ? row.Reference : null, total: typeof row.Total === 'number' ? row.Total : null }))
     .filter((row) => !isDeadCreditNote(row.status))
   return { ok: true, found }
+}
+
+/**
+ * The status Xero states for ONE sales credit note, by its id (read only: one GET). For the operator's "it is this refund's" confirmation, which must not settle a row
+ * on a credit note that has since been voided or deleted. `ok: false` is unknown (a failed or unreadable read): the caller refuses rather than settle on it.
+ */
+export async function readSalesCreditNoteStatus(
+  creditNoteId: string,
+  deps: { get?: Get } = {},
+): Promise<{ ok: true; status: string; number: string | null } | { ok: false; error: string }> {
+  const get: Get = deps.get ?? ((path) => xeroGet(path))
+  let res: Awaited<ReturnType<Get>>
+  try {
+    res = await get(`CreditNotes/${encodeURIComponent(creditNoteId)}`)
+  } catch (error) {
+    return { ok: false, error: `reading the credit note from Xero threw: ${String(error)}` }
+  }
+  if (!res.ok) return { ok: false, error: res.error ?? `HTTP ${res.status}` }
+  const read = readSingleXeroDocument<{ Status?: unknown; CreditNoteNumber?: unknown }>(res.data, 'CreditNotes', 'CreditNoteID', creditNoteId)
+  if (read.status === 'unreadable') return { ok: false, error: read.reason }
+  const status = read.document.Status
+  if (typeof status !== 'string' || status.trim() === '') return { ok: false, error: 'Xero states no status for the credit note' }
+  return { ok: true, status: status.toUpperCase(), number: typeof read.document.CreditNoteNumber === 'string' ? read.document.CreditNoteNumber : null }
 }
 
 /** #1127 R2 L4: does a credit note found by number belong to this order or refund (its number or reference names the order id or one of the refund ids)? Pure. */
