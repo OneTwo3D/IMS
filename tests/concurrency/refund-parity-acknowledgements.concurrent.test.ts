@@ -33,6 +33,10 @@ let foundReference: string | null = null
 /** What the (mocked, read-only) Xero status read of the held credit note answers; null = the read fails. */
 let creditNoteStatus: string | null = 'AUTHORISED'
 const statusReads: string[] = []
+let creditNoteType = 'ACCRECCREDIT'
+let creditNoteTotal: number | null = 17.08
+/** The Reference Xero now shows on the held credit note; each test sets it to name its refund. */
+let creditNoteReference: string | null = null
 /** Runs inside the status read: a change another writer makes after the action read the hold and before it writes. */
 let afterStatusRead: (() => Promise<void>) | null = null
 let lookupMocked = false
@@ -47,7 +51,7 @@ async function mockLookup() {
       readSalesCreditNoteStatus: async (id: string) => {
         statusReads.push(id)
         await afterStatusRead?.()
-        return creditNoteStatus === null ? { ok: false, error: 'HTTP 503' } : { ok: true, status: creditNoteStatus, number: `N-${id}` }
+        return creditNoteStatus === null ? { ok: false, error: 'HTTP 503' } : { ok: true, status: creditNoteStatus, number: `N-${id}`, type: creditNoteType, total: creditNoteTotal, reference: creditNoteReference }
       },
       lookupSalesCreditNoteByNumber: async (number: string) => {
         lookups.push(number)
@@ -205,6 +209,8 @@ async function heldRefund(f: Awaited<ReturnType<typeof fixtures>>, type: 'CREDIT
     data: { connector: 'xero', type, status: 'FAILED', referenceType: 'SalesOrderRefund', referenceId: f.refund.id, payload: {}, attemptRevision: 1, retryCount: 1, errorMessage: 'held as a possible duplicate' },
     select: { id: true },
   })
+  const named = await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { externalRefundId: true } })
+  creditNoteReference = String(named.externalRefundId); creditNoteType = 'ACCRECCREDIT'; creditNoteTotal = 17.08
   await f.db.salesOrderRefund.update({
     where: { id: f.refund.id },
     data: { creditNoteDuplicateHold: held.map((id) => ({ creditNoteId: id, creditNoteNumber: `N-${id}`, status: 'AUTHORISED', total: 17.08, date: '2026-11-20', rowId: row.id })) },
@@ -277,4 +283,34 @@ test('[#1127 follow-up L3] a held credit note that Xero now shows VOIDED, or can
   const refund = await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true } })
   assert.equal(refund.accountingCreditNoteId, null)
   assert.equal(await f.db.activityLog.count({ where: { entityId: f.order.id, action: 'credit_note_confirmed_this_refunds' } }), 0)
+})
+
+test('[#1127 R1 MED-1/MED-2] the confirmation refuses before settling: a credit note another refund already holds, a draft or non-sales one, a changed total, one that no longer names the order or refund', SKIP, async (t) => {
+  const f = await fixtures(t)
+  const actions = await import('@/app/actions/sync-exceptions')
+  const row = await heldRefund(f, 'CREDIT_NOTE')
+  const untouched = async () => {
+    assert.equal((await f.db.accountingSyncLog.findUniqueOrThrow({ where: { id: row.id } })).status, 'FAILED', 'the row is untouched')
+    assert.equal((await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { accountingCreditNoteId: true } })).accountingCreditNoteId, null)
+    assert.equal(await f.db.activityLog.count({ where: { entityId: f.order.id, action: 'credit_note_confirmed_this_refunds' } }), 0)
+  }
+  creditNoteStatus = 'DRAFT'
+  assert.match(String((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')).error), /DRAFT in Xero/)
+  creditNoteStatus = 'AUTHORISED'; creditNoteType = 'ACCPAYCREDIT'
+  assert.match(String((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')).error), /not a sales credit note/)
+  creditNoteType = 'ACCRECCREDIT'; creditNoteTotal = 12
+  assert.match(String((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')).error), /now totals 12/)
+  creditNoteTotal = 17.08; creditNoteReference = 'someone else 170000'
+  assert.match(String((await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')).error), /names neither this order nor any of its refunds/)
+  creditNoteReference = (await f.db.salesOrderRefund.findUniqueOrThrow({ where: { id: f.refund.id }, select: { externalRefundId: true } })).externalRefundId!.toString()
+  // another refund of the order already holds that credit note id
+  const other = await f.db.salesOrderRefund.create({
+    data: { orderId: f.order.id, totalForeign: 1, totalBase: 1, creditNoteNumber: `CN-other-${randomUUID().slice(0, 6)}`, externalRefundId: Math.floor(Math.random() * 1_000_000_000) + 1_000_000_000, accountingCreditNoteId: 'held-cn' },
+    select: { id: true },
+  })
+  const clash = await actions.confirmCreditNoteIsThisRefunds(f.refund.id, 'held-cn', 'by hand')
+  assert.equal(clash.success, false)
+  assert.match(String(clash.error), /already recorded as another refund's credit note/)
+  await untouched()
+  await f.db.salesOrderRefund.delete({ where: { id: other.id } })
 })

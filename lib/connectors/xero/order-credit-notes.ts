@@ -16,8 +16,7 @@
  *     The CREDIT NOTE NUMBER is NOT searched by digits: a credit note whose number carries an id but whose Reference does not is never returned (Xero's `Contains` on
  *     CreditNoteNumber was not tried; see the checklist in docs/installation.md). `Reference.Contains` is new to the codebase and has not been verified against live Xero
  *     (the same checklist): it is a check to make BEFORE either switch is turned on, and this module never calls live Xero by itself.
- *   - MATCH (matchOrderCreditNote, on what the search returned): the id is the Reference's LEADING digit run, or follows an `order` / `refund` / `#` marker in a reference
- *     that does not speak of a replacement; the Number counts by its leading digit run (`SC-162752`, `CN-11453`) or, for `SC-<refund id>`, exactly (case-insensitive: a
+ *   - MATCH (matchOrderCreditNote, on what the search returned): a REFUND id is matched by any whole digit run of the Reference or Number (refunds share the WordPress id sequence, so it is unambiguous); an ORDER id by any whole digit run too, except in a text that speaks of a replacement, where only its leading id (the first run of five or more digits) counts; `SC-<refund id>` also matches exactly (case-insensitive: a
  *     lower-case `sc-` number that Xero's search did not return is still matched if it is returned some other way). A whole digit run, never a prefix: `1586710` is not
  *     order 158671.
  *
@@ -66,23 +65,21 @@ export type CreditNoteMatch = {
 /** A reference that speaks of another order replacing this one: the ids it names after its first are not this order's. */
 const REPLACEMENT_WORDS = /replac|re-?ship|re-?send|exchange/i
 
-type DigitRun = { value: string; index: number }
-const digitRunsAt = (text: string | null): DigitRun[] => [...(text ?? '').matchAll(/\d+/g)].map((m) => ({ value: m[0], index: m.index ?? 0 }))
+/** Every whole digit run in a text. */
+export const digitRuns = (text: string | null): string[] => (text ?? '').match(/\d+/g) ?? []
 
 /**
- * The ids a Reference or a Number names, in ORDER CONTEXT (#1127 follow-up LOW-2): the leading digit run, plus any run introduced by an `order` / `refund` / `ref` / `#`
- * marker, the latter only in a text that does not speak of a replacement. A bare id elsewhere in the text is not claimed (the credit note for 157021 saying it was
- * replaced by 157026 does not name 157026). Pure.
+ * The runs of a Reference or Number that may name an ORDER (#1127 follow-up LOW-2). Order ids share one sequence with every WordPress post, so an order id inside another
+ * order's reference may be that order's replacement. Without replacement wording every run may name the order; with it only the LEADING run (the first of five or more
+ * digits, so "Order 2 of 162199" leads with 162199) does. REFUND ids are never restricted: refunds share the same sequence, so a refund id anywhere in a text is that
+ * refund's. Pure.
  */
 export function namedIds(text: string | null): string[] {
-  const runs = digitRunsAt(text)
+  const runs = digitRuns(text)
   if (runs.length === 0 || text === null) return []
-  const out = [runs[0]!.value]
-  if (REPLACEMENT_WORDS.test(text)) return out
-  for (const run of runs.slice(1)) {
-    if (/(?:\border|\brefund|\bref|#)\s*[:#.-]?\s*$/i.test(text.slice(0, run.index))) out.push(run.value)
-  }
-  return out
+  if (!REPLACEMENT_WORDS.test(text)) return runs
+  const leading = runs.find((run) => run.length >= 5) ?? runs[0]!
+  return [leading]
 }
 
 /** The credit note's tie to the order, or null when it names neither the order nor any of its refunds. Pure. */
@@ -95,9 +92,10 @@ export function matchOrderCreditNote(
   if (typeof row.Type === 'string' && row.Type.toUpperCase() !== XERO_SALES_CREDIT_NOTE_TYPE) return null
   const number = typeof row.CreditNoteNumber === 'string' && row.CreditNoteNumber.trim() !== '' ? row.CreditNoteNumber.trim() : null
   const reference = typeof row.Reference === 'string' && row.Reference.trim() !== '' ? row.Reference.trim() : null
-  const runs = new Set([...namedIds(reference), ...namedIds(number)])
-  const byOrder = keys.orderIds.filter((orderId) => runs.has(orderId))
-  const byRefund = keys.refundIds.filter((refundId) => runs.has(refundId) || (number !== null && number.toUpperCase() === `SC-${refundId}`))
+  const orderRuns = new Set([...namedIds(reference), ...namedIds(number)])
+  const refundRuns = new Set([...digitRuns(reference), ...digitRuns(number)])
+  const byOrder = keys.orderIds.filter((orderId) => orderRuns.has(orderId))
+  const byRefund = keys.refundIds.filter((refundId) => refundRuns.has(refundId) || (number !== null && number.toUpperCase() === `SC-${refundId}`))
   if (byOrder.length === 0 && byRefund.length === 0) return null
   return {
     creditNoteId: id,
@@ -447,13 +445,14 @@ export async function lookupSalesCreditNoteByNumber(
 }
 
 /**
- * The status Xero states for ONE sales credit note, by its id (read only: one GET). For the operator's "it is this refund's" confirmation, which must not settle a row
- * on a credit note that has since been voided or deleted. `ok: false` is unknown (a failed or unreadable read): the caller refuses rather than settle on it.
+ * The document Xero holds for ONE sales credit note, by its id (read only: one GET). For the operator's "it is this refund's" confirmation, which must not settle a row
+ * on a credit note that has since been voided, deleted, changed or is not a sales credit note. `ok: false` is unknown (a failed or unreadable read): the caller refuses
+ * rather than settle on it. This one call is made by an operator's click, OUTSIDE the daily settlement call budget (it is not part of any settlement run).
  */
 export async function readSalesCreditNoteStatus(
   creditNoteId: string,
   deps: { get?: Get } = {},
-): Promise<{ ok: true; status: string; number: string | null } | { ok: false; error: string }> {
+): Promise<{ ok: true; status: string; number: string | null; type: string | null; total: number | null; reference: string | null } | { ok: false; error: string }> {
   const get: Get = deps.get ?? ((path) => xeroGet(path))
   let res: Awaited<ReturnType<Get>>
   try {
@@ -462,11 +461,18 @@ export async function readSalesCreditNoteStatus(
     return { ok: false, error: `reading the credit note from Xero threw: ${String(error)}` }
   }
   if (!res.ok) return { ok: false, error: res.error ?? `HTTP ${res.status}` }
-  const read = readSingleXeroDocument<{ Status?: unknown; CreditNoteNumber?: unknown }>(res.data, 'CreditNotes', 'CreditNoteID', creditNoteId)
+  const read = readSingleXeroDocument<{ Status?: unknown; CreditNoteNumber?: unknown; Type?: unknown; Total?: unknown; Reference?: unknown }>(res.data, 'CreditNotes', 'CreditNoteID', creditNoteId)
   if (read.status === 'unreadable') return { ok: false, error: read.reason }
-  const status = read.document.Status
-  if (typeof status !== 'string' || status.trim() === '') return { ok: false, error: 'Xero states no status for the credit note' }
-  return { ok: true, status: status.toUpperCase(), number: typeof read.document.CreditNoteNumber === 'string' ? read.document.CreditNoteNumber : null }
+  const d = read.document
+  if (typeof d.Status !== 'string' || d.Status.trim() === '') return { ok: false, error: 'Xero states no status for the credit note' }
+  return {
+    ok: true,
+    status: d.Status.toUpperCase(),
+    number: typeof d.CreditNoteNumber === 'string' ? d.CreditNoteNumber : null,
+    type: typeof d.Type === 'string' ? d.Type.toUpperCase() : null,
+    total: typeof d.Total === 'number' && Number.isFinite(d.Total) ? d.Total : null,
+    reference: typeof d.Reference === 'string' ? d.Reference : null,
+  }
 }
 
 /** #1127 R2 L4: does a credit note found by number belong to this order or refund (its number or reference names the order id or one of the refund ids)? Pure. */

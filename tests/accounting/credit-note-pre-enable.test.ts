@@ -6,7 +6,7 @@ import {
   planCreditNoteSettlement,
   refundPaymentCap,
   settledCashOutFacts,
-  attributeToSibling,
+  attributeCreditNotesToSiblings,
   withXeroCashOut,
   type CreditNoteSettlementFacts,
   type WitnessCreditNote,
@@ -448,55 +448,97 @@ test('[#1127 R1 L6] BOTH runners route a settlement wait through its own hand-ba
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
 const sibling = (over: Record<string, unknown> = {}) => ({ refundId: 'r-xeroom', externalRefundId: '158690', grossCents: 4000, refundedOn: '2026-11-05', hasImsCreditNote: false, ...over })
+const SELF_GROSS = 2500
+const selfSibling = () => ({ refundId: 'r-self', externalRefundId: '158700', grossCents: SELF_GROSS, refundedOn: '2026-11-12', hasImsCreditNote: true })
 const siblingWitness = (creditNotes: WitnessCreditNote[], siblings: ReturnType<typeof sibling>[]) => {
-  const c = ctx({ refunds: [refundKey({}), ...siblings.map((x) => refundKey({ id: x.refundId, externalRefundId: x.externalRefundId, creditNoteId: null, grossCents: x.grossCents, refundedOn: x.refundedOn }))] })
+  const all = [selfSibling(), ...siblings]
+  const c = ctx({ refunds: [refundKey({ grossCents: SELF_GROSS }), ...siblings.map((x) => refundKey({ id: x.refundId, externalRefundId: x.externalRefundId, creditNoteId: null, grossCents: x.grossCents, refundedOn: x.refundedOn }))] })
   return decideXeroCreditNoteWitness({
     creditNotes, settlingCreditNoteId: 'cn-self', imsCreditNotes: c.imsCreditNotes, isDuplicate: (x) => duplicateVerdict({ ...x, date: x.date ?? null }, c) === 'duplicate',
-    siblings, selfRefundId: 'r-self',
+    siblings: all, selfRefundId: 'r-self',
   })
 }
+const imsFacts = (map: Record<string, number>) => {
+  const m = new Map(Object.entries(map).map(([k, v]) => [k, toDecimal(v)]))
+  const total = Object.values(map).reduce((a, b) => a + b, 0)
+  return facts({ priorCashOut: toDecimal(total), priorCashOutSettled: toDecimal(total), cashOutByRefund: m, cashOutSettledByRefund: m })
+}
+const xeroCn = (id: string, over: Partial<WitnessCreditNote> = {}) => cn({ creditNoteId: id, creditNoteNumber: `N-${id}`, byOrder: ['158671'], total: 40, date: '2026-11-06', paidOutCents: 4000, ...over })
+const cashOut = (creditNotes: WitnessCreditNote[], siblings: ReturnType<typeof sibling>[], ims: Record<string, number>) => {
+  const d = siblingWitness(creditNotes, siblings)
+  assert.ok(d.kind === 'ok')
+  return withXeroCashOut(imsFacts(ims), d.witness).priorCashOut.toNumber()
+}
 
-test('[M7] a Xeroom-era sibling refund whose credit note IMS does not know: IMS recorded its 40 payment AND Xero shows 40 on the order-only credit note: ONE 40 out, not two (receipts 50 leaves 10)', () => {
-  const orderOnly = cn({ creditNoteId: 'xeroom-1', creditNoteNumber: 'CN-11001', reference: '158671-Jane Doe', byOrder: ['158671'], total: 40, date: '2026-11-06', paidOutCents: 4000 })
-  const unattributed = witness([orderOnly], ctx({ refunds: [refundKey({}), refundKey({ id: 'r-xeroom', externalRefundId: '158690', creditNoteId: null, grossCents: 1000 })] }))
+test('[M7] a Xeroom-era sibling whose credit note IMS does not know: IMS recorded its 40 payment AND Xero shows 40 on the one order-only credit note of that total: ONE 40 out, not two', () => {
+  const one = xeroCn('xeroom-1')
+  assert.equal(cashOut([one], [sibling()], { 'r-xeroom': 40 }), 40)
+  const decided = siblingWitness([one], [sibling()])
+  assert.ok(decided.kind === 'ok')
+  assert.equal(refundPaymentCap(withXeroCashOut(imsFacts({ 'r-xeroom': 40 }), decided.witness), 50).toNumber(), 10)
+  const unattributed = witness([one], ctx({ refunds: [refundKey({}), refundKey({ id: 'r-xeroom', externalRefundId: '158690', creditNoteId: null, grossCents: 1000 })] }))
   assert.ok(unattributed.kind === 'ok')
-  const f = facts({ priorCashOut: toDecimal(40), priorCashOutSettled: toDecimal(40), cashOutByRefund: new Map([['r-xeroom', toDecimal(40)]]), cashOutSettledByRefund: new Map([['r-xeroom', toDecimal(40)]]) })
-  assert.equal(withXeroCashOut(f, unattributed.witness).priorCashOut.toNumber(), 80, 'PRECONDITION (the old behaviour, no sibling attribution): counted twice')
-  const decision = siblingWitness([orderOnly], [sibling()])
-  assert.ok(decision.kind === 'ok')
-  assert.equal(decision.witness.unattributedPaidOut.toNumber(), 0)
-  assert.equal(decision.witness.paidOutByRefund.get('r-xeroom')!.toNumber(), 40)
-  const merged = withXeroCashOut(f, decision.witness)
-  assert.equal(merged.priorCashOut.toNumber(), 40, 'the larger of IMS\'s and Xero\'s figure for that refund, once')
-  assert.equal(refundPaymentCap(merged, 50).toNumber(), 10)
+  assert.equal(withXeroCashOut(imsFacts({ 'r-xeroom': 40 }), unattributed.witness).priorCashOut.toNumber(), 80, 'PRECONDITION: with no sibling attribution the same payment is counted twice')
 })
 
-test('[M7] attribution: a credit note naming the sibling\'s refund id; an order-only one by total and date; never a sibling that has its own IMS credit note, another total, or a credit note dated before the refund; one credit note per sibling', () => {
-  const claimed = new Set<string>()
-  assert.equal(attributeToSibling({ total: 12, date: null, byRefund: ['158690'] }, [sibling()], claimed), 'r-xeroom', 'named')
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-06', byRefund: [] }, [sibling()], new Set()), 'r-xeroom', 'by total and date')
-  assert.equal(attributeToSibling({ total: 39, date: '2026-11-06', byRefund: [] }, [sibling()], new Set()), null, 'another total')
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-01', byRefund: [] }, [sibling()], new Set()), null, 'dated before the refund')
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-06', byRefund: [] }, [sibling({ hasImsCreditNote: true })], new Set()), null, 'its own credit note is attributed by id already')
-  const two = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', refundedOn: '2026-11-07' })]
-  const taken = new Set<string>()
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), 'r-xeroom')
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), 'r-b', 'the second equal credit note goes to the second sibling')
-  assert.equal(attributeToSibling({ total: 40, date: '2026-11-08', byRefund: [] }, two, taken), null, 'and a third has nobody')
+test('[HIGH-1 A] the accountant\'s order-only paid credit note of the same total as a sibling that has NO Xero credit note of its own does not hide that sibling\'s IMS-recorded payment where the figures differ', () => {
+  // sibling paid 40 recorded in IMS; Xero's only 40-total CN shows 30 paid out (a different payment): the two ADD, never max
+  assert.equal(cashOut([xeroCn('acct-1', { paidOutCents: 3000 })], [sibling()], { 'r-xeroom': 40 }), 70)
+  // and the same figure on a credit note the sibling could not own (two eligible siblings): unattributed, in full
+  assert.equal(cashOut([xeroCn('acct-1')], [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691' })], { 'r-xeroom': 40 }), 80)
 })
 
-test('[LOW-2] ids are claimed in ORDER CONTEXT: a replacement order\'s id in another order\'s reference is not that order\'s', () => {
-  assert.deepEqual(namedIds('157021-Jane Doe'), ['157021'])
-  assert.deepEqual(namedIds('157021 replaced by 157026'), ['157021'], 'the replacement is not named')
-  assert.deepEqual(namedIds('Replacement 157026 for 157021'), ['157026'], 'a replacement text claims only its leading id')
-  assert.deepEqual(namedIds('Order 158671 refund 161212'), ['158671', '161212'], 'a marked second id is named')
-  assert.deepEqual(namedIds('Xeroom 158671 ref #161212'), ['158671', '161212'])
-  assert.deepEqual(namedIds('see also 161212'), ['161212'], 'the leading run is always named')
-  assert.deepEqual(namedIds('999 see also 161212'), ['999'], 'a bare later id is not')
+test('[HIGH-1 B] a rounding difference (39.99 against 40.00) is not a match: the credit note is counted in full', () => {
+  assert.equal(cashOut([xeroCn('c', { total: 39.99, paidOutCents: 3999 })], [sibling()], { 'r-xeroom': 40 }), 79.99)
+})
+
+test('[HIGH-1 C] a total that is ALSO the gross of the refund being settled is never attributed to a sibling', () => {
+  const sib = sibling({ grossCents: SELF_GROSS })
+  assert.equal(cashOut([xeroCn('c', { total: 25, paidOutCents: 2500 })], [sib], { 'r-xeroom': 25 }), 50)
+})
+
+test('[HIGH-1 D] two siblings of equal gross: nothing is paired by total, whatever order Xero lists the credit notes in', () => {
+  const sibs = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', refundedOn: '2026-11-07' })]
+  const a = xeroCn('a'), b = xeroCn('b', { paidOutCents: 1000 })
+  assert.equal(cashOut([a, b], sibs, { 'r-xeroom': 40, 'r-b': 10 }), 100)
+  assert.equal(cashOut([b, a], sibs, { 'r-xeroom': 40, 'r-b': 10 }), 100, 'the same sum in the other order')
+})
+
+test('[MED-3] credit notes that NAME a sibling are attributed first and claim it: a by-total credit note cannot take a sibling a named one owns', () => {
+  const sibs = [sibling(), sibling({ refundId: 'r-b', externalRefundId: '158691', grossCents: 1200 })]
+  const named = xeroCn('named', { byOrder: [], byRefund: ['158690'], total: 12, paidOutCents: 1200 })
+  const byTotal = xeroCn('bytotal', { total: 40, paidOutCents: 4000 })
+  const map = attributeCreditNotesToSiblings([byTotal, named], sibs, SELF_GROSS)
+  assert.equal(map.get('named'), 'r-xeroom')
+  assert.equal(map.has('bytotal'), false, 'the only sibling of gross 40 is claimed by the named one')
+  assert.deepEqual([...attributeCreditNotesToSiblings([xeroCn('only')], [sibling()], SELF_GROSS)], [['only', 'r-xeroom']], 'a lone credit note and a lone sibling pair')
+  assert.equal(attributeCreditNotesToSiblings([xeroCn('early', { date: '2026-11-01' })], [sibling()], SELF_GROSS).size, 0, 'dated before the refund')
+  assert.equal(attributeCreditNotesToSiblings([xeroCn('x')], [sibling({ hasImsCreditNote: true })], SELF_GROSS).size, 0, 'a sibling with its own IMS credit note')
+})
+
+test('[LOW-2 / HIGH-2] a REFUND id matches on any whole digit run; an ORDER id on any run, except in replacement wording, where only the leading id counts', () => {
+  const keys = { orderIds: ['162199'], refundIds: ['162752', '162760'] }
+  const hit = (reference: string, number = 'CN-1') => matchOrderCreditNote({ CreditNoteID: 'x', CreditNoteNumber: number, Reference: reference }, keys)
+  for (const [reference, order, refunds] of [
+    ['Order 2 of 162199', ['162199'], []],
+    ['Order 162199 Refund ID 162752', ['162199'], ['162752']],
+    ['162199/162752', ['162199'], ['162752']],
+    ['162199 - 162752', ['162199'], ['162752']],
+    ['Ord 162199 refund no. 162752', ['162199'], ['162752']],
+    ['WC162199 R162752', ['162199'], ['162752']],
+    ['Order 162199 replacement refund 162752', ['162199'], ['162752']],
+    ['Refunds 162752, 162760', [], ['162752', '162760']],
+  ] as const) {
+    const m = hit(reference)
+    assert.deepEqual([m?.byOrder, m?.byRefund], [order, refunds], reference)
+  }
+  assert.equal(hit('162199-Jane replaced by 157026')?.byOrder.includes('157026'), false)
+  assert.deepEqual(namedIds('Replacement 157026 for 157021'), ['157026'], 'replacement wording: the leading id only')
+  assert.deepEqual(namedIds('Order 2 of 162199 replacement 157026'), ['162199'], 'the leading id is the first of five or more digits')
+  assert.deepEqual(namedIds('Order 158671 refund 161212'), ['158671', '161212'])
   assert.deepEqual(namedIds(null), [])
-  const keys = { orderIds: ['157026'], refundIds: [] as string[] }
-  assert.equal(matchOrderCreditNote({ CreditNoteID: 'c', CreditNoteNumber: 'CN-11394', Reference: '157021-Name replaced by 157026' }, keys), null, 'order 157026 does not own the credit note for 157021')
-  assert.deepEqual(matchOrderCreditNote({ CreditNoteID: 'd', CreditNoteNumber: 'CN-11395', Reference: '157026-Name' }, keys)?.byOrder, ['157026'])
+  const other = { orderIds: ['157026'], refundIds: [] as string[] }
+  assert.equal(matchOrderCreditNote({ CreditNoteID: 'c', CreditNoteNumber: 'CN-11394', Reference: '157021-Name replaced by 157026' }, other), null, 'order 157026 does not own the credit note for 157021')
   assert.deepEqual(matchOrderCreditNote({ CreditNoteID: 'e', CreditNoteNumber: 'sc-162752', Reference: null }, { orderIds: [], refundIds: ['162752'] })?.byRefund, ['162752'], 'SC- matches in any case when returned')
 })
 
@@ -523,7 +565,7 @@ test('[L1] the duplicate-check switch is read through the registry, and a failed
 
 test('[L3] the held credit note\'s Xero status is read by id (read only); unreadable is unknown, never a status', async () => {
   const get = (data: unknown, ok = true) => async <T,>() => ({ ok, status: ok ? 200 : 500, data: data as T, ...(ok ? {} : { error: 'boom' }) })
-  assert.deepEqual(await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'cn-1', Status: 'voided', CreditNoteNumber: 'CN-9' }] }) }), { ok: true, status: 'VOIDED', number: 'CN-9' })
+  assert.deepEqual(await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'cn-1', Status: 'voided', CreditNoteNumber: 'CN-9' }] }) }), { ok: true, status: 'VOIDED', number: 'CN-9', type: null, total: null, reference: null })
   assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({}, false) })).ok, false)
   assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'cn-1' }] }) })).ok, false, 'no status stated')
   assert.equal((await readSalesCreditNoteStatus('cn-1', { get: get({ CreditNotes: [{ CreditNoteID: 'other', Status: 'PAID' }] }) })).ok, false, 'another document is not this one')
