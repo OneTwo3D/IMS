@@ -148,16 +148,23 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'auto',
     how: 'The nightly unwind retries the order\'s whole open Allocated debit every night (one key per order); the row leaves this list when a retry queues. There is no button: the retry owns it.',
   },
+  // Named by its refusing SITE only: a re-allocation trim on an order whose revenue was deferred from its invoice. The nightly unwind is the only path
+  // for that order's Allocated reversal, so there is no hand-post and nothing to mark handled; the row clears when the order's whole-open reversal queues
+  // or finds nothing open (no later enqueue carries the trim's own token).
+  allocation_reversal_trim: {
+    type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'auto',
+    how: 'A re-allocation trim\'s own reversal on an order whose revenue was deferred from its invoice is not raised again by the trim; the order\'s whole open debit is reversed by the nightly unwind, and the row leaves this list when that reversal queues or finds nothing open. There is no button: do not post it by hand, that reversal would be raised again.',
+  },
   allocation_reversal: {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'manual',
-    how: 'A re-allocation trim\'s own reversal (an order the nightly unwind does not own) is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
+    how: 'A re-allocation trim\'s own reversal (an order whose revenue was not deferred from its invoice) is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
   },
 } as const satisfies Record<string, KindSpec>
 
 export type PostingRefusalKind = keyof typeof POSTING_REFUSAL_KINDS
 
 /** Kinds only a refusing SITE names (through `refusalKindOverride`); `defaultPostingRefusalKind` never returns them, so they may share a posting with a markable kind. */
-export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind']
+export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim']
 
 /**
  * The kind a row recorded by the ENQUEUE ITSELF gets (the facade's chart/document refusal, and the

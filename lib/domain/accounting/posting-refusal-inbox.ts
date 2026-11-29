@@ -1221,3 +1221,30 @@ async function reportClearDeclinedForHandPostClaim(
     metadata: { ...key, handPostClaimedAt: claimedAt.toISOString(), handPostClaimedBy: claimedBy, postponementCounted: counted },
   }).catch(() => { /* an audit line that cannot be written must not fail the enqueue it describes */ })
 }
+
+/** The site-named kinds whose rows only the order's whole-open Allocated reversal can discharge (no button, no hand-post). */
+const ORDER_REVERSAL_AUTO_KINDS = ['allocation_reversal_unwind', 'allocation_reversal_trim'] as const
+
+/**
+ * The order's whole open Allocated Inventory debit has just been reversed (queued) or was found not open: every refusal row of the nightly unwind's
+ * retry (one per order) and of an INVOICE-basis re-allocation trim (one per trim token) is discharged. The trim rows need this explicitly: no
+ * later enqueue carries a trim's own token, so nothing else would ever clear them, and the retry's row would otherwise outlive a debit relieved some
+ * other way (the retry drops out of selection and never raises it again). Clears through the same primitive an enqueue uses, one key at a time.
+ */
+export async function clearOrderAllocatedReversalRefusals(
+  client: PostingRefusalClient,
+  orderId: string,
+  options?: RecordRefusalOptions,
+): Promise<void> {
+  const table = (client as unknown as {
+    accountingPostingRefusal?: { findMany?: (args: Record<string, unknown>) => Promise<Array<{ scope: string }>> }
+  }).accountingPostingRefusal
+  if (typeof table?.findMany !== 'function') return
+  const open = await table.findMany({
+    where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, resolvedAt: null, kind: { in: [...ORDER_REVERSAL_AUTO_KINDS] } },
+    select: { scope: true },
+  })
+  for (const row of open) {
+    await clearAccountingPostingRefusal(client, { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, scope: row.scope }, options)
+  }
+}

@@ -1457,6 +1457,39 @@ For Xero specifically, at go-live (the **GR/IR (received not billed) liability**
 - [ ] **No opening balance on production.** Do not run `scripts/grir-opening-balance.ts` there (it refuses without `--allow-production`). **This protection applies only while the producer hold is enforced for Xero and Xero is in its live phase (a cut-off instant is in force).** With no cut-off the batch has nothing to measure against and posts every unconsumed movement, so set the cut-off before switching GR/IR posting on. The cut-off is applied **per order**: an order with any GR/IR movement dated before the cut-off day stays whole on the plain Stock in Transit treatment (its later movements too, so no residual is left); only orders that began on or after the cut-off are reclassed. The batch marks the movements of such orders `xero_batch_ref = 'PRE-CUTOFF:<cut-off instant>'` (terminal: never posted, never re-read), writes a WARNING activity `grir_pre_cutoff_movements_marked` with the order and movement count and the net, and refuses (error, nothing marked or staged) if the current cut-off is later than one already recorded. Check the first journal against the GR/IR report before the next batch.
 - [ ] **Undoing a pre-cut-off marking** (only after the owner decides, for example because the cut-off was set wrongly): on the database, `UPDATE grir_subledger_movements SET xero_batch_ref = NULL WHERE xero_batch_ref LIKE 'PRE-CUTOFF:%'` (narrow it by `po_id` or by the floor in the marker for a subset), taken inside a transaction and checked by reading the rows back first; the next batch then treats them as unconsumed again. Do it with GR/IR posting off, and only when the Stock in Transit balance has been reviewed, because re-posting those orders changes it.
 
+- [ ] **Before switching on the unpaid-invoice revenue deferral** (`xero_defer_unpaid_invoiced_revenue_enabled`), run these two read-only checks on the database; both must return **0 rows**. The nightly unwind is the only path for the Allocated Inventory reversal of an order whose revenue was deferred from its invoice, so there must be no older exception-inbox row on such an order that someone could still mark handled (rows written before the reversal rows were made unmarkable), and no unwound cancelled or closed order still holding an open Allocated debit. Any row returned is cleared by fixing its cause and letting the nightly run reverse it; do not mark it handled or post it by hand.
+
+  1. Open allocation-reversal refusal rows on cancelled or closed INVOICE-basis orders:
+
+     ```sql
+     SELECT r.id, r."referenceId" AS order_id, r.kind, r."scope"
+     FROM accounting_posting_refusals r
+     JOIN sales_orders o ON o.id = r."referenceId"
+     WHERE r.type = 'ALLOCATION_REVERSAL' AND r."referenceType" = 'SalesOrder'
+       AND r."resolvedAt" IS NULL
+       AND o.accounting_revenue_deferral_basis = 'INVOICE'
+       AND (o.status = 'CANCELLED' OR o.accounting_no_refund_closed_at IS NOT NULL);
+     ```
+
+  2. Unwound, cancelled or closed INVOICE-basis orders whose Group A2 Allocated debit is still open (the same arithmetic the nightly retry uses):
+
+     ```sql
+     SELECT o.id AS order_id, o.status,
+            COALESCE(o.accounting_allocation_batch_amount, 0)
+              - COALESCE(o.accounting_allocation_reversal_amount, 0)
+              - COALESCE((SELECT SUM(s.accounting_allocated_relief_amount) FROM shipments s WHERE s."orderId" = o.id), 0)
+              - COALESCE((SELECT SUM(f.accounting_allocated_relief_amount) FROM sales_order_refunds f WHERE f."orderId" = o.id), 0) AS open_a2_debit
+     FROM sales_orders o
+     WHERE o.accounting_revenue_deferral_basis = 'INVOICE'
+       AND o.accounting_revenue_deferral_unwound_amount IS NOT NULL
+       AND o.accounting_inventory_allocated_date IS NOT NULL
+       AND (o.status = 'CANCELLED' OR o.accounting_no_refund_closed_at IS NOT NULL)
+       AND COALESCE(o.accounting_allocation_batch_amount, 0)
+             - COALESCE(o.accounting_allocation_reversal_amount, 0)
+             - COALESCE((SELECT SUM(s.accounting_allocated_relief_amount) FROM shipments s WHERE s."orderId" = o.id), 0)
+             - COALESCE((SELECT SUM(f.accounting_allocated_relief_amount) FROM sales_order_refunds f WHERE f."orderId" = o.id), 0) > 0.01;
+     ```
+
 ### Security
 
 - [ ] Admin user has 2FA enabled (TOTP or passkey).

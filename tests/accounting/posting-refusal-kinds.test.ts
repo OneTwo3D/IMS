@@ -258,6 +258,7 @@ test('[o3d-j625 r6 H4] the census FIRES on a computed or unknown kind', () => {
 // ---------------------------------------------------------------------------------------------------
 const AUTO_PROOFS: Record<string, Array<[string, string]>> = {
   tax_rate_sync: [['tests/accounting/posting-refusal-inbox.test.ts', '[o3d-j625 r6 H4] saving the tax rate again raises the SAME posting']],
+  allocation_reversal_trim: [['tests/concurrency/invoice-basis-revenue-deferral.concurrent.test.ts', 'allocated reversal inbox: an INVOICE-basis trim\'s refused row clears when the order\'s whole-open reversal QUEUES or returns nothing_open; a manual-kind row is left alone']],
   allocation_reversal_unwind: [['tests/accounting/posting-refusal-key.test.ts', 'the nightly unwind\'s Allocated reversal retry is ONE refusal key per order']],
 }
 
@@ -438,7 +439,15 @@ test('[o3d-j625 r7] help-docs/xero-sync.md carries exactly the classification th
 test('the nightly unwind\'s Allocated reversal kind is AUTO, never markable (marking it handled would record a hand-post the retry reverses again), and never the enqueue default', () => {
   assert.equal(postingRefusalClearing('allocation_reversal_unwind'), 'auto')
   assert.equal(postingRefusalMarkable('allocation_reversal_unwind'), false, 'no Mark as handled button, and the server refuses it')
-  assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind'])
+  assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim'])
   assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the default stays the manual kind for every other trim')
   assert.equal(postingRefusalMarkable('allocation_reversal'), true)
+})
+
+test('an INVOICE-basis re-allocation trim\'s refused reversal has its own site-named kind: clearing auto, never markable, never the enqueue default', () => {
+  assert.equal(postingRefusalClearing('allocation_reversal_trim'), 'auto')
+  assert.equal(postingRefusalMarkable('allocation_reversal_trim'), false, 'no Mark as handled button, and the server refuses it')
+  assert.equal(POSTING_REFUSAL_KINDS.allocation_reversal_trim.type, 'ALLOCATION_REVERSAL')
+  assert.equal(POSTING_REFUSAL_KINDS.allocation_reversal_trim.referenceType, 'SalesOrder')
+  assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the enqueue default stays the manual kind for a non-INVOICE-basis trim')
 })

@@ -3069,6 +3069,7 @@ Three things about those rows:
 | --- | --- |
 | `tax_rate_sync` (TAX_RATE_SYNC / TaxRate) | Saving the tax rate again pushes it to whichever connector is active then; it leaves this list when the push is queued. |
 | `allocation_reversal_unwind` (ALLOCATION_REVERSAL / SalesOrder) | The nightly unwind retries the order's whole open Allocated debit every night (one key per order); the row leaves this list when a retry queues. There is no button: the retry owns it. |
+| `allocation_reversal_trim` (ALLOCATION_REVERSAL / SalesOrder) | A re-allocation trim's own reversal on an order whose revenue was deferred from its invoice is not raised again by the trim; the order's whole open debit is reversed by the nightly unwind, and the row leaves this list when that reversal queues or finds nothing open. There is no button: do not post it by hand, that reversal would be raised again. |
 
 **IMS retries it, but the retry can get stuck** — press *Take for hand posting* first (that cancels IMS's own queued attempt and stops it queueing another), then identify the posting type before any ledger work (the exception inbox names it on the row), then check the ledger for the CURRENT version of the posting: if it is there, do not post again; otherwise follow the step for that posting type, then *Mark as handled*.
 
@@ -3104,7 +3105,7 @@ Three things about those rows:
 | `manufacturing_journal` (MANUFACTURING_JOURNAL / ProductionOrder) | The journal is queued once, when the production order completes, which cannot happen twice. |
 | `manufacturing_reclass` (MANUFACTURING_RECLASS / ProductionOrder) | The reclass is queued once for this cost change; a later cost change is a different reclass. |
 | `purchase_fx_variance` (PURCHASE_FX_VARIANCE / PurchaseOrder) | IMS queues only what is still owed whenever the bill or its receipts change, or when `npm run purchase-fx:reconcile -- --po <order> --apply` is run; a copy keyed into the ledger by hand as well would be booked twice. |
-| `allocation_reversal` (ALLOCATION_REVERSAL / SalesOrder) | A re-allocation trim's own reversal (an order the nightly unwind does not own) is not raised again by the trim; the whole open debit is reversed by the order's later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again. |
+| `allocation_reversal` (ALLOCATION_REVERSAL / SalesOrder) | A re-allocation trim's own reversal (an order whose revenue was not deferred from its invoice) is not raised again by the trim; the whole open debit is reversed by the order's later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again. |
 
 <!-- posting-refusal-kinds:end -->
 

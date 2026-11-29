@@ -130,6 +130,7 @@ async function clean(rig: Rig, fixtures: Fixture[]) {
     await db.wmsOperatorTask.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.accountingSyncLog.deleteMany({ where: { referenceType: 'SalesOrderRefund', referenceId: { in: (await db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, select: { id: true } })).map((r) => r.id) } } }).catch(() => {})
     await db.accountingDocumentDeletion.deleteMany({ where: { documentId: fx.orderId } }).catch(() => {})
+    await db.accountingPostingRefusal.deleteMany({ where: { referenceType: 'SalesOrder', referenceId: fx.orderId } }).catch(() => {})
     await db.activityLog.deleteMany({ where: { entityId: fx.orderId } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { operation: 'refund.reservation-release', payloadJson: { path: ['orderId'], equals: fx.orderId } } }).catch(() => {})
     await db.stockMovement.deleteMany({ where: { productId: fx.productId } }).catch(() => {})
@@ -1688,6 +1689,130 @@ test('no-refund close L6: an order whose goods have all shipped has nothing to r
     const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })
     assert.equal(order.status, 'ALLOCATED')
     assert.equal(order.noRefundClosedAt, null)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The Allocated reversal's exception-inbox rows on an INVOICE-basis order: the nightly unwind is the ONLY path, so no row it owns can
+// be marked handled or claimed for a hand-post, and every row clears itself once the debit is reversed or is found not open.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/** What a refusing site writes: the posting key is the one the enqueue derives from the same payload. */
+async function refuseReversal(rig: Rig, orderId: string, kind: 'allocation_reversal_unwind' | 'allocation_reversal_trim' | 'allocation_reversal', unwindRetry: boolean) {
+  const { accountingPostingKey } = await import('@/lib/accounting/posting-key')
+  const { recordAccountingPostingRefusal } = await import('@/lib/domain/accounting/posting-refusal-inbox')
+  const posting = accountingPostingKey({ type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, payload: { _reversalToken: randomUUID(), ...(unwindRetry ? { _unwindRetry: true } : {}) } } as never)
+  return recordAccountingPostingRefusal(rig.appDb as never, posting, {
+    kind, chartConnector: 'xero', activeConnector: 'xero', reason: 'pinned_ledger_not_serviced',
+    committed: 'the order is committed in IMS', remedy: 'fix the cause',
+  })
+}
+
+const reversalRefusals = (rig: Rig, orderId: string) => rig.db.accountingPostingRefusal.findMany({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId }, orderBy: { scope: 'asc' } })
+
+/** A cancelled INVOICE-basis order, A2 debit 40 posted and settled, its unwind owed: the shape the nightly retry owns. */
+async function cancelledUnwindOwed(rig: Rig, fixtures: Fixture[]) {
+  await clean(rig, [])
+  await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+  const suffix = suffixOf()
+  const fx = await seed(rig, suffix, { allocatedAt: noonDaysAgo(4), invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(4)), syncedAt: new Date(Date.now() - 4 * DAY) } })
+  fixtures.push(fx)
+  assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+  await settleBatchJournals(rig, suffix)
+  await cancelOrder(rig, fx.orderId, { automated: true })
+  await voidInvoice(rig, suffix)
+  return fx
+}
+
+test('allocated reversal inbox: a second night\'s refusal REOPENS the same unwind row (one per order), and the later queue clears it', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await cancelledUnwindOwed(rig, fixtures)
+    await rig.db.setting.deleteMany({ where: { key: 'plugin_xero_enabled' } })
+    assert.equal((await rig.runDailyBatchSync()).errors.filter((e) => /Group A1 Allocated reversal: order/.test(e)).length, 1)
+    assert.deepEqual(await refuseReversal(rig, fx.orderId, 'allocation_reversal_unwind', true), { recorded: true })
+    const first = await reversalRefusals(rig, fx.orderId)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].scope, 'reversal-unwind')
+    assert.equal(first[0].kind, 'allocation_reversal_unwind')
+
+    assert.equal((await rig.runDailyBatchSync()).errors.filter((e) => /Group A1 Allocated reversal: order/.test(e)).length, 1)
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal_unwind', true)
+    const second = await reversalRefusals(rig, fx.orderId)
+    assert.equal(second.length, 1, 'the second night reopens the same inbox row')
+    assert.equal(second[0].id, first[0].id)
+    assert.equal(second[0].refusedCount, 2)
+    assert.equal(second[0].resolvedAt, null)
+
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    const cleared = await reversalRefusals(rig, fx.orderId)
+    assert.equal(cleared.length, 1)
+    assert.equal(cleared[0].resolution, 'queued', 'the retry that queued the reversal cleared the row')
+    assert.ok(cleared[0].resolvedAt)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('allocated reversal inbox: the unwind row clears when the retry finds NOTHING OPEN (the debit was relieved some other way)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await cancelledUnwindOwed(rig, fixtures)
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal_unwind', true)
+    assert.equal((await reversalRefusals(rig, fx.orderId))[0].resolvedAt, null, 'PRECONDITION: the row is open')
+    // Relieved otherwise: the whole of A2's 40 is recorded as reversed.
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { allocationReversalAmount: 40 } })
+    const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+    const outcome = await rig.appDb.$transaction(async (tx) => {
+      await lockSalesOrder(tx as never, fx.orderId)
+      return reverseOrphanedAllocationPosting(tx as never, fx.orderId, [], { why: 'test', retriedByUnwind: true })
+    }, { timeout: 30_000 })
+    assert.equal(outcome, 'nothing_open')
+    const rows = await reversalRefusals(rig, fx.orderId)
+    assert.equal(rows.length, 1)
+    assert.ok(rows[0].resolvedAt, 'nothing_open clears the row')
+    assert.equal(rows[0].resolution, 'queued')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('allocated reversal inbox: an INVOICE-basis trim\'s refused row clears when the order\'s whole-open reversal QUEUES or returns nothing_open; a manual-kind row is left alone', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await cancelledUnwindOwed(rig, fixtures)
+    const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+    const wholeOpen = () => rig.appDb.$transaction(async (tx) => {
+      await lockSalesOrder(tx as never, fx.orderId)
+      return reverseOrphanedAllocationPosting(tx as never, fx.orderId, [], { why: 'test' })
+    }, { timeout: 30_000 })
+
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal_trim', false)
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal_trim', false)
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal', false)
+    const open = await reversalRefusals(rig, fx.orderId)
+    assert.equal(open.length, 3, 'PRECONDITION: two trim rows (a token each) and one manual row')
+    assert.equal(open.filter((r) => r.resolvedAt === null).length, 3)
+
+    assert.equal(await wholeOpen(), 'reversed', 'the whole open debit is queued')
+    const afterQueue = await reversalRefusals(rig, fx.orderId)
+    assert.deepEqual(afterQueue.filter((r) => r.kind === 'allocation_reversal_trim').map((r) => r.resolution), ['queued', 'queued'], 'both trim rows cleared by the queue')
+    assert.equal(afterQueue.find((r) => r.kind === 'allocation_reversal')?.resolvedAt, null, 'the manual kind is never cleared by this')
+
+    await refuseReversal(rig, fx.orderId, 'allocation_reversal_trim', false)
+    assert.equal(await wholeOpen(), 'nothing_open', 'the debit is now fully reversed')
+    const afterNothing = await reversalRefusals(rig, fx.orderId)
+    assert.equal(afterNothing.filter((r) => r.kind === 'allocation_reversal_trim' && r.resolvedAt === null).length, 0, 'nothing_open clears the trim row')
+    assert.equal(afterNothing.find((r) => r.kind === 'allocation_reversal')?.resolvedAt, null)
   } finally {
     await clean(rig, fixtures)
     await close(rig)
