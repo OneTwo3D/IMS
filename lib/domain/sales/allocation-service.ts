@@ -2932,9 +2932,11 @@ export const SENT_REFUND_SAFETY_MS = 60_000
 /**
  * Has everything the warehouse was SENT been despatched, as proven by the warehouse's own despatch applications?
  *
- * Evidence is ONLY the shipments named by the link's `WmsDespatchApplication` rows (the shipments a warehouse despatch drove to SHIPPED, for a mixed scope
- * at the current scope version, for a whole-order link every application): a shipment IMS created or shipped by hand, one from before the push, or units
- * that came back do not count, whatever warehouse they are from. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
+ * Evidence is ONLY the shipments named by the link's `WmsDespatchApplication` rows (for a mixed scope at the current scope version, for a whole-order link
+ * every application). A whole-order application exists only after the warehouse despatched the WHOLE warehouse order and every refusal in the despatch
+ * passed (quantity fence, foreign-warehouse check, shipment transitions); it is written for the shipments that despatch drove to SHIPPED and for same-warehouse
+ * shipments already SHIPPED since the link was created, and a later poll rewrites a lost one. A shipment shipped before the link existed, one in another
+ * warehouse, and units that came back (not subtracted) do not change that. What was sent is the mixed scope's lines and quantities, or, for a whole-order push, the
  * order lines named in `sentLineSkus` at their ordered quantity LESS the units refunded when the push was built (the push sends ordered minus refunded; only
  * a refund recorded at least {@link SENT_REFUND_SAFETY_MS} before the link was last sent counts, so a refund the warehouse may not have seen never lowers the
  * cover that is required). Each sent line is compared PER COMPONENT REQUIREMENT (a kit ships as components) against
@@ -2944,7 +2946,7 @@ export const SENT_REFUND_SAFETY_MS = 60_000
 export async function wmsSentScopeDespatched(
   client: Prisma.TransactionClient | typeof db,
   link: {
-    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt?: Date | null
+    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null
     scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
   },
   orderId: string,
