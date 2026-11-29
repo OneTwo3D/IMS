@@ -68,7 +68,7 @@ export function wmsWriteOffRoute(facts: WmsBindingWriteOffFacts | null | undefin
         : !facts.alignDownReason.accountCode
           ? 'its align-down reason has no account'
           : !facts.thresholdsConfigured
-            ? 'it has no discrepancy thresholds'
+            ? 'it needs both discrepancy thresholds (absolute and percent) set'
             : null
   if (why) return { mode: 'ALIGNED_MANUAL', why }
   const unmapped = facts.inventoryAccountMissing ? { inventoryAccountUnmapped: true as const } : {}

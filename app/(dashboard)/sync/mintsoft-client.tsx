@@ -90,12 +90,15 @@ const RECEIPT_REVIEW_BLOCKING_WARNINGS = new Set([
 ])
 
 function formatThresholdSummary(
-  thresholds: { absoluteDelta: number | null; percentDelta: number | null } | null,
+  thresholds: { absoluteDelta: number | null; percentDelta: number | null; alignDownMaxSkus?: number | null; alignDownMaxPercent?: number | null; alignDownMaxValue?: number | null } | null,
 ): string {
   if (!thresholds) return 'Default'
   const parts: string[] = []
   if (thresholds.absoluteDelta != null) parts.push(`Abs ${thresholds.absoluteDelta}`)
   if (thresholds.percentDelta != null) parts.push(`${thresholds.percentDelta}%`)
+  if (thresholds.alignDownMaxSkus != null) parts.push(`run ≤ ${thresholds.alignDownMaxSkus} SKUs`)
+  if (thresholds.alignDownMaxPercent != null) parts.push(`run ≤ ${thresholds.alignDownMaxPercent}% of SKUs`)
+  if (thresholds.alignDownMaxValue != null) parts.push(`run ≤ ${thresholds.alignDownMaxValue} value`)
   return parts.length > 0 ? parts.join(' / ') : 'Default'
 }
 
@@ -184,6 +187,9 @@ export function MintsoftClient({ data, configured }: Props) {
   const [syncFrequencyMinutes, setSyncFrequencyMinutes] = useState('60')
   const [absoluteDelta, setAbsoluteDelta] = useState('')
   const [percentDelta, setPercentDelta] = useState('')
+  const [alignDownMaxSkus, setAlignDownMaxSkus] = useState('')
+  const [alignDownMaxPercent, setAlignDownMaxPercent] = useState('')
+  const [alignDownMaxValue, setAlignDownMaxValue] = useState('')
   const [reportRecipients, setReportRecipients] = useState('')
   const [restockItemId, setRestockItemId] = useState('')
   const [restockItemSku, setRestockItemSku] = useState('')
@@ -233,6 +239,9 @@ export function MintsoftClient({ data, configured }: Props) {
     setSyncFrequencyMinutes('60')
     setAbsoluteDelta('')
     setPercentDelta('')
+    setAlignDownMaxSkus('')
+    setAlignDownMaxPercent('')
+    setAlignDownMaxValue('')
     setReportRecipients('')
   }
 
@@ -328,6 +337,9 @@ export function MintsoftClient({ data, configured }: Props) {
         discrepancyThresholds: {
           absoluteDelta: absoluteDelta.trim() ? Number(absoluteDelta) : null,
           percentDelta: percentDelta.trim() ? Number(percentDelta) : null,
+          alignDownMaxSkus: alignDownMaxSkus.trim() ? Number(alignDownMaxSkus) : null,
+          alignDownMaxPercent: alignDownMaxPercent.trim() ? Number(alignDownMaxPercent) : null,
+          alignDownMaxValue: alignDownMaxValue.trim() ? Number(alignDownMaxValue) : null,
         },
         reportRecipients: reportRecipients
           .split(/[\n,]/)
@@ -1398,7 +1410,23 @@ export function MintsoftClient({ data, configured }: Props) {
                 onChange={(event) => setPercentDelta(event.target.value)}
                 placeholder="e.g. 10"
               />
+              <p className="text-xs text-muted-foreground">
+                Align To WMS write-offs need BOTH thresholds set; with a write-off reason chosen, saving is refused until they are.
+              </p>
             </div>
+            {stockSyncMode === 'ALIGN_TO_WMS' ? (
+              <div className="space-y-1.5 md:col-span-2">
+                <Label className="text-xs">Align-down circuit breaker (per sync run)</Label>
+                <div className="grid grid-cols-3 gap-2">
+                  <Input type="number" min="1" step="1" value={alignDownMaxSkus} onChange={(event) => setAlignDownMaxSkus(event.target.value)} placeholder="Max SKUs (10)" />
+                  <Input type="number" min="0" max="100" step="0.1" value={alignDownMaxPercent} onChange={(event) => setAlignDownMaxPercent(event.target.value)} placeholder="Max % of SKUs (10)" />
+                  <Input type="number" min="0" step="0.01" value={alignDownMaxValue} onChange={(event) => setAlignDownMaxValue(event.target.value)} placeholder="Max value (500)" />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  If one run would write off more SKUs, a larger share of the SKUs checked, or more total value than these limits, every align-down in that run is held and the report recipients are notified. Blank uses the default shown.
+                </p>
+              </div>
+            ) : null}
             <div className="space-y-1.5 md:col-span-2">
               <Label className="text-xs">Report Recipients</Label>
               <Textarea

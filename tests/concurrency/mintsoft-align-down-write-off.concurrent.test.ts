@@ -4,6 +4,8 @@ import test, { mock } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { config } from 'dotenv'
 import * as realRegistryNs from '@/lib/connectors/wms/registry'
+import * as realInFlightNs from '@/lib/connectors/mintsoft/sync/in-flight-dispatch'
+import * as realAccountingNs from '@/lib/accounting'
 import { normalizeMintsoftStockLevels } from '@/lib/connectors/mintsoft/api/normalizers'
 import { mintsoftAlignDownIdempotencyToken } from '@/lib/connectors/mintsoft/sync/stock-sync-helpers'
 import { PROBE_ROWS } from '@/tests/helpers/mintsoft-stock-probe-rows'
@@ -26,7 +28,48 @@ mock.module('@/lib/auth/server', {
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, logActivityInTransaction: async () => {}, redactActivityLogText: (v: unknown) => v } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
-mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
+const notifications: Array<{ userId: string; title: string; message: string }> = []
+mock.module('@/lib/notifications', { namedExports: { notify: async (n: { userId: string; title: string; message: string }) => { notifications.push(n) } } })
+
+// LOW-3 seam: right after the PLAN of the next align-down for `sku` has read its inputs, a reservation lands (as a concurrent order would), so
+// only the under-lock re-check can see it. The pre-pass and the plan each make one non-transactional call; the under-lock re-check is the tx one.
+const reserveAfterPlan: { productId: string | null; warehouseId: string | null; calls: number } = { productId: null, warehouseId: null, calls: 0 }
+// LOW-4 seam: an accounting system is connected, posts inventory adjustments, and has NO inventory account mapped.
+const accountingOverride: { noInventoryAccount: boolean } = { noInventoryAccount: false }
+{
+mock.module('@/lib/connectors/mintsoft/sync/in-flight-dispatch', {
+  namedExports: {
+    ...realInFlightNs,
+    loadInFlightDispatch: async (...args: Parameters<typeof realInFlightNs.loadInFlightDispatch>) => {
+      const result = await realInFlightNs.loadInFlightDispatch(...args)
+      const input = args[1]
+      const { db } = await import('@/lib/db')
+      if (reserveAfterPlan.productId === input.productId && args[0] === db) {
+        reserveAfterPlan.calls += 1
+        if (reserveAfterPlan.calls === 2) {
+          const key = { productId_warehouseId: { productId: input.productId, warehouseId: input.warehouseId } }
+          const level = await db.stockLevel.findUniqueOrThrow({ where: key })
+          await db.stockLevel.update({ where: key, data: { reservedQty: level.quantity } }) // everything on hand is now reserved
+        }
+      }
+      return result
+    },
+  },
+})
+
+mock.module('@/lib/accounting', {
+  namedExports: {
+    ...realAccountingNs,
+    getAccountingSettings: async () => {
+      const real = await realAccountingNs.getAccountingSettings()
+      return accountingOverride.noInventoryAccount ? { ...real, connector: 'xero' as never, inventoryAccount: null } : real
+    },
+    accountingPostingVerdictForChart: async (...args: Parameters<typeof realAccountingNs.accountingPostingVerdictForChart>) => (
+      accountingOverride.noInventoryAccount ? ({ verdict: 'post', connector: 'xero' } as never) : realAccountingNs.accountingPostingVerdictForChart(...args)
+    ),
+  },
+})
+}
 
 let responseBody: unknown = []
 const connectorDouble = { id: 'mintsoft', fetchStockLevels: async () => normalizeMintsoftStockLevels(responseBody) }
@@ -52,19 +95,24 @@ test('token shape: only characters the movement key accepts, stable per job+prod
   assert.notEqual(mintsoftAlignDownIdempotencyToken('a:b', 'x'), mintsoftAlignDownIdempotencyToken('a/b', 'x'))
 })
 
-test('a confirmed ALIGN_TO_WMS binding books the align-down write-off on the second run, and a replay of the same job+product books nothing more', SKIP, async () => {
+const PERMISSIVE_BREAKER = { alignDownMaxSkus: 1000, alignDownMaxPercent: 100, alignDownMaxValue: 1_000_000 }
+const CRON_KEY = 'cron_mintsoft_stock_sync_enabled'
+
+/** A confirmed ALIGN_TO_WMS binding over the five probe SKUs, IMS holding two units more than Mintsoft for each (so every SKU wants a 2-unit, 20-value write-off). */
+// percentDelta 101: the zero-stock probe SKU is a 100% delta and the check is inclusive, so 101 keeps every SKU inside the per-SKU cap.
+async function seed(thresholds: Record<string, number>, opts: { syncFrequencyMinutes?: number } = {}) {
   loadEnv()
   const { db } = await import('@/lib/db')
-  const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
-  const { applyStockAdjustment } = await import('@/lib/domain/inventory/stock-adjustment-apply')
   const uid = randomUUID().replace(/-/g, '')
   const warehouse = await db.warehouse.create({ data: { code: `${uid}-ad`, name: 'align-down wh', type: 'STANDARD' }, select: { id: true } })
   const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `${uid}-ad`, active: true }, select: { id: true } })
   const reason = await db.adjustmentReason.create({ data: { name: `align-down ${uid}`, accountCode: '5150', active: true }, select: { id: true } })
+  const user = await db.user.create({ data: { email: `${uid}@align-down.test`, name: 'align-down recipient', role: 'ADMIN', active: true, passwordHash: 'x' }, select: { id: true } })
   const binding = await db.externalWmsBinding.create({
     data: {
       connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true,
-      stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReasonId: reason.id, discrepancyThresholds: { absoluteDelta: 5 },
+      stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReasonId: reason.id, discrepancyThresholds: thresholds,
+      reportRecipients: [`${uid}@align-down.test`], ...(opts.syncFrequencyMinutes ? { syncFrequencyMinutes: opts.syncFrequencyMinutes } : {}),
     },
     select: { id: true },
   })
@@ -78,13 +126,46 @@ test('a confirmed ALIGN_TO_WMS binding books the align-down write-off on the sec
     await db.costLayer.create({ data: { productId: product.id, warehouseId: warehouse.id, receivedQty: qty, remainingQty: qty, unitCostBase: '10' } })
   }
   responseBody = rows
-  const key = 'cron_mintsoft_stock_sync_enabled'
-  const saved = await db.setting.findUnique({ where: { key } })
-  await db.setting.upsert({ where: { key }, create: { key, value: 'false' }, update: { value: 'false' } })
-  try {
-    const first = await runStockSyncForBinding(binding.id, 'manual') // arms
+  return { db, uid, warehouse, binding, reason, userId: user.id, rows, productIds }
+}
+type Seeded = Awaited<ReturnType<typeof seed>>
+
+async function withCronOff(fn: () => Promise<void>) {
+  const { db } = await import('@/lib/db')
+  const saved = await db.setting.findUnique({ where: { key: CRON_KEY } })
+  await db.setting.upsert({ where: { key: CRON_KEY }, create: { key: CRON_KEY, value: 'false' }, update: { value: 'false' } })
+  try { await fn() } finally {
+    if (saved) await db.setting.update({ where: { key: CRON_KEY }, data: { value: saved.value } })
+    else await db.setting.deleteMany({ where: { key: CRON_KEY } })
+  }
+}
+async function run(bindingId: string) {
+  const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
+  return runStockSyncForBinding(bindingId, 'manual')
+}
+async function qty(t: Seeded, sku: string) {
+  return Number((await t.db.stockLevel.findFirstOrThrow({ where: { productId: t.productIds[sku], warehouseId: t.warehouse.id } })).quantity)
+}
+const writeOffs = (t: Seeded) => t.db.stockMovement.count({ where: { fromWarehouseId: t.warehouse.id, referenceType: 'WmsSyncJob' } })
+async function assertNothingBooked(t: Seeded, label: string) {
+  assert.equal(await writeOffs(t), 0, `${label}: no write-off movement`)
+  for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel + 2, `${label}: ${row.SKU} untouched`)
+}
+async function discrepancyMessages(t: Seeded) {
+  const rows = await t.db.wmsStockDiscrepancy.findMany({ where: { warehouseId: t.warehouse.id, status: 'OPEN', category: 'QTY_MISMATCH' }, select: { message: true } })
+  return rows.map((r) => r.message ?? '')
+}
+
+test('a confirmed ALIGN_TO_WMS binding books the align-down write-off on the second run (the arming run books nothing), and a replay of the same job+product books nothing more', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const { db, rows, productIds, warehouse, reason } = t
+  const { applyStockAdjustment } = await import('@/lib/domain/inventory/stock-adjustment-apply')
+  await withCronOff(async () => {
+    const first = await run(t.binding.id) // arms
     assert.equal(first.status, 'SUCCEEDED', String(first.skippedReason))
-    const second = await runStockSyncForBinding(binding.id, 'manual') // writes off
+    await assertNothingBooked(t, 'arming run') // the arming run must not book anything
+    assert.equal((await discrepancyMessages(t)).length, rows.length, 'the arming run recorded every delta as an open discrepancy')
+    const second = await run(t.binding.id) // writes off
     assert.equal(second.status, 'SUCCEEDED', `status ${second.status}: ${String(second.skippedReason)}`)
 
     for (const row of rows) {
@@ -98,7 +179,6 @@ test('a confirmed ALIGN_TO_WMS binding books the align-down write-off on the sec
       assert.match(m.idempotencyKey ?? '', /mintsoft-align-down\./)
       assert.equal(Number(m.qty), 2)
     }
-
     // Replay: the same job + product with the same payload resolves to the existing movement and writes nothing.
     const target = movements[0]
     const wmsOf = (productId: string) => rows.find((r) => productIds[r.SKU] === productId)!.TotalStockLevel
@@ -118,8 +198,133 @@ test('a confirmed ALIGN_TO_WMS binding books the align-down write-off on the sec
     assert.equal(await db.stockMovement.count({ where: { fromWarehouseId: warehouse.id, referenceType: 'WmsSyncJob' } }), rows.length)
     const stockAfter = await db.stockLevel.findFirstOrThrow({ where: { productId: target.productId, warehouseId: warehouse.id } })
     assert.equal(Number(stockAfter.quantity), Number(stockBefore.quantity), 'replay did not move stock again')
-  } finally {
-    if (saved) await db.setting.update({ where: { key }, data: { value: saved.value } })
-    else await db.setting.deleteMany({ where: { key } })
+  })
+})
+
+test('the per-run circuit breaker holds EVERY align-down and notifies, whichever limit trips (count, percent, value), and the held run books nothing', SKIP, async () => {
+  const cases: Array<[string, Record<string, number>, RegExp]> = [
+    ['count', { ...PERMISSIVE_BREAKER, alignDownMaxSkus: 4 }, /5 SKUs would be written off \(limit 4\)/],
+    ['percent', { ...PERMISSIVE_BREAKER, alignDownMaxPercent: 80 }, /\(100\.0%\) would be written off \(limit 80%\)/],
+    ['value', { ...PERMISSIVE_BREAKER, alignDownMaxValue: 99 }, /write-off value would be 100\.00 \(limit 99\)/],
+    ['defaults (10 SKUs / 10% / 500 when unset)', {}, /\(100\.0%\) would be written off \(limit 10%\)/],
+  ]
+  for (const [label, limits, expected] of cases) {
+    const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...limits })
+    await withCronOff(async () => {
+      notifications.length = 0
+      await run(t.binding.id) // arms
+      const second = await run(t.binding.id) // would write off, the breaker holds it
+      assert.equal(second.status, 'SUCCEEDED', `${label}: ${String(second.skippedReason)}`)
+      await assertNothingBooked(t, label)
+      const messages = await discrepancyMessages(t)
+      assert.equal(messages.length, t.rows.length, `${label}: every SKU stays an open discrepancy`)
+      for (const message of messages) assert.match(message, expected, `${label}: the hold names the limit`)
+      const mine = notifications.filter((n) => n.userId === t.userId && /circuit breaker/.test(n.title))
+      assert.equal(mine.length, 1, `${label}: the recipients are notified once (the second run)`)
+      assert.match(mine[0]!.message, expected)
+      const job = await t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: { startedAt: 'desc' } })
+      assert.equal((job.summary as { alignDownBreaker?: { tripped: boolean } } | null)?.alignDownBreaker?.tripped, true, `${label}: the job summary records the trip`)
+    })
   }
+})
+
+test('align-down needs BOTH per-SKU thresholds: either alone books nothing and the hold says so', SKIP, async () => {
+  for (const thresholds of [{ absoluteDelta: 5 }, { percentDelta: 101 }] as Array<Record<string, number>>) {
+    const t = await seed({ ...thresholds, ...PERMISSIVE_BREAKER })
+    await withCronOff(async () => {
+      await run(t.binding.id)
+      await run(t.binding.id)
+      await assertNothingBooked(t, JSON.stringify(thresholds))
+      for (const message of await discrepancyMessages(t)) assert.match(message, /needs BOTH discrepancy thresholds/)
+    })
+  }
+})
+
+test('an open allocated order with no IMS push link (a woo-mintsoft bridge order) holds that product only, as a hold not an error, until it is linked', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const held = t.rows[0]!
+  const id = `${t.uid}ORD`
+  await t.db.salesOrder.create({
+    data: {
+      id, orderNumber: `IMSTEST-${id}`, status: 'PACKING', currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10,
+      lines: { create: [{ id: `${id}L`, productId: t.productIds[held.SKU], sku: held.SKU, description: held.SKU, qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, cogsBase: 0 }] },
+    },
+  })
+  await t.db.orderAllocation.create({ data: { orderId: id, lineId: `${id}L`, productId: t.productIds[held.SKU], warehouseId: t.warehouse.id, qty: '1' } })
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    const second = await run(t.binding.id)
+    assert.equal(second.status, 'SUCCEEDED', `a hold, not an error: ${String(second.skippedReason)}`)
+    assert.equal(await qty(t, held.SKU), held.TotalStockLevel + 2, 'the product with an unlinked open order is not written off')
+    for (const row of t.rows.slice(1)) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} is written off`)
+    assert.ok((await discrepancyMessages(t)).some((m) => /no IMS push link to Mintsoft/.test(m) && m.includes(held.SKU)), 'the hold names the reason')
+    const job = await t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: { startedAt: 'desc' } })
+    assert.equal(job.errors, 0, 'no error counted')
+    // Once the order is linked to a push (and its WMS status is fresh and not despatched) the product is released.
+    await t.db.wmsOrderPushLink.create({ data: { orderId: id, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `ext-${id}`, externalOrderNumber: `MS-${id}` } })
+    await t.db.wmsOrderStatusSnapshot.create({ data: { orderId: id, connector: 'mintsoft', connectorLabel: 'Mintsoft', externalOrderId: `ext-${id}`, externalOrderNumber: `MS-${id}`, status: 'NEW', statusLabel: 'NEW', fetchedAt: new Date() } })
+    await run(t.binding.id)
+    assert.equal(await qty(t, held.SKU), held.TotalStockLevel, 'released once the order is linked')
+  })
+})
+
+test('stale persistence evidence re-arms instead of writing off: an OPEN discrepancy last seen beyond 2x the sync interval is not "the same delta twice"', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER }, { syncFrequencyMinutes: 60 })
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms
+    const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000)
+    await t.db.wmsStockDiscrepancy.updateMany({ where: { warehouseId: t.warehouse.id }, data: { lastSeenAt: threeHoursAgo } })
+    await run(t.binding.id)
+    await assertNothingBooked(t, 'stale evidence')
+    for (const message of await discrepancyMessages(t)) assert.match(message, /Re-armed/)
+    await run(t.binding.id) // the previous sighting is fresh again
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once re-armed`)
+  })
+})
+
+test('an IGNORED discrepancy holds align-down for that product only', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const ignored = t.rows[1]!
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await t.db.wmsStockDiscrepancy.updateMany({ where: { warehouseId: t.warehouse.id, productId: t.productIds[ignored.SKU] }, data: { status: 'IGNORED' } })
+    await run(t.binding.id)
+    await run(t.binding.id)
+    assert.equal(await qty(t, ignored.SKU), ignored.TotalStockLevel + 2, 'the ignored product is left alone')
+    for (const row of t.rows.filter((r) => r !== ignored)) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off`)
+    assert.ok((await discrepancyMessages(t)).some((m) => /marked a discrepancy for this product as ignored/.test(m)))
+  })
+})
+
+test('a reservation that lands after planning is caught under the lock: a clean hold, not a PARTIAL run with an error', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const target = t.rows[2]!
+  await withCronOff(async () => {
+    await run(t.binding.id) // arms
+    reserveAfterPlan.productId = t.productIds[target.SKU]!
+    reserveAfterPlan.warehouseId = t.warehouse.id
+    reserveAfterPlan.calls = 0
+    try {
+      const second = await run(t.binding.id)
+      const errs = await t.db.wmsSyncLog.findMany({ where: { job: { warehouseId: t.warehouse.id }, action: 'error' }, select: { reason: true } })
+      assert.equal(second.status, 'SUCCEEDED', `a hold, not an error: ${errs.map((e) => e.reason).join(' | ')}`)
+    } finally { reserveAfterPlan.productId = null }
+    const job = await t.db.wmsSyncJob.findFirstOrThrow({ where: { warehouseId: t.warehouse.id }, orderBy: { startedAt: 'desc' } })
+    assert.equal(job.errors, 0)
+    assert.equal(await qty(t, target.SKU), target.TotalStockLevel + 2, 'the reserved product is not written off')
+    for (const row of t.rows.filter((r) => r !== target)) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off`)
+  })
+})
+
+test('no inventory account mapped (accounting connected) holds align-down even with the cost-required switch off', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    accountingOverride.noInventoryAccount = true
+    try {
+      await run(t.binding.id)
+      await run(t.binding.id)
+      await assertNothingBooked(t, 'no inventory account')
+      for (const message of await discrepancyMessages(t)) assert.match(message, /no inventory account is mapped/)
+    } finally { accountingOverride.noInventoryAccount = false }
+  })
 })

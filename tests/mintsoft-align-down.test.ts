@@ -7,7 +7,7 @@ const stockSyncHelpers = 'default' in stockSyncHelpersNs
   ? stockSyncHelpersNs.default as typeof import('../lib/connectors/mintsoft/sync/stock-sync-helpers.ts')
   : stockSyncHelpersNs
 
-const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused } = stockSyncHelpers
+const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused, evaluateAlignDownBreaker, resolveAlignDownBreakerLimits, sanitizeMintsoftThresholds, parseMintsoftThresholds, ALIGN_DOWN_BREAKER_DEFAULTS } = stockSyncHelpers
 
 const RUN_START = new Date('2026-07-11T10:00:00Z')
 const PRIOR_RUN = new Date('2026-07-11T09:00:00Z')
@@ -22,7 +22,7 @@ function baseInput(overrides: Partial<Parameters<typeof planMintsoftAlignDown>[0
     wmsQty: 7,
     reservedQty: 0,
     reasonConfigured: true,
-    thresholds: { absoluteDelta: 5, percentDelta: null },
+    thresholds: { absoluteDelta: 5, percentDelta: 90 },
     openAsnPendingQty: 0,
     inFlightDispatchQty: 0,
     priorDiscrepancy: { delta: -3, lastSeenAt: PRIOR_RUN },
@@ -50,18 +50,18 @@ test('planMintsoftAlignDown holds without a configured adjustment reason', () =>
 test('planMintsoftAlignDown holds when no thresholds are configured (unbounded auto-fix)', () => {
   const decision = planMintsoftAlignDown(baseInput({ thresholds: { absoluteDelta: null, percentDelta: null } }))
   assert.equal(decision.action, 'hold')
-  assert.match((decision as { reason: string }).reason, /thresholds configured/)
+  assert.match((decision as { reason: string }).reason, /BOTH discrepancy thresholds/)
 })
 
 test('planMintsoftAlignDown holds when the delta breaches the absolute threshold', () => {
-  const decision = planMintsoftAlignDown(baseInput({ thresholds: { absoluteDelta: 3, percentDelta: null } }))
+  const decision = planMintsoftAlignDown(baseInput({ thresholds: { absoluteDelta: 3, percentDelta: 90 } }))
   // |delta| = 3 >= 3 breaches (threshold semantics are >=, matching the alert path)
   assert.equal(decision.action, 'hold')
   assert.match((decision as { reason: string }).reason, /breaches/)
 })
 
 test('planMintsoftAlignDown holds when the delta breaches the percent threshold', () => {
-  const decision = planMintsoftAlignDown(baseInput({ thresholds: { absoluteDelta: null, percentDelta: 20 } }))
+  const decision = planMintsoftAlignDown(baseInput({ thresholds: { absoluteDelta: 50, percentDelta: 20 } }))
   // 3/10 = 30% >= 20%
   assert.equal(decision.action, 'hold')
   assert.match((decision as { reason: string }).reason, /breaches/)
@@ -195,7 +195,64 @@ test('mintsoftAlignDownReasonState: switch off never looks at the inventory acco
 test('planMintsoftAlignDown holds naming the inventory account when it is the missing piece', () => {
   const decision = planMintsoftAlignDown(baseInput({ reasonConfigured: false, inventoryAccountMissing: true }))
   assert.equal(decision.action, 'hold')
-  assert.match((decision as { reason: string }).reason, /inventory account is mapped.*ledger value/)
+  assert.match((decision as { reason: string }).reason, /no inventory account is mapped.*could not post to the ledger/)
   // Without the flag the message is the one it always was.
   assert.match((planMintsoftAlignDown(baseInput({ reasonConfigured: false })) as { reason: string }).reason, /adjustment reason/)
+})
+
+test('planMintsoftAlignDown needs BOTH thresholds: either alone holds and names the missing one', () => {
+  for (const [thresholds, missing] of [
+    [{ absoluteDelta: 5, percentDelta: null }, /Percent Delta Threshold is not set/],
+    [{ absoluteDelta: null, percentDelta: 90 }, /Absolute Delta Threshold is not set/],
+    [{ absoluteDelta: null, percentDelta: null }, /Absolute Delta Threshold and Percent Delta Threshold are not set/],
+  ] as const) {
+    const decision = planMintsoftAlignDown(baseInput({ thresholds }))
+    assert.equal(decision.action, 'hold')
+    assert.match((decision as { reason: string }).reason, missing)
+  }
+})
+
+test('planMintsoftAlignDown holds for an IGNORED discrepancy and for open orders with no IMS push link', () => {
+  const ignored = planMintsoftAlignDown(baseInput({ ignoredDiscrepancy: true }))
+  assert.equal(ignored.action, 'hold')
+  assert.match((ignored as { reason: string }).reason, /ignored/)
+  const unlinked = planMintsoftAlignDown(baseInput({ unlinkedOrderQty: 2 }))
+  assert.equal(unlinked.action, 'hold')
+  assert.match((unlinked as { reason: string }).reason, /no IMS push link/)
+  assert.equal(planMintsoftAlignDown(baseInput({ unlinkedOrderQty: 0, ignoredDiscrepancy: false })).action, 'apply')
+})
+
+test('planMintsoftAlignDown: persistence evidence older than 2x the sync interval re-arms; within it applies', () => {
+  const at = (minutesBeforeRun: number) => new Date(RUN_START.getTime() - minutesBeforeRun * 60_000)
+  const fresh = planMintsoftAlignDown(baseInput({ syncFrequencyMinutes: 60, priorDiscrepancy: { delta: -3, lastSeenAt: at(119) } }))
+  assert.equal(fresh.action, 'apply')
+  const stale = planMintsoftAlignDown(baseInput({ syncFrequencyMinutes: 60, priorDiscrepancy: { delta: -3, lastSeenAt: at(121) } }))
+  assert.equal(stale.action, 'hold')
+  assert.match((stale as { reason: string }).reason, /Re-armed/)
+})
+
+test('align-down circuit breaker: defaults, overrides, and each limit trips on its own', () => {
+  assert.deepEqual(ALIGN_DOWN_BREAKER_DEFAULTS, { maxSkus: 10, maxPercent: 10, maxValue: 500 })
+  const defaults = resolveAlignDownBreakerLimits({ absoluteDelta: 5, percentDelta: 5 })
+  assert.deepEqual(defaults, { maxSkus: 10, maxPercent: 10, maxValue: 500 })
+  const custom = resolveAlignDownBreakerLimits({ absoluteDelta: 5, percentDelta: 5, alignDownMaxSkus: 3, alignDownMaxPercent: 50, alignDownMaxValue: 40 })
+  assert.deepEqual(custom, { maxSkus: 3, maxPercent: 50, maxValue: 40 })
+  assert.deepEqual(resolveAlignDownBreakerLimits({ absoluteDelta: 5, percentDelta: 5, alignDownMaxSkus: 0, alignDownMaxValue: -1 }), defaults, 'non-positive values fall back to the default')
+  const big = { maxSkus: 1000, maxPercent: 100, maxValue: 1e9 }
+  assert.equal(evaluateAlignDownBreaker({ candidateCount: 0, totalValue: 0, skusChecked: 0, limits: defaults }).tripped, false)
+  assert.equal(evaluateAlignDownBreaker({ candidateCount: 10, totalValue: 10, skusChecked: 1000, limits: defaults }).tripped, false, 'at the limits')
+  assert.equal(evaluateAlignDownBreaker({ candidateCount: 11, totalValue: 10, skusChecked: 1000, limits: defaults }).tripped, true, 'count')
+  assert.equal(evaluateAlignDownBreaker({ candidateCount: 3, totalValue: 10, skusChecked: 20, limits: { ...big, maxPercent: 10 } }).tripped, true, 'percent')
+  assert.equal(evaluateAlignDownBreaker({ candidateCount: 1, totalValue: 500.01, skusChecked: 1000, limits: defaults }).tripped, true, 'value')
+  const both = evaluateAlignDownBreaker({ candidateCount: 400, totalValue: 9999, skusChecked: 1000, limits: defaults })
+  assert.equal(both.tripped, true)
+  assert.match((both as { reason: string }).reason, /400 SKUs.*\(limit 10\).*40\.0%.*9999\.00/)
+})
+
+test('breaker limits survive the thresholds sanitize/parse round trip, and a save with no caps at all still clears to null', () => {
+  const saved = sanitizeMintsoftThresholds({ absoluteDelta: 5, percentDelta: 10, alignDownMaxSkus: 7.9, alignDownMaxPercent: 12.5, alignDownMaxValue: 250 })
+  assert.deepEqual(saved, { absoluteDelta: 5, percentDelta: 10, alignDownMaxSkus: 7, alignDownMaxPercent: 12.5, alignDownMaxValue: 250 })
+  assert.deepEqual(parseMintsoftThresholds(saved), { absoluteDelta: 5, percentDelta: 10, alignDownMaxSkus: 7, alignDownMaxPercent: 12.5, alignDownMaxValue: 250 })
+  assert.deepEqual(sanitizeMintsoftThresholds({ absoluteDelta: 5, percentDelta: 10 }), { absoluteDelta: 5, percentDelta: 10 }, 'unset limits are not stored: the default applies')
+  assert.equal(sanitizeMintsoftThresholds({ absoluteDelta: null, percentDelta: null, alignDownMaxSkus: 0 }), null)
 })

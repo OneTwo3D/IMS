@@ -26,6 +26,57 @@ export function mintsoftAlignDownIdempotencyToken(jobId: string, productId: stri
 type ThresholdConfig = {
   absoluteDelta: number | null
   percentDelta: number | null
+  /** Per-run align-down circuit breaker limits (stored beside the thresholds). Null/absent = the default. */
+  alignDownMaxSkus?: number | null
+  alignDownMaxPercent?: number | null
+  alignDownMaxValue?: number | null
+}
+
+/**
+ * PER-RUN ALIGN-DOWN CIRCUIT BREAKER. The per-SKU thresholds bound ONE write-off; nothing bounded the RUN, so a bad Mintsoft
+ * read (a whole warehouse at TotalStockLevel 0 seen on two runs) wrote off every SKU under the thresholds. These three limits
+ * cap what a single run may write off; one breach holds EVERY align-down of that run and notifies the report recipients.
+ * Defaults are deliberately conservative (a real shrinkage sweep is a handful of SKUs worth a few hundred pounds; anything
+ * larger deserves a human look first) and are overridable per binding.
+ *  - maxSkus:    more than this many SKUs written off in one run trips it.
+ *  - maxPercent: more than this percentage of the SKUs the run CHECKED trips it (small warehouses should raise it:
+ *                one write-off out of five SKUs is 20%).
+ *  - maxValue:   a total write-off value (FIFO, base currency) above this trips it.
+ */
+export const ALIGN_DOWN_BREAKER_DEFAULTS = { maxSkus: 10, maxPercent: 10, maxValue: 500 } as const
+
+export type AlignDownBreakerLimits = { maxSkus: number; maxPercent: number; maxValue: number }
+
+export function resolveAlignDownBreakerLimits(thresholds: ThresholdConfig): AlignDownBreakerLimits {
+  const positive = (value: number | null | undefined, fallback: number) => (value != null && Number.isFinite(value) && value > 0 ? value : fallback)
+  return {
+    maxSkus: positive(thresholds.alignDownMaxSkus, ALIGN_DOWN_BREAKER_DEFAULTS.maxSkus),
+    maxPercent: positive(thresholds.alignDownMaxPercent, ALIGN_DOWN_BREAKER_DEFAULTS.maxPercent),
+    maxValue: positive(thresholds.alignDownMaxValue, ALIGN_DOWN_BREAKER_DEFAULTS.maxValue),
+  }
+}
+
+export type AlignDownBreakerVerdict = { tripped: false } | { tripped: true; reason: string }
+
+/** Pure: would this run's set of would-apply align-downs (count, total FIFO value) trip the breaker? */
+export function evaluateAlignDownBreaker(input: {
+  candidateCount: number
+  totalValue: number
+  skusChecked: number
+  limits: AlignDownBreakerLimits
+}): AlignDownBreakerVerdict {
+  if (input.candidateCount === 0) return { tripped: false }
+  const { limits } = input
+  const percent = input.skusChecked > 0 ? (input.candidateCount / input.skusChecked) * 100 : 100
+  const breaches: string[] = []
+  if (input.candidateCount > limits.maxSkus) breaches.push(`${input.candidateCount} SKUs would be written off (limit ${limits.maxSkus})`)
+  if (percent > limits.maxPercent) breaches.push(`${input.candidateCount} of ${input.skusChecked} SKUs checked (${percent.toFixed(1)}%) would be written off (limit ${limits.maxPercent}%)`)
+  if (input.totalValue > limits.maxValue) breaches.push(`the write-off value would be ${input.totalValue.toFixed(2)} (limit ${limits.maxValue})`)
+  if (breaches.length === 0) return { tripped: false }
+  return {
+    tripped: true,
+    reason: `Align-down circuit breaker: ${breaches.join('; ')}. Every align-down in this run is held for review (a bad Mintsoft read looks like this); raise the binding's align-down run limits if the correction is genuine.`,
+  }
 }
 
 export type MintsoftMissingInWmsCandidate = {
@@ -88,12 +139,19 @@ export function parseMintsoftThresholds(value: Prisma.JsonValue | null | undefin
   return {
     absoluteDelta: parseNumber(record?.absoluteDelta) ?? null,
     percentDelta: parseNumber(record?.percentDelta) ?? null,
+    // Present only when set: an unset limit is the default, and the shape of an old binding's thresholds is unchanged.
+    ...(parseNumber(record?.alignDownMaxSkus) != null ? { alignDownMaxSkus: parseNumber(record?.alignDownMaxSkus) } : {}),
+    ...(parseNumber(record?.alignDownMaxPercent) != null ? { alignDownMaxPercent: parseNumber(record?.alignDownMaxPercent) } : {}),
+    ...(parseNumber(record?.alignDownMaxValue) != null ? { alignDownMaxValue: parseNumber(record?.alignDownMaxValue) } : {}),
   }
 }
 
 export function sanitizeMintsoftThresholds(input: {
   absoluteDelta?: number | null
   percentDelta?: number | null
+  alignDownMaxSkus?: number | null
+  alignDownMaxPercent?: number | null
+  alignDownMaxValue?: number | null
 } | null | undefined): Prisma.InputJsonValue | null {
   if (!input) return null
   const absoluteDelta = input.absoluteDelta != null && Number.isFinite(input.absoluteDelta)
@@ -103,11 +161,19 @@ export function sanitizeMintsoftThresholds(input: {
     ? Math.max(0, input.percentDelta)
     : null
 
-  if (absoluteDelta == null && percentDelta == null) return null
+  const positive = (value: number | null | undefined) => (value != null && Number.isFinite(value) && value > 0 ? value : null)
+  const alignDownMaxSkus = positive(input.alignDownMaxSkus != null ? Math.trunc(input.alignDownMaxSkus) : null)
+  const alignDownMaxPercent = positive(input.alignDownMaxPercent)
+  const alignDownMaxValue = positive(input.alignDownMaxValue)
+
+  if (absoluteDelta == null && percentDelta == null && alignDownMaxSkus == null && alignDownMaxPercent == null && alignDownMaxValue == null) return null
 
   return {
     absoluteDelta,
     percentDelta,
+    ...(alignDownMaxSkus != null ? { alignDownMaxSkus } : {}),
+    ...(alignDownMaxPercent != null ? { alignDownMaxPercent } : {}),
+    ...(alignDownMaxValue != null ? { alignDownMaxValue } : {}),
   } satisfies Prisma.InputJsonObject
 }
 
@@ -358,6 +424,16 @@ export type MintsoftAlignDownInput = {
    */
   inFlightDispatchQty: number
   /**
+   * Units on open allocated orders for this product in this warehouse that carry NO IMS push link to Mintsoft
+   * (`loadInFlightDispatch().unlinkedQty`). Such an order may have been sent to Mintsoft by the woo-mintsoft bridge: Mintsoft
+   * despatches it before IMS records the shipment, so a write-off now and the later shipment would deduct the same units twice.
+   */
+  unlinkedOrderQty?: number
+  /** An IGNORED QTY_MISMATCH discrepancy exists for this product in this warehouse: an operator excluded it, so align-down leaves it alone. */
+  ignoredDiscrepancy?: boolean
+  /** The binding's stock sync interval; the persistence evidence must have been seen within twice this before the run start. */
+  syncFrequencyMinutes?: number
+  /**
    * The OPEN QTY_MISMATCH discrepancy recorded by a PREVIOUS run, read BEFORE this
    * run upserts it. Null when this is the first run that sees the mismatch.
    */
@@ -451,7 +527,7 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
   if (!input.reasonConfigured && input.inventoryAccountMissing) {
     return {
       action: 'hold',
-      reason: 'Align To WMS holds this delta because no inventory account is mapped in the accounting settings and this write-off carries a ledger value for the connected accounting system, so the adjustment would be refused. The delta stays a manual discrepancy.',
+      reason: 'Align To WMS holds this delta because an accounting system is connected but no inventory account is mapped in the accounting settings, so the write-off could not post to the ledger. Map the inventory account; the delta stays a manual discrepancy until then.',
     }
   }
 
@@ -462,10 +538,18 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     }
   }
 
-  if (input.thresholds.absoluteDelta == null && input.thresholds.percentDelta == null) {
+  if (input.thresholds.absoluteDelta == null || input.thresholds.percentDelta == null) {
+    const missing = [input.thresholds.absoluteDelta == null ? 'Absolute Delta Threshold' : null, input.thresholds.percentDelta == null ? 'Percent Delta Threshold' : null].filter(Boolean).join(' and ')
     return {
       action: 'hold',
-      reason: 'Align-down needs discrepancy thresholds configured — they cap how large a delta may be auto-corrected.',
+      reason: `Align-down needs BOTH discrepancy thresholds set (they cap how large a delta may be auto-corrected); the ${missing} ${missing.includes(' and ') ? 'are' : 'is'} not set on the binding.`,
+    }
+  }
+
+  if (input.ignoredDiscrepancy) {
+    return {
+      action: 'hold',
+      reason: 'An operator marked a discrepancy for this product as ignored, so align-down leaves it alone. Resolve the ignored discrepancy to let align-down act on this product again.',
     }
   }
 
@@ -490,14 +574,27 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     }
   }
 
+  if ((input.unlinkedOrderQty ?? 0) > 0) {
+    return {
+      action: 'hold',
+      reason: `${input.unlinkedOrderQty} unit(s) of this product are allocated to open orders with no IMS push link to Mintsoft (an order the woo-mintsoft bridge sent may already be despatched at the WMS but not yet recorded as shipped in IMS). Align-down resumes once those orders are shipped, cancelled or linked.`,
+    }
+  }
+
   const prior = input.priorDiscrepancy
   const priorSeenAt = prior ? new Date(prior.lastSeenAt).getTime() : null
   const runStart = new Date(input.runStartedAt).getTime()
   const priorMatchesCurrentDelta = prior?.delta != null && Math.abs(prior.delta - input.delta) < 0.0001
-  if (!prior || priorSeenAt == null || priorSeenAt >= runStart || !priorMatchesCurrentDelta) {
+  // The evidence must be RECENT: seen within ~2 sync intervals before this run started. An OPEN row from days ago (or from before a deploy
+  // that stopped every run refreshing it) is not "the same delta two runs in a row"; it re-arms instead.
+  const maxAgeMs = input.syncFrequencyMinutes != null && input.syncFrequencyMinutes > 0 ? input.syncFrequencyMinutes * 2 * 60_000 : null
+  const priorIsStale = maxAgeMs != null && priorSeenAt != null && runStart - priorSeenAt > maxAgeMs
+  if (!prior || priorSeenAt == null || priorSeenAt >= runStart || !priorMatchesCurrentDelta || priorIsStale) {
     return {
       action: 'hold',
-      reason: 'Armed: will auto-correct on the next sync run if the same delta persists (in-flight dispatches get one cycle to land).',
+      reason: priorIsStale
+        ? 'Re-armed: the previous sighting of this delta is older than two sync intervals, so it is not evidence. Will auto-correct on the next sync run if the same delta is seen again.'
+        : 'Armed: will auto-correct on the next sync run if the same delta persists (in-flight dispatches get one cycle to land).',
     }
   }
 

@@ -134,7 +134,7 @@ test('the per-binding run (Sync now) plans align-down although the stock-sync jo
   const reason = await s.db.adjustmentReason.create({ data: { name: `sync-now ${s.bindingId}`, accountCode: '5150', active: true }, select: { id: true } })
   await s.db.externalWmsBinding.update({
     where: { id: s.bindingId },
-    data: { stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReason: { connect: { id: reason.id } }, discrepancyThresholds: { absoluteDelta: 5 } },
+    data: { stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(), alignDownReason: { connect: { id: reason.id } }, discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101 } },
   })
   const key = 'cron_mintsoft_stock_sync_enabled'
   const saved = await s.db.setting.findUnique({ where: { key } })

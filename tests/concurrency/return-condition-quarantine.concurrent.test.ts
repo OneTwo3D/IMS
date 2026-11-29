@@ -89,7 +89,7 @@ async function readyAlignDown(w: World, bindingId: string) {
   const { db } = await loadDeps()
   const reason = await db.adjustmentReason.create({ data: { name: `QC align-down ${w.tag}`, accountCode: '5150', active: true }, select: { id: true } })
   w.reasonIds.push(reason.id)
-  await db.externalWmsBinding.update({ where: { id: bindingId }, data: { alignmentConfirmedAt: new Date(), alignDownReasonId: reason.id, discrepancyThresholds: { absoluteDelta: 5 } } })
+  await db.externalWmsBinding.update({ where: { id: bindingId }, data: { alignmentConfirmedAt: new Date(), alignDownReasonId: reason.id, discrepancyThresholds: { absoluteDelta: 5, percentDelta: 101 } } })
   return reason.id
 }
 

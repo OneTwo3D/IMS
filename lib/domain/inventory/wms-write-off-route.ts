@@ -49,12 +49,12 @@ export type WriteOffRouteContext = {
   stockSyncScheduled: Readonly<Record<string, boolean>>
 }
 
-/** The binding's discrepancy thresholds are configured (either cap set to a number), as the align-down plan requires. */
+/** The binding's discrepancy thresholds are configured (BOTH caps set to a number), as the align-down plan requires. */
 export function thresholdsConfigured(value: Prisma.JsonValue | null | undefined): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   const isNumber = (v: unknown) => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)))
-  return isNumber(record.absoluteDelta) || isNumber(record.percentDelta)
+  return isNumber(record.absoluteDelta) && isNumber(record.percentDelta)
 }
 
 /** The facts of one binding against the context. Pure. */
