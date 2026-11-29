@@ -176,7 +176,7 @@ test('firstLoadProvenance: the run record (orders emitted and failed) and every 
   const client = fake(answer([run()], [{ id: 'po1' }, { id: 'po2' }]))
   const section = await sectionOf('firstLoadProvenance', client)
   assert.ok(section.ok)
-  assert.deepEqual(section.value, { runId: 'run-1', status: 'VERIFIED', journalEmitted: 2, journalFailed: 0, attributed: ['po1', 'po2'], attributedExisting: 2 })
+  assert.deepEqual(section.value, { runId: 'run-1', status: 'VERIFIED', journalEmitted: 2, journalFailed: 0, attributed: ['po1', 'po2'], attributedExisting: 2, skuRenamesSha256: null })
   const log = client.sent.find((q) => /FROM activity_logs/.test(q.sql))!
   assert.match(log.sql, /"entityType"::text = 'PURCHASE_ORDER'/)
   assert.match(log.sql, /action = 'created'/)
@@ -189,6 +189,13 @@ test('firstLoadProvenance: the run record (orders emitted and failed) and every 
   const exist = client.sent.find((q) => /count\(\*\)/.test(q.sql))!
   assert.match(exist.sql, /FROM purchase_orders WHERE id = ANY/)
   assert.deepEqual(exist.values, [['po1', 'po2']])
+  // the sku-renames digest the apply recorded on the run record's facts: carried when it is a SHA-256, null when absent
+  const digest = 'c'.repeat(64)
+  const withDigest = await sectionOf('firstLoadProvenance', fake(answer([run({ renames_sha256: digest })], [])))
+  assert.ok(withDigest.ok && withDigest.value!.skuRenamesSha256 === digest)
+  assert.ok(section.value!.skuRenamesSha256 === null, 'a run without the fact reads null')
+  const badDigest = await sectionOf('firstLoadProvenance', fake(answer([run({ renames_sha256: 'nope' })], [])))
+  assert.ok(!badDigest.ok, 'a malformed recorded digest is unreadable, never trusted')
   const gone = await sectionOf('firstLoadProvenance', fake(answer([run()], [{ id: 'po1' }, { id: 'po2' }], '1')))
   assert.ok(gone.ok && gone.value!.attributedExisting === 1, 'a deleted attributed order is counted as missing')
   const none = await sectionOf('firstLoadProvenance', fake(answer([], [])))

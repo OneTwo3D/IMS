@@ -93,6 +93,8 @@ export type QoblexReadEvidence = {
   products: QoblexDatasetEvidence
   /** The first load's SKU renames applied to this read: `cells` is how many SKU cells they changed across the three parts; a rename that changed none is `unused`. */
   skuRenames: Array<{ from: string; to: string; cells: number }>
+  /** The digest of the renames list the manifest names (checked against the bytes read); absent/null when the manifest names none. R14 compares it with the one the first load recorded at apply. */
+  skuRenamesSha256?: string | null
 }
 export const emptyQoblexEvidence = (): QoblexReadEvidence => ({ stock: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] })
 export type QoblexPart<T> = { ok: true; value: T } | { ok: false; reason: PackReasonCode }
@@ -369,7 +371,10 @@ function renamesOf(reference: Reference, files: Files, raw: RawSets, evidence: Q
   try { list = ingestDataset('sku-renames', bytes, reference.file, null) } catch (error) { return error instanceof InputError ? bad('SKU_RENAMES_REFUSED') : bad() }
   // The list is judged against what the parts hold, so every named part must have been read: a part that failed holds nothing to judge it against, and a
   // rename whose SKUs sat only in that part would read as unused (cells 0) instead of being refused.
-  if (Object.values(raw).some((result) => !result.ok)) return bad('SKU_RENAMES_REFUSED')
+  // The part's own reason is carried (a ghost that holds stock stays QOBLEX_GHOST_STOCK), not a misleading SKU_RENAMES_REFUSED.
+  for (const result of Object.values(raw)) {
+    if (!result.ok) return bad(result.error instanceof Unreadable ? result.error.reason : 'SOURCE_UNREADABLE')
+  }
   if (list.rejected.length > 0 || list.recordsRead !== list.rows.length) return bad('SKU_RENAMES_REFUSED')
   const present = new Map<string, Set<string>>()
   const readSets = (Object.entries(raw) as Array<['stock-lots' | 'products' | 'purchase-order-lines', Settled<IngestedDataset>]>).flatMap(([name, result]) => (result.ok ? [[name, result.value] as const] : []))
@@ -388,6 +393,7 @@ function renamesOf(reference: Reference, files: Files, raw: RawSets, evidence: Q
       if (parsed.ok && plan.accepted.has(parsed.key)) cells.set(parsed.key, (cells.get(parsed.key) ?? 0) + 1)
     }
   }
+  evidence.skuRenamesSha256 = reference.sha256
   for (const item of plan.accepted.values()) evidence.skuRenames.push({ from: item.from, to: item.to, cells: cells.get(item.fromKey) ?? 0 })
   return { plan }
 }

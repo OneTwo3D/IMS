@@ -67,11 +67,12 @@ test('a ghost row with a NON-ZERO quantity makes the stock AND the products part
 // [mutation: the ghost judged zero from the total alone]
 test('a ghost whose total is 0 or blank but whose warehouse cells do not cancel to nothing is stock: the stock part is inconclusive and the cells are carried', () => {
   const typed = nativeRow({ sku: 'SYN-A', total: '4', cells: ['4', '0', '0', '0', '0'] })
-  for (const [label, total] of [['total 0', '0']] as const) {
+  for (const [label, total, stockReason] of [['total 0', '0', 'QOBLEX_GHOST_STOCK'], ['blank total', '', 'SOURCE_UNREADABLE']] as const) {
     const ghost = nativeRow({ sku: 'SYN-A', type: 'Unknown', total, cells: ['5', '-5', '0', '0', '0'] })
     const r = read(nativeExport([typed, ghost]))
     assert.ok(r.ok, label)
-    assert.equal(reason(r.value.stock), 'QOBLEX_GHOST_STOCK', label)
+    // a blank total over non-zero cells is refused even earlier by the ingest (the part is unreadable); either way the stock is never read as zero
+    assert.equal(reason(r.value.stock), stockReason, label)
     // the products part reads no warehouse cells (it lists products, not stock): the stock part is where the cancelling cells are judged
     assert.equal(reason(r.value.products), 'ok', label)
     assert.deepEqual(r.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: total, cells: 'MIL1=5; CAMBRIDGE=-5; RESTOCK=0; QUARANTINE-CAMBRIDGE=0; RXT2=0', zero: false }], label)
@@ -80,7 +81,9 @@ test('a ghost whose total is 0 or blank but whose warehouse cells do not cancel 
   const odd = nativeRow({ sku: 'SYN-A', type: 'Unknown', total: '0', cells: ['abc', '0', '0', '0', '0'] })
   const bad = read(nativeExport([typed, odd]))
   assert.ok(bad.ok)
+  console.log(JSON.stringify(bad.value.evidence.stock), JSON.stringify(bad.value.stock))
   assert.notEqual(reason(bad.value.stock), 'ok')
+  assert.equal(bad.value.evidence.stock.ghostRows[0]!.zero, false, 'an unreadable cell is never zero')
   // all blank (total and cells) is zero: dropped and listed
   const blank = nativeRow({ sku: 'SYN-A', type: 'Unknown', total: '', cells: ['', '', '', '', ''] })
   const ok = read(nativeExport([typed, blank]))
@@ -169,7 +172,7 @@ test('a rename list with a header that is not the canonical one is SKU_RENAMES_R
   assert.ok(r.ok)
   assert.equal(reason(r.value.stock), 'SKU_RENAMES_REFUSED')
   assert.equal(reason(r.value.products), 'SKU_RENAMES_REFUSED')
-  // the stock part fails to read (a ghost whose cells cancel to a 0 total, which the products part cannot see): the list cannot be judged against it, so the products part that did read is refused too
+  // the stock part fails to read (a ghost whose cells cancel to a 0 total, which the products part cannot see): the list cannot be judged against it, so the products part that did read is refused too, with the stock part's reason
   const list = renamesCsv([['OLD-1', 'NEW-1', 'x']])
   const csv = [...LABEL_AND_HEADER, nativeRow({ sku: 'OLD-1', total: '4', cells: ['4', '0', '0', '0', '0'] }), nativeRow({ sku: 'OLD-1', type: 'Unknown', total: '0', cells: ['5', '-5', '0', '0', '0'] }), ''].join('\r\n')
   const dir = writeExport(bases, {
@@ -185,6 +188,6 @@ test('a rename list with a header that is not the canonical one is SKU_RENAMES_R
   const failed = read(dir)
   assert.ok(failed.ok)
   assert.equal(reason(failed.value.stock), 'QOBLEX_GHOST_STOCK')
-  assert.equal(reason(failed.value.products), 'SKU_RENAMES_REFUSED', 'the ghost part is not read, so a rename whose SKU sat in it must not read as unused')
+  assert.equal(reason(failed.value.products), 'QOBLEX_GHOST_STOCK', 'the ghost part is not read, so a rename whose SKU sat in it must not read as unused; the part that did read carries the failed part\'s own reason, not a misleading SKU_RENAMES_REFUSED')
   assert.deepEqual(failed.value.evidence.skuRenames, [])
 })

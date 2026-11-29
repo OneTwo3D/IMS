@@ -28,7 +28,7 @@
 import { compareItem, outcomeOfComparison, type CompareEntry, type CompareResult, type SideRow } from '@/lib/reconciliation-pack/compare'
 import { R14_SYSTEMS, R14_SYSTEM_SOURCES, R14_WMS_SYSTEM, type PackReasonCode, type PackSourceCode, type R14System } from '@/lib/reconciliation-pack/constants'
 import { canonicalKey, keyToken, type KeyPart } from '@/lib/reconciliation-pack/identity'
-import { coverageEvidenceEntries, renameBindingEntries } from '@/lib/reconciliation-pack/qoblex-evidence'
+import { coverageEvidenceEntries, renameBindingEntries, renameDigestBinding } from '@/lib/reconciliation-pack/qoblex-evidence'
 import type { ImsRead, ImsReadOptions, ProductRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { QoblexSource } from '@/lib/reconciliation-pack/qoblex-source'
 import type { ItemInput } from '@/lib/reconciliation-pack/report'
@@ -81,11 +81,16 @@ async function runR14(context: CoverageContext): Promise<ItemInput> {
   const listed = new Set(qoblexProducts.map((p) => p.sku))
   if (qoblex.value.stock.value.some((lot) => !listed.has(lot.sku))) return inconclusive([QOBLEX], 'EXPORT_INCONSISTENT')
 
-  const read = await readIms({ sections: ['products'] })
+  const read = await readIms({ sections: ['products', 'firstLoadProvenance'] })
   if (!read.ok) return inconclusive([IMS, QOBLEX], read.reason)
   const section = read.sections.products
   if (section === undefined || !section.ok) return inconclusive([IMS, QOBLEX], section === undefined ? 'SOURCE_UNREADABLE' : section.reason)
   const imsProducts: ProductRow[] = section.value
+  // The sku-renames digest the first load recorded at apply (null: none recorded, or the section is not readable: the by-SKU flag stays the only binding).
+  const provenance = read.sections.firstLoadProvenance
+  const recordedRenames = provenance !== undefined && provenance.ok && provenance.value !== null ? provenance.value.skuRenamesSha256 ?? null : null
+  const digestBinding = renameDigestBinding(qoblex.value.evidence, recordedRenames)
+  if (digestBinding.differs) return inconclusive([IMS, QOBLEX], 'SKU_RENAMES_NOT_FIRST_LOAD')
 
   const walked = await readWooProducts(woo, context.wooOptions)
   if (!walked.ok) return inconclusive([IMS, QOBLEX, WOO], walked.reason)
@@ -152,7 +157,7 @@ async function runR14(context: CoverageContext): Promise<ItemInput> {
     unkeyed.push({ key: token, ims: null, vendor: null, delta: null, imsCurrency: null, vendorCurrency: null, imsPresent: false, vendorPresent: true })
   }
   // What the Qoblex read skipped, dropped or renamed (reported, never judged).
-  const reported = [...coverageEvidenceEntries(qoblex.value.evidence), ...renameBindingEntries(qoblex.value.evidence, new Set(imsProducts.map((p) => p.sku)))]
+  const reported = [...coverageEvidenceEntries(qoblex.value.evidence), ...digestBinding.entries, ...renameBindingEntries(qoblex.value.evidence, new Set(imsProducts.map((p) => p.sku)))]
   for (const entry of reported) {
     if (used.has(entry.key)) return inconclusive(sources, 'DUPLICATE_KEY')
     used.add(entry.key)
