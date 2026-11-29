@@ -48,11 +48,42 @@ export type InFlightDispatchHold = {
   reason: 'despatched_at_wms' | 'despatch_state_unknown' | 'status_lookup_failed' | 'status_snapshot_missing' | 'status_snapshot_stale'
 }
 
+export type UnlinkedOrderHold = { orderId: string; orderNumber: string; qty: number }
+
 export async function loadInFlightDispatch(
   client: InFlightClient,
   input: { productId: string; warehouseId: string; connector?: string; now: Date; runStartedAt: Date },
-): Promise<{ qty: number; holds: InFlightDispatchHold[] }> {
+): Promise<{ qty: number; holds: InFlightDispatchHold[]; unlinkedQty: number; unlinkedHolds: UnlinkedOrderHold[] }> {
   const connector = input.connector ?? 'mintsoft'
+  // ORDERS IMS DID NOT PUSH (the woo-mintsoft bridge may have). The query below only sees orders carrying an IMS push link
+  // (`wmsOrderPush.externalOrderId`). An order the bridge sent to Mintsoft has no such link, so Mintsoft can despatch it, and take the
+  // units off its balance, with nothing here able to see it: a write-off now and the shipment IMS records later deduct the units twice.
+  // Any open allocation without a live push link therefore holds the product. This is a HOLD with a reason, never an error.
+  const unlinkedRows = await client.orderAllocation.findMany({
+    where: {
+      productId: input.productId,
+      warehouseId: input.warehouseId,
+      order: {
+        status: { notIn: [...RECORDED_ORDER_STATUSES] },
+        NOT: {
+          wmsOrderPush: {
+            is: {
+              connector,
+              externalOrderId: { not: null },
+              state: { not: 'CANCELLED' },
+            },
+          },
+        },
+      },
+    },
+    select: { qty: true, order: { select: { id: true, orderNumber: true } } },
+  })
+  let unlinkedTotal = toDecimal(0)
+  const unlinkedHolds: UnlinkedOrderHold[] = []
+  for (const row of unlinkedRows) {
+    unlinkedTotal = addMoney(unlinkedTotal, row.qty)
+    unlinkedHolds.push({ orderId: row.order.id, orderNumber: row.order.orderNumber ?? row.order.id, qty: toDecimal(row.qty).toNumber() })
+  }
   const rows = await client.orderAllocation.findMany({
     where: {
       productId: input.productId,
@@ -107,7 +138,12 @@ export async function loadInFlightDispatch(
       holds.push({ orderId: row.order.id, orderNumber: row.order.orderNumber ?? row.order.id, qty: toDecimal(row.qty).toNumber(), reason })
     }
   }
-  return { qty: total.toNumber(), holds }
+  return { qty: total.toNumber(), holds, unlinkedQty: unlinkedTotal.toNumber(), unlinkedHolds }
+}
+
+export function describeUnlinkedHolds(holds: readonly UnlinkedOrderHold[]): string {
+  return holds.slice(0, 10).map((hold) => `${hold.orderNumber} (${hold.qty})`).join('; ')
+    + (holds.length > 10 ? `; and ${holds.length - 10} more` : '')
 }
 
 export function describeInFlightHolds(holds: readonly InFlightDispatchHold[]): string {

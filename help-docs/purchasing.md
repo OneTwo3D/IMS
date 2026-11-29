@@ -170,6 +170,8 @@ Generate a request for quotation PDF to send to the supplier. The RFQ includes p
 
 ### PO PDF
 
+*Who sees prices.* Only roles with the inventory prices permission (Administrator, Manager, Finance) see unit costs, line totals and the totals block on the PO page and in the PO PDF. Warehouse and Read Only get the PO page and an unpriced PDF (SKU, product, quantity, delivery) so they can still receive goods; see [Roles and what each can do](user-management.md#roles-and-what-each-can-do).
+
 The **PO PDF** button on any purchase order opens the priced purchase order: supplier and our reference, delivery address (the destination warehouse), expected delivery, currency, payment terms, every line with quantity, unit cost, discount and total, then the totals (subtotal after discounts, VAT, additional costs and the order total). It needs the Purchasing permission. Settings > Documents > Purchase Order previews the same layout with sample data.
 
 **Confirm & Send PO** confirms the order and then, **only if emailing POs is switched on**, queues an email to the supplier's address with this PDF attached. The switch is **Settings > Company > Documents > Email purchase orders to suppliers** (administrators only) and it is **off by default**: the feature is built but ships switched off, so a stage copy holding real SMTP credentials cannot mail a real supplier.

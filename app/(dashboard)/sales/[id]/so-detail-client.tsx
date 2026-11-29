@@ -1989,16 +1989,16 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           ) : <p className="font-medium font-mono text-xs">{so.trackingNumber}</p>
         })()}</div>}
         {so.shippedAt && <div><span className="text-muted-foreground">Shipped</span><p className="font-medium">{formatDateTime(so.shippedAt, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
-        <div>
+        {!so.costsHidden && <div>
           <span className="text-muted-foreground">COGS</span>
           <p className="font-medium font-mono">{so.cogsBase != null ? baseMoney(so.cogsBase) : '—'}</p>
-        </div>
-        <div>
+        </div>}
+        {!so.costsHidden && <div>
           <span className="text-muted-foreground">Margin</span>
           <p className={`font-medium font-mono ${so.profitMarginPercent != null ? (so.profitMarginPercent >= 0 ? 'text-green-600' : 'text-red-600') : ''}`}>
             {so.profitMarginPercent != null ? `${so.profitMarginPercent.toFixed(1)}%` : '—'}
           </p>
-        </div>
+        </div>}
         {so.notes && <div className="col-span-2"><span className="text-muted-foreground">Customer Notes</span><p className="mt-0.5 whitespace-pre-wrap">{so.notes}</p></div>}
         {so.internalNotes && <div className="col-span-2"><span className="text-muted-foreground">Private Notes</span><p className="mt-0.5 whitespace-pre-wrap text-muted-foreground italic">{so.internalNotes}</p></div>}
       </div>
@@ -2038,7 +2038,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             </Button>
             {showColPicker && (
               <div className="absolute right-0 top-8 z-20 bg-popover border rounded-md shadow-md p-2 space-y-1 w-44">
-                {OPT_COLUMNS.map((c) => (
+                {OPT_COLUMNS.filter((c) => !so.costsHidden || !['cogs', 'margin', 'marginPct'].includes(c.key)).map((c) => (
                   <label key={c.key} className="flex items-center gap-2 text-xs cursor-pointer hover:bg-muted rounded px-1 py-0.5">
                     <input type="checkbox" checked={visibleCols.has(c.key)} onChange={() => toggleCol(c.key)} className="rounded border-input" />
                     {c.label}

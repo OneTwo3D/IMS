@@ -355,6 +355,9 @@ export type MintsoftBindingRow = {
   discrepancyThresholds: {
     absoluteDelta: number | null
     percentDelta: number | null
+    alignDownMaxSkus?: number | null
+    alignDownMaxPercent?: number | null
+    alignDownMaxValue?: number | null
   } | null
   reportRecipients: string[]
   alignmentConfirmedAt: string | null
@@ -512,6 +515,9 @@ export type MintsoftBindingInput = {
   discrepancyThresholds?: {
     absoluteDelta?: number | null
     percentDelta?: number | null
+    alignDownMaxSkus?: number | null
+    alignDownMaxPercent?: number | null
+    alignDownMaxValue?: number | null
   }
   reportRecipients?: string[]
   alignDownReasonId?: string | null
@@ -695,6 +701,10 @@ const MintsoftBindingInputSchema = z.object({
   discrepancyThresholds: z.object({
     absoluteDelta: z.number().nonnegative().nullable().optional(),
     percentDelta: z.number().nonnegative().nullable().optional(),
+    /** Per-run align-down circuit breaker (blank = the safe default: 10 SKUs, 10% of SKUs checked, 500 total value). */
+    alignDownMaxSkus: z.number().int('The align-down SKU limit must be a whole number.').positive('The align-down SKU limit must be above zero.').nullable().optional(),
+    alignDownMaxPercent: z.number().positive('The align-down percent limit must be above zero.').max(100, 'The align-down percent limit cannot exceed 100.').nullable().optional(),
+    alignDownMaxValue: z.number().positive('The align-down value limit must be above zero.').nullable().optional(),
   }).optional(),
   reportRecipients: z.array(z.string().email('Report recipients must be valid email addresses.')).optional(),
   alignDownReasonId: z.string().min(1).nullable().optional(),
@@ -2440,6 +2450,15 @@ export async function saveMintsoftBinding(
     }
     if (!reason.accountCode) {
       return { success: false, error: 'The align-down adjustment reason needs a GL account code so write-offs post to the ledger.' }
+    }
+  }
+
+  // Align-down books write-offs without a human in the loop, so both per-SKU caps must bound it. (A binding with no reason, or one
+  // that is not Align To WMS, never writes off and keeps its either-or thresholds for the discrepancy alerts.)
+  if (nextStockSyncMode === 'ALIGN_TO_WMS' && alignDownReasonId) {
+    const caps = sanitizeMintsoftThresholds(data.discrepancyThresholds) as { absoluteDelta?: number | null; percentDelta?: number | null } | null
+    if (caps?.absoluteDelta == null || caps?.percentDelta == null) {
+      return { success: false, error: 'Align-down needs BOTH the Absolute Delta Threshold and the Percent Delta Threshold set before a write-off reason can be saved: together they cap how large a single delta may be written off automatically.' }
     }
   }
 

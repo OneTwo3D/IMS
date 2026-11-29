@@ -30,6 +30,8 @@ import { queueEmail } from '@/lib/email-outbox'
 import { getPurchaseOrderQueueData, isPurchaseOrderEmailEnabled, savePurchaseOrderEmailEnabled, PURCHASE_ORDER_EMAIL_KIND, PURCHASE_ORDER_EMAIL_REFERENCE_TYPE } from '@/lib/purchase-order-email'
 import { runPoSend, type PoSendResult } from '@/lib/domain/purchasing/po-document'
 import { requirePermission } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
+import { withholdPoDetailCosts, withholdPoRowCosts } from '@/lib/domain/purchasing/po-cost-visibility'
 import { findLiveAsnBlocks } from '@/lib/domain/wms/po-receipt-asn-guard'
 import { foldRetiredAsnCreditIntoPurchaseOrder } from '@/lib/domain/wms/retired-asn-credit-fold'
 // o3d-6nd55 r3: parent-then-children in one call, so no writer of these tables can invert the
@@ -334,6 +336,8 @@ export type PoRow = {
   approvedById: string | null
   /** Filled by the detail read only. */
   approvedByName: string | null
+  /** True when the caller lacks inventory.prices (Warehouse, Read-only): every money figure on this order was withheld on the server and reads 0. */
+  costsHidden: boolean
 }
 
 export type PoReturn = {
@@ -684,6 +688,7 @@ function mapPoRow(po: {
     approvedAt: po.approvedAt?.toISOString() ?? null,
     approvedById: po.approvedById,
     approvedByName: null,
+    costsHidden: false,
   }
 }
 
@@ -790,7 +795,8 @@ export async function getPurchaseOrders(params: PoListParams = {}): Promise<PoLi
   // scope on the query rather than a permission — because every supplier holds the
   // supplier-portal permissions, so holding one proves nothing about whose rows
   // these are.
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const filter: PoListFilter = {
     q: normaliseListQuery(params.q),
     statuses: normaliseStatuses(params.status, PO_STATUSES),
@@ -814,7 +820,7 @@ export async function getPurchaseOrders(params: PoListParams = {}): Promise<PoLi
     take: pageSize,
   })
   const approvalThreshold = await readApprovalThreshold(db)
-  return { ...buildListPage(page, pageSize, total), rows: pos.map((p) => mapPoRow(p, approvalThreshold)), hidesArchived, hiddenArchivedCount, queryTooShort: isShortListQuery(filter.q) }
+  return { ...buildListPage(page, pageSize, total), rows: pos.map((p) => { const row = mapPoRow(p, approvalThreshold); return canSeeCosts ? row : withholdPoRowCosts(row) }), hidesArchived, hiddenArchivedCount, queryTooShort: isShortListQuery(filter.q) }
 }
 
 /**
@@ -884,7 +890,8 @@ async function latestBillPaymentSyncRows(
 export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   // o3d-512h round 3 — see getPurchaseOrders: an unscoped read by id was the
   // cross-supplier leak. SUPPLIER holds no 'purchasing'.
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const po = await db.purchaseOrder.findUnique({
     where: { id },
     select: {
@@ -1019,7 +1026,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   if (!po) return null
 
   // Fetch linked freight POs for landed cost calculation
-  const freightLinks = await getLinkedFreightPos(id)
+  const freightLinks = await loadLinkedFreightPos(id)
   let totalLandedCostBase = 0
   for (const fl of freightLinks) {
     totalLandedCostBase += fl.freightPo.totalBase
@@ -1136,7 +1143,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     const approver = await db.user.findUnique({ where: { id: po.approvedById }, select: { name: true, email: true } })
     row.approvedByName = approver ? (approver.name || approver.email) : 'a former user'
   }
-  return {
+  const detail: PoDetail = {
     ...row,
     lines: mappedLines,
     receipts: po.receipts.map((r) => ({
@@ -1287,6 +1294,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       }))
     })(),
   }
+  return canSeeCosts ? detail : withholdPoDetailCosts(detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -2801,7 +2809,7 @@ export async function receivePurchaseOrder(
   options?: { confirmWarehouseDivergence?: boolean; idempotencyToken?: string },
 ): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
   try {
-    await requirePermission('purchasing.receive')
+    const receiveSession = await requirePermission('purchasing.receive')
     const po = await db.purchaseOrder.findUnique({
       where: { id },
       select: {
@@ -3495,11 +3503,16 @@ export async function receivePurchaseOrder(
     // operator is told in the result and the durable WARNING is written now, AFTER the commit.
     const warnings: string[] = [...receiptLocations.warnings]
     if (receiptResult.creditFloorEntries.length > 0) {
-      warnings.push(await logFlooredLandedCredit({
+      const floorMessage = await logFlooredLandedCredit({
         purchaseOrderId: id,
         context: `PO ${po.reference} receipt`,
         entries: receiptResult.creditFloorEntries,
-      }))
+      })
+      // The full text states amounts (the credit and the unabsorbed cost): the activity log keeps it, but a caller without inventory.prices
+      // (Warehouse) is told only that it happened.
+      warnings.push(hasPermission(receiveSession.user.role, 'inventory.prices')
+        ? floorMessage
+        : `PO ${po.reference}: a negative landed cost on this receipt was larger than the goods cost, so some lines were costed at zero. Ask a purchasing user to review the order.`)
     }
     // MED-5: a foreign receipt that fell back to the table rate while Xero sync is on (Xero holds no prepayment with the PO number as its Reference).
     const fxFallbackWarning = await reportPurchaseFxFallback(receiptResult.fxValuation, 'manual receipt')
@@ -3578,15 +3591,17 @@ export async function getSupplierLastPrices(
   // see getPurchaseOrders
   // o3d-512h round 3: last agreed unit costs per supplier — a competitor's prices
   // to any other supplier under requireAuth.
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  // Cost figures: without inventory.prices (Warehouse, Read-only) the price reads 0 and only the SKU mapping is served.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const rows = await db.supplierProduct.findMany({
     where: { supplierId },
-    select: { productId: true, lastUnitCost: true, currency: true, supplierSku: true },
+    select: { productId: true, ...(canSeeCosts ? { lastUnitCost: true } : {}), currency: true, supplierSku: true },
   })
   const result: Record<string, { lastUnitCost: number; currency: string; supplierSku: string | null }> = {}
   for (const r of rows) {
     result[r.productId] = {
-      lastUnitCost: Number(r.lastUnitCost),
+      lastUnitCost: canSeeCosts && 'lastUnitCost' in r ? Number(r.lastUnitCost) : 0,
       currency: r.currency,
       supplierSku: r.supplierSku,
     }
@@ -6725,11 +6740,18 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
   }
 }
 
-/** Get linked freight POs for a primary PO, with their cost lines */
+/** Get linked freight POs for a primary PO, with their cost lines. Freight amounts are withheld (0, no cost lines) without inventory.prices. */
 export async function getLinkedFreightPos(primaryPoId: string) {
   // see getPurchaseOrders
   // o3d-512h round 3: freight POs and their suppliers; supplier-reachable under requireAuth.
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  const links = await loadLinkedFreightPos(primaryPoId)
+  if (hasPermission(session.user.role, 'inventory.prices')) return links
+  return links.map((l) => ({ ...l, freightPo: { ...l.freightPo, totalForeign: 0, totalBase: 0, costLines: [] } }))
+}
+
+/** The unfiltered read. NOT exported: it carries freight amounts, so only a caller that has applied the cost-visibility rule may use it. */
+async function loadLinkedFreightPos(primaryPoId: string) {
   const links = await db.landedCostLink.findMany({
     where: { primaryPoId },
     select: {
@@ -6787,7 +6809,8 @@ export async function getLinkedFreightPos(primaryPoId: string) {
 export async function getGoodsPosForLinking(): Promise<{ id: string; reference: string; supplierName: string; totalForeign: number; currency: string }[]> {
   // see getPurchaseOrders
   // o3d-512h round 3: every open goods PO with its supplier name and total.
-  await requirePermission('purchasing')
+  const session = await requirePermission('purchasing')
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const pos = await db.purchaseOrder.findMany({
     where: { type: 'GOODS', status: { notIn: ['DRAFT', 'CANCELLED'] } },
     select: {
@@ -6804,7 +6827,7 @@ export async function getGoodsPosForLinking(): Promise<{ id: string; reference: 
     id: p.id,
     reference: p.reference,
     supplierName: p.supplier.name,
-    totalForeign: Number(p.totalForeign),
+    totalForeign: canSeeCosts ? Number(p.totalForeign) : 0,
     currency: p.currency,
   }))
 }

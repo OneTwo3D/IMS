@@ -460,7 +460,9 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
   }
 
   // Visible column defs (preserving order)
-  const visCols = ALL_COLUMNS.filter((c) => colSet.has(c.key))
+  const costsHidden = list.rows.some((r) => r.costsHidden)
+  const isCostCol = (k: ColKey) => k === 'cogs' || k === 'profit'
+  const visCols = ALL_COLUMNS.filter((c) => colSet.has(c.key) && !(costsHidden && isCostCol(c.key)))
 
   return (
     <div className="space-y-3">
@@ -686,7 +688,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
             <DialogTitle>Visible Columns</DialogTitle>
           </DialogHeader>
           <div className="grid grid-cols-2 gap-1 py-2">
-            {ALL_COLUMNS.map((c) => {
+            {ALL_COLUMNS.filter((c) => !(costsHidden && isCostCol(c.key))).map((c) => {
               const fixed = FIXED_COLS.includes(c.key)
               const checked = pickerDraft.has(c.key)
               return (

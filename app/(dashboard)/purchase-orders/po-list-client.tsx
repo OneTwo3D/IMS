@@ -146,8 +146,10 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
   const fmtEta = (iso: string | null) => (iso ? formatCalendarDate(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
   const sym = (code: string) => currencySymbols[code] ?? (code === baseCurrency.code ? baseCurrency.symbol : code)
   const symPos = (code: string) => currencyPositions[code] ?? (code === baseCurrency.code ? baseCurrency.symbolPosition : undefined)
-  const fmtForeign = (value: number, code: string) => formatMoney(value, sym(code), symPos(code))
-  const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
+  // The server withholds every money figure for roles without inventory.prices (costsHidden); show a dash, never a misleading 0.00.
+  const costsHidden = list.rows.some((r) => r.costsHidden)
+  const fmtForeign = (value: number, code: string) => (costsHidden ? '—' : formatMoney(value, sym(code), symPos(code)))
+  const fmtBase = (value: number) => (costsHidden ? '—' : formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition))
   // Search, filters and page live in the URL and run in the database (all orders, not the newest 200).
   const router = useRouter()
   const pathname = usePathname()
@@ -295,7 +297,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key} className="text-right tabular-nums">
             <span className="font-semibold">{fmtForeign(po.totalForeign, po.currency)}</span>
-            {po.currency !== baseCurrency.code && (
+            {!costsHidden && po.currency !== baseCurrency.code && (
               <span className="text-muted-foreground text-xs font-normal ml-1">({fmtBase(po.totalBase)})</span>
             )}
           </TableCell>

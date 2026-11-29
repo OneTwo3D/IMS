@@ -102,6 +102,10 @@ type Props = {
   canEditLineNotes?: boolean
   /** The signed-in user holds `purchasing.approve` (the server re-checks it, and that they are not the order's creator). */
   canApprove?: boolean
+  /** purchasing.create: the Edit and Edit Costs buttons. The server re-checks; this only stops offering a button that would be refused. */
+  canCreate?: boolean
+  /** purchasing.invoice: the Create Bill and Edit bill buttons. */
+  canInvoice?: boolean
   currentUserId?: string
   /** Supplier SKU per product id, from the supplier's product mapping (getSupplierLastPrices). */
   supplierSkus?: Record<string, string | null>
@@ -2107,7 +2111,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2125,6 +2129,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
   const symPos = positionMap[po.currency] ?? 'PREFIX'
   const money = (n: number) => formatMoney(n, sym, symPos)
   const baseMoney = (n: number) => formatMoney(n, baseCurrency.symbol, baseCurrency.symbolPosition)
+  // The server withheld every money figure (Warehouse, Read-only): no price column, totals block, landed-cost or freight amounts are drawn.
+  const showCosts = !po.costsHidden
 
   // Optional Order Lines columns (Barcode, Supplier SKU), remembered in this browser (same approach as the PO list's column picker).
   const [lineCols, setLineCols] = useState<PoLineOptionalCol[]>(() => {
@@ -2316,7 +2322,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
               </Button>
             )
           )}
-          {canEdit && !editing && (
+          {canCreate && canEdit && !editing && (
             <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
               <Pencil className="h-4 w-4 mr-1" />Edit
             </Button>
@@ -2387,12 +2393,12 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
               <Undo2 className="h-4 w-4 mr-1" />Return Items
             </Button>
           )}
-          {accountingAvailable && canBill && (
+          {canInvoice && accountingAvailable && canBill && (
             <Button variant="outline" size="sm" onClick={() => setShowBill(true)} disabled={isPending}>
               <Receipt className="h-4 w-4 mr-1" />Create Bill
             </Button>
           )}
-          {po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
+          {canCreate && po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
             <Button variant="outline" size="sm" onClick={() => setShowEditFreight(true)} disabled={isPending}>
               <Pencil className="h-4 w-4 mr-1" />Edit Costs
             </Button>
@@ -2720,20 +2726,20 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                 {showBarcodeCol && <TableHead className="px-4 text-xs">Barcode</TableHead>}
                 {showSupplierSkuCol && <TableHead className="px-4 text-xs">Supplier SKU</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-44">Qty</TableHead>
-                <TableHead className="px-4 text-xs text-right w-32">
+                {showCosts && <TableHead className="px-4 text-xs text-right w-32">
                   Unit Cost ({sym})
-                </TableHead>
-                {po.lines.some((l) => l.discountAmount > 0) && (
+                </TableHead>}
+                {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
                   <TableHead className="px-4 text-xs text-right w-24">Discount</TableHead>
                 )}
-                {po.currency !== baseCurrency.code && (
+                {showCosts && po.currency !== baseCurrency.code && (
                   <TableHead className="px-4 text-xs text-right w-28">Unit Cost (£)</TableHead>
                 )}
-                {(po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
+                {showCosts && (po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
                   <TableHead className="px-4 text-xs text-right w-28">Gross Cost (£)</TableHead>
                 )}
                 <TableHead className="px-4 text-xs text-right w-28" title="The line's own date, else the order's Expected Delivery">Expected</TableHead>
-                <TableHead className="px-4 text-xs text-right w-28">Total ({sym})</TableHead>
+                {showCosts && <TableHead className="px-4 text-xs text-right w-28">Total ({sym})</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-20">Received</TableHead>
                 <TableHead className="px-4 text-xs text-right w-20">Returned</TableHead>
                 <TableHead className="px-4 text-xs text-right w-20">Net Received</TableHead>
@@ -2759,18 +2765,18 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                       </span>
                     ) : line.qty}
                   </TableCell>
-                  <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{line.unitCostForeign.toFixed(2)}</TableCell>
-                  {po.lines.some((l) => l.discountAmount > 0) && (
+                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{line.unitCostForeign.toFixed(2)}</TableCell>}
+                  {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-destructive">
                       {line.discountAmount > 0 ? (line.discountStr ?? formatMoney(-line.discountAmount, sym)) : '—'}
                     </TableCell>
                   )}
-                  {po.currency !== baseCurrency.code && (
+                  {showCosts && po.currency !== baseCurrency.code && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-muted-foreground">
                       {baseMoney(line.unitCostBase)}
                     </TableCell>
                   )}
-                  {(po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
+                  {showCosts && (po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs font-medium">
                       {baseMoney(line.grossUnitCostBase)}
                       {po.landedCostFloors.some((floor) => floor.lineId === line.id) && (
@@ -2791,21 +2797,21 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                       <span className="ml-1 text-[10px] text-muted-foreground" title="This line has its own date">(line)</span>
                     )}
                   </TableCell>
-                  <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
+                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
                     {money(line.totalForeign)}
                     {line.taxRatePercent != null && po.taxRatePercent != null && Math.abs(line.taxRatePercent - po.taxRatePercent) > 0.0001 && (
                       <span className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
                         {(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%
                       </span>
                     )}
-                  </TableCell>
+                  </TableCell>}
                   <TableCell className="px-4 text-right tabular-nums text-green-700 dark:text-green-400">{line.qtyReceived > 0 ? line.qtyReceived : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums text-orange-600 dark:text-orange-400">{line.qtyReturned > 0 ? line.qtyReturned : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums">{line.qtyRemaining > 0 ? line.qtyRemaining : '—'}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
-            <tfoot className="border-t bg-muted/30 text-sm">
+            {showCosts && <tfoot className="border-t bg-muted/30 text-sm">
               {(() => {
                 const hasDiscountCol = po.lines.some((l) => l.discountAmount > 0)
                 // Columns before "Total ({sym})": 5 always present (thumbnail, Product,
@@ -2863,13 +2869,13 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                   </tr>
                 </>
               })()}
-            </tfoot>
+            </tfoot>}
           </Table>
         </div>
 
       {/* Receipts */}
       {/* Linked Freight / Landed Cost POs */}
-      {po.linkedFreightPos.length > 0 && (
+      {showCosts && po.linkedFreightPos.length > 0 && (
         <div className="rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
@@ -2918,7 +2924,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                 </a>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-muted-foreground">{pp.supplierName}</span>
-                  <span className="font-mono font-medium">{baseMoney(pp.totalBase)}</span>
+                  {showCosts && <span className="font-mono font-medium">{baseMoney(pp.totalBase)}</span>}
                 </div>
               </div>
             ))}
@@ -3159,7 +3165,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                           <ExternalLink className="h-3 w-3" />Accounting
                         </a>
                       )}
-                      {!inv.paidAt && (
+                      {canInvoice && !inv.paidAt && (
                         <>
                           <Button
                             variant="outline"

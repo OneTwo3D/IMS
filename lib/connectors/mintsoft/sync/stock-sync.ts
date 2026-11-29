@@ -5,7 +5,7 @@ import { randomUUID } from 'crypto'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { describeInFlightHolds, loadInFlightDispatch } from '@/lib/connectors/mintsoft/sync/in-flight-dispatch'
+import { describeInFlightHolds, describeUnlinkedHolds, loadInFlightDispatch } from '@/lib/connectors/mintsoft/sync/in-flight-dispatch'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
 import { classifyUnresolvedWmsSku } from '@/lib/domain/wms/stock-sync-helpers'
 import { createCostLayer } from '@/lib/cost-layers'
@@ -17,6 +17,9 @@ import {
   consolidateMintsoftStockLines,
   hasMintsoftThresholdBreach,
   mintsoftAlignDownReasonState,
+  evaluateAlignDownBreaker,
+  resolveAlignDownBreakerLimits,
+  type AlignDownBreakerVerdict,
   mintsoftAlignDownIdempotencyToken,
   adjustmentPostingWouldBeRefused,
   planMintsoftAlignDown,
@@ -24,7 +27,6 @@ import {
   parseMintsoftThresholds,
 } from './stock-sync-helpers'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
-import { readStockAdjustmentReasonCostRequired } from '@/lib/domain/inventory/stock-adjustment-policy'
 import {
   isTransferUsableForWmsReceipt,
   remainingCostableSnapshotQty,
@@ -170,6 +172,8 @@ type SyncSummary = {
   dryRun?: boolean
   alignmentCorrections?: number
   alignmentPreviews?: number
+  /** PRESENT ONLY WHEN THE PER-RUN ALIGN-DOWN CIRCUIT BREAKER TRIPPED: every align-down of the run was held. */
+  alignDownBreaker?: { tripped: true; candidateCount: number; totalValue: number; reason: string }
 }
 
 const STALE_RUNNING_STOCK_SYNC_MS = 3 * 60 * 1000
@@ -2535,7 +2539,7 @@ async function getOpenAsnPendingQty(binding: SyncBinding, productId: string): Pr
  * path is the same applyStockAdjustment the manual adjustment/stocktake flows
  * use (FIFO consumption, movement value fields, inventory GL journal).
  */
-async function applyMintsoftAlignDownForProduct(params: {
+type AlignDownParams = {
   binding: SyncBinding
   jobId: string
   productId: string
@@ -2545,16 +2549,22 @@ async function applyMintsoftAlignDownForProduct(params: {
   wmsQty: number
   dryRun: boolean
   runStartedAt: Date
-}): Promise<{
-  applied: boolean
-  dryRun: boolean
-  stockEnqueue?: Exclude<StockEnqueueOutcome, 'ok'>
-  reason: string
-}> {
-  const [priorDiscrepancy, openAsnPendingQty, inFlightDispatch, stockLevel, alignDownReason, reasonCostRequired] = await Promise.all([
+}
+
+/**
+ * Read every input of the align-down plan for one product and run the plan. Shared by the per-run circuit-breaker pre-pass (which asks
+ * "what would apply?" for the whole run before any write) and by `applyMintsoftAlignDownForProduct`, so the two can never disagree.
+ */
+async function evaluateMintsoftAlignDown(params: AlignDownParams) {
+  const [priorDiscrepancy, ignoredDiscrepancy, openAsnPendingQty, inFlightDispatch, stockLevel, alignDownReason] = await Promise.all([
     db.wmsStockDiscrepancy.findFirst({
       where: buildDiscrepancyWhere(params.binding, 'QTY_MISMATCH', params.productId, params.sku),
       select: { delta: true, lastSeenAt: true },
+    }),
+    // An IGNORED discrepancy is an operator's decision to leave this product alone: align-down must not write it off behind their back.
+    db.wmsStockDiscrepancy.findFirst({
+      where: { ...buildDiscrepancyWhere(params.binding, 'QTY_MISMATCH', params.productId, params.sku), status: 'IGNORED' },
+      select: { id: true },
     }),
     getOpenAsnPendingQty(params.binding, params.productId),
     loadInFlightDispatch(db, { productId: params.productId, warehouseId: params.binding.warehouseId, now: new Date(), runStartedAt: new Date(params.runStartedAt) }),
@@ -2577,15 +2587,13 @@ async function applyMintsoftAlignDownForProduct(params: {
           select: { active: true, accountCode: true },
         })
       : Promise.resolve(null),
-    // o3d-jwa8m: switch off = no further read; the plan below sees exactly the inputs it always did.
-    readStockAdjustmentReasonCostRequired(db),
   ])
-  // o3d-jwa8m F5: the inventory-account hold applies only where applyStockAdjustment's assertAdjustmentPostable would actually refuse:
-  // reason has an account, no inventory account mapped, a connector present, verdict post/chart-retired, and a write-off value that is not zero.
-  // Evaluated only in that corner (switch off = no further read; the plan sees exactly the inputs it always did).
+  // A write-off with no inventory account mapped while an accounting connector is present posts a hand-post row per SKU (switch on: refused outright), so it
+  // holds REGARDLESS of the stock_adjustment_reason_cost_required switch. As before, nothing holds where nothing would post (no connector, a verdict that
+  // does not post, or a zero-value write-off).
   let inventoryAccountForPlan: string | null = null
   let adjustmentWouldBeRefused = false
-  if (reasonCostRequired && alignDownReason?.active && alignDownReason?.accountCode) {
+  if (alignDownReason?.active && alignDownReason?.accountCode) {
     const accountingSettings = await getAccountingSettings()
     inventoryAccountForPlan = accountingSettings.inventoryAccount
     if (!inventoryAccountForPlan && accountingSettings.connector && params.delta < 0) {
@@ -2599,7 +2607,7 @@ async function applyMintsoftAlignDownForProduct(params: {
   }
   const reasonState = mintsoftAlignDownReasonState({
     reason: alignDownReason,
-    reasonCostRequired,
+    reasonCostRequired: true,
     inventoryAccount: inventoryAccountForPlan,
     adjustmentWouldBeRefused,
   })
@@ -2614,6 +2622,9 @@ async function applyMintsoftAlignDownForProduct(params: {
     thresholds: parseMintsoftThresholds(params.binding.discrepancyThresholds),
     openAsnPendingQty,
     inFlightDispatchQty: inFlightDispatch.qty,
+    unlinkedOrderQty: inFlightDispatch.unlinkedQty,
+    ignoredDiscrepancy: ignoredDiscrepancy != null,
+    syncFrequencyMinutes: params.binding.syncFrequencyMinutes,
     priorDiscrepancy: priorDiscrepancy
       ? {
           delta: priorDiscrepancy.delta == null ? null : Number(priorDiscrepancy.delta),
@@ -2622,6 +2633,47 @@ async function applyMintsoftAlignDownForProduct(params: {
       : null,
     runStartedAt: params.runStartedAt,
   })
+  return { decision, inFlightDispatch }
+}
+
+/**
+ * PER-RUN CIRCUIT BREAKER PRE-PASS. Before any align-down of the run is applied, ask the plan which SKUs WOULD be written off (same inputs, no
+ * writes) and total them. Over the binding's limits (count, share of SKUs checked, total FIFO value) ALL align-downs of the run are held.
+ */
+async function evaluateAlignDownRunBreaker(input: {
+  binding: SyncBinding
+  runStartedAt: Date
+  lines: Array<{ productId: string; sku: string; imsQty: number; wmsQty: number }>
+  skusChecked: number
+}): Promise<AlignDownBreakerVerdict & { candidateCount: number; totalValue: number }> {
+  let candidateCount = 0
+  let totalValue = toDecimal(0)
+  for (const line of input.lines) {
+    const delta = line.wmsQty - line.imsQty
+    if (delta >= 0) continue
+    const { decision } = await evaluateMintsoftAlignDown({
+      binding: input.binding, jobId: '', productId: line.productId, sku: line.sku, delta, imsQty: line.imsQty, wmsQty: line.wmsQty, dryRun: true, runStartedAt: input.runStartedAt,
+    })
+    if (decision.action !== 'apply') continue
+    candidateCount += 1
+    totalValue = addMoney(totalValue, await estimateFifoRemovalValue(db, line.productId, input.binding.warehouseId, Math.abs(decision.qty)))
+  }
+  const verdict = evaluateAlignDownBreaker({
+    candidateCount,
+    totalValue: totalValue.toNumber(),
+    skusChecked: input.skusChecked,
+    limits: resolveAlignDownBreakerLimits(parseMintsoftThresholds(input.binding.discrepancyThresholds)),
+  })
+  return { ...verdict, candidateCount, totalValue: totalValue.toNumber() }
+}
+
+async function applyMintsoftAlignDownForProduct(params: AlignDownParams & { breakerHoldReason?: string | null }): Promise<{
+  applied: boolean
+  dryRun: boolean
+  stockEnqueue?: Exclude<StockEnqueueOutcome, 'ok'>
+  reason: string
+}> {
+  const { decision, inFlightDispatch } = await evaluateMintsoftAlignDown(params)
 
   if (decision.action === 'hold') {
     if (inFlightDispatch.qty > 0) {
@@ -2635,7 +2687,22 @@ async function applyMintsoftAlignDownForProduct(params: {
         resolveUser: false,
       })
     }
+    if (inFlightDispatch.unlinkedQty > 0) {
+      await logActivity({
+        entityType: 'SYNC',
+        entityId: params.binding.id,
+        tag: 'sync',
+        action: 'mintsoft_align_down_held_unlinked_order',
+        description: `Held Mintsoft align-down for ${params.sku} in ${params.binding.warehouse.code}: open orders with no IMS push link to Mintsoft (${describeUnlinkedHolds(inFlightDispatch.unlinkedHolds)})`,
+        metadata: { productId: params.productId, sku: params.sku, warehouseId: params.binding.warehouseId, holds: inFlightDispatch.unlinkedHolds },
+        resolveUser: false,
+      })
+    }
     return { applied: false, dryRun: false, reason: decision.reason }
+  }
+
+  if (params.breakerHoldReason) {
+    return { applied: false, dryRun: false, reason: params.breakerHoldReason }
   }
 
   if (params.dryRun) {
@@ -2650,11 +2717,22 @@ async function applyMintsoftAlignDownForProduct(params: {
     // Re-check the on-hand quantity UNDER the lock: the delta was computed from a
     // fetch made earlier in the sweep, and a dispatch/receipt landing in between
     // would make it stale — applying it anyway would overshoot the correction.
+    // THIS is the double-booking guard (a write-off racing a shipment or receipt); the idempotency token only
+    // makes a replay of the same job+product resolve to the same movement.
     const locked = await lockStockLevelForAlignment(tx, params.productId, params.binding.warehouseId)
     if (locked.quantity !== params.imsQty) {
       return {
         applied: false as const,
         reason: `IMS stock moved during the sync run (${formatQuantity(params.imsQty)} → ${formatQuantity(locked.quantity)}); align-down skipped this run.`,
+      }
+    }
+
+    // The reservation gate re-read UNDER the lock: a reservation landing between planning and here must give a clean hold, not an
+    // error out of applyStockAdjustment (which refuses to drive on-hand below reservedQty).
+    if (params.wmsQty < Number(locked.reservedQty)) {
+      return {
+        applied: false as const,
+        reason: `Aligning down to ${formatQuantity(params.wmsQty)} would drive on-hand below the ${formatQuantity(Number(locked.reservedQty))} now reserved for open orders (reserved during the sync run); align-down skipped this run.`,
       }
     }
 
@@ -2666,6 +2744,12 @@ async function applyMintsoftAlignDownForProduct(params: {
       now: new Date(),
       runStartedAt: new Date(params.runStartedAt),
     })
+    if (inFlightNow.unlinkedQty > 0) {
+      return {
+        applied: false as const,
+        reason: `${inFlightNow.unlinkedQty} unit(s) of ${params.sku} are allocated to open orders with no IMS push link to Mintsoft (${describeUnlinkedHolds(inFlightNow.unlinkedHolds)}); align-down skipped this run.`,
+      }
+    }
     if (inFlightNow.qty > 0) {
       return {
         applied: false as const,
@@ -2729,8 +2813,9 @@ async function applyMintsoftAlignDownForProduct(params: {
   return { applied: outcome.applied, dryRun: false, ...(alignEnqueue !== 'ok' ? { stockEnqueue: alignEnqueue } : {}), reason: outcome.reason }
 }
 
-async function notifyThresholdBreaches(binding: SyncBinding, breachCount: number): Promise<number> {
-  if (breachCount === 0 || binding.reportRecipients.length === 0) return 0
+/** In-app warning to the binding's report recipients (matched to IMS users by email). Returns how many users were notified. */
+async function notifyBindingRecipients(binding: SyncBinding, title: string, message: string): Promise<number> {
+  if (binding.reportRecipients.length === 0) return 0
 
   const recipients = binding.reportRecipients.map((recipient) => recipient.trim().toLowerCase()).filter(Boolean)
   if (recipients.length === 0) return 0
@@ -2752,13 +2837,22 @@ async function notifyThresholdBreaches(binding: SyncBinding, breachCount: number
     notify({
       userId: user.id,
       type: 'warning',
-      title: 'Mintsoft stock discrepancies detected',
-      message: `${binding.warehouse.code}: ${breachCount} stock discrepancy${breachCount === 1 ? '' : 'ies'} exceeded the configured threshold.`,
+      title,
+      message,
       actionUrl: '/sync?connector=mintsoft',
     })
   )))
 
   return users.length
+}
+
+async function notifyThresholdBreaches(binding: SyncBinding, breachCount: number): Promise<number> {
+  if (breachCount === 0) return 0
+  return notifyBindingRecipients(
+    binding,
+    'Mintsoft stock discrepancies detected',
+    `${binding.warehouse.code}: ${breachCount} stock discrepancy${breachCount === 1 ? '' : 'ies'} exceeded the configured threshold.`,
+  )
 }
 
 async function updateBindingSyncState(bindingId: string, status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED') {
@@ -3012,6 +3106,19 @@ export async function runStockSyncForBinding(
     })
 
     const logRows: Array<Prisma.WmsSyncLogCreateManyInput> = []
+    // PER-RUN CIRCUIT BREAKER (align-down only): what WOULD the run write off, in total? Over the limits, every align-down of this run holds.
+    let alignDownBreaker: (AlignDownBreakerVerdict & { candidateCount: number; totalValue: number }) | null = null
+    if (binding.stockSyncMode === 'ALIGN_TO_WMS') {
+      const breakerLines: Array<{ productId: string; sku: string; imsQty: number; wmsQty: number }> = []
+      for (const line of stockLines) {
+        const product = productBySku.get(line.sku)
+        if (!product) continue
+        breakerLines.push({ productId: product.id, sku: product.sku, imsQty: Number(stockLevelByProductId.get(product.id)?.quantity ?? 0), wmsQty: line.onHand })
+      }
+      // `skusChecked` is every line the run checks, resolvable or not.
+      alignDownBreaker = await evaluateAlignDownRunBreaker({ binding, runStartedAt, lines: breakerLines, skusChecked: stockLines.length })
+      await refreshLease(true)
+    }
     // Per-event FX (MED-B): one memo for the whole sweep, so an order is asked about its Xero prepayment at most once however many products it carries.
     const purchaseFxMemo = newPurchaseFxSweepMemo()
 
@@ -3156,6 +3263,7 @@ export async function runStockSyncForBinding(
             wmsQty,
             dryRun: alignmentDryRun,
             runStartedAt,
+            breakerHoldReason: alignDownBreaker?.tripped ? alignDownBreaker.reason : null,
           })
 
           if (alignDown.stockEnqueue === 'failed') stockEnqueueFailures += 1
@@ -3295,7 +3403,23 @@ export async function runStockSyncForBinding(
     }
 
     await refreshLease(true)
-    const notifiedUsers = await notifyThresholdBreaches(binding, thresholdBreaches)
+    let notifiedUsers = await notifyThresholdBreaches(binding, thresholdBreaches)
+    if (alignDownBreaker?.tripped) {
+      await logActivity({
+        entityType: 'SYNC',
+        entityId: binding.id,
+        tag: 'sync',
+        action: 'mintsoft_align_down_breaker_tripped',
+        description: `Mintsoft align-down held for ALL SKUs in ${binding.warehouse.code}: ${alignDownBreaker.reason}`,
+        metadata: { bindingId: binding.id, jobId: job.id, candidateCount: alignDownBreaker.candidateCount, totalValue: alignDownBreaker.totalValue, dryRun: alignmentDryRun },
+        level: 'WARNING',
+        resolveUser: false,
+      })
+      // A dry run writes nothing, so it only records the trip; a live run tells the recipients.
+      if (!alignmentDryRun) {
+        notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down held by the circuit breaker', `${binding.warehouse.code}: ${alignDownBreaker.reason}`)
+      }
+    }
     const status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
     const summary: SyncSummary = {
       externalWarehouseId: binding.externalWarehouseId,
@@ -3306,6 +3430,7 @@ export async function runStockSyncForBinding(
       dryRun: alignmentDryRun,
       alignmentCorrections: counters.corrected,
       alignmentPreviews: counters.alignmentPreviews,
+      ...(alignDownBreaker?.tripped ? { alignDownBreaker: { tripped: true, candidateCount: alignDownBreaker.candidateCount, totalValue: alignDownBreaker.totalValue, reason: alignDownBreaker.reason } } : {}),
     }
 
     const completed = await completeJob(job.id, status, counters, summary, leaseToken)

@@ -337,6 +337,8 @@ export type SoRow = {
   lineCount: number
   cogsBase: number | null
   profitMarginPercent: number | null
+  /** True when the caller lacks inventory.prices (Warehouse, Read-only): COGS and margin (order and lines) are withheld (null) on the server. */
+  costsHidden: boolean
   /** Cached live WMS order status (sales-list chip); null when none/disabled. */
   wmsStatus: WmsOrderStatusView | null
   /** Outbound WMS dispatch-push state (sales-list chip); null when never pushed. */
@@ -822,6 +824,7 @@ function mapSoRow(so: {
     lineCount: so._count.lines,
     cogsBase,
     profitMarginPercent,
+    costsHidden: false,
   }
 }
 
@@ -921,8 +924,14 @@ async function attachShipmentOutstanding(row: SoRow): Promise<void> {
   row.shipmentOutstandingQty = (shortfall ?? []).reduce((sum, l) => sum + l.outstandingQty, 0)
 }
 
+/** COGS and margin are the landed supplier cost in disguise (line COGS / qty = unit cost): withheld from roles without inventory.prices. */
+function withholdSoRowCosts<T extends SoRow>(row: T): T {
+  return { ...row, cogsBase: null, profitMarginPercent: null, costsHidden: true }
+}
+
 export async function getSalesOrders(params: SoListParams = {}): Promise<SoListResult> {
-  await requireInternalUser()
+  const session = await requireInternalUser()
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const customFieldDefinitions = await loadActiveDefinitions(db, 'SALES_ORDER')
   const customFieldFilter = resolveCustomFieldListFilter(customFieldDefinitions, params.customFieldKey, params.customFieldValue)
   const filter: SoListFilter = {
@@ -963,7 +972,7 @@ export async function getSalesOrders(params: SoListParams = {}): Promise<SoListR
   // chip. Showing a chip attributed to a guessed connector is worse than showing none.
   const activeWmsConnector = enabledWmsConnectorId(pluginState)
   const rows = orders.map((order) => {
-    const row = mapSoRow(order)
+    const row = canSeeCosts ? mapSoRow(order) : withholdSoRowCosts(mapSoRow(order))
     // Only surface a cached chip from the currently-active WMS connector, so
     // disabling/switching the connector clears stale chips (matching the live
     // detail view, which returns null when no WMS connector is enabled).
@@ -1024,7 +1033,8 @@ function claimedReceivedForeign(so: {
 }
 
 export async function getSalesOrder(id: string): Promise<SoDetail | null> {
-  await requireInternalUser()
+  const session = await requireInternalUser()
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const so = await db.salesOrder.findUnique({
     where: { id },
     select: {
@@ -1159,7 +1169,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow)).eligible : false
 
   return {
-    ...detailRow,
+    ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     wooDutyTax: hasWooDutyTax ? wooDutyTax : null,
     settlement,
     noRefundClose,
@@ -1168,7 +1178,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
     discountTaxSplit: parseDiscountTaxSplit(so.discountTaxSplit),
     billingAddress: so.billingAddress,
     shippingAddress: so.shippingAddress,
-    lines: so.lines.map(mapLine),
+    lines: so.lines.map((l) => (canSeeCosts ? mapLine(l) : { ...mapLine(l), cogsBase: null })),
     refunds: so.refunds.map((r) => ({
       id: r.id,
       creditNoteNumber: r.creditNoteNumber,

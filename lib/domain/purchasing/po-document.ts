@@ -53,7 +53,7 @@ export type PoTotalsRow = { label: string; amount: string; strong?: boolean; mut
 const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100
 
 /** Page content width is 495pt (A4 less 50pt margins); the columns below add up to it. */
-export function poDocumentColumns(symbol: string, opts: { showSupplierSku: boolean; showPurchaseUnits: boolean; showLineEta?: boolean }): PoColumn[] {
+export function poDocumentColumns(symbol: string, opts: { showSupplierSku: boolean; showPurchaseUnits: boolean; showLineEta?: boolean; showCosts?: boolean }): PoColumn[] {
   const cols: PoColumn[] = [
     { label: '#', width: 22, align: 'right' },
     { label: 'SKU', width: 62 },
@@ -62,9 +62,11 @@ export function poDocumentColumns(symbol: string, opts: { showSupplierSku: boole
   cols.push({ label: 'Product', width: 0, wrap: true }) // width is filled below
   cols.push({ label: 'Barcode / EAN', width: 66 })
   cols.push({ label: 'Qty', width: opts.showPurchaseUnits ? 64 : 40, align: 'right' })
-  cols.push({ label: opts.showPurchaseUnits ? `Cost/unit (${symbol})` : `Unit cost (${symbol})`, width: 56, align: 'right' })
+  // showCosts defaults ON; the unpriced layout (Warehouse and Read-only) has no price columns at all.
+  const showCosts = opts.showCosts !== false
+  if (showCosts) cols.push({ label: opts.showPurchaseUnits ? `Cost/unit (${symbol})` : `Unit cost (${symbol})`, width: 56, align: 'right' })
   if (opts.showLineEta) cols.push({ label: 'Delivery', width: 56, align: 'right' })
-  cols.push({ label: `Total (${symbol})`, width: 56, align: 'right' })
+  if (showCosts) cols.push({ label: `Total (${symbol})`, width: 56, align: 'right' })
   const fixed = cols.reduce((s, c) => s + c.width, 0)
   const product = cols.find((c) => c.label === 'Product')!
   product.width = Math.max(60, 495 - fixed)
@@ -81,14 +83,15 @@ export function formatPoQty(line: Pick<PoDocumentLine, 'qty' | 'purchaseUnitQty'
 
 export function poDocumentRows(
   lines: readonly PoDocumentLine[],
-  opts: { showSupplierSku: boolean; showLineEta?: boolean; formatDate?: (d: Date) => string },
+  opts: { showSupplierSku: boolean; showLineEta?: boolean; showCosts?: boolean; formatDate?: (d: Date) => string },
 ): string[][] {
   return lines.map((l, i) => {
     const row = [String(i + 1), l.sku]
     if (opts.showSupplierSku) row.push(l.supplierSku ?? '—')
-    row.push(l.name, l.barcode ?? '—', formatPoQty(l), l.unitCost.toFixed(2))
+    row.push(l.name, l.barcode ?? '—', formatPoQty(l))
+    if (opts.showCosts !== false) row.push(l.unitCost.toFixed(2))
     if (opts.showLineEta) row.push(l.deliveryDate ? (opts.formatDate ?? isoDay)(l.deliveryDate) : '—')
-    row.push(l.total.toFixed(2))
+    if (opts.showCosts !== false) row.push(l.total.toFixed(2))
     return row
   })
 }
