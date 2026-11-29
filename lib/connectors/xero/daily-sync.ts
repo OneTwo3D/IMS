@@ -85,7 +85,7 @@ import {
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
-import { buildGrirReclassJournal, buildGrirReclassReferenceId, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
+import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
@@ -1600,6 +1600,20 @@ async function stageGrirReclassJournals(
     const grirAccount = settings.xero_grir_account?.trim() ?? ''
     if (!transitAccount || !grirAccount) {
       result.errors.push('GR/IR posting is switched on but the Stock in Transit account or the GR/IR account (setting xero_grir_account) is not mapped, so no GR/IR reclass journal was staged. Map both accounts, or switch GR/IR posting off.')
+      return
+    }
+    // Both codes must be live accounts of the cached chart (GR/IR a liability): a bad mapping posts nothing, never to a wrong account.
+    const chartRows = await db.accountingAccount.findMany({
+      where: { connector: 'xero', code: { not: null } },
+      select: { code: true, type: true, active: true },
+    })
+    const refusal = grirAccountMappingRefusal({
+      transitAccount,
+      grirAccount,
+      chart: chartRows.flatMap((row) => (row.code === null ? [] : [{ code: row.code, type: row.type, active: row.active }])),
+    })
+    if (refusal) {
+      result.errors.push(refusal)
       return
     }
     if (lockBlocksRun(context)) {

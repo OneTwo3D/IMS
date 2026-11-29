@@ -1,0 +1,3 @@
+### GR/IR posting refuses a bad account mapping (accounting)
+- With GR/IR accrual posting switched on, the daily batch now checks that the Stock in Transit and GR/IR accounts are active accounts of the stored Xero chart, that GR/IR is a liability and that it differs from Stock in Transit. Otherwise it stages nothing, consumes nothing and reports the reason, instead of sending a journal to a missing or wrong account. The switch itself stays off until the owner turns it on at go-live.
+- The go-live checklist and the Xero help now say: create and map the GR/IR liability account first, expect a debit balance (prepaid suppliers), and no opening balance on production.

@@ -362,12 +362,20 @@ test('the report: figures by supplier and order, billed-not-received for a prepa
 async function setSettings(values: Record<string, string>) {
   for (const [key, value] of Object.entries(values)) await s.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
 }
+async function seedChart(accounts: Array<{ id: string; code: string; name: string; type: string; active?: boolean }>) {
+  await s.db.accountingAccount.deleteMany({ where: { connector: 'xero' } })
+  for (const a of accounts) await s.db.accountingAccount.create({ data: { connector: 'xero', externalAccountId: a.id, code: a.code, name: a.name, type: a.type, active: a.active ?? true } })
+}
 const grirLogs = () => s.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' }, select: { id: true, status: true, referenceId: true, payload: true } })
 const unconsumed = () => s.db.grirSubledgerMovement.count({ where: { xeroBatchRef: null, sourceType: { not: 'BILL_PRICE_VARIANCE' } } })
 
 // [mutation: read the setting with the wrong default, or stage before checking it]
 test('with GR/IR posting OFF (the default) the daily batch posts nothing and stamps nothing, while the sub-ledger keeps accruing', async () => {
   await setSettings({ plugin_xero_enabled: 'true', xero_sync_enabled: 'true', xero_transit_account: '631', xero_grir_account: '632' })
+  await seedChart([
+    { id: 'acc-631', code: '631', name: 'Stock in Transit', type: 'CURRENT' },
+    { id: 'acc-632', code: '632', name: 'GR/IR', type: 'CURRLIAB' },
+  ])
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const po = await seedPo(10, 12)
   assert.equal((await receive(po, 10)).success, true)
@@ -464,6 +472,36 @@ test('with posting ON and the GR/IR account unmapped the run reports it and cons
   assert.equal(result.grirReclassJournals, 0)
   assert.ok(result.errors.some((e) => /GR\/IR account/.test(e)), result.errors.join('; '))
   assert.ok(await unconsumed() > 0, 'the rows wait for the mapping')
+})
+
+// [mutation: skip the chart check, or read the mapping from anything but the cached chart]
+test('with posting ON a GR/IR code that is not a live liability account of the cached chart posts nothing, says why, and consumes nothing; the right mapping posts', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const po = await seedPo(10, 3)
+  assert.equal((await receive(po, 10)).success, true)
+  const waiting = await unconsumed()
+  const logsBefore = (await grirLogs()).length
+  const cases: Array<{ code: string; chart: Parameters<typeof seedChart>[0]; message: RegExp }> = [
+    { code: '999', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB' }], message: /GR\/IR account "999".*not in the Xero chart/ },
+    { code: '632', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB', active: false }], message: /GR\/IR account "632".*not active/ },
+    { code: '632', chart: [{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'EXPENSE' }], message: /liability/ },
+    { code: '632', chart: [], message: /chart of accounts has not been synced/ },
+  ]
+  for (const c of cases) {
+    await setSettings({ xero_grir_account: c.code })
+    await seedChart(c.chart)
+    const result = await runDailyBatchSync()
+    assert.equal(result.grirReclassJournals, 0)
+    assert.ok(result.errors.some((e) => c.message.test(e)), result.errors.join('; '))
+    assert.equal(await unconsumed(), waiting, 'the movements wait')
+    assert.equal((await grirLogs()).length, logsBefore, 'no journal row of any status')
+  }
+  await setSettings({ xero_grir_account: '632' })
+  await seedChart([{ id: 'a1', code: '631', name: 'T', type: 'CURRENT' }, { id: 'a2', code: '632', name: 'G', type: 'CURRLIAB' }])
+  const ok = await runDailyBatchSync()
+  assert.equal(ok.errors.length, 0, ok.errors.join('; '))
+  assert.ok((ok.grirReclassJournals ?? 0) >= 1)
+  assert.equal(await unconsumed(), 0)
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
