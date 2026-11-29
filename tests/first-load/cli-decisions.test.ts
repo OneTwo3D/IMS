@@ -15,8 +15,12 @@ import { precondition } from './helpers.ts'
 const NATIVE = path.join(process.cwd(), 'tests', 'first-load', 'fixtures', 'qoblex-native')
 const lines = readFileSync(path.join(NATIVE, 'stock-on-hand.csv'), 'utf8').split('\r\n').filter((l) => l !== '')
 const TEMPLATE = lines.find((l) => l.includes('"SYN-1001"'))!
-const row = (sku: string, type: string, name: string) =>
-  TEMPLATE.replace('"Synthetic widget A","SYN-1001","","Active","Unknown","simple"', `"${name}","${sku}","","Active","Unknown","${type}"`)
+const TEMPLATE_CELLS = '"Synthetic widget A","SYN-1001","","Active","Unknown","simple"'
+assert.ok(TEMPLATE.includes(TEMPLATE_CELLS), 'the fixture row the helper rewrites is still there (else row() would silently return the template)')
+const row = (sku: string, type: string, name: string) => {
+  const made = TEMPLATE.replace(TEMPLATE_CELLS, `"${name}","${sku}","","Active","Unknown","${type}"`)
+  return made
+}
 
 // [mutation: cli.ts passes no decisions to ingestDataset, or drops the DECISION_FIRST sort so the decision files are read after the stock report]
 test('the CLI reads non-stock-skus and sku-name-overrides listed AFTER the stock report first, and applies them to the products and stock lots', async (t) => {
@@ -55,6 +59,7 @@ test('the CLI reads non-stock-skus and sku-name-overrides listed AFTER the stock
     // the control: the same stock report with no decision files is refused row by row (so the arm above is not vacuous)
     const without = await go(false)
     assert.deepEqual(without.seen!.datasets.products!.rejected.map((r) => r.code).sort(), ['BLANK_SKU', 'UNMAPPED_VALUE'])
+    assert.notEqual(without.code, 0, 'the control run is refused with a non-zero exit, not just rejected rows')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
