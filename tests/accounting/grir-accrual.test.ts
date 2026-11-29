@@ -23,7 +23,8 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidate
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
 // The daily batch imports the Xero books lock date at the start of a run; offline, and not what this file tests.
-mock.module('@/lib/connectors/xero/books-lock-date', { namedExports: { refreshXeroBooksLockDate: async () => ({ lockDate: null, refreshed: false }) } })
+let testLockDate: string | null = null
+mock.module('@/lib/connectors/xero/books-lock-date', { namedExports: { refreshXeroBooksLockDate: async () => ({ lockDate: testLockDate, refreshed: false }) } })
 
 let s: Scratch
 let productId: string
@@ -504,35 +505,58 @@ test('with posting ON a GR/IR code that is not a live liability account of the c
   assert.equal(await unconsumed(), 0)
 })
 
-// [mutation: ignore the cut-off floor, or leave the pre-cut-off rows unconsumed, or mark them but still post them]
-test('a movement whose own event day is before the Xero cut-off is never posted and never re-read, even when the lock date would move it past the cut-off; a later movement still posts', async () => {
+// [mutation: judge the cut-off per movement instead of per order, ignore the floor, leave the pre-cut-off rows unconsumed, mark them but still post them, or drop the floor from the marker]
+test('the Xero cut-off applies per ORDER: an order that began before it stays whole on Stock in Transit (even for a movement written later, even with a lock date after the floor); an order fully after it posts; a later cut-off than a recorded one is refused', async () => {
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('@/lib/security/producer-disposition-constants')
   const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
-  const old = await s.db.grirSubledgerMovement.findFirstOrThrow({ where: { xeroBatchRef: { not: null } }, select: { poId: true, poLineId: true, supplierId: true, sourceType: true } })
   const midnight = (ms: number) => new Date(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00Z`)
-  const oldDay = midnight(Date.now() - 5 * 86400_000)
-  const floor = new Date(Date.now() - 2 * 86400_000)
-  const mk = (key: string, day: Date, delta: string) => s.db.grirSubledgerMovement.create({ data: { poId: old.poId, poLineId: old.poLineId, supplierId: old.supplierId, sourceType: 'RECEIPT', idempotencyKey: key, sourceRef: key, qtyDelta: '1', baseDelta: delta, journalDate: day, occurredAt: day } as never, select: { id: true } })
-  const pre = await mk(`pre-cutoff-${Date.now()}`, oldDay, '40')
-  const post = await mk(`post-cutoff-${Date.now()}`, midnight(Date.now()), '15')
+  const stamp = Date.now()
+  const floor = new Date(Math.floor((Date.now() - 2 * 86400_000) / 1000) * 1000)
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const straddle = await seedPo(10, 5, prepaidSupplierId)
+  const fresh = await seedPo(10, 3)
+  const mk = (po: Po, key: string, day: Date, delta: string) => s.db.grirSubledgerMovement.create({
+    data: { poId: po.id, poLineId: po.lineId, supplierId: prepaidSupplierId, sourceType: 'RECEIPT', idempotencyKey: `${key}-${stamp}`, sourceRef: key, qtyDelta: '1', baseDelta: delta, journalDate: day, occurredAt: day } as never,
+    select: { id: true },
+  })
+  const ref = async (id: string) => (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id }, select: { xeroBatchRef: true } })).xeroBatchRef
+  const amounts = async (since: number) => (await grirLogs()).slice(since).map((l) => { const lines = (l.payload as { lines: Array<{ debit?: number; credit?: number }> }).lines; return Math.max(...lines.map((x) => x.debit ?? x.credit ?? 0)) })
+  // The prepaid bill (a debit) is dated before the floor; the goods arrive after it.
+  const billBefore = await mk(straddle, 'bill-before', midnight(Date.now() - 5 * 86400_000), '-50')
+  const freshAfter = await mk(fresh, 'fresh-after', midnight(Date.now()), '15')
   const logsBefore = (await grirLogs()).length
   const saved = { hold: process.env[PRODUCER_HOLD_ENFORCED_ENV], grant: process.env[OUTBOUND_GRANT_ENV.xero], cutoff: process.env[PRODUCER_CUTOFF_ENV.xero] }
   process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
   process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
-  process.env[PRODUCER_CUTOFF_ENV.xero] = floor.toISOString().replace(/\.\d{3}Z$/, 'Z')
+  process.env[PRODUCER_CUTOFF_ENV.xero] = iso(floor)
+  testLockDate = new Date(Date.now() - 86400_000).toISOString().slice(0, 10)
   try {
     const first = await runDailyBatchSync()
-    assert.deepEqual(first.grirPreCutoff, { count: 1, net: '40.00' }, 'the pre-cut-off movement is reported with its net')
-    const row = await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id: pre.id }, select: { xeroBatchRef: true } })
-    assert.equal(row.xeroBatchRef, 'PRE-CUTOFF')
-    const added = (await grirLogs()).slice(logsBefore)
-    assert.equal(JSON.stringify(added.map((l) => l.payload)).includes('"credit":40'), false, 'no journal carries the pre-cut-off value')
+    assert.deepEqual(first.grirPreCutoff, { count: 1, net: '-50.00', orders: 1 })
+    assert.equal(await ref(billBefore.id), `PRE-CUTOFF:${floor.toISOString()}`, 'terminally marked, with the floor it was marked under')
+    const freshRef = await ref(freshAfter.id)
+    assert.ok(freshRef !== null && freshRef.startsWith('GRIR-'), `the order that began after the cut-off posts, got ${freshRef}`)
+    assert.deepEqual(await amounts(logsBefore), [15])
+    assert.ok(await s.db.activityLog.count({ where: { action: 'grir_pre_cutoff_movements_marked', level: 'WARNING' } }) >= 1, 'a WARNING activity entry records it')
+    // The goods arrive AFTER the floor: the order still began before it, so no reclass journal is ever built for it.
+    const receiptAfter = await mk(straddle, 'receipt-after', midnight(Date.now()), '50')
     const second = await runDailyBatchSync()
-    assert.equal(second.grirPreCutoff, undefined, 'not re-read')
-    const postRef = (await s.db.grirSubledgerMovement.findUniqueOrThrow({ where: { id: post.id }, select: { xeroBatchRef: true } })).xeroBatchRef
-    assert.ok(postRef !== 'PRE-CUTOFF' && (postRef === null || postRef.startsWith('GRIR-')), `the later movement is handled by the normal path, got ${postRef}`)
+    assert.deepEqual(second.grirPreCutoff, { count: 1, net: '50.00', orders: 1 })
+    assert.equal(await ref(receiptAfter.id), `PRE-CUTOFF:${floor.toISOString()}`)
+    assert.deepEqual(await amounts(logsBefore), [15], 'still only the order that began after the cut-off')
+    const third = await runDailyBatchSync()
+    assert.equal(third.grirPreCutoff, undefined, 'not re-read')
+    // A LATER cut-off than the recorded one: refused, nothing marked, nothing staged.
+    const another = await mk(straddle, 'another-after', midnight(Date.now()), '7')
+    process.env[PRODUCER_CUTOFF_ENV.xero] = iso(new Date(Date.now() - 86400_000))
+    const refused = await runDailyBatchSync()
+    assert.ok(refused.errors.some((e) => /EARLIER cut-off/.test(e)), refused.errors.join('; '))
+    assert.equal(await ref(another.id), null, 'nothing was marked')
+    assert.deepEqual(await amounts(logsBefore), [15])
+    await s.db.grirSubledgerMovement.delete({ where: { id: another.id } })
   } finally {
+    testLockDate = null
     for (const [k, v] of [[PRODUCER_HOLD_ENFORCED_ENV, saved.hold], [OUTBOUND_GRANT_ENV.xero, saved.grant], [PRODUCER_CUTOFF_ENV.xero, saved.cutoff]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
   }
 })
