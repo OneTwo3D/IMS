@@ -1390,6 +1390,19 @@ Authentication note:
   fails if trusted proxy entries are missing on a proxied production deploy
 
 
+### Before deploying the warehouse despatch-record stamp
+
+Whole-order warehouse despatch records (`wms_despatch_applications`) now carry the warehouse order they came from (`external_order_id`, added nullable). Records written before the deploy are unstamped and do not count for the no-refund close until a later despatch poll re-records them, which needs a read-back of the warehouse order's lines (`wms_order_push_items`). To see which orders would keep refusing the close until someone checks with the warehouse, run this read-only count before deploying (and again after):
+
+```sql
+SELECT count(*) AS unstamped_without_read_back
+FROM wms_despatch_applications a
+WHERE a.external_order_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM wms_order_push_items i WHERE i.link_id = a.link_id);
+```
+
+A non-zero count is not an error; those links' orders cannot be closed without a refund until the warehouse order is checked (let it finish, or cancel or clear it there).
+
 ## Production Readiness Checklist
 
 Before declaring a deployment production-ready, work through this checklist. Each item maps to a real failure mode the system has hit before.

@@ -75,9 +75,9 @@ function reset(shipments: Row[]) {
   state.linkReadFails = false
   state.upsertFails = new Set()
 }
-async function apply(source: 'mintsoft' | 'woocommerce') {
+async function apply(source: 'mintsoft' | 'woocommerce', despatchExternalOrderId: string | null = 'wo-2') {
   const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
-  return applyExternalFulfillmentUpdate({ source, lookup: { orderId: 'so-1' }, targetShipmentStatus: 'SHIPPED' })
+  return applyExternalFulfillmentUpdate({ source, lookup: { orderId: 'so-1' }, targetShipmentStatus: 'SHIPPED', ...(source === 'mintsoft' ? { despatchExternalOrderId } : {}) })
 }
 const keysOf = () => state.upserts.map((u) => (u.where as { idempotencyKey: string }).idempotencyKey)
 
@@ -116,5 +116,17 @@ test('a record that cannot be written (link unreadable, or a write failing mid-b
     const warnings = state.activity.filter((a) => a.action === 'wms_despatch_record_failed')
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0]!.level, 'WARNING')
+  } finally { errors.mock.restore() }
+})
+
+test('a despatch of an EARLIER warehouse order (the link moved on while it was applied), or one that does not say, records nothing and logs a WARNING; the despatch still succeeds', async () => {
+  const errors = mock.method(console, 'error', () => undefined)
+  try {
+    for (const claimed of ['wo-1', null]) {
+      reset([{ id: 'shp-a', status: 'PACKED', warehouseId: 'wh-wms' }])
+      assert.deepEqual(await apply('mintsoft', claimed), { success: true })
+      assert.deepEqual(state.upserts, [], `nothing recorded for ${String(claimed)}`)
+      assert.equal(state.activity.filter((a) => a.action === 'wms_despatch_record_failed').length, 1)
+    }
   } finally { errors.mock.restore() }
 })

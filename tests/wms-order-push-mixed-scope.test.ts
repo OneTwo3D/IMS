@@ -358,12 +358,12 @@ test('o3d-jtfy7: a partially applied amendment records the SKU of each line it h
   const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}, ['B']) } }), 'mintsoft', port, { now: NOW })
   assert.equal(r.failed, 1)
   const failure = updates.find((u) => typeof u.data.lastError === 'string' && /items failed/.test(u.data.lastError))
-  assert.deepEqual(failure?.data.sentLineSkus, { l1: { own: 'A', sent: 'B', qty: 1 } })
+  assert.deepEqual(failure?.data.sentLineSkus, { l1: { own: 'A', sent: 'B' } })
 })
 
-test('o3d-jtfy7: the partial-amendment record keeps the entries already held, adds only absent lines whose SKU was added, and is null when nothing was added', () => {
+test('o3d-jtfy7: the partial-amendment record keeps the entries already held, adds only absent lines whose SKU was added (without a quantity: the fallback fails closed), and is null when nothing was added', () => {
   const order = remapCandidate({ lines: [{ id: 'l1', sku: 'A', productId: 'p1', qty: 1, taxForeign: 0, totalForeign: 10, description: 'W' }, { id: 'l2', sku: 'C', productId: 'p2', qty: 1, taxForeign: 0, totalForeign: 10, description: 'X' }], sentSkuByLine: { l2: { own: 'C', sent: 'C' } } })
-  assert.deepEqual(addedSkuRecord(order as never, undefined, [' B ']), { l1: { own: 'A', sent: 'B', qty: 1 }, l2: { own: 'C', sent: 'C' } })
+  assert.deepEqual(addedSkuRecord(order as never, undefined, [' B ']), { l1: { own: 'A', sent: 'B' }, l2: { own: 'C', sent: 'C' } })
   assert.equal(addedSkuRecord(order as never, undefined, []), null)
   assert.equal(addedSkuRecord(order as never, undefined, ['C']), null, 'a line the record already holds is not touched')
 })

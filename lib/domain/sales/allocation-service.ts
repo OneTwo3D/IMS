@@ -2950,7 +2950,7 @@ export const SENT_REFUND_SAFETY_MS = 60_000
 export async function wmsSentScopeDespatched(
   client: Prisma.TransactionClient | typeof db,
   link: {
-    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null; externalOrderId?: string | null
+    id: string; scopeMode: string | null; scopeVersion: number; sentLineSkus: unknown; pushedAt: Date | null; externalOrderId: string | null
     scopeLines: ReadonlyArray<{ scopeVersion: number; orderLineId: string; quantity: unknown }>
   },
   orderId: string,

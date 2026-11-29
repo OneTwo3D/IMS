@@ -153,3 +153,16 @@ test('a split order is dated by its LATEST part, and a part with no date gives n
   await reconcileOneOrder(deps(undated, { fetchOrderParts: async () => [part(1, [t('2026-07-30T10:00:00')]), part(2, [t(null)])], fetchPartItems: async () => [{ sku: 'A', qty: 1 }] }), candidate, split)
   assert.equal((undated[0].options as { despatchedAt?: Date } | undefined)?.despatchedAt, undefined, 'part 2 has no date: part 1\'s must not be inherited')
 })
+
+test('the sweep hands the apply the warehouse order its candidate was read with (single order and split order), so the despatch record is stamped with it', async () => {
+  const read = { ...candidate, externalOrderId: 'M-1' }
+  const single: Array<{ options: unknown }> = []
+  await reconcileOneOrder(deps(single), read, status({}))
+  assert.equal((single[0].options as { despatchExternalOrderId?: string }).despatchExternalOrderId, 'M-1')
+  const split: Array<{ options: unknown }> = []
+  await reconcileOneOrder(deps(split, { fetchOrderParts: async () => [part(1, [t('2026-07-30T10:00:00')]), part(2, [t('2026-07-31T23:50:00')])], fetchPartItems: async () => [{ sku: 'A', qty: 1 }] }), read, status({ isSplit: true, partCount: 2, isMerged: false }))
+  assert.equal((split[0].options as { despatchExternalOrderId?: string }).despatchExternalOrderId, 'M-1')
+  const legacy: Array<{ options: unknown }> = []
+  await reconcileOneOrder(deps(legacy), candidate, status({ tracking: [t(null)] }))
+  assert.equal((legacy[0].options as { despatchExternalOrderId?: string } | undefined)?.despatchExternalOrderId, undefined, 'a legacy link with no warehouse order id stamps nothing')
+})

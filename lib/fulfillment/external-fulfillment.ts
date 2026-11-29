@@ -65,6 +65,12 @@ export type ExternalFulfillmentUpdate = {
    * The caller sends it only while `wms_despatch_quantity_check_enabled` is on. See lib/fulfillment/despatch-quantity-check.ts.
    */
   despatchedQuantities?: ReadonlyArray<DespatchQuantity>
+  /**
+   * WMS source only: the warehouse order (the link's `externalOrderId` as the caller read it) whose despatch this is. The despatch record against the push link
+   * is stamped with THIS id, and nothing is recorded when the link has since moved to another warehouse order (a re-push while the despatch was applied) or when
+   * the caller did not say (fail closed: the close keeps refusing until a poll that knows writes it).
+   */
+  despatchExternalOrderId?: string | null
 }
 
 /**
@@ -1345,7 +1351,7 @@ export async function applyExternalFulfillmentUpdate(
   // been despatched" can later be proven from the warehouse's own despatches and not from any shipment that happens to sit in the same IMS warehouse. Additive and
   // best effort: a failed write never fails the despatch (the close of an order then simply keeps refusing), and a re-poll repairs a record that is missing.
   if (update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source)) {
-    await recordWholeOrderDespatchApplications(db, order.id, [...shippedInBatch])
+    await recordWholeOrderDespatchApplications(db, order.id, [...shippedInBatch], update.despatchExternalOrderId ?? null)
   }
 
   // The whole batch is applied: only now is "the order still owes more" a fact (an order that reached SHIPPED in the batch gets the dispatched e-mail, not a partial one).
@@ -1461,9 +1467,9 @@ export async function applyExternalFulfillmentUpdate(
 /**
  * Record, against the order's whole-order push link, the shipments a warehouse despatch accounts for: the ones this call drove to SHIPPED (`drivenShipmentIds`)
  * and the ones already SHIPPED in the warehouse's own IMS warehouse since THIS warehouse order was created (a re-poll, or a crash after the shipment committed
- * but before its record was written, must repair a missing record). Every record carries the link's current warehouse order (`externalOrderId`): a re-push,
+ * but before its record was written, must repair a missing record). Every record carries the warehouse order whose despatch is being applied (`despatchExternalOrderId`, which must still be the link's current one): a re-push,
  * replay or adoption gives the link a new warehouse order, and the earlier one's records never count for it (see wmsSentScopeDespatched). The repair is bounded
- * by when the current warehouse order's lines were read back (WmsOrderPushItem), not by when the link was claimed: a shipment from before the warehouse order
+ * by the last applied read-back of the current warehouse order's lines (WmsOrderPushItem, recreated on every applied amendment), not by when the link was claimed: a shipment from before the warehouse order
  * existed (hand-shipped, or the earlier warehouse order's), one in another warehouse, or one without a shipped time is not recorded; with no warehouse to scope
  * by, or no read-back of the order's lines, nothing is repaired (only the driven shipments are recorded). One idempotent upsert per shipment, each in its own
  * try/catch so one failure never skips the rest or fails the despatch (a concurrent writer's unique violation is the outcome wanted); a failure writes ONE
@@ -1473,6 +1479,7 @@ export async function recordWholeOrderDespatchApplications(
   client: Pick<typeof db, 'wmsOrderPushLink' | 'shipment' | 'salesOrder' | 'wmsDespatchApplication' | 'wmsOrderPushItem'>,
   orderId: string,
   drivenShipmentIds: readonly string[],
+  despatchExternalOrderId: string | null,
 ): Promise<void> {
   let link: { id: string; scopeVersion: number; externalOrderId: string }
   let already: string[] = []
@@ -1482,7 +1489,13 @@ export async function recordWholeOrderDespatchApplications(
     const row = await client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { id: true, scopeVersion: true, scopeMode: true, externalOrderId: true, pushWarehouseId: true } })
     // No warehouse order on the link = no episode to record against.
     if (!row || row.scopeMode === 'MIXED' || !row.externalOrderId) return
-    link = { id: row.id, scopeVersion: row.scopeVersion, externalOrderId: row.externalOrderId }
+    // The despatch being applied belongs to the warehouse order the caller read. If the link has moved on (re-push, replay, adoption) or the caller cannot say,
+    // its shipments are NOT evidence for the link's current warehouse order: record nothing, and say so.
+    if (!despatchExternalOrderId || despatchExternalOrderId !== row.externalOrderId) {
+      await warnDespatchRecordFailed(orderId, 1, new Error(despatchExternalOrderId ? 'the push link moved to another warehouse order while the despatch was applied' : 'the despatch did not say which warehouse order it came from'))
+      return
+    }
+    link = { id: row.id, scopeVersion: row.scopeVersion, externalOrderId: despatchExternalOrderId }
     try {
       const orderRow = await client.salesOrder.findUnique({ where: { id: orderId }, select: { shipFromWarehouseId: true } })
       const warehouseId = row.pushWarehouseId ?? orderRow?.shipFromWarehouseId ?? null
@@ -1512,7 +1525,7 @@ export async function recordWholeOrderDespatchApplications(
       await client.wmsDespatchApplication.upsert({
         where: { idempotencyKey },
         create: { linkId: link.id, scopeVersion: link.scopeVersion, idempotencyKey, shipmentIds: [shipmentId], externalOrderId: link.externalOrderId },
-        // A re-record under the link's current warehouse order re-stamps the row (a pre-column row, or one the earlier warehouse order wrote for a shipment this one now accounts for).
+        // A re-record re-stamps the row (a pre-column row, or one the earlier warehouse order wrote for a shipment this despatch now accounts for); a pre-column row with no read-back items to bound the repair is never re-recorded.
         update: { externalOrderId: link.externalOrderId },
       })
     } catch (recordError) {

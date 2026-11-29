@@ -114,7 +114,7 @@ test('the writer stamps the current warehouse order, re-stamps an older row, and
   await items(d, s, 'wo-2', at(10)) // wo-2's lines were read back at +10h
   const driven = await shipment(d, s, 3, at(12))
   const repaired = await shipment(d, s, 0.0001, at(11)) // already SHIPPED within wo-2's life, record missing
-  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven])
+  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven], 'wo-2')
   const rows = await keys(d, s)
   assert.deepEqual(rows.map((r) => r.idempotencyKey.split(':shipment:')[1]).sort(), [driven, earlier, repaired].sort())
   assert.equal(rows.find((r) => r.idempotencyKey.endsWith(driven))?.externalOrderId, 'wo-2')
@@ -122,7 +122,7 @@ test('the writer stamps the current warehouse order, re-stamps an older row, and
   assert.equal(rows.find((r) => r.idempotencyKey.endsWith(earlier))?.externalOrderId, 'wo-1', 'a shipment from before the warehouse order is not re-claimed')
   assert.equal(await read(d, s), false, 'wo-2 shipped 3.0001 of 5')
   // Replaying the same despatch is a no-op.
-  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven])
+  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven], 'wo-2')
   assert.equal((await keys(d, s)).length, 3)
 })
 
@@ -134,7 +134,7 @@ test('with no warehouse to scope by, nothing is repaired: only the driven shipme
   await items(d, s, 'wo-1', at(0))
   const stranger = await shipment(d, s, 5, new Date()) // shipped after the link row existed, so only the missing warehouse scope stops the old repair from claiming it
   const driven = await shipment(d, s, 0.5, at(4))
-  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven])
+  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven], 'wo-1')
   assert.deepEqual((await keys(d, s)).map((r) => r.idempotencyKey.split(':shipment:')[1]), [driven])
   assert.notEqual(stranger, driven)
 })
@@ -158,5 +158,16 @@ test('the quantity the warehouse was SENT is read from the link record: a refuse
   assert.equal(await read(d, s), true)
   // A record WITHOUT a quantity falls back to ordered minus refunds seen by the push, and fails closed (the refund is deleted, so 5 are owed).
   await d.db.wmsOrderPushLink.update({ where: { id: s.linkId }, data: { sentLineSkus: { [s.lineId]: { own: `P-${tag}`, sent: `P-${tag}` } } } })
+  assert.equal(await read(d, s), false)
+})
+
+test('a despatch of the EARLIER warehouse order applied after the link moved to a new one records nothing against the link', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `ep${randomUUID().slice(0, 8)}`, { externalOrderId: 'wo-2' })
+  t.after(() => cleanup(d, s))
+  await items(d, s, 'wo-2', at(0))
+  const driven = await shipment(d, s, 5, at(3))
+  await d.ext.recordWholeOrderDespatchApplications(d.db, s.orderId, [driven], 'wo-1')
+  assert.deepEqual(await keys(d, s), [])
   assert.equal(await read(d, s), false)
 })

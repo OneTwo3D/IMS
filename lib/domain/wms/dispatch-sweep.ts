@@ -494,6 +494,8 @@ export type WmsDispatchSweepDeps = {
        * say (or the order is a merged survivor): nothing is compared. Dropped by the real dependency while `wms_despatch_quantity_check_enabled` is off.
        */
       despatchedQuantities?: Array<{ sku: string; qty: number }>
+      /** The warehouse order (link `externalOrderId`) the candidate was read with: the despatch record is stamped with it and written only while the link still holds it. */
+      despatchExternalOrderId?: string
     },
   ): Promise<{ success: boolean; error?: string; refusal?: string; quantityMismatches?: Array<{ sku: string; wmsQty: number; imsQty: number }>; despatchedQuantities?: Array<{ sku: string; qty: number }> }>
   /**
@@ -1322,6 +1324,7 @@ async function reconcileSplitOrder(
     ...(storefrontAlreadyCompleted ? { storefrontAlreadyCompleted: true, ...(fence ? { fence } : {}) } : {}),
     ...(despatchedAt ? { despatchedAt } : {}),
     ...(despatchedQuantities ? { despatchedQuantities } : {}),
+    ...(candidate.externalOrderId ? { despatchExternalOrderId: candidate.externalOrderId } : {}),
   }
   const result = await deps.applyDispatch(candidate.orderId, aggregated, Object.keys(applyOptions).length > 0 ? applyOptions : undefined)
   if (!result.success) return applyFailureOutcome(result, 'Dispatch apply failed after all parts despatched', partsReadStamp(parts))
@@ -1689,6 +1692,7 @@ export async function reconcileOneOrder(
     ...(decision.storefrontAlreadyCompleted ? { storefrontAlreadyCompleted: true, ...(decision.fence ? { fence: decision.fence } : {}) } : {}),
     ...(despatchedAt ? { despatchedAt } : {}),
     ...(despatchedQuantities ? { despatchedQuantities } : {}),
+    ...(candidate.externalOrderId ? { despatchExternalOrderId: candidate.externalOrderId } : {}),
   }
   const result = await deps.applyDispatch(candidate.orderId, toFulfillmentTracking(status.tracking), Object.keys(applyOptions).length > 0 ? applyOptions : undefined)
   if (!result.success) return applyFailureOutcome(result, 'Dispatch apply failed', orderReadStamp(status))
@@ -3348,6 +3352,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
         ...(options?.storefrontAlreadyCompleted === true ? { storefrontAlreadyCompleted: true, ...(options.fence ? { shipFence: options.fence } : {}) } : {}),
         ...(datedByWarehouse && options?.despatchedAt ? { despatchedAt: options.despatchedAt } : {}),
         ...(quantityChecked && options?.despatchedQuantities ? { despatchedQuantities: options.despatchedQuantities } : {}),
+        ...(options?.despatchExternalOrderId ? { despatchExternalOrderId: options.despatchExternalOrderId } : {}),
       })
       if (result.success && !('noop' in result && result.noop)) {
         await recordWmsMutationEvent({

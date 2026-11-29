@@ -36,7 +36,7 @@ function writerClient(opts: { link?: Row | null; shipments?: Row[]; failOn?: str
 test('writer: one upsert per shipment, keyed link:shipment:id, at the link scope version', async () => {
   const { recordWholeOrderDespatchApplications } = await import('@/lib/fulfillment/external-fulfillment')
   const { client, upserts } = writerClient({})
-  await recordWholeOrderDespatchApplications(client, 'so-1', ['s1', 's2'])
+  await recordWholeOrderDespatchApplications(client, 'so-1', ['s1', 's2'], 'wo-2')
   assert.equal(upserts.length, 2)
   assert.deepEqual(upserts.map((u) => (u.where as Row).idempotencyKey), ['link-1:shipment:s1', 'link-1:shipment:s2'])
   assert.deepEqual(upserts[0].create, { linkId: 'link-1', scopeVersion: 3, idempotencyKey: 'link-1:shipment:s1', shipmentIds: ['s1'], externalOrderId: 'wo-2' })
@@ -46,7 +46,7 @@ test('writer: one upsert per shipment, keyed link:shipment:id, at the link scope
 test('writer: an already-SHIPPED shipment is recorded too (re-poll repairs a missing record), scoped to the warehouse and to after the current warehouse order existed', async () => {
   const { recordWholeOrderDespatchApplications } = await import('@/lib/fulfillment/external-fulfillment')
   const { client, upserts, queries } = writerClient({ shipments: [{ id: 's-old' }] })
-  await recordWholeOrderDespatchApplications(client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(client, 'so-1', ['s1'], 'wo-2')
   assert.deepEqual(upserts.map((u) => (u.where as Row).idempotencyKey), ['link-1:shipment:s1', 'link-1:shipment:s-old'])
   const where = queries[0].where as Row
   assert.equal(where.status, 'SHIPPED')
@@ -60,7 +60,7 @@ test('writer: one failing upsert does not skip the rest', async () => {
   const errors = mock.method(console, 'error', () => undefined)
   try {
     const { client, upserts } = writerClient({ failOn: ['link-1:shipment:s1'] })
-    await recordWholeOrderDespatchApplications(client, 'so-1', ['s1', 's2', 's3'])
+    await recordWholeOrderDespatchApplications(client, 'so-1', ['s1', 's2', 's3'], 'wo-2')
     assert.deepEqual(upserts.map((u) => (u.where as Row).idempotencyKey), ['link-1:shipment:s2', 'link-1:shipment:s3'])
   } finally { errors.mock.restore() }
 })
@@ -68,10 +68,10 @@ test('writer: one failing upsert does not skip the rest', async () => {
 test('writer: nothing is written for a split (MIXED) link or an order with no link', async () => {
   const { recordWholeOrderDespatchApplications } = await import('@/lib/fulfillment/external-fulfillment')
   const mixed = writerClient({ link: { ...LINK, scopeVersion: 1, scopeMode: 'MIXED' }, shipments: [{ id: 'x' }] })
-  await recordWholeOrderDespatchApplications(mixed.client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(mixed.client, 'so-1', ['s1'], 'wo-2')
   assert.equal(mixed.upserts.length, 0)
   const none = writerClient({ link: null })
-  await recordWholeOrderDespatchApplications(none.client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(none.client, 'so-1', ['s1'], 'wo-2')
   assert.equal(none.upserts.length, 0)
 })
 
@@ -135,11 +135,11 @@ test('writer: a unique violation is a success; any other failed write logs ONE w
   try {
     activity.length = 0
     const dup = writerClient({ failOn: ['link-1:shipment:s1'], failCode: 'P2002' })
-    await recordWholeOrderDespatchApplications(dup.client, 'so-1', ['s1', 's2'])
+    await recordWholeOrderDespatchApplications(dup.client, 'so-1', ['s1', 's2'], 'wo-2')
     assert.equal(errors.mock.callCount(), 0, 'P2002 is the outcome wanted, not an error')
     assert.equal(activity.length, 0)
     const bad = writerClient({ failOn: ['link-1:shipment:s1', 'link-1:shipment:s2'] })
-    await recordWholeOrderDespatchApplications(bad.client, 'so-1', ['s1', 's2', 's3'])
+    await recordWholeOrderDespatchApplications(bad.client, 'so-1', ['s1', 's2', 's3'], 'wo-2')
     assert.equal(activity.length, 1)
     assert.equal(activity[0].level, 'WARNING')
     assert.equal(activity[0].entityId, 'so-1')
@@ -147,17 +147,31 @@ test('writer: a unique violation is a success; any other failed write logs ONE w
   } finally { errors.mock.restore() }
 })
 
+test('writer: a despatch of another warehouse order than the link holds records nothing (one WARNING); the despatch id is what is stamped', async () => {
+  const { recordWholeOrderDespatchApplications } = await import('@/lib/fulfillment/external-fulfillment')
+  activity.length = 0
+  const moved = writerClient({})
+  await recordWholeOrderDespatchApplications(moved.client, 'so-1', ['s1'], 'wo-1')
+  assert.equal(moved.upserts.length, 0)
+  assert.equal(moved.queries.length, 0)
+  assert.equal(activity.length, 1)
+  assert.equal(activity[0].level, 'WARNING')
+  const unknown = writerClient({})
+  await recordWholeOrderDespatchApplications(unknown.client, 'so-1', ['s1'], null)
+  assert.equal(unknown.upserts.length, 0)
+})
+
 test('writer: a link with no warehouse order, no warehouse, or no read-back of the order lines repairs nothing (only driven shipments are recorded)', async () => {
   const { recordWholeOrderDespatchApplications } = await import('@/lib/fulfillment/external-fulfillment')
   const noOrder = writerClient({ link: { ...LINK, externalOrderId: null }, shipments: [{ id: 'x' }] })
-  await recordWholeOrderDespatchApplications(noOrder.client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(noOrder.client, 'so-1', ['s1'], 'wo-2')
   assert.equal(noOrder.upserts.length, 0)
   const noWarehouse = writerClient({ link: { ...LINK, pushWarehouseId: null }, shipFrom: null, shipments: [{ id: 'x' }] })
-  await recordWholeOrderDespatchApplications(noWarehouse.client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(noWarehouse.client, 'so-1', ['s1'], 'wo-2')
   assert.deepEqual(noWarehouse.upserts.map((u) => (u.where as Row).idempotencyKey), ['link-1:shipment:s1'])
   assert.equal(noWarehouse.queries.length, 0, 'no unscoped shipment query')
   const noItems = writerClient({ episodeStart: null, shipments: [{ id: 'x' }] })
-  await recordWholeOrderDespatchApplications(noItems.client, 'so-1', ['s1'])
+  await recordWholeOrderDespatchApplications(noItems.client, 'so-1', ['s1'], 'wo-2')
   assert.deepEqual(noItems.upserts.map((u) => (u.where as Row).idempotencyKey), ['link-1:shipment:s1'])
   assert.equal(noItems.queries.length, 0)
 })

@@ -869,7 +869,8 @@ export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefine
     const held = out[lineId]
     if (held && normaliseSkuForHold(held.own) === normaliseSkuForHold(entry.own)) continue
     if (!added.has(normaliseSkuForHold(entry.sent))) continue
-    out[lineId] = entry
+    // The quantity is NOT carried over from the plan: a partly applied amendment never proved what the warehouse holds, so the line has no recorded quantity and the close falls back (fail closed).
+    out[lineId] = { own: entry.own, sent: entry.sent }
     changed = true
   }
   return changed ? out : null
