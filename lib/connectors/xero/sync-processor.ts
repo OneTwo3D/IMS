@@ -2987,6 +2987,8 @@ function unsentPostEvidence(
                   ? 'xero_sync_awaiting_sibling_before_post'
                   : notPosted.reason === 'awaiting-budget'
                     ? 'xero_sync_awaiting_budget_before_post'
+                    : notPosted.reason === 'awaiting-switch'
+                    ? AWAITING_SWITCH_EVIDENCE_ACTION
                     : notPosted.reason === 'refund-delete-deferred'
                       ? REFUND_DELETE_DEFERRED_ACTION
                       : notPosted.reason === 'awaiting-document-delete'
@@ -3654,7 +3656,7 @@ async function reportUnsentHandBackAcknowledgementLost(
 export function isSettlementWait(reason: NonNullable<EntryResult['notPosted']>['reason']): boolean {
   // #1132: the refund delete's not-sent void and a credit-note allocation held behind a document delete are waits of the same shape (handed back
   // through the same fenced hand-back, at their own delay, no retry spent).
-  return reason === 'awaiting-receipt' || reason === 'awaiting-sibling' || reason === 'awaiting-budget' || reason === 'refund-delete-deferred' || reason === 'awaiting-document-delete'
+  return reason === 'awaiting-receipt' || reason === 'awaiting-sibling' || reason === 'awaiting-budget' || reason === 'awaiting-switch' || reason === 'refund-delete-deferred' || reason === 'awaiting-document-delete'
 }
 
 /**
@@ -5444,6 +5446,8 @@ type EntryResult = {
      * a retry, exactly like `producer-held` (see handsBackUnsentWithoutAttempt).
      */
     reason: 'claim-lost' | 'lease-expired' | 'dispatch-unrecorded' | 'transport-refused' | 'producer-held' | 'producer-shadowed' | 'before-cutoff' | 'awaiting-receipt' | 'awaiting-sibling' | 'awaiting-budget'
+      /** The credit-note duplicate-check switch could not be read (never read in this process): the create waits, no Xero read, no retry spent. */
+      | 'awaiting-switch'
       /** #1132 R2-MED-2: a refund delete's void attempt that sent nothing (no time under the locks, a lock wait, the transport's refusal, Xero's 429). */
       | 'refund-delete-deferred'
       /** #1132 MED-4: a credit-note allocation against an invoice whose delete is pending: nothing is sent while the delete runs. */
@@ -5506,6 +5510,7 @@ export function unsentHandBackDelayMs(reason: NonNullable<EntryResult['notPosted
   if (reason === 'awaiting-receipt') return AWAITING_RECEIPT_RETRY_DELAY_MS
   if (reason === 'awaiting-sibling') return AWAITING_SIBLING_RETRY_DELAY_MS
   if (reason === 'awaiting-budget') return AWAITING_BUDGET_RETRY_DELAY_MS
+  if (reason === 'awaiting-switch') return AWAITING_SWITCH_RETRY_DELAY_MS
   return 0
 }
 
@@ -6499,6 +6504,22 @@ async function processEntry(
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 export const SETTLEMENT_XERO_CALL_BUDGET_PER_DAY = 200
 export const AWAITING_BUDGET_RETRY_DELAY_MS = 30 * 60_000
+/** How long a credit note waits before the duplicate-check switch is read again when it could not be read. */
+export const AWAITING_SWITCH_RETRY_DELAY_MS = 30 * 60_000
+/** After this long of continuous unknown-switch waiting the row is failed for a person. */
+export const AWAITING_SWITCH_MAX_MS = 3 * 86_400_000
+export const AWAITING_SWITCH_EVIDENCE_ACTION = 'xero_sync_awaiting_switch_before_post'
+
+/**
+ * The unknown-switch wait's daily evidence and its 3-day cap. `evidence` is the createdAt of the row's earlier awaiting-switch evidence rows (one a day, newest
+ * window only). Pure. Fail: at least 3 earlier rows (a daily row, so the wait is continuous, not one-off) and the oldest older than AWAITING_SWITCH_MAX_MS.
+ */
+export function unknownSwitchWaitVerdict(evidence: readonly Date[], now: number): { fail: boolean; recordEvidence: boolean } {
+  const oldest = evidence.length === 0 ? null : Math.min(...evidence.map((d) => d.getTime()))
+  const recent = evidence.filter((d) => now - d.getTime() < 24 * 3_600_000).length
+  return { fail: evidence.length >= 3 && oldest !== null && now - oldest > AWAITING_SWITCH_MAX_MS, recordEvidence: recent === 0 }
+}
+
 /** #1132 MED-4: how long a credit-note allocation waits for a pending delete of its invoice to finish. */
 export const AWAITING_DOCUMENT_DELETE_RETRY_DELAY_MS = 15 * 60_000
 /** o3d-2gv2g LOW-5: how long, from its first wait, a credit-note allocation waits for that delete before it fails instead. */
@@ -6558,28 +6579,49 @@ const DUPLICATE_HOLD_REMEDY = 'Decide in Xero, with the accountant, which credit
  * o3d-pnc8p note 1: the duplicate check before a sales credit note is CREATED (see duplicateVerdict). Null when the switch is off, the row is not a refund's, or
  * Xero holds nothing for this refund; otherwise the refusal (nothing is sent).
  */
-async function salesCreditNoteDuplicateRefusal(entryId: string, referenceType: string, referenceId: string, payload: SyncPayload): Promise<EntryResult | null> {
+/** Test seam: every collaborator of the create-path duplicate check, defaulting to the real one. */
+export type DuplicateRefusalDeps = {
+  readSwitch?: () => Promise<boolean | null>
+  awaitingSwitchEvidence?: (entryId: string, since: Date) => Promise<Date[]>
+  readRefund?: (refundId: string) => Promise<{ orderId: string; statedGrossForeign: { toString(): string } | null; order: { currency: string } } | null>
+  readKeys?: typeof readOrderCreditNoteKeys
+  readFromXero?: typeof readOrderCreditNotesFromXero
+  budgetEvidenceCount?: (entryId: string) => Promise<number>
+  readRow?: (entryId: string) => Promise<{ attemptRevision: number; retryCount: number } | null>
+  recordHold?: typeof recordDuplicateHold
+  now?: () => number
+}
+
+export async function salesCreditNoteDuplicateRefusal(entryId: string, referenceType: string, referenceId: string, payload: SyncPayload, deps: DuplicateRefusalDeps = {}): Promise<EntryResult | null> {
   if (referenceType !== 'SalesOrderRefund') return null
-  const checkOn = await isCreditNoteDuplicateCheckEnabled(db)
+  const now = (deps.now ?? Date.now)()
+  // A missing switch definition is a PROGRAMMING error (isCreditNoteDuplicateCheckEnabled throws): it is not "unknown", and must not wait for ever.
+  const checkOn = await (deps.readSwitch ?? (() => isCreditNoteDuplicateCheckEnabled(db)))()
   if (checkOn === false) return null
   if (checkOn === null) {
-    // The switch cannot be read and was never read in this process: neither "off" (a create could go out unchecked) nor "on" (live Xero reads the installation may not have enabled). Held, retried later, no retry spent.
-    const message = 'Not sent yet: IMS could not read whether the credit-note duplicate check is switched on, so it holds this credit note back rather than guess; it tries again in 30 minutes.'
-    return { success: false, error: message, notPosted: { reason: 'awaiting-budget', operation: 'credit-note', message, retryDelayMs: AWAITING_BUDGET_RETRY_DELAY_MS, recordEvidence: false } }
+    // The switch cannot be read and was never read in this process: neither "off" (a create could go out unchecked) nor "on" (live Xero reads the installation may not have enabled). Held, retried later, no retry spent,
+    // no Xero read. Evidence once a day; after 3 days of continuous waiting the row is failed for a person.
+    const evidence = await (deps.awaitingSwitchEvidence ?? ((id, since) => db.activityLog.findMany({ where: { entityType: 'SYSTEM', entityId: id, action: AWAITING_SWITCH_EVIDENCE_ACTION, createdAt: { gte: since } }, select: { createdAt: true } }).then((rows) => rows.map((r) => r.createdAt))))(entryId, new Date(now - AWAITING_SWITCH_MAX_MS - 86_400_000))
+    const verdict = unknownSwitchWaitVerdict(evidence, now)
+    if (verdict.fail) {
+      return { success: false, error: withLedgerCheck('Not sent: IMS has not been able to read whether the credit-note duplicate check is switched on for 3 days, so it stopped waiting and failed this credit note for a person. Check that the database settings can be read (Settings, and the application logs), then retry this row.') }
+    }
+    const message = 'Not sent yet: IMS could not read whether the credit-note duplicate check is switched on, so it holds this credit note back rather than guess; it tries again in 30 minutes, and fails it for a person after 3 days.'
+    return { success: false, error: message, notPosted: { reason: 'awaiting-switch', operation: 'credit-note', message, retryDelayMs: AWAITING_SWITCH_RETRY_DELAY_MS, recordEvidence: verdict.recordEvidence } }
   }
   // soft-delete exception: the credit note of a refund is built by id.
-  const refund = await db.salesOrderRefund.findUnique({ where: { id: referenceId }, select: { orderId: true, statedGrossForeign: true, order: { select: { currency: true } } } })
+  const refund = await (deps.readRefund ?? ((id) => db.salesOrderRefund.findUnique({ where: { id }, select: { orderId: true, statedGrossForeign: true, order: { select: { currency: true } } } })))(referenceId)
   if (!refund) return { success: false, error: 'Not sent: the refund this credit note is for could not be read, so IMS could not check Xero for a credit note already raised for it.' }
-  const keys = await readOrderCreditNoteKeys(db, refund.orderId)
-  const read = await readOrderCreditNotesFromXero(keys.keys, refund.order.currency, { spend: () => spendSettlementXeroCalls(1) })
+  const keys = await (deps.readKeys ?? readOrderCreditNoteKeys)(db, refund.orderId)
+  const read = await (deps.readFromXero ?? readOrderCreditNotesFromXero)(keys.keys, refund.order.currency, { spend: () => spendSettlementXeroCalls(1) })
   if (!read.ok) {
     const message = `Not sent yet: ${read.error}. IMS reads Xero for the order's credit notes before it creates one, so that a credit note raised by Xeroom or by hand is never duplicated; it tries again later.`
     if (!read.budget) return { success: false, error: message }
     // #1127 R2 L3: the evidence of a budget wait is written once a day per row, not every half hour.
-    const recent = await db.activityLog.count({ where: { entityType: 'SYSTEM', entityId: entryId, action: 'xero_sync_awaiting_budget_before_post', createdAt: { gte: new Date(Date.now() - 24 * 3_600_000) } } })
+    const recent = await (deps.budgetEvidenceCount ?? ((id) => db.activityLog.count({ where: { entityType: 'SYSTEM', entityId: id, action: 'xero_sync_awaiting_budget_before_post', createdAt: { gte: new Date(now - 24 * 3_600_000) } } })))(entryId)
     return { success: false, error: message, notPosted: { reason: 'awaiting-budget', operation: 'credit-note', message, retryDelayMs: AWAITING_BUDGET_RETRY_DELAY_MS, recordEvidence: recent === 0 } }
   }
-  const row = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { attemptRevision: true, retryCount: true } })
+  const row = await (deps.readRow ?? ((id) => db.accountingSyncLog.findUnique({ where: { id }, select: { attemptRevision: true, retryCount: true } })))(entryId)
   const gross = refund.statedGrossForeign == null ? null : Number(refund.statedGrossForeign.toString())
   const ctx = duplicateContextFor({
     refundId: referenceId, keys, totalCents: creditNotePayloadGrossCents(payload, gross), creditNoteNumber: typeof payload.creditNoteNumber === 'string' ? payload.creditNoteNumber : null,
@@ -6588,7 +6630,7 @@ async function salesCreditNoteDuplicateRefusal(entryId: string, referenceType: s
   ctx.self.earlierClaim = (row?.attemptRevision ?? 0) > 1 || (row?.retryCount ?? 0) > 0
   ctx.self.reference = typeof payload.reference === 'string' ? payload.reference : null
   const found = creditNoteCreateDuplicates(read.creditNotes, ctx)
-  await recordDuplicateHold(referenceId, entryId, found)
+  await (deps.recordHold ?? recordDuplicateHold)(referenceId, entryId, found)
   if (found.length === 0) return null
   return {
     success: false,

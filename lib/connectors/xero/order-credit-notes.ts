@@ -356,7 +356,8 @@ export function resetCreditNoteDuplicateCheckCache(): void { lastGoodDuplicateCh
  */
 export async function isCreditNoteDuplicateCheckEnabled(client: { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }): Promise<boolean | null> {
   const def = findSwitch(CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY)
-  if (!def) return null
+  // A missing definition is a programming error (the key was renamed or removed), not an unknown reading: fail loudly rather than wait for ever.
+  if (!def) throw new Error(`System switch ${CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY} has no definition in the system-switches registry`)
   try {
     const row = await client.setting.findUnique({ where: { key: def.key }, select: { value: true } })
     lastGoodDuplicateCheck = effectiveValue(def, row?.value) === 'true'
