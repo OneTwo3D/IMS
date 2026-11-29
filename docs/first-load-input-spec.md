@@ -310,7 +310,7 @@ Owner decision list: SKUs that are intangible or otherwise non-stock (inventory 
 
 ### Dataset: sku-name-overrides
 
-Owner decision list: the SKU of a source row whose SKU cell is blank, found by the **exact product name** (trimmed; the map names the header in `nameColumn`). Only a blank SKU cell is ever filled; a row that already has a SKU is not touched. Without an override, a row with a blank SKU is refused as `BLANK_SKU` and the reason **names the product**, so the operator can add the SKU here (or fix it in the source). Always a canonical file. The override supplies the SKU only: the row still has to pass the map's type and state lists.
+Owner decision list: the SKU of a source row whose SKU cell is blank, found by the **exact product name** (trimmed; the map names the header in `nameColumn`). Only a blank SKU cell is ever filled; a row that already has a SKU is not touched. Without an override, a row with a blank SKU is refused as `BLANK_SKU` and the reason **names the product**, so the operator can add the SKU here (or fix it in the source). Always a canonical file. The override supplies the SKU only: the row still has to pass the map's type and state lists. A name listed twice (in one file or across files) is read first-wins, the same way everywhere: the first row's SKU and type are applied to the source rows, and a later row is a duplicate (same SKU) or a conflict (another SKU) in the report.
 
 | Column | Required | Meaning |
 | --- | --- | --- |

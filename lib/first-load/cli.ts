@@ -302,9 +302,11 @@ export function loadPrepareRun(manifestPath: string, io: CliIo, options: LoadOpt
       for (const part of parts['sku-name-overrides'] ?? []) for (const row of part.ingested.rows) {
         const name = (row.values.name ?? '').trim()
         const sku = (row.values.sku ?? '').trim()
-        if (name !== '' && sku !== '') skuByName.set(name, sku)
+        // First wins, as loadReadTimeDecisions does (a later row for the same name is a duplicate or a conflict there): the row that is registered is the row that is applied.
+        if (name === '' || sku === '' || skuByName.has(name)) continue
+        skuByName.set(name, sku)
         const type = (row.values.type ?? '').trim()
-        if (name !== '' && sku !== '' && (type === 'KIT' || type === 'BOM')) typeByName.set(name, type)
+        if (type === 'KIT' || type === 'BOM') typeByName.set(name, type)
       }
       return { nonStockSkus, skuByName, typeByName }
     }
