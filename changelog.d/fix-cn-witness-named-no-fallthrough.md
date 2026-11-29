@@ -1,2 +1,3 @@
 ### Sales credit notes: a credit note that names a refund is no longer paired by total with another refund (both credit-note switches stay off)
 - When Xero holds a credit note IMS did not raise that names a refund of the order which cannot take it (it has its own IMS credit note, or is deleted or parked), the credit note is now counted in full, and is no longer paired by total with a different refund of the same gross, which could hide a second payout and raise the refund cap.
+Docs: none — the help text and installation notes already say that a credit note which cannot be tied to a refund unambiguously counts in full; this change only closes a case that contradicted them.
