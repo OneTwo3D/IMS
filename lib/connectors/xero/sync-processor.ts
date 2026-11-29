@@ -73,7 +73,7 @@ import {
 } from '@/lib/connectors/accounting-connection-provenance'
 import { withAccountingPostingIntent } from '@/lib/connectors/accounting-posting-intent'
 import { xeroUploadAttachment, xeroPost, type XeroBoundedCall } from './api'
-import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
+import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readNotDuplicateAcks, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
 import { accountingBankAccountBelongsTo, accountingPostingKey, lookupPaymentAccount, getPaymentAccountMap } from '@/lib/accounting'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { parsePaymentAccountMap } from '@/lib/accounting/payment-account-map'
@@ -6533,7 +6533,15 @@ function duplicateContextFor(args: { refundId: string; keys: Awaited<ReturnType<
 async function recordDuplicateHold(refundId: string, rowId: string, found: ReadonlyArray<{ creditNoteId: string; creditNoteNumber: string | null; status: string; total: number | null; date?: string | null }>): Promise<void> {
   // #1127 R2 MED-5: each held credit note names the sync row it holds, so the hold clears itself once that row is settled or cancelled.
   const hold = found.length === 0 ? Prisma.DbNull : found.map((cn) => ({ creditNoteId: cn.creditNoteId, creditNoteNumber: cn.creditNoteNumber, status: cn.status, total: cn.total, date: cn.date ?? null, rowId }))
-  await db.salesOrderRefund.updateMany({ where: { id: refundId }, data: { creditNoteDuplicateHold: hold } }).catch(() => { /* advisory: the row's own refusal names the credit notes */ })
+  // Under the refund's row lock, the one the operator's "it is this refund's" / "not a duplicate" decisions take: a blind write could put back a hold the operator had
+  // acknowledged a moment before (the hold was computed from a Xero read made earlier). A credit note acknowledged as not a duplicate in the meantime is left out.
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "sales_order_refunds" WHERE id = ${refundId} FOR UPDATE`
+    const current = await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { creditNoteNotDuplicate: true } })
+    const acknowledged = new Set(readNotDuplicateAcks(current?.creditNoteNotDuplicate).map((ack) => ack.creditNoteId.trim().toLowerCase()))
+    const kept = Array.isArray(hold) ? hold.filter((cn) => !acknowledged.has(cn.creditNoteId.trim().toLowerCase())) : hold
+    await tx.salesOrderRefund.updateMany({ where: { id: refundId }, data: { creditNoteDuplicateHold: Array.isArray(kept) && kept.length === 0 ? Prisma.DbNull : kept } })
+  }).catch(() => { /* advisory: the row's own refusal names the credit notes */ })
 }
 
 /** The operator's way out of a duplicate hold, worded for every caller: decide which credit note stands; never void one on IMS's word. */
@@ -6800,6 +6808,7 @@ async function processCreditNoteAllocation(args: {
   const witnessDecision = decideXeroCreditNoteWitness({
     creditNotes: witnessRead.creditNotes, settlingCreditNoteId: creditNoteId, imsCreditNotes: witnessKeys.imsCreditNotes,
     selfRefundId: referenceId,
+    orderCurrency: facts.order.currency,
     siblings: witnessKeys.refunds.map((r) => ({ refundId: r.id, externalRefundId: r.externalRefundId, grossCents: r.grossCents, refundedOn: r.refundedOn, deleted: r.deleted, hasImsCreditNote: r.creditNoteId !== null || r.imsRaisesCreditNote === true })),
     isDuplicate: (cn) => duplicateVerdict({ ...cn, date: cn.date ?? null }, dupCtx) === 'duplicate',
   })
@@ -6818,7 +6827,10 @@ async function processCreditNoteAllocation(args: {
     if (planCreditNoteSettlement(settledCashOutFacts(sizedFacts)).kind === 'REFUND_PAYMENT') {
       return waitFor('awaiting-sibling', 'Not sent yet: another refund of this order has claimed the received cash and has not yet made its call. This settlement waits for it and is decided again once it has.')
     }
-    return retire(`${sizedPlan.message} (counting what Xero shows paid out on the order's other credit notes)`, sizedPlan.reason)
+    // Credit notes that paid cash out and could be tied to no refund are counted in full: say which, so an operator can check them against the refunds (L5).
+    const untied = (xeroWitness.unattributedCreditNotes ?? []).map((u) => `${u.creditNoteNumber ?? u.creditNoteId} (${u.paidOut.toFixed(2)})`)
+    const untiedNote = untied.length > 0 ? `; counted in full and tied to no refund of this order: ${untied.join(', ')}` : ''
+    return retire(`${sizedPlan.message} (counting what Xero shows paid out on the order's other credit notes${untiedNote})`, sizedPlan.reason)
   }
   const refundPlan = sizedPlan.kind === 'REFUND_PAYMENT' ? sizedPlan : null
 

@@ -16,7 +16,7 @@
  *     The CREDIT NOTE NUMBER is NOT searched by digits: a credit note whose number carries an id but whose Reference does not is never returned (Xero's `Contains` on
  *     CreditNoteNumber was not tried; see the checklist in docs/installation.md). `Reference.Contains` is new to the codebase and has not been verified against live Xero
  *     (the same checklist): it is a check to make BEFORE either switch is turned on, and this module never calls live Xero by itself.
- *   - MATCH (matchOrderCreditNote, on what the search returned): a REFUND id is matched by any whole digit run of the Reference or Number (refunds share the WordPress id sequence, so it is unambiguous); an ORDER id by any whole digit run too, except in a text that speaks of a replacement, where only its leading id (the first run of five or more digits) counts; `SC-<refund id>` also matches exactly (case-insensitive: a
+ *   - MATCH (matchOrderCreditNote, on what the search returned): a REFUND id is matched by any whole digit run of the Reference or Number (refunds share the WordPress id sequence, so it is unambiguous); an ORDER id by any whole digit run too, except in a text that speaks of a replacement, where only runs of five or more digits count; phone numbers are set aside first; `SC-<refund id>` also matches exactly (case-insensitive: a
  *     lower-case `sc-` number that Xero's search did not return is still matched if it is returned some other way). A whole digit run, never a prefix: `1586710` is not
  *     order 158671.
  *
@@ -35,6 +35,7 @@ import { readSingleXeroDocument } from './single-document'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from './credit-notes'
 import { PAGE_SIZE } from './invoice-delta'
 import { effectiveValue, findSwitch } from '@/lib/domain/settings/system-switches'
+import { businessDateYmd } from '@/lib/business-date'
 
 /** More matched credit notes than this is refused rather than read one by one (an order with this many credit notes needs a person). */
 export const MAX_MATCHED_CREDIT_NOTES = 20
@@ -62,24 +63,31 @@ export type CreditNoteMatch = {
   byRefund: string[]
 }
 
-/** A reference that speaks of another order replacing this one: the ids it names after its first are not this order's. */
-const REPLACEMENT_WORDS = /replac|re-?ship|re-?send|exchange/i
+/** A reference that speaks of another order replacing, moving or re-applying this one: the long ids it names may be another order's (the replacement's, or the original's). */
+const REPLACEMENT_WORDS = /replac|re-?ship|re-?send|exchange|moved|applied to|new order/i
 
-/** Every whole digit run in a text. */
-export const digitRuns = (text: string | null): string[] => (text ?? '').match(/\d+/g) ?? []
+/**
+ * Phone numbers (an international `+44 ...` form, or a UK national number: 0, then 9 or 10 digits in at most three groups). Their digit groups are not ids: a customer's
+ * phone in a Reference ("Jane 07700 158671") would otherwise match an order or refund of the same digits. Order ids never start with 0, so a national number cannot be an id.
+ */
+const PHONE_LIKE = /\+\d[\d ()./-]{7,}\d|\b0\d{2,4}[ -]?\d{3}[ -]?\d{3,4}\b/g
+
+/** Every whole digit run in a text, phone numbers set aside (a longer reference never matches a shorter id: runs are whole). */
+export const digitRuns = (text: string | null): string[] => (text ?? '').replace(PHONE_LIKE, ' ').match(/\d+/g) ?? []
 
 /**
  * The runs of a Reference or Number that may name an ORDER (#1127 follow-up LOW-2). Order ids share one sequence with every WordPress post, so an order id inside another
- * order's reference may be that order's replacement. Without replacement wording every run may name the order; with it only the LEADING run (the first of five or more
- * digits, so "Order 2 of 162199" leads with 162199) does. REFUND ids are never restricted: refunds share the same sequence, so a refund id anywhere in a text is that
- * refund's. Pure.
+ * order's reference may be that order's replacement. Without replacement wording every run may name the order; with it every run of FIVE or more digits does (an
+ * order id, the original's and the replacement's alike: "Orig 157021, replacement 157026 refund" is both orders' credit note, and dropping the second would lose the
+ * credit note for the order that actually owns it, the unsafe direction); only short runs ("Order 2 of 162199") are dropped. REFUND ids are never restricted: refunds
+ * share the same sequence, so a refund id anywhere in a text is that refund's. Pure.
  */
 export function namedIds(text: string | null): string[] {
   const runs = digitRuns(text)
   if (runs.length === 0 || text === null) return []
   if (!REPLACEMENT_WORDS.test(text)) return runs
-  const leading = runs.find((run) => run.length >= 5) ?? runs[0]!
-  return [leading]
+  const long = runs.filter((run) => run.length >= 5)
+  return long.length > 0 ? long : [runs[0]!]
 }
 
 /** The credit note's tie to the order, or null when it names neither the order nor any of its refunds. Pure. */
@@ -299,7 +307,7 @@ export async function readOrderCreditNoteKeys(client: OrderCreditNoteKeyReader, 
       externalRefundId: refund.externalRefundId == null ? null : String(refund.externalRefundId),
       creditNoteId: refund.accountingCreditNoteId,
       grossCents: Number.isFinite(gross) ? Math.round(Math.abs(gross) * 100) : null,
-      refundedOn: refund.refundedAt.toISOString().slice(0, 10),
+      refundedOn: businessDateYmd(refund.refundedAt),
       notDuplicateOf: readNotDuplicateAcks(refund.creditNoteNotDuplicate).map((ack) => ack.creditNoteId.trim().toLowerCase()),
       deleted: refund.deletedAt !== null,
       imsRaisesCreditNote: raised.has(refund.id),
@@ -321,19 +329,27 @@ export async function readOrderCreditNoteKeys(client: OrderCreditNoteKeyReader, 
 /** The system switch (lib/domain/settings/system-switches.ts) for the check made before IMS CREATES a sales credit note. ON only for the exact string `true`. */
 export const CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY = 'xero_credit_note_duplicate_check_enabled'
 
+/** The last value the duplicate-check switch was READ as, so a read that fails later keeps what was last known (null: never read in this process). */
+let lastGoodDuplicateCheck: boolean | null = null
+/** For tests only: forget the last good reading. */
+export function resetCreditNoteDuplicateCheckCache(): void { lastGoodDuplicateCheck = null }
+
 /**
- * Is the duplicate check on? Read through the system-switches registry (the one definition of what a stored value means: ON only for the exact string `true`). A read
- * that fails is OFF (#1127 follow-up L1): with the switch off every sales credit note create made this one read, and a database hiccup on it spent a retry of a row that
- * does not depend on the check. The check is advisory ahead of a create; it never blocks the create it is not asked to make.
+ * Is the duplicate check on? Read through the system-switches registry (the one definition of what a stored value means: ON only for the exact string `true`).
+ *
+ * A read that FAILS keeps the last good value this process read; with none it is ON. The check is a GUARD against crediting the customer twice (a credit note raised by
+ * Xeroom or by hand), so an unreadable switch must not silently switch it off: the first version counted a failed read as off, and a database hiccup then let a create
+ * through unchecked. ON is the safe side: the check only READS Xero and refuses a create it cannot clear (the row is retried), whereas OFF can send a second credit note.
  */
 export async function isCreditNoteDuplicateCheckEnabled(client: { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }): Promise<boolean> {
   const def = findSwitch(CREDIT_NOTE_DUPLICATE_CHECK_SETTING_KEY)
-  if (!def) return false
+  if (!def) return true
   try {
     const row = await client.setting.findUnique({ where: { key: def.key }, select: { value: true } })
-    return effectiveValue(def, row?.value) === 'true'
+    lastGoodDuplicateCheck = effectiveValue(def, row?.value) === 'true'
+    return lastGoodDuplicateCheck
   } catch {
-    return false
+    return lastGoodDuplicateCheck ?? true
   }
 }
 

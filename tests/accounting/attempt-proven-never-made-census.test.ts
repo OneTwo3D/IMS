@@ -15,11 +15,36 @@ const ROOTS = ['lib', 'app']
 const DEFINITION = 'lib/domain/accounting/money-attempt-provenance.ts'
 const GATE = /UNCLAIMED_ATTEMPT_REVISION|attemptRevision === 0|STAMPED_MONEY_TYPES|isMoneyMoving|MoneyPost/
 /**
- * The source with its comments removed (#1127 follow-up L4): a gate named only in a comment, or in a string, is not a gate. Block comments and line comments go; a `//`
- * inside a string literal is not told from a comment, which can only remove MORE text and so can only make this scan stricter.
+ * The source with its comments AND its string and template literals emptied (#1127 follow-up L4, o3d-ta0oi L6): a gate named only in a comment, or in a string such
+ * as `'STAMPED_MONEY_TYPES'` or a log message, is not a gate. A small scanner, so a `//` or a quote inside the other kind of text is read for what it is. A template's
+ * `${...}` expressions are emptied with it (nothing an expression does is a gate here), which can only make the scan stricter. Regex literals are not told from
+ * division, which is fine: the scan only ever removes text.
  */
 export function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]!
+    const next = src[i + 1]
+    if (ch === '/' && next === '/') { while (i < src.length && src[i] !== '\n') i++; continue }
+    if (ch === '/' && next === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 2; continue }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      out += quote
+      i++
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\') i++
+        else if (quote !== '`' && src[i] === '\n') break
+        i++
+      }
+      out += quote
+      i++
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
 }
 /** Readers whose whole function serves one money type (its name says which), so the type is the gate. */
 const MONEY_ONLY_FUNCTIONS = new Set(['lib/domain/accounting/invoice-payment-capacity.ts::guardInvoicePaymentCapacity'])
@@ -79,4 +104,18 @@ test('[#1127 follow-up L4] a gate that is only MENTIONED (in a comment) does not
   assert.equal(GATE.test(stripComments(body)), false, 'comments are not code')
   const gated = 'function reader() {\n  if (!STAMPED_MONEY_TYPES.has(type)) return false // money only\n  return attemptProvenNeverMade(row)\n}'
   assert.equal(GATE.test(stripComments(gated)), true)
+})
+
+test('[o3d-ta0oi L6] a gate that is only a STRING (a quoted name, a log message, a template) does not satisfy the census either', () => {
+  for (const body of [
+    "function reader() {\n  log('STAMPED_MONEY_TYPES gates this')\n  return attemptProvenNeverMade(row)\n}",
+    'function reader() {\n  const why = "attemptRevision === 0"\n  return attemptProvenNeverMade(row)\n}',
+    'function reader() {\n  const why = `isMoneyMoving ${x} MoneyPost`\n  return attemptProvenNeverMade(row)\n}',
+    "function reader() {\n  const q = 'it\\'s UNCLAIMED_ATTEMPT_REVISION'\n  return attemptProvenNeverMade(row)\n}",
+  ]) {
+    assert.equal(GATE.test(body), true, 'PRECONDITION: the unstripped text satisfies the pattern')
+    assert.equal(GATE.test(stripComments(body)), false, body)
+  }
+  const real = "function reader() {\n  if (!STAMPED_MONEY_TYPES.has(type)) return false\n  const s = 'a // not a comment'\n  return attemptProvenNeverMade(row) && type !== \"x\"\n}"
+  assert.equal(GATE.test(stripComments(real)), true, 'code after a string holding // is still read')
 })
