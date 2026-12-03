@@ -90,7 +90,7 @@ const RECEIPT_REVIEW_BLOCKING_WARNINGS = new Set([
 ])
 
 function formatThresholdSummary(
-  thresholds: { absoluteDelta: number | null; percentDelta: number | null; alignDownMaxSkus?: number | null; alignDownMaxPercent?: number | null; alignDownMaxValue?: number | null } | null,
+  thresholds: { absoluteDelta: number | null; percentDelta: number | null; alignDownMaxSkus?: number | null; alignDownMaxPercent?: number | null; alignDownMaxValue?: number | null; alignDownDailyCap?: number | null } | null,
 ): string {
   if (!thresholds) return 'Default'
   const parts: string[] = []
@@ -99,6 +99,7 @@ function formatThresholdSummary(
   if (thresholds.alignDownMaxSkus != null) parts.push(`run ≤ ${thresholds.alignDownMaxSkus} SKUs`)
   if (thresholds.alignDownMaxPercent != null) parts.push(`run ≤ ${thresholds.alignDownMaxPercent}% of SKUs`)
   if (thresholds.alignDownMaxValue != null) parts.push(`run ≤ ${thresholds.alignDownMaxValue} value`)
+  if (thresholds.alignDownDailyCap != null) parts.push(`24h ≤ ${thresholds.alignDownDailyCap} written off`)
   return parts.length > 0 ? parts.join(' / ') : 'Default'
 }
 
@@ -190,6 +191,7 @@ export function MintsoftClient({ data, configured }: Props) {
   const [alignDownMaxSkus, setAlignDownMaxSkus] = useState('')
   const [alignDownMaxPercent, setAlignDownMaxPercent] = useState('')
   const [alignDownMaxValue, setAlignDownMaxValue] = useState('')
+  const [alignDownDailyCap, setAlignDownDailyCap] = useState('')
   const [reportRecipients, setReportRecipients] = useState('')
   const [restockItemId, setRestockItemId] = useState('')
   const [restockItemSku, setRestockItemSku] = useState('')
@@ -242,6 +244,7 @@ export function MintsoftClient({ data, configured }: Props) {
     setAlignDownMaxSkus('')
     setAlignDownMaxPercent('')
     setAlignDownMaxValue('')
+    setAlignDownDailyCap('')
     setReportRecipients('')
   }
 
@@ -348,6 +351,7 @@ export function MintsoftClient({ data, configured }: Props) {
           alignDownMaxSkus: alignDownMaxSkus.trim() ? Number(alignDownMaxSkus) : null,
           alignDownMaxPercent: alignDownMaxPercent.trim() ? Number(alignDownMaxPercent) : null,
           alignDownMaxValue: alignDownMaxValue.trim() ? Number(alignDownMaxValue) : null,
+          alignDownDailyCap: alignDownDailyCap.trim() ? Number(alignDownDailyCap) : null,
         },
         reportRecipients: reportRecipients
           .split(/[\n,]/)
@@ -1406,6 +1410,11 @@ export function MintsoftClient({ data, configured }: Props) {
                 value={syncFrequencyMinutes}
                 onChange={(event) => setSyncFrequencyMinutes(event.target.value)}
               />
+              {stockSyncMode === 'ALIGN_TO_WMS' ? (
+                <p className="text-xs text-muted-foreground">
+                  Under Align To WMS, a binding that syncs less often than about every 47 hours (2,820 minutes) never writes off stock: the previous run is always older than the 48-hour evidence window, so every run only re-arms.
+                </p>
+              ) : null}
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">Absolute Delta Threshold</Label>
@@ -1440,6 +1449,11 @@ export function MintsoftClient({ data, configured }: Props) {
                   <Input type="number" min="0" max="100" step="0.1" value={alignDownMaxPercent} onChange={(event) => setAlignDownMaxPercent(event.target.value)} placeholder="Max % of SKUs (10)" />
                   <Input type="number" min="0" step="0.01" value={alignDownMaxValue} onChange={(event) => setAlignDownMaxValue(event.target.value)} placeholder="Max value (500)" />
                 </div>
+                <Label className="text-xs">Daily write-off cap (rolling 24 hours, this warehouse)</Label>
+                <Input type="number" min="0" step="0.01" value={alignDownDailyCap} onChange={(event) => setAlignDownDailyCap(event.target.value)} placeholder="Daily cap in base currency (1000)" />
+                <p className="text-xs text-muted-foreground">
+                  If a run would take the value written off in this warehouse over the last 24 hours (live runs only) above the cap, the whole run is held for review and the report recipients are notified. Blank uses the default shown, and the value must be above zero.
+                </p>
                 <p className="text-xs text-muted-foreground">
                   If one run would write off more SKUs, a larger share of the SKUs checked, or more total value than these limits, every align-down in that run is held and the report recipients are notified. Blank uses the default shown. The 10% default holds every run that would write off one SKU in ten, so a warehouse with fewer than about 10 SKUs, or one where a larger share is genuinely corrected, needs a higher percent.
                 </p>

@@ -42,6 +42,8 @@ export const REFUSED_ACTIONS = {
   WC_ORDER_AMENDMENT: { label: 'WooCommerce order change not acted on: IMS could not decide', gates: ['WC_AMENDMENT_RECHECK_EXHAUSTED', 'WC_PAID_INCREASE'] },
   /** An UNPAID order edited in WooCommerce that IMS could not rewrite exactly (an unknown SKU, a tax or total mismatch, a currency difference, ...), or that was edited after picking with no warehouse order to carry a task. Nothing was written; a person decides. */
   WC_ORDER_REWRITE: { label: 'WooCommerce order edit not applied: IMS could not take it exactly', gates: ['WC_REWRITE_REFUSED', 'WC_REWRITE_AFTER_PICKING'] },
+  /** An open allocated order with no IMS push link to the warehouse has kept stock align-down held for a long time (owner ruling 2026-12-03: the block stays, an operator is told). Closes when the order is linked, shipped, cancelled or no longer allocated. */
+  WMS_ALIGN_DOWN_BLOCKED: { label: 'Order with no warehouse link is blocking stock align-down', gates: ['WMS_UNLINKED_ORDER_BLOCKS_ALIGN_DOWN'] },
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 

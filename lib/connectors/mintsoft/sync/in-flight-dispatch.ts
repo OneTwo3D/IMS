@@ -48,7 +48,8 @@ export type InFlightDispatchHold = {
   reason: 'despatched_at_wms' | 'despatch_state_unknown' | 'status_lookup_failed' | 'status_snapshot_missing' | 'status_snapshot_stale'
 }
 
-export type UnlinkedOrderHold = { orderId: string; orderNumber: string; qty: number }
+/** `orderDate` is when the order was placed (the storefront's date when known, else when IMS created it): how long it has been blocking is judged from it. */
+export type UnlinkedOrderHold = { orderId: string; orderNumber: string; qty: number; orderDate: Date }
 
 export async function loadInFlightDispatch(
   client: InFlightClient,
@@ -76,13 +77,13 @@ export async function loadInFlightDispatch(
         },
       },
     },
-    select: { qty: true, order: { select: { id: true, orderNumber: true } } },
+    select: { qty: true, order: { select: { id: true, orderNumber: true, externalCreatedAt: true, createdAt: true } } },
   })
   let unlinkedTotal = toDecimal(0)
   const unlinkedHolds: UnlinkedOrderHold[] = []
   for (const row of unlinkedRows) {
     unlinkedTotal = addMoney(unlinkedTotal, row.qty)
-    unlinkedHolds.push({ orderId: row.order.id, orderNumber: row.order.orderNumber ?? row.order.id, qty: toDecimal(row.qty).toNumber() })
+    unlinkedHolds.push({ orderId: row.order.id, orderNumber: row.order.orderNumber ?? row.order.id, qty: toDecimal(row.qty).toNumber(), orderDate: row.order.externalCreatedAt ?? row.order.createdAt })
   }
   const rows = await client.orderAllocation.findMany({
     where: {
@@ -149,4 +150,25 @@ export function describeUnlinkedHolds(holds: readonly UnlinkedOrderHold[]): stri
 export function describeInFlightHolds(holds: readonly InFlightDispatchHold[]): string {
   return holds.slice(0, 10).map((hold) => `${hold.orderNumber} (${hold.qty}, ${hold.reason})`).join('; ')
     + (holds.length > 10 ? `; and ${holds.length - 10} more` : '')
+}
+
+/**
+ * Of these orders, the ones that STILL block a product from aligning down: open, with an allocation, and no live IMS push link. The rest (linked,
+ * shipped, cancelled, or no longer allocated) no longer block, so an operator row raised for them can be closed. Same predicate as `loadInFlightDispatch`'s
+ * unlinked read, so the two cannot disagree.
+ */
+export async function orderIdsStillUnlinked(client: InFlightClient, orderIds: readonly string[], connector = 'mintsoft'): Promise<Set<string>> {
+  if (orderIds.length === 0) return new Set()
+  const rows = await client.orderAllocation.findMany({
+    where: {
+      orderId: { in: [...orderIds] },
+      order: {
+        status: { notIn: [...RECORDED_ORDER_STATUSES] },
+        NOT: { wmsOrderPush: { is: { connector, externalOrderId: { not: null }, state: { not: 'CANCELLED' } } } },
+      },
+    },
+    select: { orderId: true },
+    distinct: ['orderId'],
+  })
+  return new Set(rows.map((row) => row.orderId))
 }

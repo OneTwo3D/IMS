@@ -7,7 +7,7 @@ const stockSyncHelpers = 'default' in stockSyncHelpersNs
   ? stockSyncHelpersNs.default as typeof import('../lib/connectors/mintsoft/sync/stock-sync-helpers.ts')
   : stockSyncHelpersNs
 
-const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused, evaluateAlignDownBreaker, resolveAlignDownBreakerLimits, sanitizeMintsoftThresholds, parseMintsoftThresholds, ALIGN_DOWN_BREAKER_DEFAULTS, alignDownEvidenceWindowMinutes } = stockSyncHelpers
+const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused, evaluateAlignDownBreaker, resolveAlignDownBreakerLimits, sanitizeMintsoftThresholds, parseMintsoftThresholds, ALIGN_DOWN_BREAKER_DEFAULTS, alignDownEvidenceWindowMinutes, ALIGN_DOWN_DAILY_CAP_DEFAULT, resolveAlignDownDailyCap, evaluateAlignDownDailyCap, UNLINKED_ORDER_ALERT_AFTER_DAYS, longUnlinkedHolds, describeLongUnlinkedBlock } = stockSyncHelpers
 
 const RUN_START = new Date('2026-07-11T10:00:00Z')
 const PRIOR_RUN = new Date('2026-07-11T09:00:00Z')
@@ -285,4 +285,48 @@ test('alignDownEvidenceWindowMinutes: 3 intervals plus the cron\'s longest gap (
   assert.equal(alignDownEvidenceWindowMinutes(15, null), null)
   assert.equal(alignDownEvidenceWindowMinutes(15, 0), null)
   assert.equal(alignDownEvidenceWindowMinutes(15, Number.NaN), null)
+})
+
+test('daily write-off cap: default 1000, overridable, non-positive falls back, and it survives the thresholds round trip', () => {
+  assert.equal(ALIGN_DOWN_DAILY_CAP_DEFAULT, 1000)
+  assert.equal(resolveAlignDownDailyCap({ absoluteDelta: 5, percentDelta: 5 }), 1000)
+  assert.equal(resolveAlignDownDailyCap({ absoluteDelta: 5, percentDelta: 5, alignDownDailyCap: 250 }), 250)
+  assert.equal(resolveAlignDownDailyCap({ absoluteDelta: 5, percentDelta: 5, alignDownDailyCap: 0 }), 1000)
+  assert.equal(resolveAlignDownDailyCap({ absoluteDelta: 5, percentDelta: 5, alignDownDailyCap: -3 }), 1000)
+  const saved = sanitizeMintsoftThresholds({ absoluteDelta: 5, percentDelta: 10, alignDownDailyCap: 750 })
+  assert.deepEqual(saved, { absoluteDelta: 5, percentDelta: 10, alignDownDailyCap: 750 })
+  assert.equal(parseMintsoftThresholds(saved).alignDownDailyCap, 750)
+  assert.deepEqual(sanitizeMintsoftThresholds({ absoluteDelta: 5, percentDelta: 10, alignDownDailyCap: 0 }), { absoluteDelta: 5, percentDelta: 10 }, 'a non-positive cap is not stored')
+  assert.equal(sanitizeMintsoftThresholds({ absoluteDelta: null, percentDelta: null, alignDownDailyCap: 500 })?.valueOf() != null, true, 'a cap alone is a saved setting')
+})
+
+test('daily write-off cap: this run plus what was already written off in the last 24 hours may not exceed the cap; exactly at the cap passes', () => {
+  assert.equal(evaluateAlignDownDailyCap({ candidateCount: 0, totalValue: 0, appliedValue: 5000, cap: 1000 }).tripped, false, 'nothing to write off: nothing to hold')
+  assert.equal(evaluateAlignDownDailyCap({ candidateCount: 2, totalValue: 400, appliedValue: 600, cap: 1000 }).tripped, false, 'exactly at the cap')
+  const over = evaluateAlignDownDailyCap({ candidateCount: 2, totalValue: 400.01, appliedValue: 600, cap: 1000 })
+  assert.equal(over.tripped, true)
+  assert.match((over as { reason: string }).reason, /daily write-off cap/i)
+  assert.match((over as { reason: string }).reason, /1000\.00/)
+  assert.match((over as { reason: string }).reason, /600\.00/)
+  assert.match((over as { reason: string }).reason, /400\.01/)
+  assert.match((over as { reason: string }).reason, /approv|review/i)
+})
+
+test('unlinked orders older than 14 days are the ones that raise an operator row', () => {
+  assert.equal(UNLINKED_ORDER_ALERT_AFTER_DAYS, 14)
+  const now = new Date('2026-12-03T12:00:00Z')
+  const hold = (orderId: string, iso: string) => ({ orderId, orderNumber: orderId, qty: 1, orderDate: new Date(iso) })
+  const picked = longUnlinkedHolds([
+    hold('old', '2026-11-19T11:59:59Z'),
+    hold('exactly14', '2026-11-19T12:00:00Z'),
+    hold('young', '2026-11-19T12:00:01Z'),
+    hold('dupe', '2026-10-01T00:00:00Z'),
+    hold('dupe', '2026-10-01T00:00:00Z'),
+  ], now)
+  assert.deepEqual(picked.map((h) => h.orderId).sort(), ['dupe', 'exactly14', 'old'], 'older than or exactly 14 days, one entry per order')
+  const text = describeLongUnlinkedBlock({ orderId: 'old', orderNumber: 'SO-1', qty: 3, orderDate: new Date('2026-11-01T00:00:00Z') }, 'WH1', now)
+  assert.match(text, /SO-1/)
+  assert.match(text, /WH1/)
+  assert.match(text, /32 days/)
+  assert.doesNotMatch(text, /mintsoft/i)
 })

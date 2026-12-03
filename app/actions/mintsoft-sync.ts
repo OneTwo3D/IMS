@@ -358,6 +358,7 @@ export type MintsoftBindingRow = {
     alignDownMaxSkus?: number | null
     alignDownMaxPercent?: number | null
     alignDownMaxValue?: number | null
+    alignDownDailyCap?: number | null
   } | null
   reportRecipients: string[]
   alignmentConfirmedAt: string | null
@@ -518,6 +519,7 @@ export type MintsoftBindingInput = {
     alignDownMaxSkus?: number | null
     alignDownMaxPercent?: number | null
     alignDownMaxValue?: number | null
+    alignDownDailyCap?: number | null
   }
   reportRecipients?: string[]
   alignDownReasonId?: string | null
@@ -705,6 +707,8 @@ const MintsoftBindingInputSchema = z.object({
     alignDownMaxSkus: z.number().int('The align-down SKU limit must be a whole number.').positive('The align-down SKU limit must be above zero.').nullable().optional(),
     alignDownMaxPercent: z.number().positive('The align-down percent limit must be above zero.').max(100, 'The align-down percent limit cannot exceed 100.').nullable().optional(),
     alignDownMaxValue: z.number().positive('The align-down value limit must be above zero.').nullable().optional(),
+    /** Rolling-24-hour write-off cap per warehouse (blank = the default, 1000 in base currency). */
+    alignDownDailyCap: z.number().positive('The daily write-off cap must be above zero.').nullable().optional(),
   }).optional(),
   reportRecipients: z.array(z.string().email('Report recipients must be valid email addresses.')).optional(),
   alignDownReasonId: z.string().min(1).nullable().optional(),
