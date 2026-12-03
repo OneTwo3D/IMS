@@ -165,6 +165,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   wms_asn_maps: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_bundle_links: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_connections: { kind: 'CONFIG_ALLOWED', reason: 'warehouse connector configuration' },
+  wms_foreign_asn_marks: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_inbound_receipt_events: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_mutation_events: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_order_discrepancies: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
