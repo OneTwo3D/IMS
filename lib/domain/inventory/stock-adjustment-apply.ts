@@ -15,6 +15,8 @@ import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import {
+  accountCodeIsMapped,
+  adjustmentVerdictRequiresAccounts,
   getLatestLayerUnitCost,
   missingReasonMessage,
   readStockAdjustmentReasonCostRequired,
@@ -247,14 +249,14 @@ export async function applyStockAdjustment({
   const assertAdjustmentPostable = async (valueBase: Decimal) => {
     if (roundQuantity(valueBase.abs(), 2).isZero()) return
     requiredSettings = requiredSettings ?? providedSettings ?? await getAccountingSettings()
-    if (accountCode && requiredSettings.inventoryAccount) return
+    if (accountCodeIsMapped(accountCode) && accountCodeIsMapped(requiredSettings.inventoryAccount)) return
     if (!requiredSettings.connector) return
     // The same verdict that, with the switch off, decides whether the unmapped adjustment is owed to the exception inbox.
     const { verdict } = await accountingPostingVerdictForChart(requiredSettings.connector, 'INVENTORY_ADJUSTMENT')
-    if (verdict !== 'post' && verdict !== 'chart-retired') return
+    if (!adjustmentVerdictRequiresAccounts(true, verdict)) return
     throw new Error(unmappedReasonMessage({
       reasonName: resolvedReason?.name ?? null,
-      inventoryAccountMapped: Boolean(requiredSettings.inventoryAccount),
+      inventoryAccountMapped: accountCodeIsMapped(requiredSettings.inventoryAccount),
       chartRetired: verdict === 'chart-retired',
     }))
   }

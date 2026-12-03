@@ -37,6 +37,8 @@ export type SettingsCliOptions = {
   disconnect?: () => Promise<void>
   /** Test seam for the storefront e-mail turn-on interlock (environment, clock, the store's native e-mail read). Absent = the live ones. */
   interlock?: import('@/lib/domain/storefront-customer-email/switch-on-interlock').InterlockDeps
+  /** Test seam for the stock-adjustment turn-on interlock's accounting read. Absent = the live settings and posting verdict. */
+  stockAdjustment?: import('@/lib/domain/inventory/stock-adjustment-switch-on').StockAdjustmentSwitchOnDeps
 }
 
 export async function runSettingsCli(options: SettingsCliOptions): Promise<number> {
@@ -119,6 +121,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     // Turning the condition check on returns ON: refused while any quarantine warehouse still looks sellable, here (the dry run too) and again
     // inside the write transaction.
     let turnOnTxCheck: ((tx: unknown) => Promise<string | null>) | undefined
+    let advisories: string[] = []
     if (def.turnOnInterlock === 'quarantine-warehouses' && proposed === 'true' && current.stored !== 'true') {
       const { quarantineSwitchOnRefusal } = await import('@/lib/domain/inventory/quarantine-warehouse')
       type InterlockClient = Parameters<typeof quarantineSwitchOnRefusal>[0]
@@ -129,15 +132,18 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     if (def.turnOnInterlock === 'stock-adjustment-reasons' && proposed === 'true' && current.stored !== 'true') {
       const { stockAdjustmentSwitchOnRefusal } = await import('@/lib/domain/inventory/stock-adjustment-switch-on')
       type ReasonClient = Parameters<typeof stockAdjustmentSwitchOnRefusal>[0]
-      const interlock = await stockAdjustmentSwitchOnRefusal(db as unknown as ReasonClient)
+      const interlock = await stockAdjustmentSwitchOnRefusal(db as unknown as ReasonClient, options.stockAdjustment)
       if (interlock) { stderr.error(interlock); return 3 }
-      turnOnTxCheck = (tx) => stockAdjustmentSwitchOnRefusal(tx as ReasonClient)
+      turnOnTxCheck = (tx) => stockAdjustmentSwitchOnRefusal(tx as ReasonClient, options.stockAdjustment)
+      const { stockAdjustmentSwitchOnAdvisories } = await import('@/lib/domain/inventory/stock-adjustment-switch-on')
+      advisories = await stockAdjustmentSwitchOnAdvisories(db as unknown as ReasonClient)
     }
     if (def.adminOnly && yes && !confirmAdmin) { stderr.error(adminRefusal(def)); return 3 }
     if (!yes) {
       if (def.adminOnly) stdout.log(`${def.key} is an ADMIN switch in the screen; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
       stdout.log(`Dry run. ${def.key}: current ${current.stored === null ? `(no row, default ${def.defaultValue})` : current.stored}, proposed ${proposed}${current.stored === proposed ? ' (no change)' : ''}.`)
       stdout.log(`By ${by}: ${reason}`)
+      for (const line of advisories) stdout.log(line)
       stdout.log('Nothing written; add --yes to apply.')
       return 0
     }

@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
-import { getAccountingSettings } from '@/lib/accounting'
+import { accountingPostingVerdictForChart, getAccountingSettings } from '@/lib/accounting'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
-import { readStockAdjustmentReasonCostRequired } from '@/lib/domain/inventory/stock-adjustment-policy'
+import { inventoryAccountRefusal, readStockAdjustmentReasonCostRequired } from '@/lib/domain/inventory/stock-adjustment-policy'
 import { cronEnablementKeys, resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import {
@@ -93,7 +93,12 @@ export async function loadWriteOffRouteContext(
   let inventoryAccountMissing = false
   if (await readStockAdjustmentReasonCostRequired(client)) {
     const accounting = await getAccountingSettings()
-    inventoryAccountMissing = Boolean(accounting.connector) && !accounting.inventoryAccount
+    // The same test the write path applies (stock-adjustment-policy.ts): the account is owed only when the journal would post. With the inventory-adjustment
+    // sync type off (or the sync disabled) align-down proceeds without it, so the advice must not tell the operator to adjust by hand.
+    const verdict = accounting.connector && !accounting.inventoryAccount
+      ? (await accountingPostingVerdictForChart(accounting.connector, 'INVENTORY_ADJUSTMENT')).verdict
+      : null
+    inventoryAccountMissing = inventoryAccountRefusal({ reasonCostRequired: true, connectorPresent: Boolean(accounting.connector), verdict, inventoryAccount: accounting.inventoryAccount })
   }
   const { getAllCronJobs } = await import('@/lib/cron-jobs')
   const jobs = getAllCronJobs()
