@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import { logActivity } from '@/lib/activity-log'
 import { requireApiAuth, type AuthSession } from '@/lib/auth/server'
 import {
+  canAccessOrderAttachmentCategory,
   canEditOrderAttachments,
   canViewOrderAttachments,
   createOrderAttachment,
@@ -10,6 +11,7 @@ import {
   releaseReservedOrderAttachmentFile,
   reserveOrderAttachmentFile,
   softDeleteOrderAttachment,
+  parseOrderAttachmentCategory,
   type OrderAttachmentKind,
 } from '@/lib/domain/order-attachments'
 import { newOrderAttachmentStoredName, storeOrderAttachmentFile } from '@/lib/order-attachment-storage'
@@ -103,14 +105,24 @@ export async function handleUpload(req: Request, params: Params): Promise<NextRe
   const body = await readBodyCapped(req, MAX_ORDER_ATTACHMENT_BYTES + MULTIPART_ENVELOPE_ALLOWANCE)
   if (body === null) return json({ error: `File too large. Maximum ${Math.round(MAX_ORDER_ATTACHMENT_BYTES / (1024 * 1024))}MB.` }, 413)
   let file: File | null = null
+  let form: FormData
   try {
-    const form = await new Request(req.url, { method: 'POST', headers: { 'content-type': req.headers.get('content-type') ?? '' }, body: new Uint8Array(body) }).formData()
+    form = await new Request(req.url, { method: 'POST', headers: { 'content-type': req.headers.get('content-type') ?? '' }, body: new Uint8Array(body) }).formData()
     const entry = form.get('file')
     if (entry instanceof File) file = entry
   } catch {
     return json({ error: 'Invalid upload' }, 400)
   }
   if (!file) return json({ error: 'No file' }, 400)
+
+  // PURCHASE uploads must name a document category (a quote and a packing list are gated differently). A sales attachment has none: it is stored as OTHER and
+  // the field is ignored. Checked before the file is validated or stored, so a refused category writes nothing.
+  let category: ReturnType<typeof parseOrderAttachmentCategory> = null
+  if (kind === 'purchase') {
+    category = parseOrderAttachmentCategory(form.get('category'))
+    if (!category) return json({ error: 'Choose the document type' }, 400)
+    if (!canAccessOrderAttachmentCategory(session.user.role, kind, category)) return json({ error: 'Forbidden' }, 403)
+  }
 
   const buffer = Buffer.from(await file.arrayBuffer())
   const verdict = validateOrderAttachment(file.name, buffer)
@@ -147,6 +159,7 @@ export async function handleUpload(req: Request, params: Params): Promise<NextRe
     byteSize: buffer.length,
     sha256: createHash('sha256').update(buffer).digest('hex'),
     uploadedByUserId: session.user.id,
+    category: category ?? 'OTHER',
   }).catch(async (error) => {
     await releaseReservedOrderAttachmentFile(stored.storedName).catch(() => undefined)
     throw error
@@ -166,7 +179,7 @@ export async function handleUpload(req: Request, params: Params): Promise<NextRe
     action: 'attachment_uploaded',
     description: 'Attached a document to the order',
     userId: session.user.id,
-    metadata: { attachmentId: created.id, mimeType: verdict.mimeType, sizeBytes: buffer.length, ...fileScanAuditMetadata(stored.scan) },
+    metadata: { attachmentId: created.id, ...(category ? { category } : {}), mimeType: verdict.mimeType, sizeBytes: buffer.length, ...fileScanAuditMetadata(stored.scan) },
   })
   return json({ id: created.id }, 201)
 }
@@ -175,7 +188,8 @@ export async function handleDownload(_req: Request, params: Params): Promise<Nex
   const gate = await authorise(params.kind, 'view')
   if (gate.response) return gate.response
   const row = params.id ? await findOrderAttachment(gate.kind, params.orderId, params.id) : null
-  if (!row) return json({ error: 'Not found' }, 404)
+  // A priced document is NOT FOUND to a role without inventory.prices (same answer as an unknown id, so its existence is not confirmed).
+  if (!row || !canAccessOrderAttachmentCategory(gate.session.user.role, gate.kind, row.category)) return json({ error: 'Not found' }, 404)
   const filepath = resolveOrderAttachmentFilePath(row.storedName)
   if (!filepath) return json({ error: 'Not found' }, 404)
   try {
@@ -195,7 +209,9 @@ export async function handleDelete(_req: Request, params: Params): Promise<NextR
   const gate = await authorise(params.kind, 'edit')
   if (gate.response) return gate.response
   const { kind, session } = gate
-  const removed = params.id ? await softDeleteOrderAttachment(kind, params.orderId, params.id) : null
+  const existing = params.id ? await findOrderAttachment(kind, params.orderId, params.id) : null
+  if (!existing || !canAccessOrderAttachmentCategory(session.user.role, kind, existing.category)) return json({ error: 'Not found' }, 404)
+  const removed = await softDeleteOrderAttachment(kind, params.orderId, params.id!)
   if (!removed) return json({ error: 'Not found' }, 404)
   await logActivity({
     entityType: ENTITY[kind].entityType,
@@ -204,7 +220,7 @@ export async function handleDelete(_req: Request, params: Params): Promise<NextR
     action: 'attachment_deleted',
     description: 'Removed a document from the order',
     userId: session.user.id,
-    metadata: { attachmentId: params.id, mimeType: removed.mimeType, sizeBytes: removed.byteSize },
+    metadata: { attachmentId: params.id, ...(kind === 'purchase' ? { category: existing.category } : {}), mimeType: removed.mimeType, sizeBytes: removed.byteSize },
   })
   return json({ ok: true }, 200)
 }
