@@ -29,7 +29,7 @@ export type ForeignAsnMarkRow = {
 export const FOREIGN_ASN_REASON_MIN = 3
 export const FOREIGN_ASN_REASON_MAX = 500
 
-type Client = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark' | 'wmsAsnMap' | 'purchaseOrder' | 'stockTransfer' | 'activityLog' | '$queryRaw'>
+type Client = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark' | 'wmsAsnMap' | 'purchaseOrder' | 'stockTransfer' | 'activityLog' | '$queryRaw' | 'wmsAsnPushAttempt'>
 type ReadClient = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark'>
 
 export function normalizeForeignAsnReason(reason: unknown): string | null {
@@ -119,22 +119,16 @@ export async function markForeignAsn(
     }
   }
 
-  // An open reservation whose remote create was attempted (or is in flight) may have LANDED as this very ASN with IMS not yet having recorded it.
-  const unresolvedCreate = await client.wmsAsnMap.findFirst({
-    where: {
-      connector: input.connector,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      status: { in: ['CREATE_PENDING', 'CREATE_IN_FLIGHT'] },
-      closedAt: null,
-      remoteCreateAttemptedAt: { not: null },
-    },
+  // A push that was SENT for this source and whose outcome is unknown may have landed as this very ASN. This reads the durable push record, not
+  // the reservation row (which a discard or retirement removes, and which is stamped even when nothing was pushed).
+  const unresolvedCreate = await client.wmsAsnPushAttempt.findFirst({
+    where: { connector: input.connector, sourceType: input.sourceType, sourceId: input.sourceId, resolvedAt: null },
     select: { id: true },
   })
   if (unresolvedCreate) {
     return {
       success: false,
-      error: 'IMS has an ASN create for this order whose result is not known: its own create may have landed as this ASN. Wait for it to settle (or resolve it) before marking any ASN as warehouse-made.',
+      error: 'IMS sent an ASN create for this order and does not know the result: its own create may have landed as this ASN. Resolve that first (check the warehouse, cancel or close the ASN there so a retry can prove it is gone), then mark.',
     }
   }
 

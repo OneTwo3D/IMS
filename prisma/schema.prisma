@@ -5644,6 +5644,20 @@ model WmsForeignAsnMark {
   @@map("wms_foreign_asn_marks")
 }
 
+/// A remote ASN create that was actually SENT (written just before the push, outliving the reservation row). `resolvedAt` null = the outcome is not
+/// known; the operator "mark a warehouse ASN as foreign" action refuses while one is open for the source, since the push may have landed as that ASN.
+model WmsAsnPushAttempt {
+  id         String           @id @default(cuid())
+  connector  String
+  sourceType WmsAsnSourceType
+  sourceId   String           @map("source_id")
+  createdAt  DateTime         @default(now()) @map("created_at")
+  resolvedAt DateTime?        @map("resolved_at")
+
+  @@index([connector, sourceType, sourceId, resolvedAt], map: "wms_asn_push_attempts_source_idx")
+  @@map("wms_asn_push_attempts")
+}
+
 model WmsAsnLineMap {
   id                     String    @id @default(cuid())
   asnMapId               String

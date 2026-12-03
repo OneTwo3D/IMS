@@ -10,7 +10,7 @@ type Mark = { id: string; connector: string; sourceType: string; sourceId: strin
 const marks: Mark[] = []
 const audits: Array<Record<string, unknown>> = []
 const mappedIds = new Set<string>()
-const unresolvedCreates = new Set<string>()
+const unresolvedCreates = new Set<string>() // `${connector}|${sourceId}` with an unresolved push attempt
 const locks: string[] = []
 const permissionsAsked: string[] = []
 let deniedPermission: string | null = null
@@ -23,11 +23,10 @@ const fakeDb = {
     delete: async ({ where }: { where: { id: string } }) => { marks.splice(marks.findIndex((m) => m.id === where.id), 1) },
   },
   wmsAsnMap: {
-    findFirst: async ({ where }: { where: { connector: string; externalAsnId?: string; sourceId?: string; status?: unknown } }) => {
-      if (where.externalAsnId !== undefined) return mappedIds.has(`${where.connector}|${where.externalAsnId}`) ? { id: 'map-1' } : null
-      // The open-reservation lookup: scoped by connector AND source, and only an attempted, unclosed CREATE_PENDING/CREATE_IN_FLIGHT row.
-      return unresolvedCreates.has(`${where.connector}|${where.sourceId}`) ? { id: 'map-2' } : null
-    },
+    findFirst: async ({ where }: { where: { connector: string; externalAsnId: string } }) => (mappedIds.has(`${where.connector}|${where.externalAsnId}`) ? { id: 'map-1' } : null),
+  },
+  wmsAsnPushAttempt: {
+    findFirst: async ({ where }: { where: { connector: string; sourceId: string; resolvedAt: null } }) => (unresolvedCreates.has(`${where.connector}|${where.sourceId}`) ? { id: 'att-1' } : null),
   },
   $queryRaw: async (strings: TemplateStringsArray) => { locks.push(strings.join('?')); return [] },
   purchaseOrder: { findUnique: async ({ where }: { where: { id: string } }) => (where.id === 'po-1' ? { reference: 'PO-1' } : null) },
@@ -123,7 +122,7 @@ test('refuses while an attempted, unresolved own create exists for this source (
   const { markForeignAsn } = await import('../lib/domain/wms/foreign-asn-marks.ts')
   const result = await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'PURCHASE_ORDER', sourceId: 'po-1', externalAsnId: '6117', reason: 'valid reason', userId: 'op-1' })
   assert.equal(result.success, false)
-  assert.match((result as { error: string }).error, /own create may have landed/)
+  assert.match((result as { error: string }).error, /create for this order and does not know the result/)
   assert.equal(marks.length, 0)
   assert.equal(audits.length, 0)
 })
@@ -188,3 +187,16 @@ for (const [label, markName, unmarkName, permission, sourceId, entity] of [
     assert.equal(audits.length, 0)
   })
 }
+
+test('the creators write the durable push record before createAsn, and resolve it on success and on a proven-absent lookup (source pin)', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../app/actions/mintsoft-sync.ts', import.meta.url), 'utf8')
+  for (const type of ['PURCHASE_ORDER', 'STOCK_TRANSFER']) {
+    const record = source.indexOf(`recordMintsoftAsnPushAttempt('${type}'`)
+    assert.ok(record > 0, `${type} records the push attempt`)
+    assert.ok(source.indexOf('connector.createAsn(', record) - record < 400, `${type}: the record is written immediately before the push`)
+    assert.ok(source.includes(`resolveMintsoftAsnPushAttempts('${type}', String(parsedId.data), lookupStartedAt)`), `${type} resolves on a complete lookup`)
+    assert.ok(source.includes(`resolveMintsoftAsnPushAttempts('${type}', String(parsedId.data))\n`), `${type} resolves when an ASN is recorded`)
+  }
+  assert.equal(source.includes('remoteCreateAttemptedAt: { not: null }'), false)
+})

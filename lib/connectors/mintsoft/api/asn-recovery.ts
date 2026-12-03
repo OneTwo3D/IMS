@@ -261,7 +261,9 @@ function refusalFor(
     case 'warehouse':
       return new MintsoftAsnRecoveryWarehouseMismatchError(asn.externalAsnId, difference.remoteWarehouseId, criteria.externalWarehouseId)
     case 'lineIdentityUnreadable':
-      return new MintsoftAsnRecoveryLineIdentityUnreadableError([asn.externalAsnId], criteria.reference.trim())
+      // UNREACHABLE by construction: `decideMintsoftAsnCreation` answers every unreadable row before it asks for a single-candidate refusal, because
+      // only it knows the map state that decides which ids are markable. Failing loudly beats a refusal that silently offers no button.
+      throw new Error(`Mintsoft ASN ${asn.externalAsnId}: an unreadable line identity reached the single-candidate refusal (unreachable).`)
     case 'same':
     case 'reference':
     case 'operatorMarkedForeign':
