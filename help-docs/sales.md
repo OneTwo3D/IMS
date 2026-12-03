@@ -283,6 +283,23 @@ the order and use **Discard shipments**. That deletes the remaining non-dispatch
 any already-dispatched one (reverse those with a refund), records what it removed — including
 tracking numbers — in the activity log, and is safe to repeat.
 
+#### Releasing leftover allocation on a completed order
+
+A **completed** order can be left holding allocation for units that never shipped, or a draft (pending)
+shipment that was never dispatched. The Stock Allocation panel does not show on a completed order, and
+the nightly Allocated Inventory reversal for that order keeps waiting ("needs a person") until nothing
+is left to ship. **Admin and Manager** users see **Release leftover allocation / discard drafts** on
+the completed order's page, but only when there is something to release or discard. It lists exactly
+what will change (the draft shipments to delete, and per line, product and warehouse the allocation to
+release), asks for a **reason** (required, kept in the activity log) and a confirmation. It then, in
+one step: deletes the order's draft shipments, and releases each allocation down to what shipped, back
+to stock, through the same release as a normal deallocation, so stock and the Allocated Inventory
+accounting reversal move the same way. Allocation behind shipped units is never released, and a
+shipment in picking or packing is never touched (dispatch it instead). Draft shipments are **not**
+discarded, and nothing at all changes, when the order has been sent to the warehouse or has a recorded
+despatch: sort the warehouse order out first. Safe to repeat: with nothing left it does nothing. The
+nightly run then reverses the order's Allocated Inventory itself; do not post it by hand.
+
 #### Reopening a picked or packed shipment
 
 A shipment can only move forward, but a **picking or packed** one can be sent back to a pending draft

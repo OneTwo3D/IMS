@@ -2128,6 +2128,71 @@ test('completed-order trim retry: a stale PENDING draft makes the order wait, th
   }
 })
 
+test('completed-order release action: stale PENDING draft + stale allocation -> Admin/Manager release -> the nightly trim retry no longer waits; repeat is a no-op', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  const { mock } = await import('node:test')
+  const realAuth = await import('@/lib/auth/server')
+  const actor = await rig.db.user.create({ data: { email: `${suffixOf()}@release.test`, name: 'release tester', role: 'MANAGER', active: true, passwordHash: 'x' }, select: { id: true } })
+  const session = { user: { id: actor.id, role: 'MANAGER' } }
+  const mocked = mock.module('@/lib/auth/server', { namedExports: { ...realAuth, requireRole: async () => session } })
+  const mockedCache = mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const stale = await seed(rig, suffixOf(), { allocatedAt: noonDaysAgo(6), invoice: null })
+    fixtures.push(stale)
+    await stale.ship(2)
+    await rig.db.salesOrder.update({ where: { id: stale.orderId }, data: { status: 'COMPLETED', revenueDeferralBasis: 'INVOICE', allocationBatchAmount: 40, inventoryAllocatedDate: new Date() } })
+    await rig.db.stockLevel.updateMany({ where: { productId: stale.productId, warehouseId: stale.mainId }, data: { quantity: 10, reservedQty: 2 } })
+    await rig.db.shipment.create({ data: { orderId: stale.orderId, warehouseId: stale.mainId, status: 'PENDING', lines: { create: [{ lineId: stale.lineId, productId: stale.productId, qty: 2, costLayerSnapshot: [] }] } } })
+    await refuseReversal(rig, stale.orderId, 'allocation_reversal_trim', false)
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+
+    const before = await rig.runDailyBatchSync()
+    assert.equal(before.errors.filter((e) => /Group A1 Allocated reversal: order .*waits/.test(e)).length, 1, 'PRECONDITION: the retry waits')
+
+    const { releaseCompletedOrderLeftovers, getCompletedOrderLeftovers } = await import('@/app/actions/allocation')
+    const preview = await getCompletedOrderLeftovers(stale.orderId)
+    assert.ok(preview.success && preview.view, 'the preview has something to show')
+    assert.equal(preview.view.plan.drafts.length, 1)
+    assert.equal(preview.view.plan.releases[0].releaseQty, '2')
+
+    assert.equal((await releaseCompletedOrderLeftovers(stale.orderId, 'x')).success, false, 'a reason is required')
+    const released = await releaseCompletedOrderLeftovers(stale.orderId, 'stale draft left after partial dispatch')
+    assert.equal(released.success, true, released.error)
+    assert.equal(released.discardedDraftCount, 1)
+    assert.equal(released.releasedQty, '2')
+    assert.equal(await rig.db.shipment.count({ where: { orderId: stale.orderId, status: 'PENDING' } }), 0, 'the draft is gone')
+    assert.equal(Number((await rig.db.orderAllocation.findFirstOrThrow({ where: { orderId: stale.orderId } })).qty), 2, 'allocation is down to what shipped')
+    assert.equal(await rig.db.shipment.count({ where: { orderId: stale.orderId, status: 'SHIPPED' } }), 1, 'the shipped shipment is untouched')
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: stale.productId, warehouseId: stale.mainId } })).reservedQty), 0, 'the reservation went back')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: stale.orderId, action: 'completed_order_allocation_released' } }), 1)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: stale.orderId, action: 'completed_order_drafts_discarded' } }), 1)
+
+    const again = await releaseCompletedOrderLeftovers(stale.orderId, 'repeat of the same release')
+    assert.deepEqual([again.success, again.discardedDraftCount, again.releasedRowCount], [true, 0, 0], 'idempotent: nothing left, nothing written')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: stale.orderId, action: 'completed_order_allocation_released' } }), 1, 'no second audit row')
+
+    const after = await rig.runDailyBatchSync()
+    assert.equal(after.errors.filter((e) => /Group A1 Allocated reversal: order .*waits/.test(e)).length, 0, 'the retry no longer waits')
+    // It now reaches the reversal itself. This fixture carries no A2 pass history, so the reversal is refused for that reason (a fixture matter,
+    // not a wait): what matters here is that the order is no longer parked behind its leftovers.
+    assert.ok(
+      after.errors.some((e) => /Group A1 Allocated reversal: order .*Allocated Inventory reversal for its unshipped units was refused/.test(e))
+      || (await reversalRefusals(rig, stale.orderId)).every((r) => r.resolvedAt !== null),
+      'the retry proceeded to the reversal itself',
+    )
+  } finally {
+    mocked.restore()
+    mockedCache.restore()
+    await clean(rig, fixtures)
+    await rig.db.activityLog.deleteMany({ where: { userId: actor.id } })
+    await rig.db.user.delete({ where: { id: actor.id } })
+    await close(rig)
+  }
+})
+
 test('completed-order trim retry LOW-1: allocated vs shipped is keyed by (line, product, warehouse): a sibling component shipped over its allocation does not hide a scope still holding units', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []

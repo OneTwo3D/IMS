@@ -13,6 +13,7 @@
  *   Per-shipment, with FIFO cost layer consumption.
  */
 
+import { completedOrderStillHoldsUndispatched } from '@/lib/domain/sales/completed-order-leftovers'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
 import { destinationAndOperationForSyncType, xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
@@ -3269,28 +3270,13 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 tx.orderAllocation.findMany({ where: { orderId: order.id }, select: { lineId: true, productId: true, warehouseId: true, qty: true } }),
                 tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true, warehouseId: true, lines: { select: { lineId: true, productId: true, qty: true } } } }),
               ])
-              // Keyed by (line, product, warehouse): a bundle line's components, or one line split over warehouses, are separate scopes, and a sum
-              // per line would let an over-shipped sibling hide a scope that still holds allocated units.
-              const scopeKey = (lineId: string, productId: string, warehouseId: string) => `${lineId}|${productId}|${warehouseId}`
-              const allocated = new Map<string, Prisma.Decimal>()
-              for (const row of allocations) {
-                const key = scopeKey(row.lineId, row.productId, row.warehouseId)
-                allocated.set(key, (allocated.get(key) ?? toDecimal(0)).add(toDecimal(row.qty)))
-              }
-              const dispatched = new Map<string, Prisma.Decimal>()
-              for (const shipment of shipments) {
-                if (shipment.status !== 'SHIPPED') continue
-                for (const line of shipment.lines) {
-                  const key = scopeKey(line.lineId, line.productId, shipment.warehouseId)
-                  dispatched.set(key, (dispatched.get(key) ?? toDecimal(0)).add(toDecimal(line.qty)))
-                }
-              }
-              const undispatchedUnits = [...allocated].some(([key, qty]) => qty.greaterThan(dispatched.get(key) ?? 0))
-              if (undispatchedUnits || shipments.some((shipment) => shipment.status !== 'SHIPPED')) return 'waits' as const
+              // The one definition of "something is left to ship" (keyed per line, product and warehouse) is shared with the order page's
+              // release action, so the wait and its remedy cannot disagree.
+              if (completedOrderStillHoldsUndispatched(allocations, shipments)) return 'waits' as const
             }
             return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
           })
-          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). No order-page action releases an allocation or deletes a draft shipment on a completed order, so dispatch what is left or ask an engineer to clear it; the nightly run retries it once nothing is left to ship`)
+          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). Dispatch what is left, or an Admin or Manager can use "Release leftover allocation / discard drafts" on the completed order's page to release the allocation and discard the undispatched drafts; the nightly run retries it once nothing is left to ship`)
           else {
             attempts += 1
             if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))

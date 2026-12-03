@@ -4,9 +4,10 @@ import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import type { ShipmentServiceClient } from '@/lib/domain/sales/shipment-service'
 import { revalidatePath } from 'next/cache'
 import type { Prisma } from '@/app/generated/prisma/client'
+import { z } from 'zod'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { requireInternalUser, requirePermission, requireRole } from '@/lib/auth/server'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { describeDespatchAdjustment } from '@/lib/domain/sales/despatch-instant'
 import { enqueueStockSync, pushOrderDeliveryMetadata } from '@/lib/shopping'
@@ -48,10 +49,17 @@ import {
 import {
   EMPTY_PENDING_SHIPMENT_RECONCILIATION,
   reconcilePendingShipments,
+  type PendingShipmentReconciliation,
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
 import {
+  completedOrderLeftoversIsEmpty,
+  loadCompletedOrderLeftoverPlan,
+  type CompletedOrderLeftoverPlan,
+} from '@/lib/domain/sales/completed-order-leftovers'
+import {
   confirmSalesOrderShipments,
+  deleteNonDispatchedShipmentsInTx,
   discardCancelledOrderShipmentsInTx,
   reconcileOrderAfterShipment,
   reopenShipmentForRepack,
@@ -560,6 +568,349 @@ async function isQuarantineAllocationTarget(warehouseId: string): Promise<boolea
   return isQuarantineTargetWarehouse(db, warehouseId)
 }
 
+/**
+ * The body of `updateAllocation`, run inside a transaction whose order lock the CALLER already holds. Shared with the completed-order release
+ * action, which shrinks several rows in one transaction: one implementation of the release (reservation, accounting record trim, draft
+ * reconciliation, integrity check), so a release there moves stock and the accounting reversal exactly as a manual edit does.
+ *
+ * `shrinkOnly` (the release action): the availability check is skipped for a same-warehouse reduction, which can never need stock.
+ */
+async function applyAllocationUpdateInTx(
+  tx: Prisma.TransactionClient,
+  alloc: { orderId: string; lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal | number | string },
+  allocationId: string,
+  newWarehouseId: string,
+  newQty: number,
+  userId: string,
+  shrinkOnly = false,
+  nextAllocations?: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>,
+): Promise<PendingShipmentReconciliation> {
+  let pendingShipmentReconciliation = EMPTY_PENDING_SHIPMENT_RECONCILIATION
+  // Switch return_condition_check_enabled, RE-CHECKED under the warehouse row lock (shared; the type change takes it exclusively), so a
+  // warehouse turned into quarantine between the pre-check and this write is still refused.
+  if (newQty > 0 && (newWarehouseId !== alloc.warehouseId || toDecimal(newQty).gt(toDecimal(alloc.qty))) && await quarantineTargetUnderLock(tx, newWarehouseId)) {
+    throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
+  }
+  await assertNotQuoteUnderLock(tx, alloc.orderId, 'stock cannot be allocated to it')
+
+  // o3d-4kfh: RE-READ THE ROW UNDER THE ORDER LOCK, and derive EVERYTHING from that read.
+  //
+  // The snapshot above is taken outside the transaction, so a concurrent editor of a SIBLING
+  // row can commit between it and the lock. Everything below — the availability headroom, the
+  // committed floor, and above all the residual this path RELEASES — is derived from the
+  // allocation's own quantity, and `reservedQty` is a per-(product, warehouse) aggregate shared
+  // with every other order. Releasing a stale quantity is therefore not a lost update on this
+  // row, it is theft from the neighbours: rows A=10 and B=3 in one scope, two editors both
+  // reading A=10, the first writing A=8 (aggregate 11) and the second releasing its stale 10 and
+  // writing A=9 leaves the aggregate at 10 while the rows claim 12 — B silently short by two.
+  // The guarded decrement cannot catch it (11 >= 10 succeeds) and validateAllocationIntegrity
+  // never looks at stock levels, so it committed silently. Exactly the theft the residual
+  // release exists to stop, arriving through a TOCTOU instead of through the floor.
+  const locked = await tx.orderAllocation.findUnique({
+    where: { id: allocationId },
+    select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true },
+  })
+  if (!locked) {
+    throw new Error('This allocation no longer exists — someone else changed it while you were editing. Reload and retry.')
+  }
+  // Identity or quantity moving under the operator invalidates the numbers the FORM was filled
+  // in against, not just the ones this function recomputes, so fail closed rather than silently
+  // applying an edit to a row that is no longer the one that was shown.
+  if (
+    locked.orderId !== alloc.orderId
+    || locked.lineId !== alloc.lineId
+    || locked.productId !== alloc.productId
+    || locked.warehouseId !== alloc.warehouseId
+    || !toDecimal(locked.qty).eq(toDecimal(alloc.qty))
+  ) {
+    throw new Error('This allocation changed while you were editing it. Reload and retry.')
+  }
+
+  // The release action DECLARES the set it leaves behind: that is the journal-safe path, the only one open to an order whose shipments the
+  // daily accounting run has already journaled (every shipped order). A manual edit declares nothing and keeps the blanket refusal.
+  await resetAllocationAccountingIfStaged(tx, locked.orderId, nextAllocations ? { nextAllocations } : {})
+
+  await lockStockLevels(tx, [locked.productId], Array.from(new Set([locked.warehouseId, newWarehouseId])))
+
+  const stockLevels = await tx.stockLevel.findMany({
+    where: { productId: locked.productId, warehouseId: { in: Array.from(new Set([locked.warehouseId, newWarehouseId])) } },
+    select: { productId: true, warehouseId: true, quantity: true, reservedQty: true },
+  })
+  const stockMap = buildAvailableStockMap(stockLevels).get(locked.productId) ?? new Map()
+  // o3d-4kfh r7 (Codex finding 4): QUANTISED TO THE PERSISTED SCALE BEFORE ANYTHING READS IT.
+  //
+  // `OrderAllocation.qty` is `Decimal(12,4)`, so an operator entry of 0.33335 is not a quantity
+  // IMS can hold — it is a quantity Postgres will store as 0.3334. Deciding feasibility, the
+  // committed floor, the write and the reservation delta against the unrounded value made those
+  // four disagree with each other and with the row: the row held 0.3334 while `reservedQty`
+  // received 0.33335, and the next release of that scope either failed closed or took the
+  // 0.00005 difference out of another order sharing the (product, warehouse) aggregate. That is
+  // the same drift the allocator's own `canonicalAllocationQty` call removed — one definition,
+  // used by every producer, or the fix only holds on one path.
+  const requestedQty = canonicalAllocationQty(toDecimal(newQty))
+  // Both terms are RAW quantities and the dispatched part cancels: the row gives back
+  // `qty − dispatched` and takes `newQty − dispatched`, so `newQty <= available + qty` is the
+  // same inequality with the dispatch subtracted from both sides. It only holds while the row
+  // stays in one warehouse, which the dispatch guard below is what enforces.
+  const effectiveAvailable = (stockMap.get(newWarehouseId) ?? toDecimal(0))
+    .add(locked.warehouseId === newWarehouseId ? toDecimal(locked.qty) : toDecimal(0))
+
+  if (!(shrinkOnly && newWarehouseId === locked.warehouseId && requestedQty.lte(toDecimal(locked.qty))) && requestedQty.gt(effectiveAvailable)) {
+    throw new Error(`Only ${roundQuantity(effectiveAvailable, 4).toString()} available in this warehouse`)
+  }
+
+  // o3d-4kfh: reservations move by RESIDUAL, not by retained allocation quantity. Dispatch
+  // decrements reservedQty and keeps the OrderAllocation row, so on a partially dispatched line
+  // `locked.qty` is more than this order still holds — releasing it asked the shared
+  // (product, warehouse) aggregate for units that belong to other orders. This path has no
+  // dispatched-shipment guard at all, so it is fully exposed to that.
+  // ONE snapshot, TWO readings (o3d-4kfh). The guards below are about COMMITMENT — every
+  // non-PENDING shipment line — while the reservation delta is about DISPATCH, the strict
+  // subset that has actually given reservation back. Deriving both from the same query is what
+  // stops them disagreeing about a shipment that changes status mid-flight.
+  const committedLines = await loadCommittedAllocationLines(tx, locked.orderId)
+  const committedByScope = sumDispatchedQtyByAllocationScope(committedLines)
+  const dispatchedByScope = sumDispatchedQtyByAllocationScope(
+    dispatchedAllocationLines(committedLines),
+  )
+  const sourceScope = {
+    lineId: locked.lineId,
+    productId: locked.productId,
+    warehouseId: locked.warehouseId,
+  }
+  const sourceKey = allocationScopeKey(sourceScope)
+  const sourceCommitted = committedByScope.get(sourceKey) ?? toDecimal(0)
+
+  // o3d-4kfh: COMMITTED HISTORY DOES NOT MOVE, and it does not shrink.
+  //
+  // The floor is the COMMITTED quantity, not the dispatched one. A PICKING or PACKED shipment
+  // has released no reservation, but it is just as attached to the row it was picked from: a
+  // shipment line carries the lineId and productId, its shipment carries the warehouseId, and
+  // that (lineId, warehouseId, productId) triple is the only thing tying the two together.
+  // Guarding on dispatch alone let a row covering 5 PICKING units be cut to 4 — the reservation
+  // fell to 4 while a 5-unit shipment stayed dispatchable, so the dispatch then either failed
+  // outright or took its missing unit out of another order's share of the shared
+  // (product, warehouse) reservation. validateAllocationIntegrity does not catch it: it only
+  // rejects coverage ABOVE the remaining demand, never below the commitment.
+  //
+  // Relocating or deleting the row strands the commitment the same way: `qty − committed` is
+  // then computed at a scope with no shipment (so the destination reserves those units all over
+  // again) while the source scope keeps a shipment with no row to net it out of. W1 holding 10
+  // with 5 shipped, moved to a W2 row of 4 at newQty 10, released 5, wrote a W2 row of 14 and
+  // reserved 10 — 14 live reserved units where 9 is correct, and the W1 history gone. Large
+  // enough orders pass validateAllocationIntegrity, so it committed.
+  //
+  // Refusing is the whole fix. Splitting the row (leave `committed` behind at W1, move the
+  // rest) would need an operator answer this action cannot supply — whether `newQty` means the
+  // moved remainder or the row total — and the operator can already express either intent with
+  // a commitment-sized edit here plus an addAllocation at the destination.
+  if (sourceCommitted.gt(0)) {
+    if (newWarehouseId !== locked.warehouseId) {
+      throw new Error(
+        `Cannot move this allocation to another warehouse: ${sourceCommitted.toString()} unit(s) are already `
+        + 'committed to shipments picked from it. Committed quantity stays with the warehouse its shipment '
+        + 'was raised against — cancel or ship those shipments first, or reduce this allocation to its '
+        + 'committed quantity and add a new allocation in the other warehouse instead.',
+      )
+    }
+    if (requestedQty.lt(sourceCommitted)) {
+      throw new Error(
+        `Cannot reduce this allocation below ${sourceCommitted.toString()}: that many unit(s) are already `
+        + 'committed to shipments (picked, packed or shipped) from it, and the allocation row is what the '
+        + 'shipment, the reservation residual and the accounting sub-ledger net against.',
+      )
+    }
+  }
+
+  const releaseQty = residualAllocationQty({ ...sourceScope, qty: locked.qty }, dispatchedByScope)
+
+  await applyAllocationReservationDelta(tx, [{
+    productId: locked.productId,
+    warehouseId: locked.warehouseId,
+    qty: releaseQty,
+  }], 'release', locked.orderId)
+
+  // -------------------------------------------------------------------------------------
+  // o3d-0i5y r11 (Codex round 11, finding 1) — WHERE GROUP A2'S POSTED RECORD STANDS, READ
+  // UNDER THE LOCK THIS WRITE IS ABOUT TO TAKE ANYWAY.
+  //
+  // r10 read it at the top of the action and wrote the plan drawn from it at the bottom, which
+  // is the same defect r10 had just fixed in Group A2 one file away: the record it plans from is
+  // rewritten in place by `updateSnapshotsForCostLayerChange` when a landed cost lands late, and
+  // that sweep takes NO sales-order lock (it selects by cost layer, across every table carrying
+  // a snapshot). So it commits freely in that window and the plan writes it straight back out.
+  //
+  //   the row holds 10 units A2 pinned and posted at £4 (£40 into Allocated Inventory,
+  //   `postedUnitCostBase` 4.000000). The operator reduces it to 6. Mid-edit a landed cost
+  //   reprices that layer £4 -> £5: the correction rewrites `unitCostBase` to 5.000000 on this
+  //   very row and posts the £10 to COGS/Inventory, never to Allocated Inventory — which is why
+  //   `postedUnitCostBase` stays at £4.
+  //   BEFORE r11: the trim is serialized from the £4 array read at the top, so the row is
+  //     written back at £4 and the correction is gone. The row says 6 x £4 = £24 where the
+  //     corrected pin says 6 x £5 = £30, Group B relieves those six at £4 when they ship, and
+  //     £6 of real cost never reaches cost of sales — permanently, and a later refund reverses
+  //     the same £6 short.
+  //   AFTER r11: the base is re-read under the row lock and the trim lands on the CORRECTED
+  //     entry, so the row keeps 6 x £5 = £30. The reversal is unchanged at £16 — 4 units at the
+  //     £4 A2 recorded posting — because no revaluation touches `postedUnitCostBase`.
+  //
+  // TAKEN HERE, NOT AT THE TOP OF THE TRANSACTION, and deliberately: see
+  // `lockAccountedRecordsForScope`. This is the statement before the first allocation-row write,
+  // which is where these rows are locked in any case, so no new lock ordering is created.
+  //
+  // Scoped to this (line, product) because that is the grain the carry-over pools at, and the
+  // only grain this action can honestly speak for: it edits ONE row, and the units it moves can
+  // only ever land on a row of the same line and product. Every other row on the order is
+  // untouched, so including them would be inventing a claim about a set nobody declared — the
+  // exact thing `resetAllocationAccountingIfStaged`'s undeclared-caller path refuses to do.
+  // -------------------------------------------------------------------------------------
+  const lockedScopeRecords = await lockAccountedRecordsForScope(
+    tx,
+    locked.orderId,
+    locked.lineId,
+    locked.productId,
+  )
+
+  // o3d-4kfh r7: the DELETE test is on the quantised value, because that is the quantity the
+  // row would hold. `newQty === 0` let 0.00004 through to a row Postgres stores as 0.0000 —
+  // an allocation row claiming nothing, which every structural check then reads as a component
+  // missing from the set — while the reservation moved by 0.00004.
+  // The allocation set is about to change: the warehouse's part of the order must be re-derived.
+  await markWmsScopeDirtyInTx(tx, locked.orderId)
+  if (requestedQty.lte(0)) {
+    await tx.orderAllocation.delete({ where: { id: allocationId } })
+  } else {
+    const mergeTarget = await tx.orderAllocation.findUnique({
+      where: {
+        lineId_warehouseId_productId: {
+          lineId: locked.lineId,
+          warehouseId: newWarehouseId,
+          productId: locked.productId,
+        },
+      },
+    })
+    const isMerge = Boolean(mergeTarget && mergeTarget.id !== allocationId)
+    // Quantity already sitting at the destination row, whose reservation was NOT released above.
+    const retainedAtDestination = isMerge ? toDecimal(mergeTarget!.qty) : toDecimal(0)
+
+    if (isMerge) {
+      await tx.orderAllocation.update({
+        where: { id: mergeTarget!.id },
+        data: { qty: retainedAtDestination.add(requestedQty) },
+      })
+      await tx.orderAllocation.delete({ where: { id: allocationId } })
+    } else {
+      await tx.orderAllocation.update({
+        where: { id: allocationId },
+        data: { warehouseId: newWarehouseId, qty: requestedQty },
+      })
+    }
+
+    // Reserve the CHANGE in the destination row's residual. On a merge the destination already
+    // holds a live reservation for its own residual; re-reserving its whole residual would
+    // double-count it.
+    const destinationScope = {
+      lineId: locked.lineId,
+      productId: locked.productId,
+      warehouseId: newWarehouseId,
+    }
+    // o3d-4kfh r7 (Codex finding 4): the AFTER side comes from the ROW AS PERSISTED, re-read
+    // through this transaction — the same rule the allocator follows. `requestedQty` is already
+    // quantised, so the two agree; re-reading is what keeps that a property of the database
+    // rather than of our arithmetic staying in step with `numeric(12,4)` by hand. The BEFORE
+    // side is `retainedAtDestination`, which was itself read from the row.
+    const writtenDestination = await tx.orderAllocation.findUnique({
+      where: {
+        lineId_warehouseId_productId: {
+          lineId: locked.lineId,
+          warehouseId: newWarehouseId,
+          productId: locked.productId,
+        },
+      },
+      select: { qty: true },
+    })
+    const reserveQty = residualAllocationQty(
+      { ...destinationScope, qty: toDecimal(writtenDestination?.qty ?? 0) },
+      dispatchedByScope,
+    ).sub(residualAllocationQty(
+      { ...destinationScope, qty: retainedAtDestination },
+      dispatchedByScope,
+    ))
+
+    await applyAllocationReservationDelta(tx, [{
+      productId: locked.productId,
+      warehouseId: newWarehouseId,
+      qty: reserveQty,
+    }], 'reserve')
+  }
+
+  // o3d-4kfh r4: RECONCILE THE DRAFTS THIS EDIT JUST INVALIDATED, in the same transaction.
+  //
+  // This action had no pending-draft cleanup at all. Reducing an allocation 10 -> 5 left its
+  // 10-unit PENDING draft intact and perfectly valid-looking; the very next Start Picking (or a
+  // WMS dispatch applied against it) then failed the commitment coverage guard added in r3 —
+  // an external fulfilment dead-letter caused by an EARLIER SUCCESSFUL IMS action. Warehouse
+  // moves are the same story from the other side: the draft still points at the old warehouse.
+  //
+  // Runs AFTER the allocation write and reads live state, so what it judges is the post-edit
+  // truth. Same shared rule as the allocator, the deallocation teardown and the rebalancer —
+  // a draft the edit still backs is left completely alone (including its tracking number).
+  pendingShipmentReconciliation = await reconcilePendingShipments(tx, locked.orderId, {
+    cause: 'a manual allocation edit',
+    userId: userId,
+  })
+
+  // o3d-kouj: an edit that took this line's last allocation row away (a reduction to zero, or a
+  // merge that emptied the source) leaves its pin dormant — a recipe that certifies nothing, and
+  // that the next allocation has already decided not to use. Retired here, so no reader is left
+  // answering from it.
+  await clearDormantFulfillmentPinsInTx(tx, locked.orderId)
+
+  // -------------------------------------------------------------------------------------
+  // o3d-0i5y r10 (Codex round 10, finding 1) — THE MANUAL EDITOR CARRIES AND REVERSES TOO.
+  //
+  // r9 gave the carry-over and the orphan reversal to `allocateSalesOrder`, the one caller that
+  // DECLARES its next set, and left this path out on the reading that an undeclared caller has
+  // nothing to declare. That reading was about the STAMP, and it was right about the stamp. It
+  // was never right about the record, and this action is the single most direct way a recorded
+  // unit leaves an order: an operator types a smaller number into the allocation editor.
+  //
+  // Worked example — the same shape r9 fixed for the allocator, arriving through the UI:
+  //   line L holds 10 units at W1. A2 pinned them at £4 and posted DR Allocated / CR Inventory
+  //   £40, stamping `postedUnitCostBase` 4.000000 on the entry.
+  //   the operator edits the allocation to 6. Nothing is refused: no shipment is committed.
+  //   BEFORE r10: the row keeps a record of 10 units. `unaccountedAllocationQty`'s floor stops
+  //     A2 posting them again — and that is all it does. Group B will credit Allocated
+  //     Inventory 6 x £4 = £24 when the six ship, no refund ever sees the other four (they were
+  //     never invoiced), and £16 of a real debit sits in Allocated Inventory for ever with
+  //     Inventory understated by the same £16.
+  //   AFTER r10: the record is trimmed to the 6 units the row will hold (£24) and the 4 units
+  //     that left the order raise CR Allocated £16.00 / DR Inventory £16.00. Allocated
+  //     Inventory holds exactly the £24 Group B will relieve.
+  //
+  // A reduction to zero is the same thing at its limit: the row is deleted, all 10 units are
+  // orphaned, and £40 is reversed. A warehouse MOVE, by contrast, keeps every unit on the
+  // order — the carry-over moves the record onto the destination row and there is nothing to
+  // reverse, which is exactly what the merge branch above needs, because it DELETES the source
+  // row and its record with it.
+  //
+  // o3d-0i5y r11: the plan is drawn from `lockedScopeRecords` — the base read under the row
+  // lock this action holds from before its first row write until commit — and the rows it
+  // writes onto are read back AS PERSISTED. One implementation, shared with the rebalancer:
+  // see `refileAccountedRecordsForScope`.
+  // -------------------------------------------------------------------------------------
+  await refileAccountedRecordsForScope(
+    tx,
+    locked.orderId,
+    { lineId: locked.lineId, productId: locked.productId },
+    lockedScopeRecords,
+  )
+
+  const integrityError = await validateAllocationIntegrity(tx, locked.orderId, [locked.lineId])
+  if (integrityError) throw new Error(integrityError)
+  return pendingShipmentReconciliation
+}
+
 export async function updateAllocation(
   allocationId: string,
   newWarehouseId: string,
@@ -585,326 +936,7 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
-      // Switch return_condition_check_enabled, RE-CHECKED under the warehouse row lock (shared; the type change takes it exclusively), so a
-      // warehouse turned into quarantine between the pre-check and this write is still refused.
-      if (newQty > 0 && (newWarehouseId !== alloc.warehouseId || toDecimal(newQty).gt(toDecimal(alloc.qty))) && await quarantineTargetUnderLock(tx, newWarehouseId)) {
-        throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
-      }
-      await assertNotQuoteUnderLock(tx, alloc.orderId, 'stock cannot be allocated to it')
-
-      // o3d-4kfh: RE-READ THE ROW UNDER THE ORDER LOCK, and derive EVERYTHING from that read.
-      //
-      // The snapshot above is taken outside the transaction, so a concurrent editor of a SIBLING
-      // row can commit between it and the lock. Everything below — the availability headroom, the
-      // committed floor, and above all the residual this path RELEASES — is derived from the
-      // allocation's own quantity, and `reservedQty` is a per-(product, warehouse) aggregate shared
-      // with every other order. Releasing a stale quantity is therefore not a lost update on this
-      // row, it is theft from the neighbours: rows A=10 and B=3 in one scope, two editors both
-      // reading A=10, the first writing A=8 (aggregate 11) and the second releasing its stale 10 and
-      // writing A=9 leaves the aggregate at 10 while the rows claim 12 — B silently short by two.
-      // The guarded decrement cannot catch it (11 >= 10 succeeds) and validateAllocationIntegrity
-      // never looks at stock levels, so it committed silently. Exactly the theft the residual
-      // release exists to stop, arriving through a TOCTOU instead of through the floor.
-      const locked = await tx.orderAllocation.findUnique({
-        where: { id: allocationId },
-        select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true },
-      })
-      if (!locked) {
-        throw new Error('This allocation no longer exists — someone else changed it while you were editing. Reload and retry.')
-      }
-      // Identity or quantity moving under the operator invalidates the numbers the FORM was filled
-      // in against, not just the ones this function recomputes, so fail closed rather than silently
-      // applying an edit to a row that is no longer the one that was shown.
-      if (
-        locked.orderId !== alloc.orderId
-        || locked.lineId !== alloc.lineId
-        || locked.productId !== alloc.productId
-        || locked.warehouseId !== alloc.warehouseId
-        || !toDecimal(locked.qty).eq(toDecimal(alloc.qty))
-      ) {
-        throw new Error('This allocation changed while you were editing it. Reload and retry.')
-      }
-
-      await resetAllocationAccountingIfStaged(tx, locked.orderId)
-
-      await lockStockLevels(tx, [locked.productId], Array.from(new Set([locked.warehouseId, newWarehouseId])))
-
-      const stockLevels = await tx.stockLevel.findMany({
-        where: { productId: locked.productId, warehouseId: { in: Array.from(new Set([locked.warehouseId, newWarehouseId])) } },
-        select: { productId: true, warehouseId: true, quantity: true, reservedQty: true },
-      })
-      const stockMap = buildAvailableStockMap(stockLevels).get(locked.productId) ?? new Map()
-      // o3d-4kfh r7 (Codex finding 4): QUANTISED TO THE PERSISTED SCALE BEFORE ANYTHING READS IT.
-      //
-      // `OrderAllocation.qty` is `Decimal(12,4)`, so an operator entry of 0.33335 is not a quantity
-      // IMS can hold — it is a quantity Postgres will store as 0.3334. Deciding feasibility, the
-      // committed floor, the write and the reservation delta against the unrounded value made those
-      // four disagree with each other and with the row: the row held 0.3334 while `reservedQty`
-      // received 0.33335, and the next release of that scope either failed closed or took the
-      // 0.00005 difference out of another order sharing the (product, warehouse) aggregate. That is
-      // the same drift the allocator's own `canonicalAllocationQty` call removed — one definition,
-      // used by every producer, or the fix only holds on one path.
-      const requestedQty = canonicalAllocationQty(toDecimal(newQty))
-      // Both terms are RAW quantities and the dispatched part cancels: the row gives back
-      // `qty − dispatched` and takes `newQty − dispatched`, so `newQty <= available + qty` is the
-      // same inequality with the dispatch subtracted from both sides. It only holds while the row
-      // stays in one warehouse, which the dispatch guard below is what enforces.
-      const effectiveAvailable = (stockMap.get(newWarehouseId) ?? toDecimal(0))
-        .add(locked.warehouseId === newWarehouseId ? toDecimal(locked.qty) : toDecimal(0))
-
-      if (requestedQty.gt(effectiveAvailable)) {
-        throw new Error(`Only ${roundQuantity(effectiveAvailable, 4).toString()} available in this warehouse`)
-      }
-
-      // o3d-4kfh: reservations move by RESIDUAL, not by retained allocation quantity. Dispatch
-      // decrements reservedQty and keeps the OrderAllocation row, so on a partially dispatched line
-      // `locked.qty` is more than this order still holds — releasing it asked the shared
-      // (product, warehouse) aggregate for units that belong to other orders. This path has no
-      // dispatched-shipment guard at all, so it is fully exposed to that.
-      // ONE snapshot, TWO readings (o3d-4kfh). The guards below are about COMMITMENT — every
-      // non-PENDING shipment line — while the reservation delta is about DISPATCH, the strict
-      // subset that has actually given reservation back. Deriving both from the same query is what
-      // stops them disagreeing about a shipment that changes status mid-flight.
-      const committedLines = await loadCommittedAllocationLines(tx, locked.orderId)
-      const committedByScope = sumDispatchedQtyByAllocationScope(committedLines)
-      const dispatchedByScope = sumDispatchedQtyByAllocationScope(
-        dispatchedAllocationLines(committedLines),
-      )
-      const sourceScope = {
-        lineId: locked.lineId,
-        productId: locked.productId,
-        warehouseId: locked.warehouseId,
-      }
-      const sourceKey = allocationScopeKey(sourceScope)
-      const sourceCommitted = committedByScope.get(sourceKey) ?? toDecimal(0)
-
-      // o3d-4kfh: COMMITTED HISTORY DOES NOT MOVE, and it does not shrink.
-      //
-      // The floor is the COMMITTED quantity, not the dispatched one. A PICKING or PACKED shipment
-      // has released no reservation, but it is just as attached to the row it was picked from: a
-      // shipment line carries the lineId and productId, its shipment carries the warehouseId, and
-      // that (lineId, warehouseId, productId) triple is the only thing tying the two together.
-      // Guarding on dispatch alone let a row covering 5 PICKING units be cut to 4 — the reservation
-      // fell to 4 while a 5-unit shipment stayed dispatchable, so the dispatch then either failed
-      // outright or took its missing unit out of another order's share of the shared
-      // (product, warehouse) reservation. validateAllocationIntegrity does not catch it: it only
-      // rejects coverage ABOVE the remaining demand, never below the commitment.
-      //
-      // Relocating or deleting the row strands the commitment the same way: `qty − committed` is
-      // then computed at a scope with no shipment (so the destination reserves those units all over
-      // again) while the source scope keeps a shipment with no row to net it out of. W1 holding 10
-      // with 5 shipped, moved to a W2 row of 4 at newQty 10, released 5, wrote a W2 row of 14 and
-      // reserved 10 — 14 live reserved units where 9 is correct, and the W1 history gone. Large
-      // enough orders pass validateAllocationIntegrity, so it committed.
-      //
-      // Refusing is the whole fix. Splitting the row (leave `committed` behind at W1, move the
-      // rest) would need an operator answer this action cannot supply — whether `newQty` means the
-      // moved remainder or the row total — and the operator can already express either intent with
-      // a commitment-sized edit here plus an addAllocation at the destination.
-      if (sourceCommitted.gt(0)) {
-        if (newWarehouseId !== locked.warehouseId) {
-          throw new Error(
-            `Cannot move this allocation to another warehouse: ${sourceCommitted.toString()} unit(s) are already `
-            + 'committed to shipments picked from it. Committed quantity stays with the warehouse its shipment '
-            + 'was raised against — cancel or ship those shipments first, or reduce this allocation to its '
-            + 'committed quantity and add a new allocation in the other warehouse instead.',
-          )
-        }
-        if (requestedQty.lt(sourceCommitted)) {
-          throw new Error(
-            `Cannot reduce this allocation below ${sourceCommitted.toString()}: that many unit(s) are already `
-            + 'committed to shipments (picked, packed or shipped) from it, and the allocation row is what the '
-            + 'shipment, the reservation residual and the accounting sub-ledger net against.',
-          )
-        }
-      }
-
-      const releaseQty = residualAllocationQty({ ...sourceScope, qty: locked.qty }, dispatchedByScope)
-
-      await applyAllocationReservationDelta(tx, [{
-        productId: locked.productId,
-        warehouseId: locked.warehouseId,
-        qty: releaseQty,
-      }], 'release', locked.orderId)
-
-      // -------------------------------------------------------------------------------------
-      // o3d-0i5y r11 (Codex round 11, finding 1) — WHERE GROUP A2'S POSTED RECORD STANDS, READ
-      // UNDER THE LOCK THIS WRITE IS ABOUT TO TAKE ANYWAY.
-      //
-      // r10 read it at the top of the action and wrote the plan drawn from it at the bottom, which
-      // is the same defect r10 had just fixed in Group A2 one file away: the record it plans from is
-      // rewritten in place by `updateSnapshotsForCostLayerChange` when a landed cost lands late, and
-      // that sweep takes NO sales-order lock (it selects by cost layer, across every table carrying
-      // a snapshot). So it commits freely in that window and the plan writes it straight back out.
-      //
-      //   the row holds 10 units A2 pinned and posted at £4 (£40 into Allocated Inventory,
-      //   `postedUnitCostBase` 4.000000). The operator reduces it to 6. Mid-edit a landed cost
-      //   reprices that layer £4 -> £5: the correction rewrites `unitCostBase` to 5.000000 on this
-      //   very row and posts the £10 to COGS/Inventory, never to Allocated Inventory — which is why
-      //   `postedUnitCostBase` stays at £4.
-      //   BEFORE r11: the trim is serialized from the £4 array read at the top, so the row is
-      //     written back at £4 and the correction is gone. The row says 6 x £4 = £24 where the
-      //     corrected pin says 6 x £5 = £30, Group B relieves those six at £4 when they ship, and
-      //     £6 of real cost never reaches cost of sales — permanently, and a later refund reverses
-      //     the same £6 short.
-      //   AFTER r11: the base is re-read under the row lock and the trim lands on the CORRECTED
-      //     entry, so the row keeps 6 x £5 = £30. The reversal is unchanged at £16 — 4 units at the
-      //     £4 A2 recorded posting — because no revaluation touches `postedUnitCostBase`.
-      //
-      // TAKEN HERE, NOT AT THE TOP OF THE TRANSACTION, and deliberately: see
-      // `lockAccountedRecordsForScope`. This is the statement before the first allocation-row write,
-      // which is where these rows are locked in any case, so no new lock ordering is created.
-      //
-      // Scoped to this (line, product) because that is the grain the carry-over pools at, and the
-      // only grain this action can honestly speak for: it edits ONE row, and the units it moves can
-      // only ever land on a row of the same line and product. Every other row on the order is
-      // untouched, so including them would be inventing a claim about a set nobody declared — the
-      // exact thing `resetAllocationAccountingIfStaged`'s undeclared-caller path refuses to do.
-      // -------------------------------------------------------------------------------------
-      const lockedScopeRecords = await lockAccountedRecordsForScope(
-        tx,
-        locked.orderId,
-        locked.lineId,
-        locked.productId,
-      )
-
-      // o3d-4kfh r7: the DELETE test is on the quantised value, because that is the quantity the
-      // row would hold. `newQty === 0` let 0.00004 through to a row Postgres stores as 0.0000 —
-      // an allocation row claiming nothing, which every structural check then reads as a component
-      // missing from the set — while the reservation moved by 0.00004.
-      // The allocation set is about to change: the warehouse's part of the order must be re-derived.
-      await markWmsScopeDirtyInTx(tx, locked.orderId)
-      if (requestedQty.lte(0)) {
-        await tx.orderAllocation.delete({ where: { id: allocationId } })
-      } else {
-        const mergeTarget = await tx.orderAllocation.findUnique({
-          where: {
-            lineId_warehouseId_productId: {
-              lineId: locked.lineId,
-              warehouseId: newWarehouseId,
-              productId: locked.productId,
-            },
-          },
-        })
-        const isMerge = Boolean(mergeTarget && mergeTarget.id !== allocationId)
-        // Quantity already sitting at the destination row, whose reservation was NOT released above.
-        const retainedAtDestination = isMerge ? toDecimal(mergeTarget!.qty) : toDecimal(0)
-
-        if (isMerge) {
-          await tx.orderAllocation.update({
-            where: { id: mergeTarget!.id },
-            data: { qty: retainedAtDestination.add(requestedQty) },
-          })
-          await tx.orderAllocation.delete({ where: { id: allocationId } })
-        } else {
-          await tx.orderAllocation.update({
-            where: { id: allocationId },
-            data: { warehouseId: newWarehouseId, qty: requestedQty },
-          })
-        }
-
-        // Reserve the CHANGE in the destination row's residual. On a merge the destination already
-        // holds a live reservation for its own residual; re-reserving its whole residual would
-        // double-count it.
-        const destinationScope = {
-          lineId: locked.lineId,
-          productId: locked.productId,
-          warehouseId: newWarehouseId,
-        }
-        // o3d-4kfh r7 (Codex finding 4): the AFTER side comes from the ROW AS PERSISTED, re-read
-        // through this transaction — the same rule the allocator follows. `requestedQty` is already
-        // quantised, so the two agree; re-reading is what keeps that a property of the database
-        // rather than of our arithmetic staying in step with `numeric(12,4)` by hand. The BEFORE
-        // side is `retainedAtDestination`, which was itself read from the row.
-        const writtenDestination = await tx.orderAllocation.findUnique({
-          where: {
-            lineId_warehouseId_productId: {
-              lineId: locked.lineId,
-              warehouseId: newWarehouseId,
-              productId: locked.productId,
-            },
-          },
-          select: { qty: true },
-        })
-        const reserveQty = residualAllocationQty(
-          { ...destinationScope, qty: toDecimal(writtenDestination?.qty ?? 0) },
-          dispatchedByScope,
-        ).sub(residualAllocationQty(
-          { ...destinationScope, qty: retainedAtDestination },
-          dispatchedByScope,
-        ))
-
-        await applyAllocationReservationDelta(tx, [{
-          productId: locked.productId,
-          warehouseId: newWarehouseId,
-          qty: reserveQty,
-        }], 'reserve')
-      }
-
-      // o3d-4kfh r4: RECONCILE THE DRAFTS THIS EDIT JUST INVALIDATED, in the same transaction.
-      //
-      // This action had no pending-draft cleanup at all. Reducing an allocation 10 -> 5 left its
-      // 10-unit PENDING draft intact and perfectly valid-looking; the very next Start Picking (or a
-      // WMS dispatch applied against it) then failed the commitment coverage guard added in r3 —
-      // an external fulfilment dead-letter caused by an EARLIER SUCCESSFUL IMS action. Warehouse
-      // moves are the same story from the other side: the draft still points at the old warehouse.
-      //
-      // Runs AFTER the allocation write and reads live state, so what it judges is the post-edit
-      // truth. Same shared rule as the allocator, the deallocation teardown and the rebalancer —
-      // a draft the edit still backs is left completely alone (including its tracking number).
-      pendingShipmentReconciliation = await reconcilePendingShipments(tx, locked.orderId, {
-        cause: 'a manual allocation edit',
-        userId: session.user.id,
-      })
-
-      // o3d-kouj: an edit that took this line's last allocation row away (a reduction to zero, or a
-      // merge that emptied the source) leaves its pin dormant — a recipe that certifies nothing, and
-      // that the next allocation has already decided not to use. Retired here, so no reader is left
-      // answering from it.
-      await clearDormantFulfillmentPinsInTx(tx, locked.orderId)
-
-      // -------------------------------------------------------------------------------------
-      // o3d-0i5y r10 (Codex round 10, finding 1) — THE MANUAL EDITOR CARRIES AND REVERSES TOO.
-      //
-      // r9 gave the carry-over and the orphan reversal to `allocateSalesOrder`, the one caller that
-      // DECLARES its next set, and left this path out on the reading that an undeclared caller has
-      // nothing to declare. That reading was about the STAMP, and it was right about the stamp. It
-      // was never right about the record, and this action is the single most direct way a recorded
-      // unit leaves an order: an operator types a smaller number into the allocation editor.
-      //
-      // Worked example — the same shape r9 fixed for the allocator, arriving through the UI:
-      //   line L holds 10 units at W1. A2 pinned them at £4 and posted DR Allocated / CR Inventory
-      //   £40, stamping `postedUnitCostBase` 4.000000 on the entry.
-      //   the operator edits the allocation to 6. Nothing is refused: no shipment is committed.
-      //   BEFORE r10: the row keeps a record of 10 units. `unaccountedAllocationQty`'s floor stops
-      //     A2 posting them again — and that is all it does. Group B will credit Allocated
-      //     Inventory 6 x £4 = £24 when the six ship, no refund ever sees the other four (they were
-      //     never invoiced), and £16 of a real debit sits in Allocated Inventory for ever with
-      //     Inventory understated by the same £16.
-      //   AFTER r10: the record is trimmed to the 6 units the row will hold (£24) and the 4 units
-      //     that left the order raise CR Allocated £16.00 / DR Inventory £16.00. Allocated
-      //     Inventory holds exactly the £24 Group B will relieve.
-      //
-      // A reduction to zero is the same thing at its limit: the row is deleted, all 10 units are
-      // orphaned, and £40 is reversed. A warehouse MOVE, by contrast, keeps every unit on the
-      // order — the carry-over moves the record onto the destination row and there is nothing to
-      // reverse, which is exactly what the merge branch above needs, because it DELETES the source
-      // row and its record with it.
-      //
-      // o3d-0i5y r11: the plan is drawn from `lockedScopeRecords` — the base read under the row
-      // lock this action holds from before its first row write until commit — and the rows it
-      // writes onto are read back AS PERSISTED. One implementation, shared with the rebalancer:
-      // see `refileAccountedRecordsForScope`.
-      // -------------------------------------------------------------------------------------
-      await refileAccountedRecordsForScope(
-        tx,
-        locked.orderId,
-        { lineId: locked.lineId, productId: locked.productId },
-        lockedScopeRecords,
-      )
-
-      const integrityError = await validateAllocationIntegrity(tx, locked.orderId, [locked.lineId])
-      if (integrityError) throw new Error(integrityError)
+      pendingShipmentReconciliation = await applyAllocationUpdateInTx(tx, alloc, allocationId, newWarehouseId, newQty, session.user.id)
     }, STOCK_TX_OPTIONS)
 
     revalidatePath(`/sales/${alloc.orderId}`)
@@ -1320,6 +1352,157 @@ export async function discardCancelledOrderShipments(
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
     return { success: false, error: message }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Release leftover allocation / discard undispatched drafts on a COMPLETED order
+// ---------------------------------------------------------------------------
+
+export type CompletedOrderLeftoversView = {
+  orderRef: string
+  plan: CompletedOrderLeftoverPlan
+  /** Display names for the ids in the plan, so the confirmation shows exactly what will change. */
+  productLabels: Record<string, string>
+  warehouseLabels: Record<string, string>
+}
+
+async function loadCompletedOrderLeftoversView(
+  client: typeof db | Prisma.TransactionClient,
+  orderId: string,
+): Promise<CompletedOrderLeftoversView | null> {
+  const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { status: true, orderNumber: true, externalOrderNumber: true } })
+  if (!order) return null
+  const plan = await loadCompletedOrderLeftoverPlan(client, orderId)
+  const productIds = [...new Set(plan.releases.map((row) => row.productId))]
+  const warehouseIds = [...new Set([...plan.releases.map((row) => row.warehouseId), ...plan.drafts.map((row) => row.warehouseId)])]
+  const [products, warehouses] = await Promise.all([
+    productIds.length ? client.product.findMany({ where: { id: { in: productIds } }, select: { id: true, sku: true, name: true } }) : [],
+    warehouseIds.length ? client.warehouse.findMany({ where: { id: { in: warehouseIds } }, select: { id: true, name: true } }) : [],
+  ])
+  return {
+    orderRef: order.orderNumber ?? order.externalOrderNumber ?? orderId.slice(0, 8),
+    plan,
+    productLabels: Object.fromEntries(products.map((product) => [product.id, `${product.sku} ${product.name}`])),
+    warehouseLabels: Object.fromEntries(warehouses.map((warehouse) => [warehouse.id, warehouse.name])),
+  }
+}
+
+/**
+ * What "Release leftover allocation / discard drafts" would change on a COMPLETED order, for the order page to show before it is confirmed.
+ * Admin and Manager only; reads only. Anything but a completed order has nothing to show.
+ */
+export async function getCompletedOrderLeftovers(
+  orderId: string,
+): Promise<{ success: true; view: CompletedOrderLeftoversView | null } | { success: false; error: string }> {
+  try {
+    await requireRole('ADMIN', 'MANAGER')
+    const order = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
+    if (!order || order.status !== 'COMPLETED') return { success: true, view: null }
+    const view = await loadCompletedOrderLeftoversView(db, orderId)
+    if (!view || (completedOrderLeftoversIsEmpty(view.plan) && view.plan.blockedShipments.length === 0)) return { success: true, view: null }
+    return { success: true, view }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+const releaseCompletedOrderLeftoversSchema = z.object({
+  orderId: z.string().min(1),
+  reason: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(500, 'The reason is at most 500 characters'),
+})
+
+/**
+ * THE OPERATOR PATH for a COMPLETED order that still holds allocation beyond what shipped, or a never-dispatched draft shipment.
+ *
+ * Such an order's trim keeps waiting in the nightly Allocated Inventory reversal retry ("needs a person") because dispatch is what credits
+ * Allocated for what ships. Neither the Stock Allocation panel (open orders only) nor `discardCancelledOrderShipments` (cancelled orders only)
+ * reached it. This does, for ADMIN and MANAGER only, with a required reason, in one transaction under the order lock:
+ *   (a) discards the order's PENDING draft shipments. Refused outright if the order has been pushed to a warehouse or has a recorded despatch;
+ *   (b) releases each allocation row down to what is committed to shipments from its scope (never below what shipped), through the same
+ *       release path as a manual allocation edit, so stock and the accounting-record reversal move the same way as a deallocation.
+ * Shipments in PICKING / PACKED are committed and are never touched; allocation behind them stays.
+ * IDEMPOTENT: nothing left writes nothing (no audit row either). Audited with the reason.
+ */
+export async function releaseCompletedOrderLeftovers(
+  orderId: string,
+  reason: string,
+): Promise<{ success: boolean; error?: string; discardedDraftCount?: number; releasedRowCount?: number; releasedQty?: string }> {
+  try {
+    const session = await requireRole('ADMIN', 'MANAGER')
+    const parsed = releaseCompletedOrderLeftoversSchema.safeParse({ orderId, reason })
+    if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid input' }
+
+    const result = await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, parsed.data.orderId)
+      const order = await tx.salesOrder.findUnique({
+        where: { id: parsed.data.orderId },
+        select: { status: true, orderNumber: true, externalOrderNumber: true },
+      })
+      if (!order) throw new Error('Order not found')
+      if (order.status !== 'COMPLETED') {
+        throw new Error(`This action is only for completed orders; this order is ${order.status}. Use the Stock Allocation panel on an open order.`)
+      }
+      const plan = await loadCompletedOrderLeftoverPlan(tx, parsed.data.orderId)
+      if (completedOrderLeftoversIsEmpty(plan)) return { discarded: 0, releasedRows: 0, releasedQty: toDecimal(0), productIds: [] as string[] }
+      if (plan.drafts.length > 0 && plan.draftRefusal) throw new Error(plan.draftRefusal)
+
+      const orderRef = order.orderNumber ?? order.externalOrderNumber ?? parsed.data.orderId.slice(0, 8)
+      const { discarded } = await deleteNonDispatchedShipmentsInTx(tx, parsed.data.orderId, order, { userId: session.user.id }, {
+        statuses: ['PENDING'],
+        action: 'completed_order_drafts_discarded',
+        orderKind: 'completed order',
+        reason: parsed.data.reason,
+      })
+      let releasedQty = toDecimal(0)
+      // The complete set of rows this release leaves on the order. Declared to the accounting guard, which refuses any set that drops a row
+      // below what a journaled shipment posted against it (never the case here: each row keeps what is committed to shipments).
+      const keepByRow = new Map(plan.releases.map((row) => [row.allocationId, toDecimal(row.keepQty)]))
+      const currentRows = await tx.orderAllocation.findMany({ where: { orderId: parsed.data.orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } })
+      const nextAllocations = currentRows
+        .map((row) => ({ lineId: row.lineId, productId: row.productId, warehouseId: row.warehouseId, qty: canonicalAllocationQty(keepByRow.get(row.id) ?? toDecimal(row.qty)) }))
+        .filter((row) => row.qty.gt(0))
+      for (const release of plan.releases) {
+        await applyAllocationUpdateInTx(
+          tx,
+          { orderId: parsed.data.orderId, lineId: release.lineId, productId: release.productId, warehouseId: release.warehouseId, qty: release.allocatedQty },
+          release.allocationId,
+          release.warehouseId,
+          Number(release.keepQty),
+          session.user.id,
+          true,
+          nextAllocations,
+        )
+        releasedQty = releasedQty.add(toDecimal(release.releaseQty))
+      }
+      if (plan.releases.length > 0) {
+        await tx.activityLog.create({
+          data: {
+            userId: session.user.id,
+            entityType: 'SALES_ORDER',
+            entityId: parsed.data.orderId,
+            action: 'completed_order_allocation_released',
+            tag: 'sales',
+            level: 'WARNING',
+            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${parsed.data.reason})`,
+            metadata: { reason: parsed.data.reason, releases: plan.releases, discardedDraftCount: discarded.length },
+          },
+        })
+      }
+      return { discarded: discarded.length, releasedRows: plan.releases.length, releasedQty, productIds: [...new Set(plan.releases.map((row) => row.productId))] }
+    }, STOCK_TX_OPTIONS)
+
+    revalidateSalesAllocationPaths(parsed.data.orderId)
+    if (result.productIds.length > 0) {
+      try {
+        await enqueueStockSync(result.productIds, 'IMS_CHANGE')
+      } catch (syncError) {
+        console.error(syncError)
+      }
+    }
+    return { success: true, discardedDraftCount: result.discarded, releasedRowCount: result.releasedRows, releasedQty: result.releasedQty.toString() }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : String(e) }
   }
 }
 
