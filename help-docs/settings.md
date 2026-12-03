@@ -225,7 +225,7 @@ A VAT rate row on **Settings > Accounting > Tax** is a **tax profile**, not just
 | **Used for** | `SALES`, `PURCHASE`, or `BOTH`. Filters which dropdowns the rate appears in. |
 | **Compound** | When true, line totals apply this rate on top of the previous tax — see Components below. |
 | **Reverse charge** | When true, IMS swaps the connector-side tax type on every line using this rate to the configured `accounting_reverse_charge_{sales,purchase}_tax_type` setting, so the VAT return classifies it on box 1 / box 8. The customer is not charged VAT (rate is 0 or the document posts at zero). |
-| **Reporting category** | The rate editor offers None, Domestic, Reverse charge, EC sales and OSS. Used to group/filter the VAT analytics report and to place the rate in the right tab of the VAT rate differences report; the Xero report type that **Generate missing rates** picks also follows it. Two more categories, **IOSS** and **VOEC**, exist for EU and Norway sales collected at the till under those schemes; they are set by the EU VAT set-up done by an administrator, not chosen in the editor (see "EU IOSS / VOEC" below). |
+| **Reporting category** | The rate editor offers None, Domestic, Reverse charge, EC sales and OSS. Used to group/filter the VAT analytics report and to place the rate in the right tab of the VAT rate differences report; the report category also feeds the VAT reports. Two more categories, **IOSS** and **VOEC**, exist for EU and Norway sales collected at the till under those schemes; they are set by the EU VAT set-up done by an administrator, not chosen in the editor (see "EU IOSS / VOEC" below). |
 | **Components** | Ordered breakdown for compound or multi-element taxes (e.g. Canada `GST 5% + PST 7%`). See below. |
 
 #### Tax components (compound + multi-element)
@@ -300,30 +300,9 @@ IMS holds the configuration for treating EU (IOSS), Norway (VOEC) and delivered-
 
 WooCommerce, IMS and Xero must use the **same set of VAT rates**, with Xero as the master. Until go-live **you** maintain the WooCommerce tax rates by hand (**WooCommerce > Settings > Tax**), using **Compare VAT rates** above to see what to change. A writer that would let IMS maintain the WooCommerce rates is built but **held**: it has no screen, it is not yet switched on, and nothing in IMS creates, changes or deletes a WooCommerce tax rate. It will be announced here when it is.
 
-### Generate missing accounting tax rates
+### Accounting tax rates are maintained in the accounting system
 
-**Where:** the VAT rates screen itself — **Settings > Accounting > Tax** (the same page where you add and enable/disable rates). When an accounting connector is connected, a **Generate missing rates** button appears next to **Add VAT Rate**. This complements the **Xero drift** chips on each rate ("no matching rate in Xero").
-
-For every **active, unmapped** IMS rate (`accountingTaxType` blank) that has **no name-match** among the connector's existing rates, IMS can create the rate in the connector and write the returned tax type back onto the IMS rate. Rates that already name-match an existing connector rate are **skipped** (map those with the WooCommerce-connector tax-rate mapper's **Auto-apply** — no duplicates are created). Clicking the button first shows a **confirmation dialog** listing each rate to be created with its rate and report type; the **report type is a per-rate dropdown pre-filled with the default below** — change any of them before confirming. Nothing is written until you confirm.
-
-Creates each rate via `POST /TaxRates` (mirroring any tax components) and sets `ReportTaxType` from the IMS `Reporting category` + `Used for`:
-
-  | Reporting category | Used for | Xero ReportTaxType |
-  |---|---|---|
-  | `DOMESTIC` | SALES / BOTH | `OUTPUT` |
-  | `DOMESTIC` | PURCHASE | `INPUT` |
-  | `REVERSE_CHARGE` | any | `REVERSECHARGES` |
-  | `EC_SALES` | SALES / BOTH | `ECOUTPUTSERVICES` |
-  | `EC_SALES` | PURCHASE | `ECACQUISITIONS` |
-  | `OSS` (non-EU / non-VOEC) **at 0%** | SALES / BOTH → `EXEMPTOUTPUT`, PURCHASE → `EXEMPTINPUT` | |
-  | `OSS` (non-EU / non-VOEC) **charging VAT** | SALES / BOTH → `OUTPUT`, PURCHASE → `INPUT` | |
-  | (unset) | SALES / BOTH → `OUTPUT`, PURCHASE → `INPUT` | |
-
-  > Xero rejects the `NONE` report type when creating a rate ("not valid for this organisation"), so it is never used or offered.
-
-  **EU / VOEC distance-selling override:** a **sales** rate whose **name starts with an EU member-state ISO code** (e.g. `DE Standard`, `FR 20%`; Greece as `GR` or `EL`) or a **VOEC** code (Norway `NO`) is an OSS/IOSS/VOEC distance sale and defaults to **`MOSSSALES`** ("MOSS Sales" in Xero). This overrides the category default above — except an explicit `REVERSE_CHARGE` (which still files to `REVERSECHARGES`) and purchase-only rates. OSS rates **outside** those schemes (e.g. Channel Islands `CI`, Isle of Man `IM`, Monaco `MC`) are treated as **exempt** (`EXEMPTOUTPUT` / `EXEMPTINPUT`) when they're 0% — Xero forbids a non-zero exempt rate, so any that still charge VAT fall back to `OUTPUT` / `INPUT`. The match is on a leading 2-letter token only, so `Deutschland` does not count as `DE`. Any of these can be changed per-rate in the confirmation dialog.
-
-  The creation is idempotent — Xero keys by `Name`, so a rate that already exists is matched rather than duplicated. Each generate run is recorded in the Activity log (`xero_tax_rates_generated`); partial failures are reported per rate and don't roll back rates already created.
+Xero is the master for tax rates. IMS does not create or change rates there: the old **Generate missing rates** button is gone. Create any missing rate in Xero, then map it here (the **Tax rate mapping** card's **Auto-apply**, or **Import purchase tax rates from Xero**). The **Xero drift** chips on each rate show where IMS and Xero differ.
 
 ## Backup & Restore
 

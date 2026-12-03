@@ -337,7 +337,7 @@ export async function createTaxRate(input: {
     // EVERYTHING BELOW IS POST-COMMIT (o3d-osl8 round 10, finding 3 — the SECOND site of this shape,
     // and the one the round-9 structural test could not see, because it recognised a commit by two
     // hand-listed call spellings and this one commits through a bare Prisma create).
-    // `maybeQueueTaxRateSync` reaches the accounting connector, so it is the most likely of the
+    // `maybeQueueTaxRateSync` (now a refusing no-op) used to reach the accounting connector, the most likely of the
     // three to fail — and its failure used to report `success: false` over a rate that EXISTS,
     // inviting the operator to create it a second time.
     const postCommit = await runPostCommit(async () => {

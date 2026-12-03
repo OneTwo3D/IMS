@@ -8,9 +8,7 @@
  * sends one parent accountingTaxType for that rate, and Xero handles the
  * component-level VAT-return reporting.
  *
- * This module wraps Xero's POST /TaxRates endpoint. Xero matches by Name, so
- * the call is idempotent for the same Name + Status — re-running an unchanged
- * sync is safe.
+ * The POST /TaxRates write is retired (Xero is the tax-rate master); only the payload builder and the reads remain.
  */
 
 import { xeroGet } from './api'
