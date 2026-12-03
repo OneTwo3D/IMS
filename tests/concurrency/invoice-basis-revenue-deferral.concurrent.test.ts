@@ -1895,9 +1895,11 @@ test('allocated reversal inbox: a FULL refund that credits the whole open Alloca
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /** A COMPLETED order deferred from its invoice: A2 debited 40, one shipment relieved 20, the other 20 is the refused trim's open pounds. */
-async function completedWithOpenTrim(rig: Rig, fixtures: Fixture[], opts: { row: boolean }) {
+async function completedWithOpenTrim(rig: Rig, fixtures: Fixture[], opts: { row: boolean; undispatched?: boolean }) {
   const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'invoice-stands')
   await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'COMPLETED' } })
+  // The trim removed the 2 unshipped units from the order: nothing is left to ship (unless the test says units are still allocated).
+  if (!opts.undispatched) await rig.db.orderAllocation.updateMany({ where: { orderId: fx.orderId }, data: { qty: 2 } })
   assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).revenueDeferralBasis, 'INVOICE', 'PRECONDITION: deferred from its invoice')
   if (opts.row) await refuseReversal(rig, fx.orderId, 'allocation_reversal_trim', false)
   return fx
@@ -2058,6 +2060,34 @@ test('allocated reversal inbox LOW-e/LOW-d: a PARTIAL refund keeps the trim row;
     const refunds = await rig.db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, orderBy: { createdAt: 'desc' } })
     assert.ok(refunds[0].allocationBasisUnresolved, 'PRECONDITION: the basis is unresolved')
     assert.equal((await reversalRefusals(rig, fx.orderId)).filter((r) => r.resolvedAt === null).length, 1, 'an unresolved basis credits nothing: the row stands')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order trim retry HIGH-1: a COMPLETED order with units still allocated and not dispatched is NOT reversed (it waits, reported); once they ship Allocated is credited exactly once overall', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await completedWithOpenTrim(rig, fixtures, { row: true, undispatched: true })
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+    const first = await rig.runDailyBatchSync()
+    assert.equal(first.errors.filter((e) => /Group A1 Allocated reversal: order .*waits/.test(e)).length, 1, 'reported as waiting')
+    assert.equal(await reversalJournals(rig, fx.orderId), 0, 'nothing reversed while units are still allocated')
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount ?? 0), 0)
+    assert.equal((await reversalRefusals(rig, fx.orderId)).filter((r) => r.resolvedAt === null).length, 1, 'the row stands')
+
+    await fx.ship(2)
+    // The night the shipment is dispatched, Group B stages its journal; the whole-open reversal refuses while a dispatched shipment is not yet journaled.
+    await rig.runDailyBatchSync()
+    assert.equal(await reversalJournals(rig, fx.orderId), 0, 'never reversed while the dispatch is unjournaled')
+    await settleBatchJournals(rig, 'x')
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    assert.equal(await reversalJournals(rig, fx.orderId), 0, 'the dispatch relieved them: still no reversal')
+    const all = await journals(rig)
+    assertBalanced(all, 'completed undispatched')
+    assert.equal(net(all, '1210'), 0, 'Allocated Inventory credited exactly once overall')
   } finally {
     await clean(rig, fixtures)
     await close(rig)

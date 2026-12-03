@@ -3164,12 +3164,23 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // an operator has not claimed makes its COMPLETED order a candidate here, reversed by the same capped, idempotent, order-locked implementation.
     // An order with no such row is never touched (its open debit is the shipments' business).
     // (`?.`: the narrow fakes several unit tests pass as `db` carry no inbox table; with none there is no row, hence no candidate.)
-    const trimRefusals = (await db.accountingPostingRefusal?.findMany({
-      where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', kind: { in: ['allocation_reversal_trim', 'allocation_reversal_unwind'] }, resolvedAt: null, handPostClaimedAt: null },
-      select: { referenceId: true },
-      distinct: ['referenceId'],
-    })) ?? []
-    const trimOrderIds = trimRefusals.map((row) => row.referenceId)
+    // Its own try: a failed read costs only the completed-order candidates, never the cancelled / closed retry below. Bounded (an unbounded id
+    // list could pass the bind-parameter limit); open trim rows are rare, one per order, and a truncation is reported.
+    const TRIM_ORDER_ID_LIMIT = 5000
+    let trimOrderIds: string[] = []
+    try {
+      const trimRefusals = (await db.accountingPostingRefusal?.findMany({
+        where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', kind: { in: ['allocation_reversal_trim', 'allocation_reversal_unwind'] }, resolvedAt: null, handPostClaimedAt: null },
+        select: { referenceId: true },
+        distinct: ['referenceId'],
+        orderBy: { referenceId: 'asc' },
+        take: TRIM_ORDER_ID_LIMIT + 1,
+      })) ?? []
+      if (trimRefusals.length > TRIM_ORDER_ID_LIMIT) result.errors.push(`Group A1 Allocated reversal retry: more than ${TRIM_ORDER_ID_LIMIT} orders have an open trim refusal row; only the first ${TRIM_ORDER_ID_LIMIT} completed orders are retried tonight`)
+      trimOrderIds = trimRefusals.slice(0, TRIM_ORDER_ID_LIMIT).map((row) => row.referenceId)
+    } catch (e) {
+      result.errors.push(`Group A1 Allocated reversal retry: reading the open trim refusal rows of completed orders failed (${String(e)}); completed orders are not retried tonight, cancelled and closed ones still are`)
+    }
     for (;;) {
       batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
       const page = await db.salesOrder.findMany({
@@ -3185,7 +3196,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           ],
         },
         select: {
-          id: true, orderNumber: true, externalOrderNumber: true, allocationBatchAmount: true, allocationReversalAmount: true,
+          id: true, orderNumber: true, externalOrderNumber: true, status: true, noRefundClosedAt: true, allocationBatchAmount: true, allocationReversalAmount: true,
           shipments: { select: { allocatedReliefAmount: true } },
           refunds: { select: { allocatedReliefAmount: true } },
         },
@@ -3247,9 +3258,29 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const reversal = await db.$transaction(async (tx) => {
             const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
             await lockSalesOrder(tx, order.id)
+            // A COMPLETED order (not cancelled, not closed without a refund) can still ship what it holds allocated: dispatch is not refused on it,
+            // and Group B credits Allocated Inventory for every dispatched unit with no cap. Reversing the whole open debit while units are still
+            // allocated or a shipment is not yet dispatched would have that dispatch credit them a second time. Fail safe: nothing is reversed until
+            // nothing is left to ship (every allocated unit is on a dispatched shipment and no shipment is still in progress).
+            if (order.status === 'COMPLETED' && order.noRefundClosedAt === null) {
+              const [allocations, shipments] = await Promise.all([
+                tx.orderAllocation.findMany({ where: { orderId: order.id }, select: { lineId: true, qty: true } }),
+                tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true, lines: { select: { lineId: true, qty: true } } } }),
+              ])
+              const allocated = new Map<string, Prisma.Decimal>()
+              for (const row of allocations) allocated.set(row.lineId, (allocated.get(row.lineId) ?? toDecimal(0)).add(toDecimal(row.qty)))
+              const dispatched = new Map<string, Prisma.Decimal>()
+              for (const shipment of shipments) {
+                if (shipment.status !== 'SHIPPED') continue
+                for (const line of shipment.lines) dispatched.set(line.lineId, (dispatched.get(line.lineId) ?? toDecimal(0)).add(toDecimal(line.qty)))
+              }
+              const undispatchedUnits = [...allocated].some(([lineId, qty]) => qty.greaterThan(dispatched.get(lineId) ?? 0))
+              if (undispatchedUnits || shipments.some((shipment) => shipment.status !== 'SHIPPED')) return 'waits' as const
+            }
             return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
           })
-          if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: the order is completed but units are still allocated or a shipment is not yet dispatched, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships); the nightly run retries it once nothing is left to ship`)
+          else if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
         } catch (e) {
           result.errors.push(`Group A1 Allocated reversal: order ${label}: the retry failed with an error (${String(e)}); the nightly run tries again, and the other orders were still retried`)
         }
