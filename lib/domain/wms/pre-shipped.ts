@@ -36,7 +36,7 @@ import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
  * FAIL CLOSED: anything that cannot be counted (or a read that fails) is unreadable, and the push builds nothing for the order's line set (it never sends units that
  * may already have shipped).
  */
-export type PreShippedUnit = { lineId: string; warehouseId: string; units: number; /** Set when the units of this line cannot be counted exactly: the operator-facing reason. */ unreadable?: string }
+export type PreShippedUnit = { lineId: string; warehouseId: string; units: number; /** Units of the line that shipped by hand but came back and were refunded, and so are not counted in `units` (a gross figure is `units + returned`). Absent = none. */ returned?: number; /** Set when the units of this line cannot be counted exactly: the operator-facing reason. */ unreadable?: string }
 export type PreShippedRead = { ok: true; units: PreShippedUnit[] } | { ok: false; reason: string }
 
 /** The warehouseId of an entry that sums every warehouse. */
@@ -62,6 +62,7 @@ export function preShippedByLine(read: PreShippedRead | undefined): Map<string, 
   if (!read || !read.ok) return out
   for (const entry of read.units) {
     if (entry.warehouseId !== ALL_WAREHOUSES || entry.unreadable) continue
+    if (entry.units <= 0) continue
     out.set(entry.lineId, (out.get(entry.lineId) ?? 0) + entry.units)
   }
   return out
@@ -252,8 +253,9 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
       }
       for (const [key, entry] of counted2) {
         if ('unreadable' in entry) { units.push({ lineId: entry.lineId, warehouseId: entry.warehouseId, units: 0, unreadable: entry.unreadable }); continue }
-        const net = Math.max(0, entry.units - (takenOff.get(key) ?? 0))
-        if (net > 0) units.push({ lineId: entry.lineId, warehouseId: entry.warehouseId, units: net })
+        const off = Math.min(entry.units, takenOff.get(key) ?? 0)
+        const net = entry.units - off
+        if (net > 0 || off > 0) units.push({ lineId: entry.lineId, warehouseId: entry.warehouseId, units: net, ...(off > 0 ? { returned: off } : {}) })
       }
       if (!failed) out.set(id, { ok: true, units })
     }

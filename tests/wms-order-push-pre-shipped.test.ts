@@ -9,6 +9,7 @@ import {
   type WmsPushCandidate,
   type WmsPushUpdateLink,
 } from '../lib/domain/wms/order-push-sweep.ts'
+import { computeRefundRemainders } from '../lib/domain/wms/refund-remainder.ts'
 import { computeMixedScope } from '../lib/domain/wms/mixed-scope.ts'
 import { ALL_SHIPPED_REASON, preShippedByLine, readPreShippedUnits, type PreShippedRead } from '../lib/domain/wms/pre-shipped.ts'
 import type { WmsOrderPushInput, WmsOrderPushResult } from '../lib/connectors/wms/types.ts'
@@ -421,4 +422,38 @@ test('reader: the return is taken off the warehouse that got the goods back firs
   assert.equal(of('*'), 1)
   assert.equal(of('wh-2'), 0)
   assert.equal(of('wh-1'), 1)
+})
+
+test('push + remainder task together: 5 ordered, 2 shipped by hand, both returned and refunded: the push sends 3 and NO remainder task is raised', async () => {
+  const client = fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2)], movements: [came(2)] })
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  const order = candidate({ preShipped: read, refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }] })
+  const sent = sentLineSkusOf(order as never).l1!.qty!
+  assert.equal(sent, 3)
+  const hand = read.units.filter((u) => u.warehouseId === '*').reduce((m, u) => m.set(u.lineId, u.units + (u.returned ?? 0)), new Map<string, number>())
+  assert.equal(hand.get('l1'), 2)
+  const remainder = computeRefundRemainders({
+    lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }],
+    grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 2]]),
+    sentByLine: new Map([['l1', sent]]), handShippedByLine: hand,
+  })
+  assert.deepEqual(remainder, [])
+})
+
+test('push + remainder task together: a return of what the WAREHOUSE despatched still raises the task (ordered 5, 5 despatched by the warehouse, 2 returned and refunded)', async () => {
+  // the warehouse's own despatch (a record for the current warehouse order) is not read as shipped by hand; the push net figure is 3
+  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', scopeMode: 'FULL', pushWarehouseId: 'wh-1', createdAt: new Date('2026-11-01T00:00:00Z') }
+  const client = fakeClient({ shipments: [ship('s1', 5)], link, applications: [{ linkId: 'k1', externalOrderId: 'wo-1', shipmentIds: ['s1'] }], refundLines: [refundLine(2)], movements: [came(2)] })
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  assert.equal(read.units.length, 0, 'nothing is shipped by hand')
+  const order = candidate({ preShipped: read, refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }] })
+  const sent = sentLineSkusOf(order as never).l1!.qty!
+  assert.equal(sent, 3)
+  // all 5 despatched by the warehouse, 2 came back: owed 5 - 0 - 5 = 0, so nothing to ask for
+  const none = computeRefundRemainders({ lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }], grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 5]]), sentByLine: new Map([['l1', 3]]), handShippedByLine: new Map() })
+  assert.deepEqual(none, [])
+  // the warehouse order holds 3, 3 despatched by the warehouse, 2 of them came back: owed 5 - 0 - 3 = 2 and nothing is left to send by itself: a task for 2
+  assert.deepEqual(computeRefundRemainders({ lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }], grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 3]]), sentByLine: new Map([['l1', 3]]), handShippedByLine: new Map() }), [{ sku: 'A', quantity: 2 }])
 })

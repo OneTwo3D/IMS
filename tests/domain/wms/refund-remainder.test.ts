@@ -5,7 +5,9 @@ import { computeRefundRemainders, raiseRefundRemainderTasks, type RefundRemainde
 
 // o3d-2q9vp: ordered 10, 8 shipped, 2 shipped units returned and refunded. The push sends ordered - GROSS refund = 8 (all gone), IMS still owes 2.
 const line = { id: 'l1', sku: 'RED', productId: 'p1', qty: 10 }
-const maps = (gross: number, netted: number, shipped: number | null) => ({
+const maps = (gross: number, netted: number, shipped: number | null, hand = 0, sent: number | null = 10 - gross - hand) => ({
+  sentByLine: sent === null ? new Map<string, number>() : new Map([['l1', sent]]),
+  handShippedByLine: new Map([['l1', hand]]),
   lines: [line],
   grossRefundedByLine: new Map([['l1', gross]]),
   nettedRefundedByLine: new Map([['l1', netted]]),
@@ -26,6 +28,22 @@ test('the warehouse order will still send what it has not despatched: only the s
   assert.deepEqual(computeRefundRemainders(maps(2, 0, 4)), [{ sku: 'RED', quantity: 2 }])
 })
 
+test('ordered 5, 2 shipped by hand, returned and refunded: the push sends 3 and there is no remainder task (the old arithmetic asked for 2 more)', () => {
+  const five = { ...maps(2, 0, 2, 2, 3), lines: [{ ...line, qty: 5 }] }
+  assert.deepEqual(computeRefundRemainders(five), [])
+})
+
+test('a genuine warehouse-despatched return still raises: ordered 10, 2 shipped by hand and 6 by the warehouse (8 sent), 2 of the warehouse ones returned and refunded', () => {
+  // shipped 8 (2 hand + 6 warehouse), gross 2, netted 0, sent 8 (10 - 2): owed 10 - 0 - 8 = 2; the warehouse still has 8 - 6 = 2 to send by itself -> nothing to ask
+  assert.deepEqual(computeRefundRemainders(maps(2, 0, 8, 2, 8)), [])
+  // all 8 despatched by the warehouse, 2 of them returned: it holds 8 (all gone), owed 2
+  assert.deepEqual(computeRefundRemainders(maps(2, 0, 8, 0, 8)), [{ sku: 'RED', quantity: 2 }])
+})
+
+test('a line with no recorded sent quantity is left alone (fail safe: no task)', () => {
+  assert.deepEqual(computeRefundRemainders(maps(2, 0, 8, 0, null)), [])
+})
+
 test('a line whose shipped units cannot be counted (a kit) is skipped, and fee lines never count', () => {
   assert.deepEqual(computeRefundRemainders(maps(2, 0, null)), [])
   assert.deepEqual(computeRefundRemainders({ ...maps(2, 0, 8), lines: [{ ...line, sku: null }] }), [])
@@ -35,9 +53,10 @@ function deps(over: Partial<RefundRemainderDeps> = {}) {
   const raised: Array<Record<string, unknown>> = []
   const d: RefundRemainderDeps = {
     isEnabled: async () => true,
-    candidates: async () => [{ orderId: 'o1', orderNumber: 'SO-1', externalOrderId: 'MS-1', externalOrderNumber: 'W-1', lines: [line] }],
+    candidates: async () => [{ orderId: 'o1', orderNumber: 'SO-1', externalOrderId: 'MS-1', externalOrderNumber: 'W-1', lines: [line], sentQtyByLine: new Map([['l1', 8]]) }],
     refundTotals: async () => ({ gross: new Map([['l1', 2]]), netted: new Map([['l1', 0]]) }),
     shipped: async () => new Map([['l1', 8]]),
+    handShipped: async () => new Map(),
     raise: async (task) => { raised.push(task as unknown as Record<string, unknown>); return true },
     ...over,
   }
@@ -58,8 +77,8 @@ test('off by default: no read, no task; one failing order does not stop the othe
   assert.deepEqual(await raiseRefundRemainderTasks('mintsoft', 50, off.d), { raised: 0, failed: 0 })
   const mixed = deps({
     candidates: async () => [
-      { orderId: 'bad', orderNumber: null, externalOrderId: 'X', externalOrderNumber: null, lines: [line] },
-      { orderId: 'o1', orderNumber: 'SO-1', externalOrderId: 'MS-1', externalOrderNumber: null, lines: [line] },
+      { orderId: 'bad', orderNumber: null, externalOrderId: 'X', externalOrderNumber: null, lines: [line], sentQtyByLine: new Map([['l1', 8]]) },
+      { orderId: 'o1', orderNumber: 'SO-1', externalOrderId: 'MS-1', externalOrderNumber: null, lines: [line], sentQtyByLine: new Map([['l1', 8]]) },
     ],
     refundTotals: async (id) => { if (id === 'bad') throw new Error('boom'); return { gross: new Map([['l1', 2]]), netted: new Map() } },
   })
@@ -91,7 +110,7 @@ test('a cursor pages through the orders: the next sweep continues after the last
   const { d } = deps({
     candidates: async (_c, limit, after) => {
       asked.push(after)
-      return all.filter((id) => !after || id > after).slice(0, limit).map((orderId) => ({ orderId, orderNumber: orderId, externalOrderId: `MS-${orderId}`, externalOrderNumber: null, lines: [line] }))
+      return all.filter((id) => !after || id > after).slice(0, limit).map((orderId) => ({ orderId, orderNumber: orderId, externalOrderId: `MS-${orderId}`, externalOrderNumber: null, lines: [line], sentQtyByLine: new Map([['l1', 8]]) }))
     },
     refundTotals: async (id) => { examined.push(id); return { gross: new Map(), netted: new Map() } },
     readCursor: async () => cursor,

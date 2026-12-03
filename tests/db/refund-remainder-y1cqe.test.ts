@@ -81,10 +81,12 @@ test('[db] y1cqe 7: a new remainder task supersedes the open earlier one for the
     candidates: async () => [{
       orderId: fx.orderId, orderNumber: 'Y1', externalOrderId: 'MS-Y1', externalOrderNumber: 'W-Y1',
       lines: [{ id: fx.lineId, sku: fx.sku, productId: fx.productId, qty: 10 }],
+      sentQtyByLine: new Map([[fx.lineId, 10 - returned]]),
     }],
     // 10 ordered, 5 shipped; `returned` of the shipped units were returned and refunded (gross = netted + returned).
     refundTotals: async () => ({ gross: new Map([[fx.lineId, returned]]), netted: new Map([[fx.lineId, 0]]) }),
     shipped: async () => new Map([[fx.lineId, 5]]),
+    handShipped: async () => new Map(),
   }
   assert.deepEqual(await mod.raiseRefundRemainderTasks(connector, 50, deps), { raised: 1, failed: 0 })
   const open = () => db.wmsOperatorTask.findMany({ where: { orderId: fx.orderId, connector, status: 'OPEN' }, select: { queryText: true } })
