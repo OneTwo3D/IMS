@@ -209,7 +209,7 @@ test('ghost rows: a dropped ghost that holds stock is a WARNING naming its SKU, 
     for (const [i, v] of Object.entries(cells)) c[Number(i)] = v
     return c.map((x) => `"${x}"`).join(',')
   }
-    const holding = stock(csv(typed, ghostRow('GW-1', '7.000000')))
+  const holding = stock(csv(typed, ghostRow('GW-1', '7.000000')))
   precondition(t, 'holding ghost reported', holding.notes?.length ?? 0)
   const cancel = stock(csv(row('GW-2', 'Active', 'simple'), ghostRow('GW-2', '0.000000', { [MIL1_AT]: '5.000000', [CAMBRIDGE_AT]: '-5.000000', [RESTOCK_AT]: '0.000000' })))
   const zero = stock(csv(row('GW-3', 'Active', 'simple'), ghostRow('GW-3', '', { [MIL1_AT]: '', [CAMBRIDGE_AT]: '', [RESTOCK_AT]: '' })))
@@ -225,7 +225,47 @@ test('ghost rows: a dropped ghost that holds stock is a WARNING naming its SKU, 
   assert.match(bySku('GW-2').message, /=5\.000000; .*=-5\.000000/, 'the locations and quantities are named')
   assert.equal(bySku('GW-3').severity, 'INFO')
   assert.doesNotMatch(bySku('GW-3').message, /holds stock/)
-  assert.equal(result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED_STOCK_COUNT').length, 1)
+  assert.doesNotMatch(bySku('GW-1').message, /holds stock.*holds stock/, 'the message says it once')
+  assert.match(bySku('GW-1').message, /^stock-lots: STOCK DROPPED/)
+  const counts = result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED_STOCK_COUNT')
+  assert.equal(counts.length, 1)
+  assert.equal(counts[0]!.severity, 'WARNING')
+  assert.match(counts[0]!.message, /^stock-lots: 2 ghost row\(s\) holding stock/, 'GW-1 and GW-2 hold stock, GW-3 is zero')
+})
+
+// [mutation: a products-dataset ghost row is worded as dropped stock, or counted like one]
+test('ghost rows: a ghost row stated by the products dataset says it states a quantity (that dataset loads no stock), never STOCK DROPPED', () => {
+  const ghostNote = { line: 3, code: 'GHOST_ROW_DROPPED', sku: 'GP-1', quantity: '7.000000', cells: '', zero: false, reason: 'ghost row dropped: SKU GP-1 line 3 is typed "Unknown" and quantity 7.000000' }
+  const result = run({ products: { ...ds('products', [product('GP-1')]), notes: [ghostNote] } })
+  const finding = result.report.findings.find((f) => f.code === 'GHOST_ROW_DROPPED')!
+  assert.equal(finding.severity, 'WARNING')
+  assert.match(finding.message, /^products: the ghost row states a quantity/)
+  assert.doesNotMatch(finding.message, /STOCK DROPPED/)
+  const count = result.report.findings.find((f) => f.code === 'GHOST_ROW_DROPPED_STOCK_COUNT')!
+  assert.match(count.message, /^products: 1 ghost row\(s\) state a quantity/)
+})
+
+// [mutation: a second ghost SKU in one file is not reported, or the second typed row is dropped with the first]
+test('ghost rows: several ghost SKUs in one file are each reported with their own quantity', () => {
+  const data = csv(row('GM-1', 'Active', 'simple'), row('GM-1', 'Active', 'Unknown'), row('GM-2', 'Active', 'simple'), row('GM-2', 'Active', 'Unknown'))
+  const lots = stock(data)
+  assert.equal(lots.rowsSkipped['ghost row dropped'], 2)
+  assert.deepEqual((lots.notes ?? []).filter((n) => n.code === 'GHOST_ROW_DROPPED').map((n) => n.sku).sort(), ['GM-1', 'GM-2'])
+  assert.deepEqual([...new Set(lots.rows.map((r) => r.values.sku))].sort(), ['GM-1', 'GM-2'], 'each typed row is kept')
+})
+
+// [mutation: a blank total over non-zero warehouse cells is read as zero, or accepted as a ghost]
+test('ghost rows: a ghost with a blank total over non-zero warehouse cells is refused by the ingest (WIDE_TOTAL_MISMATCH), accounted as a rejected row by the prepare run, and never dropped as a zero ghost', () => {
+  const typed = row('GB-1', 'Active', 'simple', 'Synthetic typed')
+  const c = row('GB-1', 'Active', 'Unknown', 'Synthetic ghost').slice(1, -1).split('","')
+  c[TOTAL_AT] = ''
+  c[MIL1_AT] = '5.000000'
+  c[CAMBRIDGE_AT] = '-5.000000'
+  const lots = stock(csv(typed, c.map((x) => `"${x}"`).join(',')))
+  assert.deepEqual(lots.rejected.map((r) => r.code), ['WIDE_TOTAL_MISMATCH'])
+  const result = run({ products: ds('products', [product('GB-1')]), 'stock-lots': lots })
+  assert.ok(result.report.accountingByCode.some((a) => a.outcome === 'REJECTED' && a.code === 'WIDE_TOTAL_MISMATCH' && a.count === 1), JSON.stringify(result.report.accountingByCode))
+  assert.equal(result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED' && f.severity === 'INFO').length, 0, 'not accounted as a zero ghost')
 })
 
 // [mutation: the KIT decision does not suppress the stock, or the report line is missing]

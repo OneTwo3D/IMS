@@ -81,14 +81,16 @@ async function runR14(context: CoverageContext): Promise<ItemInput> {
   const listed = new Set(qoblexProducts.map((p) => p.sku))
   if (qoblex.value.stock.value.some((lot) => !listed.has(lot.sku))) return inconclusive([QOBLEX], 'EXPORT_INCONSISTENT')
 
-  const read = await readIms({ sections: ['products', 'firstLoadProvenance'] })
+  const read = await readIms({ sections: ['products', 'skuRenamesFact'] })
   if (!read.ok) return inconclusive([IMS, QOBLEX], read.reason)
   const section = read.sections.products
   if (section === undefined || !section.ok) return inconclusive([IMS, QOBLEX], section === undefined ? 'SOURCE_UNREADABLE' : section.reason)
   const imsProducts: ProductRow[] = section.value
-  // The sku-renames digest the first load recorded at apply (null: none recorded, or the section is not readable: the by-SKU flag stays the only binding).
-  const provenance = read.sections.firstLoadProvenance
-  const recordedRenames = provenance !== undefined && provenance.ok && provenance.value !== null ? provenance.value.skuRenamesSha256 ?? null : null
+  // The sku-renames fact the first load recorded at apply (its own section: a failure to read it is that section's reason, never a silent fall back to the by-SKU check).
+  const renamesFact = read.sections.skuRenamesFact
+  if (renamesFact === undefined) return inconclusive([IMS, QOBLEX], 'SOURCE_UNREADABLE')
+  if (!renamesFact.ok) return inconclusive([IMS, QOBLEX], renamesFact.reason)
+  const recordedRenames = renamesFact.value
   const digestBinding = renameDigestBinding(qoblex.value.evidence, recordedRenames)
   if (digestBinding.differs) return inconclusive([IMS, QOBLEX], 'SKU_RENAMES_NOT_FIRST_LOAD')
 

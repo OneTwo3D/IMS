@@ -322,6 +322,16 @@ test('R5 no run: a throwing IMS port is INTERNAL_ERROR and nothing escapes', asy
 
 // ---- evidence of what the read changed ------------------------------------------------------------
 
+// [mutation: an accepted ghost is listed as a zero ghost (value 0), or listed without its quantities]
+test('R2 lists an accepted ghost (a dropped ghost row that holds stock, covered by the owner\'s list) per accepted quantity, valued with the quantity, never as a zero ghost; REPORTED NOT JUDGED', async () => {
+  const evidence = { stock: { rowsSkipped: { 'ghost row dropped': 2 }, ghostRows: [{ sku: 'SKU-9', quantity: '5', cells: 'MIL1=5', zero: false, accepted: [{ cell: 'TOTAL', quantity: '5' }, { cell: 'MIL1', quantity: '5' }] }, { sku: 'SKU-3', quantity: '0', cells: '', zero: true }], blankAsZero: [] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] }
+  const port = ims({ snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10' }] })
+  const item = await runQoblexItem('R2', { asOf: ASOF, ims: port.port, qoblex: sourceOf({ stock: [lot('SKU-1', 'MIL1', '10')], evidence }) })
+  assert.equal(item.outcome, 'pass', JSON.stringify(item.reasons))
+  const listed = (item.entries?.outOfPopulation ?? []).map((e) => `${e.key}=${e.vendor}`).sort()
+  assert.deepEqual(listed, ['SKU-3|qoblex-ghost-row=0', 'SKU-9|qoblex-accepted-ghost|MIL1=5', 'SKU-9|qoblex-accepted-ghost|total=5'])
+})
+
 // [mutation: the pack drops the ingest's notes again (the evidence never reaches the item)]
 test('R2 lists, REPORTED NOT JUDGED, every SKU read as 0 on hand (blank total) and every ghost row dropped, from the read evidence', async () => {
   const evidence = { stock: { rowsSkipped: { 'ghost row dropped': 2 }, ghostRows: [{ sku: 'SKU-9', quantity: '0', cells: '', zero: true }, { sku: 'SKU-9', quantity: '', cells: '', zero: true }], blankAsZero: ['SKU-7', 'SKU-8'] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] }

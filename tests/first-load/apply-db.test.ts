@@ -2480,6 +2480,50 @@ describe('the first-load apply runner, database side', { timeout: 30 * 60 * 1000
       })
     })
 
+    describe('the sku-renames fact the reconciliation pack binds to (recheckRails, step-start)', () => {
+      const SHA = 'd'.repeat(64)
+      const withInputs = (inputs: Array<{ dataset: string; sha256: string }>): PreparedRun => ({ ...prepared, report: { ...prepared.report, inputs: inputs as never } }) as PreparedRun
+      const seed = async () => { await resetData(); await m.journal.createJournal().save({ version: 1, manifestDigest: 'a'.repeat(64), runId: 'fact-run', status: 'RUNNING', currentStep: null, steps: {} }, null) }
+      const recorded = async () => (await sql<{ facts: Record<string, unknown> }>('select facts from first_load_apply_runs'))[0]!.facts.skuRenamesSha256
+      const stepStart = async (p: PreparedRun, step: ApplyStepId = 'suppliers', over: Partial<ApplyPorts> = {}) => ports(p, over).recheckRails!(step, 'step-start')
+
+      // [mutation: the fact is written before the rails are judged / not written at all]
+      it('the digest of the list the load ran with is recorded once at the first step start; a run with no list records the sentinel none', async () => {
+        await seed()
+        assert.deepEqual(await stepStart(withInputs([{ dataset: 'sku-renames', sha256: SHA }])), [])
+        assert.equal(await recorded(), SHA)
+        await seed()
+        assert.deepEqual(await stepStart(withInputs([{ dataset: 'products', sha256: SHA }])), [])
+        assert.equal(await recorded(), 'none', 'no list is recorded as the sentinel, so it is told apart from a run from before the fact')
+      })
+
+      // [mutation: a second step (or a resume) rewrites the fact]
+      it('a resume or a second step changes nothing: the first recorded value stands', async () => {
+        await seed()
+        await stepStart(withInputs([{ dataset: 'sku-renames', sha256: SHA }]))
+        await stepStart(withInputs([{ dataset: 'sku-renames', sha256: 'e'.repeat(64) }]), 'products')
+        await stepStart(withInputs([]), 'opening-stock')
+        assert.equal(await recorded(), SHA)
+      })
+
+      // [mutation: the write moved above the `problems.length === 0` guard]
+      it('nothing is recorded when a rail refuses at the step start, and a phase other than step-start records nothing', async () => {
+        await seed()
+        const refusing = { preload: { ...CLEAN_PRELOAD, connectors: m.preload.readConnectorSnapshot } }
+        const problems = await m.ports.createDbPorts(withInputs([{ dataset: 'sku-renames', sha256: SHA }]), { operator: 'Apply Test', ...refusing }).recheckRails!('suppliers', 'step-start')
+        assert.ok(problems.length > 0, 'precondition: the rail refused')
+        assert.equal(await recorded(), undefined, 'a refused rail records nothing')
+        await ports(withInputs([{ dataset: 'sku-renames', sha256: SHA }])).recheckRails!('suppliers', 'before-first-write')
+        assert.equal(await recorded(), undefined, 'only the step-start of a step records it')
+      })
+
+      it('an input whose digest is not a SHA-256 records nothing (it could not be bound to anything)', async () => {
+        await seed()
+        assert.deepEqual(await stepStart(withInputs([{ dataset: 'sku-renames', sha256: 'not-a-digest' }])), [])
+        assert.equal(await recorded(), undefined)
+      })
+    })
+
     describe('the step lock', () => {
 
       it('CONTROL: a step lock is held in pg_locks while its body runs and gone after, and the lock number is the step\'s position in the load order', async () => {

@@ -17,7 +17,7 @@ const imsProduct = (sku: string, type = 'SIMPLE'): ProductRow => ({ id: `p-${sku
 const wooProduct = (id: number, sku: string) => ({ id, sku, status: 'publish', type: 'simple' })
 const qobProduct = (sku: string, type = 'SIMPLE') => ({ sku, type })
 
-type Rig = { stock?: ReturnType<typeof lot>[] | 'fail'; ims?: string[] | ProductRow[]; woo?: Array<[number, string]>; qoblex?: Array<{ sku: string; type: string }> | 'fail'; mintsoft?: SkuListPort | string[] | 'absent'; exclusions?: SkuExclusionFile; imsFail?: boolean; renamesDigest?: string | null | 'section-missing' }
+type Rig = { stock?: ReturnType<typeof lot>[] | 'fail'; ims?: string[] | ProductRow[]; woo?: Array<[number, string]>; qoblex?: Array<{ sku: string; type: string }> | 'fail'; mintsoft?: SkuListPort | string[] | 'absent'; exclusions?: SkuExclusionFile; imsFail?: boolean; renamesFact?: string | null | 'section-missing' | 'section-failed' }
 function ctx(rig: Rig, over: Partial<CoverageContext> = {}): CoverageContext & { imsCalls: ImsReadOptions[]; fake: ReturnType<typeof fakeStore> } {
   const imsCalls: ImsReadOptions[] = []
   const imsRows = (rig.ims ?? ['A', 'B']).map((p) => (typeof p === 'string' ? imsProduct(p) : p))
@@ -28,7 +28,9 @@ function ctx(rig: Rig, over: Partial<CoverageContext> = {}): CoverageContext & {
     ims: async (options): Promise<ImsRead> => {
       imsCalls.push(options)
       if (rig.imsFail) return { ok: false, reason: 'READ_INCOMPLETE' }
-      return { ok: true, snapshotId: '1:2:', sections: { products: { ok: true, value: imsRows }, ...(rig.renamesDigest === undefined || rig.renamesDigest === 'section-missing' ? {} : { firstLoadProvenance: { ok: true, value: { runId: 'r', status: 'VERIFIED', journalEmitted: null, journalFailed: null, attributed: [], attributedExisting: 0, skuRenamesSha256: rig.renamesDigest } } }) } } as ImsRead
+      const fact = rig.renamesFact === undefined ? null : rig.renamesFact
+      const factSection = fact === 'section-missing' ? {} : { skuRenamesFact: fact === 'section-failed' ? { ok: false, reason: 'DUPLICATE_KEY' } : { ok: true, value: fact } }
+      return { ok: true, snapshotId: '1:2:', sections: { products: { ok: true, value: imsRows }, ...factSection } } as ImsRead
     },
     qoblex: sourceOf(rig.qoblex === 'fail' ? { products: 'fail' } : { products: rig.qoblex ?? [qobProduct('A'), qobProduct('B')], stock: rig.stock }),
     wms: mintsoft, exclusions: rig.exclusions,
@@ -245,6 +247,19 @@ test('R14 lists, REPORTED NOT JUDGED, the ghost rows, the skipped-row counts and
   assert.deepEqual(keys(item, 'outOfPopulation'), ['G-1|qoblex-ghost-row', 'OLD-1|qoblex-sku-renamed|B', 'TYPO-1|qoblex-sku-rename-unused', 'qoblex-rows-skipped|products|deleted|3', 'qoblex-rows-skipped|products|ghost-row-dropped|1', 'qoblex-rows-skipped|stock|kit|2'].sort())
 })
 
+// [mutation: an accepted ghost of the products part is listed as a zero ghost, or a stale entry of the list is not reported]
+test('R14 lists an accepted ghost of the products part and a list entry no ghost matched, REPORTED NOT JUDGED', async () => {
+  const evidence = {
+    stock: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] },
+    products: { rowsSkipped: {}, ghostRows: [{ sku: 'G-2', quantity: '5', cells: '', zero: false, accepted: [{ cell: 'TOTAL', quantity: '5' }] }, { sku: 'G-1', quantity: '0', cells: '', zero: true }], blankAsZero: [] },
+    skuRenames: [], acceptedGhostsSha256: D1, acceptedGhostsUnused: ['OLD-9'],
+  }
+  const item = await runCoverageItem(ctx({}, { qoblex: sourceOf({ products: [qobProduct('A'), qobProduct('B')], stock: [], evidence }) }))
+  assert.equal(item.outcome, 'pass', JSON.stringify(item.reasons))
+  assert.deepEqual(keys(item, 'outOfPopulation').filter((k) => /ghost/.test(k)), ['G-1|qoblex-ghost-row', 'G-2|qoblex-accepted-ghost|total', 'OLD-9|qoblex-accepted-ghost-unused'])
+  assert.equal((item.entries?.outOfPopulation ?? []).find((e) => e.key === 'G-2|qoblex-accepted-ghost|total')!.vendor, '5')
+})
+
 const renameEvidence = (renames: Array<{ from: string; to: string; cells: number }>) => ({ stock: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: renames })
 
 // [mutation: the rename list not checked against what IMS holds (a list that is not the one the first load ran with passes silently)]
@@ -271,24 +286,35 @@ const D1 = 'a'.repeat(64)
 const D2 = 'b'.repeat(64)
 const withDigest = (renames: Array<{ from: string; to: string; cells: number }>, sha: string | null) => ({ ...renameEvidence(renames), skuRenamesSha256: sha })
 
-// [mutation: the digest recorded at apply is not compared with the manifest's, or a run without the fact is judged by it]
-test('R14 compares the manifest\'s sku-renames digest with the one the first load recorded at apply: a different list is inconclusive, the same list passes, a run without the fact keeps the by-SKU check', async () => {
+// [mutation: the fact recorded at apply is not compared with the manifest's, the sentinel is not told apart from "not recorded", or a run without the fact is judged by it]
+test('R14 binds the manifest\'s sku-renames list to what the first load recorded: same digest passes; a different digest, a list against none, and none against a list are SKU_RENAMES_NOT_FIRST_LOAD; nothing recorded keeps the by-SKU check', async () => {
   const q = [qobProduct('A'), qobProduct('NEW-1')]
-  const rig = (renamesDigest: string | null | 'section-missing', evidenceSha: string | null) => ctx({ ims: ['A', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1']], mintsoft: ['A', 'NEW-1'], renamesDigest }, { qoblex: sourceOf({ products: q, stock: [], evidence: withDigest([{ from: 'OLD-1', to: 'NEW-1', cells: 1 }], evidenceSha) }) })
+  const rig = (renamesFact: string | null | 'section-missing' | 'section-failed', evidenceSha: string | null) => ctx({ ims: ['A', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1']], mintsoft: ['A', 'NEW-1'], renamesFact }, { qoblex: sourceOf({ products: q, stock: [], evidence: withDigest([{ from: 'OLD-1', to: 'NEW-1', cells: 1 }], evidenceSha) }) })
+  const refused = (item: Awaited<ReturnType<typeof runCoverageItem>>) => [item.outcome, item.reasons]
   const same = await runCoverageItem(rig(D1, D1))
   assert.equal(same.outcome, 'pass', JSON.stringify(same.reasons))
   assert.ok(keys(same, 'outOfPopulation').includes('qoblex-sku-renames-digest|matches-first-load'))
-  const different = await runCoverageItem(rig(D1, D2))
-  assert.deepEqual([different.outcome, different.reasons], ['inconclusive', ['SKU_RENAMES_NOT_FIRST_LOAD']])
-  // no fact recorded (a run from before the fact, or a first load without a list), or no section: the current by-SKU flag stays, nothing is judged by the digest
-  for (const recorded of [null, 'section-missing'] as const) {
-    const unknown = await runCoverageItem(rig(recorded, D2))
-    assert.equal(unknown.outcome, 'pass', JSON.stringify(unknown.reasons))
-    assert.ok(!keys(unknown, 'outOfPopulation').some((k) => k.startsWith('qoblex-sku-renames-digest')))
-  }
-  // the manifest names no list: nothing to compare
-  const noList = await runCoverageItem(ctx({ ims: ['A', 'NEW-1'], woo: [[1, 'A'], [2, 'NEW-1']], mintsoft: ['A', 'NEW-1'], renamesDigest: D1 }, { qoblex: sourceOf({ products: q, stock: [] }) }))
+  assert.deepEqual(refused(await runCoverageItem(rig(D1, D2))), ['inconclusive', ['SKU_RENAMES_NOT_FIRST_LOAD']], 'digest against another digest')
+  assert.deepEqual(refused(await runCoverageItem(rig('none', D1))), ['inconclusive', ['SKU_RENAMES_NOT_FIRST_LOAD']], 'the first load ran without a list; the manifest names one')
+  assert.deepEqual(refused(await runCoverageItem(rig(D1, null))), ['inconclusive', ['SKU_RENAMES_NOT_FIRST_LOAD']], 'the first load ran with a list; the manifest names none')
+  // no list on either side is consistent and says nothing
+  const noList = await runCoverageItem(rig('none', null))
   assert.equal(noList.outcome, 'pass', JSON.stringify(noList.reasons))
+  assert.ok(!keys(noList, 'outOfPopulation').some((k) => k.startsWith('qoblex-sku-renames-digest')))
+  // nothing recorded (a run from before the fact, or no run record): the by-SKU flag stays, nothing is judged by the digest, and a named list says it was not bound
+  const unknown = await runCoverageItem(rig(null, D2))
+  assert.equal(unknown.outcome, 'pass', JSON.stringify(unknown.reasons))
+  assert.ok(keys(unknown, 'outOfPopulation').includes('qoblex-sku-renames-digest|not-recorded'))
+  const unknownNoList = await runCoverageItem(rig(null, null))
+  assert.ok(!keys(unknownNoList, 'outOfPopulation').some((k) => k.startsWith('qoblex-sku-renames-digest')))
+})
+
+// [mutation: a section that failed (or is missing) falls back to the by-SKU check instead of refusing]
+test('R14 is inconclusive with the section\'s own reason when the sku-renames fact cannot be read, and with SOURCE_UNREADABLE when its section is missing', async () => {
+  const failed = await runCoverageItem(ctx({ renamesFact: 'section-failed' }))
+  assert.deepEqual([failed.outcome, failed.reasons], ['inconclusive', ['DUPLICATE_KEY']])
+  const missing = await runCoverageItem(ctx({ renamesFact: 'section-missing' }))
+  assert.deepEqual([missing.outcome, missing.reasons], ['inconclusive', ['SOURCE_UNREADABLE']])
 })
 
 // [mutation: the DUPLICATE_KEY guard on the reported evidence removed]
