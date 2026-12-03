@@ -126,7 +126,8 @@ const GATE_MARKER_RE = /^\s*(?:[-*]\s+)?gate change\s*:\s*(.*?)\s*$/i
 export const isGatePath = (path) => GATE_PATHS.some((re) => re.test(path))
 
 /** Evidence that a change is a revert: a "This reverts commit" body, a `Revert` subject, or a `Revert` PR title. */
-export function hasRevertEvidence({ commitMessages = [], prTitle = '' }) {
+/** @param {{ commitMessages?: string[], prTitle?: string }} evidence */
+export function hasRevertEvidence({ commitMessages = /** @type {string[]} */ ([]), prTitle = '' }) {
   if (/^revert\b/i.test(prTitle.trim())) return true
   return commitMessages.some((m) => /This reverts commit\s+[0-9a-f]{7,40}/i.test(m) || /^revert\b/i.test(m.trim()))
 }
