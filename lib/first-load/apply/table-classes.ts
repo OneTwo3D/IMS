@@ -94,6 +94,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   purchase_invoice_lines: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_invoices: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_order_fx_locks: { kind: 'MUST_BE_EMPTY', reason: 'per-event FX rate locks read from Xero prepayments: runtime state written at receipt, a first load starts empty' },
+  landed_floor_cogs_shadows: { kind: 'MUST_BE_EMPTY', reason: 'floored supplier credit journals settled as a shadow by the producer hold: runtime state written by the reconciliation, a first load starts empty' },
   purchase_fx_variance_shadows: { kind: 'MUST_BE_EMPTY', reason: 'per-event FX exchange-difference journals settled as a shadow by the producer hold: runtime state written by the reconciliation, a first load starts empty' },
   purchase_fx_non_ims_bill_approvals: { kind: 'MUST_BE_EMPTY', reason: 'per-event FX owner confirmations of bills posted outside IMS: runtime state written by an admin command, a first load starts empty' },
   purchase_fx_non_ims_bill_approval_history: { kind: 'MUST_BE_EMPTY', reason: 'per-event FX confirmations replaced by a re-confirmation: runtime history written by an admin command, a first load starts empty' },

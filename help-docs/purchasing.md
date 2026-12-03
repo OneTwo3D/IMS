@@ -459,9 +459,17 @@ If a freight PO is added or updated after goods have already been received, the 
     day, so if an order has two receipts on one day and only one was journalled, both count.
   - **The queue and the hold.** The journal goes through the normal accounting queue and producer hold, and is recorded in the
     transit and COGS sub-ledgers so the transit reconciliation ties. A journal the queue declines is reported on the order and in
-    the posting refusals; a journal the hold records instead of sending is reported as a WARNING on the order. Either way the next
-    receipt or recalculation of the order works out the difference again and queues it once it can; until then the credit stays in
-    transit.
+    the posting refusals, and the next receipt or recalculation of the order works out the difference again and queues it once it can
+    (until then the credit stays in transit). A journal the hold records instead of sending is different: it is **settled**, not owed.
+    IMS recorded it as a shadow (it sent nothing), counts it as posted from then on, and **never posts it later**, so lifting the hold
+    does not catch it up; the order gets a WARNING saying so. A later change that takes such an amount back (the credit shrinks, the
+    freight order is cancelled) is settled as a shadow too, and only the rest is journalled live. In practice this is rare: a receipt
+    counts only where its own journal would have been sent live, and the credit journal is dated on the event that posts it.
+  - **A crash between the commit and the queueing of the landed-cost journals.** The floored-credit journal itself is queued in the
+    same transaction as the receipt or recalculation. What can be lost is the after-commit report of a declined or shadowed one, if
+    the process stops between the commit and that report and the journal outbox replays the run (the replay does not carry the report).
+    Nothing is double-posted: the next receipt or recalculation of the order works out the same amount again, and a decline is queued
+    then.
   - **Refusals.** If a journal is owed and the COGS or Stock in Transit account is not mapped, a manual receipt or a recalculation is
     refused with a message naming the account (nothing is changed). A warehouse book-in or alignment is never refused for it: it is
     recorded and a WARNING on the order says the journal was not posted. Switching the setting off does not stop this for an order
@@ -469,6 +477,18 @@ If a freight PO is added or updated after goods have already been received, the 
   - **Not covered.** A supplier return of floored units does not reverse it. An order that is already **Closed** when the switch
     is turned on is not covered either: nothing works out a closed order again (a closed order takes no receipt and its landed
     cost cannot be recalculated), so any credit it left on Stock in Transit stays there.
+  - **A foreign order's credit line.** On a purchase order in a foreign currency the bill for a credit line is posted at the rate of
+    its own date, while the receipt takes the credit out of Stock in Transit at the order's rate. The exchange-rate difference
+    journals skip a cost line that is zero or negative, so the difference between the two rates on a credit line is not cleared
+    and stays on Stock in Transit. The credit-to-cost-of-sales journal is worked out in the base currency at the order's rate and
+    does not include it.
+  - **Returns and credit notes.** Returning floored units to the supplier does not reverse the cost-of-sales credit, because the
+    credit was earned on the purchase and the units were still bought. A supplier goods credit note raised against such an order
+    leaves a credit on Stock in Transit as it did before this setting existed; the setting does not change that.
+  - **Refund restock layers.** The layers counted are the order's own receipt layers. An older cost layer that a customer refund
+    restocked against a purchase order line, with no return recorded on it, is counted too and is revalued by a recalculation. This
+    affects test data from before the return link existed (not the live shop); before turning the setting on in an environment
+    that holds such data, check that the amounts the journal would post look right.
 - **Freight orders accept an individual credit line, but not a net credit.** A freight order whose cost lines total
   less than zero, or whose total including VAT is less than zero (VAT is charged on a negative vatable line too), is
   refused with a message that a net credit from the supplier belongs on a supplier credit note. A zero line, a zero
