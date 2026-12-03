@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
 
@@ -323,4 +323,37 @@ test('with a list present, a ghost whose SKU is not listed is still refused, and
   assert.ok(noList.ok)
   assert.equal(noList.value.evidence.acceptedGhostsSha256, undefined)
   assert.equal(reason(noList.value.stock), 'QOBLEX_GHOST_STOCK')
+})
+
+// [mutation: an entry accepts every identical ghost row of the SKU (not consumed once)]
+test('one list entry accepts at most one ghost row: a second identical ghost of the SKU stays QOBLEX_GHOST_STOCK', () => {
+  const g = ghostA('5', ['5', '0', '0', '0', '0'])
+  const one = read(acceptedExport([TYPED_A, g], ACCEPT_A5))
+  assert.ok(one.ok)
+  assert.equal(reason(one.value.stock), 'ok')
+  const two = read(acceptedExport([TYPED_A, g, g], ACCEPT_A5))
+  assert.ok(two.ok)
+  assert.equal(reason(two.value.stock), 'QOBLEX_GHOST_STOCK')
+  assert.equal(reason(two.value.products), 'QOBLEX_GHOST_STOCK')
+  assert.deepEqual(two.value.evidence.stock.ghostRows.map((x) => x.accepted !== undefined).sort(), [false, true])
+})
+
+// [mutation: the SKU matched case-insensitively]
+test('a list SKU that differs from the ghost row\'s SKU only in case does not accept it (fails closed)', () => {
+  const lower = acceptedCsv([['syn-a', 'TOTAL', '5', 'r'], ['syn-a', 'MIL1', '5', 'r']])
+  const r = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])], lower))
+  assert.ok(r.ok)
+  assert.equal(reason(r.value.stock), 'QOBLEX_GHOST_STOCK')
+  assert.deepEqual(r.value.evidence.acceptedGhostsUnused, ['syn-a'])
+})
+
+// [mutation: a location named TOTAL is allowed next to an accepted-ghost list]
+test('a location code TOTAL is refused when an accepted-ghost list is named (it cannot be told from the total cell)', () => {
+  const locations = [...NATIVE_LOCATIONS.slice(0, 4), { code: 'TOTAL', company: 'ACME', threePl: true }]
+  const dir = acceptedExport([TYPED_A], ACCEPT_A5)
+  const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
+  m.locations = locations
+  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m))
+  const r = read(dir)
+  assert.equal(r.ok ? 'ok' : r.reason, 'MANIFEST_INCONSISTENT')
 })

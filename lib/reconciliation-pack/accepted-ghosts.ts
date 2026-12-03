@@ -17,7 +17,7 @@
  *
  * MATCHING compares numbers, not text (`5` equals `5.000000`), and zero cells are not entries (a zero or blank cell is no stock). The products part reads
  * only the total (it lists products, not stock): a ghost there is judged on its TOTAL alone against the entry's TOTAL (none = zero); the stock part judges
- * every cell. A warehouse named `TOTAL` cannot be told apart from the total cell (stated limit: the manifest's location codes are not checked against it).
+ * every cell. A warehouse named `TOTAL` cannot be told apart from the total cell, so a manifest that names this list and a location `TOTAL` is refused (MANIFEST_INCONSISTENT).
  */
 
 import { parseCsvStrict } from '@/lib/first-load/csv'
@@ -79,12 +79,13 @@ export function ghostQuantities(ghost: { quantity: string; cells: string }): Gho
 }
 
 /**
- * The accepted entries a ghost row matches: its SKU is listed and its quantities equal the entry's (numerically, cell by cell, none extra and none missing); null when it is not accepted.
+ * The accepted entries a ghost row matches: its SKU is listed and its quantities equal the entry's (numerically, cell by cell, none extra and none missing); each entry is consumed by the first ghost row that matches it (`consumed`), so identical ghost rows beyond the accepted count are not accepted; null when it is not accepted.
  * `totalOnly` is the products part, which reads no warehouse cell.
  */
-export function matchAcceptedGhost(list: AcceptedGhostList, ghost: { sku: string; quantity: string; cells: string }, totalOnly: boolean): GhostCell[] | null {
+export function matchAcceptedGhost(list: AcceptedGhostList, ghost: { sku: string; quantity: string; cells: string }, totalOnly: boolean, consumed: Set<string>): GhostCell[] | null {
   const entry = list.bySku.get(ghost.sku)
-  if (entry === undefined) return null
+  // An entry accepts ONE ghost row (per part): a second identical ghost row of the SKU is more stock than was accepted.
+  if (entry === undefined || consumed.has(ghost.sku)) return null
   const held = ghostQuantities(ghost)
   if (held === null) return null
   const mine = new Map(held.filter((q) => !totalOnly || q.cell === ACCEPTED_GHOST_TOTAL).map((q) => [q.cell, q.quantity] as const))
@@ -94,5 +95,6 @@ export function matchAcceptedGhost(list: AcceptedGhostList, ghost: { sku: string
     const have = mine.get(q.cell)
     if (have === undefined || !parseDecimalStrict(have)!.eq(parseDecimalStrict(q.quantity)!)) return null
   }
+  consumed.add(ghost.sku)
   return [...mine.entries()].map(([cell, quantity]) => ({ cell, quantity }))
 }

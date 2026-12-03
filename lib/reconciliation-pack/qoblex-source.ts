@@ -201,6 +201,8 @@ export function parseQoblexManifest(text: string): Manifest {
   const purchaseOrders = r.purchaseOrders === undefined ? null : poSpec(r.purchaseOrders)
   const skuRenames = r.skuRenames === undefined ? null : reference(r.skuRenames)
   const acceptedGhosts = r.acceptedGhosts === undefined ? null : reference(r.acceptedGhosts)
+  // `TOTAL` names the total cell in the accepted-ghost list: a location of that name could not be told from it.
+  if (acceptedGhosts !== null && locations.some((l) => l.code === 'TOTAL')) return bad('MANIFEST_INCONSISTENT')
   // ONE FILE, ONE CLAIM. Every reference to a file, a data file or a column map, in any part, is gathered. A file name is judged
   // CASE-INSENSITIVELY (two names that differ only in case could be one file on a case-folding file system, so they are refused, not
   // guessed apart); every reference to it must spell it identically and declare the same sha256. A file is never both a data file and a
@@ -328,13 +330,14 @@ const isZeroQuantity = (quantity: string): boolean => quantity.trim() === '' || 
 
 /** Reads what a native ingest skipped, dropped or read as zero into the run's evidence (before any later check can refuse the part, so a refused part is still explained). */
 function collectEvidence(dataset: 'stock-lots' | 'products', out: IngestedDataset, evidence: QoblexReadEvidence, accepted: AcceptedGhostList, matched: Set<string>): void {
+  const consumed = new Set<string>()
   const into = dataset === 'stock-lots' ? evidence.stock : evidence.products
   for (const [kind, count] of Object.entries(out.rowsSkipped)) into.rowsSkipped[kind] = (into.rowsSkipped[kind] ?? 0) + count
   for (const note of out.notes ?? []) {
     if (note.code === 'GHOST_ROW_DROPPED' && note.sku !== undefined) {
       const ghost = { sku: note.sku, quantity: note.quantity ?? '', cells: note.cells ?? '', zero: note.zero ?? isZeroQuantity(note.quantity ?? '') }
       // A ghost that holds stock is accepted only on the owner's exact, per-quantity entry (accepted-ghosts.ts); the products part reads the total alone.
-      const covered = ghost.zero ? null : matchAcceptedGhost(accepted, ghost, dataset === 'products')
+      const covered = ghost.zero ? null : matchAcceptedGhost(accepted, ghost, dataset === 'products', consumed)
       if (covered !== null) matched.add(ghost.sku)
       into.ghostRows.push(covered === null ? ghost : { ...ghost, accepted: covered })
     }
