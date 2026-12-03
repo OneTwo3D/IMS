@@ -1023,7 +1023,7 @@ function loadReadTimeDecisions(run: Run): void {
     run.nonStockDecisions.set(sku.key, sku.sku)
     run.add('non-stock-skus', row.line, sku.sku, 'EMITTED', 'NON_STOCK_REGISTERED', 'loaded as NON_INVENTORY when the source type is blank, Unknown or non-inventory (a stated stock-bearing type is refused NON_STOCK_DECISION_CONFLICT); stock cells ignored')
   }
-  const byName = new Map<string, string>()
+  const byName = new Map<string, { sku: string; type: string }>()
   for (const row of run.rows('sku-name-overrides')) {
     const name = row.values.name.trim()
     const sku = parseSku(row.values.sku)
@@ -1033,10 +1033,14 @@ function loadReadTimeDecisions(run: Run): void {
     if (row.values.type !== '' && row.values.type !== 'KIT' && row.values.type !== 'BOM') { run.add('sku-name-overrides', row.line, name, 'REJECTED', 'BAD_TYPE', `type ${JSON.stringify(row.values.type)} must be KIT or BOM (or blank)`); continue }
     const earlier = byName.get(name)
     if (earlier !== undefined) {
-      run.add('sku-name-overrides', row.line, name, earlier === sku.sku ? 'EXCLUDED' : 'REJECTED', earlier === sku.sku ? 'DUPLICATE_ROW' : 'CONFLICTING_SKU_OVERRIDE', earlier === sku.sku ? 'repeat of an earlier override' : `the name is given two different SKUs (${earlier} and ${sku.sku})`)
+      // First wins (the CLI applies the first row). A repeat with the same SKU and type is a harmless duplicate; another SKU, or the same SKU with another KIT/BOM type
+      // (a blank type counts as a type: X,A then X,A,KIT would silently drop the KIT declaration), refuses the run.
+      if (earlier.sku !== sku.sku) run.add('sku-name-overrides', row.line, name, 'REJECTED', 'CONFLICTING_SKU_OVERRIDE', `the name is given two different SKUs (${earlier.sku} and ${sku.sku})`)
+      else if (earlier.type !== row.values.type) run.add('sku-name-overrides', row.line, name, 'REJECTED', 'CONFLICTING_TYPE_OVERRIDE', `the name is given the same SKU ${sku.sku} with two different types (${earlier.type === '' ? 'blank' : earlier.type} and ${row.values.type === '' ? 'blank' : row.values.type})`)
+      else run.add('sku-name-overrides', row.line, name, 'EXCLUDED', 'DUPLICATE_ROW', 'repeat of an earlier override')
       continue
     }
-    byName.set(name, sku.sku)
+    byName.set(name, { sku: sku.sku, type: row.values.type })
     run.add('sku-name-overrides', row.line, name, 'EMITTED', 'SKU_OVERRIDE_REGISTERED', `fills a blank SKU of the product of that name with ${sku.sku}`)
   }
 }

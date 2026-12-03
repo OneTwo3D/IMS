@@ -148,7 +148,7 @@ test('the CLI applies only rows the report accepts: a blank reason or an invalid
   const out = path.join(scratch, `out-${++counter}`)
   const result = await run(dir, ['--out', out, '--run-id', 'cli-agrees'])
   precondition(t, 'run produced a report', overrideDispositions(out).length)
-  assert.deepEqual(overrideDispositions(out), [['REJECTED', 'MISSING_REASON'], ['REJECTED', 'BAD_TYPE'], ['EMITTED', 'SKU_OVERRIDE_REGISTERED']])
+  assert.deepEqual(overrideDispositions(out), [['REJECTED', 'BAD_TYPE'], ['REJECTED', 'MISSING_REASON']])
   assert.equal(result.code, EXIT_CODES.BLOCKING_FINDINGS)
   const types = typesOf(result.seen)
   assert.equal(types['SYN-G1'], undefined, 'the blank-reason row is not applied')
