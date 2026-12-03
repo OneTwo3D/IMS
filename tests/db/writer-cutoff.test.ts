@@ -183,7 +183,7 @@ test('XERO LAST CHECK BEFORE THE TRANSPORT, in isolation: processClaimedEntry on
   await withEnv(xeroLive(), async () => {
     const result = await d.processor.processClaimedEntry(
       pre.id, 'BILL_PAYMENT' as never, 'WriterCutoffProbe', `${tag}-pre`,
-      { paymentDate: '2026-12-02', amount: 10 } as never, {} as never, { id: pre.id, attemptRevision: 1 },
+      { paymentDate: BEFORE.toISOString().slice(0, 10), amount: 10 } as never, {} as never, { id: pre.id, attemptRevision: 1 },
     )
     console.log(`# last check: ${JSON.stringify({ success: result.success, reason: result.notPosted?.reason })}`)
     assert.equal(result.success, false)
