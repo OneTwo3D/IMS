@@ -197,7 +197,7 @@ export type LandedFloorCogsResult = {
   /** The queue declined a journal that is owed (the next receipt or recalculation of the order queues what is still owed). */
   notQueued?: EnqueueOutcomeLike
   /** The producer-side hold recorded the journal as a shadow; nothing was sent. */
-  shadowed?: { transitDelta: string }
+  shadowed?: { transitDelta: string; /** The amount taken back was itself an earlier shadow, settled as a shadow (nothing reversed live for it). */ reversal?: boolean }
   /** A WMS path that must not refuse its book-in: the refusal it would have raised, reported after the commit. */
   refused?: string
   /** The connector whose chart the journal was built for (named on the posting refusal). */
@@ -259,6 +259,7 @@ export async function reconcileLandedFloorCogsTx(
   const connector = chart.connector
   // A change that takes back an amount settled as a SHADOW is settled as a shadow too: Xero never received that amount from IMS, so a live journal
   // reversing it would post a movement it never saw the other half of. Only the rest of the change is journalled live.
+  let takenBack: Decimal | null = null
   if (!shadowed.isZero() && delta.isNegative() !== shadowed.isNegative()) {
     const back = Prisma.Decimal.min(delta.abs(), shadowed.abs()).mul(delta.isNegative() ? -1 : 1)
     await tx.landedFloorCogsShadow.upsert({
@@ -269,7 +270,8 @@ export async function reconcileLandedFloorCogsTx(
       update: {},
     })
     delta = roundQuantity(delta.sub(back), 2)
-    if (delta.isZero()) return none
+    takenBack = back
+    if (delta.isZero()) return { ...none, chartConnector: connector, shadowed: { transitDelta: back.toFixed(2), reversal: true } }
   }
 
   const { queueAccountingSyncTx, readStockReceiptAccountsTx } = await import('@/lib/accounting')
@@ -284,6 +286,8 @@ export async function reconcileLandedFloorCogsTx(
       + '(Switching landed_cost_floor_cogs_enabled off does not stop this for an order that already has such a journal: it keeps being reconciled.)',
     )
   }
+  const backReport = (): Partial<LandedFloorCogsResult> => (takenBack
+    ? { chartConnector: connector, shadowed: { transitDelta: takenBack.toFixed(2), reversal: true } } : {})
   const amount = delta.abs().toNumber()
   const description = `Supplier credit not absorbed by stock: ${params.poReference}`
   const transitLine = { accountCode: transitAccount, description, ...(delta.gt(0) ? { debit: amount } : { credit: amount }) }
@@ -315,7 +319,7 @@ export async function reconcileLandedFloorCogsTx(
     await recordCogsSubledgerMovement(tx, {
       sourceType: 'LANDED_COST_ADJUSTMENT', sourceRef: params.poId, idempotencyKey, baseDelta: delta.neg(), journalDate: payload.date,
     })
-    return { ...none, transitDelta: delta.toFixed(2) }
+    return { ...none, transitDelta: delta.toFixed(2), ...backReport() }
   }
   // A shadow is SETTLED, not owed: nothing was sent and nothing mirrors a ledger posting (no transit or COGS row), so the amount is recorded in its own
   // table, which the target-state sum counts as posted. It is never caught up by a live journal later.
@@ -327,7 +331,7 @@ export async function reconcileLandedFloorCogsTx(
     })
     return { ...none, chartConnector: connector, shadowed: { transitDelta: delta.toFixed(2) } }
   }
-  if (answered.outcome && postingIsOwed(answered.outcome)) return { ...none, chartConnector: connector, notQueued: answered.outcome }
+  if (answered.outcome && postingIsOwed(answered.outcome)) return { ...none, chartConnector: connector, notQueued: answered.outcome, ...backReport() }
   return none
 }
 
@@ -371,8 +375,10 @@ export async function reportLandedFloorCogsResults(results: ReadonlyArray<Landed
         action: 'landed_floor_cogs_shadowed',
         tag: 'accounting',
         level: 'WARNING',
-        description: `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded as settled: nothing was sent and none will be sent later.`,
-        metadata: { reference: result.poReference, transitDelta: result.shadowed.transitDelta },
+        description: result.shadowed.reversal
+          ? `A change to the supplier credit on ${result.poReference} took back ${result.shadowed.transitDelta} of an amount that was earlier held by the outbound write hold: settled as a shadow too, nothing was sent and no reversal is posted for it.`
+          : `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded as settled: nothing was sent and none will be sent later.`,
+        metadata: { reference: result.poReference, transitDelta: result.shadowed.transitDelta, reversal: result.shadowed.reversal ?? false },
         resolveUser: false,
       })
     }

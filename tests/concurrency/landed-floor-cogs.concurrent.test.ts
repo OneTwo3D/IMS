@@ -560,6 +560,9 @@ test('the producer hold shadows the journal: it is SETTLED, so it is not posted 
   assert.deepEqual((await floorJournals(w)).transit, [20, -20], 'only what Xero saw is reversed live')
   const shadows = await db.landedFloorCogsShadow.findMany({ where: { poId: w.poId }, select: { baseDelta: true }, orderBy: { createdAt: 'asc' } })
   assert.deepEqual(shadows.map((row) => Number(row.baseDelta)), [10, -10], 'and the shadow is taken back as a shadow')
+  assert.equal(await shadowWarnings(w.poId), 2, 'the take-back is reported too (a reversal WARNING)')
+  const reversalLog = await db.activityLog.findMany({ where: { entityId: w.poId, action: 'landed_floor_cogs_shadowed' }, select: { metadata: true } })
+  assert.equal(reversalLog.filter((row) => (row.metadata as { reversal?: boolean } | null)?.reversal === true).length, 1)
 })
 
 test('a declined journal (not a shadow) is not settled: the next event posts it', SKIP, async (t) => {
