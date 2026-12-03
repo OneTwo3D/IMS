@@ -332,7 +332,6 @@ test('r5 #1: EVERY remote mutation in processEntry is fenced immediately before 
     // of failure this was. That is an observation, not a gate: it refuses nothing and it is still
     // this one call that mutates Xero, still immediately below the fence.
     'await postPreparedManualJournal(',
-    'await putXeroTaxRate(',
   ]
   // The two `xeroPost('Payments'` sites are matched separately: the same text appears twice.
   const paymentSites = lines.flatMap((line, index) => (line.includes("xeroPost<{ Payments?: Array<{ PaymentID: string }> }>('Payments'") ? [index] : []))

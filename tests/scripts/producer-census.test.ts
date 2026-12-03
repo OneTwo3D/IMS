@@ -449,11 +449,12 @@ test('SEAM-2 over the real tree, MUTATED: removing the shadow read from the dail
 
 test('SEAM-3: a direct Xero write declared "direct-write" is red; as a seam or as the transport behind one it is green', () => {
   const inputs = realInputs()
-  const key = 'app/actions/settings.ts::generateMissingXeroTaxRates::putXeroTaxRate#1'
+  const key = 'lib/connectors/xero/sync-processor.ts::processClaimedEntry::xeroPost#2'
   const direct = inputs.declarations.map((d) => (d.key === key ? { ...d, mechanism: 'direct-write' as const } : d))
   const report = reconcile({ ...inputs, declarations: direct })
   assert.ok(report.failures.some((f) => f.startsWith(`SEAM-3 ${key}`)), report.failures.join('\n'))
   assert.ok(report.failures.some((f) => f.includes(`SEAM-1 ${key}`)) === false, 'the SEAM-1 check applies only to a declared seam')
+  assert.ok(!inputs.declarations.some((d) => d.operation === 'tax-rate' && d.destination === 'xero'), 'no Xero tax-rate producer is declared: the writers are retired')
   assert.deepEqual(reconcile(inputs).failures, [])
 })
 
@@ -501,8 +502,8 @@ test('SEAM-4 MUTATION (the check moved AFTER the first transport call): red', ()
   assert.ok(text.includes(gateLine), 'precondition: the gate is there')
   // Remove the gate at the top and put an equivalent call in the LAST case of the switch, after the earlier transport calls.
   const withoutGate = text.replace(gateLine, 'const held = { kind: \'legacy\' as const }')
-  const lastCase = withoutGate.indexOf("case 'TAX_RATE_SYNC'")
-  assert.ok(lastCase > 0, 'precondition: the tax-rate case was found')
+  const lastCase = withoutGate.indexOf('    default:\n      return { success: false, error: `Unknown sync type')
+  assert.ok(lastCase > 0, 'precondition: the switch default (the last arm) was found')
   const open = withoutGate.indexOf('{', lastCase) + 1
   const mutated = withoutGate.slice(0, open) + '\n      void xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type, payload })\n' + withoutGate.slice(open)
   const sources = new Map(inputs.sources!)

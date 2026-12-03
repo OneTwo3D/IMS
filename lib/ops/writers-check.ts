@@ -121,7 +121,6 @@ export const IMS_WRITER_SWITCHES: readonly Switch[] = [
   { key: 'xero.purchase.supplier-credit', trigger: 'automatic', requires: [...XERO_MASTER, { mode: 'xero_sync_purchase_credit_note' }] },
   { key: 'xero.inventory.journals', trigger: 'automatic', requires: [...XERO_MASTER, ...journalModeRequirement()] },
   { key: 'xero.daily-batch', trigger: 'automatic', requires: [...XERO_MASTER, { settingTrue: 'xero_daily_batch_enabled', defaultValue: 'false' }] },
-  { key: 'xero.tax-rate', trigger: 'automatic', requires: [...XERO_MASTER, { mode: 'xero_sync_tax_rate' }] },
   { key: 'mintsoft.order.create', trigger: 'automatic', requires: [{ plugin: 'mintsoft' }] },
   { key: 'mintsoft.order.amend', trigger: 'automatic', requires: [{ plugin: 'mintsoft' }] },
   { key: 'mintsoft.order.cancel', trigger: 'automatic', requires: [{ plugin: 'mintsoft' }] },
@@ -155,6 +154,7 @@ export const IMS_WRITER_SWITCHES: readonly Switch[] = [
 
 /** Mapped operations with no IMS-side writer to switch, each with the reason. Every other mapped row must have a switch above. */
 export const WRITERS_WITHOUT_IMS_SWITCH: Readonly<Record<string, string>> = {
+  'xero.tax-rate': 'Xero is the tax-rate master and IMS has no writer for it (retired: lib/accounting/tax-rate-master.ts); the map gives it to nobody in P2',
   'xero.fx-journal': 'never produced for Xero (suppressed)',
   'xero.demo-provisioning': 'a manual script against a demo tenant; no setting or schedule drives it',
   'mintsoft.auth.login': 'key minting is governed by the transport hold, not by a producer',

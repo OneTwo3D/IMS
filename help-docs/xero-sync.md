@@ -1688,17 +1688,20 @@ entry carry the exact total. **Read the count, not only the list:** because the 
 first, a row that broke *today* will not appear in the list while 500 older ones remain unresolved —
 it shows up only as the total going up by one.
 
-### Tax Rate Sync (Multi-Component Profiles)
+### Tax Rate Sync (Multi-Component Profiles) — retired
 
-When an IMS VAT rate has one or more active components (e.g. Canada `GST 5% + PST 7%`), saving the
-rate queues an `AccountingSyncType.TAX_RATE_SYNC` entry. The sync processor calls Xero's
-`POST /TaxRates` endpoint with the matching `TaxComponents` payload so the VAT return picks up the
-component-level breakdown on the Xero side. The push is idempotent: Xero matches the rate by
-`Name`, and unchanged re-saves dedupe at the IMS queue layer via a payload-derived idempotency key.
+**Xero is the master for tax rates, and IMS does not write them to Xero.** Saving a multi-component IMS VAT rate used to
+queue an `AccountingSyncType.TAX_RATE_SYNC` entry that called Xero's `POST /TaxRates`, and Settings had a "Generate
+missing rates" button that created rates in Xero directly. Both are retired and no setting turns them back on (the
+`xero_sync_tax_rate` toggle no longer does anything). Create or change tax rates in Xero; IMS reads them (the stored
+rate list, the drift check, the mapping screen).
 
-A per-connector toggle (`xero_sync_tax_rate`, defaulting to `submitted`) gates the queueing.
+* Saving a rate in IMS queues nothing. If a rate with components differs from Xero, the Settings badge says
+  "Xero drift": correct the IMS rate to match Xero, or correct it in Xero.
+* The "Generate missing rates" button is gone; the preview and mapping screens still read from Xero.
+* A `TAX_RATE_SYNC` row that was already queued is never sent. Where the producer hold is **off**, the next sync run cancels it with the reason on the row and a warning in the activity log (`xero_tax_rate_sync_refused_master`), so it does not stay in the failed list. While the producer hold is **enforced for Xero** (all of the first phase), the row is never selected or claimed: it stays pending, inert, and is never sent. A follow-up will retire those rows.
 
-Until the sync settles (or for connectors that don't support it), every IMS invoice or bill that
+Because IMS does not push rates, every IMS invoice or bill that
 uses a multi-component rate also emits a one-shot WARNING activity log
 (`sales_invoice_tax_components_not_pushed` or `purchase_invoice_tax_components_not_pushed`) naming
 the affected rate, so the operator knows the per-component breakdown depends on the accounting-side
@@ -1732,7 +1735,7 @@ run that records tax-rate drift).
   rebind to another organisation there is no list for it until its first run, and the first run removes the previous organisation's
   rows. If the connection changes while a run is in flight, the run is discarded (see the connection fence above).
 - **Nothing is written to Xero and nothing else changes.** Mapping Xero's rates into IMS tax codes, pushing rates to WooCommerce and
-  the tax-rate write path (*Generate missing Xero tax rates*, the multi-component sync) are not part of this store and behave as before.
+  the former tax-rate write path (*Generate missing Xero tax rates*, the multi-component sync, both retired) are not part of this store.
 - **Importing IMS tax rates from the stored list.** The IMS rates documents use (`tax_rates`) are created from this list by one explicit,
   operator-run action: **Settings > Accounting > Tax > Import purchase tax rates from Xero** (the first load calls the same function, see
   `docs/first-load-apply.md`). It reads the **stored** list, never calls Xero and never writes to it. It requires a list that is proven
@@ -3069,7 +3072,7 @@ Three things about those rows:
 
 | Refused posting | Why |
 | --- | --- |
-| `tax_rate_sync` (TAX_RATE_SYNC / TaxRate) | Saving the tax rate again pushes it to whichever connector is active then; it leaves this list when the push is queued. |
+| `tax_rate_sync` (TAX_RATE_SYNC / TaxRate) | IMS no longer pushes tax rates to the accounting system (it is the tax-rate master), so nothing raises this posting again; a refusal recorded earlier was closed when the writer was retired. No action is offered. |
 | `allocation_reversal_unwind` (ALLOCATION_REVERSAL / SalesOrder) | The nightly unwind retries the order's whole open Allocated debit every night (one key per order); the row leaves this list when a retry queues. There is no button: the retry owns it. |
 | `allocation_reversal_trim` (ALLOCATION_REVERSAL / SalesOrder) | A re-allocation trim's own reversal on an order whose revenue was deferred from its invoice is not raised again by the trim; the order's whole open debit is reversed by its later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries it every night for a cancelled, closed-without-refund or completed order (capped at what is open, so it is credited once), so this row stands until a reversal queues or the debit is found not open. There is no button: do not post it by hand, that reversal would be raised again. |
 

@@ -14,8 +14,7 @@ import { accountingPostingKey } from '@/lib/accounting/posting-key'
  * already looks for work IMS owes.
  *
  * THIS FILE PINS THE SHARED SEAM: `reportPostingNotQueued`, which the thirteen sites that keep their
- * local change and write an ERROR all go through. It drives ONE of those sites for real
- * (`maybeQueueTaxRateSync`, the lightest of them) rather than calling the seam directly, so what is
+ * local change and write an ERROR all go through. It drives the seam through a small driver of a site's shape (the retired tax-rate trigger's), so what is
  * asserted is a site producing a row — and then asserts, by census, that every one of the fourteen call
  * sites passes the posting identity the row is keyed on, since a site that omitted it would type-error
  * but a site ADDED later without it is what the census is for.
@@ -75,9 +74,30 @@ const TAX_RATE = {
   components: [{ name: 'VAT', rate: 0.2, compoundOnPrevious: false, accountingTaxType: 'OUTPUT2', active: true }],
 }
 
+/**
+ * A test-local DRIVER of the shared seam, shaped like the site that used to drive it (the tax-rate push trigger, now retired: IMS does not write tax
+ * rates to the accounting system, see tests/accounting/tax-rate-master-guard.test.ts). The seam under test is `reportPostingNotQueued` and the kind
+ * `tax_rate_sync` still exists in the classification, so this makes the same enqueue-then-report call the trigger made.
+ */
 async function pushTaxRate() {
-  const { maybeQueueTaxRateSync } = await import('@/lib/accounting/tax-rate-sync-trigger')
-  await maybeQueueTaxRateSync(TAX_RATE as never)
+  const { queueAccountingSync } = await import('@/lib/accounting')
+  const { postingIsOwed, reportPostingNotQueued } = await import('@/lib/domain/accounting/enqueue-outcome')
+  const payload = { name: TAX_RATE.name, components: TAX_RATE.components }
+  const enqueued = await queueAccountingSync({
+    type: 'TAX_RATE_SYNC', referenceType: 'TaxRate', referenceId: TAX_RATE.id, payload, idempotencyKey: `tax-rate-sync:${TAX_RATE.id}`, chartConnector: 'xero',
+  } as never)
+  if (postingIsOwed(enqueued)) {
+    await reportPostingNotQueued({
+      entityType: 'SETTING',
+      action: 'tax_rate_sync_not_queued',
+      kind: 'tax_rate_sync',
+      posting: `the tax-rate push for "${TAX_RATE.name}"`,
+      committed: 'the tax rate is saved in IMS',
+      remedy: 'Correct the rate by hand in the connector.',
+      outcome: enqueued,
+      metadata: { taxRateId: TAX_RATE.id, chartConnector: 'xero' },
+    })
+  }
 }
 
 test.beforeEach(() => {
@@ -327,8 +347,10 @@ test('[o3d-j625 r6 M3] applyStockAdjustment enqueues and reports inside the call
   assert.match(code, /inTransaction: \{\s*client: tx as unknown as PostingRefusalClient,/)
 })
 
-// o3d-j625 r6 (review H4) — `tax_rate_sync` IS AN AUTO KIND because saving the rate again raises the SAME
-// posting. Driven through the real trigger twice: refused, then queued.
+
+// o3d-j625 r6 (review H4) — `tax_rate_sync` stays an AUTO kind in the classification, which pins it as non-markable. The writer that raised
+// it is retired (IMS no longer pushes tax rates, and a migration closes refusals recorded earlier), so this is driven through the test-local
+// driver above: it pins that the key the refusal is recorded under is the key a later enqueue of the same posting would carry.
 test('[o3d-j625 r6 H4] saving the tax rate again raises the SAME posting', async () => {
   asked.length = 0
   rows.length = 0

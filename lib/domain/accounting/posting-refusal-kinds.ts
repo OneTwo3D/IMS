@@ -38,7 +38,7 @@ export const POSTING_REFUSAL_KINDS = {
   // ── auto ────────────────────────────────────────────────────────────────────────────────────────────
   tax_rate_sync: {
     type: 'TAX_RATE_SYNC', referenceType: 'TaxRate', clearing: 'auto',
-    how: 'Saving the tax rate again pushes it to whichever connector is active then; it leaves this list when the push is queued.',
+    how: 'IMS no longer pushes tax rates to the accounting system (it is the tax-rate master), so nothing raises this posting again; a refusal recorded earlier was closed when the writer was retired. No action is offered.',
   },
   // ── retried (IMS retries, but the retry can get stuck) ──────────────────────────────────────────────
   sales_invoice_held_release: {

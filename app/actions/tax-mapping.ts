@@ -68,8 +68,8 @@ export async function getTaxRateMatchData(opts?: {
  * Apply confirmed cross-system links. Only writes rows the caller passes, so a
  * user's manual overrides are never clobbered by re-running auto-apply.
  * - wcLinks  → re-map a WC tax rate to an IMS rate (ShoppingTaxRateMapping).
- * - xeroLinks → set the IMS rate's accountingTaxType (queues the Xero push via
- *   updateTaxRate → maybeQueueTaxRateSync).
+ * - xeroLinks → set the IMS rate's accountingTaxType (IMS does not push it to Xero:
+ *   the tax-rate writers are retired).
  */
 export async function applyTaxRateMatches(input: {
   wcLinks?: Array<{ externalTaxRateId: string; taxRateId: string }>

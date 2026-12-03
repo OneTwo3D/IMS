@@ -183,7 +183,7 @@ export const WRITER_OWNERSHIP_MAP = [
     step: 'never',
     obligationTime: 'not-applicable',
     accountingSyncTypes: ['TAX_RATE_SYNC'],
-    note: 'Owner answer 2026-10-09: Xero is the MASTER for tax rates. P1: an operator maintains them by hand in Xero. P2: no component writes tax rates to Xero; IMS only reads them and syncs onward, so nobody is the writer and IMS shadows if asked. The IMS write path (generateMissingXeroTaxRates / provisioning) stays declared in the producer census until it is retired; its behaviour is unchanged here.',
+    note: 'Owner answer 2026-10-09: Xero is the MASTER for tax rates. P1: an operator maintains them by hand in Xero. P2: no component writes tax rates to Xero; IMS only reads them and syncs onward, so nobody is the writer and IMS shadows if asked. The IMS write paths (the generate-missing-rates action and the queued TAX_RATE_SYNC job) are RETIRED (lib/accounting/tax-rate-master.ts): they refuse with that reason, no setting lifts it, and a TAX_RATE_SYNC row queued earlier is cancelled unsent. The producer census lists no tax-rate producer.',
   }),
   row('xero', 'fx-journal', { P1: 'nobody', P2: 'nobody' }, {
     step: 'never',

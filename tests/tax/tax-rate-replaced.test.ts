@@ -37,7 +37,7 @@ test('a rate nobody replaced is edited as before, and the row is locked first (i
 test('CENSUS: every path that can activate a rate or change its code refuses a replaced row', () => {
   const settings = readFileSync('app/actions/settings.ts', 'utf8')
   assert.match(settings, /await lockTaxRateForEdit\(tx, id, input\)/, 'the tax rate editor locks the row and refuses a replaced one')
-  assert.equal((settings.match(/updateMany\(\{ where: \{ id: (?:entry|rate)\.id, replacedById: null \}/g) ?? []).length, 2, 'the link-by-name and generate-missing code writers skip replaced rows')
+  assert.equal((settings.match(/updateMany\(\{ where: \{ id: (?:entry|rate)\.id, replacedById: null \}/g) ?? []).length, 1, 'the link-by-name code writer skips replaced rows (the generate-missing writer is retired and writes no code)')
   const demo = readFileSync('scripts/provision-xero-demo.ts', 'utf8')
   assert.equal((demo.match(/replaced_by_id is null/g) ?? []).length, 2, 'the demo provisioning remaps skip replaced rows')
   assert.match(readFileSync('scripts/copy-tax-rates.ts', 'utf8'), /where tax_rates\.replaced_by_id is null/, 'the copy script never overwrites a replaced row')

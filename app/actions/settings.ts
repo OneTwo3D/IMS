@@ -29,6 +29,7 @@ import { isMaskedSecret } from '@/lib/security/secret-mask'
 import { STOREFRONT_CUSTOMER_EMAIL_ENABLED_AT_KEY, STOREFRONT_CUSTOMER_EMAIL_SETTING_KEY } from '@/lib/domain/storefront-customer-email/constants'
 import { refreshMutableDocumentTaxSnapshotsForRate } from '@/lib/tax/document-tax-snapshot-refresh'
 import { maybeQueueTaxRateSync } from '@/lib/accounting/tax-rate-sync-trigger'
+import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import {
   planMissingTaxRateCreations,
   taxComponentsForCreation,
@@ -336,7 +337,7 @@ export async function createTaxRate(input: {
     // EVERYTHING BELOW IS POST-COMMIT (o3d-osl8 round 10, finding 3 — the SECOND site of this shape,
     // and the one the round-9 structural test could not see, because it recognised a commit by two
     // hand-listed call spellings and this one commits through a bare Prisma create).
-    // `maybeQueueTaxRateSync` reaches the accounting connector, so it is the most likely of the
+    // `maybeQueueTaxRateSync` (now a refusing no-op) used to reach the accounting connector, the most likely of the
     // three to fail — and its failure used to report `success: false` over a rate that EXISTS,
     // inviting the operator to create it a second time.
     const postCommit = await runPostCommit(async () => {
@@ -810,95 +811,16 @@ export async function previewMissingXeroTaxRates(): Promise<MissingTaxRatePrevie
 }
 
 /**
- * Create the confirmed missing tax rates in Xero and map each back onto its IMS
- * rate (TaxRate.accountingTaxType = the returned Xero TaxType). Only creates
- * rates the user confirmed (taxRateIds) AND that are still create-eligible when
- * re-planned at write time, so nothing is duplicated if state changed since the
- * preview.
+ * RETIRED WRITER. This used to create the confirmed missing tax rates in Xero and map each back onto its IMS rate. Xero is the
+ * tax-rate master (lib/accounting/tax-rate-master.ts), so nothing is created and nothing is sent: it refuses with the single
+ * named reason. The preview (`previewMissingXeroTaxRates`) is a read and still works.
  */
 export async function generateMissingXeroTaxRates(
-  taxRateIds: string[],
-  reportTypeOverrides?: Record<string, string>,
+  _taxRateIds: string[],
+  _reportTypeOverrides?: Record<string, string>,
 ): Promise<MissingTaxRateGenerateResult> {
   await requirePermission('settings.company')
-  // THE PRODUCER-SIDE HOLD, before anything is sent to Xero: this action writes straight to Xero with no queue row, so
-  // it asks here. A SHADOW is recorded and nothing is created (lib/domain/accounting/xero-direct-write-seam.ts).
-  const { xeroTaxRateWriteShadow } = await import('@/lib/domain/accounting/xero-direct-write-seam')
-  const shadow = await xeroTaxRateWriteShadow({ taxRateIds, reportTypeOverrides })
-  if (shadow) return { success: false, created: 0, failed: [], externalRatesCount: 0, supported: true, error: shadow.notice }
-  try {
-    const { getXeroTaxRates } = await import('@/lib/connectors/xero/accounts')
-    const { putXeroTaxRate } = await import('@/lib/connectors/xero/tax-rates')
-    const { captureXeroConnection, assertXeroConnectionUnchanged } = await import('@/lib/connectors/xero/connection-fence')
-    const connection = await captureXeroConnection() // o3d-6thk1 round 3: see autoLinkXeroTaxRates
-    const result = await getXeroTaxRates()
-    if (!result) {
-      return { success: false, created: 0, failed: [], externalRatesCount: 0, supported: true, error: 'Failed to fetch Xero tax rates (not connected?)' }
-    }
-    const confirmed = new Set(taxRateIds)
-    const imsRates = await loadImsRatesForGeneration()
-    const plan = planMissingTaxRateCreations(
-      imsRates,
-      result.taxRates.map((x) => ({ name: x.name, ratePct: x.rate })),
-    )
-    const targets = plan.toCreate.filter((rate) => confirmed.has(rate.id))
-
-    let created = 0
-    const failed: Array<{ name: string; error: string }> = []
-
-    for (const rate of targets) {
-      try {
-        // Honour a user override from the confirmation dialog, but only if it's a
-        // report type we know Xero accepts — otherwise fall back to the computed
-        // default so we never post an invalid ReportTaxType.
-        const override = reportTypeOverrides?.[rate.id]
-        const reportTaxType = isXeroReportTaxType(override)
-          ? override
-          : xeroReportTaxType({ reportingCategory: rate.reportingCategory, usedFor: rate.usedFor, name: rate.name, rate: rate.rate })
-        const components = taxComponentsForCreation(rate)
-        const res = await putXeroTaxRate({ name: rate.name, reportTaxType, components, status: 'ACTIVE' })
-        if (!res.success || !res.taxType) {
-          failed.push({ name: rate.name, error: res.error ?? 'Xero did not return a tax type' })
-          continue
-        }
-        // The rate now exists in the organisation it was created in; writing its tax type onto the IMS rate is
-        // refused if the instance has been rebound since, so another organisation's type never lands here.
-        await db.$transaction(async (tx) => {
-          await assertXeroConnectionUnchanged(tx as never, connection)
-          await tx.taxRate.updateMany({ where: { id: rate.id, replacedById: null }, data: { accountingTaxType: res.taxType } })
-        })
-        created++
-      } catch (e) {
-        // Keep going so one rate's failure (e.g. the DB mapping write) doesn't
-        // discard rates already created + mapped earlier in the loop.
-        failed.push({ name: rate.name, error: e instanceof Error ? e.message : String(e) })
-      }
-    }
-
-    // POST-COMMIT, and the stakes are higher here than anywhere else in this file: the rates have
-    // been created IN XERO and mapped locally. `success: false` would say none of that happened.
-    const postCommit = await runPostCommit(async () => {
-      await logActivity({
-        entityType: 'SETTING',
-        tag: 'settings',
-        action: 'xero_tax_rates_generated',
-        description: `Generated ${created} tax rate(s) in Xero and mapped them (${failed.length} failed)`,
-        metadata: { created, failed, requested: taxRateIds.length },
-      })
-      revalidatePath('/settings/accounting')
-    }, 'Failed to record the generated tax rates')
-    return {
-      success: true,
-      created,
-      failed,
-      externalRatesCount: result.taxRates.length,
-      supported: true,
-      ...(postCommit.status === 'failed' ? { warning: postCommit.error } : {}),
-    }
-  } catch (e) {
-    unstable_rethrow(e)
-    return { success: false, created: 0, failed: [], externalRatesCount: 0, supported: true, error: String(e) }
-  }
+  return { success: false, created: 0, failed: [], externalRatesCount: 0, supported: true, error: TAX_RATE_MASTER_REFUSAL }
 }
 
 // ---------------------------------------------------------------------------

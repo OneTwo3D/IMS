@@ -188,7 +188,7 @@ export async function listStoredBankAccounts(): Promise<Array<{ id: string; code
  * and mapping validation (settings.ts) — where a cached ACTIVE rate that was later archived/changed in
  * Xero would persist a stale TaxType into IMS and break subsequent invoice/bill sync. PASSIVE display
  * reads (the settings/onboarding rate lists) opt into the shared 4h reference cache via
- * `allowCache: true`; the cache is invalidated whenever a TaxRate is mutated (putXeroTaxRate). o3d-r30.
+ * `allowCache: true`; the cache is invalidated by `clearXeroReferenceCachePath('TaxRates')`. o3d-r30.
  */
 export async function getXeroTaxRates(
   opts?: { allowCache?: boolean },

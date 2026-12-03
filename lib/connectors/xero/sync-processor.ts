@@ -40,6 +40,7 @@ import {
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
 import { logActivity, logActivityInTransaction, logActivityPersisted, redactActivityLogText, sanitizeActivityLogMetadata } from '@/lib/activity-log'
+import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import { pushSalesInvoice, updateSalesInvoice, type BeforeRemoteWrite } from './invoices'
 import { pushPurchaseBill, updatePurchaseBill } from './bills'
 import { allocatePurchaseCreditNote, pushCreditNote, pushPurchaseCreditNote, readCreditNoteSettlementBalances, refundSalesCreditNote, resolveCreditNoteAllocationAmount, voidCreditNote, readCreditNoteStatus } from './credit-notes'
@@ -7262,6 +7263,27 @@ async function retireFxJournalRow(args: {
   return { success: true, skipped: true }
 }
 
+/**
+ * A queued TAX_RATE_SYNC row meets the retirement of the tax-rate writer (lib/accounting/tax-rate-master.ts). It is REFUSED, not sent and not
+ * silently succeeded: the claim-fenced retirement closes it CANCELLED with the reason on the row (nothing was sent, so CANCELLED is true),
+ * a WARNING says so, and the entry is handed back as skipped so its outbox job completes. A FAILED row would stay on the exceptions list and
+ * keep its alarm for ever, because nothing re-queues a tax-rate push. The row carries no ledger document, so there is nothing to reverse.
+ */
+async function retireTaxRateSyncRow(params: { entryId: string; lease: HeldClaim; referenceType: string; referenceId: string }): Promise<EntryResult> {
+  const reason = TAX_RATE_MASTER_REFUSAL
+  const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId: params.entryId, claim: params.lease, reason }))
+  await logActivity({
+    entityType: 'SYSTEM',
+    action: 'xero_tax_rate_sync_refused_master',
+    tag: 'accounting',
+    level: 'WARNING',
+    description: `${reason} The queued tax-rate push (sync row ${params.entryId}, ${params.referenceType} ${params.referenceId}) was cancelled and nothing was sent to Xero.`,
+    metadata: { syncLogId: params.entryId, referenceType: params.referenceType, referenceId: params.referenceId, retired },
+    resolveUser: false,
+  }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
+  return { success: true, skipped: true }
+}
+
 export async function processClaimedEntry(
   entryId: string,
   type: AccountingSyncType,
@@ -7277,6 +7299,10 @@ export async function processClaimedEntry(
   attempt: AttemptRef,
 ): Promise<EntryResult> {
   const postingMode = payload._postingMode
+
+  // A TAX_RATE_SYNC ROW QUEUED BEFORE THE WRITER WAS RETIRED. Xero is the tax-rate master, so it is refused before anything else (before the
+  // producer hold too: that one would shadow it and dead-letter the row, leaving a FAILED row and an alarm that nothing can ever clear).
+  if (type === 'TAX_RATE_SYNC') return retireTaxRateSyncRow({ entryId, lease, referenceType, referenceId })
 
   // THE CLAIM BOUNDARY OF THE PRODUCER-SIDE HOLD: EVERY REMOTE WRITE TO XERO FROM THE QUEUE IS BELOW THIS LINE.
   //
@@ -8274,25 +8300,6 @@ export async function processClaimedEntry(
         }
       }
       return { success: posted.success, externalId: posted.journalId, error: posted.error }
-    }
-
-    case 'TAX_RATE_SYNC': {
-      const { putXeroTaxRate } = await import('./tax-rates')
-      const name = payload.name as string | undefined
-      const components = payload.components as Array<{ name: string; rate: number; compoundOnPrevious: boolean; accountingTaxType?: string | null }> | undefined
-      if (!name || !components || components.length === 0) {
-        return { success: false, error: 'TAX_RATE_SYNC payload missing name or components' }
-      }
-      const idempotencyKey = buildXeroIdempotencyKey(entryId, 'tax-rate', payload)
-      const fence = await lease.fenceBeforeRemoteWrite('tax-rate')
-      if (!fence.ok) return fence.result
-      const result = await putXeroTaxRate({
-        name,
-        reportTaxType: payload.reportTaxType as string | null | undefined,
-        components,
-        status: (payload.status as 'ACTIVE' | 'ARCHIVED' | undefined) ?? 'ACTIVE',
-      }, { idempotencyKey })
-      return { success: result.success, externalId: result.taxType, error: result.error }
     }
 
     default:

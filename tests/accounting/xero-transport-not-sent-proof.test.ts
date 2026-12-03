@@ -582,7 +582,7 @@ test('o3d-gvzu: the tag is written at the refusal sites and never inferred downs
   // And the branch decides through the one pure function, on the outcome, with no shape test.
   const branch = processor.slice(
     processor.indexOf("const idempotencySource = typeof payload._idempotencyKey === 'string'"),
-    processor.indexOf("case 'TAX_RATE_SYNC': {"),
+    processor.indexOf('    default:\n      return { success: false, error: `Unknown sync type'),
   )
   assert.match(branch, /decideCreateDispatchRelease\(\{ basis: dispatch\.basis, outcome: posted \}\)/)
   assert.ok(!/posted\.error\?\.|status ===|\.includes\(/.test(branch),

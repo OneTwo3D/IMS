@@ -96,7 +96,6 @@ export const PRIMITIVES: Readonly<Record<string, Primitive>> = {
   xeroPut: { family: 'xero-transport' },
   xeroUploadAttachment: { family: 'xero-transport' },
   putXeroTaxRate: { family: 'xero-transport' },
-  generateMissingXeroTaxRates: { family: 'xero-transport' },
   // ---- The integration outbox, and the WooCommerce jobs built on it ------------------------------------------
   enqueueIntegrationOutbox: { family: 'outbox' },
   enqueueWcStockSyncJobs: { family: 'outbox' },
@@ -506,7 +505,7 @@ const MAP_FILE = 'lib/security/writer-ownership-map.ts'
  * they dominate every path. Its blind spots are the census's own (helpers, aliases through objects).
  */
 export const SEAM_CONSULTATIONS = [
-  'xeroProducerSeamVerdict', 'xeroTaxRateWriteShadow', 'producerSeamVerdict',
+  'xeroProducerSeamVerdict', 'producerSeamVerdict',
   // WooCommerce: the producer seam, the destination-level drain gate, and the three operator-action seams (lib/connectors/woocommerce).
   'wooProducerSeam', 'wooDrainHold', 'wooWebhookRegistrationShadow', 'wooFxRatePushShadow', 'wooFxHelperProbeShadow',
   // Mintsoft: the destination's producer seam, the generic warehouse seam in front of it, the pass-level hold and the operator re-arm.

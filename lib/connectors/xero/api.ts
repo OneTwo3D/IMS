@@ -1029,7 +1029,7 @@ export function clearXeroReferenceCache(): void {
 
 /**
  * Drop cached entries for a single reference path across all tenants — call right after mutating that
- * data (e.g. after putXeroTaxRate) so a passive read can't serve the pre-mutation snapshot for the rest
+ * data (e.g. after a tax-rate change made in Xero) so a passive read can't serve the pre-mutation snapshot for the rest
  * of the TTL. Keys are `${tenantId}:${path}` (o3d-r30).
  */
 export function clearXeroReferenceCachePath(path: string): void {

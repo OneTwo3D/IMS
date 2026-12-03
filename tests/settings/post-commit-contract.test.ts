@@ -381,7 +381,6 @@ test('every committing settings writer is discovered — an empty scan proves no
       'app/actions/settings.ts#createWarehouse',
       'app/actions/settings.ts#deleteAdjustmentReason',
       'app/actions/settings.ts#deleteWarehouse',
-      'app/actions/settings.ts#generateMissingXeroTaxRates',
       'app/actions/settings.ts#saveBackupScheduleSettings',
       'app/actions/settings.ts#saveIntegrationPluginState',
       'app/actions/settings.ts#savePublicAppUrl',
@@ -434,7 +433,6 @@ test('...and the guard is actually being used, so the check above is not vacuous
       'app/actions/settings.ts#createWarehouse',
       'app/actions/settings.ts#deleteAdjustmentReason',
       'app/actions/settings.ts#deleteWarehouse',
-      'app/actions/settings.ts#generateMissingXeroTaxRates',
       'app/actions/settings.ts#saveBackupScheduleSettings',
       'app/actions/settings.ts#saveIntegrationPluginState',
       'app/actions/settings.ts#savePublicAppUrl',
@@ -670,11 +668,6 @@ const MULTI_COMMIT_EXCEPTIONS: Record<string, string> = {
   'app/actions/settings.ts#deleteWarehouse':
     'the two mutations are in mutually exclusive branches — a call deactivates OR deletes, never '
     + 'both — so no single call can commit twice',
-  'app/actions/settings.ts#generateMissingXeroTaxRates':
-    'each iteration CREATES THE RATE IN XERO and then records the mapping locally. No database '
-    + 'transaction can span an external write, so all-or-nothing is not available; the action '
-    + 'instead reports per-rate `created`/`failed`, which is an honest description of a partial run '
-    + 'rather than a false claim of atomicity',
 }
 
 test('a committing settings writer performs at most ONE autonomous commit', () => {

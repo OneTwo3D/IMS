@@ -7,8 +7,8 @@ import { config } from 'dotenv'
  * IMS'S OWN XERO CALL-BUDGET REFUSAL (day cap / minute cap) IS HANDED BACK, NOT FAILED - THROUGH THE REAL PROCESSOR OVER A REAL DATABASE.
  *
  * Only the transports are mocked, and they answer with the refusal text the real limiter writes (describeLocalBudgetRefusal): nothing contacts Xero.
- * Two paths: a manual journal (the daily-batch / COGS family, which hands back through the `transport-refused` hand-back) and a tax-rate sync (the
- * generic returned-error path that sales invoices, credit notes, bills and payments also take). Each is drained MORE times than MAX_RETRIES, on the outbox
+ * One path: a manual journal (the daily-batch / COGS family, which hands back through the `transport-refused` hand-back). (The tax-rate sync that
+ * used to be the second path is retired: a queued TAX_RATE_SYNC row is cancelled unsent, pinned by the test after the loop.) Each is drained MORE times than MAX_RETRIES, on the outbox
  * runner (the default) and the direct runner: no retry may be spent, the row is never FAILED and the job never dead-lettered, and the row's next attempt
  * is the computed wait, not "now" (no hot loop). Once the window has passed (the mock lets the post through) the same row posts.
  *
@@ -40,18 +40,11 @@ async function load() {
       ...journals,
       postPreparedManualJournal: async () => {
         calls += 1
+        // A custom text is Xero's OWN answer (a 429, or a rejection) on a call that reached the wire: the generic returned-error path (the retired tax-rate sync used to
+        // be the fixture for it). No custom text is IMS's own budget refusal, which never left.
+        if (refuse && customText) return { success: false, error: customText, reachedTheWire: true }
         if (refuse) return { success: false, error: refusalText(), reachedTheWire: false, notSent: 'rate-budget-refused' }
         return { success: true, journalId: `J-${randomUUID()}`, reachedTheWire: true }
-      },
-    },
-  })
-  const taxRates = await import('../../lib/connectors/xero/tax-rates.ts')
-  mock.module('../../lib/connectors/xero/tax-rates.ts', {
-    namedExports: {
-      ...taxRates,
-      putXeroTaxRate: async () => {
-        calls += 1
-        return refuse ? { success: false, error: refusalText() } : { success: true, taxType: `TT-${randomUUID().slice(0, 6)}` }
       },
     },
   })
@@ -97,7 +90,7 @@ async function dueNow(d: Deps, id: string) {
 }
 
 for (const outbox of ['true', 'false']) {
-  for (const kind of ['journal', 'taxrate'] as const) {
+  for (const kind of ['journal'] as const) {
     test(`LOCAL BUDGET REFUSAL, ${kind}, outbox runner ${outbox}: ${DRAINS} drains spend no retry, never FAIL the row, wait the computed time; once the window passes the row posts`, { skip }, async (t) => {
       const d = await deps()
       const tag = tagOf()
@@ -137,13 +130,40 @@ for (const outbox of ['true', 'false']) {
   }
 }
 
+for (const outbox of ['true', 'false']) {
+  test(`RETIRED WRITER, outbox runner ${outbox}: a queued TAX_RATE_SYNC row is CANCELLED unsent (no call, no retry, not FAILED) and the next drain leaves it alone`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    const saved = process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+    process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = outbox
+    t.after(async () => { if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
+    refuse = false
+    calls = 0
+    const row = await seed(d, `${tag}-retired`, 'taxrate')
+    for (let drain = 1; drain <= 2; drain++) {
+      await d.processor.processPendingXeroSync()
+      const sync = await syncOf(d, row.id)
+      assert.equal(sync?.status, 'CANCELLED', `drain ${drain}: closed, not FAILED and not PENDING for ever (${sync?.errorMessage})`)
+      assert.equal(sync?.externalTransactionId, null)
+      assert.equal(sync?.retryCount, 0, 'no retry spent')
+      assert.match(sync?.errorMessage ?? '', /mastered in the accounting system/, 'the reason is on the row')
+      await dueNow(d, row.id)
+    }
+    assert.equal(calls, 0, 'nothing was sent to Xero')
+    if (outbox === 'true') {
+      const job = await jobOf(d, row.id)
+      assert.notEqual(job?.status, 'PERMANENT_FAILED', 'the outbox job is completed, not dead-lettered')
+    }
+  })
+}
+
 test('FOLLOW-UP failure that carries the budget refusal spends no retry (and is never FAILED at the last one); an ordinary follow-up failure still does', { skip }, async (t) => {
   const d = await deps()
   const tag = tagOf()
   t.after(() => cleanup(d, tag))
   const { describeLocalBudgetRefusal } = await import('../../lib/connectors/xero/deferral.ts')
   const budgetError = new Error(`Xero day budget exhausted. ${describeLocalBudgetRefusal('day', WAIT_MS)}`)
-  const row = await seed(d, `${tag}-fu`, 'taxrate')
+  const row = await seed(d, `${tag}-fu`, 'journal')
   await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { status: 'SYNCED', retryCount: 4, attemptRevision: 1 } })
   const budget = await d.processor.markSyncLogForFollowUpRetry({ id: row.id, attemptRevision: 1 }, { retryCount: 4 }, budgetError)
   assert.deepEqual([budget.finalFailure, budget.deferredMs != null && budget.deferredMs >= WAIT_MS], [false, true])
@@ -171,7 +191,7 @@ for (const outbox of ['true', 'false']) {
     t.after(async () => { customText = null; if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
     refuse = true
     customText = 'Rate limited; Xero asked for 3600s which exceeds the 90s we are willing to block for. This is what the DAILY cap looks like. retry after 3600000ms'
-    const row = await seed(d, `${tag}-d`, 'taxrate')
+    const row = await seed(d, `${tag}-d`, 'journal')
     for (let drain = 1; drain <= DRAINS; drain++) {
       const before = Date.now()
       await d.processor.processPendingXeroSync()
@@ -190,7 +210,7 @@ for (const outbox of ['true', 'false']) {
     t.after(async () => { customText = null; if (saved === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED; else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = saved; await cleanup(d, tag) })
     refuse = true
     customText = 'Rate limited after retries; retry after 1000ms'
-    const row = await seed(d, `${tag}-m`, 'taxrate')
+    const row = await seed(d, `${tag}-m`, 'journal')
     const waits: number[] = []
     for (let drain = 1; drain <= 6; drain++) {
       const before = Date.now()
@@ -211,7 +231,7 @@ for (const outbox of ['true', 'false']) {
     refuse = true
     customText = 'Xero rejected the document: validation error'
     calls = 0
-    const row = await seed(d, `${tag}-o`, 'taxrate')
+    const row = await seed(d, `${tag}-o`, 'journal')
     for (let n = 1; n <= MAX_RETRIES; n++) {
       await d.processor.processPendingXeroSync()
       const sync = await syncOf(d, row.id)
