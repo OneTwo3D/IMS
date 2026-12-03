@@ -496,8 +496,8 @@ test('the script imports only node: built-ins, so it runs detached from the repo
 })
 
 test('static-guards.yml docs-required runs the BASE copy from RUNNER_TEMP with absolute node/git and no npm', () => {
-  const yaml = createRequire(import.meta.url)('js-yaml') as { load: (s: string) => any }
-  const wf = yaml.load(readFileSync(join(process.cwd(), '.github/workflows/static-guards.yml'), 'utf8'))
+  const yaml = createRequire(import.meta.url)('js-yaml') as { load: (s: string) => unknown }
+  const wf = yaml.load(readFileSync(join(process.cwd(), '.github/workflows/static-guards.yml'), 'utf8')) as { jobs: Record<string, { steps: unknown }> }
   const steps = wf.jobs['docs-required'].steps as Array<{ run?: string; uses?: string; if?: unknown }>
   const runs = steps.filter((x) => x.run).map((x) => x.run as string)
   const all = runs.join('\n')
