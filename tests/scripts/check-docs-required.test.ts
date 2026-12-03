@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 
@@ -422,10 +423,13 @@ test('revert opt-out needs evidence that the change is a revert', () => {
   const none = findOptOuts(rev)
   assert.equal(none.accepted.length, 0)
   assert.match(none.errors.join('\n'), /claims a revert/)
-  assert.equal(hasRevertEvidence({ commitMessages: ['feat: x\n\nThis reverts commit 0123456789abcdef0123456789abcdef01234567.'] }), true)
-  assert.equal(hasRevertEvidence({ commitMessages: ['Revert "feat: x (#12)"'] }), true)
-  assert.equal(hasRevertEvidence({ commitMessages: ['feat: x'], prTitle: 'Revert "feat: x"' }), true)
-  assert.equal(hasRevertEvidence({ commitMessages: ['feat: reverts nothing'], prTitle: 'fix: y' }), false)
+  const sha = '0123456789abcdef0123456789abcdef01234567'
+  const yes = () => true
+  assert.equal(hasRevertEvidence({ commitMessages: [`feat: x\n\nThis reverts commit ${sha}.`], shaIsRevertable: yes }), true)
+  assert.equal(hasRevertEvidence({ commitMessages: [`feat: x\n\nThis reverts commit ${sha}.`], shaIsRevertable: () => false }), false)
+  assert.equal(hasRevertEvidence({ commitMessages: ['Revert "feat: x (#12)"'], shaIsRevertable: yes }), false, 'a subject proves nothing')
+  assert.equal(hasRevertEvidence({ commitMessages: ['Revert-proof the thing'], shaIsRevertable: yes }), false)
+  assert.equal(hasRevertEvidence({ commitMessages: ['text: it says This reverts commit ' + sha + ' mid-line'], shaIsRevertable: yes }), false, 'the line must start with the phrase')
   const changedFiles = ['lib/a.ts']
   assert.equal(evaluateDocsRequired({ changedFiles, addedLines: rev }).ok, false)
   assert.equal(evaluateDocsRequired({ changedFiles, addedLines: rev, revertEvidence: true }).ok, true)
@@ -446,20 +450,67 @@ test('a change to the gate (workflow or script) needs a Gate change line in a ne
   assert.equal(evaluateDocsRequired({ changedFiles: ['scripts/check-migration-conventions.mjs'], addedLines: [] }).ok, true)
 })
 
-test('e2e: a revert opt-out passes only with a This-reverts commit body', (t) => {
-  const mk = (msg: string) => {
+test('e2e: a revert opt-out passes only with a This-reverts body naming a sha that is in the base history', (t) => {
+  const mk = (msg: (baseSha: string) => string) => {
     const r = repo(t)
     r.g('update-ref', 'refs/remotes/origin/development', r.base)
     r.put('lib/a.ts', 'export const a = 2\n')
     r.put('changelog.d/rev.md', `### Rev (x)\nDocs: none ${EM} revert of #12\n`)
-    r.commit(msg)
+    r.commit(msg(r.base))
     return run(r.dir, { CI: 'true', GITHUB_BASE_REF: 'development' })
   }
-  const bad = mk('fix: something')
-  assert.equal(bad.status, 1, bad.out)
-  assert.match(bad.out, /claims a revert/)
-  const ok = mk('Revert "feat: a (#12)"\n\nThis reverts commit 0123456789abcdef0123456789abcdef01234567.')
+  const plain = mk(() => 'fix: something')
+  assert.equal(plain.status, 1, plain.out)
+  assert.match(plain.out, /claims a revert/)
+  const subjectOnly = mk(() => 'Revert "feat: a (#12)"')
+  assert.equal(subjectOnly.status, 1, subjectOnly.out)
+  const fake = mk(() => 'Revert-proof\n\nThis reverts commit 0123456789abcdef0123456789abcdef01234567.')
+  assert.equal(fake.status, 1, `a sha that does not exist is no evidence: ${fake.out}`)
+  const ok = mk((b) => `Revert "feat: a (#12)"\n\nThis reverts commit ${b}.`)
   assert.equal(ok.status, 0, ok.out)
+})
+
+test('e2e: a revert of a commit that is only on the PR branch (not an ancestor of the base) is no evidence', (t) => {
+  const r = repo(t)
+  r.g('update-ref', 'refs/remotes/origin/development', r.base)
+  r.put('lib/a.ts', 'export const a = 2\n')
+  const own = r.commit('code')
+  r.put('lib/a.ts', 'export const a = 3\n')
+  r.put('changelog.d/rev.md', `### Rev (x)\nDocs: none ${EM} revert of #12\n`)
+  r.commit(`Revert own\n\nThis reverts commit ${own}.`)
+  const out = run(r.dir, { CI: 'true', GITHUB_BASE_REF: 'development' })
+  assert.equal(out.status, 1, out.out)
+})
+
+test('the script imports only node: built-ins, so it runs detached from the repo tree (no relative helper can reopen the bypass)', () => {
+  const src = readFileSync(SCRIPT, 'utf8')
+  const specs = [
+    ...[...src.matchAll(/^\s*import\s[^'"]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]),
+    ...[...src.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]),
+    ...[...src.matchAll(/\bimport\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]),
+    ...[...src.matchAll(/\brequire\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]),
+  ]
+  assert.ok(specs.length >= 3, 'expected to find the script imports')
+  for (const spec of specs) assert.match(spec, /^node:/, `${spec} is not a node: built-in`)
+  assert.equal(/\bimport\(\s*[^'"\s]/.test(src), false, 'no computed dynamic import')
+})
+
+test('static-guards.yml docs-required runs the BASE copy from RUNNER_TEMP with absolute node/git and no npm', () => {
+  const yaml = createRequire(import.meta.url)('js-yaml') as { load: (s: string) => any }
+  const wf = yaml.load(readFileSync(join(process.cwd(), '.github/workflows/static-guards.yml'), 'utf8'))
+  const steps = wf.jobs['docs-required'].steps as Array<{ run?: string; uses?: string; if?: unknown }>
+  const runs = steps.filter((x) => x.run).map((x) => x.run as string)
+  const all = runs.join('\n')
+  assert.equal(/\bnpm\b|\bnpx\b/.test(all), false, 'the docs-required job must not use npm (PR-controlled PATH and .npmrc)')
+  assert.match(all, /NODE_BIN=\$\(command -v node\)/)
+  assert.match(all, /GIT_BIN=\$\(command -v git\)/)
+  assert.match(all, /"\$GIT_BIN" show "origin\/\$\{GITHUB_BASE_REF\}:scripts\/check-docs-required\.mjs" > "\$RUNNER_TEMP\/cdr\.mjs"/)
+  assert.match(all, /DOCS_REQUIRED_GIT_BIN="\$GIT_BIN" \/usr\/bin\/env -u NODE_OPTIONS "\$NODE_BIN" "\$RUNNER_TEMP\/cdr\.mjs"/)
+  assert.equal(/package\.json/.test(all), false)
+  const resolve = runs.findIndex((r) => /command -v node/.test(r))
+  const guard = runs.findIndex((r) => /cdr\.mjs"$/m.test(r))
+  assert.ok(resolve >= 0 && guard > resolve, 'tool paths are resolved before the guard step')
+  assert.ok(steps.every((x) => x.if === undefined), 'no step-level if')
 })
 
 test('e2e: a multi-commit push is compared from the event before SHA, not just the tip', (t) => {
@@ -568,7 +619,8 @@ test('CI_ONLY_GUARDS is exactly the check:* scripts a workflow runs and no shipp
     if (!name.startsWith('check:')) continue
     const m = /scripts\/(check-[^\s"'/]+)/.exec(cmd)
     if (!m) continue
-    const runByWorkflow = new RegExp(`npm run ${name}(\\s|$)`, 'm').test(workflows)
+    // check:docs-required is run directly (base copy, no npm) by static-guards.yml, which names the script file.
+    const runByWorkflow = new RegExp(`npm run ${name}(\\s|$)`, 'm').test(workflows) || (name === 'check:docs-required' && workflows.includes('scripts/check-docs-required.mjs'))
     if (runByWorkflow && shippedReferences(m[1]).length === 0) derived.add(m[1])
   }
   assert.deepEqual([...CI_ONLY_GUARDS].sort(), [...derived].sort())

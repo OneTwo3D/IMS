@@ -14,13 +14,15 @@
 //   em dash, an en dash, `-`, `--` or `:`. It sits in the reviewed diff, next to the change it excuses, and the
 //   release cut carries it into CHANGELOG.md, so it stays auditable. A bare `Docs: none`, or a placeholder or
 //   junk reason (fewer than 3 words, or a run like `xxxxx`), fails. `Docs: none — revert of #<n>` is accepted
-//   whatever its length, but only when the change shows it is a revert: a commit body with "This reverts commit",
-//   a commit subject starting with `Revert`, or (on a pull request) a title starting with `Revert`. The check
-//   prints every reason it accepted.
+//   whatever its length, but only when a commit body in the change says `This reverts commit <sha>` and that sha
+//   exists and is an ancestor of the base. The check prints every reason it accepted.
 // - Gate changes: a PR that touches the gate itself (GATE_PATHS: the static-guards workflow or this script) must
 //   also add a fragment line `Gate change: <reason, at least 3 words>`, so the weakening is visible in review. In
-//   CI on a pull request the workflow runs the BASE branch's copy of this script (see static-guards.yml), so a PR
-//   cannot edit the script that judges it; .github/CODEOWNERS plus "Require review from Code Owners" covers the YAML.
+//   CI on a pull request the workflow runs the BASE branch's copy of this script from RUNNER_TEMP with absolute
+//   node/git paths and no npm (see static-guards.yml), so a PR cannot edit or shadow the script that judges it.
+//   The marker is acknowledgement only: it makes the change visible, it does not enforce anything. The workflow YAML
+//   still comes from the PR. This file must import only `node:` built-ins (it runs detached from the repo tree;
+//   tests/scripts/check-docs-required.test.ts asserts it). Git is called as $DOCS_REQUIRED_GIT_BIN when set.
 // - The comparison is merge-base(base, head)..head, as in check-migration-conventions.mjs: a pull request
 //   compares against origin/<base branch>; a push compares the event's `before` SHA (or HEAD^, with a
 //   warning, when that SHA is not in the clone). In CI an empty range (base == head, or a head that is an
@@ -125,11 +127,18 @@ export const GATE_PATHS = [/^\.github\/workflows\/static-guards\.yml$/, /^script
 const GATE_MARKER_RE = /^\s*(?:[-*]\s+)?gate change\s*:\s*(.*?)\s*$/i
 export const isGatePath = (path) => GATE_PATHS.some((re) => re.test(path))
 
-/** Evidence that a change is a revert: a "This reverts commit" body, a `Revert` subject, or a `Revert` PR title. */
-/** @param {{ commitMessages?: string[], prTitle?: string }} evidence */
-export function hasRevertEvidence({ commitMessages = /** @type {string[]} */ ([]), prTitle = '' }) {
-  if (/^revert\b/i.test(prTitle.trim())) return true
-  return commitMessages.some((m) => /This reverts commit\s+[0-9a-f]{7,40}/i.test(m) || /^revert\b/i.test(m.trim()))
+/**
+ * Evidence that a change is a revert: a commit body line `This reverts commit <sha>` whose sha the callback accepts
+ * (main: it resolves to a commit and is an ancestor of the base). A subject or a PR title proves nothing.
+ * @param {{ commitMessages?: string[], shaIsRevertable: (sha: string) => boolean }} evidence
+ */
+export function hasRevertEvidence({ commitMessages = /** @type {string[]} */ ([]), shaIsRevertable }) {
+  for (const m of commitMessages) {
+    for (const match of m.matchAll(/^\s*This reverts commit ([0-9a-f]{7,40})\b/gim)) {
+      if (shaIsRevertable(match[1])) return true
+    }
+  }
+  return false
 }
 
 const matches = (table, path) => table.some(({ re }) => re.test(path))
@@ -204,7 +213,7 @@ export function findOptOuts(addedLines, { revertEvidence = false } = {}) {
     } else if (problem) {
       errors.push(`${file}: "${line.trim()}" ${problem}.`)
     } else if (REVERT_REASON_RE.test(reason) && !revertEvidence) {
-      errors.push(`${file}: "${line.trim()}" claims a revert, but this change has no commit saying "This reverts commit <sha>", no commit subject starting with "Revert" and no pull request title starting with "Revert". Use git revert (or GitHub's Revert button), or give a real reason.`)
+      errors.push(`${file}: "${line.trim()}" claims a revert, but no commit in this change has a body line "This reverts commit <sha>" naming a commit that is in the base branch's history. Use git revert (or GitHub's Revert button), or give a real reason.`)
     } else {
       accepted.push({ file, reason })
     }
@@ -260,7 +269,7 @@ export function evaluateDocsRequired({ changedFiles, addedLines, revertEvidence 
 
 function git(args) {
   // Every option that could hide or rewrite a path is set explicitly (quotePath, renames, external diff).
-  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return execFileSync(process.env.DOCS_REQUIRED_GIT_BIN || 'git', ['-c', 'core.quotePath=false', ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
 function fail(message) {
@@ -337,22 +346,23 @@ function untrackedFiles() {
   return git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)
 }
 
-function revertEvidence(mergeBase, headRef) {
+function revertEvidence(mergeBase, headRef, base) {
   let commitMessages = []
   try {
     commitMessages = git(['log', '--format=%B%x00', `${mergeBase}..${headRef}`]).split('\0').map((m) => m.trim()).filter(Boolean)
   } catch {
     // an unreadable log means no evidence
   }
-  let prTitle = ''
-  try {
-    if (process.env.GITHUB_EVENT_NAME === 'pull_request' && process.env.GITHUB_EVENT_PATH) {
-      prTitle = String(JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))?.pull_request?.title ?? '')
+  const shaIsRevertable = (sha) => {
+    try {
+      git(['cat-file', '-e', `${sha}^{commit}`])
+      git(['merge-base', '--is-ancestor', sha, base])
+      return true
+    } catch {
+      return false
     }
-  } catch {
-    prTitle = ''
   }
-  return hasRevertEvidence({ commitMessages, prTitle })
+  return hasRevertEvidence({ commitMessages, shaIsRevertable })
 }
 
 function main() {
@@ -380,7 +390,7 @@ function main() {
       addedLines = addedLines.concat(readFileSync(file, 'utf8').split(/\r?\n/).map((line) => ({ file, line, newFile: true })))
     }
   }
-  const result = evaluateDocsRequired({ changedFiles, addedLines, revertEvidence: revertEvidence(mergeBase, headRef) })
+  const result = evaluateDocsRequired({ changedFiles, addedLines, revertEvidence: revertEvidence(mergeBase, headRef, base) })
 
   const range = local ? `${mergeBase.slice(0, 12)}..working tree (uncommitted and untracked files included)` : `${mergeBase.slice(0, 12)}..${headRef}`
   const out = [...result.lines, `(Compared merge-base(${base}, ${headRef}) = ${range}.)`].join('\n')
