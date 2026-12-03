@@ -40,6 +40,8 @@ export const ALLOWLIST: Record<string, string> = {
     + 'invoking the alias itself in CI would only duplicate them.',
   'check:bom-recipes': 'A DATABASE DATA check (reads recipe rows), not a static guard over the tree. '
     + 'There is no database in a static-guard job, and no workflow here has one wired for it.',
+  'check:docs-required': 'Deliberately NOT run through npm in CI: npm run honours the PR\'s node_modules/.bin PATH entries and .npmrc, '
+    + 'so static-guards.yml runs the base branch\'s copy of the script directly (pinned by tests/scripts/check-docs-required.test.ts).',
   'check:server-action-guards': 'Aggregate (&&-chained) of the three server-action halves, kept for local use. CI runs each half '
     + 'in its own independent job (server-action-auth-guard.yml) so a failing half cannot hide the others.',
 }

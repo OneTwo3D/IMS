@@ -114,7 +114,20 @@ jobs:
     # shipped scripts/ and deploy/) must change docs/ or help-docs/, or add a changelog.d fragment line
     # `Docs: none — <reason>` (docs/development.md, "Documentation Updates"). Same base rule as
     # migration-conventions: a pull request compares merge-base(origin/<base>, HEAD); a push compares the
-    # event's before..after. fetch-depth 0 is needed for the merge-base. Node built-ins only, no install.
+    # event's before..after (an all-zero before, a new branch, falls back to HEAD^ in the script). fetch-depth 0 is
+    # needed for the merge-base. Node built-ins only, no install.
+    #
+    # A PR must not be able to weaken its own gate: on pull_request the checkout is the PR's merge ref, so
+    # anything repo-controlled is the PR's. This job therefore does NOT use npm (npm run puts the PR's
+    # node_modules/.bin first on PATH and honours the PR's .npmrc: node-options, script-shell). It resolves absolute
+    # node and git paths right after setup-node, extracts the BASE branch's copy of the script to RUNNER_TEMP
+    # (push events: the checked-out copy), and runs it directly with NODE_OPTIONS unset. The PR's diff is read
+    # through git as data. tests/scripts/check-docs-required.test.ts pins this shape. The script imports only
+    # `node:` built-ins, so no repo file is loaded by it.
+    # Known limit: the workflow YAML itself still comes from the PR on pull_request. .github/CODEOWNERS names the
+    # gate files, but the only code owner is the account that opens the PRs, so it cannot become a binding second
+    # review; that hole stays open until a second reviewer identity or a ruleset-required workflow exists.
+    # The step has no `if:` (see the header); the push/pull_request split is a shell test.
     env:
       DOCS_REQUIRED_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
     steps:
@@ -124,7 +137,20 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
-      - run: npm run check:docs-required
+      - name: Resolve absolute node and git paths
+        run: |
+          set -euo pipefail
+          echo "NODE_BIN=$(command -v node)" >> "$GITHUB_ENV"
+          echo "GIT_BIN=$(command -v git)" >> "$GITHUB_ENV"
+      - name: Run the base branch's copy of the docs-required guard
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            "$GIT_BIN" show "origin/${GITHUB_BASE_REF}:scripts/check-docs-required.mjs" > "$RUNNER_TEMP/cdr.mjs"
+          else
+            cp scripts/check-docs-required.mjs "$RUNNER_TEMP/cdr.mjs"
+          fi
+          DOCS_REQUIRED_GIT_BIN="$GIT_BIN" /usr/bin/env -u NODE_OPTIONS "$NODE_BIN" "$RUNNER_TEMP/cdr.mjs"
   migration-conventions:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

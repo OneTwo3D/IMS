@@ -1,0 +1,3 @@
+# Changes to the CI gates need an owner review (enable "Require review from Code Owners" in branch protection).
+/.github/workflows/ @OneTwo3D
+/scripts/check-*.mjs @OneTwo3D
