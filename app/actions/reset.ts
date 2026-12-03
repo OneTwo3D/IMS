@@ -160,6 +160,7 @@ async function clearTransactionScope(guards: ResetGuards) {
   await db.landedCostLink.deleteMany({})
   await db.purchaseOrderFxLock.deleteMany({})
   await db.purchaseFxVarianceShadow.deleteMany({})
+  await db.landedFloorCogsShadow.deleteMany({})
   await db.purchaseFxNonImsBillApproval.deleteMany({})
   await db.purchaseFxNonImsBillApprovalHistory.deleteMany({})
   await db.purchaseOrderLine.deleteMany({})
