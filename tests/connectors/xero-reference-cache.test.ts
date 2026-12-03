@@ -179,20 +179,4 @@ test('getXeroTaxRates is LIVE by default and only caches with allowCache (o3d-r3
   assert.equal(fetchCalls, 3, 'allowCache serves the second read from cache')
 })
 
-test('putXeroTaxRate invalidates the cached TaxRates on success (o3d-r30)', async () => {
-  reset()
-  const { xeroGetCached, clearXeroReferenceCache } = await load()
-  clearXeroReferenceCache()
-  await xeroGetCached('TaxRates', 60_000)      // fetch 1 — cached
-  const { putXeroTaxRate } = await import('@/lib/connectors/xero/tax-rates')
-  nextBody = { TaxRates: [{ TaxType: 'OUTPUT2', Name: 'Standard' }] }
-  const res = await putXeroTaxRate({          // fetch 2 — the POST
-    name: 'Standard',
-    components: [{ name: 'VAT', rate: 0.2, compoundOnPrevious: false }],
-  })
-  assert.equal(res.success, true)
-  await xeroGetCached('TaxRates', 60_000)      // fetch 3 — cache was invalidated by the mutation
-  assert.equal(fetchCalls, 3, 'the post-mutation read must not serve the stale pre-mutation snapshot')
-})
-
 test.after(() => { Date.now = realNow })

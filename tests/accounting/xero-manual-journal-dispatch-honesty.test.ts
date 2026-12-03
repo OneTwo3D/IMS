@@ -407,7 +407,7 @@ test('o3d-jit6 r3: the journal branch classifies an unsent post as notPosted, an
   const source = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   const branch = source.slice(
     source.indexOf("const idempotencySource = typeof payload._idempotencyKey === 'string'"),
-    source.indexOf("case 'TAX_RATE_SYNC': {"),
+    source.indexOf('    default:\n      return { success: false, error: `Unknown sync type'),
   )
   assert.ok(branch.length > 0, 'the manual-journal branch must be locatable')
 

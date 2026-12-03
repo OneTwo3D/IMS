@@ -100,7 +100,7 @@ export default async function AccountingSettingsPage({
             Define VAT rates for sales and purchases. Rates marked &quot;Both&quot; apply to sales and purchases.
             {' '}These rates still apply even when no accounting connector is enabled.
           </p>
-          <TaxRatesTable taxRates={taxData.taxRates} drift={taxData.drift?.byTaxRateId} driftSyncEnabled={taxData.drift?.syncEnabled} accountingConnected={taxData.accountingConnected} />
+          <TaxRatesTable taxRates={taxData.taxRates} drift={taxData.drift?.byTaxRateId} accountingConnected={taxData.accountingConnected} />
           <div className="mt-6"><PurchaseTaxImportPanel /></div>
           <div className="mt-6"><TaxRekeyPanel /></div>
           <div className="mt-6"><VatDifferencePanel /></div>
