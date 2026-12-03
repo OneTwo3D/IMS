@@ -3163,11 +3163,12 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // refund or unwind to reverse it, so its pounds would stay in Allocated Inventory for good. Every open trim (or earlier retry) refusal row that
     // an operator has not claimed makes its COMPLETED order a candidate here, reversed by the same capped, idempotent, order-locked implementation.
     // An order with no such row is never touched (its open debit is the shipments' business).
-    const trimRefusals = await db.accountingPostingRefusal.findMany({
+    // (`?.`: the narrow fakes several unit tests pass as `db` carry no inbox table; with none there is no row, hence no candidate.)
+    const trimRefusals = (await db.accountingPostingRefusal?.findMany({
       where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', kind: { in: ['allocation_reversal_trim', 'allocation_reversal_unwind'] }, resolvedAt: null, handPostClaimedAt: null },
       select: { referenceId: true },
       distinct: ['referenceId'],
-    })
+    })) ?? []
     const trimOrderIds = trimRefusals.map((row) => row.referenceId)
     for (;;) {
       batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
