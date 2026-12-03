@@ -46,8 +46,9 @@ const as = async (db: Loaded['db'], role: string) => {
   current = { user: { id: user.id, role } }
   return user.id
 }
-function upload(bytes: Buffer, name: string): Request {
+function upload(bytes: Buffer, name: string, category = 'QUOTE'): Request {
   const form = new FormData()
+  form.append('category', category)
   form.append('file', new File([new Uint8Array(bytes)], name))
   return new Request('http://localhost/x', { method: 'POST', body: form })
 }
@@ -355,4 +356,39 @@ test('[order attachments] the reset queues attachment files in the transaction t
   assert.match(src, /queueOrderAttachmentFilesInTx\(tx, 'purchase'\)\n\s*await tx\.purchaseOrder\.deleteMany/)
   assert.match(src, /drainOrderAttachmentFileDeletions\(/)
   assert.doesNotMatch(src, /removeOrderAttachmentFiles/, 'no best-effort unlink outside the queue')
+})
+
+test('[order attachments] category: stored with the row, a row written without one is OTHER (hidden), and the list filters by the role-visible categories', { skip }, async (t) => {
+  const { db, routes } = await load()
+  const fx = await seedOrders(db)
+  t.after(() => fx.cleanup())
+  await as(db, 'ADMIN')
+  const mk = async (name: string, category: string) => {
+    const res = await routes.handleUpload(upload(PDF(name), `${name}.pdf`, category), { kind: 'purchase-orders', orderId: fx.po1.id })
+    assert.equal(res.status, 201, name)
+    return ((await res.json()) as { id: string }).id
+  }
+  const quote = await mk('quote', 'QUOTE')
+  const packing = await mk('packing', 'PACKING_LIST')
+  assert.equal((await db.orderAttachment.findUniqueOrThrow({ where: { id: quote } })).category, 'QUOTE')
+  assert.equal((await db.orderAttachment.findUniqueOrThrow({ where: { id: packing } })).category, 'PACKING_LIST')
+  // The migration backfills existing rows as OTHER; a row inserted with no category (legacy writer) lands there too, never in a visible category.
+  const legacy = await db.$queryRaw<Array<{ id: string; category: string }>>`
+    INSERT INTO order_attachments (id, purchase_order_id, original_filename, stored_name, mime_type, byte_size, sha256, uploaded_by_user_id)
+    VALUES (${randomUUID()}, ${fx.po1.id}, 'legacy.pdf', ${randomUUID() + '.pdf'}, 'application/pdf', 1, 'x', 'u') RETURNING id, category::text`
+  assert.equal(legacy[0]!.category, 'OTHER')
+  const { listOrderAttachments } = await import('@/lib/domain/order-attachments')
+  assert.equal((await listOrderAttachments('purchase', fx.po1.id)).length, 3)
+  const visible = await listOrderAttachments('purchase', fx.po1.id, { categories: ['PACKING_LIST', 'DELIVERY_NOTE', 'CERTIFICATE'] })
+  assert.deepEqual(visible.map((r) => [r.id, r.category]), [[packing, 'PACKING_LIST']])
+
+  // Warehouse: lists/downloads the packing list, cannot reach the quote or the legacy row.
+  await as(db, 'WAREHOUSE')
+  assert.equal((await routes.handleDownload(get(), { kind: 'purchase-orders', orderId: fx.po1.id, id: packing })).status, 200)
+  assert.equal((await routes.handleDownload(get(), { kind: 'purchase-orders', orderId: fx.po1.id, id: quote })).status, 404)
+  assert.equal((await routes.handleDownload(get(), { kind: 'purchase-orders', orderId: fx.po1.id, id: legacy[0]!.id })).status, 404)
+  assert.equal((await routes.handleDelete(get(), { kind: 'purchase-orders', orderId: fx.po1.id, id: quote })).status, 404)
+  assert.equal((await db.orderAttachment.findUniqueOrThrow({ where: { id: quote } })).deletedAt, null, 'the hidden row was not deleted')
+  assert.equal((await routes.handleUpload(upload(PDF('wq'), 'wq.pdf', 'PROFORMA'), { kind: 'purchase-orders', orderId: fx.po1.id })).status, 403)
+  assert.equal((await routes.handleUpload(upload(PDF('wd'), 'wd.pdf', 'DELIVERY_NOTE'), { kind: 'purchase-orders', orderId: fx.po1.id })).status, 201)
 })

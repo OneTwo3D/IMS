@@ -2,6 +2,13 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { hasPermission, type Permission } from '@/lib/permissions'
 import { removeOrderAttachmentFiles } from '@/lib/order-attachment-storage'
+import {
+  ORDER_ATTACHMENT_CATEGORIES,
+  RECEIVING_ORDER_ATTACHMENT_CATEGORIES,
+  isReceivingOrderAttachmentCategory,
+  parseOrderAttachmentCategory,
+  type OrderAttachmentCategoryValue,
+} from '@/lib/order-attachment-types'
 
 /**
  * ORDER ATTACHMENTS: the rows. The bytes are in lib/order-attachment-storage.ts; the HTTP surface is app/api/order-attachments/.
@@ -12,20 +19,47 @@ import { removeOrderAttachmentFiles } from '@/lib/order-attachment-storage'
 export type OrderAttachmentKind = 'purchase' | 'sales'
 
 export const ORDER_ATTACHMENT_PERMISSIONS: Readonly<Record<OrderAttachmentKind, { view: readonly Permission[]; edit: readonly Permission[] }>> = {
-  // View is the module's own key. ALL listed view keys are required. Purchase attachments (supplier quotes, pro-formas) carry supplier prices, so
-  // they also need `inventory.prices` (the key that hides purchase prices from Warehouse and Read-only): without it the list, the download and the
-  // upload are refused on the server. Edit is the key that creates and edits that order type, plus the key the warehouse holds for receiving (purchase)
+  // View is the module's own key. Edit is the key that creates and edits that order type, plus the key the warehouse holds for receiving (purchase)
   // or processing (sales), because packing lists and delivery notes are the warehouse's documents.
-  purchase: { view: ['purchasing', 'inventory.prices'], edit: ['purchasing.create', 'purchasing.receive'] },
+  //
+  // PURCHASE attachments are gated PER DOCUMENT CATEGORY on top of this: receiving paperwork (packing list, delivery note, certificate) is open to
+  // anyone with the keys above, while priced documents (supplier quote, pro-forma, OTHER, anything unknown) also need `inventory.prices`, the key that
+  // hides purchase prices from Warehouse and Read-only. See canAccessOrderAttachmentCategory.
+  purchase: { view: ['purchasing'], edit: ['purchasing.create', 'purchasing.receive'] },
   sales: { view: ['sales'], edit: ['sales.create', 'sales.process'] },
 }
 
+export { ORDER_ATTACHMENT_CATEGORIES, RECEIVING_ORDER_ATTACHMENT_CATEGORIES, parseOrderAttachmentCategory, isReceivingOrderAttachmentCategory }
+export type { OrderAttachmentCategoryValue }
+
+/** May this role open the attachments card of this order type at all (for a purchase order it then sees only the categories it may access). */
 export function canViewOrderAttachments(role: string, kind: OrderAttachmentKind): boolean {
   return ORDER_ATTACHMENT_PERMISSIONS[kind].view.every((permission) => hasPermission(role, permission))
 }
 
 export function canEditOrderAttachments(role: string, kind: OrderAttachmentKind): boolean {
   return canViewOrderAttachments(role, kind) && ORDER_ATTACHMENT_PERMISSIONS[kind].edit.some((permission) => hasPermission(role, permission))
+}
+
+/**
+ * May this role see, download, upload or delete an attachment of this category. Sales attachments carry no category gate. For a purchase order:
+ * receiving paperwork yes; anything else (including an absent or unknown category) only with `inventory.prices`.
+ */
+export function canAccessOrderAttachmentCategory(role: string, kind: OrderAttachmentKind, category: unknown): boolean {
+  if (kind === 'sales') return true
+  return isReceivingOrderAttachmentCategory(category) || hasPermission(role, 'inventory.prices')
+}
+
+/** The categories a purchase-order list may show this role, or null for no restriction (sales, or a role holding `inventory.prices`). */
+export function visibleOrderAttachmentCategories(role: string, kind: OrderAttachmentKind): readonly OrderAttachmentCategoryValue[] | null {
+  if (kind === 'sales' || hasPermission(role, 'inventory.prices')) return null
+  return RECEIVING_ORDER_ATTACHMENT_CATEGORIES
+}
+
+/** The categories this role may choose on upload (empty for sales: no category is chosen there). */
+export function uploadableOrderAttachmentCategories(role: string, kind: OrderAttachmentKind): readonly OrderAttachmentCategoryValue[] {
+  if (kind === 'sales') return []
+  return ORDER_ATTACHMENT_CATEGORIES.filter((c) => canAccessOrderAttachmentCategory(role, kind, c))
 }
 
 export type OrderAttachmentView = {
@@ -35,6 +69,7 @@ export type OrderAttachmentView = {
   byteSize: number
   uploadedAt: string
   uploadedByName: string | null
+  category: OrderAttachmentCategoryValue
 }
 
 function parentWhere(kind: OrderAttachmentKind, orderId: string): Prisma.OrderAttachmentWhereInput {
@@ -42,11 +77,11 @@ function parentWhere(kind: OrderAttachmentKind, orderId: string): Prisma.OrderAt
 }
 
 /** Live (not deleted) attachments of one order, newest first. */
-export async function listOrderAttachments(kind: OrderAttachmentKind, orderId: string): Promise<OrderAttachmentView[]> {
+export async function listOrderAttachments(kind: OrderAttachmentKind, orderId: string, options: { categories?: readonly OrderAttachmentCategoryValue[] | null } = {}): Promise<OrderAttachmentView[]> {
   const rows = await db.orderAttachment.findMany({
-    where: { ...parentWhere(kind, orderId), deletedAt: null },
+    where: { ...parentWhere(kind, orderId), deletedAt: null, ...(options.categories ? { category: { in: [...options.categories] } } : {}) },
     orderBy: [{ uploadedAt: 'desc' }, { id: 'desc' }],
-    select: { id: true, originalFilename: true, mimeType: true, byteSize: true, uploadedAt: true, uploadedByUserId: true },
+    select: { id: true, originalFilename: true, mimeType: true, byteSize: true, uploadedAt: true, uploadedByUserId: true, category: true },
   })
   const userIds = [...new Set(rows.map((r) => r.uploadedByUserId))]
   const users = userIds.length > 0 ? await db.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } }) : []
@@ -58,6 +93,7 @@ export async function listOrderAttachments(kind: OrderAttachmentKind, orderId: s
     byteSize: r.byteSize,
     uploadedAt: r.uploadedAt.toISOString(),
     uploadedByName: names.get(r.uploadedByUserId) ?? null,
+    category: r.category,
   }))
 }
 
@@ -70,6 +106,8 @@ export type CreateOrderAttachmentInput = {
   byteSize: number
   sha256: string
   uploadedByUserId: string
+  /** Purchase orders only; a sales attachment is stored as OTHER whatever is passed. */
+  category?: OrderAttachmentCategoryValue
 }
 
 export type CreateOrderAttachmentResult =
@@ -100,6 +138,7 @@ export async function createOrderAttachment(input: CreateOrderAttachmentInput): 
         byteSize: input.byteSize,
         sha256: input.sha256,
         uploadedByUserId: input.uploadedByUserId,
+        category: input.kind === 'purchase' ? (input.category ?? 'OTHER') : 'OTHER',
       },
       select: { id: true },
     })
@@ -109,13 +148,13 @@ export async function createOrderAttachment(input: CreateOrderAttachmentInput): 
   })
 }
 
-export type OrderAttachmentFile = { id: string; storedName: string; originalFilename: string; mimeType: string; byteSize: number }
+export type OrderAttachmentFile = { id: string; storedName: string; originalFilename: string; mimeType: string; byteSize: number; category: OrderAttachmentCategoryValue }
 
 /** One live attachment of THIS order, or null (another order's id, a deleted row and an unknown id are all the same answer). */
 export async function findOrderAttachment(kind: OrderAttachmentKind, orderId: string, id: string): Promise<OrderAttachmentFile | null> {
   return db.orderAttachment.findFirst({
     where: { id, ...parentWhere(kind, orderId), deletedAt: null },
-    select: { id: true, storedName: true, originalFilename: true, mimeType: true, byteSize: true },
+    select: { id: true, storedName: true, originalFilename: true, mimeType: true, byteSize: true, category: true },
   })
 }
 

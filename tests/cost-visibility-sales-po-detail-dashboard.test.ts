@@ -297,18 +297,32 @@ test('receivePurchaseOrder: the floored-landed-credit warning carries no figures
 
 // ---- follow-ups: attachments, linked landed-cost refs, dashboard gate, products export ----
 
-test('PO supporting attachments need the purchase-price permission: Warehouse and Read-only cannot list, download or upload them', async () => {
-  const { canViewOrderAttachments, canEditOrderAttachments } = await import('../lib/domain/order-attachments/index.ts')
+test('PO supporting attachments: receiving paperwork is open to every purchasing viewer, priced categories (and OTHER, and anything unknown) need inventory.prices', async () => {
+  const d = await import('../lib/domain/order-attachments/index.ts')
+  const receiving = ['PACKING_LIST', 'DELIVERY_NOTE', 'CERTIFICATE']
   for (const r of NO_COST_ROLES) {
-    assert.equal(canViewOrderAttachments(r, 'purchase'), false, `${r} view`)
-    assert.equal(canEditOrderAttachments(r, 'purchase'), false, `${r} edit`)
-    // Sales attachments (delivery notes) are not priced supplier documents: unchanged.
-    assert.equal(canViewOrderAttachments(r, 'sales'), true, `${r} sales view`)
+    assert.equal(d.canViewOrderAttachments(r, 'purchase'), true, `${r} may open the card`)
+    assert.deepEqual([...d.visibleOrderAttachmentCategories(r, 'purchase') ?? []].sort(), [...receiving].sort(), `${r} sees receiving categories only`)
+    for (const c of ['QUOTE', 'PROFORMA', 'OTHER', 'SOMETHING_NEW', undefined, null]) assert.equal(d.canAccessOrderAttachmentCategory(r, 'purchase', c), false, `${r} ${String(c)} hidden`)
+    for (const c of receiving) assert.equal(d.canAccessOrderAttachmentCategory(r, 'purchase', c), true, `${r} ${c}`)
+    // Sales attachments (delivery notes) are not priced supplier documents: unchanged, every category (always OTHER) is visible.
+    assert.equal(d.canViewOrderAttachments(r, 'sales'), true, `${r} sales view`)
+    assert.equal(d.canAccessOrderAttachmentCategory(r, 'sales', 'OTHER'), true)
+    assert.equal(d.visibleOrderAttachmentCategories(r, 'sales'), null)
   }
-  for (const r of COST_ROLES) assert.equal(canViewOrderAttachments(r, 'purchase'), true, `${r} view`)
+  assert.equal(d.canEditOrderAttachments('WAREHOUSE', 'purchase'), true, 'Warehouse uploads receiving paperwork')
+  assert.equal(d.canEditOrderAttachments('READONLY', 'purchase'), false)
+  for (const r of COST_ROLES) {
+    assert.equal(d.canViewOrderAttachments(r, 'purchase'), true, `${r} view`)
+    assert.equal(d.visibleOrderAttachmentCategories(r, 'purchase'), null, `${r} sees everything`)
+    for (const c of ['QUOTE', 'PROFORMA', 'OTHER', ...receiving]) assert.equal(d.canAccessOrderAttachmentCategory(r, 'purchase', c), true, `${r} ${c}`)
+  }
+  assert.deepEqual([...d.uploadableOrderAttachmentCategories('WAREHOUSE', 'purchase')].sort(), [...receiving].sort())
+  assert.equal(d.uploadableOrderAttachmentCategories('ADMIN', 'purchase').length, 6)
   const fs = await import('node:fs')
   const page = fs.readFileSync(new URL('../app/(dashboard)/purchase-orders/[id]/page.tsx', import.meta.url), 'utf8')
   assert.ok(page.includes("{canViewAttachments && ("), 'the card is not rendered at all without the view permission')
+  assert.ok(page.includes('visibleOrderAttachmentCategories'), 'the page lists only the categories the role may see')
 })
 
 test('PO detail: the Linked Landed Cost POs panel shows references without amounts when costs are hidden', async () => {
@@ -369,4 +383,12 @@ test('ASN controls on the PO page are Sync-role only (documented): the read need
   const fs = await import('node:fs')
   const asn = fs.readFileSync(new URL('../app/actions/wms-asn.ts', import.meta.url), 'utf8')
   assert.ok(asn.includes('Sync-role only'), 'the sync-only read is a recorded decision, not an oversight')
+})
+
+test('getWmsPurchaseOrderAsnState refuses a caller without `sync` (behavioural: the permission check runs, not just a comment saying so)', async () => {
+  const asn = await import('../app/actions/wms-asn.ts')
+  for (const r of NO_COST_ROLES) {
+    role = r
+    await assert.rejects(() => asn.getWmsPurchaseOrderAsnState('po-1'), /Forbidden: missing permission sync/, r)
+  }
 })

@@ -11,11 +11,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh: () => undefined, push: () => undefined }) } })
 
 const rows = [
-  { id: 'a1', originalFilename: 'Supplier quote.pdf', mimeType: 'application/pdf', byteSize: 2048, uploadedAt: '2026-11-16T10:00:00.000Z', uploadedByName: 'Pat Buyer' },
-  { id: 'a2', originalFilename: 'Packing list.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', byteSize: 3 * 1024 * 1024, uploadedAt: '2026-11-15T10:00:00.000Z', uploadedByName: null },
+  { id: 'a1', category: 'QUOTE' as const, originalFilename: 'Supplier quote.pdf', mimeType: 'application/pdf', byteSize: 2048, uploadedAt: '2026-11-16T10:00:00.000Z', uploadedByName: 'Pat Buyer' },
+  { id: 'a2', category: 'PACKING_LIST' as const, originalFilename: 'Packing list.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', byteSize: 3 * 1024 * 1024, uploadedAt: '2026-11-15T10:00:00.000Z', uploadedByName: null },
 ]
 
-async function render(props: { kind: 'purchase' | 'sales'; orderId: string; attachments: typeof rows; canEdit: boolean }): Promise<string> {
+async function render(props: { kind: 'purchase' | 'sales'; orderId: string; attachments: typeof rows; canEdit: boolean; uploadCategories?: readonly ('QUOTE' | 'PROFORMA' | 'PACKING_LIST' | 'DELIVERY_NOTE' | 'CERTIFICATE' | 'OTHER')[] }): Promise<string> {
   const { OrderAttachmentsCard } = await import('../../components/orders/order-attachments-card.tsx')
   return renderToStaticMarkup(createElement(OrderAttachmentsCard, props))
 }
@@ -75,4 +75,22 @@ test('both detail pages mount the card for their own order type, gated by the mo
   assert.match(so, /<OrderAttachmentsCard kind="sales" orderId=\{so\.id\} attachments=\{attachments\} canEdit=\{canEditAttachments\}/)
   assert.match(po, /canViewOrderAttachments\(session\.user\.role, 'purchase'\)/)
   assert.match(so, /canViewOrderAttachments\(session\.user\.role, 'sales'\)/)
+})
+
+test('a PO card shows each row\'s document type, and an editor picks one (none preselected, required) from the types the server allows; the Upload button waits for it', async () => {
+  const html = await render({ kind: 'purchase', orderId: 'po1', attachments: rows, canEdit: true, uploadCategories: ['PACKING_LIST', 'DELIVERY_NOTE', 'CERTIFICATE'] })
+  assert.match(html, /Supplier quote · 2\.0 KB/)
+  assert.match(html, /Packing list · 3\.0 MB/)
+  assert.match(html, /<select[^>]*aria-label="Document type"[^>]*required/)
+  assert.match(html, /<option value="" selected="">Document type…<\/option>|<option value="">Document type…<\/option>/)
+  assert.match(html, /<option value="PACKING_LIST">Packing list<\/option>/)
+  assert.match(html, /<option value="CERTIFICATE">Certificate of conformity<\/option>/)
+  assert.doesNotMatch(html, /value="QUOTE"/, 'a type this user may not upload is not offered')
+  assert.match(html, /<button[^>]*disabled[^>]*>.*?Upload/, 'Upload is disabled until a type is chosen')
+})
+
+test('a SO card has no document type picker or label', async () => {
+  const html = await render({ kind: 'sales', orderId: 'so-9', attachments: rows, canEdit: true })
+  assert.doesNotMatch(html, /Document type/)
+  assert.doesNotMatch(html, /Supplier quote ·/)
 })
