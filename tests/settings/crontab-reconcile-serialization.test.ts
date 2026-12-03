@@ -102,7 +102,7 @@ import { shellConstant } from '../scripts/shell-symbol.ts'
 // wall-clock time. The two flock waits that DO carry a timeout are asked for a wait the shipped
 // library HONOURS (asserted, see `shellLockProbe`) or are asserted to expire.
 //
-// o3d-ondn AMENDED BOTH HALVES OF THAT PARAGRAPH, because neither was true as written:
+// A LATER CHANGE AMENDED BOTH HALVES OF THAT PARAGRAPH, because neither was true as written:
 //
 //   • "a process exit" was `child.on('exit', resolve)`, which is a wait on an EVENT and not on the
 //     condition. `exit` fires once; a child already reaped by the time the listener is attached
@@ -145,7 +145,7 @@ const CRON_SPOOL_NOT_GRANTED_MARKER = /^#\s*cron-spool:\s*not granted\s*$/m
 const READY_FIFO = join(HARNESS, 'ready.fifo')
 const GO_FIFO = join(HARNESS, 'go.fifo')
 /**
- * THE ROOT-OWNED CUTOVER NAMESPACE, AS THIS HARNESS PLAYS IT (o3d-txoe).
+ * THE ROOT-OWNED CUTOVER NAMESPACE, AS THIS HARNESS PLAYS IT.
  *
  * The shipped lock is `/etc/ims-cutover-state/locks/.crontab-reconcile.lock`, derived on both sides
  * from a literal. A harness cannot create anything in /etc, so `OTI_CUTOVER_STATE_ROOT` moves the
@@ -176,7 +176,7 @@ assert.notEqual(process.env.NODE_ENV, 'production',
   'these tests drive the lock through OTI_CRONTAB_LOCK_PATH, which production refuses')
 process.env.OTI_CRONTAB_LOCK_PATH = LOCK_FILE
 // …and the ANCHOR of the shared derivation, which outranks both $STATE_DIRECTORY and that override
-// (o3d-txoe). Production refuses this one too, so the same NODE_ENV guard covers it.
+// Production refuses this one too, so the same NODE_ENV guard covers it.
 process.env.OTI_CUTOVER_STATE_ROOT = CUTOVER_ROOT
 process.env.CRON_SECRET = 'a1b2c3d4e5f6'
 // The installer creates the lock file before anything can lock it, and its own lock lines — which
@@ -211,13 +211,13 @@ if [ "$1" = "-l" ]; then
     ok)      if [ -f '${CRONTAB_FILE}' ]; then cat '${CRONTAB_FILE}'; fi; exit 0 ;;
     # ABSENT UNTIL SOMETHING WRITES ONE, which is what a real crontab does. A fixed "absent" answer
     # would keep saying so after \`crontab -\` had installed the block, and the read-back that
-    # confirms the write (o3d-jjdm) would then be reading a state no host can be in.
+    # confirms the write would then be reading a state no host can be in.
     absent)  if [ -f '${CRONTAB_FILE}' ]; then cat '${CRONTAB_FILE}'; exit 0; fi
              echo "no crontab for $(id -un)" >&2; exit 1 ;;
     denied)  echo "must be privileged to use -u" >&2; exit 1 ;;
     silent)  exit 1 ;;
     # ONE reconciliation reads the crontab TWICE — once to splice into, once to confirm the write
-    # landed (o3d-jjdm). This mode answers the first and fails the second, which is the only way to
+    # landed. This mode answers the first and fails the second, which is the only way to
     # reach the confirmation's unresolved branch: a mode that failed every read would abort before
     # the write ever happened.
     ok-then-denied)
@@ -245,7 +245,7 @@ if [ -f '${WRITE_GATE}' ]; then
 fi
 # \$OTI_TEST_CRONTAB_WRITE puts the WRITE into the states a real crontab reaches, unset meaning the
 # ordinary one so every test written before this knob behaves exactly as it did. \`drop\` is the
-# state o3d-jjdm is about: stdin is consumed, EXIT 0 IS REPORTED, and nothing is installed — which
+# state the write confirmation is about: stdin is consumed, EXIT 0 IS REPORTED, and nothing is installed — which
 # is what an exit-status check alone cannot tell apart from a successful write.
 case "\${OTI_TEST_CRONTAB_WRITE:-ok}" in
   ok)   cat > '${CRONTAB_FILE}' ;;
@@ -276,7 +276,7 @@ function sh(script: string): Promise<{ code: number | null; stdout: string; stde
 /**
  * HOW LONG A WAIT IS ALLOWED TO TAKE BEFORE IT IS A FAILURE RATHER THAN A HANDOFF.
  *
- * o3d-ondn. Not a rendezvous: every handoff in this file completes in single-digit milliseconds on
+ * Not a rendezvous: every handoff in this file completes in single-digit milliseconds on
  * an idle box and in tens of them on a loaded one, so thirty seconds is three orders of magnitude of
  * headroom and is only ever reached when the thing being waited for is never going to happen. What
  * it buys is the DIRECTION of that outcome — a bounded wait fails THIS test with a sentence naming
@@ -288,7 +288,7 @@ const WAIT_BOUND_MS = 30_000
 /**
  * WAIT UNTIL A CHILD HAS EXITED — WHICH IS NOT THE SAME AS WAITING FOR ITS `exit` EVENT.
  *
- * o3d-ondn — THE CANCELLATION CASCADE, AND IT WAS A RACE THIS FILE COULD NOT SEE ITSELF LOSE.
+ * THE CANCELLATION CASCADE, AND IT WAS A RACE THIS FILE COULD NOT SEE ITSELF LOSE.
  *
  * Four places here wrote `await new Promise((resolve) => child.on('exit', resolve))`. `exit` is
  * emitted ONCE. A child that has already been reaped by the time the listener is attached will never
@@ -336,7 +336,7 @@ function awaitExit(child: ChildProcess, what: string): Promise<number | null> {
 /**
  * Block until the parked child announces itself. A FIFO read, never a poll.
  *
- * o3d-ondn: BOUNDED, for the reason above. An announcement that never comes used to leave this
+ * BOUNDED, for the reason above. An announcement that never comes used to leave this
  * promise pending with an open read stream, and the failure it eventually produced was the same
  * whole-file cancellation — the parked child is the only thing that can write here, so if it died
  * before reaching its `echo` nothing else ever will.
@@ -596,7 +596,7 @@ test.after(() => {
 // 1 + 4 — LOAD-BEARING: a write still in flight, and a second reconciliation queued behind it
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] a crontab write STILL IN FLIGHT keeps the exclusion, and the final crontab is the LATER COMMIT', async () => {
+test('[crontab-lock-fence] a crontab write STILL IN FLIGHT keeps the exclusion, and the final crontab is the LATER COMMIT', async () => {
   // A is the Backup screen switching backups OFF. It reaches the settings snapshot first and parks.
   armSnapshotBarrier()
   const a = saveBackup(false)
@@ -658,7 +658,7 @@ test('[o3d-batch-ret] a crontab write STILL IN FLIGHT keeps the exclusion, and t
 // 2 — LOAD-BEARING: the lock outlives the holding process's release
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] the crontab child inherits the lock descriptor, so the exclusion survives the holder releasing it', async () => {
+test('[crontab-lock-fence] the crontab child inherits the lock descriptor, so the exclusion survives the holder releasing it', async () => {
   // The write records what it can see of the lock from inside itself. This is the property that
   // replaces round 21's "re-verify after the write": there is nothing to re-verify, because the
   // kernel will not release an flock while a duplicate of its descriptor is open in the child.
@@ -701,7 +701,7 @@ const UPDATE_SH = readFileSync(join(REPO_ROOT, 'scripts/update.sh'), 'utf8')
 const CRONTAB_LOCK_LIB = join(REPO_ROOT, 'scripts/lib/crontab-lock.sh')
 const CRONTAB_LOCK_LIB_SRC = readFileSync(CRONTAB_LOCK_LIB, 'utf8')
 /**
- * o3d-txoe — the crontab lock is now prepared beneath the ROOT-OWNED cutover namespace, and the
+ * the crontab lock is now prepared beneath the ROOT-OWNED cutover namespace, and the
  * walk, the descriptor check and the "is this a directory only this run may write" question all live
  * in this library. `prepare_crontab_lock` REFUSES if they are not defined, so every probe here
  * sources both files, exactly as the three entrypoints do.
@@ -720,11 +720,11 @@ const SHELL_ENTRYPOINTS: Array<[string, string]> = [
  * retyped here, so removing or weakening the helper breaks these tests rather than passing quietly.
  *
  * It replaces a probe that lifted `exec 9<…` / `flock … 9` out of scripts/install.sh by regexp.
- * Those two lines are gone — o3d-p9dq moved the acquisition into the library, partly because fd 9
+ * Those two lines are gone — the acquisition moved into the library, partly because fd 9
  * is where all three entrypoints hold the SHARED CUTOVER lock and `exec 9<` was silently releasing
  * it.
  *
- * o3d-ondn — AND IT NOW REPORTS THE WAIT THE LIBRARY ACTUALLY RESOLVED, because the one this file
+ * AND IT NOW REPORTS THE WAIT THE LIBRARY ACTUALLY RESOLVED, because the one this file
  * asked for was not the one it got.
  *
  * The conflict test below asked for `IMS_CRONTAB_LOCK_WAIT_SECONDS=0` and its comment said
@@ -743,7 +743,7 @@ function shellLockProbe(body: string, waitSeconds: number): string {
   return `set -u
 die() { echo "DIE: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME (o3d-txoe r2). prepare_crontab_lock now asks
+# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME. prepare_crontab_lock now asks
 # whether \${APP_USER} can OPEN the lock, by attempting it as that account. A harness that is
 # not root cannot become another account at all, and the shipped helper reads that as "the
 # question could not be asked" and REFUSES -- correctly. So the harness names ITSELF, which is
@@ -759,7 +759,7 @@ IMS_CRONTAB_LOCK_WAIT_SECONDS=${waitSeconds}
 source '${CRONTAB_LOCK_LIB}'
 source '${CUTOVER_NAMESPACE_LIB}'
 echo "RESOLVED-WAIT=\${CRONTAB_LOCK_WAIT_SECONDS}"
-# THE SHIPPED COMPOSITION AND THE SHIPPED PREPARATION, not two assignments beside them (o3d-txoe).
+# THE SHIPPED COMPOSITION AND THE SHIPPED PREPARATION, not two assignments beside them.
 # The probe used to set CRONTAB_LOCK_DIR and CRONTAB_LOCK_FILE by hand, which meant it never
 # exercised the relocation, the walk or the pin — and with the descriptor now opened by the
 # preparation, an acquisition without one is refused, which is the point.
@@ -777,7 +777,7 @@ exit "$rc"`
 
 
 /**
- * THE LOCK, COMPOSED AND PREPARED THE WAY THE THREE ENTRYPOINTS DO IT (o3d-txoe).
+ * THE LOCK, COMPOSED AND PREPARED THE WAY THE THREE ENTRYPOINTS DO IT.
  *
  * Every program in this file that calls `with_crontab_lock` used to set `CRONTAB_LOCK_DIR` and
  * `CRONTAB_LOCK_FILE` by hand, which meant none of them exercised the composition, the walk or the
@@ -802,7 +802,7 @@ function shellLockPreparationLines(): string[] {
     `CUTOVER_ROOT_DIR='${CUTOVER_ROOT}'`,
     `source '${CUTOVER_NAMESPACE_LIB}'`,
     'chown() { :; }',
-    // AND THE OTHER STEP AN UNPRIVILEGED HARNESS CANNOT PERFORM (o3d-txoe r2). Step 6 of the
+    // AND THE OTHER STEP AN UNPRIVILEGED HARNESS CANNOT PERFORM. Step 6 of the
     // preparation asks whether ${APP_USER} can OPEN the lock by attempting it AS that account, and
     // these programs deliberately keep APP_USER=appuser because they hand it to `crontab -u` and the
     // shim and three assertions below name it. A harness that is not root cannot become `appuser`,
@@ -827,7 +827,7 @@ const SHELL_LOCK_CONFLICT = 75
 /**
  * THE SHORTEST WAIT THE SHIPPED LIBRARY HONOURS.
  *
- * o3d-ondn: ONE, not ZERO. `flock --timeout` is in seconds, and `scripts/lib/crontab-lock.sh`
+ * ONE, not ZERO. `flock --timeout` is in seconds, and `scripts/lib/crontab-lock.sh`
  * refuses a non-positive wait and substitutes its 60-second constant — so zero is not "no wait", it
  * is the longest wait in the file. One second is the smallest value that means what the call site
  * says it means, and the refusal below is guaranteed to arrive at it rather than to race for it: the
@@ -836,7 +836,7 @@ const SHELL_LOCK_CONFLICT = 75
  */
 const SHELL_LOCK_WAIT_SECONDS = 1
 
-test('[o3d-batch-ret] a SHELL ENTRYPOINT cannot take the crontab lock while the application holds it', async () => {
+test('[crontab-lock-fence] a SHELL ENTRYPOINT cannot take the crontab lock while the application holds it', async () => {
   const probe = shellLockProbe('  echo ACQUIRED', SHELL_LOCK_WAIT_SECONDS)
 
   const { withCrontabReconcileLock } = await import('@/lib/crontab-reconcile-lock')
@@ -847,7 +847,7 @@ test('[o3d-batch-ret] a SHELL ENTRYPOINT cannot take the crontab lock while the 
     'with_crontab_lock must report a conflict, not run the body, while a reconciliation holds the lock')
   assert.doesNotMatch(result!.stdout, /ACQUIRED/,
     'and the body must not have run: a shell writer that proceeds without the lock IS the defect')
-  // o3d-ondn — AND THE WAIT IT ACTUALLY USED IS THE ONE THIS TEST ASKED FOR. Without this the
+  // AND THE WAIT IT ACTUALLY USED IS THE ONE THIS TEST ASKED FOR. Without this the
   // library can silently substitute its own constant and the only symptom is that the suite takes a
   // minute longer, which is not a symptom anybody reads. It is asserted on BOTH probes below,
   // because the second is the one whose wait would otherwise be unobserved entirely.
@@ -862,7 +862,7 @@ test('[o3d-batch-ret] a SHELL ENTRYPOINT cannot take the crontab lock while the 
   assert.match(after.stdout, new RegExp(`^RESOLVED-WAIT=${SHELL_LOCK_WAIT_SECONDS}$`, 'm'))
 })
 
-test('[o3d-batch-ret] an APPLICATION reconciliation is refused while a SHELL ENTRYPOINT holds the crontab lock', async () => {
+test('[crontab-lock-fence] an APPLICATION reconciliation is refused while a SHELL ENTRYPOINT holds the crontab lock', async () => {
   const holder = spawn('bash', ['-c', shellLockProbe(
     `  timeout ${FIFO_CHILD_BOUND_S} sh -c "echo held > '${READY_FIFO}'" || exit 124\n  timeout ${FIFO_CHILD_BOUND_S} head -n 1 '${GO_FIFO}' > /dev/null || exit 124`, 30)],
   { stdio: ['ignore', 'ignore', 'pipe'] })
@@ -895,7 +895,7 @@ test('[o3d-batch-ret] an APPLICATION reconciliation is refused while a SHELL ENT
 // 5 - 7 — the ordinary case, and the lock module's own contract
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] an ordinary single save still reconciles, and the lock does not leak', async () => {
+test('[crontab-lock-fence] an ordinary single save still reconciles, and the lock does not leak', async () => {
   const result = await saveBackup(true)
 
   assert.deepEqual(result, { status: 'saved' })
@@ -908,7 +908,7 @@ test('[o3d-batch-ret] an ordinary single save still reconciles, and the lock doe
   assert.equal(await lockIsFree(), true)
 })
 
-test('[o3d-batch-ret] the reconciliation wait is bounded and outlasts the crontab execs it queues behind', async () => {
+test('[crontab-lock-fence] the reconciliation wait is bounded and outlasts the crontab execs it queues behind', async () => {
   const { CRONTAB_RECONCILE_LOCK_WAIT_MS, crontabReconcileLockWaitMs } =
     await import('@/lib/crontab-reconcile-lock')
 
@@ -925,7 +925,7 @@ test('[o3d-batch-ret] the reconciliation wait is bounded and outlasts the cronta
   delete process.env.OTI_CRONTAB_LOCK_WAIT_MS
 })
 
-test('[o3d-batch-ret] the lock is released when the reconciliation throws', async () => {
+test('[crontab-lock-fence] the lock is released when the reconciliation throws', async () => {
   const { withCrontabReconcileLock } = await import('@/lib/crontab-reconcile-lock')
   const boom = new Error('the crontab work exploded')
 
@@ -937,9 +937,9 @@ test('[o3d-batch-ret] the lock is released when the reconciliation throws', asyn
   assert.equal(await lockIsFree(), true, 'and the lock is released, or every later reconciliation wedges')
 })
 
-test('[o3d-batch-ret] an acquisition FAILURE is returned as an outcome, not thrown at a post-commit caller', async () => {
+test('[crontab-lock-fence] an acquisition FAILURE is returned as an outcome, not thrown at a post-commit caller', async () => {
   const { withCrontabReconcileLock, crontabReconcileLockPath } = await import('@/lib/crontab-reconcile-lock')
-  // A SHARED LOCATION WHOSE LOCK FILE CANNOT BE BROUGHT INTO BEING (o3d-txoe). The interesting
+  // A SHARED LOCATION WHOSE LOCK FILE CANNOT BE BROUGHT INTO BEING. The interesting
   // failure is no longer "the state directory is unwritable": the lock is derived from a root-owned
   // namespace, so the reachable one is a lock DIRECTORY that is there — which is what makes this the
   // shared branch — with no lock file in it and no permission to create one. That is exactly what an
@@ -972,7 +972,7 @@ test('[o3d-batch-ret] an acquisition FAILURE is returned as an outcome, not thro
   }
 })
 
-test('[o3d-batch-ret] a lock file REPLACED mid-wait does not leave the reconciliation holding an orphaned inode', async () => {
+test('[crontab-lock-fence] a lock file REPLACED mid-wait does not leave the reconciliation holding an orphaned inode', async () => {
   // The one genuine hazard of a file lock: the exclusion lives on the INODE, so a lock file
   // replaced while a waiter is queued leaves that waiter holding a lock nobody else will ever open
   // — and believing it is alone. Nothing in this repository removes the file (the installer
@@ -1015,7 +1015,7 @@ test('[o3d-batch-ret] a lock file REPLACED mid-wait does not leave the reconcili
 //
 // It exists as a function rather than as code inside one test precisely so that the negative
 // control can run the SAME logic over a mutated source. A guard that is only ever asked about
-// sources that satisfy it has not been shown to reject anything (o3d-p9dq).
+// sources that satisfy it has not been shown to reject anything.
 // ---------------------------------------------------------------------------
 type ShellCrontabSite = { file: string; line: number; text: string }
 
@@ -1095,7 +1095,7 @@ function unlockedCrontabScopesIn(
   return [...bad].sort()
 }
 
-test('[o3d-batch-ret] every crontab writer in the repository is inside the one exclusion protocol', () => {
+test('[crontab-lock-fence] every crontab writer in the repository is inside the one exclusion protocol', () => {
   // A repository WALK, not a list: a seventh writer added anywhere under these roots shows up here
   // as a failure rather than as a quiet second protocol. Round 21's version of this test scanned
   // only TypeScript, which is exactly how the shell installer stayed outside the exclusion.
@@ -1175,7 +1175,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   // deploy.sh and update.sh fenced, unfenced, adopted and unwound the SAME crontab with no
   // exclusion at all, and this test recorded that as an allowlist keyed by enclosing function —
   // `{'scripts/deploy.sh:fence_cron': 2, …}`, fourteen entries. An exclusion protocol with
-  // fourteen declared exceptions is not an exclusion protocol, so o3d-p9dq closed them, and what
+  // fourteen declared exceptions is not an exclusion protocol, so they were closed, and what
   // stands here is a RULE rather than a list:
   //
   //   every shell crontab invocation sits in a body whose name ends `_locked`,
@@ -1183,15 +1183,15 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   //
   // A list would go on passing while a fifteenth writer was added to a file already on it. The
   // rule fails on the fifteenth, wherever it is put — and that is proved by mutation in
-  // '[o3d-batch-ret] the census fails on a FIFTEENTH writer', below, which feeds it a source with
+  // '[crontab-lock-fence] the census fails on a FIFTEENTH writer', below, which feeds it a source with
   // one added.
-  // ONE EXEMPTION, NAMED HERE AND PAID FOR IMMEDIATELY BELOW (o3d-p9dq, Codex r28).
+  // ONE EXEMPTION, NAMED HERE AND PAID FOR IMMEDIATELY BELOW.
   // scripts/lib/crontab-lock.sh:read_crontab_for is the shared READER all three entrypoints now go
   // through instead of `crontab -u … -l 2>/dev/null || true`. It is not a read-modify-write — it
   // never writes — and the bodies that do the modify-and-write half call it from inside their own
   // hold. An exemption is a hole unless both of those are asserted, so both are.
   //
-  // A SECOND EXEMPTION, ON THE SAME TERMS (o3d-p9dq, Codex r30 CRITICAL).
+  // A SECOND EXEMPTION, ON THE SAME TERMS.
   // scripts/lib/crontab-lock.sh:write_crontab_for is the shared WRITER all three entrypoints now go
   // through instead of a bare `printf … | crontab -`. It exists because `with_crontab_lock` runs
   // its body as `"$@" || rc=$?`, which suspends errexit for every line inside the body — so a
@@ -1264,7 +1264,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   // NOT VACUOUS: the walk found the bodies, in all three entrypoints, and each is where the
   // cutover fence and its unwind actually live.
   //
-  // ASKED OF THE WRITER CALLS RATHER THAN OF `crontab` ITSELF (o3d-p9dq, Codex r30 CRITICAL). Until
+  // ASKED OF THE WRITER CALLS RATHER THAN OF `crontab` ITSELF. Until
   // this round each of these bodies invoked the client directly, so the invocation census reached
   // them. They now go through write_crontab_for, and a check that kept looking for `crontab` in
   // them would have started passing over an empty set — the walk would still run and still find
@@ -1290,7 +1290,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   assert.deepEqual([...writerScopes].filter((scope) => !scope.endsWith('_locked')), [],
     'and nothing writes the crontab from outside a `*_locked` body')
   // `adopt_cron_fence_locked` no longer invokes `crontab` itself: it READS through the shared
-  // reader and delegates the re-fence to fence_cron (o3d-p9dq, Codex r28). So the census asks what
+  // reader and delegates the re-fence to fence_cron. So the census asks what
   // is still true of it — it is a `*_locked` body, with_crontab_lock is its only caller, and the
   // read it makes is the shared one rather than a private `2>/dev/null || true`.
   for (const file of ['scripts/deploy.sh', 'scripts/update.sh']) {
@@ -1310,7 +1310,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
 
   // AND EVERY ENTRYPOINT JOINS THE PROTOCOL FROM THE SAME FILE. Three copies of an exclusion are
   // three exclusions; db-fence-protected.sh made the same argument about the fence script and this
-  // is the same shape (o3d-p9dq).
+  // is the same shape.
   for (const [name, src] of SHELL_ENTRYPOINTS) {
     assert.match(src, /^source "\$\{IMS_SCRIPT_LIB_DIR\}\/crontab-lock\.sh" \|\| \{$/m,
       `${name} must source the shared crontab lock library, not restate the protocol`)
@@ -1369,7 +1369,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   // (r24). No `touch`/`chown`/`chmod` may sit on one ANYWHERE — in the library or in any of the
   // three entrypoints — because those three follow symlinks. Scanned across all four files.
   //
-  // o3d-txoe WIDENED THE OPERANDS THIS LOOKS FOR, and that is not cosmetic: the preparation now aims
+  // THE RELOCATION WIDENED THE OPERANDS THIS LOOKS FOR, and that is not cosmetic: the preparation now aims
   // at SINGLE COMPONENTS resolved against a pinned cwd (`.` and `${CRONTAB_LOCK_FILENAME}`), and the
   // pre-relocation location has its own pair of variables. A census that kept matching only
   // `${CRONTAB_LOCK_DIR}` and `${CRONTAB_LOCK_FILE}` would have come up EMPTY — and then passed,
@@ -1401,8 +1401,8 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
   assert.deepEqual(preparerChowns,
     ['chown -h root:root .', 'chown -h root:root "${CRONTAB_LOCK_FILENAME}"'],
     'prepare_crontab_lock takes exactly two ownerships, both --no-dereference and both aimed at a '
-    + 'single component of the directory it is standing in (o3d-txoe / o3d-q766)')
-  // A `chown` COMMAND, not any word beginning with those five letters (o3d-n8xx). The rule is that
+    + 'single component of the directory it is standing in')
+  // A `chown` COMMAND, not any word beginning with those five letters. The rule is that
   // no root-side ownership change may name the service account and a lock path in the same
   // statement; `chown_state_tree "${DATA_DIR}" "${APP_USER}" "${CRONTAB_LOCK_DIRNAME}" …` names both
   // and is the OPPOSITE of the defect — the lock name is its PRUNE argument, which is what keeps
@@ -1431,7 +1431,7 @@ test('[o3d-batch-ret] every crontab writer in the repository is inside the one e
 // 8b — the census is a RULE, not a list: it fails on the fifteenth writer
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] the census fails on a FIFTEENTH writer, wherever it is put', () => {
+test('[crontab-lock-fence] the census fails on a FIFTEENTH writer, wherever it is put', () => {
   // MUTATION, against the SAME classifier the census above runs. Round 25's version of this test
   // held a fourteen-entry allowlist keyed by file:function, which a new crontab call inside an
   // already-listed function satisfied silently. Three placements are tried, and each is the
@@ -1458,7 +1458,7 @@ test('[o3d-batch-ret] the census fails on a FIFTEENTH writer, wherever it is put
   // CONTROL — the unmutated sources come back clean through the very same two functions, so the
   // three rejections above are the rule working and not a classifier that rejects everything.
   //
-  // AND THE CONTROL MOVED, because the sites did (o3d-p9dq, Codex r30 CRITICAL). Round 29 counted
+  // AND THE CONTROL MOVED, because the sites did. Round 29 counted
   // twelve-plus invocations in the entrypoints; there are now NONE. Every read goes through
   // read_crontab_for and every write through write_crontab_for, both in the shared library, so the
   // control has to walk the library too or it would assert over an empty set and pass on anything.
@@ -1480,14 +1480,14 @@ test('[o3d-batch-ret] the census fails on a FIFTEENTH writer, wherever it is put
 
 // ---------------------------------------------------------------------------
 // 9 — the two writers RESOLVE the same file, beneath the ROOT-OWNED cutover namespace
-//     (o3d-txoe; it was the systemd StateDirectory until this round, and that is the finding)
+//     (it was the systemd StateDirectory until this round, and that is the finding)
 // ---------------------------------------------------------------------------
 
 /**
  * Evaluate the installer's OWN definitions in a real bash, and print what they resolve to.
  *
  * Not a re-typed copy of the paths. The plain `NAME="…"` lines are lifted out of scripts/install.sh
- * by name; the lock paths are no longer literals there at all — o3d-p9dq moved the two components
+ * by name; the lock paths are no longer literals there at all — the shared library took the two components
  * into scripts/lib/crontab-lock.sh so that three entrypoints could not each get them slightly wrong
  * — so this SOURCES that library and runs the installer's own lifted `crontab_lock_paths` call.
  * Renaming APP_NAME, repointing CUTOVER_ROOT_DIR or changing either component therefore moves what
@@ -1497,7 +1497,7 @@ const COMPOSED_LOCK_NAMES = ['CRONTAB_LOCK_DIR', 'CRONTAB_LOCK_FILE',
   'CRONTAB_LEGACY_LOCK_DIR', 'CRONTAB_LEGACY_LOCK_FILE']
 async function installerResolves(names: string[]): Promise<Record<string, string>> {
   const defs = names.filter((name) => !COMPOSED_LOCK_NAMES.includes(name)).map((name) => {
-    // o3d-secops: APP_NAME, APP_DIR and DATA_DIR are protected publication constants and their
+    // APP_NAME, APP_DIR and DATA_DIR are protected publication constants and their
     // declarations begin `readonly`, so the line is resolved by scope rather than by an anchor on
     // the name — and shellConstant() refuses a script that assigns one of them twice, which a
     // `^NAME=` match would have taken the first of.
@@ -1507,7 +1507,7 @@ async function installerResolves(names: string[]): Promise<Record<string, string
   assert.ok(compose, 'scripts/install.sh must compose its crontab lock path from ${CUTOVER_ROOT_DIR} '
     + '— the ROOT-OWNED cutover namespace, not the service-owned state directory — through the '
     + 'shared library, on one line, passing the pre-relocation state directory as the second '
-    + 'argument so the rollout bridge has somewhere to reach (o3d-txoe)')
+    + 'argument so the rollout bridge has somewhere to reach')
   for (const needed of ['CUTOVER_ROOT_DIR', 'DATA_DIR']) {
     assert.ok(names.includes(needed),
       `${needed} is what the composition reads, so it has to be resolved alongside it`)
@@ -1534,7 +1534,7 @@ function resolvedLockPath(
   return located.ok === true ? located.path : ''
 }
 
-test('[o3d-batch-ret] the application and the installer RESOLVE the same lock path, beneath the root-owned namespace', async () => {
+test('[crontab-lock-fence] the application and the installer RESOLVE the same lock path, beneath the root-owned namespace', async () => {
   const {
     CRONTAB_RECONCILE_LOCK_DIRNAME, CRONTAB_RECONCILE_LOCK_FILENAME, CRONTAB_RECONCILE_LOCK_ROOT,
     crontabReconcileLockPath,
@@ -1547,7 +1547,7 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
   const installerLock = resolved.CRONTAB_LOCK_FILE
   assert.ok(installerLock.startsWith('/'), `the installer's lock must be absolute: ${installerLock}`)
 
-  // --- THE AGREEMENT, RESOLVED ON BOTH SIDES RATHER THAN COMPARED BY BASENAME (o3d-txoe) ---
+  // --- THE AGREEMENT, RESOLVED ON BOTH SIDES RATHER THAN COMPARED BY BASENAME ---
   // The anchor is the one piece each side states for itself: `readonly CUTOVER_ROOT_DIR=` in every
   // entrypoint, `CRONTAB_RECONCILE_LOCK_ROOT` in the module. If either moved, the two parties would
   // compose different pathnames — and because BOTH would still resolve without error, nothing but
@@ -1555,7 +1555,7 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
   assert.equal(CRONTAB_RECONCILE_LOCK_ROOT, resolved.CUTOVER_ROOT_DIR,
     'the application and the entrypoints must anchor the crontab lock at the SAME root-owned '
     + 'namespace. They are two literals in two languages, so this is the only thing that holds them '
-    + 'together — and a divergence here is the finding o3d-txoe fixed, reintroduced.')
+    + 'together — and a divergence here is the finding the relocation fixed, reintroduced.')
   for (const [name, src] of SHELL_ENTRYPOINTS) {
     assert.equal(shellConstant(src, 'CUTOVER_ROOT_DIR', name).split('=')[1]?.replace(/["']/g, ''),
       CRONTAB_RECONCILE_LOCK_ROOT,
@@ -1594,7 +1594,7 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
     assert.equal(resolvedLockPath(crontabReconcileLockPath(), 'the shared derivation'), shellLock,
       'THE assertion: the two writers must resolve one FILE, not share a basename under two roots')
 
-    // THE NAMESPACE OUTRANKS $STATE_DIRECTORY, which is the relocation itself. Before o3d-txoe the
+    // THE NAMESPACE OUTRANKS $STATE_DIRECTORY, which is the relocation itself. Before the relocation the
     // StateDirectory WAS the answer, and it is the directory the service account owns.
     process.env.STATE_DIRECTORY = resolved.DATA_DIR
     assert.equal(resolvedLockPath(crontabReconcileLockPath(), 'with a StateDirectory set'), shellLock,
@@ -1632,7 +1632,7 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
     assert.equal(resolvedLockPath(crontabReconcileLockPath(), 'a relative StateDirectory'),
       join(HARNESS, 'somewhere-else.lock'))
 
-    // AND AN UNANSWERABLE STATE AT THE SHARED LOCATION IS A REFUSAL, NOT A FALLBACK (o3d-txoe).
+    // AND AN UNANSWERABLE STATE AT THE SHARED LOCATION IS A REFUSAL, NOT A FALLBACK.
     // This is the defect class that recurs: an absence read as an answer. Absence there is not
     // forgeable, because only root can create or unlink inside /etc — but a SYMLINK, a FILE, or a
     // path that cannot be stat-ed at all are not absences, and collapsing them into one would put
@@ -1688,14 +1688,14 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
     + 'component onto the same root, so a rename on either side splits the exclusion (r24)')
   assert.ok(!installerLock.startsWith(`${resolved.APP_DIR}/`),
     'a lock under APP_DIR cannot be opened under ProtectSystem=strict (Codex r23)')
-  // AND NOT ANYWHERE UNDER THE SERVICE-OWNED STATE DIRECTORY, which is o3d-txoe itself. Anywhere
+  // AND NOT ANYWHERE UNDER THE SERVICE-OWNED STATE DIRECTORY, which is the relocation itself. Anywhere
   // beneath it — not merely directly in it — is renameable by the account that owns it.
   assert.ok(!installerLock.startsWith(`${resolved.DATA_DIR}/`),
     'the lock must not be under the systemd StateDirectory: systemd creates that directory owned by '
     + 'the service account, and `rename(2)` needs write permission on the PARENT and nothing at all '
     + 'about what it moves — so that account can put the root-owned lock directory aside and leave '
     + 'its own at the name, and the two parties then lock different inodes while both report '
-    + 'exclusion (o3d-txoe)')
+    + 'exclusion')
   assert.notEqual(installerLock, join(resolved.DATA_DIR, CRONTAB_RECONCILE_LOCK_FILENAME))
   // The PRE-RELOCATION path is still composed, and it is still that one, because the bridge and the
   // installer's ownership prune both name it.
@@ -1707,7 +1707,7 @@ test('[o3d-batch-ret] the application and the installer RESOLVE the same lock pa
 
 // ---------------------------------------------------------------------------
 // 9b — LOAD-BEARING: THE DIRECTORY IS SWAPPED AFTER THE SHELL HAS PREPARED, AND THE TWO PARTIES
-//      STILL CANNOT BOTH ENTER                          (o3d-txoe, Codex HIGH — the regression)
+//      STILL CANNOT BOTH ENTER
 //
 // THE FINDING, AS A SCENARIO. The shell prepares the lock and holds a descriptor on the inode it
 // proved. The account the application runs as then renames the lock DIRECTORY aside and installs a
@@ -1776,7 +1776,7 @@ async function swapAfterPreparation(parentWritable: boolean): Promise<{
   const shell = spawn('bash', ['-c', `set -u
 die() { echo "DIE: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME (o3d-txoe r2). prepare_crontab_lock now asks
+# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME. prepare_crontab_lock now asks
 # whether \${APP_USER} can OPEN the lock, by attempting it as that account. A harness that is
 # not root cannot become another account at all, and the shipped helper reads that as "the
 # question could not be asked" and REFUSES -- correctly. So the harness names ITSELF, which is
@@ -1922,7 +1922,7 @@ async function lockIsFreeAt(path: string): Promise<boolean> {
   return code === 0
 }
 
-test('[o3d-batch-ret] the directory is SWAPPED after the shell prepared, and the two parties still cannot both enter', async () => {
+test('[crontab-lock-fence] the directory is SWAPPED after the shell prepared, and the two parties still cannot both enter', async () => {
   const sealed = await swapAfterPreparation(false)
 
   // WHAT THIS ASSERTION EXAMINED, printed so a reader can see the scenario really happened rather
@@ -1974,7 +1974,7 @@ test('[o3d-batch-ret] the directory is SWAPPED after the shell prepared, and the
     `and on the inode the shell was holding — same inode, same lock, kernel exclusion:\n${examined}`)
 })
 
-test('[o3d-batch-ret] CONTROL: with a parent the account CAN write, that same swap splits the two parties', async () => {
+test('[crontab-lock-fence] CONTROL: with a parent the account CAN write, that same swap splits the two parties', async () => {
   // THE FINDING, RUN. Everything is identical except that the namespace root is left writable by the
   // account attempting the rename — which is where the lock used to live: inside the service's own
   // systemd StateDirectory, which systemd creates owned by that very account.
@@ -2006,7 +2006,7 @@ test('[o3d-batch-ret] CONTROL: with a parent the account CAN write, that same sw
 
 
 // ---------------------------------------------------------------------------
-// 9c — THE ROLLOUT BRIDGE, AND THE STATES IN WHICH IT REFUSES RATHER THAN PRETENDS  (o3d-txoe)
+// 9c — THE ROLLOUT BRIDGE, AND THE STATES IN WHICH IT REFUSES RATHER THAN PRETENDS
 //
 // Moving a lock is also a way to lose one. On the first cutover of this release against an existing
 // host, the process serving that host was built before the relocation and goes on resolving
@@ -2032,7 +2032,7 @@ async function bridgeProbe(namespaceRoot: string, legacyStateDir: string): Promi
   return sh(`set -u
 die() { echo "DIE: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME (o3d-txoe r2). prepare_crontab_lock now asks
+# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME. prepare_crontab_lock now asks
 # whether \${APP_USER} can OPEN the lock, by attempting it as that account. A harness that is
 # not root cannot become another account at all, and the shipped helper reads that as "the
 # question could not be asked" and REFUSES -- correctly. So the harness names ITSELF, which is
@@ -2084,7 +2084,7 @@ function bridgeSandbox(name: string): { namespaceRoot: string; legacy: string; l
   return { namespaceRoot, legacy, legacyLockDir, legacyLock: join(legacyLockDir, '.crontab-reconcile.lock') }
 }
 
-test('[o3d-batch-ret] where the PRE-RELOCATION lock is still there, the entrypoint holds BOTH inodes', async () => {
+test('[crontab-lock-fence] where the PRE-RELOCATION lock is still there, the entrypoint holds BOTH inodes', async () => {
   const { namespaceRoot, legacy, legacyLockDir, legacyLock } = bridgeSandbox('both')
   mkdirSync(legacyLockDir, { recursive: true, mode: 0o755 })
   writeFileSync(legacyLock, '')
@@ -2111,7 +2111,7 @@ test('[o3d-batch-ret] where the PRE-RELOCATION lock is still there, the entrypoi
     'and so must the canonical one')
 })
 
-test('[o3d-batch-ret] where the PRE-RELOCATION directory is one ANOTHER account may write, nothing is opened and the run says what is not excluded', async () => {
+test('[crontab-lock-fence] where the PRE-RELOCATION directory is one ANOTHER account may write, nothing is opened and the run says what is not excluded', async () => {
   const { namespaceRoot, legacy, legacyLockDir, legacyLock } = bridgeSandbox('unsafe')
   mkdirSync(legacyLockDir, { recursive: true, mode: 0o777 })
   writeFileSync(legacyLock, '')
@@ -2133,7 +2133,7 @@ test('[o3d-batch-ret] where the PRE-RELOCATION directory is one ANOTHER account 
   assert.match(run.stderr, /is NOT excluded by this run/)
 })
 
-test('[o3d-batch-ret] where there is no PRE-RELOCATION lock, nothing is created at that location', async () => {
+test('[crontab-lock-fence] where there is no PRE-RELOCATION lock, nothing is created at that location', async () => {
   const { namespaceRoot, legacy, legacyLockDir, legacyLock } = bridgeSandbox('fresh')
   assert.equal(existsSync(legacyLockDir), false, 'precondition: a fresh host has no old lock directory')
 
@@ -2152,13 +2152,13 @@ test('[o3d-batch-ret] where there is no PRE-RELOCATION lock, nothing is created 
 })
 
 // ---------------------------------------------------------------------------
-// 9d — AN UNREADABLE, UNSTATTABLE OR UNEXPECTED STATE REFUSES, ON BOTH SIDES  (o3d-txoe)
+// 9d — AN UNREADABLE, UNSTATTABLE OR UNEXPECTED STATE REFUSES, ON BOTH SIDES
 //
 // The defect class this branch is about is an absence read as an answer. Section 9 covers the
 // application's four; these are the shell's.
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] the preparation REFUSES a namespace root, a lock directory or a descriptor it cannot establish', async () => {
+test('[crontab-lock-fence] the preparation REFUSES a namespace root, a lock directory or a descriptor it cannot establish', async () => {
   // (1) A NAMESPACE ROOT THAT IS OTHER-WRITABLE. ensure_cutover_root_dir() reads the mode back off the
   // descriptor it stepped into and refuses — which is the whole of the protection, because a parent
   // another account may write hands every name inside it back to that account.
@@ -2188,7 +2188,7 @@ test('[o3d-batch-ret] the preparation REFUSES a namespace root, a lock directory
 
   // (3) A LOCK DIRECTORY THAT IS NOT TRAVERSABLE BY OTHER ACCOUNTS. It satisfies every other rule —
   // 0700 is not group- or other-writable — and leaves the APPLICATION unable to open the lock, so
-  // the exclusion would have one party. Refused rather than shipped (o3d-txoe).
+  // the exclusion would have one party. Refused rather than shipped.
   const narrow = mkdtempSync(join(HARNESS, 'refuse-narrow-'))
   const narrowRoot = join(narrow, 'namespace')
   mkdirSync(join(narrowRoot, CRONTAB_LOCK_DIRNAME_EXPECTED), { recursive: true, mode: 0o700 })
@@ -2218,7 +2218,7 @@ test('[o3d-batch-ret] the preparation REFUSES a namespace root, a lock directory
   const unprepared = await sh(`set -u
 die() { echo "DIE: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME (o3d-txoe r2). prepare_crontab_lock now asks
+# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME. prepare_crontab_lock now asks
 # whether \${APP_USER} can OPEN the lock, by attempting it as that account. A harness that is
 # not root cannot become another account at all, and the shipped helper reads that as "the
 # question could not be asked" and REFUSES -- correctly. So the harness names ITSELF, which is
@@ -2244,7 +2244,7 @@ with_crontab_lock body`)
   const divergedRun = await sh(`set -u
 die() { echo "DIE: $*" >&2; exit 1; }
 warn() { echo "WARN: $*" >&2; }
-# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME (o3d-txoe r2). prepare_crontab_lock now asks
+# THE ACCOUNT THIS HARNESS CAN ACTUALLY BECOME. prepare_crontab_lock now asks
 # whether \${APP_USER} can OPEN the lock, by attempting it as that account. A harness that is
 # not root cannot become another account at all, and the shipped helper reads that as "the
 # question could not be asked" and REFUSES -- correctly. So the harness names ITSELF, which is
@@ -2280,7 +2280,7 @@ with_crontab_lock body`)
 
 
 // ---------------------------------------------------------------------------
-// 9e — LOAD-BEARING: THE LOCK THE SECOND PARTY CANNOT OPEN  (o3d-txoe r2, Codex HIGH)
+// 9e — LOAD-BEARING: THE LOCK THE SECOND PARTY CANNOT OPEN
 //
 // THE FINDING, AND IT IS THE INVERSE OF 9b's. r1 made the two parties name one inode; it said
 // nothing about whether the second can OPEN it. A canonical lock file that already exists as
@@ -2308,7 +2308,7 @@ with_crontab_lock body`)
 // source rule below is what stops a regression to bits in between.
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] preparation REFUSES, or repairs, a lock the application account cannot open', async () => {
+test('[crontab-lock-fence] preparation REFUSES, or repairs, a lock the application account cannot open', async () => {
   // (1) THE ORDINARY CASE. A lock this account can read is accepted, and NOTHING is widened — a
   // repair that fired on every install would make the warning meaningless.
   const fine = join(HARNESS, 'openable-lock')
@@ -2371,7 +2371,7 @@ echo "AFTER=$(if [ -r '${lock}' ]; then echo readable; else echo unreadable; fi)
     'the PROPERTY, not the call: the account must actually be able to read it afterwards')
   assert.match(repair.run.stderr, /has been widened to 0644 by this run/,
     `and it must SAY it widened the file — a silent repair is how a guard stops meaning anything:\n${repair.run.stderr}`)
-  assert.match(repair.run.stderr, /o3d-txoe/, 'and name the finding it is repairing')
+  assert.match(repair.run.stderr, /being openable by that account is what makes the application a party to this exclusion/, 'and say why it is repairing it')
   assert.equal(statSync(repair.lock).ino, repair.inode,
     'and it is the SAME inode — the repair is an fchmod of the descriptor, not a replacement, so the '
     + 'lock the application will open is the one this run pinned')
@@ -2413,7 +2413,7 @@ echo "AFTER=$(if [ -r '${lock}' ]; then echo readable; else echo unreadable; fi)
   await sh(`rm -rf '${unasked}' && mkdir -p '${preparerLockDir(unasked)}' && chmod 0755 '${unasked}/state' '${preparerLockDir(unasked)}'`
     + ` && : > '${join(preparerLockDir(unasked), '.crontab-reconcile.lock')}'`
     + ` && chmod 0644 '${join(preparerLockDir(unasked), '.crontab-reconcile.lock')}'`)
-  const noAccount = await runInstallerPreparer(unasked, { appUser: "'no-such-account-o3d-txoe'" })
+  const noAccount = await runInstallerPreparer(unasked, { appUser: "'no-such-account-cutover'" })
   assert.equal(noAccount.code, 1,
     `a permission question this run could not ask must END the run, even though the FILE is 0644 and `
     + `every bits rule would have accepted it:\n${noAccount.stdout}${noAccount.stderr}`)
@@ -2421,10 +2421,10 @@ echo "AFTER=$(if [ -r '${lock}' ]; then echo readable; else echo unreadable; fi)
   assert.match(noAccount.stderr, /An unanswerable permission question is not permission/)
 })
 
-test('[o3d-batch-ret] the openability decision is not made from mode BITS, on either lock', () => {
+test('[crontab-lock-fence] the openability decision is not made from mode BITS, on either lock', () => {
   // THE RULE THIS SUITE CAN HOLD THAT ITS ONE IDENTITY CANNOT DEMONSTRATE. `mode & 0044` accepts a
   // 0644 file whose ACL withholds read from the service account, and refuses a 0640 file whose ACL
-  // grants it — o3d-noka r2 established that a mode does not bound an ACL, and this question is the
+  // grants it — an earlier round established that a mode does not bound an ACL, and this question is the
   // direction where the mask theorem gives nothing. So the decision must be an ATTEMPTED ACCESS, and
   // this is an ABSENCE check, which is universal: no arithmetic on the lock file's mode anywhere in
   // the two preparation bodies or in the helper they call.
@@ -2474,7 +2474,7 @@ test('[o3d-batch-ret] the openability decision is not made from mode BITS, on ei
   const probe = withoutCommentsOrMessages(installerPreparer('app_user_can_open'))
   assert.doesNotMatch(probe, /\bstat\b/,
     'the openability decision must not be computed from anything `stat` returns — a mode cannot '
-    + 'answer it (o3d-noka r2: a mode does not bound an ACL), and every bits-based form of this '
+    + 'answer it, and every bits-based form of this '
     + `check needs a stat:\n${probe}`)
   assert.doesNotMatch(probe, /8#/, 'and no octal arithmetic decides it either')
   // AND THE TWO STATEMENTS THAT DO DECIDE IT ARE AN EXACT ROSTER, so a third route cannot be added
@@ -2491,7 +2491,7 @@ test('[o3d-batch-ret] the openability decision is not made from mode BITS, on ei
     'NO)  return 1 ;;',
     '*)   return 2 ;;',
   ], `the probe's decisions must be exactly these: ${decisions.join(' / ')}`)
-  // THE DECISION HAS TWO HALVES (o3d-1q31y): app_user_can_open ASKS; ensure_app_user_can_open_lock
+  // THE DECISION HAS TWO HALVES: app_user_can_open ASKS; ensure_app_user_can_open_lock
   // INTERPRETS, repairs and re-asks. The same absence rules are applied to the second half, because
   // a bits shortcut inserted there reintroduces the round-2 HIGH past the probe's rules. A third
   // function added to the decision must be added to DECISION_FUNCTIONS, and the roster below pins it.
@@ -2503,7 +2503,7 @@ test('[o3d-batch-ret] the openability decision is not made from mode BITS, on ei
     'every *can_open* function in the library is part of the openability decision and must be covered')
   const interpreter = withoutCommentsOrMessages(installerPreparer('ensure_app_user_can_open_lock'))
   assert.doesNotMatch(interpreter, /\bstat\b/,
-    'the interpreting half must not decide openability from a mode either (o3d-1q31y)')
+    'the interpreting half must not decide openability from a mode either')
   assert.doesNotMatch(interpreter, /8#/, 'nor from octal arithmetic')
   const interpDecisions = interpreter.split('\n').map((l) => l.trim())
     .filter((l) => /return 0|return 1/.test(l))
@@ -2531,7 +2531,7 @@ test('[o3d-batch-ret] the openability decision is not made from mode BITS, on ei
   ], `the canonical lock DIES and the pre-relocation one DECLINES, and both ask: ${calls.join(' / ')}`)
 })
 
-test('[o3d-batch-ret] a pinning `exec` that FAILED is refused by this library, not by the caller\'s errexit', async () => {
+test('[crontab-lock-fence] a pinning `exec` that FAILED is refused by this library, not by the caller\'s errexit', async () => {
   // A ROUND-1 CLAIM THAT WAS FALSE, AND THE TEST THAT WOULD HAVE CAUGHT IT. r1 wrote: "A FAILED
   // `exec` REDIRECTION ENDS A NON-INTERACTIVE SHELL, so there is no state in which this function
   // returns with ${CRONTAB_LOCK_FD} empty and the caller believing a lock was prepared." MEASURED
@@ -2586,7 +2586,7 @@ test('[o3d-batch-ret] a pinning `exec` that FAILED is refused by this library, n
   }
 })
 
-test('[o3d-batch-ret] a PRE-RELOCATION lock the application cannot open DECLINES the bridge rather than ending the run', async () => {
+test('[crontab-lock-fence] a PRE-RELOCATION lock the application cannot open DECLINES the bridge rather than ending the run', async () => {
   // The one thing that differs between the two call sites, and it is deliberate: the canonical
   // exclusion is unaffected, so refusing the whole cutover over a lock belonging to a build being
   // retired would trade a working exclusion for none.
@@ -2643,7 +2643,7 @@ echo "RC=\${rc}"`)
 // 10 — the chosen path survives the SHIPPED hardened unit's sandboxing
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] the lock path is reachable under every sandboxing directive in the shipped hardened unit', async () => {
+test('[crontab-lock-fence] the lock path is reachable under every sandboxing directive in the shipped hardened unit', async () => {
   const {
     CRONTAB_RECONCILE_LOCK_DIRNAME, CRONTAB_RECONCILE_LOCK_FILENAME, CRONTAB_RECONCILE_LOCK_ROOT,
     crontabReconcileLockPath,
@@ -2669,12 +2669,12 @@ test('[o3d-batch-ret] the lock path is reachable under every sandboxing directiv
   // The StateDirectory is still read out of the unit, because two things below still rest on it: the
   // listener proof in scripts/install.sh section 12b compares a live process's own
   // $STATE_DIRECTORY against it, and it is where the PRE-RELOCATION lock a predecessor build takes
-  // lives. It is NO LONGER where the crontab lock is (o3d-txoe).
+  // lives. It is NO LONGER where the crontab lock is.
   const stateNames = directive('StateDirectory')
   assert.deepEqual(stateNames.length, 1, 'exactly one StateDirectory, or $STATE_DIRECTORY is ambiguous')
   const stateDirectory = `/var/lib/${stateNames[0]}`
 
-  // WHY READ-ONLY IS ENOUGH, AND WHY THE RELOCATION DID NOT UNDO r23 (o3d-txoe). r23 moved the lock
+  // WHY READ-ONLY IS ENOUGH, AND WHY THE RELOCATION DID NOT UNDO r23. r23 moved the lock
   // to the StateDirectory because `ProtectSystem=strict` makes the app tree read-only and a lock
   // there could not be CREATED. The lock now lives under /etc, which strict also makes read-only —
   // and that is sufficient, because nothing the service does to this file needs write access:
@@ -2686,7 +2686,7 @@ test('[o3d-batch-ret] the lock path is reachable under every sandboxing directiv
   // and fails.
   assert.ok(!readWrite.some((entry) => entry === '/etc' || entry.startsWith('/etc/')),
     'the unit must NOT open /etc up for writing: the crontab lock beneath it is root-owned on '
-    + 'purpose, and a service that could write there could replace it (o3d-txoe)')
+    + 'purpose, and a service that could write there could replace it')
   assert.ok(CRONTAB_RECONCILE_LOCK_ROOT.startsWith('/etc/'),
     'the reasoning above is about /etc specifically, so the root must be under it')
 
@@ -2811,12 +2811,12 @@ test('[o3d-batch-ret] the lock path is reachable under every sandboxing directiv
     ['RestrictNamespaces', 'true — namespace creation only'],
     ['RestrictAddressFamilies', 'AF_INET AF_INET6 AF_UNIX — sockets only; flock(1) opens no socket'],
     ['LockPersonality', 'true — personality(2) only'],
-    ['StateDirectory', 'onetwoinventory — NOT where the crontab lock is any more (o3d-txoe); it is what the installer\'s listener proof compares a live process\'s own $STATE_DIRECTORY against, where the application\'s backups live, and where a PREDECESSOR build still takes the pre-relocation lock'],
-    ['StateDirectoryMode', '0750 — owned by User=; it is the reason the lock could NOT stay here, because that account can rename a root-owned subdirectory aside within a directory it owns (o3d-txoe)'],
+    ['StateDirectory', 'onetwoinventory — NOT where the crontab lock is any more; it is what the installer\'s listener proof compares a live process\'s own $STATE_DIRECTORY against, where the application\'s backups live, and where a PREDECESSOR build still takes the pre-relocation lock'],
+    ['StateDirectoryMode', '0750 — owned by User=; it is the reason the lock could NOT stay here, because that account can rename a root-owned subdirectory aside within a directory it owns'],
     ['ReadWritePaths', 'the app-tree exceptions to ProtectSystem=strict; the state directory needs no entry because systemd adds it implicitly'],
     ['User', 'ims — the identity systemd gives the StateDirectory to, and the identity that opens the root-owned lock file read-only'],
     ['Group', 'ims — likewise; the lock file is world-readable, so group membership is not load-bearing'],
-    ['SupplementaryGroups', 'crontab (o3d-jjdm) — grants the group /usr/bin/crontab is setgid to, which '
+    ['SupplementaryGroups', 'crontab — grants the group /usr/bin/crontab is setgid to, which '
       + 'NoNewPrivileges would otherwise suppress on exec. It adds a group, never a path: the lock lives '
       + 'under the StateDirectory, which is reached as User= and needs no group at all'],
     ['WorkingDirectory', 'the app tree — the cwd fallback in crontabReconcileLockPath(), which both the root-owned namespace and $STATE_DIRECTORY outrank under this unit'],
@@ -2961,7 +2961,7 @@ test('[o3d-batch-ret] the lock path is reachable under every sandboxing directiv
 // 11 — an UNWRITABLE lock path refuses; it never reconciles unserialised
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] a lock path the service cannot open REFUSES the reconciliation and leaves the crontab alone', async () => {
+test('[crontab-lock-fence] a lock path the service cannot open REFUSES the reconciliation and leaves the crontab alone', async () => {
   // The failure mode this would actually ship: a root-owned lock DIRECTORY that is there — so this
   // IS the shared branch — with no lock file inside it, which is what an installed host looks like
   // if the privileged preparation never ran, or if it ran against a different namespace root. The
@@ -2997,7 +2997,7 @@ test('[o3d-batch-ret] a lock path the service cannot open REFUSES the reconcilia
   }
 })
 
-test('[o3d-batch-ret] a lock file that exists but cannot be opened for writing still serializes', async () => {
+test('[crontab-lock-fence] a lock file that exists but cannot be opened for writing still serializes', async () => {
   // NOT a degraded case — this is the INSTALLED shape (r24). The installer creates the lock file
   // root-owned inside a root-owned directory precisely so that no root-side operation of its own
   // can be aimed by the service user, which means the service user's write open always fails and
@@ -3036,7 +3036,7 @@ test('[o3d-batch-ret] a lock file that exists but cannot be opened for writing s
 // 12 — the override cannot split the exclusion on a production install
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] both test-only overrides are refused in production, so neither can diverge from the installer', async () => {
+test('[crontab-lock-fence] both test-only overrides are refused in production, so neither can diverge from the installer', async () => {
   const {
     CRONTAB_RECONCILE_LOCK_DIRNAME, CRONTAB_RECONCILE_LOCK_FILENAME, CRONTAB_RECONCILE_LOCK_ROOT,
     crontabReconcileLockPath,
@@ -3151,7 +3151,7 @@ test('[o3d-batch-ret] both test-only overrides are refused in production, so nei
 /**
  * The SHIPPED preparation function, lifted out of scripts/lib/crontab-lock.sh rather than retyped
  * here — so a change to it changes what these tests execute, instead of quietly leaving them
- * testing a copy. It lived in scripts/install.sh until o3d-p9dq; deploy.sh and update.sh now
+ * testing a copy. It lived in scripts/install.sh until the library took it over; deploy.sh and update.sh now
  * prepare the same root-owned lock, from this same function, so the tests follow it.
  */
 function installerPreparer(name = 'prepare_crontab_lock'): string {
@@ -3164,7 +3164,7 @@ function installerPreparer(name = 'prepare_crontab_lock'): string {
 }
 
 /**
- * The WHOLE preparation, which since o3d-txoe is two files: the crontab library's own function plus
+ * The WHOLE preparation, which since the relocation is two files: the crontab library's own function plus
  * the cutover-namespace helpers it is built out of. The mechanism assertions below are asked of this
  * combined body, because "which primitive creates the lock directory" moved from a `mkdir` in
  * prepare_crontab_lock() into enter_service_subdir()'s walk — and a rule that kept looking only at
@@ -3212,15 +3212,15 @@ async function runInstallerPreparer(
   const chownLog = join(root, 'chown.log')
   writeFileSync(chownLog, '')
   const script = [
-    // `errexit` IS AN OPTION HERE, and that is the point of one test below (o3d-txoe r2): the
+    // `errexit` IS AN OPTION HERE, and that is the point of one test below: the
     // entrypoints all set it, so a failed `exec` redirection ends them — but this LIBRARY must
     // refuse on its own terms, because that guarantee is the caller's and not its own.
     opts.errexit === false ? 'set -uo pipefail' : 'set -euo pipefail',
-    // o3d-txoe r2 -- the probe in step 6 attempts the open AS ${APP_USER}; a harness that is not
+    // the probe in step 6 attempts the open AS ${APP_USER}; a harness that is not
     // root cannot become another account, and the shipped helper refuses when it cannot ask. So it
     // names itself and the probe answers with this account's own access(2).
     `APP_USER=${opts.appUser ?? '"$(id -un)"'}`,
-    // THE SHIPPED COMPOSITION AND THE HELPERS IT IS BUILT OUT OF (o3d-txoe). The paths are no
+    // THE SHIPPED COMPOSITION AND THE HELPERS IT IS BUILT OUT OF. The paths are no
     // longer assigned here: `crontab_lock_paths` composes them from the namespace root, so a change
     // to the derivation moves what these tests plant against instead of leaving them testing a copy.
     `CUTOVER_ROOT_DIR='${join(root, 'state')}'`,
@@ -3228,7 +3228,7 @@ async function runInstallerPreparer(
     `source '${CUTOVER_NAMESPACE_LIB}'`,
     'die() { printf \'DIE: %s\\n\' "$*" >&2; exit 1; }',
     'warn() { printf \'WARN: %s\\n\' "$*" >&2; }',
-    // AND THE DIRECTORY IT WAS ISSUED FROM, because since o3d-txoe the privileged operations name
+    // AND THE DIRECTORY IT WAS ISSUED FROM, because since the relocation the privileged operations name
     // SINGLE COMPONENTS resolved against a pinned cwd — `.` and `.crontab-reconcile.lock` — so the
     // operand alone no longer says which inode was aimed at. Recording $PWD keeps the census able to
     // tell the namespace root's own chown from the lock directory's.
@@ -3248,7 +3248,7 @@ async function runInstallerPreparer(
 /**
  * Every recorded ownership change on a LOCK PATH must be `--no-dereference` and must be to root.
  *
- * o3d-txoe: there is now one chown that is NOT on a lock path — ensure_cutover_root_dir()'s, which
+ * there is now one chown that is NOT on a lock path — ensure_cutover_root_dir()'s, which
  * takes ownership of the NAMESPACE ROOT itself, is aimed at `.` after that function has stepped into
  * it, and goes to the account the run executes as rather than to a literal root (the property is
  * "the privileged account that owns this install", asked with `id -u` for the same reason
@@ -3265,13 +3265,13 @@ function assertChownsNeverDereference(run: PreparerRun, namespaceRoot: string): 
     + `is also how the service user came to own the lock file in the first place (records: ${run.chowns.join(' / ')})`)
 }
 
-test('[o3d-batch-ret] the shared library prepares the lock with symlink-proof primitives only', () => {
+test('[crontab-lock-fence] the shared library prepares the lock with symlink-proof primitives only', () => {
   // The three behavioural tests that follow prove the OUTCOME. This one names the mechanism, so
   // that a future edit which reaches the same outcome by a dereferencing route — the natural,
   // obvious route, and the one round 23 took — is refused here rather than only when someone
   // happens to plant a symlink.
   //
-  // ASKED OF THE WHOLE PREPARATION, WHICH IS TWO FILES SINCE o3d-txoe. The lock directory is created
+  // ASKED OF THE WHOLE PREPARATION, WHICH IS TWO FILES SINCE THE RELOCATION. The lock directory is created
   // by enter_service_subdir()'s walk, not by a `mkdir` in prepare_crontab_lock, so a rule that kept
   // reading only the first file would have started passing over a body that no longer contains the
   // thing it is about. The vacuity checks below are what hold that: each pattern is asked of a body
@@ -3288,7 +3288,7 @@ test('[o3d-batch-ret] the shared library prepares the lock with symlink-proof pr
     'a noclobber redirection (O_CREAT|O_EXCL) is what refuses to follow one at the file path')
   assert.match(code, /exec \{CRONTAB_LOCK_FD\}<"\$\{CRONTAB_LOCK_FILENAME\}"/,
     'the lock is opened as a SINGLE COMPONENT from the pinned directory, and the descriptor is kept '
-    + '— that is the pin the acquisition is taken on (o3d-q766)')
+    + '— that is the pin the acquisition is taken on')
 
   // NO `chmod` AND NO `touch` ON THE LOCK PATHS. `chmod` appears once in this combined body, in
   // ensure_cutover_root_dir(), where it is applied to `.` — the NAMESPACE ROOT this process is
@@ -3303,7 +3303,7 @@ test('[o3d-batch-ret] the shared library prepares the lock with symlink-proof pr
     'touch follows symlinks, so it may not be RUN on these paths — the modes come from umask at '
     + 'creation instead')
 
-  // `stat -L` IS NOW ABOUT THE OPERAND, NOT THE FLAG (o3d-q766 r2). Dereferencing is exactly what
+  // `stat -L` IS NOW ABOUT THE OPERAND, NOT THE FLAG. Dereferencing is exactly what
   // makes `stat -L /proc/self/fd/N` an fstat of the OPEN FILE rather than a walk of a pathname, and
   // that is the only thing the descriptor checks can be built out of. So the rule is that every
   // `stat -L` operand is a /proc/self/fd/ magic link and nothing else.
@@ -3342,7 +3342,7 @@ test('[o3d-batch-ret] the shared library prepares the lock with symlink-proof pr
     chmods, 'the chmod roster must still catch a chmod of a lock path')
 })
 
-test('[o3d-batch-ret] the installer REFUSES a lock file replaced by a symlink, and never touches the target', async () => {
+test('[crontab-lock-fence] the installer REFUSES a lock file replaced by a symlink, and never touches the target', async () => {
   const root = join(HARNESS, 'plant-file')
   const victim = join(root, 'victim-secret')
   const lockPath = join(preparerLockDir(root), '.crontab-reconcile.lock')
@@ -3375,7 +3375,7 @@ ln -s '${victim}' '${lockPath}'`)
   assert.ok(run.stderr.includes(lockPath), 'and must name the path it refused')
 })
 
-test('[o3d-batch-ret] the installer never CREATES the file a planted lock symlink points at', async () => {
+test('[crontab-lock-fence] the installer never CREATES the file a planted lock symlink points at', async () => {
   const root = join(HARNESS, 'plant-dangling')
   const target = join(root, 'would-be-created')
   await sh(`set -eu
@@ -3395,7 +3395,7 @@ ln -s '${target}' '${join(preparerLockDir(root), '.crontab-reconcile.lock')}'`)
   assertChownsNeverDereference(run, join(root, 'state'))
 })
 
-test('[o3d-batch-ret] the installer REFUSES a lock DIRECTORY replaced by a symlink, and writes nothing inside it', async () => {
+test('[crontab-lock-fence] the installer REFUSES a lock DIRECTORY replaced by a symlink, and writes nothing inside it', async () => {
   const root = join(HARNESS, 'plant-dir')
   const victimDir = join(root, 'victim-dir')
   await sh(`set -eu
@@ -3418,14 +3418,14 @@ ln -s '${victimDir}' '${preparerLockDir(root)}'`)
   assertChownsNeverDereference(run, join(root, 'state'))
 
   assert.equal(run.code, 1, `the installer must refuse: ${run.stdout}${run.stderr}`)
-  // The walk's own refusal, not prepare_crontab_lock's: since o3d-txoe the lock DIRECTORY is created
+  // The walk's own refusal, not prepare_crontab_lock's: since the relocation the lock DIRECTORY is created
   // by enter_service_subdir(), whose plain `mkdir` fails with EEXIST on the plant and whose lstat
   // then reports what is really there.
   assert.match(run.stderr, /exists and is a symbolic link, not a directory/)
   assert.ok(run.stderr.includes(preparerLockDir(root)), 'and must name the path it refused')
 })
 
-test('[o3d-batch-ret] the prepared lock cannot be replaced from a directory the service user cannot write', async () => {
+test('[crontab-lock-fence] the prepared lock cannot be replaced from a directory the service user cannot write', async () => {
   assert.notEqual(process.getuid?.(), 0,
     'this test models the service user with the ordinary DAC write check, which does not apply to '
     + 'root — run the unit tests as an unprivileged user')
@@ -3449,9 +3449,9 @@ test('[o3d-batch-ret] the prepared lock cannot be replaced from a directory the 
     'the lock directory is not group- or other-writable — that mode IS the protection')
   assert.notEqual(statSync(lockDir).mode & 0o001, 0,
     'and it IS traversable by other accounts, or the application could never open the lock inside '
-    + 'it and could not join this exclusion at all (o3d-txoe)')
-  // THE OPERANDS ARE SINGLE COMPONENTS RESOLVED AGAINST THE PINNED CWD, never pathnames (o3d-txoe /
-  // o3d-q766). `.` is the directory the walk landed in; `.crontab-reconcile.lock` is the entry
+    + 'it and could not join this exclusion at all')
+  // THE OPERANDS ARE SINGLE COMPONENTS RESOLVED AGAINST THE PINNED CWD, never pathnames
+  // `.` is the directory the walk landed in; `.crontab-reconcile.lock` is the entry
   // inside it. A pathname here would re-resolve every ancestor the walk had just proved.
   assert.deepEqual(run.chowns, [
     `${process.getuid?.()}:${process.getgid?.()} .|cwd=${join(root, 'state')}`,
@@ -3506,7 +3506,7 @@ test('[o3d-batch-ret] the prepared lock cannot be replaced from a directory the 
 // process alive on the previous bundle, previous environment and previous lock path — or no lock at
 // all — and the installer then went on to take the NEW lock and rewrite the crontab beside it.
 //
-// r25 answered that with `enable` + `restart`. THE MERGE WITH o3d-2sm1.5 REMOVED THE RESTART AND
+// r25 answered that with `enable` + `restart`. A LATER MERGE REMOVED THE RESTART AND
 // KEPT THE FINDING, because the structure it merged into does not have the defect and a restart in
 // it would be a regression:
 //
@@ -3541,13 +3541,13 @@ function buildProofArmingBlock(): { block: string; from: number; to: number } {
   const from = lines.findIndex((l) => l === 'if $NEW_BUILD_SERVING && $APP_SERVICE_LISTENER_PROVED; then')
   assert.notEqual(from, -1,
     'scripts/install.sh must gate the point of no return on BOTH proofs: the build identity of the '
-    + 'tree on the port, and the listener being this unit\'s own process (o3d-p9dq)')
+    + 'tree on the port, and the listener being this unit\'s own process')
   const to = lines.findIndex((l, i) => i > from && l === 'fi')
   assert.notEqual(to, -1, 'that block must be closed')
   return { block: lines.slice(from, to + 1).join('\n'), from, to }
 }
 
-test('[o3d-batch-ret] the crontab guard flag is armed ONLY by the proof that THIS build is serving', async () => {
+test('[crontab-lock-fence] the crontab guard flag is armed ONLY by the proof that THIS build is serving', async () => {
   const lines = INSTALL_SH.split('\n')
   const { block, from, to } = buildProofArmingBlock()
 
@@ -3593,7 +3593,7 @@ test('[o3d-batch-ret] the crontab guard flag is armed ONLY by the proof that THI
   assert.match(proved.stdout, /flag=true/)
 })
 
-test('[o3d-batch-ret] the predecessor is stopped, the new build is started, and only then is it proved', async () => {
+test('[crontab-lock-fence] the predecessor is stopped, the new build is started, and only then is it proved', async () => {
   const lines = INSTALL_SH.split('\n')
   const at = (re: RegExp, what: string) => {
     const i = lines.findIndex((l) => re.test(l))
@@ -3661,7 +3661,7 @@ test('[o3d-batch-ret] the predecessor is stopped, the new build is started, and 
     'and the message must name the case the proof exists for')
 })
 
-test('[o3d-batch-ret] the crontab section REFUSES to take the lock unless the build proof passed', async () => {
+test('[crontab-lock-fence] the crontab section REFUSES to take the lock unless the build proof passed', async () => {
   const lines = INSTALL_SH.split('\n')
   const guardLine = lines.findIndex(
     (l) => /^\[\[ "\$\{APP_SERVICE_ON_NEW_BUILD:-false\}" == "true" \]\]/.test(l))
@@ -3817,7 +3817,7 @@ async function reconcileInsideTheCutoverWindow(fenceCall: string) {
   return { saved, crontabDuringWindow, fenceCode, fenceErr, restore, final: crontabText() }
 }
 
-test('[o3d-batch-ret] a reconciliation cannot commit between a cutover SNAPSHOT and its RESTORE', async () => {
+test('[crontab-lock-fence] a reconciliation cannot commit between a cutover SNAPSHOT and its RESTORE', async () => {
   const run = await reconcileInsideTheCutoverWindow('fence_cron')
 
   assert.equal(run.fenceCode, 0, `the shipped fence must complete:\n${run.fenceErr}`)
@@ -3842,10 +3842,10 @@ test('[o3d-batch-ret] a reconciliation cannot commit between a cutover SNAPSHOT 
     'the refused save left no block; the crontab and the settings agree because the save FAILED')
 })
 
-test('[o3d-batch-ret] MUTATION: without the lock, the same window loses the reconciliation silently', async () => {
+test('[crontab-lock-fence] MUTATION: without the lock, the same window loses the reconciliation silently', async () => {
   // THE ROUTE, RUN. `fence_cron_locked` is the shipped body with the acquisition removed — exactly
   // the shape every one of round 25's fourteen exceptions had, and exactly what deploy.sh and
-  // update.sh did until o3d-p9dq. If this test ever starts reporting the same outcome as the one
+  // update.sh did until the library took it over. If this test ever starts reporting the same outcome as the one
   // above, the lock has stopped excluding anything and the test above has gone vacuous.
   const run = await reconcileInsideTheCutoverWindow('fence_cron_locked')
 
@@ -3919,7 +3919,7 @@ function listenerProofProgram(): string {
     'APP_PORT="${FAKE_PORT}"',
     `DATA_DIR='${PROOF_STATE}'`,
     `CRONTAB_LOCK_FILE='${join(CUTOVER_ROOT, 'locks', '.crontab-reconcile.lock')}'`,
-    // The listener proof's refusal message names it (o3d-txoe: the lock no longer lives under the
+    // The listener proof's refusal message names it (the relocation: the lock no longer lives under the
     // StateDirectory, and the message says which build resolves it where).
     `CUTOVER_ROOT_DIR='${CUTOVER_ROOT}'`,
     shellFunctionFrom(INSTALL_SH, 'process_is_in_cgroup', 'scripts/install.sh'),
@@ -3945,7 +3945,7 @@ function cgroupOf(pid: number): string {
   return line.split(':').slice(2).join(':')
 }
 
-test('[o3d-batch-ret] a listener serving the new build that is NOT the unit\'s process is refused', async () => {
+test('[crontab-lock-fence] a listener serving the new build that is NOT the unit\'s process is refused', async () => {
   const ownCgroup = cgroupOf(process.pid)
   const initCgroup = cgroupOf(1)
   assert.notEqual(ownCgroup, initCgroup,
@@ -4033,7 +4033,7 @@ test('[o3d-batch-ret] a listener serving the new build that is NOT the unit\'s p
   }
 })
 
-test('[o3d-batch-ret] an UNREADABLE /proc/<pid>/environ is proof not established, not proof', async () => {
+test('[crontab-lock-fence] an UNREADABLE /proc/<pid>/environ is proof not established, not proof', async () => {
   // The clause that closes the loop is a read of another process's environment, so what happens
   // when it cannot be read has to be an answer rather than an omission. Constructed for real: pid 1
   // is root's, its /proc/<pid>/cgroup is world-readable and its /proc/<pid>/environ is not — so the
@@ -4061,7 +4061,7 @@ test('[o3d-batch-ret] an UNREADABLE /proc/<pid>/environ is proof not established
 // program that would have worked anyway.
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] --dry-run needs no lock file and writes no crontab', async () => {
+test('[crontab-lock-fence] --dry-run needs no lock file and writes no crontab', async () => {
   const dryDir = join(HARNESS, 'dry-run')
   const dryBin = join(dryDir, 'bin')
   const dryLog = join(dryDir, 'calls.log')
@@ -4117,7 +4117,7 @@ exit 0
   assert.equal(strict.code, 9, `with the bypass down the same program must refuse:\n${strict.stdout}`)
   assert.match(strict.stderr, /before prepare_crontab_lock pinned the crontab reconciliation lock/,
     'and say that the entrypoint never prepared one, which is an ordering bug and not an operator '
-    + 'error: since o3d-txoe the acquisition is taken on the descriptor the preparation pinned, so '
+    + 'error: since the relocation the acquisition is taken on the descriptor the preparation pinned, so '
     + '"no descriptor" is the only state that can mean "no preparation happened"')
 })
 
@@ -4148,7 +4148,7 @@ exit 0
  * line breaks the mutation rather than letting it drift into testing nothing.
  */
 const blindRestoreMutation = (src: string): string => {
-  // THE WHOLE PLAN, INCLUDING ITS THREE-WAY DISPATCH (o3d-p9dq, Codex r31 CRITICAL). This used to
+  // THE WHOLE PLAN, INCLUDING ITS THREE-WAY DISPATCH. This used to
   // be a single line; the planner now answers "could not compute" separately from "the world
   // moved", so the mutation lifts all three lines. Anchored on the exact shipped text, so a change
   // to the dispatch breaks this mutation rather than letting it drift into testing nothing.
@@ -4178,7 +4178,7 @@ async function saveInsideTheUnfenceWindow(mutate?: (src: string) => string) {
   return { saved, installedInWindow, restore, final: crontabText() }
 }
 
-test('[o3d-batch-ret] a schedule saved after the service is reachable SURVIVES the unfence', async () => {
+test('[crontab-lock-fence] a schedule saved after the service is reachable SURVIVES the unfence', async () => {
   const run = await saveInsideTheUnfenceWindow()
 
   // Not vacuous: the save really did commit and its block really did reach the crontab while the
@@ -4207,7 +4207,7 @@ test('[o3d-batch-ret] a schedule saved after the service is reachable SURVIVES t
     'no fence mark may survive the unfence')
 })
 
-test('[o3d-batch-ret] MUTATION: a blind restore of the snapshot discards that save silently', async () => {
+test('[crontab-lock-fence] MUTATION: a blind restore of the snapshot discards that save silently', async () => {
   // THE ROUTE, RUN. One line of the shipped body reverted to "install the backup", which is what
   // it did before this round and what deploy.sh and update.sh did at the same site. If this test
   // ever reports the same outcome as the one above, the plan has stopped deciding anything.
@@ -4282,7 +4282,7 @@ async function resumeAgainst(live: string, mutate?: (src: string) => string) {
   return { run, final: crontabText() }
 }
 
-test('[o3d-batch-ret] a transition recovery REFUSES a backup whose world has moved', async () => {
+test('[crontab-lock-fence] a transition recovery REFUSES a backup whose world has moved', async () => {
   const projection = await fenceProjectionOf(CUTOVER_ORIGINAL.replace(/\n$/, ''))
 
   // CONTROL FIRST, so the refusal below is a decision and not a function that refuses everything.
@@ -4318,7 +4318,7 @@ test('[o3d-batch-ret] a transition recovery REFUSES a backup whose world has mov
   }
 })
 
-test('[o3d-batch-ret] MUTATION: without that comparison the recovery restores over the later write', async () => {
+test('[crontab-lock-fence] MUTATION: without that comparison the recovery restores over the later write', async () => {
   // THE ROUTE, RUN. The comparison short-circuited to false — the shipped body before this round,
   // which installed the backup wholesale whatever the crontab had become.
   const projection = await fenceProjectionOf(CUTOVER_ORIGINAL.replace(/\n$/, ''))
@@ -4382,7 +4382,7 @@ fi`
   ].join('\n')
 }
 
-test('[o3d-batch-ret] a drain that could not be PROVED refuses, in every way of not knowing', async () => {
+test('[crontab-lock-fence] a drain that could not be PROVED refuses, in every way of not knowing', async () => {
   // CONTROL FIRST. A census that ran and found the port free must say so, or every refusal below
   // is a function that refuses everything.
   writeSs(`echo '${SS_HEADER}'\nprintf 'LISTEN 0 511 0.0.0.0:5544 0.0.0.0:*\\n'`)
@@ -4416,7 +4416,7 @@ test('[o3d-batch-ret] a drain that could not be PROVED refuses, in every way of 
   assert.match(unresolved.stdout, /REFUSED=the application port could not be resolved/)
 })
 
-test('[o3d-batch-ret] MUTATION: the pipeline this replaced calls all three of those DRAINED', async () => {
+test('[crontab-lock-fence] MUTATION: the pipeline this replaced calls all three of those DRAINED', async () => {
   // THE ROUTE, RUN. Same three conditions, same doubled `ss`, through the shape the shipped proof
   // replaced. Each one reports the port drained — which is what then fenced the crontab and
   // migrated.
@@ -4488,7 +4488,7 @@ function drainProofFaultsIn(name: string, src: string): string[] {
   return faults
 }
 
-test('[o3d-batch-ret] install, deploy and update all PROVE the drain before fencing', () => {
+test('[crontab-lock-fence] install, deploy and update all PROVE the drain before fencing', () => {
   const faults = SHELL_ENTRYPOINTS.flatMap(([name, src]) => drainProofFaultsIn(name, src))
   assert.deepEqual(faults, [],
     'every entrypoint must prove the drain fatally, before its fence: ' + JSON.stringify(faults))
@@ -4510,7 +4510,7 @@ test('[o3d-batch-ret] install, deploy and update all PROVE the drain before fenc
   }
 })
 
-test('[o3d-batch-ret] MUTATION: the sweep rejects each way of putting the fail-open back', () => {
+test('[crontab-lock-fence] MUTATION: the sweep rejects each way of putting the fail-open back', () => {
   const base = UPDATE_SH
   const call = base.split('\n').find((l) => /^\s*require_port_drained\b/.test(l))
   assert.ok(call, 'scripts/update.sh must call require_port_drained')
@@ -4601,7 +4601,7 @@ if [ "$1" = "-l" ]; then
   esac
 fi
 src="$1"
-# A REJECTED WRITE, in the shape a real client rejects one (o3d-p9dq, Codex r30 CRITICAL): the
+# A REJECTED WRITE, in the shape a real client rejects one: the
 # input is CONSUMED, the diagnostic goes to stderr, NOTHING is installed, and the status is
 # non-zero. Taken off Debian's Vixie crontab client by feeding it a malformed schedule.
 case "\${FAKE_CRONTAB_WRITE:-ok}" in
@@ -4696,7 +4696,7 @@ function failOpenReadMutation(user: string) {
   }
 }
 
-test('[o3d-batch-ret] a crontab read that did not RESOLVE is refused, and a crontab that is genuinely ABSENT is not', async () => {
+test('[crontab-lock-fence] a crontab read that did not RESOLVE is refused, and a crontab that is genuinely ABSENT is not', async () => {
   const probe = async (mode: string, lib = CRONTAB_LOCK_LIB) => sh([
     'set -uo pipefail',
     `PATH='${FAULT_BIN}':"$PATH"`,
@@ -4746,7 +4746,7 @@ test('[o3d-batch-ret] a crontab read that did not RESOLVE is refused, and a cron
     `output plus the absence message is not an absence:\n${partial.stdout}${partial.stderr}`)
 })
 
-test('[o3d-batch-ret] MUTATION: with the failure suppressed, every one of those refusals becomes "there is no crontab"', async () => {
+test('[crontab-lock-fence] MUTATION: with the failure suppressed, every one of those refusals becomes "there is no crontab"', async () => {
   // THE ROUTE, RUN. The resolution rule replaced by "any non-zero exit means there is no crontab",
   // which is precisely what `2>/dev/null || true` amounted to at all thirteen call sites.
   const lib = libraryWith([[
@@ -4788,7 +4788,7 @@ test('[o3d-batch-ret] MUTATION: with the failure suppressed, every one of those 
 })
 
 for (const [where, src, user] of FAULT_ENTRYPOINTS) {
-  test(`[o3d-batch-ret] ${where}: the cron fence ABORTS on an unresolved read, before the database fence and the migration`, async () => {
+  test(`[crontab-lock-fence] ${where}: the cron fence ABORTS on an unresolved read, before the database fence and the migration`, async () => {
     // The static half: this is a fence whose whole job is to be finished before those two steps.
     const lines = src.split('\n')
     const at = (re: RegExp, from = 0): number => {
@@ -4842,7 +4842,7 @@ for (const [where, src, user] of FAULT_ENTRYPOINTS) {
     assert.equal(existsSync(FAULT_BACKUP), false, 'and no backup was taken of nothing')
   })
 
-  test(`[o3d-batch-ret] MUTATION: ${where}'s fence with the read suppressed calls that "no crontab" and migrates over it`, async () => {
+  test(`[crontab-lock-fence] MUTATION: ${where}'s fence with the read suppressed calls that "no crontab" and migrates over it`, async () => {
     // THE ROUTE, RUN. The read put back the way it stood before this round, at the shipped site.
     const functions = ['fsync_path', 'publish_cron_backup', 'fence_cron_locked', 'fence_cron']
     const body = 'fence_cron\necho "REACHED-THE-DATABASE-FENCE"'
@@ -4860,7 +4860,7 @@ for (const [where, src, user] of FAULT_ENTRYPOINTS) {
   })
 }
 
-test('[o3d-batch-ret] an unreadable crontab at the UNFENCE refuses, rather than restoring the snapshot over it', async () => {
+test('[crontab-lock-fence] an unreadable crontab at the UNFENCE refuses, rather than restoring the snapshot over it', async () => {
   const functions = ['fsync_path', 'publish_cron_backup', 'fence_cron_locked', 'fence_cron',
     'unfence_cron_locked', 'unfence_cron']
   const where = 'scripts/install.sh'
@@ -4902,7 +4902,7 @@ test('[o3d-batch-ret] an unreadable crontab at the UNFENCE refuses, rather than 
     'and the backup stays on disk, because the operator is told to settle it by hand')
 })
 
-test('[o3d-batch-ret] MUTATION: the pre-round body reads that failure as an empty crontab and restores the stale snapshot', async () => {
+test('[crontab-lock-fence] MUTATION: the pre-round body reads that failure as an empty crontab and restores the stale snapshot', async () => {
   // THE ROUTE, RUN, IN BOTH ITS PARTS — because the fix has two halves and each alone is enough to
   // refuse. Part one is the suppressed read at the unfence site. Part two is round 27's lost-lines
   // branch, which sent a live crontab holding nothing the projection does not straight to the
@@ -4950,7 +4950,7 @@ test('[o3d-batch-ret] MUTATION: the pre-round body reads that failure as an empt
     'and the pre-cutover snapshot is installed on the strength of a reading nobody has')
 })
 
-test('[o3d-batch-ret] a line DELETED while the fence was up is a write, and the unfence does not put it back', async () => {
+test('[crontab-lock-fence] a line DELETED while the fence was up is a write, and the unfence does not put it back', async () => {
   // Codex r28 HIGH #1, second half. Round 27 read "the live crontab holds nothing the backup does
   // not" as "nothing wrote", and restored. One of the things that produces that reading is an
   // operator who ran `crontab -e` to stop a job — and was given no error, and found it scheduled
@@ -4988,7 +4988,7 @@ test('[o3d-batch-ret] a line DELETED while the fence was up is a write, and the 
     'and the refusal must NAME the line, because settling this is a human job')
 })
 
-test('[o3d-batch-ret] MUTATION: round 27\'s lost-lines branch schedules the deleted job again', async () => {
+test('[crontab-lock-fence] MUTATION: round 27\'s lost-lines branch schedules the deleted job again', async () => {
   // THE ROUTE, RUN. The branch as it shipped last round: live gained nothing over the projection,
   // therefore nothing wrote, therefore install the snapshot.
   const lib = libraryWith([[
@@ -5019,7 +5019,7 @@ test('[o3d-batch-ret] MUTATION: round 27\'s lost-lines branch schedules the dele
     'THE RESURRECTION: the entry the operator deleted is in the text about to be installed')
 })
 
-test('[o3d-batch-ret] the preservation check counts OCCURRENCES and respects ORDER, because cron does', async () => {
+test('[crontab-lock-fence] the preservation check counts OCCURRENCES and respects ORDER, because cron does', async () => {
   // Codex r28 MEDIUM. Two identical entries run the job TWICE, and `PATH=`/`CRON_TZ=` apply to the
   // entries BELOW them — so "every line still exists somewhere" is not the same crontab.
   const missing = async (backup: string, candidate: string, lib = CRONTAB_LOCK_LIB) => sh([
@@ -5070,7 +5070,7 @@ test('[o3d-batch-ret] the preservation check counts OCCURRENCES and respects ORD
     `the merge must refuse rather than halve the schedule and delete the backup:\n${planned.stdout}${planned.stderr}`)
 })
 
-test('[o3d-batch-ret] MUTATION: the set-based comparison passes both of those', async () => {
+test('[crontab-lock-fence] MUTATION: the set-based comparison passes both of those', async () => {
   // THE ROUTE, RUN. `have[$0]` — the body as it stood before this round, appended so it overrides
   // the shipped definition and everything else runs unchanged.
   const src = `${CRONTAB_LOCK_LIB_SRC}
@@ -5123,7 +5123,7 @@ function suppressedCrontabReadsIn(name: string, src: string): string[] {
   return faults
 }
 
-test('[o3d-batch-ret] no entrypoint reads the crontab without going through the one reader', () => {
+test('[crontab-lock-fence] no entrypoint reads the crontab without going through the one reader', () => {
   const faults: string[] = []
   let reads = 0
   for (const [name, src] of SHELL_ENTRYPOINTS) {
@@ -5197,7 +5197,7 @@ async function withReadMode<T>(mode: string | null, fn: () => Promise<T>): Promi
   }
 }
 
-test('[o3d-batch-ret] a reconciliation whose crontab READ fails writes nothing, and says so', async () => {
+test('[crontab-lock-fence] a reconciliation whose crontab READ fails writes nothing, and says so', async () => {
   // A crontab that already holds an operator entry the app does not manage. This is the whole
   // stake: it exists nowhere but here.
   writeFileSync(CRONTAB_FILE, `${APP_OPERATOR_LINE}\n`)
@@ -5236,7 +5236,7 @@ test('[o3d-batch-ret] a reconciliation whose crontab READ fails writes nothing, 
   assert.equal(crontabText(), preserved, `and still writes nothing:\n${crontabText()}`)
 })
 
-test('[o3d-batch-ret] a crontab that is genuinely ABSENT still reconciles — the refusal is a decision', async () => {
+test('[crontab-lock-fence] a crontab that is genuinely ABSENT still reconciles — the refusal is a decision', async () => {
   // The other direction, and it is not decoration: a reader that treated every non-zero exit as a
   // failure would stop the scheduler working on every fresh box, which have no crontab at all.
   rmSync(CRONTAB_FILE, { force: true })
@@ -5253,7 +5253,7 @@ test('[o3d-batch-ret] a crontab that is genuinely ABSENT still reconciles — th
     'exactly one write, into a crontab that provably had nothing in it')
 })
 
-test('[o3d-batch-ret] MUTATION: the pre-fix reader turns that failure into an empty crontab, and the splice deletes the operator line', async () => {
+test('[crontab-lock-fence] MUTATION: the pre-fix reader turns that failure into an empty crontab, and the splice deletes the operator line', async () => {
   // THE ROUTE, RUN. `readOwnCrontab`'s body as it shipped last round — `resolve(err ? '' : stdout)`
   // — against the SAME shim in the SAME failing state, feeding the SHIPPED splice. Nothing is
   // described: the text that would have been handed to `crontab -` is built here and inspected.
@@ -5296,7 +5296,7 @@ test('[o3d-batch-ret] MUTATION: the pre-fix reader turns that failure into an em
     `and an absent crontab resolves as an empty one:\n${JSON.stringify(absent)}`)
 })
 
-test('[o3d-batch-ret] no application code path reads the crontab without discriminating the failure', async () => {
+test('[crontab-lock-fence] no application code path reads the crontab without discriminating the failure', async () => {
   // The repository walk, so the next reader added is not a fourth instance of this. `execFile` /
   // `spawn` in the app are allowed; resolving one's ERROR to an empty or default value is not.
   const reconcileSrc = readFileSync(join(REPO_ROOT, 'lib/crontab-reconcile.ts'), 'utf8')
@@ -5347,7 +5347,7 @@ test('[o3d-batch-ret] no application code path reads the crontab without discrim
 // would never be reached at all.
 const NO_CRONTAB_BIN = join(FAULT_DIR, 'bin-without-crontab')
 mkdirSync(NO_CRONTAB_BIN, { recursive: true })
-// o3d-txoe added `mkdir`, `stat` and `chmod`: the crontab lock is now PREPARED beneath the
+// The relocation added `mkdir`, `stat` and `chmod`: the crontab lock is now PREPARED beneath the
 // root-owned cutover namespace, and the walk that creates and proves it needs them. Without them
 // every probe below refuses at the preparation and never reaches the branch it is about.
 for (const tool of ['pgrep', 'ls', 'id', 'mktemp', 'cat', 'rm', 'sed', 'tr', 'awk', 'grep', 'flock',
@@ -5370,7 +5370,7 @@ function withoutCrontabOnPath(program: string): string {
 }
 
 for (const [where, src] of FAULT_ENTRYPOINTS.map(([w, s]) => [w, s] as [string, string])) {
-  test(`[o3d-batch-ret] ${where}: an unavailable \`crontab\` ABORTS the cutover fence`, async () => {
+  test(`[crontab-lock-fence] ${where}: an unavailable \`crontab\` ABORTS the cutover fence`, async () => {
     // PRECONDITION. `crontab` really is unreachable on the PATH this runs with — otherwise the
     // abort below would be about something else entirely.
     const gone = await sh(`PATH='${NO_CRONTAB_BIN}' command -v crontab`)
@@ -5407,7 +5407,7 @@ for (const [where, src] of FAULT_ENTRYPOINTS.map(([w, s]) => [w, s] as [string, 
 const ROOT_GATE = '  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then'
 const asRootLib = () => libraryWith([[ROOT_GATE, '  if false; then']])
 
-test('[o3d-batch-ret] MUTATION: the old guard reports "no cron writers to fence" over a live spool entry', async () => {
+test('[crontab-lock-fence] MUTATION: the old guard reports "no cron writers to fence" over a live spool entry', async () => {
   // THE ROUTE, RUN. The exact line every entrypoint opened its fence with, put back.
   const spool = mkdtempSync(join(FAULT_DIR, 'spool-'))
   writeFileSync(join(spool, 'appuser'), '*/5 * * * * /usr/bin/still-scheduled\n')
@@ -5431,7 +5431,7 @@ test('[o3d-batch-ret] MUTATION: the old guard reports "no cron writers to fence"
     `naming the spooled schedule the missing client cannot reach:\n${shipped.stdout}`)
 })
 
-test('[o3d-batch-ret] the no-binary proof is not vacuous: each thing it checks can independently withhold it', async () => {
+test('[crontab-lock-fence] the no-binary proof is not vacuous: each thing it checks can independently withhold it', async () => {
   const emptySpool = mkdtempSync(join(FAULT_DIR, 'spool-empty-'))
   const NO_DAEMON = 'CRON_DAEMON_NAMES=(no-such-daemon-xyz)'
   const probe = (body: string, lib: string) => sh(faultProgram('scripts/deploy.sh', DEPLOY_SH,
@@ -5454,7 +5454,7 @@ test('[o3d-batch-ret] the no-binary proof is not vacuous: each thing it checks c
   // found by the real `pgrep` — the check is exercised, not simulated.
   const daemon = spawn('sleep', ['30'], { stdio: 'ignore' })
   try {
-    // o3d-ondn: WAIT FOR THE CONDITION, not for 200ms. The condition is "pgrep can see this pid",
+    // WAIT FOR THE CONDITION, not for 200ms. The condition is "pgrep can see this pid",
     // which is the very thing the shipped library is about to ask, so it is asked here directly
     // rather than approximated by a sleep that a loaded runner can outlast. The bound is a failure
     // bound: falling out of it leaves the assertion below to fail loudly, exactly as it did before.
@@ -5492,7 +5492,7 @@ test('[o3d-batch-ret] the no-binary proof is not vacuous: each thing it checks c
     `a spool root that is not there must not be read as a failure:\n${absentRoot.stdout}${absentRoot.stderr}`)
 })
 
-test('[o3d-batch-ret] no cutover fence, adoption or restore path still skips on a missing `crontab`', async () => {
+test('[crontab-lock-fence] no cutover fence, adoption or restore path still skips on a missing `crontab`', async () => {
   // The repository walk, so the fourth instance is not written next week. The bare guard is allowed
   // in exactly one place — inside require_crontab_command, which is what asks the question properly.
   for (const [where, src] of FAULT_ENTRYPOINTS.map(([w, s]) => [w, s] as [string, string])) {
@@ -5558,7 +5558,7 @@ function missingFrom(backup: string, candidate: string, lib = CRONTAB_LOCK_LIB) 
   ].join('\n'))
 }
 
-test('[o3d-batch-ret] an operator line below an UNCLOSED managed block is still visible to the loss check', async () => {
+test('[crontab-lock-fence] an operator line below an UNCLOSED managed block is still visible to the loss check', async () => {
   // A candidate that replaced the managed block properly and, in doing so, lost the operator entry
   // that was sitting inside the region the old parser called managed.
   const candidate = ['# --- OTI CRON START ---', GENERATED_JOB, '# --- OTI CRON END ---'].join('\n')
@@ -5596,7 +5596,7 @@ test('[o3d-batch-ret] an operator line below an UNCLOSED managed block is still 
     `and NAME the line, because settling this is a human job:\n${planned.stdout}`)
 })
 
-test('[o3d-batch-ret] the unclosed-block rule is BOUNDED, not inverted: our own remnants are still managed', async () => {
+test('[crontab-lock-fence] the unclosed-block rule is BOUNDED, not inverted: our own remnants are still managed', async () => {
   // The opposite error would be just as bad: treat nothing after an unclosed START as managed, and
   // every ordinary reconciliation — which legitimately replaces the generated job line — starts
   // refusing, leaving operators to settle a divergence that is not one.
@@ -5609,7 +5609,7 @@ test('[o3d-batch-ret] the unclosed-block rule is BOUNDED, not inverted: our own 
     `a rescheduled managed job is not a lost operator line:\n${run.stdout}${run.stderr}`)
 })
 
-test('[o3d-batch-ret] the shell loss check and the application stripper agree on an unclosed block', async () => {
+test('[crontab-lock-fence] the shell loss check and the application stripper agree on an unclosed block', async () => {
   // The two directions of one rule. Whatever `stripOtiBlocks` PRESERVES is what the loss check must
   // be prepared to report as lost; a line the app throws away must not be demanded back.
   const { stripOtiBlocks } = await crontabSync()
@@ -5627,7 +5627,7 @@ test('[o3d-batch-ret] the shell loss check and the application stripper agree on
     + `shell: ${JSON.stringify(reported)}\napp:   ${JSON.stringify(preserved)}`)
 })
 
-test('[o3d-batch-ret] MUTATION: the pre-fix parser merges the operator line away and calls it lossless', async () => {
+test('[crontab-lock-fence] MUTATION: the pre-fix parser merges the operator line away and calls it lossless', async () => {
   // THE ROUTE, RUN. The body as it shipped last round: one streaming pass in which `b_block` is set
   // at a START and cleared only at an END, so an unclosed marker excludes the rest of the file.
   const lib = join(FAULT_DIR, `crontab-lock-preround-${Date.now()}.sh`)
@@ -5687,7 +5687,7 @@ crontab_unmanaged_lines_missing_from() {
     'THE LOSS: the text about to be installed no longer holds the operator entry, and the backup is then deleted')
 })
 
-test('[o3d-batch-ret] the shell and TypeScript managed-job signatures are the same bytes', async () => {
+test('[crontab-lock-fence] the shell and TypeScript managed-job signatures are the same bytes', async () => {
   // The shared awk rule assembles the signature out of pieces so the dollars never look like shell
   // expansions to the entrypoint scan in tests/scripts/deploy-order.test.ts. That assembly is the
   // kind of thing that drifts silently — a stray space would make `isRemnant` match nothing, and
@@ -5796,7 +5796,7 @@ const REJECT_WRITE = 'export FAKE_CRONTAB_READ=ok\nexport FAKE_CRONTAB_WRITE=rej
 const STUB_FSYNC = 'fsync_path(){ return 0; }'
 
 for (const [where, src, user] of FAULT_ENTRYPOINTS) {
-  test(`[o3d-batch-ret] ${where}: a REJECTED fence write aborts before the database fence and the migration`, async () => {
+  test(`[crontab-lock-fence] ${where}: a REJECTED fence write aborts before the database fence and the migration`, async () => {
     writeFileSync(FAULT_CRONTAB, FAULT_ORIGINAL)
     rmSync(FAULT_BACKUP, { force: true })
 
@@ -5843,7 +5843,7 @@ for (const [where, src, user] of FAULT_ENTRYPOINTS) {
   })
 }
 
-test('[o3d-batch-ret] MUTATION: the unchecked write records the crontab as fenced and the migration runs', async () => {
+test('[crontab-lock-fence] MUTATION: the unchecked write records the crontab as fenced and the migration runs', async () => {
   writeFileSync(FAULT_CRONTAB, FAULT_ORIGINAL)
   rmSync(FAULT_BACKUP, { force: true })
 
@@ -5876,7 +5876,7 @@ test('[o3d-batch-ret] MUTATION: the unchecked write records the crontab as fence
     `and it must abort at the rejected write when the wrapper is not in the way:\n${direct.stdout}`)
 })
 
-test('[o3d-batch-ret] the write-failure status is its own answer, distinct from a lock conflict and a divergence', async () => {
+test('[crontab-lock-fence] the write-failure status is its own answer, distinct from a lock conflict and a divergence', async () => {
   const run = await sh(`source '${CRONTAB_LOCK_LIB}'\n`
     + 'echo "CONFLICT=$CRONTAB_LOCK_CONFLICT DIVERGED=$CRONTAB_UNFENCE_DIVERGED WRITE=$CRONTAB_WRITE_FAILED"')
   assert.match(run.stdout, /CONFLICT=75 DIVERGED=76 WRITE=77/,
@@ -5885,7 +5885,7 @@ test('[o3d-batch-ret] the write-failure status is its own answer, distinct from 
 })
 
 for (const [where, src, user] of FAULT_ENTRYPOINTS) {
-  test(`[o3d-batch-ret] ${where}: a REJECTED unfence write keeps the backup and keeps the fence`, async () => {
+  test(`[crontab-lock-fence] ${where}: a REJECTED unfence write keeps the backup and keeps the fence`, async () => {
     const fenced = await fenceProjectionOf(FAULT_ORIGINAL.replace(/\n$/, ''))
     writeFileSync(FAULT_CRONTAB, fenced)
     writeFileSync(FAULT_BACKUP, FAULT_ORIGINAL)
@@ -5920,7 +5920,7 @@ for (const [where, src, user] of FAULT_ENTRYPOINTS) {
   })
 }
 
-test('[o3d-batch-ret] MUTATION: the unchecked unfence deletes the backup and reports the crontab restored', async () => {
+test('[crontab-lock-fence] MUTATION: the unchecked unfence deletes the backup and reports the crontab restored', async () => {
   const fenced = await fenceProjectionOf(FAULT_ORIGINAL.replace(/\n$/, ''))
   writeFileSync(FAULT_CRONTAB, fenced)
   writeFileSync(FAULT_BACKUP, FAULT_ORIGINAL)
@@ -5996,7 +5996,7 @@ const ALL_LOCKED_BODIES = [
   ['scripts/lib/crontab-lock.sh', CRONTAB_LOCK_LIB_SRC],
 ].flatMap(([file, src]) => lockedBodiesIn(file as string, src as string))
 
-test('[o3d-batch-ret] the roster of bodies the lock wrapper disarms errexit for is FIXED', () => {
+test('[crontab-lock-fence] the roster of bodies the lock wrapper disarms errexit for is FIXED', () => {
   // The wrapper's shape, asserted rather than assumed: if this stops matching, the suspension may
   // be gone and the enumeration below may no longer be the thing keeping these bodies safe.
   // Re-derive it before deleting anything here.
@@ -6028,7 +6028,7 @@ test('[o3d-batch-ret] the roster of bodies the lock wrapper disarms errexit for 
    + 'backup deleted before the write it depends on is confirmed.')
 })
 
-test('[o3d-batch-ret] no `*_locked` body writes the crontab except through the one checked helper', () => {
+test('[crontab-lock-fence] no `*_locked` body writes the crontab except through the one checked helper', () => {
   const bare = ALL_LOCKED_BODIES.flatMap((b) =>
     bareCrontabWrites(b).map(([n, l]) => `${b.file}:${n} (${b.name}): ${l.trim()}`))
   assert.deepEqual(bare, [],
@@ -6045,7 +6045,7 @@ test('[o3d-batch-ret] no `*_locked` body writes the crontab except through the o
   assert.equal(ALL_LOCKED_BODIES.length, 17)
   const writes = ALL_LOCKED_BODIES.flatMap((b) => b.lines.filter(
     (l) => !isComment(l) && /\bwrite_crontab_for\b/.test(l)))
-  // 14: the in-place rewrite of legacy cron job lines (o3d-kb3dq) is a write too; it lives once in the shared library
+  // 14: the in-place rewrite of legacy cron job lines is a write too; it lives once in the shared library
   // (rewrite_legacy_cron_block_locked, run under the lock by the installer's bootstrap, update.sh and deploy.sh)
   assert.equal(writes.length, 14,
     'every crontab write in the three entrypoints must be one of these; a count that drifted '
@@ -6086,7 +6086,7 @@ test('[o3d-batch-ret] no `*_locked` body writes the crontab except through the o
 //      returns success over a host it never examined
 // ---------------------------------------------------------------------------
 
-test('[o3d-batch-ret] the `pgrep` status semantics the census classifies on are the ones this host has', async () => {
+test('[crontab-lock-fence] the `pgrep` status semantics the census classifies on are the ones this host has', async () => {
   const measured = await sh([
     'sleep 30 &',
     'subject=$!',
@@ -6124,7 +6124,7 @@ function noCrontabBinWithBrokenPgrep(status: number): string {
 }
 
 for (const status of [2, 3, 126]) {
-  test(`[o3d-batch-ret] a \`pgrep\` exiting ${status} leaves the absence UNRESOLVED, not proved`, async () => {
+  test(`[crontab-lock-fence] a \`pgrep\` exiting ${status} leaves the absence UNRESOLVED, not proved`, async () => {
     const emptySpool = mkdtempSync(join(FAULT_DIR, `spool-pgrep-${status}-`))
     const brokenBin = noCrontabBinWithBrokenPgrep(status)
     const onBrokenPath = (program: string): string => {
@@ -6159,7 +6159,7 @@ for (const status of [2, 3, 126]) {
   })
 }
 
-test('[o3d-batch-ret] MUTATION: the one-bit census reads a broken `pgrep` as an empty host, and the fence walks on', async () => {
+test('[crontab-lock-fence] MUTATION: the one-bit census reads a broken `pgrep` as an empty host, and the fence walks on', async () => {
   const emptySpool = mkdtempSync(join(FAULT_DIR, 'spool-pgrep-mutation-'))
   const brokenBin = noCrontabBinWithBrokenPgrep(2)
   const onBrokenPath = (program: string): string =>
@@ -6275,7 +6275,7 @@ const preFixPlannerLib = () => libraryWith([
 ])
 
 for (const [where, src] of FAULT_ENTRYPOINTS) {
-  test(`[o3d-batch-ret] ${where}: a FAILED projection refuses, leaves the crontab as it is, and keeps the backup`, async () => {
+  test(`[crontab-lock-fence] ${where}: a FAILED projection refuses, leaves the crontab as it is, and keeps the backup`, async () => {
     const fenced = await fenceProjectionOf(FAULT_ORIGINAL.replace(/\n$/, ''))
     writeFileSync(FAULT_CRONTAB, fenced)
     writeFileSync(FAULT_BACKUP, FAULT_ORIGINAL)
@@ -6318,7 +6318,7 @@ for (const [where, src] of FAULT_ENTRYPOINTS) {
   })
 }
 
-test('[o3d-batch-ret] MUTATION: the unchecked planner installs an EMPTY crontab and deletes the backup', async () => {
+test('[crontab-lock-fence] MUTATION: the unchecked planner installs an EMPTY crontab and deletes the backup', async () => {
   const fenced = await fenceProjectionOf(FAULT_ORIGINAL.replace(/\n$/, ''))
   writeFileSync(FAULT_CRONTAB, fenced)
   writeFileSync(FAULT_BACKUP, FAULT_ORIGINAL)
@@ -6394,7 +6394,7 @@ async function planOf(backup: string, live: string, opts: { inject?: string; lib
   return run
 }
 
-test('[o3d-batch-ret] a GENUINELY EMPTY crontab still plans correctly — the fix trades no failure for the other', async () => {
+test('[crontab-lock-fence] a GENUINELY EMPTY crontab still plans correctly — the fix trades no failure for the other', async () => {
   // THE OTHER DIRECTION, and the reason a bare exit-status check would not have been enough. An
   // empty answer is LEGITIMATE here: a box may have no crontab at all, and the round-trip through
   // the fence must still be planned rather than refused as a suspected failure.
@@ -6421,7 +6421,7 @@ test('[o3d-batch-ret] a GENUINELY EMPTY crontab still plans correctly — the fi
   assert.match(broken.stdout, /^PLAN=refuse$/m, broken.stdout)
 })
 
-test('[o3d-batch-ret] a failed projection over an EMPTY live crontab refuses instead of resurrecting the snapshot', async () => {
+test('[crontab-lock-fence] a failed projection over an EMPTY live crontab refuses instead of resurrecting the snapshot', async () => {
   // THE WORST READING OF THE OLD CODE. With the status discarded, a failed projection compared the
   // live crontab against the empty string — so a live crontab that was ALSO empty compared EQUAL,
   // the planner said "nothing wrote", and the snapshot went back verbatim. That is the resurrection
@@ -6445,7 +6445,7 @@ test('[o3d-batch-ret] a failed projection over an EMPTY live crontab refuses ins
     'THE RESURRECTION: the entry the operator deleted is in the text about to be installed')
 })
 
-test('[o3d-batch-ret] the subsequence check proves it FINISHED, so "nothing missing" is not the same as "never ran"', async () => {
+test('[crontab-lock-fence] the subsequence check proves it FINISHED, so "nothing missing" is not the same as "never ran"', async () => {
   const backup = '*/5 * * * * /usr/bin/operator-job'
   const live = '#DEPLOY-FENCE# */5 * * * * /usr/bin/operator-job\n#DEPLOY-FENCE# 7 * * * * /usr/bin/added'
 
@@ -6486,7 +6486,7 @@ test('[o3d-batch-ret] the subsequence check proves it FINISHED, so "nothing miss
     'THE FINDING: and the merge is planned on it')
 })
 
-test('[o3d-batch-ret] the drain proof refuses an UNCOUNTABLE census, because bash reads an empty count as nought', async () => {
+test('[crontab-lock-fence] the drain proof refuses an UNCOUNTABLE census, because bash reads an empty count as nought', async () => {
   const census = (mode: string, extra = '', lib = CRONTAB_LOCK_LIB) => sh([
     'set -uo pipefail',
     'die(){ echo "DIE: $*" >&2; exit 9; }',
@@ -6701,7 +6701,7 @@ function seedTruncationFixture(): void {
 }
 
 for (const [where, src] of FAULT_ENTRYPOINTS) {
-  test(`[o3d-batch-ret] ${where}: a comparison input that arrived TRUNCATED refuses, leaves the crontab as it is, and keeps the backup`, async () => {
+  test(`[crontab-lock-fence] ${where}: a comparison input that arrived TRUNCATED refuses, leaves the crontab as it is, and keeps the backup`, async () => {
     seedTruncationFixture()
 
     const run = await sh(faultProgram(where, src,
@@ -6738,7 +6738,7 @@ for (const [where, src] of FAULT_ENTRYPOINTS) {
   })
 }
 
-test('[o3d-batch-ret] a producer that TRUNCATES and reports SUCCESS is refused, because a status is not a proof the input was whole', async () => {
+test('[crontab-lock-fence] a producer that TRUNCATES and reports SUCCESS is refused, because a status is not a proof the input was whole', async () => {
   seedTruncationFixture()
 
   // CONTROL, and the reason this test is not about a function that refuses everything: with the
@@ -6801,7 +6801,7 @@ function seedMidlineFixture(): void {
   writeFileSync(FAULT_BACKUP, TRUNC_BACKUP)
 }
 
-test('[o3d-batch-ret] a producer that stops INSIDE THE LAST LINE is refused, and the record count it preserves is why the read-back compares bytes', async () => {
+test('[crontab-lock-fence] a producer that stops INSIDE THE LAST LINE is refused, and the record count it preserves is why the read-back compares bytes', async () => {
   const midline = truncatingProducer('mid-last-line-then-ok')
 
   // (0) THE PRECONDITION THE FINDING RESTS ON, MEASURED RATHER THAN ASSERTED: the fault leaves a
@@ -6874,7 +6874,7 @@ test('[o3d-batch-ret] a producer that stops INSIDE THE LAST LINE is refused, and
     'AND THE ONLY COMPLETE COPY IS GONE: the backup holding the whole job was deleted on the strength of it')
 })
 
-test('[o3d-batch-ret] MUTATION: the process-substituted comparison merges over a backup it never read, and deletes it', async () => {
+test('[crontab-lock-fence] MUTATION: the process-substituted comparison merges over a backup it never read, and deletes it', async () => {
   // THE ROUTE, RUN. Round 31's two `<(printf …)` inputs put back, under a REAL `set -euo pipefail`,
   // called the way the shipped code calls them — through `with_crontab_lock`, whose `|| rc=$?` is
   // what suspends errexit. The producer dies after one of the backup's two lines.
@@ -6926,7 +6926,7 @@ test('[o3d-batch-ret] MUTATION: the process-substituted comparison merges over a
     `THE FINDING: without the write status a producer that FAILED is compared anyway:\n${noStatus.stdout}${noStatus.stderr}`)
 })
 
-test('[o3d-batch-ret] a COMPLETE comparison still merges, and both temporary files are removed on every path', async () => {
+test('[crontab-lock-fence] a COMPLETE comparison still merges, and both temporary files are removed on every path', async () => {
   const TMP = mkdtempSync(join(HARNESS, 'cmp-tmp-'))
   const LEDGER = join(TMP, 'ledger')
 
@@ -7180,7 +7180,7 @@ const UNCHECKED_BUT_FAIL_CLOSED: Record<string, string> = {
   'scripts/update.sh:publish_fence_recovery_record» printf \'recorded_at=%s\\n\' "$(date -Iseconds)"': 'record text; publication is checked, and readers fail closed on a missing field',
 }
 
-test('[o3d-batch-ret] every command substitution in an errexit-suspended body is checked, or on the roster with a reason', () => {
+test('[crontab-lock-fence] every command substitution in an errexit-suspended body is checked, or on the roster with a reason', () => {
   const suspended = errexitSuspendedFunctions()
 
   // NOT VACUOUS, PART ONE: the walk reached the files, found the bodies, and reached the function
@@ -7237,7 +7237,7 @@ test('[o3d-batch-ret] every command substitution in an errexit-suspended body is
   }
 })
 
-test('[o3d-batch-ret] the unchecked-substitution rule can FAIL, on every shape this file actually uses', () => {
+test('[crontab-lock-fence] the unchecked-substitution rule can FAIL, on every shape this file actually uses', () => {
   // The two empty lists above mean nothing unless the rule that produced them can produce a
   // non-empty one. Run against a body written to break it, one line at a time.
   const planted: ShellBody = {
@@ -7276,7 +7276,7 @@ test('[o3d-batch-ret] the unchecked-substitution rule can FAIL, on every shape t
     `the closure (${suspended.size}) must be a subset of all ${ALL_SHELL_BODIES.length} bodies`)
 })
 // ---------------------------------------------------------------------------
-// 11 — THE THIRD PRODUCER SHAPE: PROCESS SUBSTITUTION      (o3d-p9dq, Codex r32)
+// 11 — THE THIRD PRODUCER SHAPE: PROCESS SUBSTITUTION
 //
 // Section 10 pins every COMMAND substitution in an errexit-suspended body. A command substitution
 // has a status; errexit suspension merely throws it away, so "take the status" is a real fix and
@@ -7299,7 +7299,7 @@ test('[o3d-batch-ret] the unchecked-substitution rule can FAIL, on every shape t
 //           its producer failing is not a decision made on nothing. A new one fails this test
 //           until somebody has written that reason down.
 //
-// AND THE QUESTION EACH REASON MUST ANSWER IS ABOUT A **PARTIAL** RESULT (o3d-p9dq, Codex r33
+// AND THE QUESTION EACH REASON MUST ANSWER IS ABOUT A **PARTIAL** RESULT
 // HIGH). Round 32 wrote these reasons against EMPTINESS — "a truncated list can only drop units,
 // and an empty one refuses". That is a different claim, and the gap between them cost the deploy
 // its unit census: with two units serving this tree, a producer emitting the first and dying
@@ -7317,7 +7317,7 @@ const DB_FENCE_LIB_SRC = readFileSync(join(REPO_ROOT, DB_FENCE_LIB), 'utf8')
 const ALL_SHELL_SOURCES: Array<[string, string]> = [...SHELL_FILES, [DB_FENCE_LIB, DB_FENCE_LIB_SRC]]
 
 /**
- * The physical lines rejoined into the LOGICAL ones bash actually tokenizes (o3d-p9dq, Codex r33
+ * The physical lines rejoined into the LOGICAL ones bash actually tokenizes
  * MEDIUM).
  *
  * A detector that scans PHYSICAL lines and requires `[<>](` on one of them cannot see a process
@@ -7415,7 +7415,7 @@ const PROCESS_SUBSTITUTIONS_JUSTIFIED: Record<string, string> = {
     'a preflight listing printed for the operator; run-migration-verifications.mjs rediscovers and runs the files itself, so a partial list shortens the notice and changes nothing that executes',
 }
 
-test('[o3d-batch-ret] the crontab/fence subsystem carries NO process substitution, because nobody can take a producer\'s status', () => {
+test('[crontab-lock-fence] the crontab/fence subsystem carries NO process substitution, because nobody can take a producer\'s status', () => {
   const suspended = errexitSuspendedFunctions()
 
   // NOT VACUOUS, PART ONE: the same closure section 10 uses, reaching the same functions — so a
@@ -7440,7 +7440,7 @@ test('[o3d-batch-ret] the crontab/fence subsystem carries NO process substitutio
     + 'crontab_publish_comparison_input does.')
 })
 
-test('[o3d-batch-ret] every other process substitution in the shipped shell files is on the roster with a reason', () => {
+test('[crontab-lock-fence] every other process substitution in the shipped shell files is on the roster with a reason', () => {
   const found = ALL_SHELL_SOURCES.flatMap(([file, src]) => processSubstitutionsIn(file, src.split('\n')))
 
   // NOT VACUOUS, AND NOT BY A COUNT ALONE. Round 33 converted four of the nine entries into
@@ -7467,7 +7467,7 @@ test('[o3d-batch-ret] every other process substitution in the shipped shell file
     'a roster entry that matches no line in the shipped scripts must be deleted')
 })
 
-test('[o3d-batch-ret] the process-substitution rule can FAIL, on every shape these files could use', async (t) => {
+test('[crontab-lock-fence] the process-substitution rule can FAIL, on every shape these files could use', async (t) => {
   // The two empty lists above mean nothing unless the rule that produced them can produce a
   // non-empty one. Run against lines written to break it, one at a time.
   const planted = [
@@ -7571,7 +7571,7 @@ test('[o3d-batch-ret] the process-substitution rule can FAIL, on every shape the
 })
 
 // ---------------------------------------------------------------------------
-// 12 — A PARTIAL UNIT CENSUS IS AN OLD WRITER LEFT RUNNING   (o3d-p9dq, Codex r33 HIGH)
+// 12 — A PARTIAL UNIT CENSUS IS AN OLD WRITER LEFT RUNNING
 //
 // Section 11's roster excused the deploy's two `SERVICE_UNITS` process substitutions on the
 // grounds that "a truncated list can only DROP units, and an empty one refuses the migrating
@@ -7685,7 +7685,7 @@ async function runCensus(fault: CensusFault, census: string) {
   ].join('\n'))
 }
 
-test('[o3d-batch-ret] a unit census that stopped part-way is REFUSED, rather than deploying against fewer units than the host runs', async () => {
+test('[crontab-lock-fence] a unit census that stopped part-way is REFUSED, rather than deploying against fewer units than the host runs', async () => {
   const shipped = shippedCensus()
 
   // (1) NOT VACUOUS. The mechanism finds BOTH units when its producers complete — so "one unit"
@@ -7729,7 +7729,7 @@ test('[o3d-batch-ret] a unit census that stopped part-way is REFUSED, rather tha
 })
 
 // ---------------------------------------------------------------------------
-// o3d-jjdm — A WRITE THAT EXITS 0 IS NOT A SCHEDULE THAT EXISTS.
+// A WRITE THAT EXITS 0 IS NOT A SCHEDULE THAT EXISTS.
 //
 // `writeCrontab` resolved `{ success: true }` on `code === 0` and nothing read the crontab back, so
 // the whole route's evidence that the scheduler was up to date was the exit status of a command.
@@ -7771,7 +7771,7 @@ async function withWriteMode<T>(mode: string | null, fn: () => Promise<T>): Prom
   }
 }
 
-test('[o3d-jjdm] a `crontab -` that exits 0 and installs nothing is reported as a failed reconciliation', async () => {
+test('[crontab-write-confirmation] a `crontab -` that exits 0 and installs nothing is reported as a failed reconciliation', async () => {
   writeFileSync(CRONTAB_FILE, `${APP_OPERATOR_LINE}\n`)
   rmSync(JOURNAL, { force: true })
   rmSync(READ_ONCE, { force: true })
@@ -7802,7 +7802,7 @@ test('[o3d-jjdm] a `crontab -` that exits 0 and installs nothing is reported as 
     `and the crontab is untouched, which is the whole point:\n${crontabText()}`)
 })
 
-test('[o3d-jjdm] MUTATION: the shipped exit-status predicate answers "success" over that same unchanged crontab', async () => {
+test('[crontab-write-confirmation] MUTATION: the shipped exit-status predicate answers "success" over that same unchanged crontab', async () => {
   // THE ROUTE, RUN. Not a description of the old code: `code === 0` is evaluated here against the
   // same shim in the same state, and the crontab is inspected on either side of it.
   writeFileSync(CRONTAB_FILE, `${APP_OPERATOR_LINE}\n`)
@@ -7828,7 +7828,7 @@ test('[o3d-jjdm] MUTATION: the shipped exit-status predicate answers "success" o
     'the confirmation reads no managed block back, which is what turns the exit status into a failure')
 })
 
-test('[o3d-jjdm] a confirmation that cannot resolve is a failure, not a silent success', async () => {
+test('[crontab-write-confirmation] a confirmation that cannot resolve is a failure, not a silent success', async () => {
   writeFileSync(CRONTAB_FILE, `${APP_OPERATOR_LINE}\n`)
   rmSync(JOURNAL, { force: true })
   rmSync(READ_ONCE, { force: true })
@@ -7857,7 +7857,7 @@ test('[o3d-jjdm] a confirmation that cannot resolve is a failure, not a silent s
     `a confirmable write must still report success:\n${JSON.stringify(ok)}`)
 })
 
-test('[o3d-jjdm] the shipped unit grants the cron spool WITHOUT relaxing NoNewPrivileges', async () => {
+test('[crontab-write-confirmation] the shipped unit grants the cron spool WITHOUT relaxing NoNewPrivileges', async () => {
   const unit = readFileSync(join(REPO_ROOT, 'deploy/systemd/ims-stage.service'), 'utf8')
 
   // The two directives that make the write possible at all under ProtectSystem=strict.
@@ -7882,7 +7882,7 @@ test('[o3d-jjdm] the shipped unit grants the cron spool WITHOUT relaxing NoNewPr
     'and the omission must be recorded as deliberate, or someone will copy the stage unit over it')
 })
 
-test('[o3d-jjdm] every unit this repo ships that hardens with NoNewPrivileges has DECIDED about the cron spool', async () => {
+test('[crontab-write-confirmation] every unit this repo ships that hardens with NoNewPrivileges has DECIDED about the cron spool', async () => {
   // THE REGRESSION THIS EXISTS FOR. The defect is not a bug in a line of code — it is a unit that
   // gained a hardening directive without anybody working out that the directive silently disarms
   // `/usr/bin/crontab`'s setgid bit. There is more than one unit source here, and the one the

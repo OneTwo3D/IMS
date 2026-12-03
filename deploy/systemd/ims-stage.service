@@ -35,7 +35,7 @@ Environment=HOSTNAME=127.0.0.1
 
 # Persist backups under the managed StateDirectory below, not under the
 # (read-only) app tree. Xero tokens are encrypted in Postgres, so there is no
-# token file to place here (o3d-esha).
+# token file to place here.
 Environment=BACKUP_DIR=/var/lib/onetwoinventory/backups
 
 # Requires a prior `next build` (see deploy/README.md). Fails fast if the build

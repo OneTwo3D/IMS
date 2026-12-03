@@ -29,7 +29,7 @@ import { withCrontabReconcileLock, type HeldCrontabReconcileLock } from '@/lib/c
 const CRONTAB_WRITE_TIMEOUT_MS = 5000
 
 /**
- * THE CRONTAB RECONCILIATION, SEPARATED FROM ITS PERMISSION GATE (o3d-osl8 round 9, finding 4).
+ * THE CRONTAB RECONCILIATION, SEPARATED FROM ITS PERMISSION GATE.
  *
  * `syncCrontab` in app/actions/cron.ts is a `'use server'` export, so it re-runs
  * `requirePermission('settings.company')` on every call. That gate answers a missing, invalidated
@@ -202,7 +202,7 @@ async function applyCrontabFromSettings(
   const block = buildOtiCrontabBlock({ jobs, settings, secretRef: resolveSecretRef(secret), baseUrl, logPath, heartbeats })
   if (!block.ok) return { success: false, error: block.error }
 
-  // REFUSE, DO NOT SPLICE INTO A GUESS (o3d-p9dq, Codex r29 HIGH #1). The only reading that lets
+  // REFUSE, DO NOT SPLICE INTO A GUESS. The only reading that lets
   // this proceed is one that RESOLVED: a crontab that was read, or a crontab that provably is not
   // there. Anything else stops here, with the crontab untouched — the write is what would have
   // done the damage, and it is the write that does not happen.
@@ -227,7 +227,7 @@ async function applyCrontabFromSettings(
 }
 
 /**
- * READ THE CRONTAB BACK AND SAY WHETHER THE SCHEDULE IS ACTUALLY THERE (o3d-jjdm).
+ * READ THE CRONTAB BACK AND SAY WHETHER THE SCHEDULE IS ACTUALLY THERE.
  *
  * `crontab -` exiting 0 establishes that the command was issued and did not complain. It does not
  * establish that the schedule exists. Trusting the exit status is proof of an adjacent property —
@@ -345,7 +345,7 @@ export type CrontabReadResult =
   | { resolved: false; reason: string }
 
 /**
- * THE APPLICATION'S OWN READ, FAILING CLOSED (o3d-p9dq, Codex r29 HIGH #1).
+ * THE APPLICATION'S OWN READ, FAILING CLOSED.
  *
  * This resolved `err ? empty-string : stdout` — every timeout, permission denial, spool I/O error and
  * failed fork became the empty string. `applyCrontabFromSettings` then spliced the managed block
