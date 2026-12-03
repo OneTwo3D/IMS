@@ -164,8 +164,11 @@ export type RecordRefusalOptions = {
    * the second write fills in what only the caller knows and leaves the count and the reason alone.
    */
   mergeOnly?: boolean
-  /** How a CLEAR is recorded on the row (default `queued`). `not_open`: the debit it was about was found not open, nothing was queued. */
-  resolution?: 'queued' | 'not_open'
+  /**
+   * How a CLEAR is recorded on the row (default `queued`). `not_open`: the debit it was about was found not open, nothing was queued.
+   * `refund_staged`: a full refund's staging credited the whole open Allocated residue (the refund, not a queued reversal, discharged it).
+   */
+  resolution?: 'queued' | 'not_open' | 'refund_staged'
   /**
    * A savepoint wrapper, supplied when the client is a CALLER'S TRANSACTION. See point 3 above: without it
    * a failure here aborts the caller's transaction whatever this module does with the exception.
@@ -1244,18 +1247,37 @@ export async function clearOrderAllocatedReversalRefusals(
   options?: RecordRefusalOptions,
 ): Promise<void> {
   const table = (client as unknown as {
-    accountingPostingRefusal?: { findMany?: (args: Record<string, unknown>) => Promise<Array<{ scope: string }>> }
+    accountingPostingRefusal?: { findMany?: (args: Record<string, unknown>) => Promise<Array<{ scope: string; kind?: string }>> }
   }).accountingPostingRefusal
   if (typeof table?.findMany !== 'function') return
   const orderKey = { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, scope: '' }
-  let open: Array<{ scope: string }> = []
+  let open: Array<{ scope: string; kind?: string }> = []
   await guarded('clearing', orderKey, options, async () => {
     open = await table.findMany!({
       where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, resolvedAt: null, handPostClaimedAt: null, kind: { in: [...ORDER_REVERSAL_CLEARED_KINDS] } },
-      select: { scope: true },
+      select: { scope: true, kind: true },
     })
   })
+  const activity = (client as unknown as { activityLog?: { create?: (args: Record<string, unknown>) => Promise<unknown> } }).activityLog
   for (const row of open) {
     await clearAccountingPostingRefusal(client, { ...orderKey, scope: row.scope }, options)
+    // An unclaimed MANUAL row may stand for a journal an operator hand-posted WITHOUT claiming it (the claim is the only thing IMS records of a
+    // hand-post), so clearing it removes the only trace of that: one activity line per such row, written in the same transaction as the clear
+    // (it rolls back with it), through the same savepoint so a failed audit write cannot abort the caller's transaction.
+    if (row.kind === 'allocation_reversal' && typeof activity?.create === 'function') {
+      const write = () => activity.create!({
+        data: {
+          entityType: 'SALES_ORDER',
+          entityId: orderId,
+          action: 'allocation_reversal_manual_row_cleared',
+          tag: 'accounting',
+          level: 'INFO',
+          description: `The unclaimed manual Allocated reversal row (scope "${row.scope}") on order ${orderId} was cleared because the order's whole open Allocated Inventory debit was reversed, credited by a full refund or found not open. `
+            + 'If an operator had hand-posted that reversal without claiming the row, check the ledger: it is not recorded by IMS and the whole-open reversal may also have credited it.',
+          metadata: { scope: row.scope, resolution: options?.resolution ?? 'queued' },
+        },
+      })
+      await (options?.withSavepoint ? options.withSavepoint(write) : write()).catch(() => { /* an audit line that cannot be written must not fail the clear */ })
+    }
   }
 }

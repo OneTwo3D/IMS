@@ -3159,14 +3159,29 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     if (lockBlocked) break groupAllocatedRetrySkip
     let cursor: string | undefined
     let attempts = 0
+    // COMPLETED INVOICE-basis orders (owner ruling 2026-12-03): a re-allocation trim's refused reversal on such an order has no later cancel, close,
+    // refund or unwind to reverse it, so its pounds would stay in Allocated Inventory for good. Every open trim (or earlier retry) refusal row that
+    // an operator has not claimed makes its COMPLETED order a candidate here, reversed by the same capped, idempotent, order-locked implementation.
+    // An order with no such row is never touched (its open debit is the shipments' business).
+    const trimRefusals = await db.accountingPostingRefusal.findMany({
+      where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', kind: { in: ['allocation_reversal_trim', 'allocation_reversal_unwind'] }, resolvedAt: null, handPostClaimedAt: null },
+      select: { referenceId: true },
+      distinct: ['referenceId'],
+    })
+    const trimOrderIds = trimRefusals.map((row) => row.referenceId)
     for (;;) {
       batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
       const page = await db.salesOrder.findMany({
         where: {
           revenueDeferralBasis: 'INVOICE',
-          revenueDeferralUnwoundAmount: { not: null },
-          inventoryAllocatedDate: { not: null },
-          OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
+          OR: [
+            {
+              revenueDeferralUnwoundAmount: { not: null },
+              inventoryAllocatedDate: { not: null },
+              OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
+            },
+            ...(trimOrderIds.length > 0 ? [{ status: 'COMPLETED' as const, id: { in: trimOrderIds } }] : []),
+          ],
         },
         select: {
           id: true, orderNumber: true, externalOrderNumber: true, allocationBatchAmount: true, allocationReversalAmount: true,
@@ -3179,12 +3194,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       })
       if (page.length === 0) break
       cursor = page[page.length - 1].id
-      const open = page.filter((order) => {
-        if (reversalAttemptedOrderIds.has(order.id)) return false
+      // The same arithmetic, used by the pre-filter and rechecked under the order lock before a clear. `> 0`, exactly like the inner reversal: a
+      // residue of a penny is retried (and reversed), never cleared as "not open".
+      const openAmount = (order: (typeof page)[number]) => {
         let remaining = toDecimal(order.allocationBatchAmount ?? 0).sub(toDecimal(order.allocationReversalAmount ?? 0))
         for (const row of [...order.shipments, ...order.refunds]) remaining = remaining.sub(toDecimal(row.allocatedReliefAmount ?? 0))
-        return remaining.greaterThan('0.01')
-      })
+        return remaining
+      }
+      const open = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && openAmount(order).greaterThan(0))
       // An order that fails the open-debit pre-filter (relieved by shipments, refunds or earlier reversals) never reaches the reversal, so its
       // refusal rows (the retry's, an INVOICE-basis trim's, an unclaimed manual trim's) are cleared here: nothing is open for them to be about.
       const notOpenIds = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && !open.includes(order)).map((order) => order.id)
@@ -3198,7 +3215,20 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           for (const row of stale) {
             await db.$transaction(async (tx) => {
               const { withSavepoint } = await import('@/lib/db/savepoint')
+              const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
               const { clearOrderAllocatedReversalRefusals } = await import('@/lib/domain/accounting/posting-refusal-inbox')
+              // The pre-filter read the order outside any lock: a shipment, refund or reversal committing since could have changed what is open, so
+              // the order is locked and its arithmetic re-read here, and the rows are cleared only if nothing is still open.
+              await lockSalesOrder(tx, row.referenceId)
+              const fresh = await tx.salesOrder.findUnique({
+                where: { id: row.referenceId },
+                select: {
+                  allocationBatchAmount: true, allocationReversalAmount: true,
+                  shipments: { select: { allocatedReliefAmount: true } },
+                  refunds: { select: { allocatedReliefAmount: true } },
+                },
+              })
+              if (!fresh || openAmount(fresh as never).greaterThan(0)) return
               await clearOrderAllocatedReversalRefusals(tx as never, row.referenceId, { resolution: 'not_open', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
             })
           }

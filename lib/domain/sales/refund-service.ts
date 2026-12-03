@@ -3608,7 +3608,7 @@ async function stageRefundAccountingReversals(
       // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
       // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
       if (!allocationBasisUnresolved) {
-        await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
+        await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { resolution: 'refund_staged', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
       }
     }
 

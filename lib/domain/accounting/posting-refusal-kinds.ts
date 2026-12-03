@@ -153,7 +153,7 @@ export const POSTING_REFUSAL_KINDS = {
   // or finds nothing open (no later enqueue carries the trim's own token).
   allocation_reversal_trim: {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'auto',
-    how: 'A re-allocation trim\'s own reversal on an order whose revenue was deferred from its invoice is not raised again by the trim; the order\'s whole open debit is reversed by its later cancel, close without refund, refund or revenue-deferral unwind (the nightly run retries a cancelled or closed-without-refund order), and this row stands until one of them reverses it or finds nothing open. There is no button: do not post it by hand, that reversal would be raised again.',
+    how: 'A re-allocation trim\'s own reversal on an order whose revenue was deferred from its invoice is not raised again by the trim; the order\'s whole open debit is reversed by its later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries it every night for a cancelled, closed-without-refund or completed order (capped at what is open, so it is credited once), so this row stands until a reversal queues or the debit is found not open. There is no button: do not post it by hand, that reversal would be raised again.',
   },
   allocation_reversal: {
     type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', clearing: 'manual',
