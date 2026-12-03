@@ -529,7 +529,7 @@ test(
 )
 
 test(
-  '[o3d-8td2 r3/r8] the park swallows later stock changes and holds the LATEST payload, seen by nobody',
+  '[o3d-8td2 r3/r8] a later stock change is queued behind a park as a new generation row, not swallowed by it',
   { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' },
   async (t) => {
     const deps = await loadDeps()
@@ -543,23 +543,25 @@ test(
     })
     t.after(() => deps.db.integrationOutbox.deleteMany({ where: { idempotencyKey: key } }))
 
-    // (1) THE FOLD, through the SHIPPED enqueue path. A later stock change for the same product does
-    // not get a row of its own — it is folded into the parked one, which is why the backlog behind a
-    // park is silent: `enqueueWcStockSyncJobs` returns success for work that will never happen.
+    // (1) THE ENQUEUE, through the SHIPPED path. The park's lock is past the drain lease, so its worker is presumed dead and the change is
+    // NOT folded into it: it gets a NEW PENDING row under the next generation key, and the park is left exactly as it was (still PROCESSING,
+    // still unsafe to replay, still in the outbox admin).
     await deps.enqueueWcStockSyncJobs([productId], 'WC_WEBHOOK', { webhookQty: 3 })
 
-    const rows = await deps.db.integrationOutbox.findMany({ where: { idempotencyKey: key } })
-    assert.equal(rows.length, 1, 'the fold must not create a second row — one idempotency key, one row')
-    const folded = rows[0]
-    assert.equal(folded.status, 'PROCESSING', 'the enqueue leaves the park exactly where it was')
-    assert.equal(folded.lockedBy, 'worker-that-never-came-back', 'and still held by a worker that will not return')
+    const parked = await deps.db.integrationOutbox.findUniqueOrThrow({ where: { idempotencyKey: key } })
+    assert.equal(parked.status, 'PROCESSING', 'the enqueue leaves the park exactly where it was')
+    assert.equal(parked.lockedBy, 'worker-that-never-came-back', 'and still held by a worker that will not return')
+    assert.deepEqual(parked.payloadJson, { productId, reason: 'MANUAL', force: false, webhookQty: null }, 'the park is not rewritten')
+    const generation = await deps.db.integrationOutbox.findUniqueOrThrow({ where: { idempotencyKey: `${key}:g1` } })
+    t.after(() => deps.db.integrationOutbox.deleteMany({ where: { idempotencyKey: `${key}:g1` } }))
+    assert.equal(generation.status, 'PENDING')
     assert.deepEqual(
-      folded.payloadJson,
+      generation.payloadJson,
       { productId, reason: 'WC_WEBHOOK', force: false, webhookQty: 3 },
-      'the later change was absorbed into the parked row',
+      'the later change is queued as its own job and a worker can take it',
     )
 
-    // (2) AND NOBODY IS TOLD (o3d-8td2 r8). Rounds 3-7 followed this assertion with a listing check:
+    // (2) THE PARK ITSELF IS STILL ON NO OPERATOR LIST (o3d-8td2 r8). Rounds 3-7 followed this assertion with a listing check:
     // the exception inbox's derived predicate returned this row, closing round 2's "the park is
     // invisible" HIGH. That whole surface was withdrawn — the listing, its guidance and the guards
     // around them (o3d-7qdb) — so the row this test just built is once again on no operator surface

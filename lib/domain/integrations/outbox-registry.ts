@@ -295,6 +295,10 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
     // executing the same absolute push, which is the exact reordering hazard this entry is
     // `unsafe-to-replay` for; a self-healing sweep here would reintroduce the defect while looking
     // like the fix. The real fix is the monotonic push generation named above.
+    // UPDATE: the black hole described above is closed WITHOUT replaying the parked row. `enqueueWcStockSyncJobs` no longer folds a
+    // change into a PROCESSING row whose lock is past the drain lease: it queues a new row under a generation key (`...:g1`, `:g2`), the
+    // parked row stays PROCESSING and visible in the admin, and a `stock_sync_parked_row` warning names it. A worker that outlives the lease
+    // queues a forced push when it finishes, so the newest absolute quantity is sent after any presumed-dead older one.
     'stock.push': {
       name: 'stockSync',
       destination: 'woocommerce',

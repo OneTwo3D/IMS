@@ -134,6 +134,8 @@ export type ClaimIntegrationOutboxOptions = {
   connector?: string
   operation?: string
   idempotencyKeys?: string[]
+  /** Also match any row whose key STARTS WITH one of these (a product's generation rows share its key as a prefix). Narrows with `idempotencyKeys`: a row matches either. */
+  idempotencyKeyPrefixes?: string[]
   limit?: number
   workerId: string
   now?: Date
@@ -592,6 +594,7 @@ function claimableWhere(options: {
   connector?: string
   operation?: string
   idempotencyKeys?: string[]
+  idempotencyKeyPrefixes?: string[]
   now: Date
   staleLockMs: number
   maxAttempts: number
@@ -605,7 +608,16 @@ function claimableWhere(options: {
     ...(options.connector ? { connector: options.connector } : {}),
     ...(options.operation ? { operation: options.operation } : {}),
     ...(options.idempotencyKeys && options.idempotencyKeys.length > 0
-      ? { idempotencyKey: { in: [...new Set(options.idempotencyKeys)] } }
+      ? options.idempotencyKeyPrefixes && options.idempotencyKeyPrefixes.length > 0
+        ? {
+          AND: [{
+            OR: [
+              { idempotencyKey: { in: [...new Set(options.idempotencyKeys)] } },
+              ...[...new Set(options.idempotencyKeyPrefixes)].map((prefix) => ({ idempotencyKey: { startsWith: prefix } })),
+            ],
+          }],
+        }
+        : { idempotencyKey: { in: [...new Set(options.idempotencyKeys)] } }
       : {}),
     ...(beforeCutoff ? { NOT: beforeCutoff } : {}),
     attempts: { lt: options.maxAttempts },
@@ -818,6 +830,7 @@ export async function claimIntegrationOutboxWork(
     connector: options.connector,
     operation: options.operation,
     idempotencyKeys: options.idempotencyKeys,
+    idempotencyKeyPrefixes: options.idempotencyKeyPrefixes,
     now,
     staleLockMs,
     maxAttempts,

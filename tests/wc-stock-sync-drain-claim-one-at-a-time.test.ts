@@ -14,9 +14,11 @@ const pushed: string[] = []
 let queue: string[] = []
 const retryMarks: Array<Record<string, unknown>> = []
 let settingDisabled = false
+let pushDurationMs = 60_000
+const forcedEnqueues: Array<{ productId: string; force: unknown }> = []
 
 mock.module('@/lib/db', {
-  namedExports: { db: { integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
+  namedExports: { db: { integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null, findMany: async () => [] }, stockSyncJob: { findMany: async () => [] }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined } })
 mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
@@ -24,7 +26,7 @@ mock.module('@/lib/connectors/woocommerce/sync/stock-sync', {
   namedExports: {
     pushStockToWc: async (o: { productIds: string[] }) => {
       pushed.push(o.productIds[0])
-      nowMs += 60_000 // each push takes a minute of the fake clock
+      nowMs += pushDurationMs // each push takes a minute of the fake clock by default
       if (settingDisabled) return { synced: 0, errors: [], message: 'Stock sync is disabled in settings', aborted: true, settingDisabled: true }
       return { synced: 1, errors: [], message: 'ok' }
     },
@@ -34,7 +36,7 @@ mock.module('@/lib/domain/integrations/outbox', {
   namedExports: {
     buildOutboxIdempotencyKey: (...p: string[]) => p.join(':'),
     INTEGRATION_OUTBOX_STATUS: { PENDING: 'PENDING', PROCESSING: 'PROCESSING', SUCCEEDED: 'SUCCEEDED' },
-    enqueueIntegrationOutbox: async () => ({}),
+    enqueueIntegrationOutbox: async (i: { payloadJson: { productId: string; force: unknown } }) => { forcedEnqueues.push({ productId: i.payloadJson.productId, force: i.payloadJson.force }); return {} },
     isOutboxEnqueueShadowed: () => false,
     markIntegrationOutboxPermanentFailure: async () => undefined,
     markIntegrationOutboxRetryableFailure: async (o: Record<string, unknown>) => { retryMarks.push(o) },
@@ -81,4 +83,21 @@ test('o3d-v17zc: a push the wc_stock_sync_enabled setting refuses is released wi
   } finally { settingDisabled = false }
   assert.equal(retryMarks.length, 1)
   assert.equal(retryMarks[0].refusedBySetting, true, 'the drain says the refusal came from the setting, so the row spends no attempt')
+})
+
+test('a push that outlived the lease queues one forced push afterwards, so the newest quantity is sent last', async () => {
+  nowMs = 0; pushed.length = 0; forcedEnqueues.length = 0; queue = ['a']; pushDurationMs = 11 * 60_000
+  try {
+    const { processQueuedWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+    const summary = await processQueuedWcStockSyncJobs({ migrateLegacy: false, clock: () => new Date(nowMs) })
+    assert.deepEqual(summary.errors, [])
+  } finally { pushDurationMs = 60_000 }
+  assert.deepEqual(forcedEnqueues, [{ productId: 'p-a', force: true }])
+})
+
+test('a push inside the lease queues nothing extra', async () => {
+  nowMs = 0; pushed.length = 0; forcedEnqueues.length = 0; queue = ['a']
+  const { processQueuedWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await processQueuedWcStockSyncJobs({ migrateLegacy: false, clock: () => new Date(nowMs) })
+  assert.equal(forcedEnqueues.length, 0)
 })
