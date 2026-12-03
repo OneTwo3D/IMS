@@ -9,6 +9,7 @@ import {
   type WmsPushCandidate,
   type WmsPushUpdateLink,
 } from '../lib/domain/wms/order-push-sweep.ts'
+import { computeRefundRemainders } from '../lib/domain/wms/refund-remainder.ts'
 import { computeMixedScope } from '../lib/domain/wms/mixed-scope.ts'
 import { ALL_SHIPPED_REASON, preShippedByLine, readPreShippedUnits, type PreShippedRead } from '../lib/domain/wms/pre-shipped.ts'
 import type { WmsOrderPushInput, WmsOrderPushResult } from '../lib/connectors/wms/types.ts'
@@ -114,13 +115,16 @@ test('split warehouse: a part is not netted a second time by the whole-order bui
 
 // ---- the reader --------------------------------------------------------------------------------------------------------------------------------------
 type Row = Record<string, unknown>
-function fakeClient(opts: { shipments: Row[]; link?: Row | null; applications?: Row[]; lines?: Row[]; failShipments?: boolean }) {
+function fakeClient(opts: { shipments: Row[]; link?: Row | null; applications?: Row[]; lines?: Row[]; failShipments?: boolean; refundLines?: Row[]; movements?: Row[] }) {
   return {
     shipment: { findMany: async () => { if (opts.failShipments) throw new Error('db down'); return opts.shipments } },
     wmsOrderPushLink: { findMany: async () => (opts.link ? [opts.link] : []) },
     wmsDespatchApplication: { findMany: async () => opts.applications ?? [] },
     salesOrderLine: { findMany: async () => opts.lines ?? [{ id: 'l1', productId: 'pA', fulfillmentRequirements: null }] },
     product: { findMany: async () => [] },
+    salesOrderRefundLine: { findMany: async () => opts.refundLines ?? [] },
+    stockMovement: { findMany: async () => opts.movements ?? [] },
+    shipmentLine: { findMany: async () => opts.shipments.filter((sh) => sh.lines).flatMap((sh) => (sh.lines as Row[]).map((l) => ({ lineId: l.lineId, productId: l.productId, qty: l.qty }))) },
   } as never
 }
 const ship = (id: string, qty: number, over: Row = {}) => ({ id, orderId: 'so-1', warehouseId: 'wh-1', shippedAt: new Date('2026-11-01T10:00:00Z'), lines: [{ lineId: 'l1', productId: 'pA', qty }], ...over })
@@ -359,4 +363,97 @@ test('amend: with no recorded quantity to rebuild from, an unbuildable line set 
   console.error = () => {}
   try { await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { called += 1; return { updated: true, status: 'NEW' } } }) as never, 'mintsoft', port, { now: NOW }) } finally { console.error = original }
   assert.equal(called, 0)
+})
+
+// --- returned units are not also shipped ---
+const refundLine = (qty: number, refund: Row = {}, over: Row = {}) => ({ id: 'rl1', salesOrderLineId: 'l1', productId: 'pA', qty, refundId: 'r1', refund: { orderId: 'so-1', returnWarehouseId: 'wh-1', chargeback: false, accountingRetryRequired: false, ...refund }, ...over })
+const came = (qty: number, over: Row = {}) => ({ referenceId: 'r1', productId: 'pA', qty, ...over })
+
+test('reader: ordered 5, 2 shipped by hand, both returned and refunded: nothing counts as shipped, so the push sends 3', async () => {
+  const client = fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2)], movements: [came(2)] })
+  assert.deepEqual(await unitsOf(client), [])
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  const order = candidate({ preShipped: read, refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }] })
+  assert.equal(buildPushInput(order as never, '301').lines[0]!.quantity, 3)
+  assert.equal(sentLineSkusOf(order as never).l1!.qty, 3)
+})
+
+test('reader: only the returned part of a refund is taken off the shipped units (2 shipped, 2 refunded, 1 came back: 1 still counts as shipped)', async () => {
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2)], movements: [came(1)] })), [['l1', 1]])
+})
+
+test('reader: a refund with no restock (a cancellation) or a chargeback brings nothing back: the shipped units stay', async () => {
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2, { returnWarehouseId: null })] })), [['l1', 2]])
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2, { returnWarehouseId: null, chargeback: true })] })), [['l1', 2]])
+})
+
+test('reader: the units taken off are capped at what shipped (5 refunded and returned, 2 shipped)', async () => {
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(5)], movements: [came(5)] })), [])
+})
+
+test('reader: a restock whose stock return is not written yet cannot be told: the line is unreadable (fail closed), not guessed either way', async () => {
+  const bad = await unitsOf(fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2, { accountingRetryRequired: true })] })) as { ok: false; reason: string }
+  assert.equal(bad.ok, false)
+  assert.match(bad.reason, /could not be counted.*not recorded yet/)
+  // a line nothing shipped on is not affected by it
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [], refundLines: [refundLine(2, { accountingRetryRequired: true })] })), [])
+})
+
+test('reader: a refund read that fails refuses the whole read (fail closed)', async () => {
+  const client = { ...(fakeClient({ shipments: [ship('s1', 2)] }) as object), salesOrderRefundLine: { findMany: async () => { throw new Error('db down') } } } as never
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.equal(read.ok, false)
+})
+
+test('reader: a returned kit comes off the shipped units in whole kits', async () => {
+  // 3 kits shipped (c1 x3, c2 x6); 1 kit refunded and returned (c1 x1, c2 x2): 2 whole kits still count as shipped
+  const kitRefund = refundLine(1, {}, { productId: 'kit' })
+  const movements = [came(1, { productId: 'c1' }), came(2, { productId: 'c2' })]
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [comp('s1', [['c1', 3], ['c2', 6]])], lines: [kitLine], refundLines: [kitRefund], movements })), [['l1', 2]])
+  // only half a kit's components came back: no whole kit came back (as every other demand reader reads it), so all 3 still count as shipped
+  assert.deepEqual(await unitsOf(fakeClient({ shipments: [comp('s1', [['c1', 3], ['c2', 6]])], lines: [kitLine], refundLines: [kitRefund], movements: [came(1, { productId: 'c1' })] })), [['l1', 3]])
+})
+
+test('reader: the return is taken off the warehouse that got the goods back first, then the others (per-warehouse entries)', async () => {
+  const shipments = [ship('s1', 2), ship('s2', 1, { warehouseId: 'wh-2' })]
+  const read = (await readPreShippedUnits(fakeClient({ shipments, refundLines: [refundLine(2, { returnWarehouseId: 'wh-2' })], movements: [came(2)] }), ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  const of = (wh: string) => read.ok ? read.units.find((u) => u.warehouseId === wh && u.lineId === 'l1')?.units ?? 0 : -1
+  assert.equal(of('*'), 1)
+  assert.equal(of('wh-2'), 0)
+  assert.equal(of('wh-1'), 1)
+})
+
+test('push + remainder task together: 5 ordered, 2 shipped by hand, both returned and refunded: the push sends 3 and NO remainder task is raised', async () => {
+  const client = fakeClient({ shipments: [ship('s1', 2)], refundLines: [refundLine(2)], movements: [came(2)] })
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  const order = candidate({ preShipped: read, refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }] })
+  const sent = sentLineSkusOf(order as never).l1!.qty!
+  assert.equal(sent, 3)
+  const hand = read.units.filter((u) => u.warehouseId === '*').reduce((m, u) => m.set(u.lineId, u.units + (u.returned ?? 0)), new Map<string, number>())
+  assert.equal(hand.get('l1'), 2)
+  const remainder = computeRefundRemainders({
+    lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }],
+    grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 2]]),
+    sentByLine: new Map([['l1', sent]]), handShippedByLine: hand,
+  })
+  assert.deepEqual(remainder, [])
+})
+
+test('push + remainder task together: a return of what the WAREHOUSE despatched still raises the task (ordered 5, 5 despatched by the warehouse, 2 returned and refunded)', async () => {
+  // the warehouse's own despatch (a record for the current warehouse order) is not read as shipped by hand; the push net figure is 3
+  const link = { id: 'k1', orderId: 'so-1', externalOrderId: 'wo-1', scopeMode: 'FULL', pushWarehouseId: 'wh-1', createdAt: new Date('2026-11-01T00:00:00Z') }
+  const client = fakeClient({ shipments: [ship('s1', 5)], link, applications: [{ linkId: 'k1', externalOrderId: 'wo-1', shipmentIds: ['s1'] }], refundLines: [refundLine(2)], movements: [came(2)] })
+  const read = (await readPreShippedUnits(client, ['so-1'])).get('so-1')!
+  assert.ok(read.ok)
+  assert.equal(read.units.length, 0, 'nothing is shipped by hand')
+  const order = candidate({ preShipped: read, refunds: [{ lines: [{ salesOrderLineId: 'l1', qty: 2 }] }] })
+  const sent = sentLineSkusOf(order as never).l1!.qty!
+  assert.equal(sent, 3)
+  // all 5 despatched by the warehouse, 2 came back: owed 5 - 0 - 5 = 0, so nothing to ask for
+  const none = computeRefundRemainders({ lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }], grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 5]]), sentByLine: new Map([['l1', 3]]), handShippedByLine: new Map() })
+  assert.deepEqual(none, [])
+  // the warehouse order holds 3, 3 despatched by the warehouse, 2 of them came back: owed 5 - 0 - 3 = 2 and nothing is left to send by itself: a task for 2
+  assert.deepEqual(computeRefundRemainders({ lines: [{ id: 'l1', sku: 'A', productId: 'pA', qty: 5 }], grossRefundedByLine: new Map([['l1', 2]]), nettedRefundedByLine: new Map([['l1', 0]]), shippedByLine: new Map([['l1', 3]]), sentByLine: new Map([['l1', 3]]), handShippedByLine: new Map() }), [{ sku: 'A', quantity: 2 }])
 })

@@ -3,6 +3,7 @@ import type { db } from '@/lib/db'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 
 /**
  * UNITS ALREADY SHIPPED BEFORE THE WAREHOUSE ORDER IS BUILT (manually, or outside the warehouse).
@@ -21,6 +22,13 @@ import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirem
  *    warehouse order is New, and the current warehouse order's own despatches are excluded by their records, so a hand shipment after the last send is subtracted
  *    by the next amendment.
  *
+ * RETURNED UNITS DO NOT COUNT AS SHIPPED. The push sends ordered minus refunded minus shipped. A unit that shipped, came back and was refunded is already taken off
+ * by the refund, so it must not be taken off again as shipped: ordered 5, 2 shipped by hand, those 2 returned and refunded, the customer is owed 3 (not 1). The units
+ * that came back are the ones every other demand reader measures (refund-demand-netting.ts: a restocking refund's RETURN_INBOUND movements, capped at what shipped;
+ * a cancellation, a chargeback and a restock with no movement bring nothing back): the gross refunded quantity of a refund line less its netted quantity. They are
+ * taken off the shipped units (never below zero, in whole line units, a kit in whole kits). A restock whose return movements are not written yet cannot be measured:
+ * a line with shipped units and such a refund is unreadable (a person has to check it) rather than guessed either way.
+ *
  * A KIT ships as components. Components are summed across shipments and warehouses first, and the shipped units are the number of WHOLE kits they make up: every
  * component must equal its factor times one whole number (zero only when none shipped). Anything else (a fractional count, an uneven or partial set of
  * components, a good the recipe does not name) cannot be counted exactly: the entry is unreadable and the push builds nothing from it.
@@ -28,7 +36,7 @@ import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirem
  * FAIL CLOSED: anything that cannot be counted (or a read that fails) is unreadable, and the push builds nothing for the order's line set (it never sends units that
  * may already have shipped).
  */
-export type PreShippedUnit = { lineId: string; warehouseId: string; units: number; /** Set when the units of this line cannot be counted exactly: the operator-facing reason. */ unreadable?: string }
+export type PreShippedUnit = { lineId: string; warehouseId: string; units: number; /** Units of the line that shipped by hand but came back and were refunded, and so are not counted in `units` (a gross figure is `units + returned`). Absent = none. */ returned?: number; /** Set when the units of this line cannot be counted exactly: the operator-facing reason. */ unreadable?: string }
 export type PreShippedRead = { ok: true; units: PreShippedUnit[] } | { ok: false; reason: string }
 
 /** The warehouseId of an entry that sums every warehouse. */
@@ -43,7 +51,7 @@ export class PreShippedUnreadableError extends Error {}
 /** Thrown when nothing is left to send because everything not refunded already shipped. */
 export class AllShippedError extends Error {}
 
-type ReadClient = Pick<typeof db, 'shipment' | 'wmsOrderPushLink' | 'wmsDespatchApplication' | 'salesOrderLine' | 'wmsOrderPushItem'>
+type ReadClient = Pick<typeof db, 'shipment' | 'wmsOrderPushLink' | 'wmsDespatchApplication' | 'salesOrderLine' | 'wmsOrderPushItem' | 'salesOrderRefundLine' | 'stockMovement' | 'shipmentLine'>
 
 const EPS = 1e-6
 const isWhole = (n: number) => Math.abs(n - Math.round(n)) < EPS
@@ -54,6 +62,7 @@ export function preShippedByLine(read: PreShippedRead | undefined): Map<string, 
   if (!read || !read.ok) return out
   for (const entry of read.units) {
     if (entry.warehouseId !== ALL_WAREHOUSES || entry.unreadable) continue
+    if (entry.units <= 0) continue
     out.set(entry.lineId, (out.get(entry.lineId) ?? 0) + entry.units)
   }
   return out
@@ -160,6 +169,29 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
     const lines = lineIds.length === 0 ? [] : await c.salesOrderLine.findMany({ where: { id: { in: lineIds } }, select: { id: true, productId: true, fulfillmentRequirements: true } })
     const lineById = new Map(lines.map((line) => [line.id, line]))
     const graph = await loadFulfillmentProductGraph(client as never, lines.map((line) => line.productId).filter((id): id is string => !!id))
+    // Refunded units that came back (gross refund line quantity less the netted one), per order and line, with the warehouse the refund returned them to; and the lines
+    // with a restock whose return is not recorded yet.
+    const shippedOrderIds = [...new Set(counted.map((shipment) => shipment.orderId))]
+    const returnedByOrder = new Map<string, Map<string, Array<{ warehouseId: string | null; units: Decimal }>>>()
+    const pendingByOrder = new Map<string, Set<string>>()
+    if (shippedOrderIds.length > 0) {
+      const where = { refund: { orderId: { in: shippedOrderIds }, deletedAt: null } }
+      const gross = await c.salesOrderRefundLine.findMany({ where, select: { id: true, salesOrderLineId: true, qty: true, refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true } } } })
+      const netted = new Map((await loadNettedRefundLines(client, where)).map((row) => [row.id, toDecimal(row.qty as never)]))
+      for (const row of gross) {
+        if (!row.salesOrderLineId || !row.refund) continue
+        if (row.refund.returnWarehouseId && !row.refund.chargeback && row.refund.accountingRetryRequired) {
+          const set = pendingByOrder.get(row.refund.orderId) ?? new Set<string>()
+          set.add(row.salesOrderLineId)
+          pendingByOrder.set(row.refund.orderId, set)
+        }
+        const back = toDecimal(row.qty as never).sub(netted.get(row.id) ?? toDecimal(row.qty as never))
+        if (!back.isFinite() || !back.gt(0)) continue
+        const byLine = returnedByOrder.get(row.refund.orderId) ?? new Map<string, Array<{ warehouseId: string | null; units: Decimal }>>()
+        byLine.set(row.salesOrderLineId, [...(byLine.get(row.salesOrderLineId) ?? []), { warehouseId: row.refund.returnWarehouseId, units: back }])
+        returnedByOrder.set(row.refund.orderId, byLine)
+      }
+    }
     for (const id of ids) {
       if (cannotTell.has(id)) { out.set(id, { ok: false, reason: preShippedUnreadableReason(cannotTell.get(id)!) }); continue }
       const mine = counted.filter((shipment) => shipment.orderId === id)
@@ -182,14 +214,48 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
         if (failed) break
       }
       if (failed) { out.set(id, { ok: false, reason: preShippedUnreadableReason(failed) }); continue }
+      const returned = returnedByOrder.get(id)
+      const pending = pendingByOrder.get(id)
+      // Whole line units shipped per (warehouse, line), or why they cannot be counted.
+      const counted2 = new Map<string, (Counted & { lineId: string; warehouseId: string })>()
       for (const [key, byProduct] of carried) {
         const [warehouseId, lineId] = key.split('\u0000') as [string, string]
+        if (pending?.has(lineId)) {
+          counted2.set(key, { lineId, warehouseId, unreadable: preShippedUnreadableReason(`line ${lineId} has a refund booked as returned to stock whose stock return is not recorded yet, so it cannot be told whether its refunded units came back`) })
+          continue
+        }
         const line = lineById.get(lineId)
         if (!line) { out.set(id, { ok: false, reason: preShippedUnreadableReason(`line ${lineId} of a shipment is not on the order`) }); failed = 'x'; break }
         const requirements = line.productId ? lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements }, graph) : []
-        const counts = wholeLineUnits(lineId, line, requirements, byProduct)
-        if ('unreadable' in counts) units.push({ lineId, warehouseId, units: 0, unreadable: counts.unreadable })
-        else if (counts.units > 0) units.push({ lineId, warehouseId, units: counts.units })
+        counted2.set(key, { lineId, warehouseId, ...wholeLineUnits(lineId, line, requirements, byProduct) })
+      }
+      if (failed) continue
+      // Returned units come off the shipped ones: in total (never more than shipped), and per warehouse, first the warehouse the refund returned them to, then the others in id order.
+      const takenOff = new Map<string, number>()
+      for (const [lineId, entries] of returned ?? []) {
+        const all = counted2.get(`${ALL_WAREHOUSES}\u0000${lineId}`)
+        if (!all || 'unreadable' in all) continue
+        const back = entries.reduce((sum, entry) => sum + entry.units.toNumber(), 0)
+        if (!Number.isFinite(back)) continue
+        let left = Math.min(back, all.units)
+        takenOff.set(`${ALL_WAREHOUSES}\u0000${lineId}`, left)
+        const warehouses = [...counted2.values()].filter((e) => e.lineId === lineId && e.warehouseId !== ALL_WAREHOUSES && !('unreadable' in e)).sort((x, y) => (x.warehouseId < y.warehouseId ? -1 : 1))
+        const room = new Map(warehouses.map((e) => [e.warehouseId, 'units' in e ? e.units : 0]))
+        const give = (warehouseId: string, want: number) => {
+          const got = Math.min(want, room.get(warehouseId) ?? 0, left)
+          if (got <= 0) return
+          takenOff.set(`${warehouseId}\u0000${lineId}`, (takenOff.get(`${warehouseId}\u0000${lineId}`) ?? 0) + got)
+          room.set(warehouseId, (room.get(warehouseId) ?? 0) - got)
+          left -= got
+        }
+        for (const entry of entries) if (entry.warehouseId && room.has(entry.warehouseId)) give(entry.warehouseId, entry.units.toNumber())
+        for (const entry of warehouses) give(entry.warehouseId, left)
+      }
+      for (const [key, entry] of counted2) {
+        if ('unreadable' in entry) { units.push({ lineId: entry.lineId, warehouseId: entry.warehouseId, units: 0, unreadable: entry.unreadable }); continue }
+        const off = Math.min(entry.units, takenOff.get(key) ?? 0)
+        const net = entry.units - off
+        if (net > 0 || off > 0) units.push({ lineId: entry.lineId, warehouseId: entry.warehouseId, units: net, ...(off > 0 ? { returned: off } : {}) })
       }
       if (!failed) out.set(id, { ok: true, units })
     }
