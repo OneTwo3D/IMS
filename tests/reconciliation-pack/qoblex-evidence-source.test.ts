@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
 
+import { ingestDataset, parseColumnMap } from '../../lib/first-load/ingest.ts'
 import { QOBLEX_NATIVE_COLUMN_MAP } from '../../lib/reconciliation-pack/qoblex-native-map.ts'
 import { readQoblexExport } from '../../lib/reconciliation-pack/qoblex-source.ts'
 import { ASOF, productsCsv, sha256, stockCsv, writeExport } from './qoblex-fixtures.ts'
@@ -71,7 +72,10 @@ test('a ghost whose total is 0 or blank but whose warehouse cells do not cancel 
     const ghost = nativeRow({ sku: 'SYN-A', type: 'Unknown', total, cells: ['5', '-5', '0', '0', '0'] })
     const r = read(nativeExport([typed, ghost]))
     assert.ok(r.ok, label)
-    // a blank total over non-zero cells is refused even earlier by the ingest (the part is unreadable); either way the stock is never read as zero
+    // a blank total over non-zero cells is refused even earlier, by the first-load ingest's own rule (WIDE_TOTAL_MISMATCH: the row cannot be reconciled), so the part is unreadable
+    // for that reason and not through the ghost rule; a total of 0 over cancelling cells passes the ingest and is the ghost rule's (QOBLEX_GHOST_STOCK). Either way the stock is never read as zero.
+    const ingested = ingestDataset('stock-lots', Buffer.from([...LABEL_AND_HEADER, typed, ghost, ''].join('\r\n')), 'stock.csv', parseColumnMap(NATIVE_MAP, 'native').datasets['stock-lots']!)
+    assert.deepEqual(ingested.rejected.map((rejection) => rejection.code), total === '' ? ['WIDE_TOTAL_MISMATCH'] : [], `${label}: which rule refused`)
     assert.equal(reason(r.value.stock), stockReason, label)
     // the products part reads no warehouse cells (it lists products, not stock): the stock part is where the cancelling cells are judged
     assert.equal(reason(r.value.products), 'ok', label)
@@ -81,7 +85,6 @@ test('a ghost whose total is 0 or blank but whose warehouse cells do not cancel 
   const odd = nativeRow({ sku: 'SYN-A', type: 'Unknown', total: '0', cells: ['abc', '0', '0', '0', '0'] })
   const bad = read(nativeExport([typed, odd]))
   assert.ok(bad.ok)
-  console.log(JSON.stringify(bad.value.evidence.stock), JSON.stringify(bad.value.stock))
   assert.notEqual(reason(bad.value.stock), 'ok')
   assert.equal(bad.value.evidence.stock.ghostRows[0]!.zero, false, 'an unreadable cell is never zero')
   // all blank (total and cells) is zero: dropped and listed
@@ -190,4 +193,134 @@ test('a rename list with a header that is not the canonical one is SKU_RENAMES_R
   assert.equal(reason(failed.value.stock), 'QOBLEX_GHOST_STOCK')
   assert.equal(reason(failed.value.products), 'QOBLEX_GHOST_STOCK', 'the ghost part is not read, so a rename whose SKU sat in it must not read as unused; the part that did read carries the failed part\'s own reason, not a misleading SKU_RENAMES_REFUSED')
   assert.deepEqual(failed.value.evidence.skuRenames, [])
+})
+
+// ---- the owner's accepted ghosts ----------------------------------------------------------------
+
+const acceptedCsv = (rows: Array<[string, string, string, string]>) => ['sku,cell,quantity,reason', ...rows.map((row) => row.join(',')), ''].join('\r\n')
+const TYPED_A = nativeRow({ sku: 'SYN-A', total: '4', cells: ['4', '0', '0', '0', '0'] })
+const ghostA = (total: string, cells: [string, string, string, string, string]) => nativeRow({ sku: 'SYN-A', type: 'Unknown', total, cells })
+function acceptedExport(rows: string[], list: string, over: { declared?: string; mutate?: (m: Record<string, unknown>) => void } = {}): string {
+  const csv = [...LABEL_AND_HEADER, ...rows, ''].join('\r\n')
+  return writeExport(bases, {
+    stock: csv, products: null, locations: NATIVE_LOCATIONS,
+    extra: { 'map.json': NATIVE_MAP, 'stock.csv': csv, 'accepted.csv': list },
+    patch: (m) => {
+      const columnMap = { file: 'map.json', sha256: sha256(NATIVE_MAP) }
+      m.stock = { file: 'stock.csv', sha256: sha256(csv), columnMap }
+      m.products = { file: 'stock.csv', sha256: sha256(csv), columnMap }
+      m.acceptedGhosts = { file: 'accepted.csv', sha256: over.declared ?? sha256(list) }
+      over.mutate?.(m)
+    },
+  })
+}
+const ACCEPT_A5 = acceptedCsv([['SYN-A', 'TOTAL', '5', 'owner ruled 2026-12-03'], ['SYN-A', 'MIL1', '5', 'owner ruled 2026-12-03']])
+
+// [mutation: a listed ghost still refuses the part / the accepted ghost is not reported / the list digest is not recorded]
+test('a ghost that holds stock and matches an accepted entry (SKU and every quantity) no longer makes the stock or products part unreadable, and is reported as accepted', () => {
+  const r = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])], ACCEPT_A5))
+  assert.ok(r.ok)
+  assert.equal(reason(r.value.stock), 'ok', JSON.stringify(r.value.stock))
+  assert.equal(reason(r.value.products), 'ok')
+  assert.deepEqual(r.value.evidence.stock.ghostRows.map((g) => [g.sku, g.zero, g.accepted]), [['SYN-A', false, [{ cell: 'TOTAL', quantity: '5' }, { cell: 'MIL1', quantity: '5' }]]])
+  assert.deepEqual(r.value.evidence.products.ghostRows.map((g) => [g.sku, g.zero, g.accepted]), [['SYN-A', false, [{ cell: 'TOTAL', quantity: '5' }]]], 'the products part reads the total alone')
+  assert.equal(r.value.evidence.acceptedGhostsSha256, sha256(ACCEPT_A5))
+  assert.deepEqual(r.value.evidence.acceptedGhostsUnused, [])
+  assert.ok(r.value.files.some((f) => f.name === 'accepted.csv'), 'a digest-checked file read once')
+})
+
+// [mutation: quantities compared as text, or only the SKU compared]
+test('a changed quantity re-flags the ghost: another total, a changed or added warehouse cell, a cell gone, and an entry no part matched is reported unused; the same number written another way still matches', () => {
+  const cases: Array<[string, string, [string, string, string, string, string], string]> = [
+    ['total changed', '6', ['6', '0', '0', '0', '0'], 'QOBLEX_GHOST_STOCK'],
+    ['warehouse cell changed', '5', ['4', '1', '0', '0', '0'], 'QOBLEX_GHOST_STOCK'],
+    ['a cell added', '5', ['4', '0', '0', '0', '1'], 'QOBLEX_GHOST_STOCK'],
+    ['total gone (blank) with the cell still there', '', ['5', '0', '0', '0', '0'], 'SOURCE_UNREADABLE'],
+  ]
+  for (const [label, total, cells, expected] of cases) {
+    const r = read(acceptedExport([TYPED_A, ghostA(total, cells)], ACCEPT_A5))
+    assert.ok(r.ok, label)
+    assert.equal(reason(r.value.stock), expected, label)
+    if (expected === 'QOBLEX_GHOST_STOCK') {
+      assert.equal(reason(r.value.products), total === '6' ? 'QOBLEX_GHOST_STOCK' : 'ok', `${label}: the products part judges the total alone`)
+      // the entry is unused only when neither part matched it (the products part still matches the unchanged total)
+      assert.deepEqual(r.value.evidence.acceptedGhostsUnused, total === '6' ? ['SYN-A'] : [], label)
+      assert.equal(r.value.evidence.stock.ghostRows[0]!.accepted, undefined, label)
+    }
+  }
+  const same = read(acceptedExport([TYPED_A, ghostA('5.000000', ['5.000000', '0.000000', '0', '0', '0'])], ACCEPT_A5))
+  assert.ok(same.ok)
+  assert.equal(reason(same.value.stock), 'ok', 'compared as numbers')
+})
+
+// [mutation: the cancelling cells of a zero-total ghost are not part of the match]
+test('a zero-total ghost over cancelling cells is accepted by its cells and re-flagged when one cell moves', () => {
+  const list = acceptedCsv([['SYN-A', 'MIL1', '5', 'owner ruled'], ['SYN-A', 'CAMBRIDGE', '-5', 'owner ruled']])
+  const ok = read(acceptedExport([TYPED_A, ghostA('0', ['5', '-5', '0', '0', '0'])], list))
+  assert.ok(ok.ok)
+  assert.equal(reason(ok.value.stock), 'ok', JSON.stringify(ok.value.stock))
+  assert.equal(reason(ok.value.products), 'ok')
+  assert.deepEqual(ok.value.evidence.stock.ghostRows[0]!.accepted, [{ cell: 'MIL1', quantity: '5' }, { cell: 'CAMBRIDGE', quantity: '-5' }])
+  const moved = read(acceptedExport([TYPED_A, ghostA('0', ['6', '-6', '0', '0', '0'])], list))
+  assert.ok(moved.ok)
+  assert.equal(reason(moved.value.stock), 'QOBLEX_GHOST_STOCK')
+})
+
+// [mutation: one accepted ghost accepts every ghost of the file (L8)]
+test('one file with several ghosts: only the listed SKU is accepted, the other still refuses the part', () => {
+  const typedB = nativeRow({ sku: 'SYN-B', total: '2', cells: ['2', '0', '0', '0', '0'] })
+  const ghostB = nativeRow({ sku: 'SYN-B', type: 'Unknown', total: '3', cells: ['3', '0', '0', '0', '0'] })
+  const r = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0']), typedB, ghostB], ACCEPT_A5))
+  assert.ok(r.ok)
+  assert.equal(reason(r.value.stock), 'QOBLEX_GHOST_STOCK')
+  assert.equal(reason(r.value.products), 'QOBLEX_GHOST_STOCK')
+  assert.deepEqual(r.value.evidence.stock.ghostRows.map((g) => [g.sku, g.accepted !== undefined]).sort(), [['SYN-A', true], ['SYN-B', false]])
+  const both = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0']), typedB, ghostB], acceptedCsv([['SYN-A', 'TOTAL', '5', 'r'], ['SYN-A', 'MIL1', '5', 'r'], ['SYN-B', 'TOTAL', '3', 'r'], ['SYN-B', 'MIL1', '3', 'r']])))
+  assert.ok(both.ok)
+  assert.equal(reason(both.value.stock), 'ok')
+  assert.equal(reason(both.value.products), 'ok')
+})
+
+// [mutation: a list that is not the layout is read anyway]
+test('an accepted-ghost list that is not exactly the layout makes the stock and products parts unreadable (ACCEPTED_GHOSTS_REFUSED), and the incoming part is untouched', () => {
+  const header = 'sku,cell,quantity,reason'
+  for (const [label, text] of [
+    ['another header', ['sku,warehouse,quantity,reason', 'SYN-A,TOTAL,5,r', ''].join('\r\n')],
+    ['a zero quantity', [header, 'SYN-A,TOTAL,0,r', ''].join('\r\n')],
+    ['a quantity that is not a decimal', [header, 'SYN-A,TOTAL,five,r', ''].join('\r\n')],
+    ['no reason', [header, 'SYN-A,TOTAL,5,', ''].join('\r\n')],
+    ['a repeated (SKU, cell)', [header, 'SYN-A,TOTAL,5,r', 'SYN-A,TOTAL,5,r', ''].join('\r\n')],
+    ['a lower-case cell', [header, 'SYN-A,mil1,5,r', ''].join('\r\n')],
+    ['a SKU that is not the export\'s own text', [header, ' SYN-A,TOTAL,5,r', ''].join('\r\n')],
+    ['a short row', [header, 'SYN-A,TOTAL,5', ''].join('\r\n')],
+  ] as Array<[string, string]>) {
+    const r = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])], text))
+    assert.ok(r.ok, label)
+    assert.equal(reason(r.value.stock), 'ACCEPTED_GHOSTS_REFUSED', label)
+    assert.equal(reason(r.value.products), 'ACCEPTED_GHOSTS_REFUSED', label)
+  }
+})
+
+// [mutation: the list digest not checked / the list allowed to be a part file]
+test('the accepted-ghost list is a digest-checked file of its own: a wrong digest leaves the parts unreadable, a part file or the renames list named for it is MANIFEST_INCONSISTENT', () => {
+  const wrong = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])], ACCEPT_A5, { declared: sha256('other') }))
+  assert.ok(wrong.ok)
+  assert.equal(reason(wrong.value.stock), 'SOURCE_UNREADABLE')
+  assert.equal(reason(wrong.value.products), 'SOURCE_UNREADABLE')
+  const asPart = read(acceptedExport([TYPED_A], ACCEPT_A5, { mutate: (m) => { m.acceptedGhosts = { file: 'stock.csv', sha256: (m.stock as { sha256: string }).sha256 } } }))
+  assert.equal(asPart.ok ? 'ok' : asPart.reason, 'MANIFEST_INCONSISTENT')
+  const asRenames = read(acceptedExport([TYPED_A], ACCEPT_A5, { mutate: (m) => { m.skuRenames = { file: 'accepted.csv', sha256: sha256(ACCEPT_A5) } } }))
+  assert.equal(asRenames.ok ? 'ok' : asRenames.reason, 'MANIFEST_INCONSISTENT')
+})
+
+// [mutation: an unlisted ghost is accepted because a list exists]
+test('with a list present, a ghost whose SKU is not listed is still refused, and a listed SKU with no ghost is reported unused', () => {
+  const r = read(acceptedExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])], acceptedCsv([['SYN-Z', 'TOTAL', '5', 'r']])))
+  assert.ok(r.ok)
+  assert.equal(reason(r.value.stock), 'QOBLEX_GHOST_STOCK')
+  assert.deepEqual(r.value.evidence.acceptedGhostsUnused, ['SYN-Z'])
+  const noList = read(nativeExport([TYPED_A, ghostA('5', ['5', '0', '0', '0', '0'])]))
+  assert.ok(noList.ok)
+  assert.equal(noList.value.evidence.acceptedGhostsSha256, undefined)
+  assert.equal(reason(noList.value.stock), 'QOBLEX_GHOST_STOCK')
 })

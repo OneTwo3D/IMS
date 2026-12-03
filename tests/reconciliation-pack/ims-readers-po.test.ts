@@ -21,7 +21,7 @@ function fake(answer: (sql: string, values?: unknown[]) => Array<Record<string, 
     },
   }
 }
-const sectionOf = async <K extends 'purchaseOrders' | 'transitSchedule' | 'fxRates' | 'firstLoadProvenance' | 'xeroPostedRates'>(name: K, client: ImsQueryClient, asOf?: string, rowCap?: number) => {
+const sectionOf = async <K extends 'purchaseOrders' | 'transitSchedule' | 'fxRates' | 'firstLoadProvenance' | 'skuRenamesFact' | 'xeroPostedRates'>(name: K, client: ImsQueryClient, asOf?: string, rowCap?: number) => {
   const read = await readImsSnapshot(client, { sections: [name], ...(asOf !== undefined ? { asOf } : {}), ...(rowCap !== undefined ? { rowCap } : {}) })
   assert.ok(read.ok)
   return read.sections[name]!
@@ -167,7 +167,25 @@ test('fxRates: reads every row quoted FROM the base currency (bound), exact deci
   assert.equal(await reason([]), 'ok')
 })
 
-// ---- firstLoadProvenance ---------------------------------------------------------------------------------------------------------
+// ---- firstLoadProvenance and the sku-renames fact ------------------------------------------------------------------------------
+
+// [mutation: the fact is read as part of the provenance section / a malformed value is trusted / a second record is ignored]
+test('skuRenamesFact: its own section; the SHA-256, the sentinel none, null for no record or no fact; a malformed value or two records is unreadable, never trusted', async () => {
+  const digest = 'c'.repeat(64)
+  const answer = (runs: Array<Record<string, unknown>>) => (sql: string) => (/FROM first_load_apply_runs/.test(sql) ? runs : [])
+  const read = async (runs: Array<Record<string, unknown>>) => sectionOf('skuRenamesFact', fake(answer(runs)))
+  const client = fake(answer([{ recorded: digest }]))
+  const withDigest = await sectionOf('skuRenamesFact', client)
+  assert.ok(withDigest.ok && withDigest.value === digest)
+  assert.match(client.sent.find((q) => /FROM first_load_apply_runs/.test(q.sql))!.sql, /facts->>'skuRenamesSha256'/)
+  assert.doesNotMatch(client.sent.map((q) => q.sql).join('\n'), /activity_logs/, 'the fact does not depend on the purchase-order attribution reads')
+  const none = await read([{ recorded: 'none' }])
+  assert.ok(none.ok && none.value === 'none')
+  for (const runs of [[], [{ recorded: null }]]) { const s = await read(runs); assert.ok(s.ok && s.value === null) }
+  for (const bad of ['nope', 'A'.repeat(64), '']) { const s = await read([{ recorded: bad }]); assert.ok(!s.ok && s.reason === 'SOURCE_UNREADABLE', bad) }
+  const two = await read([{ recorded: digest }, { recorded: digest }])
+  assert.ok(!two.ok && two.reason === 'DUPLICATE_KEY')
+})
 
 // [mutation: provenance inferred without the run id / the actor kind not required / existence not counted]
 test('firstLoadProvenance: the run record (orders emitted and failed) and every order carrying THAT run\'s system-actor creation row, with how many of them still exist; no run record is null; two records, a repeated order id or a bad count is unreadable', async () => {
@@ -176,7 +194,7 @@ test('firstLoadProvenance: the run record (orders emitted and failed) and every 
   const client = fake(answer([run()], [{ id: 'po1' }, { id: 'po2' }]))
   const section = await sectionOf('firstLoadProvenance', client)
   assert.ok(section.ok)
-  assert.deepEqual(section.value, { runId: 'run-1', status: 'VERIFIED', journalEmitted: 2, journalFailed: 0, attributed: ['po1', 'po2'], attributedExisting: 2, skuRenamesSha256: null })
+  assert.deepEqual(section.value, { runId: 'run-1', status: 'VERIFIED', journalEmitted: 2, journalFailed: 0, attributed: ['po1', 'po2'], attributedExisting: 2 })
   const log = client.sent.find((q) => /FROM activity_logs/.test(q.sql))!
   assert.match(log.sql, /"entityType"::text = 'PURCHASE_ORDER'/)
   assert.match(log.sql, /action = 'created'/)
@@ -189,13 +207,6 @@ test('firstLoadProvenance: the run record (orders emitted and failed) and every 
   const exist = client.sent.find((q) => /count\(\*\)/.test(q.sql))!
   assert.match(exist.sql, /FROM purchase_orders WHERE id = ANY/)
   assert.deepEqual(exist.values, [['po1', 'po2']])
-  // the sku-renames digest the apply recorded on the run record's facts: carried when it is a SHA-256, null when absent
-  const digest = 'c'.repeat(64)
-  const withDigest = await sectionOf('firstLoadProvenance', fake(answer([run({ renames_sha256: digest })], [])))
-  assert.ok(withDigest.ok && withDigest.value!.skuRenamesSha256 === digest)
-  assert.ok(section.value!.skuRenamesSha256 === null, 'a run without the fact reads null')
-  const badDigest = await sectionOf('firstLoadProvenance', fake(answer([run({ renames_sha256: 'nope' })], [])))
-  assert.ok(!badDigest.ok, 'a malformed recorded digest is unreadable, never trusted')
   const gone = await sectionOf('firstLoadProvenance', fake(answer([run()], [{ id: 'po1' }, { id: 'po2' }], '1')))
   assert.ok(gone.ok && gone.value!.attributedExisting === 1, 'a deleted attributed order is counted as missing')
   const none = await sectionOf('firstLoadProvenance', fake(answer([], [])))

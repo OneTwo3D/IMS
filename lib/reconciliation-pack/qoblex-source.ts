@@ -31,6 +31,10 @@
  *     list the first load was run with). IMS holds the renamed SKU and the export the source one, so without the list every rename would be a standing
  *     R14 and stock discrepancy. The list is judged by the first load's own rules (lib/first-load/sku-renames.ts) and applied to the stock, products
  *     and incoming parts; a list the rules refuse makes all three unreadable (SKU_RENAMES_REFUSED), and every rename applied is listed in the evidence.
+ *   - THE OWNER'S ACCEPTED GHOSTS are an optional input (`acceptedGhosts`, a `sku,cell,quantity,reason` file with a declared digest; accepted-ghosts.ts). A ghost row
+ *     that holds stock whose SKU AND quantities all equal the entries listed for that SKU no longer makes the part unreadable: it is listed in the evidence as an
+ *     accepted ghost. Any quantity that differs, and any ghost not listed, is QOBLEX_GHOST_STOCK as before. An unusable list is ACCEPTED_GHOSTS_REFUSED on the
+ *     stock and products parts.
  *   - THE EXPORT IS PARSED BY THE FIRST-LOAD INGEST (lib/first-load/ingest.ts), not by a parser of its own: a malformed header, a rejected
  *     row, an unknown or repeated location, a SKU that is not a valid SKU, a non-decimal quantity (a negative one is data: an oversold position is compared as it is), a repeated (SKU, location)
  *     that is not told apart by distinct lot references, an empty file: each makes that part unreadable.
@@ -53,6 +57,7 @@ import { QOBLEX_NATIVE_COLUMN_MAP, QOBLEX_NATIVE_PO_COLUMN_MAP } from '@/lib/rec
 import { DuplicateMemberError, parseJsonNoDuplicates } from '@/lib/ops/strict-json'
 import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
 import { parseDecimalStrict } from '@/lib/reconciliation-pack/compare'
+import { AcceptedGhostsRefused, emptyAcceptedGhosts, matchAcceptedGhost, parseAcceptedGhosts, type AcceptedGhostList, type GhostCell } from '@/lib/reconciliation-pack/accepted-ghosts'
 import {
   PACK_CADENCE_MAX_AGE_MS,
   QOBLEX_BASE_CURRENCY,
@@ -83,8 +88,8 @@ export type QoblexPurchaseOrders = { keyPrefix: string; lines: QoblexPoLine[] }
 export type QoblexDatasetEvidence = {
   /** Rows the native map's closed skip lists left out, by the value that skipped them (`ghost row dropped` included). */
   rowsSkipped: Record<string, number>
-  /** Ghost rows dropped, with their quantity cell as written (a non-zero one makes the part unreadable, so a listed one is zero or blank). */
-  ghostRows: Array<{ sku: string; quantity: string; /** the non-blank warehouse cells as written (`CODE=value; ...`) */ cells: string; /** total AND every warehouse cell blank or zero */ zero: boolean }>
+  /** Ghost rows dropped, with their quantity cell as written. One that holds stock and is not `accepted` makes the part unreadable (QOBLEX_GHOST_STOCK), so a listed one is zero, blank or accepted. */
+  ghostRows: Array<{ sku: string; quantity: string; /** present only on a ghost holding stock that the owner's accepted-ghost list covers, exactly: the non-zero quantities accepted (`TOTAL` or a warehouse code) */ accepted?: GhostCell[]; /** the non-blank warehouse cells as written (`CODE=value; ...`) */ cells: string; /** total AND every warehouse cell blank or zero */ zero: boolean }>
   /** SKUs read as 0 on hand because the total was blank and every warehouse cell was blank or zero (BLANK_STOCK_AS_ZERO). */
   blankAsZero: string[]
 }
@@ -95,6 +100,10 @@ export type QoblexReadEvidence = {
   skuRenames: Array<{ from: string; to: string; cells: number }>
   /** The digest of the renames list the manifest names (checked against the bytes read); absent/null when the manifest names none. R14 compares it with the one the first load recorded at apply. */
   skuRenamesSha256?: string | null
+  /** The digest of the accepted-ghost list the manifest names (checked against the bytes read); absent/null when it names none. */
+  acceptedGhostsSha256?: string | null
+  /** SKUs of the accepted-ghost list that matched no ghost row of the stock or products part (stale or mistyped entries, or a quantity that changed): reported, never judged. */
+  acceptedGhostsUnused?: string[]
 }
 export const emptyQoblexEvidence = (): QoblexReadEvidence => ({ stock: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, products: { rowsSkipped: {}, ghostRows: [], blankAsZero: [] }, skuRenames: [] })
 export type QoblexPart<T> = { ok: true; value: T } | { ok: false; reason: PackReasonCode }
@@ -131,7 +140,7 @@ const NATIVE_PO_MAP_SHA256 = createHash('sha256').update(QOBLEX_NATIVE_PO_COLUMN
 type Reference = { file: string; sha256: string }
 type PartSpec = { file: string; sha256: string; columnMap: Reference | null }
 type PoSpec = PartSpec & { keyPrefix: string }
-type Manifest = { exportedAt: string; asOf: string; locations: QoblexLocation[]; stock: PartSpec | null; products: PartSpec | null; purchaseOrders: PoSpec | null; skuRenames: Reference | null }
+type Manifest = { exportedAt: string; asOf: string; locations: QoblexLocation[]; stock: PartSpec | null; products: PartSpec | null; purchaseOrders: PoSpec | null; skuRenames: Reference | null; acceptedGhosts: Reference | null }
 
 function record(value: unknown, keys: readonly string[], required: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) return bad()
@@ -173,7 +182,7 @@ export function parseQoblexManifest(text: string): Manifest {
   let raw: unknown
   // A member named twice (two threePl on a location, say) is a manifest that says two things: refused whole (lib/ops/strict-json.ts).
   try { raw = parseJsonNoDuplicates(text) } catch (error) { return bad(error instanceof DuplicateMemberError ? 'MANIFEST_INCONSISTENT' : 'SOURCE_UNREADABLE') }
-  const r = record(raw, ['formatVersion', 'exportedAt', 'asOf', 'baseCurrency', 'locations', 'stock', 'products', 'purchaseOrders', 'skuRenames'], ['formatVersion', 'exportedAt', 'asOf', 'baseCurrency', 'locations'])
+  const r = record(raw, ['formatVersion', 'exportedAt', 'asOf', 'baseCurrency', 'locations', 'stock', 'products', 'purchaseOrders', 'skuRenames', 'acceptedGhosts'], ['formatVersion', 'exportedAt', 'asOf', 'baseCurrency', 'locations'])
   if (r.formatVersion !== QOBLEX_MANIFEST_VERSION) return bad()
   if (r.baseCurrency !== QOBLEX_BASE_CURRENCY) return bad('CURRENCY_UNKNOWN')
   if (typeof r.exportedAt !== 'string' || !ISO_UTC_RE.test(r.exportedAt) || Number.isNaN(Date.parse(r.exportedAt))) return bad()
@@ -191,6 +200,7 @@ export function parseQoblexManifest(text: string): Manifest {
   const products = r.products === undefined ? null : partSpec(r.products)
   const purchaseOrders = r.purchaseOrders === undefined ? null : poSpec(r.purchaseOrders)
   const skuRenames = r.skuRenames === undefined ? null : reference(r.skuRenames)
+  const acceptedGhosts = r.acceptedGhosts === undefined ? null : reference(r.acceptedGhosts)
   // ONE FILE, ONE CLAIM. Every reference to a file, a data file or a column map, in any part, is gathered. A file name is judged
   // CASE-INSENSITIVELY (two names that differ only in case could be one file on a case-folding file system, so they are refused, not
   // guessed apart); every reference to it must spell it identically and declare the same sha256. A file is never both a data file and a
@@ -207,6 +217,11 @@ export function parseQoblexManifest(text: string): Manifest {
     if (refs.some((ref) => ref.file.toLowerCase() === skuRenames.file.toLowerCase())) return bad('MANIFEST_INCONSISTENT')
     refs.push({ file: skuRenames.file, sha256: skuRenames.sha256, role: 'data' })
   }
+  // The accepted-ghost list is its own file as well.
+  if (acceptedGhosts !== null) {
+    if (refs.some((ref) => ref.file.toLowerCase() === acceptedGhosts.file.toLowerCase())) return bad('MANIFEST_INCONSISTENT')
+    refs.push({ file: acceptedGhosts.file, sha256: acceptedGhosts.sha256, role: 'data' })
+  }
   const byName = new Map<string, (typeof refs)[number]>()
   for (const ref of refs) {
     const seen = byName.get(ref.file.toLowerCase())
@@ -220,7 +235,7 @@ export function parseQoblexManifest(text: string): Manifest {
   }
   // The incoming report is its own file: sharing the stock report's file would read one set of bytes as two different reports.
   if (purchaseOrders !== null && [stock, products].some((other) => other !== null && other.file.toLowerCase() === purchaseOrders.file.toLowerCase())) return bad('MANIFEST_INCONSISTENT')
-  return { exportedAt: r.exportedAt, asOf, locations, stock, products, purchaseOrders, skuRenames }
+  return { exportedAt: r.exportedAt, asOf, locations, stock, products, purchaseOrders, skuRenames, acceptedGhosts }
 }
 
 /**
@@ -312,16 +327,22 @@ function assertRawIdentities(bytes: Uint8Array, dataset: 'stock-lots' | 'product
 const isZeroQuantity = (quantity: string): boolean => quantity.trim() === '' || (parseDecimalStrict(quantity.trim())?.isZero() ?? false)
 
 /** Reads what a native ingest skipped, dropped or read as zero into the run's evidence (before any later check can refuse the part, so a refused part is still explained). */
-function collectEvidence(dataset: 'stock-lots' | 'products', out: IngestedDataset, evidence: QoblexReadEvidence): void {
+function collectEvidence(dataset: 'stock-lots' | 'products', out: IngestedDataset, evidence: QoblexReadEvidence, accepted: AcceptedGhostList, matched: Set<string>): void {
   const into = dataset === 'stock-lots' ? evidence.stock : evidence.products
   for (const [kind, count] of Object.entries(out.rowsSkipped)) into.rowsSkipped[kind] = (into.rowsSkipped[kind] ?? 0) + count
   for (const note of out.notes ?? []) {
-    if (note.code === 'GHOST_ROW_DROPPED' && note.sku !== undefined) into.ghostRows.push({ sku: note.sku, quantity: note.quantity ?? '', cells: note.cells ?? '', zero: note.zero ?? isZeroQuantity(note.quantity ?? '') })
+    if (note.code === 'GHOST_ROW_DROPPED' && note.sku !== undefined) {
+      const ghost = { sku: note.sku, quantity: note.quantity ?? '', cells: note.cells ?? '', zero: note.zero ?? isZeroQuantity(note.quantity ?? '') }
+      // A ghost that holds stock is accepted only on the owner's exact, per-quantity entry (accepted-ghosts.ts); the products part reads the total alone.
+      const covered = ghost.zero ? null : matchAcceptedGhost(accepted, ghost, dataset === 'products')
+      if (covered !== null) matched.add(ghost.sku)
+      into.ghostRows.push(covered === null ? ghost : { ...ghost, accepted: covered })
+    }
     if (note.code === 'BLANK_STOCK_AS_ZERO' && note.sku !== undefined) into.blankAsZero.push(note.sku)
   }
 }
 
-function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spec: PartSpec, files: Files, evidence: QoblexReadEvidence): IngestedDataset {
+function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spec: PartSpec, files: Files, evidence: QoblexReadEvidence, accepted: AcceptedGhostList, matched: Set<string>): IngestedDataset {
   const bytes = files.read({ file: spec.file, sha256: spec.sha256 })
   let mapping = null
   if (dataset === 'purchase-order-lines' && spec.columnMap === null) return bad('COLUMN_MAP_NOT_NATIVE')
@@ -335,7 +356,7 @@ function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spe
     if (mapping === null) return bad()
   }
   const out = ingestDataset(dataset, bytes, spec.file, mapping)
-  if (dataset !== 'purchase-order-lines') collectEvidence(dataset, out, evidence)
+  if (dataset !== 'purchase-order-lines') collectEvidence(dataset, out, evidence, accepted, matched)
   assertRawIdentities(bytes, dataset, mapping)
   // Nothing rejected, nothing set aside unaccounted, and not empty: a file that yields no rows says nothing about the stock.
   // EVERY data row is accounted for: none rejected, and the records read are exactly the rows kept. Every row the native map skips or drops is COUNTED by
@@ -346,9 +367,19 @@ function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spe
   if (out.rejected.length > 0 || out.recordsRead !== out.rows.length || (out.rows.length === 0 && dataset !== 'purchase-order-lines')) return bad()
   // A ghost row is dropped, and the ingest reports its quantity and warehouse cells. A ghost is zero only when the total AND every warehouse cell is
   // blank or zero (a total of 0 over MIL1 +5 / CAMBRIDGE -5 is stock). A ghost holding stock is stock the pack was shown and would discard: the part is
-  // inconclusive, never read without it (and first load and pack would otherwise agree on the loss by construction).
-  if (dataset !== 'purchase-order-lines' && (dataset === 'stock-lots' ? evidence.stock : evidence.products).ghostRows.some((ghost) => !ghost.zero)) return bad('QOBLEX_GHOST_STOCK')
+  // inconclusive, never read without it (and first load and pack would otherwise agree on the loss by construction) unless the owner accepted exactly that
+  // ghost, SKU and quantities, in the accepted-ghost list (collectEvidence marks it `accepted`).
+  if (dataset !== 'purchase-order-lines' && (dataset === 'stock-lots' ? evidence.stock : evidence.products).ghostRows.some((ghost) => !ghost.zero && ghost.accepted === undefined)) return bad('QOBLEX_GHOST_STOCK')
   return out
+}
+
+/** The owner's accepted-ghost list, read once with its digest checked on the bytes read; a list that is not exactly the layout is ACCEPTED_GHOSTS_REFUSED. */
+function acceptedGhostsOf(reference: Reference, files: Files, evidence: QoblexReadEvidence): AcceptedGhostList {
+  const bytes = files.read(reference)
+  let list: AcceptedGhostList
+  try { list = parseAcceptedGhosts(bytes) } catch (error) { return error instanceof AcceptedGhostsRefused ? bad('ACCEPTED_GHOSTS_REFUSED') : bad() }
+  evidence.acceptedGhostsSha256 = reference.sha256
+  return list
 }
 
 type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown }
@@ -539,9 +570,13 @@ export function readQoblexExport(dir: string, asOf: string, now: Date): QoblexRe
     // Every part is ingested once, raw; the first load's renames (when the manifest names them) are then judged against what the parts hold and applied.
     const evidence = emptyQoblexEvidence()
     const raw: RawSets = {}
-    if (manifest.stock !== null) raw['stock-lots'] = settle(() => ingest('stock-lots', manifest.stock!, files, evidence))
-    if (manifest.products !== null) raw.products = settle(() => ingest('products', manifest.products!, files, evidence))
-    if (manifest.purchaseOrders !== null) raw['purchase-order-lines'] = settle(() => ingest('purchase-order-lines', manifest.purchaseOrders!, files, evidence))
+    // The owner's accepted ghosts are read first (the stock and products parts judge their ghost rows against them); an unusable list refuses those two parts.
+    const matched = new Set<string>()
+    const accepted: Settled<AcceptedGhostList> = manifest.acceptedGhosts === null ? { ok: true, value: emptyAcceptedGhosts() } : settle(() => acceptedGhostsOf(manifest.acceptedGhosts!, files, evidence))
+    if (manifest.stock !== null) raw['stock-lots'] = settle(() => ingest('stock-lots', manifest.stock!, files, evidence, unsettle(accepted), matched))
+    if (manifest.products !== null) raw.products = settle(() => ingest('products', manifest.products!, files, evidence, unsettle(accepted), matched))
+    if (manifest.purchaseOrders !== null) raw['purchase-order-lines'] = settle(() => ingest('purchase-order-lines', manifest.purchaseOrders!, files, evidence, emptyAcceptedGhosts(), matched))
+    if (accepted.ok) evidence.acceptedGhostsUnused = [...accepted.value.bySku.keys()].filter((sku) => !matched.has(sku)).sort()
     const renames: Settled<Renames> = manifest.skuRenames === null ? { ok: true, value: null } : settle(() => renamesOf(manifest.skuRenames!, files, raw, evidence))
     const stock = manifest.stock === null ? ({ ok: false, reason: 'SOURCE_UNREADABLE' } as const) : part(() => stockOf(datasetOf('stock-lots', raw, renames), manifest.locations))
     const products = manifest.products === null ? ({ ok: false, reason: 'SOURCE_UNREADABLE' } as const) : part(() => productsOf(datasetOf('products', raw, renames)))
