@@ -14,6 +14,8 @@ import {
   cronRateLimitDailyBudgetKey,
   cronScheduleHash,
   cronScheduleProfile,
+  cronMaxGapMs,
+  resolveCronMaxGap,
   cronXeroDailyBudget,
   XERO_DAILY_BUDGET_CEILING,
   XERO_LIVE_CRON_JOBS,
@@ -382,6 +384,28 @@ test('daily job: a retry and a run 500 ms early are admitted, a fourth run insid
   assert.equal(await admitAt(backend, setNow, 'backup', START + 5 * MINUTE), true, 'operator retry')
   assert.equal(await admitAt(backend, setNow, 'backup', START + DAY - 500), true)
   assert.equal(await admitAt(backend, setNow, 'backup', START + DAY - 400), false)
+})
+
+test('max gap is the LONGEST gap between firings: lists, steps, restricted days, and unreadable is null', () => {
+  assert.equal(cronMaxGapMs('0 * * * *'), HOUR)
+  assert.equal(cronMaxGapMs('*/15 * * * *'), 15 * MINUTE)
+  assert.equal(cronMaxGapMs('0 */2 * * *'), 2 * HOUR)
+  assert.equal(cronMaxGapMs('0 9,17 * * *'), 16 * HOUR, 'the 17:00 to 09:00 stretch is the longest')
+  assert.equal(cronMaxGapMs('30 3 * * *'), 24 * HOUR)
+  assert.equal(cronMaxGapMs('0 */6 * * 1'), 7 * 24 * HOUR - 18 * HOUR, 'last Monday firing at 18:00 to the next at 00:00')
+  assert.equal(cronMaxGapMs('0 3 * * 1'), 7 * 24 * HOUR)
+  assert.equal(cronMaxGapMs('not a cron'), null)
+  assert.equal(cronMaxGapMs('0 0 1 1 *') != null, true)
+})
+
+test('resolveCronMaxGap: saved schedule wins, no row uses the registry default, an unreadable saved value or unknown job fails closed', () => {
+  const dflt = resolveCronMaxGap('mintsoft-stock-sync', null)
+  assert.deepEqual(dflt.ok && dflt.maxGapMs, HOUR)
+  const saved = resolveCronMaxGap('mintsoft-stock-sync', '0 */2 * * *')
+  assert.equal(saved.ok && saved.maxGapMs, 2 * HOUR)
+  const bad = resolveCronMaxGap('mintsoft-stock-sync', 'every tuesday')
+  assert.equal(bad.ok, false)
+  assert.equal(resolveCronMaxGap('no-such-job', null).ok, false)
 })
 
 test('cadence is the shortest real gap between firings, including restricted days, lists and steps', () => {

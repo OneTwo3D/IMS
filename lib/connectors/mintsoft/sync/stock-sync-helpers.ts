@@ -177,6 +177,25 @@ export function sanitizeMintsoftThresholds(input: {
   } satisfies Prisma.InputJsonObject
 }
 
+/**
+ * HOW OLD THE PREVIOUS RUN MAY BE and still count as "the run before" for align-down's persistence evidence (minutes).
+ * Three sync intervals plus the LONGEST gap the cron schedule leaves between two firings: a binding is only due once its frequency has
+ * passed AND the cron has fired, so with a 2-hourly cron and a 15-minute frequency consecutive runs are ~120 minutes apart, which a
+ * fixed 60-minute allowance (the hourly default) would call "too old" on every run, so align-down would re-arm forever and never write off.
+ * Null when the cron schedule is unknown: the caller must NOT fire align-down on evidence whose age it cannot judge.
+ */
+export const ALIGN_DOWN_EVIDENCE_GAP_CAP_MINUTES = 26 * 60
+export const ALIGN_DOWN_EVIDENCE_WINDOW_CAP_MINUTES = 48 * 60
+export function alignDownEvidenceWindowMinutes(syncFrequencyMinutes: number, cronMaxGapMs: number | null): number | null {
+  if (cronMaxGapMs == null || !Number.isFinite(cronMaxGapMs) || cronMaxGapMs <= 0) return null
+  // The gap term is capped at 26h (a daily cron plus DST and jitter) and the whole window at 48h: a weekly or yearly schedule must not make
+  // week-old or year-old evidence "the run before"; beyond the caps the run re-arms ("Previous run too old").
+  // A daily-or-sparser schedule gets the full 26h: a daily firing in the host's time zone is 25h apart across a DST change.
+  const rawGapMinutes = Math.ceil(cronMaxGapMs / 60_000)
+  const gapMinutes = rawGapMinutes >= 24 * 60 ? ALIGN_DOWN_EVIDENCE_GAP_CAP_MINUTES : rawGapMinutes
+  return Math.min(3 * Math.max(1, syncFrequencyMinutes) + gapMinutes, ALIGN_DOWN_EVIDENCE_WINDOW_CAP_MINUTES)
+}
+
 export function isMintsoftBindingDue(
   lastStockSyncAt: Date | null,
   syncFrequencyMinutes: number,
@@ -439,6 +458,8 @@ export type MintsoftAlignDownInput = {
    * its edge, and a frequency below the cron interval never fired.
    */
   previousRunStartedAt?: Date | string | null
+  /** Set when the run cannot judge the previous run's age (the cron schedule is unreadable): every would-be action holds with this reason. */
+  scheduleHoldReason?: string
   /**
    * The OPEN QTY_MISMATCH discrepancy recorded by a PREVIOUS run, read BEFORE this
    * run upserts it. Null when this is the first run that sees the mismatch.
@@ -588,6 +609,8 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
       gate: 'unlinked',
     }
   }
+
+  if (input.scheduleHoldReason) return { action: 'hold', reason: input.scheduleHoldReason }
 
   const prior = input.priorDiscrepancy
   const priorSeenAt = prior ? new Date(prior.lastSeenAt).getTime() : null

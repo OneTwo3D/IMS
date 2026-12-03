@@ -114,6 +114,8 @@ export type CronScheduleProfile = {
   cadenceMs: number
   /** Most firings in any one UTC day. */
   maxPerDay: number
+  /** LONGEST gap between two consecutive firings (a year when it fires fewer than twice). */
+  maxGapMs: number
 }
 
 const profileCache = new Map<string, CronScheduleProfile | null>()
@@ -129,19 +131,29 @@ export function cronScheduleProfile(expression: string): CronScheduleProfile | n
     // Day-of-month/day-of-week OR matches shift with the year, so take them over a full 28-year weekday/leap cycle.
     const minutesOfDay = c.hours.flatMap((h) => c.minutes.map((m) => h * 60 + m)).sort((a, b) => a - b)
     let gapMin = Infinity
-    for (let i = 1; i < minutesOfDay.length; i += 1) gapMin = Math.min(gapMin, minutesOfDay[i] - minutesOfDay[i - 1])
+    let longestGapMin = 0
+    for (let i = 1; i < minutesOfDay.length; i += 1) {
+      gapMin = Math.min(gapMin, minutesOfDay[i] - minutesOfDay[i - 1])
+      longestGapMin = Math.max(longestGapMin, minutesOfDay[i] - minutesOfDay[i - 1])
+    }
     const start = Date.UTC(CYCLE_START_YEAR, 0, 1)
     const days = (Date.UTC(CYCLE_START_YEAR + CYCLE_YEARS, 0, 1) - start) / DAY_MS
     let lastDay = -1
     for (let day = 0; day < days; day += 1) {
       if (!dayMatches(c, new Date(start + day * DAY_MS))) continue
       if (lastDay >= 0) {
-        gapMin = Math.min(gapMin, (day - lastDay) * 1440 + minutesOfDay[0] - minutesOfDay[minutesOfDay.length - 1])
+        const across = (day - lastDay) * 1440 + minutesOfDay[0] - minutesOfDay[minutesOfDay.length - 1]
+        gapMin = Math.min(gapMin, across)
+        longestGapMin = Math.max(longestGapMin, across)
       }
       lastDay = day
     }
     if (lastDay >= 0) {
-      profile = { cadenceMs: Number.isFinite(gapMin) ? gapMin * MINUTE_MS : 366 * DAY_MS, maxPerDay: minutesOfDay.length }
+      profile = {
+        cadenceMs: Number.isFinite(gapMin) ? gapMin * MINUTE_MS : 366 * DAY_MS,
+        maxPerDay: minutesOfDay.length,
+        maxGapMs: Number.isFinite(gapMin) ? longestGapMin * MINUTE_MS : 366 * DAY_MS,
+      }
     }
   }
   profileCache.set(expression, profile)
@@ -151,6 +163,28 @@ export function cronScheduleProfile(expression: string): CronScheduleProfile | n
 /** Shortest interval between two firings of a 5-field cron expression, in ms, or null when it cannot be read. */
 export function cronCadenceMs(expression: string): number | null {
   return cronScheduleProfile(expression)?.cadenceMs ?? null
+}
+
+/** LONGEST interval between two consecutive firings of a 5-field cron expression, in ms, or null when it cannot be read. */
+export function cronMaxGapMs(expression: string): number | null {
+  return cronScheduleProfile(expression)?.maxGapMs ?? null
+}
+
+/**
+ * The longest gap between firings of a registered cron job, from its EFFECTIVE schedule: the saved `cron_<job>_schedule` value
+ * (`savedSchedule`, null when no row), else the registry default. Unlike the rate-limit path (which falls back to the default for
+ * an unreadable saved value) this FAILS CLOSED: a saved schedule that cannot be read, or a job that is not registered, is
+ * `ok: false` with the reason, because the caller is deciding whether a safety gate may fire.
+ */
+export function resolveCronMaxGap(jobName: string, savedSchedule: string | null):
+  | { ok: true; maxGapMs: number; schedule: string }
+  | { ok: false; reason: string } {
+  const job = getAllCronJobs().find((j) => j.slug === jobName)
+  if (!job) return { ok: false, reason: `the ${jobName} schedule is not registered` }
+  const schedule = savedSchedule ?? job.defaultSchedule
+  const maxGapMs = cronMaxGapMs(schedule)
+  if (maxGapMs == null) return { ok: false, reason: `the saved schedule "${schedule}" cannot be read` }
+  return { ok: true, maxGapMs, schedule }
 }
 
 /**
