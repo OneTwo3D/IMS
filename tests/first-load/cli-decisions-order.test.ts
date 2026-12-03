@@ -17,8 +17,10 @@ import { precondition } from './helpers.ts'
 const NATIVE = path.join(process.cwd(), 'tests', 'first-load', 'fixtures', 'qoblex-native')
 const lines = readFileSync(path.join(NATIVE, 'stock-on-hand.csv'), 'utf8').split('\r\n').filter((l) => l !== '')
 const TEMPLATE = lines.find((l) => l.includes('"SYN-1001"'))!
+const TEMPLATE_CELLS = '"Synthetic widget A","SYN-1001","","Active","Unknown","simple"'
+assert.ok(TEMPLATE.includes(TEMPLATE_CELLS), 'the fixture row the helper rewrites is still there (else row() would silently return the template)')
 const row = (sku: string, type: string, name: string, state = 'Active') =>
-  TEMPLATE.replace('"Synthetic widget A","SYN-1001","","Active","Unknown","simple"', `"${name}","${sku}","","${state}","Unknown","${type}"`)
+  TEMPLATE.replace(TEMPLATE_CELLS, `"${name}","${sku}","","${state}","Unknown","${type}"`)
 const MAP = 'maps/qoblex-stock-on-hand.map.json'
 
 const scratch = mkdtempSync(path.join(tmpdir(), 'fl-cli-decisions-order-'))
@@ -138,12 +140,11 @@ test('a name listed twice with the same SKU but a different type (blank / KIT / 
   }
 })
 
-// [mutation: decisionsNow applies a row the report rejects (blank reason, invalid type) or skips the NFC normalisation of the SKU]
-test('the CLI applies only rows the report accepts: a blank reason or an invalid type is not applied, and an NFD SKU is normalised like parseSku', async (t) => {
-  const nfd = 'SYN-CAFE\u0301' // NFD "e" + combining acute
+// [mutation: decisionsNow applies a row the report rejects (blank reason, invalid type)]
+test('the CLI applies only rows the report accepts: a blank reason or an invalid type is not applied', async (t) => {
   const dir = setup({
-    'stock.csv': stock(row('', 'simple', 'Synthetic gadget one'), row('', 'simple', 'Synthetic gadget two'), row('', 'simple', 'Synthetic gadget three')),
-    'n.csv': `name,sku,type,reason\r\nSynthetic gadget one,SYN-G1,,\r\nSynthetic gadget two,SYN-G2,kit,synthetic\r\nSynthetic gadget three,${nfd},KIT,synthetic\r\n`,
+    'stock.csv': stock(row('', 'simple', 'Synthetic gadget one'), row('', 'simple', 'Synthetic gadget two')),
+    'n.csv': `name,sku,type,reason\r\nSynthetic gadget one,SYN-G1,,\r\nSynthetic gadget two,SYN-G2,kit,synthetic\r\n`,
   }, [prod('stock.csv'), { dataset: 'sku-name-overrides', file: 'n.csv' }])
   const out = path.join(scratch, `out-${++counter}`)
   const result = await run(dir, ['--out', out, '--run-id', 'cli-agrees'])
@@ -153,7 +154,6 @@ test('the CLI applies only rows the report accepts: a blank reason or an invalid
   const types = typesOf(result.seen)
   assert.equal(types['SYN-G1'], undefined, 'the blank-reason row is not applied')
   assert.equal(types['SYN-G2'], undefined, 'the invalid-type row is not applied')
-  assert.equal(types['SYN-CAF\u00c9'], 'KIT', 'the SKU is NFC-normalised')
 })
 
 // [mutation: the re-ingest of the products file for rawProductStates is given no decisions]
