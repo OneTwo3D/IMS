@@ -218,6 +218,15 @@ function roundingCouldExplain(expectedQty: number, remoteQty: number | null | un
 }
 
 /**
+ * THE ONLY SHAPE AN OPERATOR MAY RULE ON: at least one item, and NONE of them carries a readable `SourceLineId` (null, absent or blank), which is what an
+ * ASN made by hand in the warehouse's own UI looks like. A row with even one IMS-keyed or numeric-keyed item is not this shape: it can hold our own lines.
+ */
+export function isWarehouseMadeAsnShape(asn: WmsAsnRef): boolean {
+  const items = remoteItems(asn)
+  return items != null && items.length > 0 && items.every((item) => readMintsoftAsnItemLineIdentity(item).kind === 'unreadable')
+}
+
+/**
  * WHICH OF THE OPERATOR'S "WAREHOUSE-MADE" MARKS APPLY TO A ROW. None, for an ASN IMS has mapped as its own: the action that records a mark
  * refuses such an id, and this is the second line should one get in some other way (a mark, then IMS adopting that id). Kept here, with the
  * rest of what the map means, so the matcher decides nothing about mapped-ness.
@@ -226,7 +235,8 @@ export function foreignMarksThatApplyTo(
   mapState: MintsoftAsnMapState,
   foreignExternalAsnIds: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  return mapState !== 'unmapped' && mapState !== 'unknown' ? NO_FOREIGN_ASN_IDS : foreignExternalAsnIds
+  // Only for an ASN IMS has READ the map for and found unmapped; `unknown` (map unreadable) and `mapped` apply no mark: fail closed.
+  return mapState === 'unmapped' ? foreignExternalAsnIds : NO_FOREIGN_ASN_IDS
 }
 
 /**
@@ -256,10 +266,11 @@ export function compareMintsoftAsnAgainstExpectation(
   const remoteReference = rawString(asn.raw, REFERENCE_KEYS)
   if (remoteReference !== expectation.reference.trim()) return { kind: 'reference', remoteReference }
 
-  if (foreignExternalAsnIds.has(asn.externalAsnId)) return { kind: 'operatorMarkedForeign' }
-
   const items = remoteItems(asn)
   if (items?.some((item) => readMintsoftAsnItemLineIdentity(item).kind === 'unreadable')) {
+    // The operator's ruling applies HERE and nowhere else: only where the row would otherwise refuse as unreadable AND it is truly
+    // warehouse-made (every item without a SourceLineId). A mixed row carries some of our own ids and stays refused.
+    if (isWarehouseMadeAsnShape(asn) && foreignExternalAsnIds.has(asn.externalAsnId)) return { kind: 'operatorMarkedForeign' }
     // A warehouse-made ASN (every SourceLineId null) quoting our reference refuses too (o3d-66ca1): it can
     // never be proven not-ours from its content (a lost create plus a later product-link change would
     // defeat any such proof), so only an operator can say so.

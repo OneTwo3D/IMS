@@ -55,13 +55,18 @@ export function ForeignAsnMarksPanel({
     setMessage('')
     setFailed(false)
     startTransition(async () => {
-      const result = await action()
-      setFailed(!result.success)
-      setMessage(result.success ? (result.message ?? 'Done.') : (result.error ?? fallback))
-      if (result.success) {
-        setOpenId(null)
-        setReason('')
-        router.refresh()
+      try {
+        const result = await action()
+        setFailed(!result.success)
+        setMessage(result.success ? (result.message ?? 'Done.') : (result.error ?? fallback))
+        if (result.success) {
+          setOpenId(null)
+          setReason('')
+          router.refresh()
+        }
+      } catch (error) {
+        setFailed(true)
+        setMessage(error instanceof Error ? error.message : fallback)
       }
     })
   }
@@ -73,8 +78,12 @@ export function ForeignAsnMarksPanel({
           {openId === id ? (
             <div className="space-y-2">
               <p className="text-sm">
-                Mark {connectorLabel} ASN {id} as made by the warehouse, not by IMS? IMS will ignore it when creating an ASN for this order, and
-                will not track it. Check it in {connectorLabel} first: if it is really the ASN IMS sent, a second one will be created.
+                Mark {connectorLabel} ASN {id} as made by the warehouse, not by IMS? IMS will ignore it and will not track it.
+              </p>
+              <p className="text-sm font-medium text-amber-700 dark:text-amber-400">
+                After you confirm, IMS creates its own ASN for the same goods. Someone must get the warehouse to cancel or close ASN {id} and book
+                the goods in against IMS&apos;s ASN only. Goods booked in against ASN {id} never reach IMS, and booking in against both receives the
+                stock twice. Check the ASN in {connectorLabel} first: if it is really the one IMS sent, a duplicate will be created.
               </p>
               <Textarea
                 aria-label={`Reason ASN ${id} is warehouse-made`}

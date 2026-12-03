@@ -3,6 +3,7 @@ import {
   compareMintsoftAsnAgainstExpectation,
   describeMintsoftAsnDifference,
   foreignMarksThatApplyTo,
+  isWarehouseMadeAsnShape,
   isProofThatMintsoftAsnIsNotThisOne,
   readMintsoftAsnMapState,
   requireMintsoftAsnCreationVerdict,
@@ -98,7 +99,9 @@ export type MintsoftAsnRecoveryCriteria = MintsoftAsnExpectation & {
 export class MintsoftAsnRecoveryLineIdentityUnreadableError extends Error {
   /** The colliding remote ASN ids, so the screen can offer "mark as warehouse-made" for each without parsing the message. */
   readonly externalAsnIds: readonly string[]
-  constructor(externalAsnIds: readonly string[], reference: string) {
+  /** The subset an operator may mark as warehouse-made: every item unkeyed, and IMS has no map row for it. A mixed row is never offered. */
+  readonly markableExternalAsnIds: readonly string[]
+  constructor(externalAsnIds: readonly string[], reference: string, markableExternalAsnIds: readonly string[] = []) {
     super(
       `Mintsoft ASN${externalAsnIds.length > 1 ? 's' : ''} ${externalAsnIds.join(', ')} carr${externalAsnIds.length > 1 ? 'y' : 'ies'} `
       + `reference ${reference}, but came back with an item whose SourceLineId cannot be read (absent, null or `
@@ -110,6 +113,7 @@ export class MintsoftAsnRecoveryLineIdentityUnreadableError extends Error {
     )
     this.name = 'MintsoftAsnRecoveryLineIdentityUnreadableError'
     this.externalAsnIds = [...externalAsnIds]
+    this.markableExternalAsnIds = [...markableExternalAsnIds]
   }
 }
 
@@ -296,12 +300,14 @@ export function decideMintsoftAsnCreation(
 
   // BEFORE anything else, because a row we cannot key is a row we cannot EXCLUDE (round 5, Codex HIGH 2),
   // and every such row is named, in SORTED order, so the refusal does not depend on the list's page order.
-  const unreadable = unresolved
-    .filter(({ difference }) => difference.kind === 'lineIdentityUnreadable')
-    .map(({ asn }) => asn.externalAsnId)
-    .sort()
+  const unreadableRows = unresolved.filter(({ difference }) => difference.kind === 'lineIdentityUnreadable')
+  const unreadable = unreadableRows.map(({ asn }) => asn.externalAsnId).sort()
   if (unreadable.length > 0) {
-    return { kind: 'refused', error: new MintsoftAsnRecoveryLineIdentityUnreadableError(unreadable, reference) }
+    const markable = unreadableRows
+      .filter(({ asn, mapState }) => mapState === 'unmapped' && isWarehouseMadeAsnShape(asn))
+      .map(({ asn }) => asn.externalAsnId)
+      .sort()
+    return { kind: 'refused', error: new MintsoftAsnRecoveryLineIdentityUnreadableError(unreadable, reference, markable) }
   }
 
   if (unresolved.length > 1) {

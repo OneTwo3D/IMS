@@ -29,7 +29,7 @@ export type ForeignAsnMarkRow = {
 export const FOREIGN_ASN_REASON_MIN = 3
 export const FOREIGN_ASN_REASON_MAX = 500
 
-type Client = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark' | 'wmsAsnMap' | 'purchaseOrder' | 'stockTransfer' | 'activityLog'>
+type Client = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark' | 'wmsAsnMap' | 'purchaseOrder' | 'stockTransfer' | 'activityLog' | '$queryRaw'>
 type ReadClient = Pick<Prisma.TransactionClient, 'wmsForeignAsnMark'>
 
 export function normalizeForeignAsnReason(reason: unknown): string | null {
@@ -96,18 +96,45 @@ export async function markForeignAsn(
     return { success: false, error: `Give a reason (${FOREIGN_ASN_REASON_MIN} to ${FOREIGN_ASN_REASON_MAX} characters).` }
   }
 
+  // THE SAME PARENT ROW LOCK finalizePendingAsn takes (purchase_orders / stock_transfers FOR UPDATE), before the map is read: a concurrent
+  // finalize either committed its map row first (the check below sees it) or waits for this transaction. Only the order lock is ever taken.
+  if (input.sourceType === 'PURCHASE_ORDER') {
+    await client.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${input.sourceId} FOR UPDATE`
+  } else {
+    await client.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${input.sourceId} FOR UPDATE`
+  }
+
   const reference = await loadSource(client, input.sourceType, input.sourceId)
   if (reference == null) return { success: false, error: 'Order not found.' }
 
-  // Ours: any map row for this id, whatever its source or status. A reservation's placeholder id is never a remote id either.
+  // Ours: any map row for this id, whatever its source or status.
   const ours = await client.wmsAsnMap.findFirst({
     where: { connector: input.connector, externalAsnId },
     select: { id: true },
   })
-  if (ours || externalAsnId.startsWith('pending:')) {
+  if (ours) {
     return {
       success: false,
       error: `ASN ${externalAsnId} is one IMS created or already tracks, so it cannot be marked as warehouse-made.`,
+    }
+  }
+
+  // An open reservation whose remote create was attempted (or is in flight) may have LANDED as this very ASN with IMS not yet having recorded it.
+  const unresolvedCreate = await client.wmsAsnMap.findFirst({
+    where: {
+      connector: input.connector,
+      sourceType: input.sourceType,
+      sourceId: input.sourceId,
+      status: { in: ['CREATE_PENDING', 'CREATE_IN_FLIGHT'] },
+      closedAt: null,
+      remoteCreateAttemptedAt: { not: null },
+    },
+    select: { id: true },
+  })
+  if (unresolvedCreate) {
+    return {
+      success: false,
+      error: 'IMS has an ASN create for this order whose result is not known: its own create may have landed as this ASN. Wait for it to settle (or resolve it) before marking any ASN as warehouse-made.',
     }
   }
 
@@ -138,7 +165,7 @@ export async function markForeignAsn(
     metadata: { connector: input.connector, externalAsnId, reference, reason },
     userId: input.userId,
   })
-  return { success: true, message: `ASN ${externalAsnId} marked as warehouse-made. Retry creating the ASN.` }
+  return { success: true, message: `ASN ${externalAsnId} marked as warehouse-made. IMS will now create its own ASN for the same goods: get the warehouse to cancel or close the warehouse-made ASN, and book goods in against IMS's ASN only.` }
 }
 
 export async function unmarkForeignAsn(

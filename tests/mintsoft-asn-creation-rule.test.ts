@@ -13,6 +13,7 @@ import {
   type MintsoftAsnExpectation,
   type MintsoftAsnMapState,
 } from '@/lib/connectors/mintsoft/api/asn-creation-rule'
+import { foreignMarksThatApplyTo } from '@/lib/connectors/mintsoft/api/asn-creation-rule'
 import { normalizeMintsoftAsnListRowForRecovery } from '@/lib/connectors/mintsoft/api/client'
 import { decideMintsoftAsnCreation } from '@/lib/connectors/mintsoft/api/asn-recovery'
 import type { WmsAsnRef } from '@/lib/connectors/wms/types'
@@ -49,12 +50,13 @@ const OURS: Item[] = [{ ID: 1, SourceLineId: 'line-a', QuantityExpected: 10 }, {
 
 /** One live-shaped row per difference kind, so the tables below are about states that really occur. */
 const UNKEYED_ROW = row('PO-1', 6, [OURS[0]!, { ID: 2, SourceLineId: null, QuantityExpected: 2.5 }])
+const PURE_UNKEYED_ROW = row('PO-1', 6, [{ ID: 1, SourceLineId: null, QuantityExpected: 4 }, { ID: 2, QuantityExpected: 1 }])
 const FOREIGN_900: ReadonlySet<string> = new Set(['900'])
 const CASES: ReadonlyArray<{ kind: MintsoftAsnDifference['kind']; asn: WmsAsnRef; foreign?: ReadonlySet<string> }> = [
   { kind: 'same', asn: row('PO-1', 6, OURS) },
   { kind: 'reference', asn: row('PO-2', 6, OURS) },
   { kind: 'lineIdentityUnreadable', asn: UNKEYED_ROW },
-  { kind: 'operatorMarkedForeign', asn: UNKEYED_ROW, foreign: FOREIGN_900 },
+  { kind: 'operatorMarkedForeign', asn: PURE_UNKEYED_ROW, foreign: FOREIGN_900 },
   { kind: 'linesUnrelated', asn: row('PO-1', 6, [{ ID: 1, SourceLineId: 'line-y', QuantityExpected: 10 }, { ID: 2, SourceLineId: 'line-z', QuantityExpected: 2.5 }]) },
   { kind: 'linesOverlap', asn: row('PO-1', 6, [OURS[0]!, { ID: 2, SourceLineId: 'line-z', QuantityExpected: 2.5 }]) },
   { kind: 'quantityUnreadable', asn: row('PO-1', 6, [OURS[0]!, { ID: 2, SourceLineId: 'line-b', QuantityExpected: 'two and a half' }]) },
@@ -248,39 +250,52 @@ const CRITERIA = (foreignExternalAsnIds: ReadonlySet<string>, mapped: readonly s
   mapKnowledge: { kind: 'readable' as const, mappedExternalAsnIds: new Set(mapped) },
 })
 
-test('foreign mark: an unreadable-identity row refuses without a mark and is ruled out by a mark on that id', () => {
-  assert.equal(decideMintsoftAsnCreation([UNKEYED_ROW], CRITERIA(new Set())).kind, 'refused')
-  assert.equal(decideMintsoftAsnCreation([UNKEYED_ROW], CRITERIA(FOREIGN_900)).kind, 'absenceProven')
+test('foreign mark: a truly warehouse-made row (every item unkeyed, unmapped) refuses without a mark and is ruled out by a mark on that id', () => {
+  assert.equal(decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(new Set())).kind, 'refused')
+  assert.equal(decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(FOREIGN_900)).kind, 'absenceProven')
+})
+
+test('foreign mark: a MIXED row (some of our own SourceLineIds) stays refused even with a mark, and is never offered as markable', () => {
+  const verdict = decideMintsoftAsnCreation([UNKEYED_ROW], CRITERIA(FOREIGN_900))
+  assert.equal(verdict.kind, 'refused')
+  assert.deepEqual((verdict as unknown as { error: { markableExternalAsnIds: string[] } }).error.markableExternalAsnIds, [])
+  const pure = decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(new Set()))
+  assert.deepEqual((pure as unknown as { error: { markableExternalAsnIds: string[] } }).error.markableExternalAsnIds, ['900'])
+  const mappedPure = decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(new Set(), ['900']))
+  assert.deepEqual((mappedPure as unknown as { error: { markableExternalAsnIds: string[] } }).error.markableExternalAsnIds, [], 'a mapped id is not offered')
+})
+
+test('foreign mark: does not override same, linesOverlap, quantity, quantityRounded, quantityUnreadable or warehouse differences', () => {
+  for (const { kind, asn } of CASES.filter((entry) => !['operatorMarkedForeign', 'lineIdentityUnreadable', 'reference', 'linesUnrelated'].includes(entry.kind))) {
+    assert.equal(compareMintsoftAsnAgainstExpectation(asn, EXPECTATION, FOREIGN_900).kind, kind, `${kind} is not overridden by a mark on its id`)
+  }
+  const overlapMarked = decideMintsoftAsnCreation([CASES.find((c) => c.kind === 'linesOverlap')!.asn], CRITERIA(FOREIGN_900))
+  assert.equal(overlapMarked.kind, 'refused')
+})
+
+test('foreign mark: marks apply only when the ASN map was read and the id is unmapped (unknown and mapped apply none)', () => {
+  assert.equal(foreignMarksThatApplyTo('unmapped', FOREIGN_900), FOREIGN_900)
+  assert.equal(foreignMarksThatApplyTo('mapped', FOREIGN_900).size, 0)
+  assert.equal(foreignMarksThatApplyTo('unknown', FOREIGN_900).size, 0)
+  const unreadableMap = decideMintsoftAsnCreation([PURE_UNKEYED_ROW], { ...EXPECTATION, foreignExternalAsnIds: FOREIGN_900, mapKnowledge: { kind: 'unreadable', detail: 'down' } })
+  assert.equal(unreadableMap.kind, 'refused', 'an unreadable map applies no mark')
 })
 
 test('foreign mark: a mark on one id does not lift the refusal for a different id', () => {
   const other = normalizeMintsoftAsnListRowForRecovery({ ID: 901, POReference: 'PO-1', WarehouseId: 6, Items: [{ ID: 1, SourceLineId: null, QuantityExpected: 4 }] })
   assert.equal(other.externalAsnId, '901')
-  const verdict = decideMintsoftAsnCreation([UNKEYED_ROW, other], CRITERIA(FOREIGN_900))
+  const verdict = decideMintsoftAsnCreation([PURE_UNKEYED_ROW, other], CRITERIA(FOREIGN_900))
   assert.equal(verdict.kind, 'refused', 'the marked row is out, the unmarked one still refuses')
   assert.match((verdict as { error: Error }).error.message, /ASN 901 /)
   assert.doesNotMatch((verdict as { error: Error }).error.message, /ASN 900/)
 })
 
 test('foreign mark: marks for another source are not in this source set, so nothing is lifted (the caller reads per source)', () => {
-  assert.equal(decideMintsoftAsnCreation([UNKEYED_ROW], CRITERIA(new Set(['777']))).kind, 'refused')
+  assert.equal(decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(new Set(['777']))).kind, 'refused')
 })
 
 test('foreign mark: an ASN IMS has mapped as its own is never disowned, even if a mark for its id exists', () => {
   const ours = row('PO-1', 6, OURS)
-  assert.equal(ours.externalAsnId, '900')
-  const verdict = decideMintsoftAsnCreation([ours], CRITERIA(FOREIGN_900, ['900']))
-  assert.equal(verdict.kind, 'existingAsn', 'judged on its content as before: it is the ASN that was asked for')
-  const unkeyedMapped = decideMintsoftAsnCreation([UNKEYED_ROW], CRITERIA(FOREIGN_900, ['900']))
-  assert.equal(unkeyedMapped.kind, 'refused', 'a mapped row with an unreadable identity keeps refusing; the mark does not apply')
-})
-
-test('foreign mark: the mark changes nothing for rows it does not name (reference, quantity and warehouse verdicts are unchanged)', () => {
-  for (const { kind, asn } of CASES.filter((entry) => entry.kind !== 'operatorMarkedForeign')) {
-    assert.equal(
-      compareMintsoftAsnAgainstExpectation(asn, EXPECTATION, new Set(['not-this-one'])).kind,
-      kind,
-      `${kind} is unaffected by a mark on another id`,
-    )
-  }
+  assert.equal(decideMintsoftAsnCreation([ours], CRITERIA(FOREIGN_900, ['900'])).kind, 'existingAsn')
+  assert.equal(decideMintsoftAsnCreation([PURE_UNKEYED_ROW], CRITERIA(FOREIGN_900, ['900'])).kind, 'refused', 'a mapped row keeps refusing; the mark does not apply')
 })

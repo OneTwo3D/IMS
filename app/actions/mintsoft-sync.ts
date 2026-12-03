@@ -3165,6 +3165,9 @@ async function runForeignAsnChange(
     revalidatePath(sourceType === 'PURCHASE_ORDER' ? `/purchase-orders/${parsed.data.sourceId}` : '/stock-control/transfers')
     return { success: true, message: result.message }
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return { success: false, error: `ASN ${parsed.data.externalAsnId} is already marked as warehouse-made for this order.` }
+    }
     console.error(error)
     return { success: false, error: error instanceof Error ? error.message : 'Could not record the ruling.' }
   }
@@ -3384,7 +3387,7 @@ async function readMintsoftForeignAsnIds(sourceType: ForeignAsnSourceType, sourc
 
 /** The colliding ASN ids an operator may mark as warehouse-made, taken from the refusal that names them (else none). */
 function markableAsnIdsFromError(error: unknown): string[] {
-  return error instanceof MintsoftAsnRecoveryLineIdentityUnreadableError ? [...error.externalAsnIds] : []
+  return error instanceof MintsoftAsnRecoveryLineIdentityUnreadableError ? [...error.markableExternalAsnIds] : []
 }
 
 export async function createMintsoftPurchaseOrderAsn(

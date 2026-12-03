@@ -10,6 +10,8 @@ type Mark = { id: string; connector: string; sourceType: string; sourceId: strin
 const marks: Mark[] = []
 const audits: Array<Record<string, unknown>> = []
 const mappedIds = new Set<string>()
+const unresolvedCreates = new Set<string>()
+const locks: string[] = []
 const permissionsAsked: string[] = []
 let deniedPermission: string | null = null
 
@@ -20,7 +22,14 @@ const fakeDb = {
     create: async ({ data }: { data: Omit<Mark, 'id'> }) => { marks.push({ id: `m${marks.length + 1}`, ...data }); return data },
     delete: async ({ where }: { where: { id: string } }) => { marks.splice(marks.findIndex((m) => m.id === where.id), 1) },
   },
-  wmsAsnMap: { findFirst: async ({ where }: { where: { externalAsnId: string } }) => (mappedIds.has(where.externalAsnId) ? { id: 'map-1' } : null) },
+  wmsAsnMap: {
+    findFirst: async ({ where }: { where: { connector: string; externalAsnId?: string; sourceId?: string; status?: unknown } }) => {
+      if (where.externalAsnId !== undefined) return mappedIds.has(`${where.connector}|${where.externalAsnId}`) ? { id: 'map-1' } : null
+      // The open-reservation lookup: scoped by connector AND source, and only an attempted, unclosed CREATE_PENDING/CREATE_IN_FLIGHT row.
+      return unresolvedCreates.has(`${where.connector}|${where.sourceId}`) ? { id: 'map-2' } : null
+    },
+  },
+  $queryRaw: async (strings: TemplateStringsArray) => { locks.push(strings.join('?')); return [] },
   purchaseOrder: { findUnique: async ({ where }: { where: { id: string } }) => (where.id === 'po-1' ? { reference: 'PO-1' } : null) },
   stockTransfer: { findUnique: async ({ where }: { where: { id: string } }) => (where.id === 'tr-1' ? { reference: 'TRF-1' } : null) },
   activityLog: { create: async ({ data }: { data: Record<string, unknown> }) => { audits.push(data) } },
@@ -46,6 +55,8 @@ function reset() {
   marks.length = 0
   audits.length = 0
   mappedIds.clear()
+  unresolvedCreates.clear()
+  locks.length = 0
   permissionsAsked.length = 0
   deniedPermission = null
 }
@@ -64,7 +75,7 @@ test('records the mark with who, when-by-row and reason, and writes the audit en
 
 test('refuses an ASN id IMS created or tracks (in the map, for any source): nothing written, nothing audited', async () => {
   reset()
-  mappedIds.add('6117')
+  mappedIds.add('x|6117')
   const { markForeignAsn } = await import('../lib/domain/wms/foreign-asn-marks.ts')
   const result = await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'PURCHASE_ORDER', sourceId: 'po-1', externalAsnId: '6117', reason: 'warehouse made it', userId: 'op-1' })
   assert.equal(result.success, false)
@@ -81,12 +92,40 @@ test('refuses a missing or too-short reason, an unknown order, a reservation pla
     assert.equal((await markForeignAsn(fakeDb as never, { ...base, reason })).success, false, `reason ${String(reason).slice(0, 5)} refused`)
   }
   assert.equal((await markForeignAsn(fakeDb as never, { ...base, sourceId: 'nope', reason: 'valid reason' })).success, false)
-  assert.equal((await markForeignAsn(fakeDb as never, { ...base, externalAsnId: 'pending:abc', reason: 'valid reason' })).success, false)
   assert.equal((await markForeignAsn(fakeDb as never, { ...base, reason: 'valid reason' })).success, true)
   const again = await markForeignAsn(fakeDb as never, { ...base, reason: 'valid reason' })
   assert.equal(again.success, false)
   assert.match((again as { error: string }).error, /already marked/)
   assert.equal(marks.length, 1)
+})
+
+test('an id mapped under ANOTHER connector is not ours for this one (connector scoping)', async () => {
+  reset()
+  mappedIds.add('other|6117')
+  const { markForeignAsn } = await import('../lib/domain/wms/foreign-asn-marks.ts')
+  const result = await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'PURCHASE_ORDER', sourceId: 'po-1', externalAsnId: '6117', reason: 'valid reason', userId: 'op-1' })
+  assert.equal(result.success, true)
+})
+
+test('takes the parent order lock before reading the map (purchase order, then transfer)', async () => {
+  reset()
+  const { markForeignAsn } = await import('../lib/domain/wms/foreign-asn-marks.ts')
+  await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'PURCHASE_ORDER', sourceId: 'po-1', externalAsnId: '1', reason: 'valid reason', userId: 'op-1' })
+  await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'STOCK_TRANSFER', sourceId: 'tr-1', externalAsnId: '2', reason: 'valid reason', userId: 'op-1' })
+  assert.equal(locks.length, 2)
+  assert.match(locks[0]!, /purchase_orders .* FOR UPDATE/)
+  assert.match(locks[1]!, /stock_transfers .* FOR UPDATE/)
+})
+
+test('refuses while an attempted, unresolved own create exists for this source (it may have landed as that ASN); another source is unaffected', async () => {
+  reset()
+  unresolvedCreates.add('x|po-1')
+  const { markForeignAsn } = await import('../lib/domain/wms/foreign-asn-marks.ts')
+  const result = await markForeignAsn(fakeDb as never, { connector: 'x', sourceType: 'PURCHASE_ORDER', sourceId: 'po-1', externalAsnId: '6117', reason: 'valid reason', userId: 'op-1' })
+  assert.equal(result.success, false)
+  assert.match((result as { error: string }).error, /own create may have landed/)
+  assert.equal(marks.length, 0)
+  assert.equal(audits.length, 0)
 })
 
 test('a mark is per source: the read for another source or connector does not see it', async () => {
@@ -141,7 +180,7 @@ for (const [label, markName, unmarkName, permission, sourceId, entity] of [
 
   test(`${label} action: our own (mapped) ASN is refused through the action`, async () => {
     reset()
-    mappedIds.add('6117')
+    mappedIds.add('mintsoft|6117')
     const actions = await import('../app/actions/mintsoft-sync.ts')
     const result = await actions[markName](sourceId, '6117', 'the warehouse made this one')
     assert.equal(result.success, false)
