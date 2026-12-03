@@ -294,7 +294,7 @@ test('a rebind between a lost attempt and the retry still finds the earlier ASN,
   assert.throws(
     () => findRecoverableMintsoftAsn(asns, {
       reference: 'PO-TARGET', externalWarehouseId: '6', lines: [{ sourceLineId: 'line-9999', expectedQty: 4 }],
-      mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
+      foreignExternalAsnIds: new Set<string>(), mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
     }),
     (error: unknown) => error instanceof Error && error.name === 'MintsoftAsnRecoveryWarehouseMismatchError' && /ASN 9999/.test(error.message),
   )

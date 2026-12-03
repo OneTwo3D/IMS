@@ -517,7 +517,7 @@ test('rig: the recovery listing really does normalize a live-shaped row into the
     reference: 'TRF-1',
     externalWarehouseId: EXTERNAL_WAREHOUSE_ID,
     lines: [{ sourceLineId: 'tl-1', expectedQty: 10 }],
-    mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
+    foreignExternalAsnIds: new Set<string>(), mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
   })
   assert.ok(recovered, 'precondition for every case below: the matcher ADOPTS this row')
   assert.equal(recovered.externalAsnId, REMOTE_ASN_ID)

@@ -61,6 +61,7 @@ const RESERVATION: MintsoftAsnRecoveryCriteria = {
   externalWarehouseId: '6',
   lines: [{ sourceLineId: 'line-a', expectedQty: 10 }, { sourceLineId: 'line-b', expectedQty: 2.5 }],
   mapKnowledge: NOTHING_MAPPED,
+  foreignExternalAsnIds: new Set<string>(),
 }
 const MATCHING_ITEMS: Item[] = [{ ID: 1, SourceLineId: 'line-a', QuantityExpected: 10 }, { ID: 2, SourceLineId: 'line-b', QuantityExpected: 2.5 }]
 

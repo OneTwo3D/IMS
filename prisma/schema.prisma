@@ -5623,6 +5623,27 @@ model WmsAsnMap {
   @@map("wms_asn_maps")
 }
 
+/// An operator's ruling that ONE remote ASN carrying a purchase order's or transfer's reference was made by the warehouse by hand and is NOT
+/// the one IMS created, which lifts the duplicate-recovery refusal for exactly that ASN id and that source (never a reference-wide or
+/// connector-wide allow). The action refuses an id IMS has mapped as its own. Undo deletes the row; both are audited.
+model WmsForeignAsnMark {
+  id            String           @id @default(cuid())
+  connector     String
+  sourceType    WmsAsnSourceType
+  sourceId      String           @map("source_id")
+  /// The source's own reference (PO number / transfer reference) at the time of the ruling, kept for the audit reader.
+  reference     String
+  externalAsnId String           @map("external_asn_id")
+  reason        String
+  /// Plain id, no FK, like the other createdBy columns: a deleted user leaves the mark.
+  markedById    String?          @map("marked_by_id")
+  createdAt     DateTime         @default(now()) @map("created_at")
+
+  @@unique([connector, sourceType, sourceId, externalAsnId], map: "wms_foreign_asn_marks_source_asn_key")
+  @@index([sourceType, sourceId], map: "wms_foreign_asn_marks_source_idx")
+  @@map("wms_foreign_asn_marks")
+}
+
 model WmsAsnLineMap {
   id                     String    @id @default(cuid())
   asnMapId               String
