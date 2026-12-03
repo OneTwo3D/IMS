@@ -114,7 +114,16 @@ jobs:
     # shipped scripts/ and deploy/) must change docs/ or help-docs/, or add a changelog.d fragment line
     # `Docs: none — <reason>` (docs/development.md, "Documentation Updates"). Same base rule as
     # migration-conventions: a pull request compares merge-base(origin/<base>, HEAD); a push compares the
-    # event's before..after. fetch-depth 0 is needed for the merge-base. Node built-ins only, no install.
+    # event's before..after (an all-zero before, a new branch, falls back to HEAD^ in the script). fetch-depth 0 is
+    # needed for the merge-base. Node built-ins only, no install.
+    #
+    # A PR must not be able to weaken its own gate: on pull_request the checkout is the PR's merge ref, so the
+    # script and package.json it would run are the PR's. The step below therefore replaces both with the BASE
+    # branch's copies before the guard runs; the PR's diff is read from git history as data only (nothing from
+    # the PR is executed). The workflow YAML itself still comes from the PR: .github/CODEOWNERS covers it, and
+    # branch protection "Require review from Code Owners" is what makes that binding. The script also demands a
+    # "Gate change:" line when a PR touches this workflow or the script. The step has no `if:` (see the header);
+    # the push/pull_request branch is a shell test.
     env:
       DOCS_REQUIRED_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
     steps:
@@ -124,6 +133,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
+      - name: Run the base branch's copy of the guard on pull requests
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git show "origin/${GITHUB_BASE_REF}:scripts/check-docs-required.mjs" > scripts/check-docs-required.mjs
+            git show "origin/${GITHUB_BASE_REF}:package.json" > package.json
+          fi
       - run: npm run check:docs-required
   migration-conventions:
     runs-on: ubuntu-24.04

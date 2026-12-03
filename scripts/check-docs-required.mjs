@@ -14,7 +14,13 @@
 //   em dash, an en dash, `-`, `--` or `:`. It sits in the reviewed diff, next to the change it excuses, and the
 //   release cut carries it into CHANGELOG.md, so it stays auditable. A bare `Docs: none`, or a placeholder or
 //   junk reason (fewer than 3 words, or a run like `xxxxx`), fails. `Docs: none — revert of #<n>` is accepted
-//   whatever its length. The check prints every reason it accepted.
+//   whatever its length, but only when the change shows it is a revert: a commit body with "This reverts commit",
+//   a commit subject starting with `Revert`, or (on a pull request) a title starting with `Revert`. The check
+//   prints every reason it accepted.
+// - Gate changes: a PR that touches the gate itself (GATE_PATHS: the static-guards workflow or this script) must
+//   also add a fragment line `Gate change: <reason, at least 3 words>`, so the weakening is visible in review. In
+//   CI on a pull request the workflow runs the BASE branch's copy of this script (see static-guards.yml), so a PR
+//   cannot edit the script that judges it; .github/CODEOWNERS plus "Require review from Code Owners" covers the YAML.
 // - The comparison is merge-base(base, head)..head, as in check-migration-conventions.mjs: a pull request
 //   compares against origin/<base branch>; a push compares the event's `before` SHA (or HEAD^, with a
 //   warning, when that SHA is not in the clone). In CI an empty range (base == head, or a head that is an
@@ -114,6 +120,17 @@ const MARKER_PREFIX_RE = /^\s*(?:[-*]\s+)?docs\s*:\s*none\s*(?:[—–:-]|$)/i
 const MARKER_RE = /^\s*(?:[-*]\s+)?docs\s*:\s*none\s*(?:—|–|--|-|:)\s*(.*?)\s*$/i
 const FRAGMENT_RE = /^changelog\.d\/[^/]+\.md$/
 
+/** The gate itself: a change here needs an explicit `Gate change:` acknowledgement. */
+export const GATE_PATHS = [/^\.github\/workflows\/static-guards\.yml$/, /^scripts\/check-docs-required\.mjs$/]
+const GATE_MARKER_RE = /^\s*(?:[-*]\s+)?gate change\s*:\s*(.*?)\s*$/i
+export const isGatePath = (path) => GATE_PATHS.some((re) => re.test(path))
+
+/** Evidence that a change is a revert: a "This reverts commit" body, a `Revert` subject, or a `Revert` PR title. */
+export function hasRevertEvidence({ commitMessages = [], prTitle = '' }) {
+  if (/^revert\b/i.test(prTitle.trim())) return true
+  return commitMessages.some((m) => /This reverts commit\s+[0-9a-f]{7,40}/i.test(m) || /^revert\b/i.test(m.trim()))
+}
+
 const matches = (table, path) => table.some(({ re }) => re.test(path))
 
 export function isBehaviourPath(path) {
@@ -171,7 +188,7 @@ export function reasonProblem(reason) {
 }
 
 /** Opt-out markers among added fragment lines: accepted ones, and malformed ones (always an error). */
-export function findOptOuts(addedLines) {
+export function findOptOuts(addedLines, { revertEvidence = false } = {}) {
   const accepted = []
   const errors = []
   for (const { file, line, newFile } of addedLines) {
@@ -185,6 +202,8 @@ export function findOptOuts(addedLines) {
       errors.push(`${file}: "${line.trim()}" has no reason. Write "Docs: none — <why this change needs no documentation>".`)
     } else if (problem) {
       errors.push(`${file}: "${line.trim()}" ${problem}.`)
+    } else if (REVERT_REASON_RE.test(reason) && !revertEvidence) {
+      errors.push(`${file}: "${line.trim()}" claims a revert, but this change has no commit saying "This reverts commit <sha>", no commit subject starting with "Revert" and no pull request title starting with "Revert". Use git revert (or GitHub's Revert button), or give a real reason.`)
     } else {
       accepted.push({ file, reason })
     }
@@ -193,13 +212,21 @@ export function findOptOuts(addedLines) {
 }
 
 /** The decision. Pure: the changed paths and the added lines in, a verdict and its explanation out. */
-export function evaluateDocsRequired({ changedFiles, addedLines }) {
+export function evaluateDocsRequired({ changedFiles, addedLines, revertEvidence = false }) {
   const behaviour = changedFiles.filter(isBehaviourPath)
   const docs = changedFiles.filter(isDocPath)
-  const { accepted, errors } = findOptOuts(addedLines)
+  const { accepted, errors } = findOptOuts(addedLines, { revertEvidence })
   const lines = []
+  const gateTouched = changedFiles.filter(isGatePath)
+  if (gateTouched.length > 0) {
+    const acks = addedLines.filter(({ file, line, newFile }) => newFile && isFragmentPath(file) && GATE_MARKER_RE.test(line))
+    const reasons = acks.map(({ line }) => GATE_MARKER_RE.exec(line)[1])
+    if (!reasons.some((r) => reasonProblem(r) === null && !REVERT_REASON_RE.test(r))) {
+      errors.push(`This change edits the docs-required gate itself (${gateTouched.join(', ')}). Add a line to this PR's new changelog.d fragment: "Gate change: <what changed in the gate and why it does not weaken it>" (at least ${MIN_REASON_WORDS} words), and have a code owner review it.`)
+    }
+  }
   if (errors.length > 0) {
-    lines.push('Malformed docs opt-out marker(s):', ...errors.map((e) => `  ${e}`))
+    lines.push('Docs-required check FAILED:', ...errors.map((e) => `  ${e}`))
     return { ok: false, behaviour, docs, accepted, lines }
   }
   if (behaviour.length === 0) {
@@ -309,6 +336,24 @@ function untrackedFiles() {
   return git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)
 }
 
+function revertEvidence(mergeBase, headRef) {
+  let commitMessages = []
+  try {
+    commitMessages = git(['log', '--format=%B%x00', `${mergeBase}..${headRef}`]).split('\0').map((m) => m.trim()).filter(Boolean)
+  } catch {
+    // an unreadable log means no evidence
+  }
+  let prTitle = ''
+  try {
+    if (process.env.GITHUB_EVENT_NAME === 'pull_request' && process.env.GITHUB_EVENT_PATH) {
+      prTitle = String(JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))?.pull_request?.title ?? '')
+    }
+  } catch {
+    prTitle = ''
+  }
+  return hasRevertEvidence({ commitMessages, prTitle })
+}
+
 function main() {
   const ci = Boolean(process.env.CI)
   const baseRef =
@@ -334,7 +379,7 @@ function main() {
       addedLines = addedLines.concat(readFileSync(file, 'utf8').split(/\r?\n/).map((line) => ({ file, line, newFile: true })))
     }
   }
-  const result = evaluateDocsRequired({ changedFiles, addedLines })
+  const result = evaluateDocsRequired({ changedFiles, addedLines, revertEvidence: revertEvidence(mergeBase, headRef) })
 
   const range = local ? `${mergeBase.slice(0, 12)}..working tree (uncommitted and untracked files included)` : `${mergeBase.slice(0, 12)}..${headRef}`
   const out = [...result.lines, `(Compared merge-base(${base}, ${headRef}) = ${range}.)`].join('\n')
