@@ -3250,7 +3250,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
       for (const order of open) {
         if (attempts >= batchLimit) break
-        attempts += 1
+        // A 'waits' answer (a completed order that still has something to ship) is decided before any reversal work and is no attempt: it must not
+        // use up the nightly budget, or orders that wait for good would crowd out the cancelled / closed ones behind them in id order. Everything
+        // else, a thrown error included, counts.
         const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
         // Each order in its own try: one that throws (a deadlock, a lock timeout, a bad row) is reported by name and the pass goes on to the next,
         // so a single poisoned order cannot stop the retry for every other order every night.
@@ -3264,24 +3266,37 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // nothing is left to ship (every allocated unit is on a dispatched shipment and no shipment is still in progress).
             if (order.status === 'COMPLETED' && order.noRefundClosedAt === null) {
               const [allocations, shipments] = await Promise.all([
-                tx.orderAllocation.findMany({ where: { orderId: order.id }, select: { lineId: true, qty: true } }),
-                tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true, lines: { select: { lineId: true, qty: true } } } }),
+                tx.orderAllocation.findMany({ where: { orderId: order.id }, select: { lineId: true, productId: true, warehouseId: true, qty: true } }),
+                tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true, warehouseId: true, lines: { select: { lineId: true, productId: true, qty: true } } } }),
               ])
+              // Keyed by (line, product, warehouse): a bundle line's components, or one line split over warehouses, are separate scopes, and a sum
+              // per line would let an over-shipped sibling hide a scope that still holds allocated units.
+              const scopeKey = (lineId: string, productId: string, warehouseId: string) => `${lineId}|${productId}|${warehouseId}`
               const allocated = new Map<string, Prisma.Decimal>()
-              for (const row of allocations) allocated.set(row.lineId, (allocated.get(row.lineId) ?? toDecimal(0)).add(toDecimal(row.qty)))
+              for (const row of allocations) {
+                const key = scopeKey(row.lineId, row.productId, row.warehouseId)
+                allocated.set(key, (allocated.get(key) ?? toDecimal(0)).add(toDecimal(row.qty)))
+              }
               const dispatched = new Map<string, Prisma.Decimal>()
               for (const shipment of shipments) {
                 if (shipment.status !== 'SHIPPED') continue
-                for (const line of shipment.lines) dispatched.set(line.lineId, (dispatched.get(line.lineId) ?? toDecimal(0)).add(toDecimal(line.qty)))
+                for (const line of shipment.lines) {
+                  const key = scopeKey(line.lineId, line.productId, shipment.warehouseId)
+                  dispatched.set(key, (dispatched.get(key) ?? toDecimal(0)).add(toDecimal(line.qty)))
+                }
               }
-              const undispatchedUnits = [...allocated].some(([lineId, qty]) => qty.greaterThan(dispatched.get(lineId) ?? 0))
+              const undispatchedUnits = [...allocated].some(([key, qty]) => qty.greaterThan(dispatched.get(key) ?? 0))
               if (undispatchedUnits || shipments.some((shipment) => shipment.status !== 'SHIPPED')) return 'waits' as const
             }
             return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
           })
-          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: the order is completed but units are still allocated or a shipment is not yet dispatched, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships); the nightly run retries it once nothing is left to ship`)
-          else if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). No order-page action releases an allocation or deletes a draft shipment on a completed order, so dispatch what is left or ask an engineer to clear it; the nightly run retries it once nothing is left to ship`)
+          else {
+            attempts += 1
+            if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
+          }
         } catch (e) {
+          attempts += 1
           result.errors.push(`Group A1 Allocated reversal: order ${label}: the retry failed with an error (${String(e)}); the nightly run tries again, and the other orders were still retried`)
         }
       }

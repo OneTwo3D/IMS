@@ -2093,3 +2093,61 @@ test('completed-order trim retry HIGH-1: a COMPLETED order with units still allo
     await close(rig)
   }
 })
+
+test('completed-order trim retry: a stale PENDING draft makes the order wait, the wait does NOT use up the batch limit, and a cancelled order later in id order is still retried', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  const priorLimit = process.env.XERO_DAILY_BATCH_LIMIT
+  try {
+    // The completed order is created FIRST so it sorts ahead of the cancelled one (ids are cuids, ordered by creation). Until its trim row exists it is ignored.
+    const suffixA = suffixOf()
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const stale = await seed(rig, suffixA, { allocatedAt: noonDaysAgo(6), invoice: null })
+    fixtures.push(stale)
+    const cancelled = await cancelledUnwindOwed(rig, fixtures)
+    assert.ok(stale.orderId < cancelled.orderId, 'PRECONDITION: the waiting order sorts first')
+    // The completed order: deferred from its invoice, A2 debit recorded, 2 units shipped, and a never-dispatched PENDING draft left behind.
+    await stale.ship(2)
+    await rig.db.salesOrder.update({ where: { id: stale.orderId }, data: { status: 'COMPLETED', revenueDeferralBasis: 'INVOICE', allocationBatchAmount: 40, inventoryAllocatedDate: new Date() } })
+    await rig.db.shipment.create({ data: { orderId: stale.orderId, warehouseId: stale.mainId, status: 'PENDING', lines: { create: [{ lineId: stale.lineId, productId: stale.productId, qty: 2, costLayerSnapshot: [] }] } } })
+    await refuseReversal(rig, stale.orderId, 'allocation_reversal_trim', false)
+
+    process.env.XERO_DAILY_BATCH_LIMIT = '1'
+    const run = await rig.runDailyBatchSync()
+    assert.equal(run.errors.filter((e) => /Group A1 Allocated reversal: order .*waits/.test(e)).length, 1, 'the stale draft order is reported as waiting')
+    assert.match(run.errors.find((e) => /waits/.test(e)) ?? '', /needs a person: the order still holds allocated units or an undispatched shipment/)
+    assert.equal(await reversalJournals(rig, stale.orderId), 0, 'nothing reversed for the waiting order')
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: cancelled.orderId } })).allocationReversalAmount), 40, 'the cancelled order behind it was still retried within the limit of 1')
+    assert.equal(await reversalJournals(rig, cancelled.orderId), 1)
+  } finally {
+    if (priorLimit === undefined) delete process.env.XERO_DAILY_BATCH_LIMIT
+    else process.env.XERO_DAILY_BATCH_LIMIT = priorLimit
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order trim retry LOW-1: allocated vs shipped is keyed by (line, product, warehouse): a sibling component shipped over its allocation does not hide a scope still holding units', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await completedWithOpenTrim(rig, fixtures, { row: true })
+    // Scope 1 (line, product, main): allocated 2, only 1 dispatched. Scope 2 (the same line, a sibling product in another warehouse): allocated 1, 2 dispatched.
+    // Summed per line that is 3 allocated against 3 dispatched and nothing seems left; per scope, scope 1 still holds a unit.
+    await rig.db.shipmentLine.updateMany({ where: { shipment: { orderId: fx.orderId } }, data: { qty: 1 } })
+    const sibling = await rig.db.product.create({ data: { sku: `IBS-${suffixOf()}`, name: 'sibling', type: 'SIMPLE' }, select: { id: true } })
+    const other = await rig.db.warehouse.create({ data: { code: `IO${suffixOf().slice(0, 8)}`, name: 'ib other' }, select: { id: true } })
+    await rig.db.orderAllocation.create({ data: { orderId: fx.orderId, lineId: fx.lineId, productId: sibling.id, warehouseId: other.id, qty: 1 } })
+    await rig.db.shipment.create({ data: { orderId: fx.orderId, warehouseId: other.id, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: fx.lineId, productId: sibling.id, qty: 2, costLayerSnapshot: [] }] } } })
+    await rig.db.setting.upsert({ where: { key: 'plugin_xero_enabled' }, create: { key: 'plugin_xero_enabled', value: 'true' }, update: { value: 'true' } })
+
+    const run = await rig.runDailyBatchSync()
+    assert.equal(run.errors.filter((e) => /Group A1 Allocated reversal: order .*waits/.test(e)).length, 1, 'waits: scope 1 still holds an allocated unit')
+    assert.equal(await reversalJournals(rig, fx.orderId), 0, 'nothing reversed')
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount ?? 0), 0)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
