@@ -13,7 +13,7 @@ import { renderAccountingTable, renderJson, renderMarkdown } from './report'
 import { DATASET_NAMES, EXIT_CODES, EXIT_CODE_TABLE, IN_TRANSIT_CONVENTIONS, type DatasetName, type InTransitConvention } from './spec'
 import { bindingFromVerification, productStatusBindingFromVerification, normaliseStoreOrigin, parseVisibilityAttestation, verifyWooSnapshotBundle, type SnapshotBundleVerdict, type SnapshotPayload, type VisibilityAttestation, type ProductStatusBinding, type VariantParentsBinding } from './snapshot'
 import { ConfigError, prepare, type PrepareConfig, type PrepareInput } from './transform'
-import { skuKey } from './validate'
+import { parseSku, skuKey } from './validate'
 import { parseGeneration, type LifecycleDecisionsBinding } from './lifecycle-review/generation'
 import { readDecisionFile } from './lifecycle-review/read-back'
 
@@ -301,11 +301,13 @@ export function loadPrepareRun(manifestPath: string, io: CliIo, options: LoadOpt
       const typeByName = new Map<string, string>()
       for (const part of parts['sku-name-overrides'] ?? []) for (const row of part.ingested.rows) {
         const name = (row.values.name ?? '').trim()
-        const sku = (row.values.sku ?? '').trim()
-        // First wins, as loadReadTimeDecisions does (a later row for the same name is a duplicate or a conflict there): the row that is registered is the row that is applied.
-        if (name === '' || sku === '' || skuByName.has(name)) continue
-        skuByName.set(name, sku)
+        const parsed = parseSku(row.values.sku ?? '') // NFC-normalised and checked like the report does
         const type = (row.values.type ?? '').trim()
+        // Skip a row the report REJECTS (bad name or SKU, blank reason, a type that is not KIT/BOM): it is not registered there, so it must not be applied here.
+        if (name === '' || !parsed.ok || (row.values.reason ?? '').trim() === '' || (type !== '' && type !== 'KIT' && type !== 'BOM')) continue
+        // First wins, as loadReadTimeDecisions does (a later row for the same name is a duplicate or a conflict there): the row that is registered is the row that is applied.
+        if (skuByName.has(name)) continue
+        skuByName.set(name, parsed.sku)
         if (type === 'KIT' || type === 'BOM') typeByName.set(name, type)
       }
       return { nonStockSkus, skuByName, typeByName }
