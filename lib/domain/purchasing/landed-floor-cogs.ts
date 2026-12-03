@@ -24,8 +24,8 @@ import {
  *
  * WHAT THIS DOES. It clears that credit to cost of sales: DR Stock in Transit / CR COGS (a COGS_JOURNAL), at the point the floor applies (a receipt
  * of the order, a recalculation of its landed cost). It is TARGET-STATE and idempotent, like the per-event FX variance journals: the target is
- * what the floor leaves unabsorbed on the order's receipt layers now; what was already journalled is the sum of this writer's own transit rows;
- * only the difference is queued. A later freight change moves the target and the next event posts the adjustment; a cancelled freight order
+ * what the floor leaves unabsorbed on the order's receipt layers now; what was already journalled is the sum of this writer's own transit rows
+ * (plus its shadows, below); only the difference is queued. A later freight change moves the target and the next event posts the adjustment; a cancelled freight order
  * takes its credit out of the allocation, the target falls to zero and the journal is reversed (DR COGS / CR Stock in Transit).
  *
  * THE SUB-LEDGERS. The journal moves both COGS and transit, so it records a COGS row (LANDED_COST_ADJUSTMENT, the landed-cost COGS_JOURNAL's own
@@ -52,6 +52,15 @@ import {
  * units that landed (po-close-short.ts, recalculateDirectLandedCosts with `landedQtyBasis`), and the close-short passes that basis in, before its
  * status write, whenever it revalues. AN ORDER ALREADY CLOSED IS OUT OF SCOPE: nothing reconciles it afterwards (a recalculation refuses a CLOSED
  * order and a CLOSED order takes no receipt), so an order closed before the switch was turned on keeps any floored credit on transit.
+ *
+ * THE PRODUCER HOLD'S SHADOW IS SETTLED. A journal the outbound write hold records as a SHADOW (nothing sent) writes no transit row, but it is not owed
+ * either: IMS never sent that amount, so a live journal for it once the hold lifts would put a movement in the ledger that nothing on the other side of it ever reached. It is
+ * recorded in `landed_floor_cogs_shadows` (the same rule as `purchase_fx_variance_shadows`), and the target-state sum counts those rows as POSTED beside
+ * the transit rows: the next event of the order works out target less (live rows plus shadows) and posts only a real change. A change that takes an
+ * amount back (the credit shrinks, the freight order is cancelled) first takes back the shadowed amount as a shadow row of the opposite sign (never a
+ * live reversal of something Xero was never sent), and only the rest is journalled live. A journal the queue DECLINES is a different thing: it is owed,
+ * nothing is recorded, and the next event queues it. (In practice the layer rule above makes a shadow rare: a layer counts only where the receipt's own
+ * date was live, and the journal is dated on the event, which is never earlier.)
  *
  * COST. With the switch off: one read of the switch and one indexed lookup of this order's own rows (source_ref, source_type); nothing else. Once
  * this writer has journalled an order, the order keeps being reconciled even if the switch is turned off later, so a cancellation still reverses
@@ -198,6 +207,12 @@ export type LandedFloorCogsResult = {
 /** The accounting chart the caller read BEFORE its transaction (`getAccountingSettings()`); `null` = it could not be read. Required: no pooled read here. */
 type Chart = Pick<AccountingSettings, 'connector' | 'syncEnabled' | 'cogsAccount'> | null
 
+/** The order's shadow rows (journals the hold recorded instead of sending). A narrow test double without the table has none. */
+async function readShadowRows(tx: Client, poId: string): Promise<Array<{ baseDelta: Prisma.Decimal }>> {
+  if (typeof (tx as Partial<Client>).landedFloorCogsShadow?.findMany !== 'function') return []
+  return tx.landedFloorCogsShadow.findMany({ where: { poId }, select: { baseDelta: true } })
+}
+
 /**
  * Reconcile the floored-credit journal of one order to its target. Runs inside the caller's transaction (a receipt, a landed-cost recalculation),
  * after the layers are written. Pass `chart` read before the transaction (a pooled read inside it is the nested-pool shape); `null` = it could not
@@ -217,11 +232,15 @@ export async function reconcileLandedFloorCogsTx(
     where: { sourceRef: params.poId, sourceType: 'LANDED_COST_CONSUMED_OFFSET', idempotencyKey: { startsWith: LANDED_FLOOR_COGS_KEY_PREFIX } },
     select: { baseDelta: true },
   })
-  if (!enabled && rows.length === 0) return none
+  if (!enabled && rows.length === 0 && (await readShadowRows(tx, params.poId)).length === 0) return none
 
   const chart = params.chart
   if (chart && (!chart.syncEnabled || !chart.connector)) return none
-  const posted = rows.reduce((sum, row) => sum.add(toDecimal(row.baseDelta)), new Prisma.Decimal(0))
+  const live = rows.reduce((sum, row) => sum.add(toDecimal(row.baseDelta)), new Prisma.Decimal(0))
+  // A journal the producer hold shadowed is SETTLED (see THE PRODUCER HOLD'S SHADOW IS SETTLED): counted as posted, though it was never sent.
+  const shadowRows = await readShadowRows(tx, params.poId)
+  const shadowed = shadowRows.reduce((sum, row) => sum.add(toDecimal(row.baseDelta)), new Prisma.Decimal(0))
+  const posted = live.add(shadowed)
   if (!chart || !chart.connector) {
     // Unreadable chart: the seam question needs the connector, so the exact target is unknown. Refuse only when something may be owed: rows to
     // reconcile, or an unabsorbed amount on journalled layers before the seam is asked (a non-Xero connector name never shadows).
@@ -235,9 +254,23 @@ export async function reconcileLandedFloorCogsTx(
   const target = roundQuantity(
     await computeLandedFloorUnabsorbedTx(tx, params.poId, { connector: chart.connector, landedQtyBasis: params.landedQtyBasis }), 2,
   )
-  const delta = roundQuantity(target.sub(posted), 2)
+  let delta = roundQuantity(target.sub(posted), 2)
   if (delta.isZero()) return none
   const connector = chart.connector
+  // A change that takes back an amount settled as a SHADOW is settled as a shadow too: Xero never received that amount from IMS, so a live journal
+  // reversing it would post a movement it never saw the other half of. Only the rest of the change is journalled live.
+  if (!shadowed.isZero() && delta.isNegative() !== shadowed.isNegative()) {
+    const back = Prisma.Decimal.min(delta.abs(), shadowed.abs()).mul(delta.isNegative() ? -1 : 1)
+    await tx.landedFloorCogsShadow.upsert({
+      where: { idempotencyKey: `${LANDED_FLOOR_COGS_KEY_PREFIX}${params.poId}:shadow-reversal:${shadowRows.length}` },
+      create: {
+        poId: params.poId, idempotencyKey: `${LANDED_FLOOR_COGS_KEY_PREFIX}${params.poId}:shadow-reversal:${shadowRows.length}`, baseDelta: back, journalDate: businessDateYmd(params.at),
+      },
+      update: {},
+    })
+    delta = roundQuantity(delta.sub(back), 2)
+    if (delta.isZero()) return none
+  }
 
   const { queueAccountingSyncTx, readStockReceiptAccountsTx } = await import('@/lib/accounting')
   const { lockAccountingMappingSelection } = await import('@/lib/integration-plugin-selection-lock')
@@ -263,7 +296,7 @@ export async function reconcileLandedFloorCogsTx(
       : `Reversal of a supplier credit on ${params.poReference} previously cleared to cost of sales (the floored amount fell)`,
     lines: delta.gt(0) ? [transitLine, cogsLine] : [cogsLine, transitLine],
   }
-  const idempotencyKey = accountingPayloadKey(`${LANDED_FLOOR_COGS_KEY_PREFIX}${params.poId}`, { ...payload, revision: rows.length })
+  const idempotencyKey = accountingPayloadKey(`${LANDED_FLOOR_COGS_KEY_PREFIX}${params.poId}`, { ...payload, revision: rows.length + shadowRows.length })
   const answered: { outcome?: EnqueueOutcomeLike } = {}
   const queued = await queueAccountingSyncTx(tx, {
     type: 'COGS_JOURNAL',
@@ -284,9 +317,16 @@ export async function reconcileLandedFloorCogsTx(
     })
     return { ...none, transitDelta: delta.toFixed(2) }
   }
-  // A shadow leaves no row: the next event of the order computes the same difference again and, once the hold has lifted, queues it (the shadow's
-  // own row is CANCELLED, so it does not dedupe a live one); while the hold stays, the credit remains in transit as a residue.
-  if (answered.outcome && isShadowedOutcome(answered.outcome)) return { ...none, chartConnector: connector, shadowed: { transitDelta: delta.toFixed(2) } }
+  // A shadow is SETTLED, not owed: nothing was sent and nothing mirrors a ledger posting (no transit or COGS row), so the amount is recorded in its own
+  // table, which the target-state sum counts as posted. It is never caught up by a live journal later.
+  if (answered.outcome && isShadowedOutcome(answered.outcome)) {
+    await tx.landedFloorCogsShadow.upsert({
+      where: { idempotencyKey },
+      create: { poId: params.poId, idempotencyKey, baseDelta: delta, journalDate: payload.date },
+      update: {},
+    })
+    return { ...none, chartConnector: connector, shadowed: { transitDelta: delta.toFixed(2) } }
+  }
   if (answered.outcome && postingIsOwed(answered.outcome)) return { ...none, chartConnector: connector, notQueued: answered.outcome }
   return none
 }
@@ -331,7 +371,7 @@ export async function reportLandedFloorCogsResults(results: ReadonlyArray<Landed
         action: 'landed_floor_cogs_shadowed',
         tag: 'accounting',
         level: 'WARNING',
-        description: `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded, nothing sent. The next receipt or recalculation of the order queues it once the hold has lifted.`,
+        description: `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded as settled: nothing was sent and IMS will not post it later, so whatever the ledger holds for that credit is not IMS's to clear.`,
         metadata: { reference: result.poReference, transitDelta: result.shadowed.transitDelta },
         resolveUser: false,
       })

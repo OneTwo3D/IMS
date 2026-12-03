@@ -6689,6 +6689,23 @@ model PurchaseFxVarianceShadow {
   @@map("purchase_fx_variance_shadows")
 }
 
+/// Floored supplier credit to cost of sales (switch landed_cost_floor_cogs_enabled): a journal DR Stock in Transit / CR COGS that the producer-side hold
+/// recorded as a SHADOW: IMS did not send it and owes the ledger nothing for it. lib/domain/purchasing/landed-floor-cogs.ts counts these as settled beside
+/// the transit sub-ledger rows, so a journal shadowed while the hold was on is never caught up by a live one later (the same rule as
+/// purchase_fx_variance_shadows). A later change that takes an amount back is settled as a shadow too (a row of the opposite sign). Written only by
+/// that module, in the event's transaction.
+model LandedFloorCogsShadow {
+  id             String   @id @default(cuid())
+  poId           String   @map("po_id")
+  idempotencyKey String   @unique @map("idempotency_key")
+  baseDelta      Decimal  @db.Decimal(18, 2) @map("base_delta")
+  journalDate    String   @map("journal_date")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([poId])
+  @@map("landed_floor_cogs_shadows")
+}
+
 /// Per-event FX (MED-C, owner ruling "post a one-off journal"): a bill that reached Xero OUTSIDE IMS (Qoblex in P1, the first load, by hand, bill sync
 /// off), so it has no PURCHASE_BILL transit row, which an admin confirmed with `npm run purchase-fx:non-ims-bills -- --yes --confirm-admin`. From then on
 /// lib/domain/purchasing/purchase-bill-fx.ts treats it as being in Stock in Transit at its own GR/IR value and posts its exchange-rate difference through
