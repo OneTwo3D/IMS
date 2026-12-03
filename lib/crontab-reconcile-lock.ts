@@ -99,12 +99,11 @@ import path from 'path'
  * better: `scripts/install.sh` did not read it, so an operator who set it gave the two writers two
  * different locks — the exact "looks locked, excludes nothing" state this protocol exists to remove.
  *
- * Round 23 moved the lock under the service's systemd **StateDirectory**, and o3d-txoe moved it
+ * Round 23 moved the lock under the service's systemd **StateDirectory**, and a later change moved it
  * again, out of it; both steps are kept here because the second is only legible beside the first.
  *
  * ============================================================================================
  * AND WHY IT IS NO LONGER THE StateDirectory EITHER — THE TWO PARTIES MUST SHARE AN IDENTITY
- * (o3d-txoe, Codex HIGH).
  *
  * A MUTUAL-EXCLUSION PRIMITIVE HAS TWO PARTIES, AND THE ONLY PROPERTY THAT MATTERS IS THAT THEY
  * NAME THE SAME INODE. `$STATE_DIRECTORY` is created by systemd **owned by the service user**, and
@@ -227,7 +226,7 @@ export const CRONTAB_RECONCILE_LOCK_FILENAME = '.crontab-reconcile.lock'
 export const CRONTAB_RECONCILE_LOCK_DIRNAME = 'locks'
 
 /**
- * The root-owned parent the lock directory sits in — the cutover namespace (o3d-txoe).
+ * The root-owned parent the lock directory sits in — the cutover namespace.
  *
  * THE SAME LITERAL THE THREE ENTRYPOINTS DECLARE as `readonly CUTOVER_ROOT_DIR=`. It is a literal
  * on both sides on purpose and reads no environment variable: a lock location an operator could
@@ -324,7 +323,7 @@ export type CrontabReconcileLockLocation =
  *   1. `CRONTAB_RECONCILE_LOCK_ROOT` + the two components — the ROOT-OWNED cutover namespace, and
  *      the only location a host that has been through an installer of this build ever uses. The
  *      three entrypoints derive the identical path from their own `CUTOVER_ROOT_DIR` literal, and
- *      no account but root can change what any component of it names (o3d-txoe). It is chosen when
+ *      no account but root can change what any component of it names. It is chosen when
  *      the lock DIRECTORY beneath that root is there, and it outranks everything below, including
  *      `$STATE_DIRECTORY`: the whole finding was that the StateDirectory is renameable by this very
  *      account.
@@ -546,7 +545,7 @@ function fdStillMatchesPath(fd: number, lockPath: string): boolean {
 type AcquireOutcome = { ok: true; fd: number } | { ok: false; error: string }
 
 async function acquireCrontabFileLock(timeoutMs: number): Promise<AcquireOutcome> {
-  // AND A LOCATION THAT COULD NOT BE ESTABLISHED IS A REFUSAL, NOT A FALLBACK (o3d-txoe). This used
+  // AND A LOCATION THAT COULD NOT BE ESTABLISHED IS A REFUSAL, NOT A FALLBACK. This used
   // to be a function that could only return a string, so every unanswerable state — a symlink at the
   // lock directory, an EACCES on a component, a non-directory — had to be collapsed into some path
   // and locked anyway. Reconciling behind an exclusion nothing else contends for is the defect this

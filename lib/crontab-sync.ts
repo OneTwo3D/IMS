@@ -1,6 +1,6 @@
 /**
- * Pure crontab-block generation and inspection for the managed scheduler
- * (onetwo3d-ims-ryxy). Extracted from app/actions/cron.ts so the block format
+ * Pure crontab-block generation and inspection for the managed scheduler.
+ * Extracted from app/actions/cron.ts so the block format
  * and drift detection are unit-testable.
  *
  * Root cause of ryxy: syncCrontab embedded the CRON_SECRET literal in the
@@ -45,7 +45,7 @@ const END_MARKER_RE = /^# --- OTI CRON END ---[ \t\r]*$/
  */
 export const MANAGED_JOB_LINE_SIGNATURE = '-K - "$BASE_URL/'
 /**
- * The signature of the lines this builder wrote BEFORE the bearer left the command line (o3d-kb3dq): a curl with the
+ * The signature of the lines this builder wrote BEFORE the bearer left the command line: a curl with the
  * header as an argument, which `ps` shows to every local account while a job runs. No new line is written this way, but
  * an upgrade still has to recognise and replace the old ones, so both signatures mark a managed line.
  */
@@ -129,7 +129,7 @@ export function stripOtiBlocks(crontabText: string): string {
 }
 
 /**
- * THE MANAGED REGION ITSELF — the exact complement of `stripOtiBlocks` (o3d-jjdm).
+ * THE MANAGED REGION ITSELF — the exact complement of `stripOtiBlocks`.
  *
  * Used to CONFIRM a write actually landed: `crontab -` exiting 0 says the command was issued, not
  * that the schedule exists. The suppressed-setgid unit is NOT why those come apart here - a unit
@@ -295,7 +295,7 @@ export function runtimeSecretPrefix(envFilePath: string): string {
 }
 
 /**
- * THE JOB COMMAND, WITH THE BEARER OFF THE COMMAND LINE (o3d-kb3dq).
+ * THE JOB COMMAND, WITH THE BEARER OFF THE COMMAND LINE.
  *
  * `curl -H "Authorization: Bearer $CRON_SECRET"` expands the secret into curl's argv, which `ps` shows to every local
  * account for as long as the request runs. The header is instead written by the shell's builtin `echo` into a pipe and
@@ -539,7 +539,6 @@ export function parseOtiCrontabStatus(crontabText: string, currentSecret: string
 
 /**
  * ONE QUESTION, ONE RULE — STATED TWICE BECAUSE NOTHING CAN SOURCE THE OTHER COPY
- * (o3d-p9dq, Codex r29 HIGH #1).
  *
  * `crontab -l` answers "this user has no crontab" the same way it announces a permission failure,
  * a wedged spool, an I/O error and an unknown user: exit status 1, empty stdout. The status alone
