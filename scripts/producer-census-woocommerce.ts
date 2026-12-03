@@ -162,7 +162,10 @@ export const WOO_OPERATIONS_GOVERNED_ELSEWHERE: Readonly<Record<string, string>>
 }
 
 export const SOURCE_ROOTS = ['app', 'lib', 'scripts', 'components'] as const
+/** The two extra directories (migrations, seeds, deploy tooling) and the repo-root files the transport scans also read. */
+export const EXTRA_SOURCE_ROOTS = ['prisma', 'deploy'] as const
 const SKIPPED = new Set(['node_modules', '.next', 'generated', 'archive'])
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 
 export function walk(dir: string, out: string[] = []): string[] {
   let entries
@@ -170,18 +173,34 @@ export function walk(dir: string, out: string[] = []): string[] {
   for (const entry of entries) {
     const p = join(dir, entry.name)
     if (entry.isDirectory()) { if (!SKIPPED.has(entry.name)) walk(p, out) }
-    else if (['.ts', '.tsx'].includes(extname(entry.name)) && !entry.name.endsWith('.d.ts')) out.push(p)
+    else if (SOURCE_EXTENSIONS.has(extname(entry.name)) && !/\.d\.[cm]?ts$/.test(entry.name)) out.push(p)
   }
   return out
 }
 
+/**
+ * Every source file the TRANSPORT scans (Mintsoft, WooCommerce) read: the four source roots, prisma/ and deploy/, and the .ts/.mjs/.js
+ * files at the repository root (config and instrumentation files make requests too). A scan limited to .ts under four directories
+ * would let a `.mjs` script or a root file call the vendors unseen.
+ */
+export function transportSourceFiles(root: string): string[] {
+  const files = [...SOURCE_ROOTS, ...EXTRA_SOURCE_ROOTS].flatMap((r) => walk(join(root, r)))
+  let entries
+  try { entries = readdirSync(root, { withFileTypes: true }) } catch { return files }
+  for (const entry of entries) {
+    if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name)) && !/\.d\.[cm]?ts$/.test(entry.name)) files.push(join(root, entry.name))
+  }
+  return files
+}
+
 export function parse(file: string, text: string): ts.SourceFile {
-  return ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const kind = /\.[cm]?jsx?$/.test(file) ? (file.endsWith('x') ? ts.ScriptKind.JSX : ts.ScriptKind.JS) : file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  return ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind)
 }
 
 export function unwrap(n: ts.Node): ts.Node {
   let x = n
-  while (ts.isParenthesizedExpression(x) || ts.isNonNullExpression(x) || ts.isAsExpression(x) || ts.isAwaitExpression(x)) x = x.expression
+  while (ts.isParenthesizedExpression(x) || ts.isNonNullExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x) || ts.isAwaitExpression(x)) x = x.expression
   return x
 }
 
@@ -209,6 +228,15 @@ export function topLevelNameOf(node: ts.Node, sf: ts.SourceFile): string {
   let n: ts.Node = node
   while (n.parent && n.parent !== sf) n = n.parent
   if (ts.isFunctionDeclaration(n)) return n.name?.text ?? '<anonymous>'
+  if (ts.isClassDeclaration(n)) {
+    // A class method is named `Class.method`, so two methods of one class are two sites and a declaration can name the one it means.
+    let m: ts.Node = node
+    while (m.parent && m.parent !== n && !(ts.isMethodDeclaration(m) || ts.isConstructorDeclaration(m) || ts.isGetAccessor(m) || ts.isSetAccessor(m) || ts.isPropertyDeclaration(m))) m = m.parent
+    const cls = n.name?.text ?? '<anonymous class>'
+    if (m.parent === n && (ts.isMethodDeclaration(m) || ts.isGetAccessor(m) || ts.isSetAccessor(m) || ts.isPropertyDeclaration(m))) return `${cls}.${m.name.getText(sf)}`
+    if (m.parent === n && ts.isConstructorDeclaration(m)) return `${cls}.constructor`
+    return cls
+  }
   if (ts.isVariableStatement(n)) {
     let m: ts.Node = node
     while (m.parent && !ts.isVariableDeclaration(m)) m = m.parent
@@ -284,6 +312,8 @@ export type WooTransportSite = {
   callee: string
   method: string
   write: boolean
+  /** Set when the options could not be read and the URL does not say WooCommerce: the call MAY be aimed there. */
+  optionsUnknown?: string
 }
 
 export function literalString(n: ts.Expression | undefined): string | null {
@@ -292,29 +322,169 @@ export function literalString(n: ts.Expression | undefined): string | null {
   return ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x) ? x.text : null
 }
 
-export function objectProperty(obj: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
-  return obj.properties.find((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && ts.isIdentifier(p.name) && p.name.text === name)
+/** A property key as plain text: `name`, `'name'`, `"name"`, `` `name` `` and `['name']` all read `name`. */
+export function propertyKeyText(name: ts.PropertyName): string | null {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrap(name.expression)
+    return ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner) ? inner.text : null
+  }
+  return null
 }
 
-/** Every `connectorFetch(…)` / `fetch(…)` call aimed at WooCommerce in this file, with its method. */
+export function objectProperty(obj: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
+  return obj.properties.find((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && propertyKeyText(p.name) === name)
+}
+
+// ───────────────────────── reading a transport call: shared by the Mintsoft and WooCommerce scans ─────────────────────────
+
+/** The single `const` (or `let`/`var`) declaration of this name in the file, or null when there is none or more than one. */
+function declarationOf(sf: ts.SourceFile, name: string): ts.VariableDeclaration | null {
+  const found: ts.VariableDeclaration[] = []
+  const visit = (n: ts.Node) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === name && n.initializer) found.push(n)
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return found.length === 1 ? found[0]! : null
+}
+
+/** The string an expression is, through parentheses, `as const`, and a same-file constant; null when it cannot be known. */
+export function resolveString(expr: ts.Expression | undefined, sf: ts.SourceFile, depth = 0): string | null {
+  if (!expr || depth > 4) return null
+  const x = unwrap(expr)
+  if (ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x)) return x.text
+  if (ts.isIdentifier(x)) {
+    const decl = declarationOf(sf, x.text)
+    return decl ? resolveString(decl.initializer, sf, depth + 1) : null
+  }
+  return null
+}
+
+/** Every string fragment that can appear in an expression (literals, template parts, same-file constants): host evidence for a URL argument. */
+export function stringFragments(expr: ts.Expression | undefined, sf: ts.SourceFile, depth = 0): string[] {
+  if (!expr || depth > 4) return []
+  const x = unwrap(expr)
+  if (ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x)) return [x.text]
+  if (ts.isTemplateExpression(x)) return [x.head.text, ...x.templateSpans.flatMap((span) => [span.literal.text, ...stringFragments(span.expression, sf, depth + 1)])]
+  if (ts.isBinaryExpression(x)) return [...stringFragments(x.left, sf, depth + 1), ...stringFragments(x.right, sf, depth + 1)]
+  if (ts.isConditionalExpression(x)) return [...stringFragments(x.whenTrue, sf, depth + 1), ...stringFragments(x.whenFalse, sf, depth + 1)]
+  if (ts.isNewExpression(x) && x.arguments) return x.arguments.flatMap((a) => stringFragments(a, sf, depth + 1))
+  if (ts.isIdentifier(x)) {
+    const decl = declarationOf(sf, x.text)
+    return decl ? stringFragments(decl.initializer, sf, depth + 1) : []
+  }
+  return []
+}
+
+/** The connector name the runtime grant would read: trimmed and case-folded, as lib/security/outbound-write-grant.ts does. */
+export function normalizeConnectorName(name: string): string {
+  return name.trim().toLowerCase()
+}
+
+export type OptionsRead =
+  | { kind: 'absent' }
+  /** An object literal with no spread; `connector` is the resolved (normalised) `connectorName`, null when it is missing, `unknown` when it is not a constant. */
+  | { kind: 'literal'; obj: ts.ObjectLiteralExpression; connector: string | null | 'unknown' }
+  /** A variable, a spread, a conditional, a call, a parameter: whatever the options are, the census cannot read them. */
+  | { kind: 'unknown'; why: string }
+
+/** Reads the options argument (the third argument of a transport call) as far as syntax allows. A same-file `const` bag is followed. */
+export function readOptions(arg: ts.Expression | undefined, sf: ts.SourceFile, depth = 0): OptionsRead {
+  if (!arg) return { kind: 'absent' }
+  const x = unwrap(arg)
+  if (ts.isIdentifier(x) && x.text === 'undefined') return { kind: 'absent' }
+  if (x.kind === ts.SyntaxKind.NullKeyword) return { kind: 'absent' }
+  if (ts.isObjectLiteralExpression(x)) {
+    if (x.properties.some((p) => ts.isSpreadAssignment(p))) return { kind: 'unknown', why: 'spreads another object into the options' }
+    const prop = objectProperty(x, 'connectorName')
+    if (!prop) return { kind: 'literal', obj: x, connector: null }
+    const value = ts.isPropertyAssignment(prop) ? resolveString(prop.initializer, sf) : resolveString(prop.name as ts.Identifier, sf)
+    return { kind: 'literal', obj: x, connector: value === null ? 'unknown' : normalizeConnectorName(value) }
+  }
+  if (ts.isIdentifier(x) && depth < 4) {
+    const decl = declarationOf(sf, x.text)
+    if (decl) {
+      const inner = readOptions(decl.initializer, sf, depth + 1)
+      if (inner.kind === 'literal') return inner
+    }
+    return { kind: 'unknown', why: `passes \`${x.text}\`, a variable the census cannot read` }
+  }
+  return { kind: 'unknown', why: 'passes options that are not an inline object literal' }
+}
+
+const TRANSPORT_NAME_RE = /\b(connectorFetch|fetchImpl|fetch)\b/
+
+/** True when this expression is the transport function: `connectorFetch`, `fetch`, `deps.fetchImpl`, `(a ?? connectorFetch)`, or a same-file alias of any of them. */
+export function isTransportExpression(expr: ts.Node, sf: ts.SourceFile, depth = 0): boolean {
+  const x = unwrap(expr)
+  if (ts.isIdentifier(x)) {
+    if (x.text === 'connectorFetch' || x.text === 'fetch' || x.text === 'fetchImpl') return true
+    const decl = depth < 4 ? declarationOf(sf, x.text) : null
+    return decl?.initializer ? isTransportExpression(decl.initializer, sf, depth + 1) || TRANSPORT_NAME_RE.test(decl.initializer.getText(sf)) : false
+  }
+  if (ts.isPropertyAccessExpression(x)) return x.name.text === 'fetchImpl' || x.name.text === 'fetch' || x.name.text === 'connectorFetch'
+  if (ts.isBinaryExpression(x) || ts.isConditionalExpression(x) || ts.isCallExpression(x)) return TRANSPORT_NAME_RE.test(x.getText(sf))
+  return false
+}
+
+export type TransportCall = {
+  /** The callee as written, for messages. */
+  callee: string
+  /** True when the callee is the transport function or an alias/wrapper form of it. */
+  transport: boolean
+  /** [url, init, options]; `null` when the arguments are not visible (`fn.apply(x, args)` with a non-literal array, `Reflect.apply(fn, x, args)`). */
+  args: readonly (ts.Expression | undefined)[] | null
+}
+
+/** Reads a call as a transport call: direct, aliased, `.call`, `.apply` or `Reflect.apply`. */
+export function readTransportCall(n: ts.CallExpression, sf: ts.SourceFile): TransportCall {
+  const target = unwrap(n.expression)
+  const direct = (): TransportCall => ({ callee: calleeName(n) ?? '(computed callee)', transport: isTransportExpression(n.expression, sf), args: [n.arguments[0], n.arguments[1], n.arguments[2]] })
+  if (ts.isPropertyAccessExpression(target)) {
+    const member = target.name.text
+    const inner = unwrap(target.expression)
+    if (member === 'call' && isTransportExpression(inner, sf)) return { callee: `${inner.getText(sf)}.call`, transport: true, args: [n.arguments[1], n.arguments[2], n.arguments[3]] }
+    if (member === 'apply' && isTransportExpression(inner, sf)) {
+      const list = n.arguments[1] ? unwrap(n.arguments[1]) : undefined
+      const args = list && ts.isArrayLiteralExpression(list) && !list.elements.some((e) => ts.isSpreadElement(e)) ? [list.elements[0], list.elements[1], list.elements[2]] : null
+      return { callee: `${inner.getText(sf)}.apply`, transport: true, args }
+    }
+    if (member === 'apply' && ts.isIdentifier(inner) && inner.text === 'Reflect' && n.arguments[0] && isTransportExpression(n.arguments[0], sf)) {
+      const list = n.arguments[2] ? unwrap(n.arguments[2]) : undefined
+      const args = list && ts.isArrayLiteralExpression(list) && !list.elements.some((e) => ts.isSpreadElement(e)) ? [list.elements[0], list.elements[1], list.elements[2]] : null
+      return { callee: 'Reflect.apply', transport: true, args }
+    }
+  }
+  return direct()
+}
+
+/**
+ * Every transport call aimed at WooCommerce in this file, with its method. The callee may be `connectorFetch`, `fetch`, an alias
+ * (`const send = deps.fetchImpl ?? connectorFetch`), a parenthesised choice (`(deps.fetchImpl ?? connectorFetch)(…)`), or reached through
+ * `.call` / `.apply` / `Reflect.apply`. A call is aimed at WooCommerce when its `connectorName` (trimmed, any case, a same-file constant
+ * followed) is woocommerce, or its URL names `wp-json`. A transport call whose options the census cannot read (a variable, a spread, a
+ * conditional) is reported as `optionsUnknown`: it may be aimed at WooCommerce, and the scan says so rather than saying nothing.
+ */
 export function scanWooTransportSource(text: string, file: string): WooTransportSite[] {
-  if (!text.includes('WooCommerce') && !text.includes('wp-json')) return []
+  if (!/woocommerce|wp-json/i.test(text)) return []
   const sf = parse(file, text)
   const sites: WooTransportSite[] = []
   const visit = (n: ts.Node) => {
     if (ts.isCallExpression(n)) {
-      const name = calleeName(n)
-      if (name === 'connectorFetch' || name === 'fetch') {
-        const [urlArg, initArg, optionsArg] = n.arguments
+      const call = readTransportCall(n, sf)
+      if (call.transport) {
+        const [urlArg, initArg, optionsArg] = call.args ?? [undefined, undefined, undefined]
         const urlText = urlArg ? urlArg.getText(sf) : ''
-        let aimed = urlText.includes('wp-json')
-        if (optionsArg && ts.isObjectLiteralExpression(unwrap(optionsArg) as ts.Expression)) {
-          const prop = objectProperty(unwrap(optionsArg) as ts.ObjectLiteralExpression, 'connectorName')
-          if (prop && ts.isPropertyAssignment(prop) && literalString(prop.initializer) === 'WooCommerce') aimed = true
-        }
-        if (aimed) {
+        let aimed = urlText.includes('wp-json') || stringFragments(urlArg, sf).some((f) => f.includes('wp-json'))
+        let optionsUnknown: string | undefined = call.args === null ? 'passes its arguments as an array the census cannot read' : undefined
+        const options = readOptions(optionsArg, sf)
+        if (options.kind === 'literal') {
+          if (options.connector === 'woocommerce') aimed = true
+          else if (options.connector === 'unknown' && !aimed) optionsUnknown = 'passes a connectorName that is not a constant'
+        } else if (options.kind === 'unknown' && !aimed) optionsUnknown = options.why
+        if (aimed || optionsUnknown !== undefined) {
           let method = 'GET'
-          let write = false
           if (initArg) {
             const init = unwrap(initArg)
             if (ts.isObjectLiteralExpression(init)) {
@@ -323,12 +493,13 @@ export function scanWooTransportSource(text: string, file: string): WooTransport
                 const value = ts.isPropertyAssignment(prop) ? literalString(prop.initializer) : null
                 method = value === null ? 'UNKNOWN' : value.toUpperCase()
               }
+              if (init.properties.some((p) => ts.isSpreadAssignment(p))) method = 'UNKNOWN'
             } else {
               method = 'UNKNOWN'
             }
-          }
-          write = method !== 'GET' && method !== 'HEAD'
-          sites.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: name, method, write })
+          } else if (call.args === null) method = 'UNKNOWN'
+          const write = method !== 'GET' && method !== 'HEAD'
+          sites.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: call.callee, method, write, ...(optionsUnknown !== undefined && !aimed ? { optionsUnknown } : {}) })
         }
       }
     }
@@ -339,7 +510,7 @@ export function scanWooTransportSource(text: string, file: string): WooTransport
 }
 
 export function scanWooTransport(root: string): { sites: WooTransportSite[]; filesScanned: number } {
-  const files = SOURCE_ROOTS.flatMap((r) => walk(join(root, r)))
+  const files = transportSourceFiles(root)
   const sites: WooTransportSite[] = []
   for (const abs of files) {
     const rel = relative(root, abs).split('\\').join('/')
@@ -470,7 +641,7 @@ export function wooCensusFindings(input: WooCensusInput): { failures: string[]; 
     counts.transportWrites++
     const key = `${site.file}::${site.decl}`
     if (barrierRows.has(key)) { barrierSeen.add(key); counts.transportWritesBehindBarrier++; continue }
-    failures.push(`WOO-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} on WooCommerce with method ${site.method} and is not a listed transport barrier. `
+    failures.push(`WOO-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} ${site.optionsUnknown !== undefined ? `with options the census cannot read (${site.optionsUnknown}), so it may be aimed at WooCommerce, with method ${site.method}` : `on WooCommerce with method ${site.method}`} and is not a listed transport barrier. `
       + 'A WooCommerce write must sit in a function that calls wooEgressHold first: add the call and a transport-barrier row in WOO_SEAM_FUNCTIONS (scripts/producer-census-woocommerce.ts), or route the write through wcPost / wcPut.')
   }
   for (const key of barrierRows.keys()) {

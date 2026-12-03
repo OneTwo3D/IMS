@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import test from 'node:test'
+import ts from 'typescript'
 
 import { DECLARATIONS } from '../../scripts/producer-census-declarations.ts'
 import { scanSource, scanTree, seamFindings } from '../../scripts/producer-census.ts'
@@ -16,7 +18,7 @@ import {
   type MintScan,
   type MintTransportSite,
 } from '../../scripts/producer-census-mintsoft.ts'
-import { SOURCE_ROOTS, walk } from '../../scripts/producer-census-woocommerce.ts'
+import { topLevelNameOf, parse, transportSourceFiles } from '../../scripts/producer-census-woocommerce.ts'
 import { WRITER_OWNERSHIP_MAP, type OwnershipRow } from '../../lib/security/writer-ownership-map.ts'
 
 /**
@@ -31,7 +33,7 @@ import { WRITER_OWNERSHIP_MAP, type OwnershipRow } from '../../lib/security/writ
 const ROOT = process.cwd()
 const scan = scanTree(ROOT)
 const siteKeys = new Set(scan.sites.map((site) => site.key))
-const files = SOURCE_ROOTS.flatMap((root) => walk(join(ROOT, root)))
+const files = transportSourceFiles(ROOT)
 const realText = (file: string) => readFileSync(join(ROOT, file), 'utf8')
 
 const transport: MintTransportSite[] = []
@@ -340,4 +342,121 @@ test('MINT-3 hop gate must be a known gate: a stub does not count, a gate call, 
     "export const e = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft', hopGate: () => null, refuseRedirects: true })",
   ].join('\n'), 'lib/g.ts')
   assert.deepEqual(sites.map((s) => [s.hopGated, s.gated]), [[false, false], [false, false], [true, true], [true, true], [false, true]])
+})
+
+
+// ───────────────────────── blind spots of the first transport scan: unreadable options, name variants, unscanned files ─────────────────────────
+
+const HEAD = "import { connectorFetch } from '@/lib/security/connector-fetch' // Mintsoft client\n"
+const mint = (body: string, file = 'lib/fixture.ts') => scanMintsoftTransportSource(HEAD + body, file)
+const MINT_OPTS = "{ connectorName: 'Mintsoft', refuseRedirects: true }"
+
+test('MINT-3 options that are not an inline literal are UNKNOWN and red, never "no call"', () => {
+  const fixtures: Record<string, string> = {
+    'variable (unresolvable parameter)': "export const f = (u: URL, o: any) => connectorFetch(u, { method: 'POST' }, o)\n",
+    'spread': "export const f = (u: URL, base: any) => connectorFetch(u, { method: 'POST' }, { ...base, refuseRedirects: true })\n",
+    'conditional': "export const f = (u: URL, c: boolean) => connectorFetch(u, { method: 'POST' }, c ? { connectorName: 'Mintsoft' } : { connectorName: 'Other' })\n",
+    'call result': "export const f = (u: URL) => connectorFetch(u, { method: 'POST' }, buildOptions())\n",
+    'connectorName not a constant': "export const f = (u: URL, n: string) => connectorFetch(u, { method: 'POST' }, { connectorName: n })\n",
+    'apply with an array it cannot see': "export const f = (u: URL, args: any[]) => connectorFetch.apply(null, args)\n",
+    'Reflect.apply with an array it cannot see': "export const f = (args: any[]) => Reflect.apply(connectorFetch, undefined, args)\n",
+    'alias with variable options': "export const f = (u: URL, o: any, deps: { fetchImpl?: typeof fetch }) => { const send = deps.fetchImpl ?? connectorFetch; return send(u, {}, o) }\n",
+  }
+  for (const [label, body] of Object.entries(fixtures)) {
+    const sites = mint(body)
+    assert.equal(sites.length, 1, `${label}: seen as one site`)
+    assert.ok(sites[0]!.optionsUnknown, `${label}: marked unknown`)
+    const report = red(mintCensusFindings(input({ transport: [...transport, ...sites] })), 'MINT-3', 'lib/fixture.ts')
+    assert.equal(report.length, 1, `${label}: ${JSON.stringify(report)}`)
+    assert.match(report[0]!, /options the census cannot read/)
+  }
+  // a file that never mentions Mintsoft is not this census's business
+  assert.deepEqual(scanMintsoftTransportSource("export const f = (u: URL, o: any) => connectorFetch(u, {}, o)\n", 'lib/other.ts'), [])
+})
+
+test('MINT-3 options the census CAN read are followed: a same-file constant bag, a satisfies wrapper, .call and an inline array', () => {
+  const bag = mint("const BAG = { connectorName: 'Mintsoft', refuseRedirects: true }\nexport const f = (u: URL) => connectorFetch(u, { method: 'POST' }, BAG)\n")
+  assert.deepEqual(bag.map((s) => [s.method, s.gated, s.optionsUnknown]), [['POST', true, undefined]], 'a const bag is read, not skipped')
+  const satisfies = mint(`export const f = (u: URL) => connectorFetch(u, { method: 'POST' }, ${MINT_OPTS} satisfies ConnectorFetchOptions)\n`)
+  assert.deepEqual(satisfies.map((s) => [s.method, s.gated]), [['POST', true]], 'satisfies is unwrapped')
+  const viaCall = mint(`export const f = (u: URL) => connectorFetch.call(undefined, u, { method: 'PUT' }, ${MINT_OPTS})\n`)
+  assert.deepEqual(viaCall.map((s) => [s.callee, s.method, s.gated]), [['connectorFetch.call', 'PUT', true]])
+  const viaApply = mint(`export const f = (u: URL) => connectorFetch.apply(undefined, [u, { method: 'PUT' }, ${MINT_OPTS}])\n`)
+  assert.deepEqual(viaApply.map((s) => [s.callee, s.method]), [['connectorFetch.apply', 'PUT']])
+  const viaReflect = mint(`export const f = (u: URL) => Reflect.apply(connectorFetch, undefined, [u, { method: 'DELETE' }, ${MINT_OPTS}])\n`)
+  assert.deepEqual(viaReflect.map((s) => [s.callee, s.method]), [['Reflect.apply', 'DELETE']])
+  // each is red outside the barrier
+  for (const sites of [bag, satisfies, viaCall, viaApply, viaReflect]) {
+    assert.equal(red(mintCensusFindings(input({ transport: [...transport, ...sites] })), 'MINT-3', 'outside the barrier').length, 1)
+  }
+})
+
+test('MINT-3 connector name matching is the runtime grant\'s: trimmed, any case, a constant, shorthand, a quoted key; and any name on a *.mintsoft.co.uk host', () => {
+  const variants: Record<string, string> = {
+    lowercase: "{ connectorName: 'mintsoft', refuseRedirects: true }",
+    'padded and shouting': "{ connectorName: '  MINTSOFT ', refuseRedirects: true }",
+    'quoted key': "{ 'connectorName': 'Mintsoft', refuseRedirects: true }",
+    'double-quoted key': '{ "connectorName": "mintsoft", refuseRedirects: true }',
+    'computed string key': "{ ['connectorName']: 'Mintsoft', refuseRedirects: true }",
+    'constant value': "{ connectorName: NAME, refuseRedirects: true }",
+    shorthand: "{ connectorName, refuseRedirects: true }",
+  }
+  for (const [label, opts] of Object.entries(variants)) {
+    const body = `const NAME = ' Mintsoft'\nconst connectorName = 'MintSoft'\nexport const f = (u: URL) => connectorFetch(u, { method: 'POST' }, ${opts})\n`
+    const sites = mint(body)
+    assert.deepEqual(sites.map((s) => [s.method, s.gated]), [['POST', true]], label)
+  }
+  // another name, but the URL is a Mintsoft host: the runtime governs it as Mintsoft, so the census must see it
+  for (const [label, urlExpr] of [
+    ['literal host', "'https://acme.mintsoft.co.uk/api/Order'"],
+    ['template with the host', '`https://${tenant}.mintsoft.co.uk/api/Order`'],
+    ['constant host', 'BASE_URL'],
+    ['new URL(...)', "new URL('/api/Order', 'https://acme.mintsoft.co.uk')"],
+  ] as const) {
+    const sites = mint(`const BASE_URL = 'https://api.mintsoft.co.uk/api/Order'\nexport const f = (tenant: string) => connectorFetch(${urlExpr}, { method: 'POST' }, { connectorName: 'Totally Different', refuseRedirects: true })\n`)
+    assert.equal(sites.length, 1, label)
+    assert.equal(red(mintCensusFindings(input({ transport: [...transport, ...sites] })), 'MINT-3', 'lib/fixture.ts').length, 1, label)
+  }
+  // a plain fetch to a Mintsoft host with no options at all
+  const bare = mint("export const f = () => fetch('https://acme.mintsoft.co.uk/api/Order', { method: 'POST' })\n")
+  assert.deepEqual(bare.map((s) => [s.callee, s.method, s.gated]), [['fetch', 'POST', false]])
+  // another vendor's host is not Mintsoft's
+  assert.deepEqual(mint("export const f = () => connectorFetch('https://api.example.com/x', {}, { connectorName: 'Other' }) // Mintsoft mentioned\n"), [])
+})
+
+test('MINT-3 a non-transport helper that is handed a Mintsoft connectorName gets its own message, not the transport one', () => {
+  const sites = mint("export const f = (u: URL) => buildRequest(u, {}, { connectorName: 'Mintsoft' })\n")
+  assert.deepEqual(sites.map((s) => [s.callee, s.transport]), [['buildRequest', false]])
+  const report = red(mintCensusFindings(input({ transport: [...transport, ...sites] })), 'MINT-3', 'lib/fixture.ts')
+  assert.equal(report.length, 1, JSON.stringify(report))
+  assert.match(report[0]!, /not a recognised transport call/)
+  assert.doesNotMatch(report[0]!, /calls buildRequest on Mintsoft/)
+  // and a 3-argument helper with unreadable options is NOT a transport call and does not go red
+  assert.deepEqual(mint("export const f = (a: unknown, b: unknown, c: unknown) => doSomething(a, b, c) // Mintsoft\n"), [])
+})
+
+test('a class method is named Class.method, so its site can be declared and two methods are two sites', () => {
+  const text = "class Client {\n  async a(u: URL) { return connectorFetch(u, {}, { connectorName: 'Mintsoft' }) }\n  b = (u: URL) => connectorFetch(u, {}, { connectorName: 'Mintsoft' })\n}\n"
+  assert.deepEqual(scanMintsoftTransportSource(text, 'lib/c.ts').map((s) => s.decl), ['Client.a', 'Client.b'])
+  const sf = parse('x.ts', 'class K { constructor() { go() } }')
+  let call: ts.Node | undefined
+  const find = (n: ts.Node) => { if (ts.isCallExpression(n)) call = n; n.forEachChild(find) }
+  find(sf)
+  assert.equal(topLevelNameOf(call!, sf), 'K.constructor')
+})
+
+test('the transport scan reads prisma/, deploy/, repository-root files and .mjs/.js files, not only .ts under four directories', () => {
+  const root = mkdtempSync(join(tmpdir(), 'census-roots-'))
+  try {
+    for (const dir of ['lib', 'prisma', 'deploy/bin', 'scripts', 'node_modules/x']) mkdirSync(join(root, dir), { recursive: true })
+    const body = "connectorFetch(u, { method: 'POST' }, { connectorName: 'Mintsoft' })\n"
+    const planted = ['lib/a.ts', 'scripts/b.mjs', 'scripts/c.js', 'prisma/seed.ts', 'deploy/bin/d.cjs', 'root-file.ts', 'tool.mjs']
+    for (const f of planted) writeFileSync(join(root, f), body)
+    writeFileSync(join(root, 'node_modules/x/skip.ts'), body)
+    writeFileSync(join(root, 'lib/types.d.ts'), body)
+    const found = transportSourceFiles(root).map((f) => relative(root, f).split('\\').join('/')).sort()
+    assert.deepEqual(found, [...planted].sort())
+    // and a JS file's Mintsoft call is read
+    assert.equal(scanMintsoftTransportSource(body, 'scripts/b.mjs').length, 1)
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
