@@ -1104,6 +1104,8 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     // this verification and the item writes cannot be detected by IMS (see the header write above).
     const lateRefusal = await identityRefusalBeforeWrite(externalOrderId, clientId, input.orderNumber)
     if (lateRefusal) return lateRefusal
+    // A header-only amendment leaves the warehouse order's items alone (and has no item snapshot to refresh).
+    if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied }
     try {
       await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
     } catch (error) {

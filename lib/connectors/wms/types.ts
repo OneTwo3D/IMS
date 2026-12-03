@@ -550,6 +550,11 @@ export type WmsOrderPushInput = {
    * including its retry rules, and reports the form that succeeded.
    */
   courierFormUnknown?: boolean
+  /**
+   * Set on an AMENDMENT that changes the order's header only (address, courier, notes): the lines are sent as the warehouse order already holds them, so the
+   * connector must not reconcile the warehouse order's items (it could restore a quantity or re-add a line removed there) and returns no item snapshot.
+   */
+  headerOnly?: boolean
   totalVat: number
   shippingExVat: number
   shippingVat: number

@@ -262,3 +262,68 @@ test('MUTATION WOO-3 (the tax-rate port grows a raw POST of its own): red; the p
   const report = wooCensusFindings(input({ transport: [...transport.sites, ...sites] }))
   assert.equal(red(report, 'WOO-3', 'tax-rate-port.ts').length, 1, JSON.stringify(report.failures))
 })
+
+
+// ───────────────────────── alias, name and options detection ported from the Mintsoft scan ─────────────────────────
+
+const WHEAD = "import { connectorFetch } from '@/lib/security/connector-fetch'\n"
+const woo = (body: string, file = 'lib/fixture.ts') => scanWooTransportSource(WHEAD + body, file)
+
+test('WOO-3 sees a WooCommerce write made through an alias, a parenthesised choice, .call, .apply or Reflect.apply, and red unless it is a barrier', () => {
+  const fixtures: Record<string, string> = {
+    'alias': "export async function a(u: URL, deps: { fetchImpl?: typeof fetch }) {\n  const send = deps.fetchImpl ?? connectorFetch\n  return send(u, { method: 'POST' }, { connectorName: 'WooCommerce' })\n}\n",
+    'parenthesised choice': "export async function a(u: URL, deps: { fetchImpl?: typeof fetch }) {\n  return (deps.fetchImpl ?? connectorFetch)(u, { method: 'POST' }, { connectorName: 'WooCommerce' })\n}\n",
+    '.call': "export const a = (u: URL) => connectorFetch.call(undefined, u, { method: 'POST' }, { connectorName: 'WooCommerce' })\n",
+    '.apply': "export const a = (u: URL) => connectorFetch.apply(undefined, [u, { method: 'POST' }, { connectorName: 'WooCommerce' }])\n",
+    'Reflect.apply': "export const a = (u: URL) => Reflect.apply(connectorFetch, undefined, [u, { method: 'POST' }, { connectorName: 'WooCommerce' }])\n",
+    'lowercase padded name': "export const a = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: ' woocommerce ' })\n",
+    'constant name': "const NAME = 'WOOCOMMERCE'\nexport const a = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: NAME })\n",
+    'quoted key': "export const a = (u: URL) => connectorFetch(u, { method: 'POST' }, { 'connectorName': 'WooCommerce' })\n",
+    'satisfies': "export const a = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'WooCommerce' } satisfies Opts)\n",
+    'const bag': "const BAG = { connectorName: 'WooCommerce' }\nexport const a = (u: URL) => connectorFetch(u, { method: 'POST' }, BAG)\n",
+    'a wp-json URL, any name': "export const a = (b: string) => connectorFetch(`${b}/wp-json/wc/v3/orders`, { method: 'POST' }, { connectorName: 'Other' })\n",
+    'a wp-json URL in a constant': "const URL_ = 'https://x.example/wp-json/wc/v3/orders'\nexport const a = () => fetch(URL_, { method: 'POST' })\n",
+  }
+  for (const [label, body] of Object.entries(fixtures)) {
+    const sites = woo(body)
+    assert.equal(sites.length, 1, label)
+    assert.deepEqual([sites[0]!.method, sites[0]!.write], ['POST', true], label)
+    const report = red(wooCensusFindings(input({ transport: [...transport.sites, ...sites] })), 'WOO-3', 'lib/fixture.ts')
+    assert.equal(report.length, 1, `${label}: ${JSON.stringify(report)}`)
+  }
+})
+
+test('WOO-3 a transport call whose options cannot be read may be aimed at WooCommerce: a write is red and says so; a read is only counted', () => {
+  const write = woo("export const a = (u: URL, o: any) => connectorFetch(u, { method: 'POST' }, o)\n// WooCommerce\n")
+  assert.equal(write.length, 1)
+  assert.ok(write[0]!.optionsUnknown)
+  const report = red(wooCensusFindings(input({ transport: [...transport.sites, ...write] })), 'WOO-3', 'lib/fixture.ts')
+  assert.equal(report.length, 1)
+  assert.match(report[0]!, /options the census cannot read/)
+  const spread = woo("export const a = (u: URL, o: any) => connectorFetch(u, { method: 'PUT' }, { ...o })\n// WooCommerce\n")
+  assert.ok(spread[0]!.optionsUnknown)
+  const read = woo("export const a = (u: URL, o: any) => connectorFetch(u, { method: 'GET' }, o)\n// WooCommerce\n")
+  assert.deepEqual(read.map((s) => s.write), [false])
+  assert.deepEqual(red(wooCensusFindings(input({ transport: [...transport.sites, ...read] })), 'WOO-3', 'lib/fixture.ts'), [])
+  // another vendor with a readable name is not WooCommerce
+  assert.deepEqual(woo("export const a = (u: URL) => connectorFetch(u, { method: 'POST' }, { connectorName: 'Xero' }) // WooCommerce\n"), [])
+})
+
+test('WOO-3 the real aliased reads (the reconciliation port, the Aelia read, the incumbents probe) are now seen, and are reads', () => {
+  const sees = (file: string, decl: string) => transport.sites.filter((s) => s.file === file && s.decl === decl)
+  for (const [file, decl] of [
+    ['lib/reconciliation-pack/woo-transport.ts', 'createWooGetPort'],
+    ['lib/connectors/woocommerce/aelia-rates.ts', 'readAeliaRatesFromWc'],
+    ['lib/connectors/woocommerce/incumbent-plugins.ts', 'fetchIncumbentsProbe'],
+  ] as const) {
+    const hit = sees(file, decl)
+    assert.equal(hit.length, 1, `${file}::${decl}`)
+    assert.deepEqual([hit[0]!.method, hit[0]!.write], ['GET', false])
+  }
+  // mutate a real one into a write: red
+  const file = 'lib/reconciliation-pack/woo-transport.ts'
+  const mutated = realText(file).replace("method: 'GET',", "method: 'POST',")
+  assert.notEqual(mutated, realText(file))
+  const sites = scanWooTransportSource(mutated, file)
+  assert.equal(red(wooCensusFindings(input({ transport: [...transport.sites.filter((s) => s.file !== file), ...sites] })), 'WOO-3', 'createWooGetPort').length, 1)
+})
