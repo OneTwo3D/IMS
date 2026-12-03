@@ -30,6 +30,8 @@ type ThresholdConfig = {
   alignDownMaxSkus?: number | null
   alignDownMaxPercent?: number | null
   alignDownMaxValue?: number | null
+  /** Rolling-24-hour write-off cap per warehouse, base currency. Null/absent = the default. */
+  alignDownDailyCap?: number | null
 }
 
 /**
@@ -53,6 +55,39 @@ export function resolveAlignDownBreakerLimits(thresholds: ThresholdConfig): Alig
     maxSkus: positive(thresholds.alignDownMaxSkus, ALIGN_DOWN_BREAKER_DEFAULTS.maxSkus),
     maxPercent: positive(thresholds.alignDownMaxPercent, ALIGN_DOWN_BREAKER_DEFAULTS.maxPercent),
     maxValue: positive(thresholds.alignDownMaxValue, ALIGN_DOWN_BREAKER_DEFAULTS.maxValue),
+  }
+}
+
+/**
+ * DAILY WRITE-OFF CAP (owner ruling 2026-12-03). The run breaker bounds ONE run; a slow bleed of runs each under it could still write off a
+ * warehouse over a day. This bounds the ROLLING 24 HOURS per warehouse: the FIFO value of the align-down write-offs already APPLIED in the last
+ * 24 hours (live runs only: a dry run writes nothing, so it adds nothing) plus the value this run would write off may not exceed the cap.
+ * When it would, the WHOLE run is held (the simpler fail-safe: a partial fill would pick winners among SKUs by iteration order, and the run
+ * that is over the cap is by definition one a person should look at) through the same hold, notification and open-discrepancy mechanism as the
+ * run breaker. Base currency; the default is 1000.
+ */
+export const ALIGN_DOWN_DAILY_CAP_DEFAULT = 1000
+export const ALIGN_DOWN_DAILY_CAP_WINDOW_MS = 24 * 60 * 60_000
+
+export function resolveAlignDownDailyCap(thresholds: ThresholdConfig): number {
+  const value = thresholds.alignDownDailyCap
+  return value != null && Number.isFinite(value) && value > 0 ? value : ALIGN_DOWN_DAILY_CAP_DEFAULT
+}
+
+/** Pure: would this run's would-apply value, on top of what was already applied in the last 24 hours, pass the cap? */
+export function evaluateAlignDownDailyCap(input: {
+  candidateCount: number
+  totalValue: number
+  appliedValue: number
+  cap: number
+}): AlignDownBreakerVerdict {
+  if (input.candidateCount === 0) return { tripped: false }
+  // Cents, so an exact fit is not tripped by floating-point noise.
+  const projected = Math.round((input.appliedValue + input.totalValue) * 100)
+  if (projected <= Math.round(input.cap * 100)) return { tripped: false }
+  return {
+    tripped: true,
+    reason: `Daily write-off cap: ${input.appliedValue.toFixed(2)} was already written off in this warehouse in the last 24 hours and this run would write off ${input.totalValue.toFixed(2)} more, over the cap of ${input.cap.toFixed(2)} (base currency). Every align-down in this run is held for review; raise the binding's daily write-off cap once a person has approved the correction.`,
   }
 }
 
@@ -143,6 +178,7 @@ export function parseMintsoftThresholds(value: Prisma.JsonValue | null | undefin
     ...(parseNumber(record?.alignDownMaxSkus) != null ? { alignDownMaxSkus: parseNumber(record?.alignDownMaxSkus) } : {}),
     ...(parseNumber(record?.alignDownMaxPercent) != null ? { alignDownMaxPercent: parseNumber(record?.alignDownMaxPercent) } : {}),
     ...(parseNumber(record?.alignDownMaxValue) != null ? { alignDownMaxValue: parseNumber(record?.alignDownMaxValue) } : {}),
+    ...(parseNumber(record?.alignDownDailyCap) != null ? { alignDownDailyCap: parseNumber(record?.alignDownDailyCap) } : {}),
   }
 }
 
@@ -152,6 +188,7 @@ export function sanitizeMintsoftThresholds(input: {
   alignDownMaxSkus?: number | null
   alignDownMaxPercent?: number | null
   alignDownMaxValue?: number | null
+  alignDownDailyCap?: number | null
 } | null | undefined): Prisma.InputJsonValue | null {
   if (!input) return null
   const absoluteDelta = input.absoluteDelta != null && Number.isFinite(input.absoluteDelta)
@@ -165,8 +202,9 @@ export function sanitizeMintsoftThresholds(input: {
   const alignDownMaxSkus = positive(input.alignDownMaxSkus != null ? Math.trunc(input.alignDownMaxSkus) : null)
   const alignDownMaxPercent = positive(input.alignDownMaxPercent)
   const alignDownMaxValue = positive(input.alignDownMaxValue)
+  const alignDownDailyCap = positive(input.alignDownDailyCap)
 
-  if (absoluteDelta == null && percentDelta == null && alignDownMaxSkus == null && alignDownMaxPercent == null && alignDownMaxValue == null) return null
+  if (absoluteDelta == null && percentDelta == null && alignDownMaxSkus == null && alignDownMaxPercent == null && alignDownMaxValue == null && alignDownDailyCap == null) return null
 
   return {
     absoluteDelta,
@@ -174,6 +212,7 @@ export function sanitizeMintsoftThresholds(input: {
     ...(alignDownMaxSkus != null ? { alignDownMaxSkus } : {}),
     ...(alignDownMaxPercent != null ? { alignDownMaxPercent } : {}),
     ...(alignDownMaxValue != null ? { alignDownMaxValue } : {}),
+    ...(alignDownDailyCap != null ? { alignDownDailyCap } : {}),
   } satisfies Prisma.InputJsonObject
 }
 
@@ -639,4 +678,33 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
   }
 
   return { action: 'apply', qty: input.delta }
+}
+
+/**
+ * UNLINKED ORDERS THAT KEEP BLOCKING ALIGN-DOWN (owner ruling 2026-12-03). An open allocated order with no IMS push link keeps holding its SKU
+ * however old it is (no age filter: it may well have been sent by another system and despatched). One that has stood for this long is not
+ * "about to ship" any more, so it is surfaced to an operator as a refused-action row (one per order, closed when the order is linked, shipped,
+ * cancelled or its allocation released) instead of silently blocking.
+ */
+export const UNLINKED_ORDER_ALERT_AFTER_DAYS = 14
+
+type UnlinkedHoldLike = { orderId: string; orderNumber: string; qty: number; orderDate: Date }
+
+/** The holds old enough to raise an operator row for, once per order (an order allocated on several lines is one hold). */
+export function longUnlinkedHolds<T extends UnlinkedHoldLike>(holds: readonly T[], now: Date): T[] {
+  const cutoff = now.getTime() - UNLINKED_ORDER_ALERT_AFTER_DAYS * 86_400_000
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const hold of holds) {
+    if (hold.orderDate.getTime() > cutoff || seen.has(hold.orderId)) continue
+    seen.add(hold.orderId)
+    out.push(hold)
+  }
+  return out
+}
+
+/** Fixed wording for the operator row: order number, warehouse code, age, units. No remote text, no personal data. */
+export function describeLongUnlinkedBlock(hold: UnlinkedHoldLike, warehouseCode: string, now: Date): string {
+  const days = Math.max(0, Math.floor((now.getTime() - hold.orderDate.getTime()) / 86_400_000))
+  return `Order ${hold.orderNumber} has been open ${days} days with ${hold.qty} unit(s) allocated in ${warehouseCode} and no IMS push link to the warehouse, so it keeps stopping stock align-down for those SKUs. Check whether the warehouse holds or has despatched the order, then link, ship or cancel it in IMS.`
 }

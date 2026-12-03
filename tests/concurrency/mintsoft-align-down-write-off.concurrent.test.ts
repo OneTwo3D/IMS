@@ -26,7 +26,8 @@ mock.module('@/lib/auth/server', {
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
-mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, logActivityInTransaction: async () => {}, redactActivityLogText: (v: unknown) => v } })
+const activityActions: string[] = []
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async (row: { action?: string }) => { if (row?.action) activityActions.push(row.action) }, logActivityInTransaction: async () => {}, redactActivityLogText: (v: unknown) => v } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 const notifications: Array<{ userId: string; title: string; message: string }> = []
 mock.module('@/lib/notifications', { namedExports: { notify: async (n: { userId: string; title: string; message: string }) => { notifications.push(n) } } })
@@ -733,4 +734,184 @@ test('an alignment-exit handover is a breaker-state barrier: the first trip afte
     await run(t.binding.id) // the exit handover is skipped as "previous run", so this trips on the earlier run's sightings
     assert.equal(count(/held by the circuit breaker/), 2, 'the trip after the exit handover is a new episode and notifies')
   })
+})
+
+// --- daily write-off cap (owner ruling 2026-12-03) ------------------------------------------------------------------------------------
+
+/** An earlier APPLIED align-down in this warehouse: a stock-sync job and the write-off movement it booked, `hoursAgo` hours back, worth `value`. */
+async function seedAppliedWriteOff(t: Seeded, value: number, hoursAgo: number, warehouseId = t.warehouse.id) {
+  const at = new Date(Date.now() - hoursAgo * 3_600_000)
+  const job = await t.db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'STOCK_SYNC', status: 'SUCCEEDED', warehouseId, startedAt: at, finishedAt: at, triggeredBy: 'manual', summary: { dryRun: false } } })
+  const product = await t.db.product.create({ data: { sku: `${t.uid}-prior-${hoursAgo}-${value}`, name: 'prior write-off', type: 'SIMPLE', countryOfOrigin: 'CN' }, select: { id: true } })
+  const units = Math.round(value * 100)
+  // A real write-off through the same writer the sync uses (cost 1 per unit, so `value` units are worth `value`), then dated back.
+  await t.db.stockLevel.create({ data: { productId: product.id, warehouseId, quantity: String(units), reservedQty: '0' } })
+  await t.db.costLayer.create({ data: { productId: product.id, warehouseId, receivedQty: String(units), remainingQty: String(units), unitCostBase: '0.01' } })
+  const { applyStockAdjustment } = await import('@/lib/domain/inventory/stock-adjustment-apply')
+  const applied = await t.db.$transaction((tx) => applyStockAdjustment({ tx, productId: product.id, warehouseId, qty: -units, reasonId: t.reason.id, referenceType: 'WmsSyncJob', referenceId: job.id }))
+  await t.db.stockMovement.update({ where: { id: applied.movementId }, data: { createdAt: at } })
+}
+
+async function assertNoneAligned(t: Seeded, label: string) {
+  for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel + 2, `${label}: ${row.SKU} untouched`)
+}
+
+test('daily write-off cap: a run that would take the rolling 24 hours over the cap is held IN FULL, books nothing, names the cap and notifies once', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownDailyCap: 1000 })
+  await seedAppliedWriteOff(t, 950, 3) // this run would write off 100: 1050 > 1000
+  await withCronOff(async () => {
+    notifications.length = 0
+    await run(t.binding.id) // arms
+    const second = await run(t.binding.id)
+    assert.equal(second.status, 'SUCCEEDED', String(second.skippedReason))
+    await assertNoneAligned(t, 'over the cap')
+    const messages = await discrepancyMessages(t)
+    assert.equal(messages.length, t.rows.length, 'every SKU stays an open discrepancy for an operator')
+    for (const m of messages) assert.match(m, /Daily write-off cap.*950\.00.*100\.00.*1000\.00/)
+    const mine = notifications.filter((n) => n.userId === t.userId && /circuit breaker/.test(n.title))
+    assert.equal(mine.length, 1)
+    assert.match(mine[0]!.message, /Daily write-off cap/)
+    await run(t.binding.id) // unchanged trip: no second page
+    assert.equal(notifications.filter((n) => n.userId === t.userId && /circuit breaker/.test(n.title)).length, 1)
+  })
+})
+
+test('daily write-off cap: the default is 1000 when unset, an exact fit passes, and write-offs older than 24 hours or in another warehouse do not count', SKIP, async () => {
+  // exactly 900 + 100 = 1000 books; 25h old and other-warehouse write-offs are ignored.
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const other = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await seedAppliedWriteOff(t, 900, 2)
+  await seedAppliedWriteOff(t, 5000, 25)
+  await seedAppliedWriteOff(t, 5000, 1, other.warehouse.id)
+  responseBody = t.rows
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off: the cap is met exactly`)
+  })
+  // one more cent over: held
+  const u = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await seedAppliedWriteOff(u, 900.01, 2)
+  await withCronOff(async () => {
+    await run(u.binding.id)
+    await run(u.binding.id)
+    await assertNoneAligned(u, 'default cap, one cent over')
+  })
+})
+
+test('daily write-off cap: a held run clears once the oldest write-offs leave the 24-hour window', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER, alignDownDailyCap: 1000 })
+  await seedAppliedWriteOff(t, 950, 3)
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await run(t.binding.id)
+    await assertNoneAligned(t, 'over the cap')
+    await t.db.stockMovement.updateMany({ where: { fromWarehouseId: t.warehouse.id, referenceType: 'WmsSyncJob' }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } })
+    await run(t.binding.id)
+    for (const row of t.rows) assert.equal(await qty(t, row.SKU), row.TotalStockLevel, `${row.SKU} written off once the window has moved on`)
+  })
+})
+
+// --- unlinked orders older than 14 days raise an operator row, once per order, closed when the order is linked ----------------------------
+
+async function seedUnlinkedOrder(t: Seeded, sku: string, daysOld: number, suffix: string) {
+  const id = `${t.uid}${suffix}`
+  const placed = new Date(Date.now() - daysOld * 86_400_000)
+  await t.db.salesOrder.create({
+    data: {
+      id, orderNumber: `IMSTEST-${id}`, status: 'PACKING', currency: 'GBP', subtotalForeign: 10, totalForeign: 10, subtotalBase: 10, totalBase: 10, externalCreatedAt: placed,
+      lines: { create: [{ id: `${id}L`, productId: t.productIds[sku], sku, description: sku, qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, cogsBase: 0 }] },
+    },
+  })
+  await t.db.orderAllocation.create({ data: { orderId: id, lineId: `${id}L`, productId: t.productIds[sku], warehouseId: t.warehouse.id, qty: '1' } })
+  return id
+}
+const openBlockRows = (t: Seeded, orderId?: string) => t.db.refusedAction.findMany({ where: { action: 'WMS_ALIGN_DOWN_BLOCKED', resolvedAt: null, ...(orderId ? { entityId: orderId } : { entityId: { startsWith: t.uid } }) } })
+
+test('an unlinked order older than 14 days keeps blocking its SKU AND raises one operator row (deduplicated per order); a younger one raises none; linking it closes the row', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const old = await seedUnlinkedOrder(t, t.rows[0]!.SKU, 20, 'OLD')
+  await seedUnlinkedOrder(t, t.rows[1]!.SKU, 3, 'YNG')
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await run(t.binding.id)
+    await run(t.binding.id)
+    assert.equal(await qty(t, t.rows[0]!.SKU), t.rows[0]!.TotalStockLevel + 2, 'still blocked: no age filter')
+    assert.equal(await qty(t, t.rows[1]!.SKU), t.rows[1]!.TotalStockLevel + 2, 'the young order blocks too')
+    const rows = await openBlockRows(t)
+    assert.deepEqual(rows.map((r) => r.entityId), [old], 'one row, for the old order only, however many runs')
+    assert.equal(rows[0]!.entityType, 'SALES_ORDER')
+    assert.match(rows[0]!.detail ?? '', /open 20 days/)
+    assert.doesNotMatch(rows[0]!.detail ?? '', /mintsoft/i)
+    // linking the old order closes its row
+    await t.db.wmsOrderPushLink.create({ data: { orderId: old, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `ext-${old}`, externalOrderNumber: `MS-${old}` } })
+    await run(t.binding.id)
+    assert.equal((await openBlockRows(t)).length, 0, 'closed once linked')
+    const closed = await t.db.refusedAction.findFirstOrThrow({ where: { action: 'WMS_ALIGN_DOWN_BLOCKED', entityId: old } })
+    assert.ok(closed.resolvedAt)
+  })
+})
+
+test('the operator row for an unlinked order closes when the order is cancelled', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  const old = await seedUnlinkedOrder(t, t.rows[0]!.SKU, 30, 'CAN')
+  await withCronOff(async () => {
+    await run(t.binding.id)
+    await run(t.binding.id)
+    assert.equal((await openBlockRows(t, old)).length, 1)
+    await t.db.salesOrder.update({ where: { id: old }, data: { status: 'CANCELLED' } })
+    await run(t.binding.id)
+    assert.equal((await openBlockRows(t, old)).length, 0, 'closed when the order ends')
+  })
+})
+
+// --- LOWs ---------------------------------------------------------------------------------------------------------------------------
+
+test('the unreadable-schedule WARNING is written once per episode, not on every run', SKIP, async () => {
+  const t = await seed({ absoluteDelta: 5, percentDelta: 101, ...PERMISSIVE_BREAKER })
+  await withCronOff(async () => {
+    await withCronOn(async () => withCronSchedule('whenever', async () => {
+      activityActions.length = 0
+      await run(t.binding.id)
+      await run(t.binding.id)
+      await run(t.binding.id)
+      assert.equal(activityActions.filter((a) => a === 'mintsoft_align_down_schedule_unreadable').length, 1, 'one WARNING for the episode')
+    }))
+    await run(t.binding.id) // readable again: the episode ends
+    await withCronOn(async () => withCronSchedule('whenever', async () => {
+      activityActions.length = 0
+      await run(t.binding.id)
+      assert.equal(activityActions.filter((a) => a === 'mintsoft_align_down_schedule_unreadable').length, 1, 'a new episode warns again')
+    }))
+  })
+})
+
+test('findBreakerSourceJob: pages with a compound (startedAt, id) cursor, so equal start times across a 100-row page boundary lose no row, and nothing older than the 14-day floor is read', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { findBreakerSourceJob } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
+  const uid = randomUUID().replace(/-/g, '')
+  const warehouse = await db.warehouse.create({ data: { code: `${uid}-bj`, name: 'breaker source wh', type: 'STANDARD' }, select: { id: true } })
+  const now = new Date()
+  const mk = (startedAt: Date, summary: object, status: 'SUCCEEDED' | 'FAILED' = 'SUCCEEDED') => ({ connector: 'mintsoft', type: 'STOCK_SYNC' as const, status, warehouseId: warehouse.id, startedAt, finishedAt: startedAt, summary })
+  // 150 dry runs ALL with the very same start time (a page boundary inside a tie), then the live run with the breaker state, strictly older.
+  const tieAt = new Date(now.getTime() - 3 * 3_600_000)
+  await db.wmsSyncJob.createMany({ data: Array.from({ length: 150 }, () => mk(tieAt, { dryRun: true })) })
+  const live = await db.wmsSyncJob.create({ data: mk(new Date(tieAt.getTime() - 60_000), { dryRun: false, alignDownBreaker: { tripped: true } }) })
+  const found = await findBreakerSourceJob(warehouse.id, 'current', now)
+  assert.equal(found?.summary && (found.summary as { alignDownBreaker?: { tripped: boolean } }).alignDownBreaker?.tripped, true, 'found past the 100-row page of ties')
+  // a live run with state exactly at the page edge among ties is not skipped either
+  const edgeWarehouse = await db.warehouse.create({ data: { code: `${uid}-be`, name: 'breaker edge wh', type: 'STANDARD' }, select: { id: true } })
+  const edgeMk = (startedAt: Date, summary: object) => ({ ...mk(startedAt, summary), warehouseId: edgeWarehouse.id })
+  const ids = Array.from({ length: 101 }, (_, i) => `edge-${uid}-${String(i).padStart(3, '0')}`)
+  await db.wmsSyncJob.createMany({ data: ids.map((id, i) => ({ id, ...edgeMk(tieAt, i === 0 ? { dryRun: false, alignDownBreaker: { tripped: true } } : { dryRun: true }) })) })
+  const edge = await findBreakerSourceJob(edgeWarehouse.id, 'current', now) // ordered id desc: the live row (lowest id) is row 101, past the first page
+  assert.equal((edge?.summary as { alignDownBreaker?: { tripped: boolean } } | null)?.alignDownBreaker?.tripped, true, 'the row at position 101 of a tie is read')
+  // the floor: a live run older than 14 days is not state
+  const oldWarehouse = await db.warehouse.create({ data: { code: `${uid}-bo`, name: 'breaker old wh', type: 'STANDARD' }, select: { id: true } })
+  await db.wmsSyncJob.create({ data: { ...mk(new Date(now.getTime() - 15 * 86_400_000), { dryRun: false, alignDownBreaker: { tripped: true } }), warehouseId: oldWarehouse.id } })
+  assert.equal(await findBreakerSourceJob(oldWarehouse.id, 'current', now), null, 'past the 14-day floor: no state')
+  await db.wmsSyncJob.create({ data: { ...mk(new Date(now.getTime() - 13 * 86_400_000), { dryRun: false, alignDownBreaker: { tripped: true } }), warehouseId: oldWarehouse.id } })
+  assert.ok(await findBreakerSourceJob(oldWarehouse.id, 'current', now), 'inside the floor: found')
+  void live
 })

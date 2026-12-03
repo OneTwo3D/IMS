@@ -8,7 +8,7 @@ import { resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { describeInFlightHolds, describeUnlinkedHolds, loadInFlightDispatch } from '@/lib/connectors/mintsoft/sync/in-flight-dispatch'
+import { describeInFlightHolds, describeUnlinkedHolds, loadInFlightDispatch, orderIdsStillUnlinked } from '@/lib/connectors/mintsoft/sync/in-flight-dispatch'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
 import { classifyUnresolvedWmsSku } from '@/lib/domain/wms/stock-sync-helpers'
 import { createCostLayer } from '@/lib/cost-layers'
@@ -23,6 +23,11 @@ import {
   mintsoftAlignDownReasonState,
   evaluateAlignDownBreaker,
   resolveAlignDownBreakerLimits,
+  resolveAlignDownDailyCap,
+  evaluateAlignDownDailyCap,
+  ALIGN_DOWN_DAILY_CAP_WINDOW_MS,
+  longUnlinkedHolds,
+  describeLongUnlinkedBlock,
   type AlignDownBreakerVerdict,
   mintsoftAlignDownIdempotencyToken,
   adjustmentPostingWouldBeRefused,
@@ -31,6 +36,7 @@ import {
   parseMintsoftThresholds,
 } from './stock-sync-helpers'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
 import {
   isTransferUsableForWmsReceipt,
   remainingCostableSnapshotQty,
@@ -177,7 +183,7 @@ type SyncSummary = {
   alignmentCorrections?: number
   alignmentPreviews?: number
   /** PRESENT ONLY WHEN THE RUN RE-ARMED ALIGN-DOWN FOR A SCHEDULE REASON (previous run too old, or the cron schedule unreadable): why. */
-  alignDownRearm?: { reason: string }
+  alignDownRearm?: { reason: string; scheduleUnreadable?: true }
   /** PRESENT ONLY WHEN THE PER-RUN ALIGN-DOWN CIRCUIT BREAKER TRIPPED: every align-down of the run was held. */
   alignDownBreaker?: { tripped: true; candidateCount: number; totalValue: number; reason: string; candidateKey: string; limitsKey: string }
 }
@@ -2676,6 +2682,25 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
 }
 
 /**
+ * The FIFO value (base currency) of the align-down write-offs APPLIED in this warehouse in the rolling 24 hours before `now`: the movements the
+ * stock-sync jobs of the warehouse booked. Live runs only by construction (a dry run books no movement).
+ */
+async function sumAppliedAlignDownValue(warehouseId: string, now: Date): Promise<number> {
+  const since = new Date(now.getTime() - ALIGN_DOWN_DAILY_CAP_WINDOW_MS)
+  // A job starts before the movements it books, and one run is far shorter than a day: jobs from a day and a half back cover every movement in the window.
+  const jobs = await db.wmsSyncJob.findMany({
+    where: { connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId, startedAt: { gte: new Date(since.getTime() - ALIGN_DOWN_DAILY_CAP_WINDOW_MS / 2) } },
+    select: { id: true },
+  })
+  if (jobs.length === 0) return 0
+  const total = await db.stockMovement.aggregate({
+    where: { type: 'ADJUSTMENT', fromWarehouseId: warehouseId, referenceType: 'WmsSyncJob', referenceId: { in: jobs.map((job) => job.id) }, createdAt: { gte: since, lte: now } },
+    _sum: { totalValueBase: true },
+  })
+  return toDecimal(total._sum.totalValueBase ?? 0).toNumber()
+}
+
+/**
  * PER-RUN CIRCUIT BREAKER PRE-PASS. Before any align-down of the run is applied, ask the plan which SKUs WOULD be written off (same inputs, no
  * writes) and total them. Over the binding's limits (count, share of SKUs checked, total FIFO value) ALL align-downs of the run are held.
  */
@@ -2706,16 +2731,25 @@ async function evaluateAlignDownRunBreaker(input: {
     candidateProductIds.add(line.productId)
     totalValue = addMoney(totalValue, await estimateFifoRemovalValue(db, line.productId, input.binding.warehouseId, Math.abs(decision.qty)))
   }
-  const verdict = evaluateAlignDownBreaker({
+  const thresholds = parseMintsoftThresholds(input.binding.discrepancyThresholds)
+  const runVerdict = evaluateAlignDownBreaker({
     candidateCount,
     totalValue: totalValue.toNumber(),
     skusChecked: input.skusChecked,
-    limits: resolveAlignDownBreakerLimits(parseMintsoftThresholds(input.binding.discrepancyThresholds)),
+    limits: resolveAlignDownBreakerLimits(thresholds),
   })
-  const limits = resolveAlignDownBreakerLimits(parseMintsoftThresholds(input.binding.discrepancyThresholds))
+  // The DAILY cap: what live runs already wrote off in this warehouse in the last 24 hours plus this run. Read only when the run has something to write off.
+  const dailyCap = resolveAlignDownDailyCap(thresholds)
+  const capVerdict = candidateCount > 0
+    ? evaluateAlignDownDailyCap({ candidateCount, totalValue: totalValue.toNumber(), appliedValue: await sumAppliedAlignDownValue(input.binding.warehouseId, new Date()), cap: dailyCap })
+    : ({ tripped: false } as const)
+  const verdict: AlignDownBreakerVerdict = runVerdict.tripped && capVerdict.tripped
+    ? { tripped: true, reason: `${runVerdict.reason} ${capVerdict.reason}` }
+    : runVerdict.tripped ? runVerdict : capVerdict
+  const limits = resolveAlignDownBreakerLimits(thresholds)
   // Identify the candidate SET and the limits, so a later run can tell an unchanged trip (no new notification) from a changed one.
   const candidateKey = createHash('sha1').update([...candidateProductIds].sort().join(',')).digest('hex')
-  const limitsKey = `${limits.maxSkus}/${limits.maxPercent}/${limits.maxValue}`
+  const limitsKey = `${limits.maxSkus}/${limits.maxPercent}/${limits.maxValue}/${dailyCap}`
   return { ...verdict, candidateCount, totalValue: totalValue.toNumber(), candidateProductIds, candidateKey, limitsKey }
 }
 
@@ -2757,15 +2791,22 @@ async function resolveAlignDownEvidenceWindow(syncFrequencyMinutes: number): Pro
  */
 const BREAKER_STATE_LOOKBACK_DAYS = 14
 const BREAKER_STATE_PAGE = 100
-async function findBreakerSourceJob(warehouseId: string, currentJobId: string, jobStartedAt: Date) {
+export async function findBreakerSourceJob(warehouseId: string, currentJobId: string, jobStartedAt: Date) {
   const floor = new Date(jobStartedAt.getTime() - BREAKER_STATE_LOOKBACK_DAYS * 24 * 60 * 60_000)
-  let before = jobStartedAt
+  // Compound (startedAt, id) cursor: several runs can share a start time, and a cursor on startedAt alone would step past the ones that share the
+  // last row of a page. `after` is the last row read: the next page is everything strictly before it in the (startedAt desc, id desc) order.
+  let after: { startedAt: Date; id: string } | null = null
   for (;;) {
-    const rows = await db.wmsSyncJob.findMany({
-      where: { connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId, id: { not: currentJobId }, startedAt: { lt: before, gte: floor }, status: { in: ['SUCCEEDED', 'PARTIAL'] } },
+    const rows: Array<{ id: string; startedAt: Date; summary: Prisma.JsonValue; triggeredBy: string | null }> = await db.wmsSyncJob.findMany({
+      where: {
+        connector: 'mintsoft', type: 'STOCK_SYNC', warehouseId, id: { not: currentJobId }, status: { in: ['SUCCEEDED', 'PARTIAL'] },
+        ...(after
+          ? { OR: [{ startedAt: { lt: after.startedAt, gte: floor } }, { startedAt: after.startedAt, id: { lt: after.id } }] }
+          : { startedAt: { lt: jobStartedAt, gte: floor } }),
+      },
       orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
       take: BREAKER_STATE_PAGE,
-      select: { startedAt: true, summary: true, triggeredBy: true },
+      select: { id: true, startedAt: true, summary: true, triggeredBy: true },
     })
     const found = rows.find((row) => {
       const summary = row.summary as { dryRun?: boolean; handover?: boolean } | null
@@ -2775,7 +2816,25 @@ async function findBreakerSourceJob(warehouseId: string, currentJobId: string, j
     })
     if (found) return found
     if (rows.length < BREAKER_STATE_PAGE) return null
-    before = rows[rows.length - 1]!.startedAt
+    const last = rows[rows.length - 1]!
+    after = { startedAt: last.startedAt, id: last.id }
+  }
+}
+
+const UNLINKED_BLOCK_GATE = 'WMS_UNLINKED_ORDER_BLOCKS_ALIGN_DOWN'
+
+/** Close the operator rows of orders that no longer block align-down (linked, shipped, cancelled, allocation released). */
+async function resolveClearedUnlinkedBlocks(): Promise<void> {
+  const open = await db.refusedAction.findMany({
+    where: { action: 'WMS_ALIGN_DOWN_BLOCKED', gate: UNLINKED_BLOCK_GATE, entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, resolvedAt: null },
+    select: { entityId: true },
+    take: 1000,
+  })
+  if (open.length === 0) return
+  const stillBlocking = await orderIdsStillUnlinked(db, open.map((row) => row.entityId))
+  for (const row of open) {
+    if (stillBlocking.has(row.entityId)) continue
+    await resolveRefusedActions(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.entityId, action: 'WMS_ALIGN_DOWN_BLOCKED', gate: UNLINKED_BLOCK_GATE }, 'NO_LONGER_NEEDED')
   }
 }
 
@@ -2810,6 +2869,21 @@ async function applyMintsoftAlignDownForProduct(params: AlignDownParams & { brea
         metadata: { productId: params.productId, sku: params.sku, warehouseId: params.binding.warehouseId, holds: inFlightDispatch.unlinkedHolds },
         resolveUser: false,
       })
+      // An unlinked order keeps blocking however old it is, but one that has stood past the alert age is put in front of an operator: one row per order.
+      const now = new Date()
+      for (const hold of longUnlinkedHolds(inFlightDispatch.unlinkedHolds, now)) {
+        await recordRefusedAction(db, {
+          entityType: REFUSED_ACTION_ENTITY_SALES_ORDER,
+          entityId: hold.orderId,
+          action: 'WMS_ALIGN_DOWN_BLOCKED',
+          gate: UNLINKED_BLOCK_GATE,
+          permanence: 'RETRYABLE',
+          severity: 'MEDIUM',
+          intent: { orderNumber: hold.orderNumber, warehouseCode: params.binding.warehouse.code, units: hold.qty },
+          detail: describeLongUnlinkedBlock(hold, params.binding.warehouse.code, now),
+          now,
+        })
+      }
     }
     return { applied: false, dryRun: false, reason: decision.reason }
   }
@@ -3258,8 +3332,8 @@ export async function runStockSyncForBinding(
     const previousRunTooOld = previousJob != null && evidenceWindowMinutes != null && previousAgeMs > evidenceWindowMinutes * 60_000
     const previousRunStartedAt = previousRunCompleted && evidenceWindowMinutes != null && !previousRunTooOld ? previousJob.startedAt : null
     // Surfaced on the job summary so an operator can see WHY a run only re-armed instead of writing off.
-    const alignDownRearm: { reason: string } | null = evidenceWindow && !evidenceWindow.ok
-      ? { reason: `Align-down did not act: the stock-sync cron schedule could not be read (${evidenceWindow.reason}), so the age of the previous run cannot be judged; fix the schedule in Settings > System.` }
+    const alignDownRearm: { reason: string; scheduleUnreadable?: true } | null = evidenceWindow && !evidenceWindow.ok
+      ? { scheduleUnreadable: true, reason: `Align-down did not act: the stock-sync cron schedule could not be read (${evidenceWindow.reason}), so the age of the previous run cannot be judged; fix the schedule in Settings > System.` }
       : previousRunTooOld && previousJob != null && evidenceWindowMinutes != null
         ? { reason: `Previous run too old: it started ${Math.round(previousAgeMs / 60_000)} minutes ago, beyond the ${evidenceWindowMinutes} minutes this binding allows (3 sync intervals plus the longest gap of the cron schedule, at most 26 hours, and never over 48 hours in all); align-down re-armed instead of acting on it.` }
         : null
@@ -3567,9 +3641,12 @@ export async function runStockSyncForBinding(
     }
 
     await refreshLease(true)
+    if (binding.stockSyncMode === 'ALIGN_TO_WMS') await resolveClearedUnlinkedBlocks()
     let notifiedUsers = await notifyThresholdBreaches(binding, thresholdBreaches)
-    if (evidenceWindow && !evidenceWindow.ok) {
-      // Align-down is held on every run while the schedule is unreadable: the WARNING row says why (the job summary carries the same text).
+    // Align-down is held on every run while the schedule is unreadable (the job summary carries the reason each time), but the WARNING row is written
+    // once per EPISODE: when the previous run already recorded the same unreadable schedule, it is the same episode and the row would only repeat.
+    const previousScheduleUnreadable = (previousJob?.summary as { alignDownRearm?: { scheduleUnreadable?: boolean } } | null)?.alignDownRearm?.scheduleUnreadable === true
+    if (evidenceWindow && !evidenceWindow.ok && !previousScheduleUnreadable) {
       await logActivity({
         entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_align_down_schedule_unreadable',
         description: `Mintsoft align-down held for ${binding.warehouse.code}: ${alignDownRearm?.reason ?? 'the stock-sync cron schedule could not be read'}`,
