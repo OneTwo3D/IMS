@@ -311,6 +311,51 @@ test('ACC-H14: transferred and component-reused units SOLD before the edit: COGS
   assert.deepEqual([...new Set(rows.map((row) => row.connector))], ['xero'], 'every journal of the edit carries the one chart connector')
 })
 
+/**
+ * THE IN-TRANSIT SHARE OF A COST EDIT IS MIRRORED, LIKE A LANDED-COST REVALUATION'S. The units on an IN_TRANSIT transfer
+ * have no destination layer yet, so the edit reaches them only through the dispatch snapshot (the later receipt is valued
+ * from it). The GL side is already right (Inventory takes them; transfers post nothing). What was missing is the mirror row
+ * the in-transit valuation reads: without it that report holds the units at their dispatch value while the receipt will
+ * book them at the new cost, and the difference lands as a receipt-valuation variance.
+ */
+async function inTransitCase(label: string, oldOverhead: number, newOverhead: number) {
+  const { db } = await import('@/lib/db')
+  const { updateManufacturingCostLines } = await import('@/app/actions/manufacturing')
+  const { loadInTransitTransferValues } = await import('@/lib/domain/inventory/transfer-in-transit-value')
+  const sc: Scenario = { received: 10, remaining: 4, shipped: 0, transferred: 6, returned: 0, oldOverhead, newOverhead }
+  const world = await seed(label, sc)
+  const transfer = await db.stockTransfer.findFirstOrThrow({ where: { reference: `T-${world.tag}` }, select: { id: true, lines: { select: { id: true } } } })
+  // The dispatch movement, valued as dispatch valued it.
+  await db.stockMovement.create({
+    data: { type: 'TRANSFER_OUT', productId: world.finished.id, fromWarehouseId: world.w1, toWarehouseId: world.w2, qty: 6, referenceType: 'StockTransfer', referenceId: transfer.id, unitCostBase: world.oldUnit, totalValueBase: Math.round(6 * world.oldUnit * 1e6) / 1e6 },
+  })
+  const result = await updateManufacturingCostLines(world.productionId, [{ description: 'overhead', amountForeign: newOverhead, accountCode: '700' }])
+  assert.equal(result.success, true, String(result.error))
+  const unitDelta = (newOverhead - oldOverhead) / sc.received
+
+  const rows = await db.stockTransferTransitRevaluation.findMany({ where: { transferLineId: transfer.lines[0]!.id, costLayerId: world.layerId } })
+  const mirrored = rows.reduce((s, r) => s + Number(r.deltaBase), 0)
+  assert.ok(Math.abs(mirrored - 6 * unitDelta) < 0.0001, `the in-transit mirror holds the 6 units' share of the edit (${6 * unitDelta}); it holds ${mirrored} over ${rows.length} row(s)`)
+
+  const values = await loadInTransitTransferValues(db, new Date(Date.now() + 60_000))
+  const value = values?.find((v) => v.transferId === transfer.id)
+  const expected = 6 * (world.oldUnit + unitDelta)
+  assert.ok(value && Math.abs(Number(value.valueBase) - expected) < 0.0001, `in-transit valuation tracks the receipt value ${expected}; it reads ${value?.valueBase.toString()}`)
+
+  // The journal is unchanged by this: the 6 in-transit units are Inventory, not COGS.
+  const reclass = (await db.accountingSyncLog.findMany({ where: { type: 'MANUFACTURING_RECLASS', referenceId: world.productionId }, select: { payload: true } }))[0]!.payload as { lines: Line[] }
+  assert.ok(Math.abs(netDebit(reclass.lines, '500')) < 0.005, 'no COGS')
+  assert.ok(Math.abs(netDebit(reclass.lines, '630') - (newOverhead - oldOverhead)) < 0.011, 'Inventory carries the whole edit')
+}
+
+test('in transit: a cost increase mirrors the 6 in-transit units into the in-transit valuation', { skip }, async () => {
+  await inTransitCase('mirror-up', 20, 30)
+})
+
+test('in transit: a cost decrease mirrors a negative share', { skip }, async () => {
+  await inTransitCase('mirror-down', 30, 20)
+})
+
 // The fixtures stamp a shipment batch ref on journaled shipments with no batch journal behind it. Left in the
 // shared scratch database, a later daily-batch run RECREATES a stage batch for them and books their COGS into
 // whatever journal that test is summing (refund-unjournaled-return-group-b saw 20 foreign shipments, COGS 688).

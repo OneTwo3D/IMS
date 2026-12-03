@@ -46,7 +46,7 @@ import {
 } from '@/lib/domain/manufacturing/component-consumption'
 import { splitManufacturingRevaluation } from '@/lib/domain/manufacturing/cost-edit-split'
 import { lockLandedCostRevaluationScope } from '@/lib/domain/wms/transfer-asn-lock-order'
-import { defaultLandedCostServiceDeps, propagateLandedCostToOutputs } from '@/lib/domain/purchasing/landed-cost-service'
+import { capitaliseInTransitResidue, defaultLandedCostServiceDeps, propagateLandedCostToOutputs } from '@/lib/domain/purchasing/landed-cost-service'
 import { resolveAssemblyOutputQty } from '@/lib/domain/manufacturing/production-completion'
 import {
   evaluateProductionOrderCompletion,
@@ -1835,6 +1835,11 @@ async function recalculateManufacturingCostLayers(
     const reversalConsumedQty = exclusionsNeeded ? await getReversalConsumedQtyForCostLayer(tx, li.id) : zero
 
     await updateSnapshotsForCostLayerChange(tx, li.id, r.newUnitCostBase)
+    // Units of this layer on an IN_TRANSIT transfer have no destination layer for propagation to reach; the dispatch
+    // snapshot just rewritten is what the later receipt is valued from. Their share is already in the Inventory leg
+    // below (it is everything that is not sold), so the journal needs nothing more; the mirror row is what lets the
+    // in-transit valuation carry the same amount from now on (the landed-cost revaluation's own residue rule).
+    await capitaliseInTransitResidue(tx, defaultLandedCostServiceDeps, li.id, unitDelta, consumedQty)
     const shipmentRefresh = await refreshShipmentCogsForCostLayerChange(tx, li.id, {
       recalcRunId,
       // BOTH, and they are about different things: the chart this recompute resolved ONCE (o3d-j625 r4,
