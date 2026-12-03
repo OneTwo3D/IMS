@@ -10212,6 +10212,33 @@ test('[per-attempt relief] a never-posted attempt whose amount cannot be read st
   assert.match(String(state.refunds[0].allocationBasisUnresolved), /Allocated Inventory reversal journal\(s\) recorded /)
 })
 
+test('[per-attempt relief] the real production shape (CANCELLED, abandonedBeforeRemoteCall) is never-posted too: the refund credits the open £20', async () => {
+  const state = a2StagedWithOrphanReversalState()
+  seedPostedAllocationReversal(state, 'CANCELLED', { abandonedBeforeRemoteCall: true })
+
+  const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), 20)
+  assert.equal(state.refunds[0].allocationBasisUnresolved, null)
+})
+
+test('[per-attempt relief] a never-posted attempt journaled on a RE-MAPPED Allocated Inventory account stays UNRESOLVED (never read as 0 and assumed)', async () => {
+  const state = a2StagedWithOrphanReversalState()
+  seedPostedAllocationReversal(state, 'CANCELLED', { settlementBasis: 'VERIFIED_REVERSAL' })
+  const row = state.accountingSyncLogs!.find((log) => log.id === 'alloc-reversal-1')!
+  row.payload = { lines: [
+    { accountCode: accountingSettings.inventoryAccount, debit: 10 },
+    { accountCode: 'OLD-ALLOCATED-ACCOUNT', credit: 10 },
+  ] }
+
+  const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), null)
+  assert.match(String(state.refunds[0].allocationBasisUnresolved), /Allocated Inventory reversal journal\(s\) recorded /)
+})
+
 test('[o3d-3la07 M8] ISOLATING ARM: the asserted reversal has perfectly LEGIBLE lines and is still unresolved (legibility is not standing); the SAME lines confirmed resolve', async () => {
   const asserted = a2StagedWithOrphanReversalState()
   seedPostedAllocationReversal(asserted, 'SYNCED', { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' })

@@ -2569,12 +2569,17 @@ async function stageRefundAccountingReversals(
       // Rows on another connector are not read (the query is scoped to the active connector, as the double-reversal
       // guard requires); their pounds stay in the recorded total and count as assumed relief below, the direction
       // that moves the least money. The trim path reads the same recorded total without rows and is unchanged.
-      const neverPostedRows = reversalRows.filter((row) => (
+      // The amount is read on the CURRENTLY configured Allocated Inventory account. A row that credits nothing there
+      // (the account was re-mapped after the attempt, or the row has no allocation credit line) cannot be subtracted:
+      // reading it as 0 would leave its pounds in assumed relief and under-credit silently, so it stays in
+      // `unsettled` and the refund stays UNRESOLVED.
+      const neverPostedAmount = (row: typeof reversalRows[number]): number => (
         ledgerStanding(row) === 'PROVEN_NOT_POSTED' && journalNetsReadable(row)
-      ))
-      const neverPostedTotal = neverPostedRows.reduce((sum, row) => (
-        addMoney(sum, toDecimal(Math.max(0, journalNetMovement(row, settings.allocatedInventoryAccount, 'credit') ?? 0)))
-      ), toDecimal(0))
+          ? (journalNetMovement(row, settings.allocatedInventoryAccount, 'credit') ?? 0)
+          : 0
+      )
+      const neverPostedRows = reversalRows.filter((row) => neverPostedAmount(row) > 0.005)
+      const neverPostedTotal = neverPostedRows.reduce((sum, row) => addMoney(sum, toDecimal(neverPostedAmount(row))), toDecimal(0))
       const recordedReversalTotal = Math.max(0, roundQuantity(
         subtractMoney(toDecimal(recordedReversalTotalAllAttempts), neverPostedTotal),
         2,
