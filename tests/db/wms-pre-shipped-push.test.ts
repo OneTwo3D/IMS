@@ -60,6 +60,7 @@ async function cleanup(d: Deps, s: Seeded) {
   await d.db.wmsOrderPushLink.deleteMany({ where: { orderId: s.orderId } })
   await d.db.orderAllocation.deleteMany({ where: { orderId: s.orderId } })
   await d.db.shipment.deleteMany({ where: { orderId: s.orderId } })
+  await d.db.stockMovement.deleteMany({ where: { referenceType: 'SalesOrderRefund', referenceId: { in: (await d.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })).map((r) => r.id) } } })
   await d.db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: s.orderId } } })
   await d.db.salesOrderRefund.deleteMany({ where: { orderId: s.orderId } })
   await d.db.salesOrderLine.deleteMany({ where: { orderId: s.orderId } })
@@ -193,4 +194,33 @@ test('split warehouse: a retried partly applied despatch (the warehouse\'s own s
   const scope = await d.loader.loadMixedScopeForOrder(d.db, s.orderId, s.warehouseId)
   assert.equal(scope?.mode, 'MIXED')
   assert.deepEqual(scope?.mode === 'MIXED' && scope.lines.map((l) => [l.lineId === s.line1 ? 'l1' : 'l2', l.quantity]), [['l1', 2], ['l2', 2]])
+})
+
+test('returned units: ordered 5, 2 shipped by hand, both returned and refunded, the push sends 3; a refund with no return, or only one unit back, leaves the rest counted as shipped', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await shipLine(d, s, s.line1, s.productId, 2, at(1))
+  const refund = (returnWarehouseId: string | null, qty: number) => d.db.salesOrderRefund.create({
+    data: { orderId: s.orderId, totalForeign: 10 * qty, totalBase: 10 * qty, returnWarehouseId, lines: { create: [{ salesOrderLineId: s.line1, productId: s.productId, description: 'Widget', qty, unitPriceBase: 10, totalBase: 10 * qty }] } },
+    select: { id: true },
+  })
+  const back = (refundId: string, qty: number) => d.db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: s.productId, toWarehouseId: s.warehouseId, qty, referenceType: 'SalesOrderRefund', referenceId: refundId } as never })
+  const sent = async () => { const order = await orderFor(d, s, false); return [d.sweep.buildPushInput(order, '301').lines[0]!.quantity, d.sweep.sentLineSkusOf(order)[s.line1]!.qty] }
+  // a cancellation (no return warehouse): 5 - 1 refunded - 2 shipped
+  const cancelled = await refund(null, 1)
+  assert.deepEqual(await sent(), [2, 2])
+  await d.db.salesOrderRefundLine.deleteMany({ where: { refundId: cancelled.id } }); await d.db.salesOrderRefund.delete({ where: { id: cancelled.id } })
+  // both shipped units came back and were refunded: 5 - 2 refunded - 0 shipped
+  const returned = await refund(s.warehouseId, 2)
+  await back(returned.id, 2)
+  assert.deepEqual(await sent(), [3, 3])
+  // only one of them has a return movement: 5 - 2 refunded - 1 shipped
+  await d.db.stockMovement.deleteMany({ where: { referenceId: returned.id } })
+  await back(returned.id, 1)
+  assert.deepEqual(await sent(), [2, 2])
+  // a restock whose return is not recorded yet cannot be told: fail closed
+  await d.db.salesOrderRefund.update({ where: { id: returned.id }, data: { accountingRetryRequired: true } })
+  const unreadable = await orderFor(d, s, false)
+  assert.throws(() => d.sweep.buildPushInput(unreadable, '301'), /could not be counted/)
 })
