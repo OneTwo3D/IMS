@@ -21,7 +21,7 @@ import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { documentDeleteUiStates } from '@/lib/domain/accounting/document-delete-service'
 import { isPurchaseOrderEmailEnabled } from '@/lib/purchase-order-email'
-import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments } from '@/lib/domain/order-attachments'
+import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments, visibleOrderAttachmentCategories, uploadableOrderAttachmentCategories } from '@/lib/domain/order-attachments'
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
 import { getPurchaseOrderPegs } from '@/app/actions/pegging'
 import { PoPegsCard } from '@/components/sales/po-pegs-card'
@@ -96,9 +96,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     invoices: po.invoices.map((inv) => ({ lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalBase: il.totalBase })) })),
   })
 
-  // Supporting documents (supplier quotes and pro-formas carry prices): shown only to a role that holds the purchase-price permission as well as purchasing, editable by those who can edit them (the routes re-check both).
+  // Supporting documents: receiving paperwork (packing list, delivery note, certificate) is listed for every purchasing viewer; priced documents (supplier quote, pro-forma, other) only for a role that holds the purchase-price permission. The routes re-check each row's category.
   const canViewAttachments = !!session && canViewOrderAttachments(session.user.role, 'purchase')
-  const attachments = canViewAttachments ? await listOrderAttachments('purchase', id) : []
+  const attachments = canViewAttachments ? await listOrderAttachments('purchase', id, { categories: visibleOrderAttachmentCategories(session.user.role, 'purchase') }) : []
   const canEditAttachments = !!session && canEditOrderAttachments(session.user.role, 'purchase')
 
   // Per-event FX rates for purchasing (o3d-hqvrp.51): the Xero prepayment rate card, only while the switch is on and for a foreign order.
@@ -132,7 +132,7 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
       )}
       <PoPegsCard pegs={pegs} lineLabels={pegLineLabels} />
       {canViewAttachments && (
-        <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} />
+        <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} uploadCategories={session ? uploadableOrderAttachmentCategories(session.user.role, 'purchase') : []} />
       )}
     </div>
   )

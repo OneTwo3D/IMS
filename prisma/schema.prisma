@@ -2918,6 +2918,15 @@ enum InvoiceDocumentFetchStatus {
 /// Soft delete (deletedAt): a deleted row is hidden and its download is refused; the file stays on disk (an operator can recover it) until an erasure or a purge removes it. A sales order's
 /// attachments can hold customer personal data, so a personal-data erasure DELETES the rows and files of the erased orders.
 /// Not pushed to Xero in v1 (the ledger's attachment path is untouched).
+enum OrderAttachmentCategory {
+  QUOTE
+  PROFORMA
+  PACKING_LIST
+  DELIVERY_NOTE
+  CERTIFICATE
+  OTHER
+}
+
 model OrderAttachment {
   id               String    @id @default(cuid())
   purchaseOrderId  String?   @map("purchase_order_id")
@@ -2933,6 +2942,9 @@ model OrderAttachment {
   uploadedByUserId String    @map("uploaded_by_user_id")
   uploadedAt       DateTime  @default(now()) @map("uploaded_at")
   deletedAt        DateTime? @map("deleted_at")
+  /// Document category (purchase orders). Receiving paperwork is visible to Warehouse; QUOTE, PROFORMA and OTHER are priced and need inventory.prices.
+  /// Rows that predate the column were backfilled as OTHER (hidden), and OTHER is the default so a writer that omits it fails safe. Sales attachments are always OTHER and unfiltered.
+  category         OrderAttachmentCategory @default(OTHER)
 
   purchaseOrder PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   salesOrder    SalesOrder?    @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)

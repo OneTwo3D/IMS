@@ -17,7 +17,8 @@ type Session = { user: { id: string; role: string } } | NextResponse
 let session: Session = NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 const calls: string[] = []
 let createResult: { ok: true; id: string } | { ok: false; reason: 'ORDER_ERASED' | 'ORDER_NOT_FOUND' } = { ok: true, id: 'att-1' }
-const stored = new Map<string, { storedName: string; originalFilename: string; mimeType: string; byteSize: number }>()
+const stored = new Map<string, { storedName: string; originalFilename: string; mimeType: string; byteSize: number; category?: string }>()
+let createdWith = null as { category?: string } | null
 
 mock.module('@/lib/auth/server', { namedExports: { requireApiAuth: async () => session } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined } })
@@ -31,7 +32,7 @@ test.before(async () => {
       ...actualDomain,
       reserveOrderAttachmentFile: async (name: string) => { calls.push(`reserve:${name.endsWith('.pdf')}:files=${existsSync(path.join(privateRoot, 'order-attachments')) ? readdirSync(path.join(privateRoot, 'order-attachments')).length : 0}`) },
       releaseReservedOrderAttachmentFile: async () => { calls.push('release') },
-      createOrderAttachment: async () => { calls.push('create'); return createResult },
+      createOrderAttachment: async (input: { category?: string }) => { calls.push('create'); createdWith = input; return createResult },
       findOrderAttachment: async (kind: string, orderId: string, id: string) => { calls.push(`find:${kind}:${orderId}:${id}`); return stored.get(`${kind}:${orderId}:${id}`) ?? null },
       softDeleteOrderAttachment: async (kind: string, orderId: string, id: string) => { calls.push(`delete:${kind}:${orderId}:${id}`); return stored.has(`${kind}:${orderId}:${id}`) ? { storedName: 'x', mimeType: 'application/pdf', byteSize: 1 } : null },
     },
@@ -44,14 +45,15 @@ const handleDelete: typeof import('../../lib/order-attachment-routes.ts').handle
 
 const PDF = Buffer.from('%PDF-1.4\nbody\n%%EOF\n', 'latin1')
 const as = (role: string): Session => ({ user: { id: `${role}-user`, role } })
-function uploadRequest(bytes: Buffer = PDF, name = 'quote.pdf'): Request {
+function uploadRequest(bytes: Buffer = PDF, name = 'quote.pdf', category: string | null = 'QUOTE'): Request {
   const form = new FormData()
+  if (category !== null) form.append('category', category)
   form.append('file', new File([new Uint8Array(bytes)], name, { type: 'application/pdf' }))
   return new Request('http://localhost/api/order-attachments/x', { method: 'POST', body: form })
 }
 const get = () => new Request('http://localhost/x')
 
-test.beforeEach(() => { createResult = { ok: true, id: 'att-1' }; calls.length = 0; stored.clear(); session = NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) })
+test.beforeEach(() => { createResult = { ok: true, id: 'att-1' }; calls.length = 0; createdWith = null; stored.clear(); session = NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) })
 test.after(() => rmSync(privateRoot, { recursive: true, force: true }))
 
 test('no session: upload, download and delete answer 401 and reach nothing', async () => {
@@ -75,9 +77,9 @@ test('an unknown order type is 404 and the id never reaches a lookup', async () 
 const MATRIX: Array<{ role: string; purchase: [boolean, boolean]; sales: [boolean, boolean] }> = [
   { role: 'ADMIN', purchase: [true, true], sales: [true, true] },
   { role: 'MANAGER', purchase: [true, true], sales: [true, true] },
-  { role: 'WAREHOUSE', purchase: [false, false], sales: [true, true] }, // purchase attachments carry supplier prices: need inventory.prices
+  { role: 'WAREHOUSE', purchase: [true, true], sales: [true, true] }, // receiving paperwork only: priced categories are refused per row (see the category tests)
   { role: 'FINANCE', purchase: [true, true], sales: [true, false] }, // purchasing.create; sales has refund only
-  { role: 'READONLY', purchase: [false, false], sales: [true, false] },
+  { role: 'READONLY', purchase: [true, false], sales: [true, false] }, // purchasing (view) but no create/receive
   { role: 'SUPPLIER', purchase: [false, false], sales: [false, false] }, // an external principal: no internal key
 ]
 
@@ -85,10 +87,10 @@ test('permission matrix: view gates download, edit gates upload and delete, per 
   for (const { role, purchase, sales } of MATRIX) {
     for (const [kind, key, [canView, canEdit]] of [['purchase-orders', 'purchase', purchase], ['sales-orders', 'sales', sales]] as const) {
       session = as(role)
-      stored.set(`${key}:o1:a1`, { storedName: 'x', originalFilename: 'q.pdf', mimeType: 'application/pdf', byteSize: 1 })
+      stored.set(`${key}:o1:a1`, { storedName: 'x', originalFilename: 'q.pdf', mimeType: 'application/pdf', byteSize: 1, category: 'PACKING_LIST' })
       calls.length = 0
       const before = readdirSync(privateRoot).length
-      const up = await handleUpload(uploadRequest(), { kind, orderId: 'o1' })
+      const up = await handleUpload(uploadRequest(PDF, 'quote.pdf', 'PACKING_LIST'), { kind, orderId: 'o1' })
       assert.equal(up.status, canEdit ? 201 : 403, `${role} upload ${kind}`)
       if (!canEdit) assert.equal(readdirSync(privateRoot).length, before, `${role} ${kind}: a denied upload writes nothing`)
       const del = await handleDelete(get(), { kind, orderId: 'o1', id: 'a1' })
@@ -107,7 +109,7 @@ test('download: an attachment with nosniff, no-store and the verified type, foun
   mkdirSync(path.join(privateRoot, 'order-attachments'), { recursive: true })
   const storedName = '0b7f3f5e-1c2d-4e8a-9b6c-1234567890ab.pdf'
   writeFileSync(path.join(privateRoot, 'order-attachments', storedName), PDF)
-  stored.set('purchase:o1:a1', { storedName, originalFilename: 'Quote "final".pdf', mimeType: 'application/pdf', byteSize: PDF.length })
+  stored.set('purchase:o1:a1', { storedName, originalFilename: 'Quote "final".pdf', mimeType: 'application/pdf', byteSize: PDF.length, category: 'QUOTE' })
   const ok = await handleDownload(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })
   assert.equal(ok.status, 200)
   assert.match(ok.headers.get('content-disposition') ?? '', /^attachment; filename="Quote _final_\.pdf"/)
@@ -188,4 +190,79 @@ test('upload: the file name is RESERVED durably before the file is written, and 
   const refused = await handleUpload(uploadRequest(), { kind: 'sales-orders', orderId: 'o1' })
   assert.equal(refused.status, 409)
   assert.deepEqual(calls.map((c) => c.split(':')[0]), ['reserve', 'create', 'release'])
+})
+
+// ---- document category: receiving paperwork is the warehouse's; priced documents (and anything unknown) need inventory.prices ----
+const RECEIVING = ['PACKING_LIST', 'DELIVERY_NOTE', 'CERTIFICATE']
+const PRICED = ['QUOTE', 'PROFORMA', 'OTHER']
+const NO_PRICES = ['WAREHOUSE', 'READONLY']
+
+test('purchase upload: the category is required and must be a known value (400), checked before anything is written', async () => {
+  session = as('ADMIN')
+  const before = readdirSync(privateRoot)
+  for (const bad of [null, '', 'quote', 'NOPE', '__proto__']) {
+    assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', bad), { kind: 'purchase-orders', orderId: 'o1' })).status, 400, `category ${String(bad)}`)
+  }
+  assert.deepEqual(readdirSync(privateRoot), before)
+  assert.deepEqual(calls, [])
+})
+
+test('purchase upload: the chosen category is stored; Warehouse may upload receiving categories and is refused priced ones (and OTHER) with 403 before any write', async () => {
+  for (const category of [...RECEIVING, ...PRICED]) {
+    session = as('ADMIN'); calls.length = 0; createdWith = null
+    assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', category), { kind: 'purchase-orders', orderId: 'o1' })).status, 201, `ADMIN ${category}`)
+    assert.equal((createdWith as { category?: string } | null)?.category, category)
+  }
+  for (const category of RECEIVING) {
+    session = as('WAREHOUSE'); createdWith = null
+    assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', category), { kind: 'purchase-orders', orderId: 'o1' })).status, 201, `WAREHOUSE ${category}`)
+    assert.equal((createdWith as { category?: string } | null)?.category, category)
+  }
+  for (const category of PRICED) {
+    session = as('WAREHOUSE'); calls.length = 0; createdWith = null
+    const before = readdirSync(privateRoot).length
+    assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', category), { kind: 'purchase-orders', orderId: 'o1' })).status, 403, `WAREHOUSE ${category}`)
+    assert.deepEqual(calls, [])
+    assert.equal(readdirSync(privateRoot).length, before)
+  }
+})
+
+test('sales upload: unchanged: no category is needed and the row is stored as OTHER whatever the client sends', async () => {
+  session = as('WAREHOUSE')
+  assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', null), { kind: 'sales-orders', orderId: 's1' })).status, 201)
+  assert.equal((createdWith as { category?: string } | null)?.category, 'OTHER')
+  assert.equal((await handleUpload(uploadRequest(PDF, 'a.pdf', 'PACKING_LIST'), { kind: 'sales-orders', orderId: 's1' })).status, 201)
+  assert.equal((createdWith as { category?: string } | null)?.category, 'OTHER')
+})
+
+test('purchase download and delete: a priced (or unknown, or uncategorised) row is NOT FOUND to Warehouse and Read-only; a receiving row is found', async () => {
+  mkdirSync(path.join(privateRoot, 'order-attachments'), { recursive: true })
+  const storedName = '0b7f3f5e-1c2d-4e8a-9b6c-1234567890ac.pdf'
+  writeFileSync(path.join(privateRoot, 'order-attachments', storedName), PDF)
+  const row = (category?: string) => ({ storedName, originalFilename: 'd.pdf', mimeType: 'application/pdf', byteSize: PDF.length, category })
+  for (const role of NO_PRICES) {
+    session = as(role)
+    for (const category of [...PRICED, 'WHATEVER', undefined]) {
+      stored.clear(); calls.length = 0
+      stored.set('purchase:o1:a1', row(category))
+      assert.equal((await handleDownload(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 404, `${role} download ${String(category)}`)
+      assert.equal((await handleDelete(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, role === 'READONLY' ? 403 : 404, `${role} delete ${String(category)}`)
+      assert.ok(!calls.some((c) => c.startsWith('delete:')), `${role} ${String(category)}: no soft delete reached`)
+    }
+  }
+  session = as('WAREHOUSE')
+  for (const category of RECEIVING) {
+    stored.clear(); stored.set('purchase:o1:a1', row(category))
+    assert.equal((await handleDownload(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 200, `download ${category}`)
+    assert.equal((await handleDelete(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 200, `delete ${category}`)
+  }
+  session = as('READONLY')
+  stored.set('purchase:o1:a1', row('PACKING_LIST'))
+  assert.equal((await handleDownload(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 200, 'READONLY may read receiving paperwork')
+  assert.equal((await handleDelete(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 403, 'READONLY may not delete')
+  for (const role of ['ADMIN', 'MANAGER', 'FINANCE']) {
+    session = as(role)
+    stored.set('purchase:o1:a1', row('QUOTE'))
+    assert.equal((await handleDownload(get(), { kind: 'purchase-orders', orderId: 'o1', id: 'a1' })).status, 200, `${role} priced`)
+  }
 })

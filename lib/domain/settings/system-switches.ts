@@ -219,12 +219,6 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   {
     ...booleanSwitch(STOCK_ADJUSTMENT_REASON_COST_SWITCH_KEY, undefined, true),
     turnOnInterlock: 'stock-adjustment-reasons',
-    requiresMappedSettings: {
-      whenKey: 'xero_sync_enabled',
-      whenValue: 'true',
-      settings: [{ key: 'xero_inventory_account', label: 'Inventory' }],
-      why: 'with the switch on, a valued adjustment whose journal would post is refused when no inventory account is mapped, instead of changing stock the ledger never sees',
-    },
   },
   booleanSwitch(STOCK_ADJUSTMENT_RELEASE_RESERVED_SWITCH_KEY, undefined, true),
   booleanSwitch(WMS_ALIGN_UP_EVIDENCE_SWITCH_KEY, undefined, true),

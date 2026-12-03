@@ -7,11 +7,18 @@ import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
-import { ORDER_ATTACHMENT_ACCEPT, ORDER_ATTACHMENT_ALLOWED_TEXT, MAX_ORDER_ATTACHMENT_BYTES } from '@/lib/order-attachment-types'
+import {
+  ORDER_ATTACHMENT_ACCEPT,
+  ORDER_ATTACHMENT_ALLOWED_TEXT,
+  ORDER_ATTACHMENT_CATEGORY_LABELS,
+  MAX_ORDER_ATTACHMENT_BYTES,
+  parseOrderAttachmentCategory,
+  type OrderAttachmentCategoryValue,
+} from '@/lib/order-attachment-types'
 import type { OrderAttachmentView } from '@/lib/domain/order-attachments'
 
 /**
- * Supporting documents of one order (supplier quotes, proformas, packing lists, customer purchase orders, emails). Rendered under the purchase-order
+ * Supporting documents of one order (supplier quotes, proformas, packing lists, delivery notes, certificates, customer purchase orders, emails). A purchase-order upload names a document type; the server hides priced types from roles without the purchase-price permission. Rendered under the purchase-order
  * and sales-order detail pages. The server decides what may be uploaded, downloaded and deleted; `canEdit` only hides the controls a user would be refused.
  */
 export type OrderAttachmentsKind = 'purchase' | 'sales'
@@ -43,16 +50,21 @@ export function OrderAttachmentsCard({
   orderId,
   attachments,
   canEdit,
+  uploadCategories = [],
 }: {
   kind: OrderAttachmentsKind
   orderId: string
   attachments: OrderAttachmentView[]
   canEdit: boolean
+  /** Purchase orders: the document types this user may choose (the server re-checks). Required on upload; none preselected. Empty for sales. */
+  uploadCategories?: readonly OrderAttachmentCategoryValue[]
 }) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const fileInput = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
+  const needsCategory = kind === 'purchase'
+  const [category, setCategory] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [toDelete, setToDelete] = useState<OrderAttachmentView | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -64,9 +76,15 @@ export function OrderAttachmentsCard({
       setError(`File too large. Maximum ${Math.round(MAX_ORDER_ATTACHMENT_BYTES / (1024 * 1024))}MB.`)
       return
     }
+    if (needsCategory && !parseOrderAttachmentCategory(category)) {
+      setError('Choose the document type before uploading.')
+      if (fileInput.current) fileInput.current.value = ''
+      return
+    }
     setUploading(true)
     try {
       const body = new FormData()
+      if (needsCategory) body.append('category', category)
       body.append('file', file)
       const res = await fetch(orderAttachmentUrl(kind, orderId), { method: 'POST', body })
       if (!res.ok) {
@@ -107,6 +125,19 @@ export function OrderAttachmentsCard({
         <span className="flex items-center gap-2"><Paperclip className="h-4 w-4" aria-hidden="true" />Attachments ({attachments.length})</span>
         {canEdit && (
           <>
+            {needsCategory && (
+              <select
+                aria-label="Document type"
+                required
+                value={category}
+                disabled={uploading}
+                onChange={(event) => setCategory(event.target.value)}
+                className="h-8 rounded-md border bg-background px-2 text-sm font-normal"
+              >
+                <option value="">Document type…</option>
+                {uploadCategories.map((value) => <option key={value} value={value}>{ORDER_ATTACHMENT_CATEGORY_LABELS[value]}</option>)}
+              </select>
+            )}
             <input
               ref={fileInput}
               type="file"
@@ -119,7 +150,7 @@ export function OrderAttachmentsCard({
                 if (file) void upload(file)
               }}
             />
-            <Button size="sm" variant="outline" disabled={uploading} onClick={() => fileInput.current?.click()}>
+            <Button size="sm" variant="outline" disabled={uploading || (needsCategory && !parseOrderAttachmentCategory(category))} onClick={() => fileInput.current?.click()}>
               {uploading ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Upload className="h-4 w-4 mr-1" />}
               {uploading ? 'Uploading…' : 'Upload'}
             </Button>
@@ -138,7 +169,7 @@ export function OrderAttachmentsCard({
               <div className="min-w-0">
                 <span className="font-medium truncate block" title={attachment.originalFilename}>{attachment.originalFilename}</span>
                 <span className="text-xs text-muted-foreground">
-                  {formatAttachmentSize(attachment.byteSize)} · {formatDateTime(attachment.uploadedAt, { day: 'numeric', month: 'short', year: 'numeric' })}
+                  {kind === 'purchase' ? `${ORDER_ATTACHMENT_CATEGORY_LABELS[attachment.category] ?? 'Other (priced)'} · ` : ''}{formatAttachmentSize(attachment.byteSize)} · {formatDateTime(attachment.uploadedAt, { day: 'numeric', month: 'short', year: 'numeric' })}
                   {attachment.uploadedByName ? ` · ${attachment.uploadedByName}` : ''}
                 </span>
               </div>

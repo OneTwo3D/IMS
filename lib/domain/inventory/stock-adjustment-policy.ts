@@ -28,6 +28,32 @@ export const STOCK_ADJUSTMENT_REASON_COST_REQUIRED_KEY = 'stock_adjustment_reaso
 /** The adjustment reason a stock count posts its variances under when the operator picks none (matched by name, case-insensitive). */
 export const STOCK_COUNT_REASON_NAME = 'Stock count'
 
+/**
+ * THE ONE DEFINITION of "this adjustment would be posted to the ledger and so needs mapped accounts", shared by the write path
+ * (stock-adjustment-apply.ts assertAdjustmentPostable), the switch's turn-on interlock and the 3PL write-off advice, so they cannot disagree.
+ * An accounting connector must be active and its INVENTORY_ADJUSTMENT posting verdict must be 'post' or 'chart-retired'
+ * (accountingPostingVerdictForChart); any other verdict (sync type off, sync disabled) means the journal is never raised and nothing is needed. Pure.
+ */
+export function adjustmentVerdictRequiresAccounts(connectorPresent: boolean, verdict: string | null | undefined): boolean {
+  return connectorPresent && (verdict === 'post' || verdict === 'chart-retired')
+}
+
+/**
+ * Whether an account code counts as mapped. Exactly the policy's own test (a non-empty string; the inventory account is trimmed when it is read from
+ * the settings, a reason's code is stored as typed), so the turn-on interlock accepts and refuses the same values the write path does. Pure.
+ */
+export function accountCodeIsMapped(code: string | null | undefined): boolean {
+  return Boolean(code)
+}
+
+/**
+ * With the reason-cost rule on, does a valued adjustment hit the inventory-account refusal? True when the rule is on, a connector is present, the
+ * verdict posts and no inventory account is mapped (the 3PL write-off advice and the align-down hold use it). Pure.
+ */
+export function inventoryAccountRefusal(params: { reasonCostRequired: boolean; connectorPresent: boolean; verdict: string | null | undefined; inventoryAccount: string | null | undefined }): boolean {
+  return params.reasonCostRequired && adjustmentVerdictRequiresAccounts(params.connectorPresent, params.verdict) && !accountCodeIsMapped(params.inventoryAccount)
+}
+
 type SettingReadClient = Pick<Prisma.TransactionClient, 'setting'>
 
 /** Read through the caller's transaction so the switch and the writes it governs are one unit of work. */
