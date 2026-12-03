@@ -217,6 +217,7 @@ Cost lines can be added, edited, or removed **after the order is completed**. Wh
    - `DR Inventory` for everything else: units on hand, on a transfer, returned or re-used, plus the part of the sold units' change that the shipment's own COGS revaluation credits to Inventory when it posts.
    - `CR Manufacturing Overhead` for the **total** delta (matches the original journal direction)
    The two debit legs always add up to the overhead credit. The edit also revalues the layers that hang off the output (a transfer's destination layer, a later production run that used the units as a component), including the COGS of any of those units already sold.
+   Units on a transfer that has been dispatched but not yet received are Inventory, not COGS, and they stay in the Inventory account until the receipt. The edit also rewrites the cost the later receipt will use, and records the in-transit units' share of the change so the in-transit stock value on the inventory reconciliation moves with it, the same way a landed-cost change does. No extra journal line is needed for this: the Inventory debit above already carries it.
 3. Downstream snapshots on sales-order-line `cogsBase` and shipment-line `costLayerSnapshot` are refreshed.
 
 This means you can record actuals against estimates retroactively (e.g. final labour timesheet, monthly utility bill apportionment) without re-running the order or breaking accounting integrity. The journal is **idempotent** — keyed on `MFG_RECLASS:<orderId>:<oldTotal>:<newTotal>`, so saving the same edit twice posts only once.

@@ -74,3 +74,10 @@ test('the residue is ADDED to the inventory delta at the two root sites', () => 
   console.log(`census: propagateLandedCostToOutputs residue adds = ${adds.length}`)
   assert.equal(adds.length, 1)
 })
+
+test('the manufacturing cost edit (a root revaluation site outside this file) calls the same helper', () => {
+  const source = readFileSync('app/actions/manufacturing.ts', 'utf8')
+  const body = bodyOf('recalculateManufacturingCostLayers', source)
+  assert.ok(body.length > 200, `precondition: cut a ${body.length}-char body`)
+  assert.equal((body.match(/capitaliseInTransitResidue\(/g) ?? []).length, 1)
+})

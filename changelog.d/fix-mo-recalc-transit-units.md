@@ -1,0 +1,3 @@
+### Manufacturing cost edit: in-transit units are carried into the in-transit stock value (manufacturing, accounting)
+- Editing the cost lines of a completed manufacturing order now records the share of the change that belongs to units on a dispatched, not yet received transfer, the same way a landed-cost revaluation does. Before, the receipt was valued at the new cost while the in-transit stock value stayed at the dispatch cost, so the difference showed up as a receipt valuation variance. The journal is unchanged: those units were already Inventory, not COGS.
+- Tests pin the COGS / Inventory split for sold, on-hand, in-transit and transferred-and-received units.
