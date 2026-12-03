@@ -54,9 +54,9 @@ const ENV_DIR = mkdtempSync(join(tmpdir(), 'pfx-envfile-'))
 const HOLD_NOT_ENFORCED_FILE = join(ENV_DIR, 'ims.env')
 writeFileSync(HOLD_NOT_ENFORCED_FILE, 'PRODUCER_HOLD_ENFORCED_DESTINATIONS=\n', { mode: 0o600 })
 after(() => rmSync(ENV_DIR, { recursive: true, force: true }))
-async function run(mode: 'get' | 'set', argv: string[], f = fakeDb(), interlock?: Parameters<typeof runSettingsCli>[0]['interlock']) {
+async function run(mode: 'get' | 'set', argv: string[], f = fakeDb(), interlock?: Parameters<typeof runSettingsCli>[0]['interlock'], stockAdjustment?: Parameters<typeof runSettingsCli>[0]['stockAdjustment']) {
   const out: string[] = []; const err: string[] = []
-  const code = await runSettingsCli({ mode, argv, db: f.db as never, ...(interlock ? { interlock } : {}), stdout: { log: (m: string) => out.push(m) }, stderr: { error: (m: string) => err.push(m) }, disconnect: async () => {} })
+  const code = await runSettingsCli({ mode, argv, db: f.db as never, ...(interlock ? { interlock } : {}), ...(stockAdjustment ? { stockAdjustment } : {}), stdout: { log: (m: string) => out.push(m) }, stderr: { error: (m: string) => err.push(m) }, disconnect: async () => {} })
   return { code, out: out.join('\n'), err: err.join('\n'), f }
 }
 const SET = ['--by', 'jan', '--reason', 'switchover step M']
@@ -541,7 +541,7 @@ test('landed_cost_floor_cogs_enabled: an ADMIN switch, off by default, key equal
   assert.equal(ok.code, 0, ok.err)
 })
 
-test('stock_adjustment_reason_cost_required: an ADMIN switch, off by default, key equal to the reader\'s, refused on while Xero sync is on and the inventory account is unmapped, and while no suitable reason exists (dry run and inside the write)', async () => {
+test('stock_adjustment_reason_cost_required: an ADMIN switch, off by default, key equal to the reader\'s, refused on only while the journal would post and the inventory account is unmapped, and while no suitable reason exists (dry run and inside the write)', async () => {
   const def = findSwitch('stock_adjustment_reason_cost_required')!
   assert.ok(def)
   assert.equal(def.adminOnly, true)
@@ -550,7 +550,7 @@ test('stock_adjustment_reason_cost_required: an ADMIN switch, off by default, ke
   const policy = await import('../lib/domain/inventory/stock-adjustment-policy')
   assert.equal(def.key, policy.STOCK_ADJUSTMENT_REASON_COST_REQUIRED_KEY)
   assert.equal(validateSwitchValue(def, 'TRUE').ok, false, 'the reader is === \'true\'')
-  assert.deepEqual(def.requiresMappedSettings?.settings.map((s) => s.key), ['xero_inventory_account'])
+  assert.equal(def.requiresMappedSettings, undefined, 'the account prerequisite is the interlock\'s, judged by the posting verdict, not by the sync switch alone')
   const state = { reasons: [{ name: 'Damaged', accountCode: '7000' }] as Array<{ name: string; accountCode: string | null }>, reasonsInside: [{ name: 'Damaged', accountCode: '7000' }] as Array<{ name: string; accountCode: string | null }> }
   const withReasons = (f: ReturnType<typeof fakeDb>) => {
     Object.assign(f.db, { adjustmentReason: { findMany: async () => state.reasons } })
@@ -558,47 +558,86 @@ test('stock_adjustment_reason_cost_required: an ADMIN switch, off by default, ke
     ;(f.db as { $transaction: unknown }).$transaction = (fn: (tx: unknown) => Promise<unknown>) => realTx((tx) => fn({ ...tx, adjustmentReason: { findMany: async () => state.reasonsInside } }))
     return f
   }
+  const posting = (over: Partial<{ connectorPresent: boolean; inventoryAccount: string | null; verdict: string | null }> = {}) => ({ postingState: async () => ({ connectorPresent: true, inventoryAccount: '630', verdict: 'post', ...over }) })
   const on = ['--key', def.key, '--value', 'true', ...SET, '--yes', '--confirm-admin']
 
-  const unmapped = withReasons(fakeDb({ xero_sync_enabled: 'true' }))
-  const r1 = await run('set', on, unmapped)
+  const unmapped = withReasons(fakeDb())
+  const r1 = await run('set', on, unmapped, undefined, posting({ inventoryAccount: '' }))
   assert.equal(r1.code, 3)
-  assert.match(r1.err, /Inventory \(xero_inventory_account\) is not mapped/)
+  assert.match(r1.err, /no inventory account is mapped/)
   assert.equal(r1.f.settings.get(def.key), undefined)
   assert.equal(r1.f.audits.length, 0)
 
+  // LOW-1: the prerequisite is the write path's own condition. Verdict not post (inventory-adjustment sync type off, Xero not active) or no connector: nothing is ever refused, so nothing is required.
+  for (const over of [{ verdict: 'not-configured', inventoryAccount: '' }, { verdict: 'no-chart', inventoryAccount: '' }, { connectorPresent: false, verdict: null, inventoryAccount: '' }]) {
+    const open = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'true' })), undefined, posting(over))
+    assert.equal(open.code, 0, `${JSON.stringify(over)}: ${open.err}`)
+  }
+  // chart-retired is refused like post (the write path refuses it too).
+  const retired = await run('set', on, withReasons(fakeDb()), undefined, posting({ verdict: 'chart-retired', inventoryAccount: '' }))
+  assert.equal(retired.code, 3)
+  // Whitespace-only: the inventory account is trimmed when read (blank); a reason's code is mapped when non-empty, exactly as the write path tests it.
+  state.reasons = [{ name: 'Free text', accountCode: ' ' }]
+  const wsReason = await run('set', on, withReasons(fakeDb()), undefined, posting())
+  assert.equal(wsReason.code, 0, 'a reason code the write path treats as mapped is accepted here too')
+
   state.reasons = []
-  const none = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'false' })))
-  assert.equal(none.code, 3, 'no active reason: refused even with Xero sync off')
+  const none = await run('set', on, withReasons(fakeDb()), undefined, posting({ verdict: null, connectorPresent: false }))
+  assert.equal(none.code, 3, 'no active reason: refused even when nothing would post')
   assert.match(none.err, /no active adjustment reason exists/)
 
-  state.reasons = [{ name: 'Free text', accountCode: ' ' }]
-  const noAccount = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'true', xero_inventory_account: '630' })))
+  state.reasons = [{ name: 'Free text', accountCode: null }]
+  const noAccount = await run('set', on, withReasons(fakeDb()), undefined, posting())
   assert.equal(noAccount.code, 3)
   assert.match(noAccount.err, /no active adjustment reason has an account/)
-  const syncOffNoAccount = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'false' })))
-  assert.equal(syncOffNoAccount.code, 0, `with Xero sync off no account is needed, only an active reason (${syncOffNoAccount.err})`)
+  const nothingPosts = await run('set', on, withReasons(fakeDb()), undefined, posting({ verdict: 'not-configured' }))
+  assert.equal(nothingPosts.code, 0, `when the journal would not post no account is needed, only an active reason (${nothingPosts.err})`)
 
   // The write transaction re-checks: a reason removed after the dry run still refuses.
   state.reasons = [{ name: 'Damaged', accountCode: '7000' }]
   state.reasonsInside = []
-  const inside = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'true', xero_inventory_account: '630' })))
+  const inside = await run('set', on, withReasons(fakeDb()), undefined, posting())
   assert.equal(inside.code, 3, 'refused inside the write transaction')
   assert.match(inside.err, /no active adjustment reason exists/, 'with the interlock\'s own message')
   assert.equal(inside.f.settings.get(def.key), undefined)
 
   state.reasonsInside = [{ name: 'Damaged', accountCode: '7000' }]
-  const ok = await run('set', on, withReasons(fakeDb({ xero_sync_enabled: 'true', xero_inventory_account: '630' })))
+  const ok = await run('set', on, withReasons(fakeDb()), undefined, posting())
   assert.equal(ok.code, 0, ok.err)
   assert.equal(ok.f.settings.get(def.key)!.value, 'true')
 
   // Turning off, and a value already stored as 'true', are never refused (an installation that set it by SQL keeps working).
   state.reasons = []; state.reasonsInside = []
-  const off = await run('set', ['--key', def.key, '--value', 'false', ...SET, '--yes', '--confirm-admin'], withReasons(fakeDb({ [def.key]: 'true', xero_sync_enabled: 'true' })))
+  const off = await run('set', ['--key', def.key, '--value', 'false', ...SET, '--yes', '--confirm-admin'], withReasons(fakeDb({ [def.key]: 'true' })), undefined, posting())
   assert.equal(off.code, 0, off.err)
-  const unchanged = await run('set', on, withReasons(fakeDb({ [def.key]: 'true', xero_sync_enabled: 'true', xero_inventory_account: '630' })))
+  const unchanged = await run('set', on, withReasons(fakeDb({ [def.key]: 'true' })), undefined, posting())
   assert.equal(unchanged.code, 0, 'the reason interlock does not re-run for an already-on switch')
   assert.match(unchanged.out, /already true/)
+})
+
+test('stock_adjustment_reason_cost_required dry run: advises on active reasons with no account and on the Stock count reason, without refusing or writing', async () => {
+  const key = 'stock_adjustment_reason_cost_required'
+  const posting = { postingState: async () => ({ connectorPresent: true, inventoryAccount: '630', verdict: 'post' }) }
+  const dry = (reasons: Array<{ id: string; name: string; accountCode: string | null }>) => {
+    const f = fakeDb()
+    Object.assign(f.db, { adjustmentReason: { findMany: async () => reasons } })
+    return run('set', ['--key', key, '--value', 'true', ...SET], f, undefined, posting)
+  }
+  const none = await dry([{ id: 'a', name: 'Damaged', accountCode: '7000' }])
+  assert.equal(none.code, 0, none.err)
+  assert.match(none.out, /no single active adjustment reason is called "Stock count"/)
+  assert.doesNotMatch(none.out, /have no account|has no account/)
+  assert.match(none.out, /Dry run/)
+  assert.equal(none.f.settings.get(key), undefined)
+
+  const gaps = await dry([{ id: 'a', name: 'Damaged', accountCode: null }, { id: 'b', name: 'Lost', accountCode: '' }, { id: 'c', name: 'stock count', accountCode: null }, { id: 'd', name: 'Found', accountCode: '7000' }])
+  assert.equal(gaps.code, 0, gaps.err)
+  assert.match(gaps.out, /3 active adjustment reasons have no account \("Damaged", "Lost", "stock count"\)/)
+  assert.match(gaps.out, /"Stock count" reason has no account/)
+  assert.doesNotMatch(gaps.out, /no single active adjustment reason is called/)
+
+  const clean = await dry([{ id: 'a', name: 'Damaged', accountCode: '7000' }, { id: 'c', name: 'Stock count', accountCode: '7100' }])
+  assert.doesNotMatch(clean.out, /Advisory/)
 })
 
 test('stock_adjustment_release_reserved and mintsoft_align_up_requires_receipt_evidence: ADMIN switches, off by default, keys equal to the readers\', no turn-on prerequisite, turning off never refused', async () => {
