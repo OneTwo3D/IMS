@@ -40,16 +40,18 @@ import ts from 'typescript'
 import { WRITER_OWNERSHIP_MAP, type OwnershipRow } from '../lib/security/writer-ownership-map'
 import type { Declaration } from './producer-census'
 import {
-  SOURCE_ROOTS,
   calleeName,
   callsIn,
   findTopLevel,
   literalString,
   objectProperty,
   parse,
+  readOptions,
+  readTransportCall,
+  stringFragments,
   topLevelNameOf,
+  transportSourceFiles,
   unwrap,
-  walk,
 } from './producer-census-woocommerce'
 
 /** The consultations that answer `{ proceed }`. The generic one carries the connector id first, the destination one does not. */
@@ -200,7 +202,7 @@ export const MINT_BARRIER_FILE = 'lib/connectors/mintsoft/api/client.ts'
 export const MINT_BARRIER_ENTRY = 'mintsoftRequest'
 export const MINT_BARRIER_SEND = 'sendMintsoftRequest'
 
-const SKIPPED_DIRS_NOTE = 'app/, lib/, scripts/ and components/'
+const SKIPPED_DIRS_NOTE = 'app/, lib/, scripts/, components/, prisma/, deploy/ and the repository root (.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs)'
 
 // ───────────────────────── syntax helpers ─────────────────────────
 
@@ -335,7 +337,7 @@ function findContainer(sf: ts.SourceFile, node: ts.Node): ts.Node | null {
 
 // ───────────────────────── MINT-3: the raw transport scan ─────────────────────────
 
-export type MintTransportSite = { file: string; line: number; decl: string; callee: string; method: string; gated?: boolean; hopGated?: boolean; refusesRedirects?: boolean }
+export type MintTransportSite = { file: string; line: number; decl: string; callee: string; method: string; gated?: boolean; hopGated?: boolean; refusesRedirects?: boolean; transport?: boolean; optionsUnknown?: string }
 
 /** \`mintsoftProducerHoldEnforced(…)\`: true exactly when the hold is enforced, so refusing redirects on it leaves only the legacy (switch-off) path following them. */
 function isEnforcementPredicateCall(expr: ts.Expression): boolean {
@@ -358,26 +360,41 @@ function isKnownHopGate(expr: ts.Expression): boolean {
   return found
 }
 
-/** Every call, whatever its callee is named (`connectorFetch`, `fetch`, or an alias of either), whose third argument is an options literal naming `connectorName: 'Mintsoft'`, in this file. */
+/**
+ * Every Mintsoft transport call in this file. A call is Mintsoft's when its options literal names the connector (`connectorName`
+ * trimmed and case-folded as the runtime grant reads it, a same-file constant followed, a quoted key or shorthand read), or when a
+ * transport call's URL names a `*.mintsoft.co.uk` host whatever name the caller gave itself (the runtime governs by host too). The
+ * callee may be `connectorFetch`, `fetch`, an alias, a parenthesised choice, or reached through `.call` / `.apply` / `Reflect.apply`.
+ *
+ * A transport call whose options the census cannot read (a variable, a spread, a conditional, a wrapper bag, a `connectorName` that is
+ * not a constant, an argument array it cannot see) in a file that mentions Mintsoft is reported as `optionsUnknown`: it MAY be a
+ * Mintsoft call, and the census says so (red) instead of reading it as "no call".
+ */
 export function scanMintsoftTransportSource(text: string, file: string): MintTransportSite[] {
-  if (!text.includes('Mintsoft')) return []
+  if (!/mintsoft/i.test(text)) return []
   const sf = parse(file, text)
   const sites: MintTransportSite[] = []
   const visit = (n: ts.Node) => {
     if (ts.isCallExpression(n)) {
-      // Any callee: the options literal is the evidence, not the name, so an alias (`const send = deps.fetchImpl ?? connectorFetch`) is seen too.
-      const name = calleeName(n) ?? '(computed callee)'
-      {
-        const [, initArg, optionsArg] = n.arguments
-        let aimed = false
+      const call = readTransportCall(n, sf)
+      const [urlArg, initArg, optionsArg] = call.args ?? [undefined, undefined, undefined]
+      const options = readOptions(optionsArg, sf)
+      const hostAimed = call.transport && stringFragments(urlArg, sf).some((fragment) => /mintsoft\.co\.uk/i.test(fragment))
+      const named = options.kind === 'literal' && options.connector === 'mintsoft'
+      const aimed = named || hostAimed
+      let optionsUnknown: string | undefined
+      if (!aimed && call.transport) {
+        if (call.args === null) optionsUnknown = 'passes its arguments as an array the census cannot read'
+        else if (options.kind === 'unknown') optionsUnknown = options.why
+        else if (options.kind === 'literal' && options.connector === 'unknown') optionsUnknown = 'passes a connectorName that is not a constant'
+      }
+      if (aimed || optionsUnknown !== undefined) {
         let gated = false
         let hopGated = false
         let refusesRedirects = false
-        if (optionsArg && ts.isObjectLiteralExpression(unwrap(optionsArg))) {
-          const prop = objectProperty(unwrap(optionsArg) as ts.ObjectLiteralExpression, 'connectorName')
-          if (prop && ts.isPropertyAssignment(prop) && literalString(prop.initializer) === 'Mintsoft') aimed = true
+        if (options.kind === 'literal') {
           // A hop gate, or a refusal of every redirect: either way no redirect hop is followed unjudged.
-          const opts = unwrap(optionsArg) as ts.ObjectLiteralExpression
+          const opts = options.obj
           const hop = objectProperty(opts, 'hopGate')
           if (hop && ts.isPropertyAssignment(hop) && isKnownHopGate(hop.initializer)) hopGated = true
           else if (hop && ts.isShorthandPropertyAssignment(hop) && KNOWN_MINT_HOP_GATES.has(hop.name.text)) hopGated = true
@@ -385,22 +402,24 @@ export function scanMintsoftTransportSource(text: string, file: string): MintTra
           if (refuse && ts.isPropertyAssignment(refuse) && (refuse.initializer.kind === ts.SyntaxKind.TrueKeyword || isEnforcementPredicateCall(refuse.initializer))) refusesRedirects = true
           gated = hopGated || refusesRedirects
         }
-        if (aimed) {
-          let method = 'GET'
-          if (initArg) {
-            const init = unwrap(initArg)
-            if (ts.isObjectLiteralExpression(init)) {
-              const prop = objectProperty(init, 'method')
-              if (prop) {
-                const value = ts.isPropertyAssignment(prop) ? literalString(prop.initializer) : null
-                method = value === null ? 'UNKNOWN' : value.toUpperCase()
-              }
-              // A spread (`...init`) may carry a method the literal does not show.
-              if (init.properties.some((p) => ts.isSpreadAssignment(p))) method = 'UNKNOWN'
-            } else method = 'UNKNOWN'
-          }
-          sites.push({ file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: name, method, gated, hopGated, refusesRedirects })
+        let method = 'GET'
+        if (call.args === null) method = 'UNKNOWN'
+        else if (initArg) {
+          const init = unwrap(initArg)
+          if (ts.isObjectLiteralExpression(init)) {
+            const prop = objectProperty(init, 'method')
+            if (prop) {
+              const value = ts.isPropertyAssignment(prop) ? literalString(prop.initializer) : null
+              method = value === null ? 'UNKNOWN' : value.toUpperCase()
+            }
+            // A spread (`...init`) may carry a method the literal does not show.
+            if (init.properties.some((p) => ts.isSpreadAssignment(p))) method = 'UNKNOWN'
+          } else method = 'UNKNOWN'
         }
+        sites.push({
+          file, line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, decl: topLevelNameOf(n, sf), callee: call.callee, method, gated, hopGated, refusesRedirects,
+          transport: call.transport, ...(optionsUnknown !== undefined ? { optionsUnknown } : {}),
+        })
       }
     }
     ts.forEachChild(n, visit)
@@ -583,8 +602,14 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
   for (const site of input.transport) {
     const key = `${site.file}::${site.decl}`
     const declaredKey = Object.prototype.hasOwnProperty.call(MINT_READ_TRANSPORT, key) || Object.prototype.hasOwnProperty.call(MINT_OPERATOR_TRANSPORT, key)
+    // A call whose options the census cannot read may be a Mintsoft call: unknown is red, declared or not (a declared site passes a literal).
+    if (site.optionsUnknown !== undefined) {
+      failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} with options the census cannot read (${site.optionsUnknown}), so it cannot tell whether this is a Mintsoft call or whether it is gated. `
+        + 'Pass an inline options literal (connectorName, and hopGate or refuseRedirects) so the census can read it, or keep the call away from files that talk to Mintsoft.')
+      continue
+    }
     // A declared site gets its own, sharper finding below; reporting it here too would say the same thing twice.
-    if (site.gated === false && !declaredKey) {
+    if (site.gated === false && !declaredKey && site.transport !== false) {
       failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} on Mintsoft without \`hopGate\` or \`refuseRedirects: true\`. Mintsoft mutates through GET, so a followed redirect can land on a write path the producer hold never judged: pass mintsoftHopGate, or refuse redirects.`)
     }
     if (site.file === MINT_BARRIER_FILE && site.decl === MINT_BARRIER_SEND) {
@@ -610,6 +635,11 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
       operatorSeen.add(key)
       if (site.hopGated !== true) failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) is declared an operator transport (MINT_OPERATOR_TRANSPORT) but passes no known hop gate.`)
       else counts.transportSitesBehindBarrier++
+      continue
+    }
+    if (site.transport === false) {
+      failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) passes a Mintsoft connectorName to ${site.callee}, which is not a recognised transport call (connectorFetch, fetch or an alias of either). `
+        + 'If it forwards to the transport, the transport call inside it is what the census reads and must carry its own options literal; if it does not touch the network, do not name Mintsoft in its options. Route a real Mintsoft request through mintsoftRequest.')
       continue
     }
     failures.push(`MINT-3 ${site.file}:${site.line} (${site.decl}) calls ${site.callee} on Mintsoft (method ${site.method}) outside the barrier. A Mintsoft request goes through mintsoftRequest, which refuses a held write before it leaves; `
@@ -652,7 +682,7 @@ export function mintCensusFindings(input: MintCensusInput): { failures: string[]
 }
 
 export function runMintsoftCensus(root: string, declarations: readonly Declaration[], siteKeys: ReadonlySet<string>) {
-  const files = SOURCE_ROOTS.flatMap((r) => walk(join(root, r)))
+  const files = transportSourceFiles(root)
   const transport: MintTransportSite[] = []
   const scans: MintScan[] = []
   for (const abs of files) {

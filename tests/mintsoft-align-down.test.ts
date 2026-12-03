@@ -7,7 +7,7 @@ const stockSyncHelpers = 'default' in stockSyncHelpersNs
   ? stockSyncHelpersNs.default as typeof import('../lib/connectors/mintsoft/sync/stock-sync-helpers.ts')
   : stockSyncHelpersNs
 
-const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused, evaluateAlignDownBreaker, resolveAlignDownBreakerLimits, sanitizeMintsoftThresholds, parseMintsoftThresholds, ALIGN_DOWN_BREAKER_DEFAULTS } = stockSyncHelpers
+const { planMintsoftAlignDown, mintsoftAlignDownReasonState, adjustmentPostingWouldBeRefused, evaluateAlignDownBreaker, resolveAlignDownBreakerLimits, sanitizeMintsoftThresholds, parseMintsoftThresholds, ALIGN_DOWN_BREAKER_DEFAULTS, alignDownEvidenceWindowMinutes } = stockSyncHelpers
 
 const RUN_START = new Date('2026-07-11T10:00:00Z')
 const PRIOR_RUN = new Date('2026-07-11T09:00:00Z')
@@ -270,4 +270,19 @@ test('breaker limits survive the thresholds sanitize/parse round trip, and a sav
   assert.deepEqual(parseMintsoftThresholds(saved), { absoluteDelta: 5, percentDelta: 10, alignDownMaxSkus: 7, alignDownMaxPercent: 12.5, alignDownMaxValue: 250 })
   assert.deepEqual(sanitizeMintsoftThresholds({ absoluteDelta: 5, percentDelta: 10 }), { absoluteDelta: 5, percentDelta: 10 }, 'unset limits are not stored: the default applies')
   assert.equal(sanitizeMintsoftThresholds({ absoluteDelta: null, percentDelta: null, alignDownMaxSkus: 0 }), null)
+})
+
+test('alignDownEvidenceWindowMinutes: 3 intervals plus the cron\'s longest gap (hourly default unchanged), null when the schedule is unknown', () => {
+  assert.equal(alignDownEvidenceWindowMinutes(15, 60 * 60_000), 105, 'hourly cron, freq 15: the old fixed window')
+  assert.equal(alignDownEvidenceWindowMinutes(60, 60 * 60_000), 240)
+  assert.equal(alignDownEvidenceWindowMinutes(15, 120 * 60_000), 165, 'a 2-hourly cron (~120 min between runs) now fits')
+  assert.ok(alignDownEvidenceWindowMinutes(15, 120 * 60_000)! > 120)
+  assert.equal(alignDownEvidenceWindowMinutes(0, 60 * 60_000), 63, 'a non-positive frequency counts as 1 minute')
+  assert.equal(alignDownEvidenceWindowMinutes(15, 24 * 3_600_000), 45 + 26 * 60, 'a daily cron gets 26h: a DST day is 25h')
+  assert.equal(alignDownEvidenceWindowMinutes(15, 7 * 24 * 3_600_000), 45 + 26 * 60, 'a weekly cron is capped at 26h')
+  assert.equal(alignDownEvidenceWindowMinutes(15, 366 * 24 * 3_600_000), 45 + 26 * 60, 'a yearly cron is capped too')
+  assert.equal(alignDownEvidenceWindowMinutes(1000, 24 * 3_600_000), 48 * 60, 'the whole window never exceeds 48h')
+  assert.equal(alignDownEvidenceWindowMinutes(15, null), null)
+  assert.equal(alignDownEvidenceWindowMinutes(15, 0), null)
+  assert.equal(alignDownEvidenceWindowMinutes(15, Number.NaN), null)
 })
