@@ -371,7 +371,7 @@ export async function reportLandedFloorCogsResults(results: ReadonlyArray<Landed
         action: 'landed_floor_cogs_shadowed',
         tag: 'accounting',
         level: 'WARNING',
-        description: `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded as settled: nothing was sent and IMS will not post it later, so whatever the ledger holds for that credit is not IMS's to clear.`,
+        description: `The journal posting ${result.shadowed.transitDelta} of the supplier credit on ${result.poReference} that the stock cannot carry to cost of sales was held by the outbound write hold: recorded as settled: nothing was sent and none will be sent later.`,
         metadata: { reference: result.poReference, transitDelta: result.shadowed.transitDelta },
         resolveUser: false,
       })
