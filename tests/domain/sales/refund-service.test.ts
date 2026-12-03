@@ -10139,17 +10139,19 @@ const STANDING_REVERSALS: Array<{
   status: string
   columns: { externalTransactionId?: string | null; settlementBasis?: string | null; abandonedBeforeRemoteCall?: boolean | null }
   resolves: boolean
+  /** The Allocated Inventory credit when it resolves (default 10: A2's 20 less the 10 the reversal posted). */
+  credit?: number
 }> = [
   { standing: 'CONFIRMED_POSTED', status: 'SYNCED', columns: { externalTransactionId: 'JNL-R1' }, resolves: true },
   { standing: 'ASSERTED_POSTED', status: 'SYNCED', columns: { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' }, resolves: false },
   { standing: 'ASSERTED_NOT_POSTED', status: 'CANCELLED', columns: { settlementBasis: 'OPERATOR_ASSERTION' }, resolves: false },
-  { standing: 'PROVEN_NOT_POSTED', status: 'CANCELLED', columns: { settlementBasis: 'VERIFIED_REVERSAL' }, resolves: false },
+  { standing: 'PROVEN_NOT_POSTED', status: 'CANCELLED', columns: { settlementBasis: 'VERIFIED_REVERSAL' }, resolves: true, credit: 20 },
   { standing: 'UNKNOWN', status: 'SYNCED', columns: { settlementBasis: 'SOMETHING_NEW' }, resolves: false },
   { standing: 'LIVE_WORK', status: 'PENDING', columns: {}, resolves: false },
 ]
 
 for (const testCase of STANDING_REVERSALS) {
-  test(`[o3d-3la07 M8] ALLOCATION_REVERSAL ${testCase.standing}: the refund ${testCase.resolves ? 'NETS it (credits the open £10)' : 'is UNRESOLVED (credits nothing)'}`, async () => {
+  test(`[o3d-3la07 M8] ALLOCATION_REVERSAL ${testCase.standing}: the refund ${testCase.resolves ? `RESOLVES (credits the open £${testCase.credit ?? 10})` : 'is UNRESOLVED (credits nothing)'}`, async () => {
     const state = a2StagedWithOrphanReversalState()
     seedPostedAllocationReversal(state, testCase.status, testCase.columns)
     const seeded = state.accountingSyncLogs?.find((log) => log.id === 'alloc-reversal-1')
@@ -10158,7 +10160,7 @@ for (const testCase of STANDING_REVERSALS) {
     const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
 
     assert.equal(result.success, true)
-    assert.equal(findAllocatedInventoryCredit(result), testCase.resolves ? 10 : null, `standing ${testCase.standing}`)
+    assert.equal(findAllocatedInventoryCredit(result), testCase.resolves ? (testCase.credit ?? 10) : null, `standing ${testCase.standing}`)
     if (testCase.resolves) {
       assert.equal(state.refunds[0].allocationBasisUnresolved, null)
     } else {
@@ -10168,6 +10170,47 @@ for (const testCase of STANDING_REVERSALS) {
     console.log(`M8 ALLOCATION_REVERSAL ${testCase.standing}: credit=${findAllocatedInventoryCredit(result)} unresolved=${state.refunds[0].allocationBasisUnresolved != null}`)
   })
 }
+
+// Per-attempt reversal relief: the recorded `allocationReversalAmount` counts every attempt at enqueue time, so a
+// PROVEN-never-posted attempt must come off it. Connector switched away and back: the first attempt (xero, cancelled
+// by a verified reversal) never posted; the second (a later, confirmed one) did.
+test('[per-attempt relief] a proven-never-posted order-level reversal is NOT relief: the full refund credits the pounds it never moved, and assumes nothing', async () => {
+  const state = a2StagedWithOrphanReversalState()
+  seedPostedAllocationReversal(state, 'CANCELLED', { settlementBasis: 'VERIFIED_REVERSAL' })
+
+  const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), 20, 'the whole A2 debit is still open (a null note below also proves nothing was assumed)')
+  assert.equal(state.refunds[0].allocationBasisUnresolved, null)
+})
+
+test('[per-attempt relief] connector switch-and-return: one never-posted attempt (£10) plus one confirmed (£10): only the confirmed one is relief', async () => {
+  const state = a2StagedWithOrphanReversalState()
+  state.orders[0].allocationReversalAmount = 20
+  seedPostedAllocationReversal(state, 'CANCELLED', { settlementBasis: 'VERIFIED_REVERSAL' })
+  const second = { ...state.accountingSyncLogs!.find((log) => log.id === 'alloc-reversal-1')!, id: 'alloc-reversal-2', status: 'SYNCED', settlementBasis: null, externalTransactionId: 'JNL-R2' }
+  state.accountingSyncLogs = [...state.accountingSyncLogs!, second]
+
+  const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), 10, 'A2 20 less the one reversal that actually posted (10)')
+  assert.equal(state.refunds[0].allocationBasisUnresolved, null)
+})
+
+test('[per-attempt relief] a never-posted attempt whose amount cannot be read still leaves the refund UNRESOLVED', async () => {
+  const state = a2StagedWithOrphanReversalState()
+  seedPostedAllocationReversal(state, 'CANCELLED', { settlementBasis: 'VERIFIED_REVERSAL' })
+  const row = state.accountingSyncLogs!.find((log) => log.id === 'alloc-reversal-1')!
+  row.payload = null
+
+  const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), null)
+  assert.match(String(state.refunds[0].allocationBasisUnresolved), /Allocated Inventory reversal journal\(s\) recorded /)
+})
 
 test('[o3d-3la07 M8] ISOLATING ARM: the asserted reversal has perfectly LEGIBLE lines and is still unresolved (legibility is not standing); the SAME lines confirmed resolve', async () => {
   const asserted = a2StagedWithOrphanReversalState()

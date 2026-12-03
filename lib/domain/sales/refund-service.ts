@@ -2557,20 +2557,34 @@ async function stageRefundAccountingReversals(
       const reversalRows = priorReversals.filter((row) => (
         row.type === 'ALLOCATION_REVERSAL' && row.referenceType === 'SalesOrder'
       ))
-      const recordedReversalTotal = orderAccounting?.allocationReversalAmount != null
+      const recordedReversalTotalAllAttempts = orderAccounting?.allocationReversalAmount != null
         ? refundBoundaryNumber(orderAccounting.allocationReversalAmount)
         : 0
+      // PER-ATTEMPT RELIEF. `allocationReversalAmount` is a running total that counted each attempt the moment it was
+      // enqueued, so an attempt PROVEN never to have posted (a cancelled row whose standing proves it, e.g. after the
+      // connector was switched away and back) is still inside it. Its pounds are NOT relief - the debit they would
+      // have credited is still open - so they come off the recorded total here, at the attempt's own journal amount
+      // (payload lines, or the compacted per-account nets). Only a legible row can be subtracted: a proven-never-posted
+      // row whose amount cannot be read stays in `unsettled` and the refund stays UNRESOLVED.
+      // Rows on another connector are not read (the query is scoped to the active connector, as the double-reversal
+      // guard requires); their pounds stay in the recorded total and count as assumed relief below, the direction
+      // that moves the least money. The trim path reads the same recorded total without rows and is unchanged.
+      const neverPostedRows = reversalRows.filter((row) => (
+        ledgerStanding(row) === 'PROVEN_NOT_POSTED' && journalNetsReadable(row)
+      ))
+      const neverPostedTotal = neverPostedRows.reduce((sum, row) => (
+        addMoney(sum, toDecimal(Math.max(0, journalNetMovement(row, settings.allocatedInventoryAccount, 'credit') ?? 0)))
+      ), toDecimal(0))
+      const recordedReversalTotal = Math.max(0, roundQuantity(
+        subtractMoney(toDecimal(recordedReversalTotalAllAttempts), neverPostedTotal),
+        2,
+      ).toNumber())
       // o3d-3la07 (M8): "settled" for an AMOUNT is a CONFIRMED, SYNCED row. An operator-asserted
-      // reversal is unsettled here - it lands in the existing UNRESOLVED branch below.
-      // o3d-fj4m (round 3) AUDIT: deliberately NOT narrowed by `rowsThatMayHaveReachedLedger`. These are DIFFERENT
-      // order-level reversals, not attempts at one posting, and the order's recorded reversal total
-      // (`allocationReversalAmount`) already counts a PROVEN_NOT_POSTED one, so dropping its row would leave its
-      // pounds counted as assumed relief for a journal that never posted. 1b pins this refusal
-      // (`[o3d-3la07 M8] ALLOCATION_REVERSAL PROVEN_NOT_POSTED: the refund is UNRESOLVED`).
-      const unsettled = reversalRows.filter((row) => !journalRowProvesAmount(row))
-      // Read only when `unsettled` is empty (below), i.e. when EVERY row proves an amount, so no further
-      // settled-ness filter is needed (one would be unobservable, and a second spelling of the rule).
-      const legible = reversalRows.filter((row) => journalNetsReadable(row))
+      // reversal is unsettled here - it lands in the existing UNRESOLVED branch below. A proven-never-posted
+      // attempt with a readable amount is already netted off the recorded total above, so it is not a gap.
+      const unsettled = reversalRows.filter((row) => !journalRowProvesAmount(row) && !neverPostedRows.includes(row))
+      // Read only when `unsettled` is empty (below), i.e. when EVERY remaining row proves an amount.
+      const legible = reversalRows.filter((row) => journalRowProvesAmount(row) && journalNetsReadable(row))
       if (unsettled.length > 0) {
         // Deliberately BEFORE the arithmetic, and a refusal rather than a partial figure: an
         // in-flight or abandoned reversal is pounds that may or may not have moved, and either
