@@ -411,3 +411,9 @@ test('o3d-jtfy7: an /Items failure after some lines were added throws a partial 
   // The refused one is recorded too: an add whose reply is lost may have landed, and a SKU never sent costs nothing.
   assert.deepEqual((error as InstanceType<typeof WmsOrderUpdatePartialError>).addedSkus, ['SKU-1', 'SKU-2'])
 })
+
+test('a header-only amendment (the line set is gated) changes no item and returns no item snapshot', async () => {
+  const result = await amend({ ...INPUT, headerOnly: true }, [{ result: [{ Success: true, OrderId: 900 }] }])
+  assert.equal(itemWrites, 0, 'the order has no items in this double, so an ordinary amendment would add one')
+  assert.deepEqual(result, { updated: true, status: 'NEW' })
+})

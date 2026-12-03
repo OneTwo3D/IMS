@@ -1405,6 +1405,27 @@ WHERE a.external_order_id IS NULL
 
 A non-zero count is not an error; those links' orders cannot be closed without a refund until the warehouse order is checked (let it finish, or cancel or clear it there).
 
+### Before deploying the shipped-units subtraction on the warehouse push
+
+From this release the warehouse push sends ordered less refunded less the units already shipped outside the warehouse. A warehouse order created or amended BEFORE the deploy was sent without that subtraction, so one whose order has since had units shipped by hand may still hold them. This read-only query lists warehouse orders that are still New (links in `SYNCED` that no despatch has settled) for orders that have a hand-shipped shipment dated before the last send and that no despatch of the current warehouse order drove:
+
+```sql
+SELECT o."orderNumber", l."externalOrderId", s.id AS shipment_id, s."shippedAt"
+FROM wms_order_push_links l
+JOIN sales_orders o ON o.id = l."orderId"
+JOIN shipments s ON s."orderId" = l."orderId" AND s.status::text = 'SHIPPED'
+WHERE l.state::text = 'SYNCED'
+  AND l."externalOrderId" IS NOT NULL
+  AND l.despatch_settled_at IS NULL
+  AND s."shippedAt" < l."pushedAt"
+  AND NOT EXISTS (
+    SELECT 1 FROM wms_despatch_applications a
+    WHERE a.link_id = l.id AND a.shipment_ids @> to_jsonb(s.id::text)
+  );
+```
+
+Check each row in the warehouse: if the warehouse order is still New, amend it there (or let the next amendment of the order in IMS do it); if it has already been picked, tell the warehouse which units already shipped. The query only reads; it changes nothing.
+
 ## Production Readiness Checklist
 
 Before declaring a deployment production-ready, work through this checklist. Each item maps to a real failure mode the system has hit before.
