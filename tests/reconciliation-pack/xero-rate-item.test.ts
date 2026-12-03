@@ -11,7 +11,7 @@ import { ASOF, FX_ROWS, binding, context, creditNoteRow, invoiceRow, noSleep, pa
  * 1 GBP = 1.25 EUR, so Xero's CurrencyRate for a euro document dated 2026-09-10 or later (within the table) must be 1.25: Xero's CurrencyRate is
  * foreign per base, IMS's own convention. GOLDEN VALUES CHANGED DELIBERATELY: every Xero-side rate in this file was the reciprocal (0.8, 0.769231,
  * 0.714286, 0.833333, 0.625) until the direction was verified against the live organisation (lib/connectors/xero/fx.ts); each was replaced by the
- * rate itself (1.25, 1.3, 1.4, 1.2, 1.6). Rates that were chosen to DIFFER (0.9, 0.81, 0.7, ...) still differ and were left as they were.
+ * rate itself (1.25, 1.3, 1.4, 1.2, 1.6). Rates that were chosen to DIFFER now sit a hundredth either side of the IMS rate (1.26, 1.24 against 1.25): a difference that is not the reciprocal (0.8) and not a rate far from it, so a pass that merely tolerates the near-reciprocal or a coarse band goes red.
  */
 
 const SEP = '2026-09-10'
@@ -68,11 +68,11 @@ test('THE IMS RATE IS PUT IN XERO\'S CONVENTION (the same one, never inverted) a
 
 // [mutation: the pair judged equal whatever the values / XERO_RATE_DIFFERS dropped]
 test('a differing rate is a finding with XERO_RATE_DIFFERS: both rates are listed, the item fails', async () => {
-  const { ctx } = context({ invoices: [eur(1, 1.25), eur(2, 0.81)] })
+  const { ctx } = context({ invoices: [eur(1, 1.25), eur(2, 1.26)] })
   const item = await runXeroRateItem('R16', ctx)
   assert.equal(item.outcome, 'fail')
   assert.deepEqual([...item.reasons].sort(), ['DIFFERENCES', 'XERO_RATE_DIFFERS'])
-  assert.deepEqual(entries(item, 'bothDiffer').map((e) => [e.key, e.ims, e.vendor]), [[keyOf('sales-invoice', 2), '1.25', '0.81']])
+  assert.deepEqual(entries(item, 'bothDiffer').map((e) => [e.key, e.ims, e.vendor]), [[keyOf('sales-invoice', 2), '1.25', '1.26']])
   assert.equal(entries(item, 'bothEqual').length, 1)
   assert.equal(item.proof, null)
 })
@@ -182,11 +182,11 @@ test('A XERO READ THAT IS INCOMPLETE OR UNPROVEN IS INCONCLUSIVE, NEVER A PASS, 
 // [mutation: the three resources collapsed into one / the payment currency read from the wrong place / a deleted payment judged]
 test('PAYMENTS AND DOCUMENTS: invoices, bills, credit notes and payments are each judged on their own rate and each filed under its own kind', async () => {
   const { ctx } = context({
-    invoices: [eur(1, 1.25), eur(2, 0.9, SEP, { type: 'ACCPAY' })],
-    creditNotes: [creditNoteRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 }), creditNoteRow({ n: 4, date: SEP, currency: 'EUR', rate: 0.7, type: 'ACCPAYCREDIT' })],
+    invoices: [eur(1, 1.25), eur(2, 1.26, SEP, { type: 'ACCPAY' })],
+    creditNotes: [creditNoteRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 }), creditNoteRow({ n: 4, date: SEP, currency: 'EUR', rate: 1.24, type: 'ACCPAYCREDIT' })],
     payments: [
       paymentRow({ n: 5, date: SEP, currency: 'EUR', rate: 1.25 }),
-      paymentRow({ n: 6, date: SEP, currency: 'EUR', rate: 0.79 }),
+      paymentRow({ n: 6, date: SEP, currency: 'EUR', rate: 1.24 }),
       paymentRow({ n: 7, date: SEP, currency: 'GBP', rate: 1 }), // a payment of a sterling invoice: out of scope
       paymentRow({ n: 8, date: SEP, currency: 'EUR', rate: 0.5, status: 'DELETED' }), // deleted: books nothing
       paymentRow({ n: 9, date: SEP, currency: 'USD', rate: 1.3, holder: 'CreditNote' }),
@@ -198,12 +198,12 @@ test('PAYMENTS AND DOCUMENTS: invoices, bills, credit notes and payments are eac
   assert.deepEqual([...item.reasons].sort(), ['DIFFERENCES', 'XERO_RATE_DIFFERS'])
   assert.deepEqual(entries(item, 'bothEqual').map((e) => e.key).sort(), [keyOf('payment', 5), keyOf('payment', 9), keyOf('sales-cn', 3), keyOf('sales-invoice', 1)].sort())
   assert.deepEqual(entries(item, 'bothDiffer').map((e) => [e.key, e.ims, e.vendor]).sort(), [
-    [keyOf('payment', 6), '1.25', '0.79'],
-    [keyOf('purchase-bill', 2), '1.25', '0.9'],
-    [keyOf('purchase-cn', 4), '1.25', '0.7'],
+    [keyOf('payment', 6), '1.25', '1.24'],
+    [keyOf('purchase-bill', 2), '1.25', '1.26'],
+    [keyOf('purchase-cn', 4), '1.25', '1.24'],
   ].sort())
   assert.deepEqual(run.summary, { periods: ['2026-08', '2026-09'], read: { invoices: 2, creditNotes: 2, payments: 5 }, deletedPayments: 1, setAsideDocuments: 0, outsidePeriod: 0, baseCurrency: 1, compared: 7, equal: 4, xeroRateDiffers: 3, imsRateMissing: 0, documentUnreadable: 0, imsPosted: 0, postedRateNotTableRate: 0, xeroDateDiffers: 0, postingUnreadable: 0, postedTableNotChecked: 0 })
-  // A payment is judged on its own rate, not on its invoice's: the same euro invoice at 1.25 does not rescue a payment at 0.79 (asserted above), and a payment
+  // A payment is judged on its own rate, not on its invoice's: the same euro invoice at 1.25 does not rescue a payment at 1.24 (asserted above), and a payment
   // that names no document has no currency to judge.
   const orphan = await runXeroRateItem('R16', context({ payments: [paymentRow({ n: 1, date: SEP, currency: 'EUR', rate: 1.25, holder: 'none' })] }).ctx)
   assert.deepEqual([orphan.outcome, orphan.reasons], ['fail', ['DIFFERENCES', 'DOCUMENT_UNREADABLE']])
@@ -314,30 +314,30 @@ test('the stored connection must be usable at the start and the same at the end 
 
 // [mutation: the sort removed / the key built from something that varies]
 test('THE ROWS ARE DETERMINISTIC: the order Xero lists them in does not change a byte of the result, and the identity is the kind and the Xero id only', async () => {
-  const docs: XeroRateDocument[] = [1, 2, 3, 4].map((n) => ({ readable: true, kind: n % 2 === 0 ? 'payment' : 'sales-invoice', id: uuid(n), date: SEP, currency: 'EUR', rate: n === 3 ? '0.9' : '1.25' }))
+  const docs: XeroRateDocument[] = [1, 2, 3, 4].map((n) => ({ readable: true, kind: n % 2 === 0 ? 'payment' : 'sales-invoice', id: uuid(n), date: SEP, currency: 'EUR', rate: n === 3 ? '1.26' : '1.25' }))
   const base = { read: { invoices: 2, creditNotes: 0, payments: 2 }, deletedPayments: 0, setAsideDocuments: 0, base: 'GBP', fxRows: FX_ROWS, posted: [], periods: ['2026-08', '2026-09'] }
   const forward = buildRateRows({ ...base, documents: docs })
   const backward = buildRateRows({ ...base, documents: [...docs].reverse() })
   assert.deepEqual(forward, backward)
   assert.deepEqual(forward.ims.map((r) => (r.key as unknown as Array<{ raw: string }>).map((p) => p.raw)), [['xero-rate', 'payment', uuid(2)], ['xero-rate', 'payment', uuid(4)], ['xero-rate', 'sales-invoice', uuid(1)], ['xero-rate', 'sales-invoice', uuid(3)]])
   // The same inputs in two runs give the same item, byte for byte.
-  const a = JSON.stringify(await runXeroRateItem('R16', context({ invoices: [eur(1, 1.25), eur(2, 0.9)], payments: [paymentRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 })] }).ctx))
-  const b = JSON.stringify(await runXeroRateItem('R16', context({ invoices: [eur(2, 0.9), eur(1, 1.25)], payments: [paymentRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 })] }, { double: { pageSize: 1 } }).ctx))
+  const a = JSON.stringify(await runXeroRateItem('R16', context({ invoices: [eur(1, 1.25), eur(2, 1.26)], payments: [paymentRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 })] }).ctx))
+  const b = JSON.stringify(await runXeroRateItem('R16', context({ invoices: [eur(2, 1.26), eur(1, 1.25)], payments: [paymentRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 })] }, { double: { pageSize: 1 } }).ctx))
   assert.equal(a, b)
 })
 
 // [mutation: the status filter narrowed back to AUTHORISED,PAID / VOIDED or DELETED judged / an unknown status accepted]
 test('EVERY STATUS IS READ: a differing DRAFT invoice and a differing SUBMITTED credit note are findings, and VOIDED and DELETED documents are counted and set aside', async () => {
   const run = await runXeroRateCheck(context({
-    invoices: [eur(1, 0.9, SEP, { status: 'DRAFT' }), eur(2, 1.25, SEP, { status: 'DRAFT' }), eur(3, 0.9, SEP, { status: 'VOIDED' }), eur(4, 0.9, SEP, { status: 'DELETED' }), eur(5, 1.25, SEP, { status: 'PAID' })],
-    creditNotes: [creditNoteRow({ n: 6, date: SEP, currency: 'EUR', rate: 0.7, status: 'SUBMITTED' }), creditNoteRow({ n: 7, date: SEP, currency: 'EUR', rate: 0.7, status: 'VOIDED' })],
+    invoices: [eur(1, 1.26, SEP, { status: 'DRAFT' }), eur(2, 1.25, SEP, { status: 'DRAFT' }), eur(3, 1.26, SEP, { status: 'VOIDED' }), eur(4, 1.26, SEP, { status: 'DELETED' }), eur(5, 1.25, SEP, { status: 'PAID' })],
+    creditNotes: [creditNoteRow({ n: 6, date: SEP, currency: 'EUR', rate: 1.24, status: 'SUBMITTED' }), creditNoteRow({ n: 7, date: SEP, currency: 'EUR', rate: 1.24, status: 'VOIDED' })],
   }).ctx)
   assert.deepEqual([run.item.outcome, [...run.item.reasons].sort()], ['fail', ['DIFFERENCES', 'XERO_RATE_DIFFERS']])
   assert.deepEqual(entries(run.item, 'bothDiffer').map((e) => e.key).sort(), [keyOf('sales-cn', 6), keyOf('sales-invoice', 1)].sort())
   assert.deepEqual(entries(run.item, 'bothEqual').map((e) => e.key).sort(), [keyOf('sales-invoice', 2), keyOf('sales-invoice', 5)].sort())
   assert.deepEqual([run.summary?.read, run.summary?.setAsideDocuments, run.summary?.compared], [{ invoices: 5, creditNotes: 2, payments: 0 }, 3, 4])
   // A voided document alone, at a rate that would differ, is not a finding: it is out of scope and says so in the summary.
-  const voided = await runXeroRateCheck(context({ invoices: [eur(1, 0.9, SEP, { status: 'VOIDED' })] }).ctx)
+  const voided = await runXeroRateCheck(context({ invoices: [eur(1, 1.26, SEP, { status: 'VOIDED' })] }).ctx)
   assert.equal(voided.item.outcome, 'pass')
   assert.equal(voided.summary?.setAsideDocuments, 1)
   // A status that is not one of the six makes the run inconclusive, never a pass (even when the only row would otherwise be equal).
@@ -348,7 +348,7 @@ test('EVERY STATUS IS READ: a differing DRAFT invoice and a differing SUBMITTED 
 // [mutation: a count left out / counted twice]
 test('THE SUMMARY says what was read and how each row was judged', async () => {
   const run = await runXeroRateCheck(context({
-    invoices: [eur(1, 1.25), eur(2, 0.9), eur(3, null), eur(4, 1.25, '2026-09-09'), invoiceRow({ n: 5, date: SEP, currency: 'GBP', rate: 1 }), eur(6, 1.25, '2026-10-01')],
+    invoices: [eur(1, 1.25), eur(2, 1.26), eur(3, null), eur(4, 1.25, '2026-09-09'), invoiceRow({ n: 5, date: SEP, currency: 'GBP', rate: 1 }), eur(6, 1.25, '2026-10-01')],
     creditNotes: [creditNoteRow({ n: 8, date: SEP, currency: 'EUR', rate: 0.1, status: 'VOIDED' }), creditNoteRow({ n: 9, date: SEP, currency: 'EUR', rate: 0.1, status: 'DELETED' })],
     payments: [paymentRow({ n: 7, date: SEP, currency: 'EUR', rate: 1.25, status: 'DELETED' })],
   }).ctx)
@@ -570,7 +570,7 @@ test('A LINKED FOREIGN POSTING returned by Xero as base currency is a finding fo
   }
   // A VOIDED or DELETED document that IMS posted as live is out of scope by decision (reversed or removed, it books nothing): counted, never judged, whatever its posting carries.
   for (const status of ['VOIDED', 'DELETED']) {
-    const run = await runXeroRateCheck(context({ invoices: [eur(1, 0.9, SEP, { status })] }, { ims: { rows: LATER, posted: [postedRow(1, 'SALES_INVOICE', { currency: 'EUR', rate: '1.25' })] } }).ctx)
+    const run = await runXeroRateCheck(context({ invoices: [eur(1, 1.26, SEP, { status })] }, { ims: { rows: LATER, posted: [postedRow(1, 'SALES_INVOICE', { currency: 'EUR', rate: '1.25' })] } }).ctx)
     assert.deepEqual([run.item.outcome, run.summary?.setAsideDocuments, run.summary?.imsPosted, run.summary?.postingUnreadable], ['pass', 1, 0, 0], status)
   }
   // Unlinked, or linked with a base posted currency (or none recorded): a base record, set aside.

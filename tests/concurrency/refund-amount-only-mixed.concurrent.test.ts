@@ -141,7 +141,7 @@ async function seed(deps: Deps, opts: { rate?: string; foreign?: { code: string;
   })
   await db.stockLevel.create({ data: { productId: product.id, warehouseId: main.id, quantity: D('0'), reservedQty: D('0') } })
   await db.stockLevel.create({ data: { productId: gadget.id, warehouseId: main.id, quantity: D('0'), reservedQty: D('0') } })
-  const externalOrderId = 7_000_000 + Math.floor(Math.random() * 1_000_000)
+  const externalOrderId = nextExternalOrderId++
   await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: String(externalOrderId) } })
   return { rate, orderId: order.id, widget, gadget: gadgetLine, productId: product.id, gadgetProductId: gadget.id, mainId: main.id, returnsId: returns.id, externalOrderId, suffix }
 }
@@ -152,6 +152,9 @@ async function cleanup(db: Db, fx: Fixture | undefined) {
   const ids = refunds.map((r) => r.id)
   await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: [...ids, fx.orderId] } } }).catch(() => {})
   await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: ids } } }).catch(() => {})
+  // The refund's COGS reversal and its in-transit return leave subledger rows keyed by the refund id.
+  await db.cogsSubledgerMovement.deleteMany({ where: { sourceRef: { in: ids } } }).catch(() => {})
+  await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: { in: ids } } }).catch(() => {})
   await db.returnExpectationLine.deleteMany({ where: { expectation: { orderId: fx.orderId } } }).catch(() => {})
   await db.returnExpectation.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
   await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } }).catch(() => {})
@@ -178,7 +181,10 @@ async function cleanup(db: Db, fx: Fixture | undefined) {
   await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-amount-only-test' } }).catch(() => {})
 }
 
-const wooRefundId = () => 3_000_000 + Math.floor(Math.random() * 6_000_000)
+// Counters from a random start: ids never collide inside this run (a random draw per call could), and a collision with another run is as unlikely as before.
+let nextExternalOrderId = 7_000_000 + Math.floor(Math.random() * 1_000_000)
+let nextWooRefundId = 3_000_000 + Math.floor(Math.random() * 3_000_000)
+const wooRefundId = () => nextWooRefundId++
 const money = (n: number) => n.toFixed(2)
 
 type Wc182 = { id: number; total: string }
@@ -209,15 +215,17 @@ const syncRefund = async (externalOrderId: number, refund: unknown) => (await im
 test('[amount-only] the posted-VAT check refuses a stated VAT the line\'s rate cannot explain: parked QUARANTINED with the money-already-returned warning, nothing recorded; the right VAT is recorded', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const fx = await seed(deps)
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   // 10.00 net with 5.00 VAT on a 20% line (2.00 is what its rate bears), beside a shipping refund.
-  const bad = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '21.00', { line_items: [amountOnlyGadget('10.00', '5.00')], shipping_lines: [shippingRefund('5.00', '1.00')] }))
+  const badId = wooRefundId()
+  const bad = await syncRefund(fx.externalOrderId, wcRefund(badId, fx.externalOrderId, '21.00', { line_items: [amountOnlyGadget('10.00', '5.00')], shipping_lines: [shippingRefund('5.00', '1.00')] }))
   assert.equal(bad.outcome, 'quarantined-refusal', bad.error)
   assert.match(bad.error ?? '', /returned 15\.00 of the customer's money[\s\S]*credit note would come to 12\.00/)
   assert.match(bad.error ?? '', /do NOT issue another storefront refund/)
   assert.equal((await refundsOf(deps, fx.orderId)).length, 0, 'nothing recorded')
-  const park = await deps.db.shoppingSyncLog.findMany({ where: { entityId: fx.orderId, status: 'QUARANTINED' }, select: { errorMessage: true } })
+  const park = await deps.db.shoppingSyncLog.findMany({ where: { entityId: fx.orderId, externalId: String(badId), status: 'QUARANTINED' }, select: { errorMessage: true } })
   assert.equal(park.length, 1, 'one quarantined park')
   // The same refund with the VAT the rate bears is recorded (a delivery with a corrected refund id, as a fresh refund).
   const good = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '18.00', { line_items: [amountOnlyGadget('10.00', '2.00')], shipping_lines: [shippingRefund('5.00', '1.00')] }))
@@ -235,8 +243,9 @@ test('[amount-only] the posted-VAT check refuses a stated VAT the line\'s rate c
 test('[amount-only] the per-target cap: an amount-only line over what the order line has left across ALL its refunds is refused (nothing recorded); the remainder exactly is recorded', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const fx = await seed(deps)
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   // Shipping is refunded 1.00 + 0.20 each time (the order charged 10.00), so only the Gadget's cap can refuse these.
   const refund = (net: string, tax: string) => syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, money(Number(net) + Number(tax) + 1.2), { line_items: [amountOnlyGadget(net, tax)], shipping_lines: [shippingRefund('1.00', '0.20')] }))
   const first = await refund('30.00', '6.00')
@@ -261,8 +270,9 @@ test('[amount-only] the per-target cap: an amount-only line over what the order 
 test('[amount-only] on a line a QUANTITY refund already part-refunded: the cap counts the units refunded, and the amount-only line is bounded by what is left', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const fx = await seed(deps)
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   // 1 of the Widget's 2 units (50.00 net + 10.00 VAT) beside an amount-only refund of the Gadget, so the refund is mixed and enforces the per-target balances.
   const units = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '72.00', { line_items: [widgetUnits(1), amountOnlyGadget('10.00', '2.00')], shipping_lines: [] }))
   assert.equal(units.outcome, 'applied', units.error)
@@ -288,9 +298,10 @@ const THRESHOLD = 'eu_vat_refund182_hold_threshold'
 test('[amount-only] a MIXED refund on EAS rate 182 (EAS re-prices 19% VAT to 20%): recorded and held with the Sales Invoices switch ON, the line carrying its stated VAT; with the switch OFF the per-line fence refuses it and nothing is recorded', { skip }, async (t) => {
   const deps = await loadDeps()
   const restoreOn = await configure(deps.db, true, { [COUNT]: '0', [THRESHOLD]: '10' })
+  t.after(restoreOn)
   const on = await seed(deps, { rate: '0.19', stamp: 'IOSS', schemeRate: true })
   const off = await seed(deps, { rate: '0.19', stamp: 'IOSS', schemeRate: true })
-  t.after(async () => { await restoreOn(); await cleanup(deps.db, on); await cleanup(deps.db, off) })
+  t.after(async () => { await cleanup(deps.db, on); await cleanup(deps.db, off) })
   await seedXeroList(deps.db, { TAX131: '0.000000' })
   // 10.00 + 2.00 VAT on the Gadget (19% would bear 1.90) beside shipping 5.00 + 1.00 (19% would bear 0.95), all booked on rate 182.
   const mixed = (parent: number) => wcRefund(wooRefundId(), parent, '18.00', { line_items: [amountOnlyGadget('10.00', '2.00', [{ id: 182, total: '-2.00' }])], shipping_lines: [shippingRefund('5.00', '1.00', [{ id: 182, total: '-1.00' }])] })
@@ -318,9 +329,10 @@ test('[amount-only] a MIXED refund on EAS rate 182 (EAS re-prices 19% VAT to 20%
 test('[amount-only] a FOREIGN-currency order: the line keeps its net and VAT in the order currency and its base figure at the order\'s rate; the refund totals reconcile', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const foreignCode = deps.baseCurrency === 'EUR' ? 'USD' : 'EUR'
   const fx = await seed(deps, { foreign: { code: foreignCode, fx: '1.25' } })
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   const outcome = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '13.20', { line_items: [amountOnlyGadget('10.00', '2.00')], shipping_lines: [shippingRefund('1.00', '0.20')] }))
   assert.equal(outcome.outcome, 'applied', outcome.error)
   const refunds = await refundsOf(deps, fx.orderId)
@@ -347,8 +359,9 @@ test('[amount-only] a FOREIGN-currency order: the line keeps its net and VAT in 
 test('[amount-only] an IOSS (scheme) order, Sales Invoices switch on, tax on its own rate (not 182): recorded; the line freezes the scheme posting type and rate, and the credit note books the VAT on the stamped account and totals the refund', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, true, { [COUNT]: '0', [THRESHOLD]: '0' })
+  t.after(restore)
   const fx = await seed(deps, { rate: '0.19', stamp: 'IOSS', schemeRate: true })
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   await seedXeroList(deps.db, { TAX131: '0.000000' })
   const outcome = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '17.85', { line_items: [amountOnlyGadget('10.00', '1.90')], shipping_lines: [shippingRefund('5.00', '0.95')] }))
   assert.equal(outcome.outcome, 'applied', outcome.error)
@@ -371,8 +384,9 @@ test('[amount-only] an IOSS (scheme) order, Sales Invoices switch on, tax on its
 test('[amount-only] a refund parked PENDING (its amount does not reconcile) is applied by the NEXT delivery, which clears the park; a further delivery is already applied and adds nothing', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const fx = await seed(deps)
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   const id = wooRefundId()
   const parts = { line_items: [amountOnlyGadget('10.00', '2.00')], shipping_lines: [shippingRefund('5.00', '1.00')] }
   // First delivery: the storefront total (19.00) is a pound more than the lines it carries (18.00).
@@ -397,8 +411,9 @@ test('[amount-only] a refund parked PENDING (its amount does not reconcile) is a
 test('[amount-only] the credit note carries the line as Quantity 1 with NO ItemCode on the line\'s own tax code, and the credit note totals the refund', { skip }, async (t) => {
   const deps = await loadDeps()
   const restore = await configure(deps.db, false)
+  t.after(restore)
   const fx = await seed(deps)
-  t.after(async () => { await restore(); await cleanup(deps.db, fx) })
+  t.after(async () => { await cleanup(deps.db, fx) })
   // A mixed refund: 1 Widget unit (a quantity line), an amount-only Gadget line, and shipping.
   const outcome = await syncRefund(fx.externalOrderId, wcRefund(wooRefundId(), fx.externalOrderId, '78.00', { line_items: [widgetUnits(1), amountOnlyGadget('10.00', '2.00')], shipping_lines: [shippingRefund('5.00', '1.00')] }))
   assert.equal(outcome.outcome, 'applied', outcome.error)
@@ -417,17 +432,17 @@ test('[amount-only] the credit note carries the line as Quantity 1 with NO ItemC
   assert.equal(lines.reduce((sum, l) => sum + l.unitAmount * l.quantity, 0).toFixed(2), '65.00', 'net of the credit note: 50 + 10 + 5')
 })
 
-test('[amount-only] with refunds returning stock IN TRANSIT: the quantity line gets the return expectation and its cost snapshot; the amount-only line gets no expectation line, no COGS snapshot and no stock movement', { skip }, async (t) => {
+test('[amount-only] with refunds returning stock IN TRANSIT: the quantity line gets the return expectation and its cost snapshot; the amount-only line gets no expectation line and no COGS snapshot, and no stock moves at refund time', { skip }, async (t) => {
   const deps = await loadDeps()
   // Accounting staging must follow the refund (a costed shipment, Xero on, the COGS and stock accounts mapped) or no refund line is ever given a COGS snapshot and the assertions below could not fail.
   const restoreAccounts = await configure(deps.db, false, { xero_cogs_account: '500', xero_inventory_account: '630', xero_transit_account: '631' })
+  t.after(restoreAccounts)
   const fx = await seed(deps, { journaled: true })
   const switchBefore = await deps.db.setting.findUnique({ where: { key: TRANSIT_SWITCH } })
   await deps.db.setting.upsert({ where: { key: TRANSIT_SWITCH }, create: { key: TRANSIT_SWITCH, value: 'true' }, update: { value: 'true' } })
   t.after(async () => {
     if (switchBefore) await deps.db.setting.update({ where: { key: TRANSIT_SWITCH }, data: { value: switchBefore.value } })
     else await deps.db.setting.deleteMany({ where: { key: TRANSIT_SWITCH } })
-    await restoreAccounts()
     await cleanup(deps.db, fx)
   })
   // The storefront refund the sync would hand over: 1 Widget unit (50.00 + 10.00 VAT) and an amount-only Gadget line (10.00 + 2.00 VAT), a return warehouse named.
@@ -458,7 +473,7 @@ test('[amount-only] with refunds returning stock IN TRANSIT: the quantity line g
   assert.ok(Array.isArray(qtyLine.costLayerSnapshot) && qtyLine.costLayerSnapshot.length > 0, 'the quantity line records the cost of the units (staging ran)')
   assert.deepEqual(moneyLine.costLayerSnapshot, [], 'the amount-only line, though its order line was shipped and costed, snapshots no cost: staging ran and found no units')
   assert.equal(Number(moneyLine.qty), 0)
-  assert.equal(await deps.db.stockMovement.count({ where: { productId: fx.gadgetProductId } }), 0, 'the amount-only line moves no stock, though the Gadget shipped')
+  assert.equal(await deps.db.stockMovement.count({ where: { productId: { in: [fx.productId, fx.gadgetProductId] } } }), 0, 'no stock moves at refund time for either product: the Widget unit is in transit (not restocked) and the amount-only Gadget line returns no units')
   const cogs = await deps.db.accountingSyncLog.findMany({ where: { type: 'COGS_REVERSAL', referenceId: refunds[0]!.id }, select: { payload: true } })
   assert.ok(cogs.length > 0, 'a COGS reversal was staged (the precondition of the snapshot assertions)')
   const cogsLines = (cogs[0]!.payload as { lines: Array<{ debit?: number; credit?: number; accountCode: string }> }).lines

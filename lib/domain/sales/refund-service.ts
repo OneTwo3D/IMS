@@ -87,6 +87,7 @@ import { journalNetMovement, journalNetsReadable, unearnedReversalDebit } from '
 import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { withSavepoint } from '@/lib/db/savepoint'
+import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
 export const REFUND_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
@@ -3604,6 +3605,11 @@ async function stageRefundAccountingReversals(
           }),
         },
       })
+      // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
+      // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
+      if (!allocationBasisUnresolved) {
+        await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
+      }
     }
 
     return {

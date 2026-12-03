@@ -517,6 +517,21 @@ test('[o3d-j625 r6 H4] an AUTO row is REFUSED server-side, whatever the page sho
   assert.equal(refusals[0]!.resolvedAt, null)
 })
 
+test('the nightly unwind\'s and an INVOICE-basis trim\'s Allocated reversal rows are REFUSED server-side for Mark-as-handled AND for the hand-post claim', async () => {
+  for (const kind of ['allocation_reversal_unwind', 'allocation_reversal_trim']) {
+    refusals.length = 0
+    refusals.push(refusal(`rev-${kind}`, kind, { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder' }))
+    const claim = await claimClaim(`rev-${kind}`)
+    assert.equal(ok(claim), false, `${kind}: the claim is refused`)
+    assert.match(errorOf(claim), /clears this row itself/)
+    if (kind === 'allocation_reversal_trim') assert.match(errorOf(claim), /stands until one of them reverses it or finds nothing open/, 'the trim row says what ends it')
+    const marked = await mark(`rev-${kind}`)
+    assert.equal(ok(marked), false, `${kind}: the mark is refused`)
+    assert.equal(refusals[0]!.resolvedAt, null)
+    assert.equal(refusals[0]!.handPostClaimedAt ?? null, null, `${kind}: no claim was recorded`)
+  }
+})
+
 test('[o3d-j625 r6 H4] a row with NO kind (written before the column) is refused — fail closed', async () => {
   refusals.push(refusal('r6', null))
   assert.equal(ok(await mark('r6')), false)

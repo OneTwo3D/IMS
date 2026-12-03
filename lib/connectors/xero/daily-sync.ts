@@ -3185,6 +3185,27 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         for (const row of [...order.shipments, ...order.refunds]) remaining = remaining.sub(toDecimal(row.allocatedReliefAmount ?? 0))
         return remaining.greaterThan('0.01')
       })
+      // An order that fails the open-debit pre-filter (relieved by shipments, refunds or earlier reversals) never reaches the reversal, so its
+      // refusal rows (the retry's, an INVOICE-basis trim's, an unclaimed manual trim's) are cleared here: nothing is open for them to be about.
+      const notOpenIds = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && !open.includes(order)).map((order) => order.id)
+      if (notOpenIds.length > 0) {
+        try {
+          const stale = await db.accountingPostingRefusal.findMany({
+            where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: { in: notOpenIds }, resolvedAt: null, handPostClaimedAt: null },
+            select: { referenceId: true },
+            distinct: ['referenceId'],
+          })
+          for (const row of stale) {
+            await db.$transaction(async (tx) => {
+              const { withSavepoint } = await import('@/lib/db/savepoint')
+              const { clearOrderAllocatedReversalRefusals } = await import('@/lib/domain/accounting/posting-refusal-inbox')
+              await clearOrderAllocatedReversalRefusals(tx as never, row.referenceId, { resolution: 'not_open', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
+            })
+          }
+        } catch (e) {
+          result.errors.push(`Group A1 Allocated reversal retry: clearing the inbox rows of orders with nothing open failed (${String(e)}); the nightly run tries again`)
+        }
+      }
       for (const order of open) {
         if (attempts >= batchLimit) break
         attempts += 1

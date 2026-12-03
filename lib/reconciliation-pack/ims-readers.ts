@@ -143,6 +143,8 @@ export type VatDiscountSplitRow = {
   fxRateToBase: string
   /** Whether the invoice sends its lines (and so the discount parts) VAT-inclusive: the order's prices-include-VAT flag with a header rate above zero, and never for a WooCommerce-linked order (storedAmountsIncludeVat). */
   amountsIncludeVat: boolean
+  /** SalesOrder.taxRateName: the order default rate's NAME (the invoice finds that rate among the ACTIVE ones by it); null when the order names none. A group of the split with no rate code of its own is posted on that rate's code. */
+  orderRateName: string | null
 }
 export type VatXeroReportTypeRow = { taxType: string; reportTaxType: string | null }
 export type VatOrderFxRow = { externalOrderId: string; currency: string; fxRateToBase: string }
@@ -636,12 +638,12 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
     })
     unique(sales, (row) => `${row.period}\u0001${row.taxRateId ?? ''}`)
     // The orders of the same population (bounds, CANCELLED and archived as above) whose discount tax was split by line rate. Header-rate orders carry no split and are not read here.
-    const splitRows = await readCapped(tx, `SELECT to_char((so."invoicedAt" AT TIME ZONE 'UTC') AT TIME ZONE 'Europe/London', 'YYYY-MM') AS period, so.id, COALESCE(so."discountAmount", 0)::text AS discount, so.discount_tax_split::text AS split, so."fxRateToBase"::text AS fx, (so."pricesIncludeVat" AND COALESCE(so."taxRatePercent", 0) > 0 AND NOT EXISTS (SELECT 1 FROM shopping_order_links l WHERE l."orderId" = so.id AND l.connector = 'woocommerce')) AS incl FROM sales_orders so WHERE so."invoicedAt" >= ($1::date::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AND so."invoicedAt" < ($2::date::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AND so.status::text <> 'CANCELLED' AND so.archived = false AND so.discount_tax_split IS NOT NULL ORDER BY so.id`, [window.from, window.toExclusive])
+    const splitRows = await readCapped(tx, `SELECT to_char((so."invoicedAt" AT TIME ZONE 'UTC') AT TIME ZONE 'Europe/London', 'YYYY-MM') AS period, so.id, COALESCE(so."discountAmount", 0)::text AS discount, so.discount_tax_split::text AS split, so."taxRateName" AS rate_name, so."fxRateToBase"::text AS fx, (so."pricesIncludeVat" AND COALESCE(so."taxRatePercent", 0) > 0 AND NOT EXISTS (SELECT 1 FROM shopping_order_links l WHERE l."orderId" = so.id AND l.connector = 'woocommerce')) AS incl FROM sales_orders so WHERE so."invoicedAt" >= ($1::date::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AND so."invoicedAt" < ($2::date::timestamp AT TIME ZONE 'Europe/London') AT TIME ZONE 'UTC' AND so.status::text <> 'CANCELLED' AND so.archived = false AND so.discount_tax_split IS NOT NULL ORDER BY so.id`, [window.from, window.toExclusive])
     const discountSplits = splitRows.map((row): VatDiscountSplitRow => {
       const period = text(row.period, 'SOURCE_UNREADABLE')
       if (!/^[0-9]{4}-(?:0[1-9]|1[0-2])$/.test(period)) throw new Unreadable('SOURCE_UNREADABLE')
       if (typeof row.split !== 'string') throw new Unreadable('SOURCE_UNREADABLE')
-      return { period, orderId: text(row.id), discount: decimal(row.discount), split: row.split, fxRateToBase: decimal(row.fx), amountsIncludeVat: bool(row.incl) }
+      return { period, orderId: text(row.id), discount: decimal(row.discount), split: row.split, fxRateToBase: decimal(row.fx), amountsIncludeVat: bool(row.incl), orderRateName: textOrNull(row.rate_name) }
     })
     unique(discountSplits, (row) => row.orderId)
     const tokens = await tx.query(`SELECT "tenantId" AS tenant FROM accounting_tokens WHERE connector = 'xero'`)

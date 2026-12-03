@@ -372,3 +372,92 @@ test('[db] the shop refund task keeps the gross figure after a remap: the posted
   const without = await raise(null, 'r2')
   assert.match(without, /could not work out the tax-inclusive figure/, 'without the posted codes the remapped code cannot be priced (the failure this fixes)')
 })
+
+// [mutation: the posted code of a split group's discount part ignored in favour of the rate's current code, for the rate group or for the no-rate group]
+test('[db] a split order with a no-rate group, remapped after posting: each group\'s discount share is credited on the code the INVOICE posted it with (not the remapped one), and the unposted twin reads the remapped codes', { skip }, async (t) => {
+  const { db, Prisma, createSalesOrderRefund } = await load()
+  const sfx = randomUUID().slice(0, 8)
+  const D = (v: string) => new Prisma.Decimal(v)
+  const orderIds: string[] = []
+  const rateIds: string[] = []
+  t.after(async () => {
+    for (const orderId of orderIds) {
+      await db.accountingSyncLog.deleteMany({ where: { referenceType: 'SalesOrder', referenceId: orderId } }).catch(() => {})
+      await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId } } }).catch(() => {})
+      await db.salesOrderRefund.deleteMany({ where: { orderId } }).catch(() => {})
+      await db.salesOrderLine.deleteMany({ where: { orderId } }).catch(() => {})
+      await db.salesOrder.delete({ where: { id: orderId } }).catch(() => {})
+    }
+    await db.taxRate.deleteMany({ where: { id: { in: rateIds } } }).catch(() => {})
+  })
+  const mkRate = async (key: string, rate: string, code: string) => {
+    const r = await db.taxRate.create({ data: { name: `PN-${key}-${sfx}`, rate, accountingTaxType: code, countryCode: 'ZZ' }, select: { id: true, name: true } })
+    rateIds.push(r.id)
+    return r
+  }
+  const def = await mkRate('DEF', '0.2', `DEFOLD-${sfx}`)
+  const mapped = await mkRate('MAP', '0.05', `MAPOLD-${sfx}`)
+  const entry = (taxRateId: string | null, rate: number, net: number, tax: number) => ({ taxRateId, accountingTaxType: taxRateId ? 'stale' : null, reverseCharge: false, rate, netForeign: net, taxForeign: tax, netBase: net, taxBase: tax })
+  const mkLine = (taxRateId: string | null, tax: string) => ({ description: 'l', qty: D('1'), unitPriceForeign: D('100'), unitPriceBase: D('100'), taxForeign: D(tax), taxBase: D(tax), totalForeign: D('100'), totalBase: D('100'), taxRateId })
+  const mkOrder = async (posted: boolean) => {
+    const o = await db.salesOrder.create({
+      data: {
+        orderNumber: `PN-${randomUUID().slice(0, 8)}`, status: 'SHIPPED', currency: 'GBP', fxRateToBase: D('1'), pricesIncludeVat: false, taxRateName: def.name, taxRatePercent: D('0.2'),
+        subtotalForeign: D('200'), subtotalBase: D('200'), discountAmount: D('20'), taxForeign: D('22.5'), taxBase: D('22.5'), totalForeign: D('260'), totalBase: D('260'), // paid headroom: the two refunds credit 94.5 + up to 110 gross, whatever the order's own total is
+        
+        discountTaxSplit: [entry(mapped.id, 0.05, 10, 0.5), entry(null, 0.2, 10, 2)] as object,
+        ...(posted ? { accountingInvoiceId: `inv-${randomUUID()}`, accountingInvoiceConnector: 'xero' } : {}),
+        lines: { create: [mkLine(mapped.id, '5'), mkLine(null, '20')] },
+      },
+      select: { id: true, accountingInvoiceId: true, lines: { select: { id: true, taxRateId: true } } },
+    })
+    orderIds.push(o.id)
+    if (posted) {
+      await db.accountingSyncLog.create({
+        data: {
+          connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: o.id, externalTransactionId: o.accountingInvoiceId, syncedAt: new Date(),
+          payload: {
+            lines: [
+              { description: 'l', quantity: 1, unitAmount: 100, taxType: `MAPOLD-${sfx}`, taxRateId: mapped.id, taxRateBasis: 'sales_line' },
+              { description: 'l', quantity: 1, unitAmount: 100, taxType: `DEFOLD-${sfx}` },
+            ],
+            discountAmount: 20, discountTaxType: `DEFOLD-${sfx}`, discountTaxRateId: def.id, discountTaxRateBasis: 'plain',
+            discountParts: [
+              { amount: 10, taxType: `MAPOLD-${sfx}`, taxRateId: mapped.id, taxRateBasis: 'sales_line' },
+              { amount: 10, taxType: `DEFOLD-${sfx}` },
+            ],
+          },
+        },
+      })
+    }
+    return o
+  }
+  const postedOrder = await mkOrder(true)
+  const unposted = await mkOrder(false)
+  // The in-place remap of both rates (updateTaxRate): neither old code is on any rate row afterwards.
+  await db.taxRate.update({ where: { id: def.id }, data: { accountingTaxType: `DEFNEW-${sfx}` } })
+  await db.taxRate.update({ where: { id: mapped.id }, data: { accountingTaxType: `MAPNEW-${sfx}` } })
+  const refundBoth = async (order: Awaited<ReturnType<typeof mkOrder>>) => {
+    for (const [n, taxRateId] of [['1', mapped.id], ['2', null]] as const) {
+      const r = await createSalesOrderRefund(db, {
+        orderId: order.id,
+        lines: [{ lineId: order.lines.find((l) => l.taxRateId === taxRateId)!.id, productId: null, description: 'l', qty: 1, totalForeign: 99, totalBase: 99, lineKind: 'sale' }],
+        // The no-rate goods line cannot raise a credit note on a mixed-rate order (no single VAT identity), so the refund of it is recorded without one: its discount share still carries the code it would post on.
+        creditNotePostingEnabled: taxRateId !== null, reason: `pn${n}`, creditNotePrefix: `CNPN${sfx}-`, enforcePerTargetBalances: true, deriveSaleLineNetsFromStoredBalance: true,
+      })
+      assert.equal(r.success, true, `${order.id === postedOrder.id ? 'posted' : 'unposted'} refund ${n}: ${r.success ? '' : r.error}`)
+    }
+    const rows = await db.salesOrderRefundLine.findMany({ where: { refund: { orderId: order.id } }, select: { lineKind: true, accountingTaxType: true, discountTaxRateId: true, salesOrderLineId: true } })
+    return {
+      discount: rows.filter((r) => r.lineKind === 'discount').map((r) => [r.discountTaxRateId === mapped.id ? 'mapped' : 'no-rate', r.accountingTaxType]).sort(),
+      sale: rows.filter((r) => r.lineKind === 'sale').map((r) => [r.salesOrderLineId === order.lines.find((l) => l.taxRateId === mapped.id)!.id ? 'mapped' : 'no-rate', r.accountingTaxType]).sort(),
+    }
+  }
+  const posted = await refundBoth(postedOrder)
+  assert.deepEqual(posted.discount, [['mapped', `MAPOLD-${sfx}`], ['no-rate', `DEFOLD-${sfx}`]], 'each group\'s discount share is credited on the code the invoice posted it on, never on the remapped code')
+  assert.equal(posted.sale.find((s) => s[0] === 'mapped')![1], `MAPOLD-${sfx}`, 'the rated goods line is credited on its posted code')
+  // The unposted twin has no record to read: the rates' codes as they are now.
+  const current = await refundBoth(unposted)
+  assert.deepEqual(current.discount, [['mapped', `MAPNEW-${sfx}`], ['no-rate', `DEFNEW-${sfx}`]], 'no posted invoice: the current codes')
+  assert.equal(current.sale.find((s) => s[0] === 'mapped')![1], `MAPNEW-${sfx}`)
+})
