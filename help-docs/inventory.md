@@ -181,7 +181,7 @@ Repair in every case is the same: re-import the affected products through the pr
 
 ## Creating a Product
 
-Click **New Product** to open the product form. (On an existing product the **Save Product** button sits in the page header, next to the product name, so it stays in view however far down the form you are.) The following fields are available:
+Click **New Product** to open the product form. (On an existing product, in edit mode, the **Save Product** button sits in the page header, next to the product name, so it stays in view however far down the form you are.) The following fields are available:
 
 | Field | Description |
 |---|---|
@@ -302,10 +302,11 @@ A product that appears in sales and purchase orders but is not tracked in stock.
 
 Click any product to open its detail page. From here you can:
 
-- **Edit details** -- Update any of the product fields, then click **Save Product** in the page header.
+- **Read the summary** -- The page opens as a read-only summary: key fields, stock levels and, for kits and BOMs, the component list. Nothing can be changed by accident.
+- **Edit details** -- Click **Edit** in the page header (or open the page with `?edit=1`), update the fields, then click **Save Product**. **Cancel** returns to the summary. **Save Product** does not save the Bill of Materials / Kit Components: they have their own **Save** button, and the page warns ("You have unsaved Bill of Materials changes") if you try to leave with unsaved component edits.
 - **HS Code Classification** -- Approve, edit or reject the proposed customs code in place (Simple, Variant, Kit and BOM products). See [HS Code Review](#hs-code-review).
 - **View stock levels** -- See on hand, allocated, available, and incoming quantities per warehouse.
-- **Adjust stock** -- Use the **Stock Adjustment** card to correct a quantity; see [Stock Control](stock-control.md).
+- **Adjust stock** -- Click **Adjust stock** under **Stock Levels** to open the stock adjustment form and correct a quantity; see [Stock Control](stock-control.md).
 - **Stock Flow** -- The Stock Flow button beside the product name lists every stock movement for the product (date, type, warehouse, reference, note) with links back to the order, transfer or build order, and can be filtered.
 - **View in Store** -- Opens the product on the connected online store, when one is connected.
 - **Replenishment** -- Shows the lead time used for reorder planning, and whether it is set by hand, derived automatically from purchase order history, or the 14-day default. Set it with **Lead time (days)** in the product form; leave blank to use the automatic value.
