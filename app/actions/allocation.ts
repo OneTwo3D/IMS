@@ -42,6 +42,7 @@ import {
   lockStockLevels,
   refileAccountedRecordsForScope,
   releaseOrderAllocationsForDeallocationInTx,
+  trimUnshippedAllocationsForRefundTx,
   resetAllocationAccountingIfStaged,
   validateAllocationIntegrity,
   type AllocationUnallocatedLine,
@@ -569,11 +570,9 @@ async function isQuarantineAllocationTarget(warehouseId: string): Promise<boolea
 }
 
 /**
- * The body of `updateAllocation`, run inside a transaction whose order lock the CALLER already holds. Shared with the completed-order release
- * action, which shrinks several rows in one transaction: one implementation of the release (reservation, accounting record trim, draft
- * reconciliation, integrity check), so a release there moves stock and the accounting reversal exactly as a manual edit does.
- *
- * `shrinkOnly` (the release action): the availability check is skipped for a same-warehouse reduction, which can never need stock.
+ * The body of `updateAllocation`, run inside a transaction whose order lock the CALLER already holds. The completed-order release
+ * action does NOT use it: it runs the shared shipment-safe trim (`trimUnshippedAllocationsForRefundTx`) so its reservation and accounting
+ * behaviour is the refund path's, not a second implementation.
  */
 async function applyAllocationUpdateInTx(
   tx: Prisma.TransactionClient,
@@ -582,9 +581,6 @@ async function applyAllocationUpdateInTx(
   newWarehouseId: string,
   newQty: number,
   userId: string,
-  shrinkOnly = false,
-  nextAllocations?: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>,
-  reconcileCause = 'a manual allocation edit',
 ): Promise<PendingShipmentReconciliation> {
   let pendingShipmentReconciliation = EMPTY_PENDING_SHIPMENT_RECONCILIATION
   // Switch return_condition_check_enabled, RE-CHECKED under the warehouse row lock (shared; the type change takes it exclusively), so a
@@ -627,9 +623,8 @@ async function applyAllocationUpdateInTx(
     throw new Error('This allocation changed while you were editing it. Reload and retry.')
   }
 
-  // The release action DECLARES the set it leaves behind: that is the journal-safe path, the only one open to an order whose shipments the
-  // daily accounting run has already journaled (every shipped order). A manual edit declares nothing and keeps the blanket refusal.
-  await resetAllocationAccountingIfStaged(tx, locked.orderId, nextAllocations ? { nextAllocations } : {})
+  // A manual edit declares nothing and keeps the blanket refusal.
+  await resetAllocationAccountingIfStaged(tx, locked.orderId)
 
   await lockStockLevels(tx, [locked.productId], Array.from(new Set([locked.warehouseId, newWarehouseId])))
 
@@ -656,7 +651,7 @@ async function applyAllocationUpdateInTx(
   const effectiveAvailable = (stockMap.get(newWarehouseId) ?? toDecimal(0))
     .add(locked.warehouseId === newWarehouseId ? toDecimal(locked.qty) : toDecimal(0))
 
-  if (!(shrinkOnly && newWarehouseId === locked.warehouseId && requestedQty.lte(toDecimal(locked.qty))) && requestedQty.gt(effectiveAvailable)) {
+  if (requestedQty.gt(effectiveAvailable)) {
     throw new Error(`Only ${roundQuantity(effectiveAvailable, 4).toString()} available in this warehouse`)
   }
 
@@ -777,8 +772,7 @@ async function applyAllocationUpdateInTx(
   // an allocation row claiming nothing, which every structural check then reads as a component
   // missing from the set — while the reservation moved by 0.00004.
   // The allocation set is about to change: the warehouse's part of the order must be re-derived.
-  // The release action runs only when no warehouse order can still pick goods, and what it frees was never part of what the warehouse was sent.
-  if (!shrinkOnly) await markWmsScopeDirtyInTx(tx, locked.orderId)
+  await markWmsScopeDirtyInTx(tx, locked.orderId)
   if (requestedQty.lte(0)) {
     await tx.orderAllocation.delete({ where: { id: allocationId } })
   } else {
@@ -858,7 +852,7 @@ async function applyAllocationUpdateInTx(
   // truth. Same shared rule as the allocator, the deallocation teardown and the rebalancer —
   // a draft the edit still backs is left completely alone (including its tracking number).
   pendingShipmentReconciliation = await reconcilePendingShipments(tx, locked.orderId, {
-    cause: reconcileCause,
+    cause: 'a manual allocation edit',
     userId: userId,
   })
 
@@ -1519,26 +1513,25 @@ export async function releaseCompletedOrderLeftovers(
         markWmsDirty: false,
       })
       let releasedQty = toDecimal(0)
-      // The complete set of rows this release leaves on the order. Declared to the accounting guard, which refuses any set that drops a row
-      // below what a journaled shipment posted against it (never the case here: each row keeps what is committed to shipments).
-      const keepByRow = new Map(plan.releases.map((row) => [row.allocationId, toDecimal(row.keepQty)]))
-      const currentRows = await tx.orderAllocation.findMany({ where: { orderId: parsed.data.orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } })
-      const nextAllocations = currentRows
-        .map((row) => ({ lineId: row.lineId, productId: row.productId, warehouseId: row.warehouseId, qty: canonicalAllocationQty(keepByRow.get(row.id) ?? toDecimal(row.qty)) }))
-        .filter((row) => row.qty.gt(0))
-      for (const release of plan.releases) {
-        await applyAllocationUpdateInTx(
-          tx,
-          { orderId: parsed.data.orderId, lineId: release.lineId, productId: release.productId, warehouseId: release.warehouseId, qty: release.allocatedQty },
-          release.allocationId,
-          release.warehouseId,
-          Number(release.keepQty),
-          session.user.id,
-          true,
-          nextAllocations,
-          'the release of leftover allocation on a completed order',
-        )
-        releasedQty = releasedQty.add(toDecimal(release.releaseQty))
+      if (plan.releases.length > 0) {
+        // The SHARED shipment-safe trim (the refund / close path), run with no demand: the same planner that produced the list the operator confirmed, the same
+        // row and reservation arithmetic, plus (reverseAccounting) the accounting-record carry-over and the Allocated Inventory reversal of the freed units.
+        // No scope-dirty mark: the warehouse order is proven finished, so what is freed was never part of what was sent.
+        const trim = await trimUnshippedAllocationsForRefundTx(tx, {
+          orderId: parsed.data.orderId,
+          noDemand: true,
+          userId: session.user.id,
+          cause: 'the release of leftover allocation on a completed order',
+          reverseAccounting: true,
+          markWmsDirty: false,
+          perRowFloor: true,
+        })
+        // Fail closed: the plan was recomputed under the same order lock, so any difference is a bug, not a race.
+        const planned = new Map(plan.releases.map((row) => [`${row.lineId}|${row.productId}|${row.warehouseId}`, toDecimal(row.releaseQty)]))
+        const executedMatches = trim.steps.length === planned.size
+          && trim.steps.every((step) => planned.get(`${step.lineId}|${step.productId}|${step.warehouseId}`)?.eq(toDecimal(step.qty)) === true)
+        if (!executedMatches) throw new Error(LEFTOVER_PLAN_CHANGED_REFUSAL)
+        releasedQty = trim.steps.reduce((sum, step) => sum.add(step.qty), toDecimal(0))
       }
       if (plan.releases.length > 0) {
         await tx.activityLog.create({

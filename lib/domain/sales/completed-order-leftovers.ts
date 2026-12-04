@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import type { TrimStep } from '@/lib/domain/sales/refund-unshipped-trim-plan'
 
 /**
  * What a COMPLETED sales order can still be holding after its last dispatch: allocation rows that
@@ -30,7 +31,7 @@ export function leftoverScopeKey(lineId: string, productId: string, warehouseId:
   return `${lineId}|${productId}|${warehouseId}`
 }
 
-function sumByScope(rows: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal | number | string }>): Map<string, Prisma.Decimal> {
+function sumByScope(rows: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal | number | string }>): Map<string, Prisma.Decimal> {
   const totals = new Map<string, Prisma.Decimal>()
   for (const row of rows) {
     const key = leftoverScopeKey(row.lineId, row.productId, row.warehouseId)
@@ -98,10 +99,15 @@ export type CompletedOrderLeftoverPlan = {
   blockedShipments: LeftoverBlockedShipment[]
 }
 
-/** Pure planner: what the release action would change, from the order's current rows. */
+/**
+ * Pure planner: what the release action would change, from the order's current rows. The allocation part is NOT worked out here: `trimSteps` are the
+ * steps of the shared shipment-safe trim (`planUnshippedTrimForOrder` with no demand), the very ones the release then executes, so the list the
+ * operator confirms and the write cannot disagree.
+ */
 export function planCompletedOrderLeftovers(input: {
   allocations: Array<LeftoverAllocationRow & { id: string }>
   shipments: Array<LeftoverShipment & { id: string }>
+  trimSteps: ReadonlyArray<TrimStep>
   warehouseRefusal: string | null
   warehouseAcknowledgeable?: boolean
 }): CompletedOrderLeftoverPlan {
@@ -119,21 +125,20 @@ export function planCompletedOrderLeftovers(input: {
     .filter((shipment) => shipment.status !== 'PENDING' && shipment.status !== 'SHIPPED')
     .map((shipment) => ({ id: shipment.id, status: shipment.status }))
 
-  // Committed = every non-PENDING shipment line (the floor `updateAllocation` itself enforces); it includes what shipped.
-  const committed = sumByScope(shipmentScopeLines(input.shipments, (shipment) => shipment.status !== 'PENDING'))
+  // What each row keeps is what the shared trim leaves it: its quantity less the step taken from it (never below what is committed to shipments).
+  const stepQty = sumByScope(input.trimSteps)
   const releases: LeftoverRelease[] = []
   for (const allocation of input.allocations) {
-    const keep = committed.get(leftoverScopeKey(allocation.lineId, allocation.productId, allocation.warehouseId)) ?? toDecimal(0)
-    const allocated = toDecimal(allocation.qty)
-    const release = allocated.sub(keep)
+    const release = stepQty.get(leftoverScopeKey(allocation.lineId, allocation.productId, allocation.warehouseId)) ?? toDecimal(0)
     if (release.lte(0)) continue
+    const allocated = toDecimal(allocation.qty)
     releases.push({
       allocationId: allocation.id,
       lineId: allocation.lineId,
       productId: allocation.productId,
       warehouseId: allocation.warehouseId,
       allocatedQty: allocated.toString(),
-      keepQty: keep.toString(),
+      keepQty: allocated.sub(release).toString(),
       releaseQty: release.toString(),
     })
   }

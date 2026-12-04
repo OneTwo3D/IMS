@@ -25,8 +25,8 @@ const RAW_WRITE = /\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b/i
 const EXEMPT: Record<string, string> = {
   'app/actions/reset.ts::clearTransactionScope': 'wipes every table in a factory reset (the push links go with it), so no warehouse order is left to go stale',
   'app/actions/allocation.ts::updateShipmentTracking': 'writes the tracking number and service of a SHIPPED shipment only; no quantity, warehouse or status moves',
-  'app/actions/allocation.ts::applyAllocationUpdateInTx': 'marks the scope dirty on every path except the completed-order release (shrinkOnly), which runs only when no warehouse order can still pick goods for the order and frees units that were never part of what the warehouse was sent',
   'lib/domain/sales/shipment-service.ts::deleteNonDispatchedShipmentsInTx': 'marks the scope dirty unless the caller opts out (markWmsDirty false): only the completed-order release does, after proving no warehouse order can still pick goods for the order',
+  'lib/domain/sales/allocation-service.ts::trimUnshippedAllocationsForRefundTx': 'marks the scope dirty unless the caller opts out (markWmsDirty false): only the completed-order release does, after proving no warehouse order can still pick goods for the order, so the units it frees were never part of what the warehouse was sent',
   'lib/connectors/xero/daily-sync.ts::runGroupB': 'stamps accounting journal references and cost amounts on shipments and shipment lines; no quantity, warehouse or status moves',
   'lib/connectors/xero/daily-sync.ts::runDailyBatchSync': 'stamps the accounting batch amount on allocation rows; no quantity or warehouse moves',
   'lib/cost-layers.ts::refreshShipmentCogsForCostLayerChange': 'rewrites the COGS amount of a shipment after a landed-cost revaluation; no quantity, warehouse or status moves',

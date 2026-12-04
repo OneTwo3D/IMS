@@ -2529,6 +2529,124 @@ test('completed-order release action: drift check also protects this order\'s ow
   }
 })
 
+/** What a release leaves behind, for comparing two runs of the same fixture. */
+async function releaseOutcome(rig: Rig, fx: Fixture) {
+  const credits = (await rig.db.accountingSyncLog.findMany({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: fx.orderId, status: { not: 'CANCELLED' } } }))
+    .map((row) => ((row.payload as { lines: Array<{ accountCode: string; credit?: number }> }).lines.find((line) => line.credit != null)?.credit ?? 0))
+  return {
+    allocations: (await rig.db.orderAllocation.findMany({ where: { orderId: fx.orderId }, orderBy: { id: 'asc' } })).map((row) => Number(row.qty)),
+    reservedQty: Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId, warehouseId: fx.mainId } })).reservedQty),
+    reversalAmount: Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount ?? 0),
+    reversalCredits: credits,
+    drafts: await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }),
+    shipped: await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'SHIPPED' } }),
+  }
+}
+
+test('completed-order release action = the shared refund trim (no demand) with accounting reversal: same fixture, same reservation, rows and reversal; the refund option stays out of the books', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { lockSalesOrder, trimUnshippedAllocationsForRefundTx } = await import('@/lib/domain/sales/allocation-service')
+    const trimDirect = (orderId: string, reverseAccounting: boolean) => rig.appDb.$transaction(async (tx) => {
+      await lockSalesOrder(tx as never, orderId)
+      return trimUnshippedAllocationsForRefundTx(tx as never, { orderId, noDemand: true, userId: null, reverseAccounting, markWmsDirty: false, perRowFloor: true })
+    }, { timeout: 30_000 })
+
+    // Run 1: the operator action on the stale-completed fixture.
+    const first = await staleCompleted(rig, fixtures)
+    let viaAction: Awaited<ReturnType<typeof releaseOutcome>> | null = null
+    await asManager(rig, async (actions) => {
+      const released = await releaseWithFreshPlan(actions, first.orderId, 'equivalence: through the action')
+      assert.equal(released.success, true, JSON.stringify(released))
+      viaAction = await releaseOutcome(rig, first)
+    })
+    assert.deepEqual(viaAction, { allocations: [2], reservedQty: 0, reversalAmount: 20, reversalCredits: [20], drafts: 0, shipped: 1 })
+    await clean(rig, fixtures)
+    fixtures.length = 0
+
+    // Run 2: the identical fixture, the shared trim called directly with the options the action uses.
+    const second = await staleCompleted(rig, fixtures)
+    await trimDirect(second.orderId, true)
+    assert.deepEqual(await releaseOutcome(rig, second), viaAction, 'the action and the shared trim leave the order, the reservation and the reversal identical')
+    await clean(rig, fixtures)
+    fixtures.length = 0
+
+    // Run 3: the refund's use of the same trim (no accounting option): the SAME rows and reservation, and the books untouched (the refund's own reversal owns them).
+    const third = await staleCompleted(rig, fixtures)
+    await trimDirect(third.orderId, false)
+    const refundShaped = await releaseOutcome(rig, third)
+    assert.deepEqual({ ...refundShaped, reversalAmount: 0, reversalCredits: [] }, { ...(viaAction as object), reversalAmount: 0, reversalCredits: [] })
+    assert.equal(refundShaped.reversalAmount, 0)
+    assert.deepEqual(refundShaped.reversalCredits, [])
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action releases every row the old per-row action did: a sibling row of a component the line does not name, is not skipped', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    // Stale-pin shape: a sibling row for a product the (simple) line's recipe does not name, in another warehouse, still holding 1 reserved unit.
+    // The per-warehouse over-shipment that pooling mishandles cannot be written through the integrity check, so it is pinned in the planner unit test.
+    const sibling = await rig.db.product.create({ data: { sku: `IBX-${suffixOf()}`, name: 'stale pin', type: 'SIMPLE' }, select: { id: true } })
+    const other = await rig.db.warehouse.create({ data: { code: `IW${suffixOf().slice(0, 8)}`, name: 'ib other' }, select: { id: true } })
+    await rig.db.orderAllocation.create({ data: { orderId: fx.orderId, lineId: fx.lineId, productId: sibling.id, warehouseId: other.id, qty: 1 } })
+    await rig.db.stockLevel.create({ data: { productId: sibling.id, warehouseId: other.id, quantity: 1, reservedQty: 1 } })
+    await asManager(rig, async (actions) => {
+      const preview = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(preview.success && preview.view)
+      // The OLD per-row plan (allocated less committed per row): the main row (2) and the sibling row (1), the over-shipped row nothing. Hard-coded from that arithmetic, not from the shared planner.
+      assert.deepEqual(preview.view.plan.releases.map((r) => [r.warehouseId, r.productId, r.releaseQty]), [[fx.mainId, fx.productId, '2'], [other.id, sibling.id, '1']])
+      const released = await releaseWithFreshPlan(actions, fx.orderId, 'old per-row result on a stale-pin and multi-warehouse order')
+      assert.equal(released.success, true, JSON.stringify(released))
+      assert.equal(released.releasedQty, '3')
+      const again = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(again.success && again.view === null, 'nothing is left to release, so the nightly wait rule has nothing to wait on')
+    })
+    const rows = await rig.db.orderAllocation.findMany({ where: { orderId: fx.orderId }, select: { productId: true, warehouseId: true, qty: true } })
+    const qtyAt = (productId: string, warehouseId: string) => Number(rows.find((r) => r.productId === productId && r.warehouseId === warehouseId)?.qty)
+    assert.equal(qtyAt(fx.productId, fx.mainId), 2)
+    assert.equal(rows.some((r) => r.productId === sibling.id), false, 'the stale-pin sibling row was released, not skipped')
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId, warehouseId: fx.mainId } })).reservedQty), 0)
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount ?? 0), 20, 'reversal = 2 released units x 10, as the old action posted')
+    // Equivalence with the refund trim stays pinned where the two planners agree (the single-row fixture above).
+    await rig.db.orderAllocation.deleteMany({ where: { orderId: fx.orderId, warehouseId: other.id } })
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action: a link with NO record of the lines sent is refused with a plain message that names what to check; the acknowledgement does not override it', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', state: 'SYNCED' as never, externalOrderId: 'WX-OLD', pushedAt: new Date(), attempts: 1 } })
+    await asManager(rig, async (actions) => {
+      for (const acknowledge of [false, true]) {
+        const refused = await releaseWithFreshPlan(actions, fx.orderId, 'link made before the sent record existed', acknowledge)
+        assert.equal(refused.success, false)
+        assert.match(refused.error ?? '', /no record of which lines were sent/)
+        assert.match(refused.error ?? '', /Check in the warehouse system/)
+        assert.match(refused.error ?? '', /ask an engineer/)
+        assert.doesNotMatch(refused.error ?? '', /o3d-/)
+      }
+      const preview = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(preview.success && preview.view && preview.view.plan.warehouseRefusal && !preview.view.plan.warehouseAcknowledgeable)
+    })
+    assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'nothing changed')
+    assert.equal(Number((await rig.db.orderAllocation.findFirstOrThrow({ where: { orderId: fx.orderId } })).qty), 4)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 test('completed-order trim retry LOW-1: allocated vs shipped is keyed by (line, product, warehouse): a sibling component shipped over its allocation does not hide a scope still holding units', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []

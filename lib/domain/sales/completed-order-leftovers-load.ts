@@ -1,10 +1,16 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { findOrderWarehouseShadowRecords, warehouseCreateObligationUnrecorded } from '@/lib/connectors/wms/producer-seam'
-import { wmsSentScopeDespatched } from '@/lib/domain/sales/allocation-service'
+import { planUnshippedTrimForOrder, wmsSentScopeDespatched } from '@/lib/domain/sales/allocation-service'
 import { assessWarehouseOrderFinished } from '@/lib/domain/sales/no-refund-close'
 import { planCompletedOrderLeftovers, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 
 const THEN_DO = 'try again here'
+
+/** Exported for the tests and the help text: the one message for a warehouse link that carries no record of the lines it was sent. */
+export const NO_SENT_RECORD_REFUSAL = 'The warehouse could still pick goods for this order, so nothing was changed. IMS has no record of which lines were sent to the warehouse for this order '
+  + '(its warehouse link was created before IMS kept that record, or the record was cleared), so it cannot show that everything sent was despatched, and there is no override for this here. '
+  + 'Check in the warehouse system: if its order for this one is cancelled, cancel the warehouse push on this order (so the link shows Cancelled) and try again here; if it is fully despatched, '
+  + 'ask an engineer to record the lines that were sent on the link (or re-push the order), then try again. Do not discard the draft or release the allocation by hand while the warehouse may still pick.'
 
 export type WarehouseMayStillPick = { refusal: string; acknowledgeable: boolean }
 
@@ -47,6 +53,10 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
   }
   const sentScopeDespatched = await wmsSentScopeDespatched(client, link, orderId)
   const mixed = link.scopeMode === 'MIXED'
+  // A whole-order link bound to a warehouse order with NO record of what was sent (made before IMS recorded it, adopted by hand, or its record cleared): nothing can show
+  // that everything sent was despatched, so it can never pass the finished test and has no acknowledgement. Say so plainly instead of the generic refusal.
+  const recordedLines = link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>).length : 0
+  if (!mixed && (link.state === 'SYNCED' || link.state === 'MERGED') && link.externalOrderId && recordedLines === 0) return { acknowledgeable: false, refusal: NO_SENT_RECORD_REFUSAL }
   const amendPending = (link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now)
     || link.lineSnapshotUnsafeAt !== null
     || link.scopeFrozenAt !== null
@@ -72,8 +82,10 @@ export async function loadCompletedOrderLeftoverPlan(client: Prisma.TransactionC
       select: { id: true, status: true, warehouseId: true, trackingNumber: true, shippingService: true, lines: { select: { lineId: true, productId: true, qty: true } } },
     }),
   ])
+  const { steps: trimSteps } = await planUnshippedTrimForOrder(client, orderId, true, true)
   const plan = planCompletedOrderLeftovers({
     allocations,
+    trimSteps,
     shipments: shipments.map((shipment) => ({ ...shipment, status: String(shipment.status) })),
     warehouseRefusal: null,
   })

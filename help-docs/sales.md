@@ -294,7 +294,7 @@ what will change (the draft shipments to delete, and per line, product and wareh
 release), asks for a **reason** (required, kept in the activity log) and a confirmation. It then, in
 one step: deletes the order's draft shipments, and releases each allocation row down to **everything
 committed to shipments from it, shipped or in picking or packing**, back to stock, through the same
-release as a normal deallocation. The release itself may queue the **DR Inventory / CR Allocated
+release a refund of unshipped units uses (one shared routine, so the stock and the Allocated Inventory reversal move exactly as they do there). The release itself may queue the **DR Inventory / CR Allocated
 Inventory** reversal for the released units (the nightly run then finds nothing left to wait on and does
 not reverse them a second time); do not post it by hand.
 
@@ -312,6 +312,14 @@ may have created a warehouse order IMS cannot see. Check the warehouse system, t
 warehouse system: the warehouse order for this order is fully despatched or cancelled"**, and the action
 goes ahead, with that confirmation written to the activity log beside the reason. The confirmation never
 overrides a refusal that rests on an IMS push state.
+
+One refusal has no confirmation at all: an order whose warehouse link is **synced but carries no record of
+which lines were sent** (the link was made before IMS kept that record, was adopted by hand, or its record was
+cleared). IMS cannot show that everything sent was despatched, so it says it has "no record of which lines were
+sent". Check in the warehouse system. If its order for this one is cancelled, have the warehouse push for the
+order cancelled in IMS so the link shows Cancelled, then try again. If it is fully despatched, ask an engineer to
+record the lines that were sent on the link (or re-push the order), then try again. Do not clear the draft or
+the allocation by hand while the warehouse may still pick.
 
 It also refuses, naming the product and warehouse, when the stock level's reservation would no longer
 cover what other orders, production and this order's own picked or packed units hold there, because
