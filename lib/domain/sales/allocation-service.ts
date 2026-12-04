@@ -480,7 +480,7 @@ export async function lockStockLevels(
       FROM "stock_levels"
       WHERE "productId" IN (${Prisma.join(productIds)})
         AND "warehouseId" IN (${Prisma.join(warehouseIds)})
-      ORDER BY id
+      ORDER BY "productId", "warehouseId"
       FOR UPDATE
     `,
   )
@@ -789,7 +789,7 @@ export async function lockAccountedRecordsForScope(
       SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId} AND "lineId" = ${lineId} AND "productId" = ${productId}
-      ORDER BY id
+      ORDER BY "productId", "warehouseId"
       FOR UPDATE
     `,
   )
@@ -808,7 +808,7 @@ export async function lockAccountedRecordsForOrder(
       SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId}
-      ORDER BY id
+      ORDER BY "productId", "warehouseId"
       FOR UPDATE
     `,
   )

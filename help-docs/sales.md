@@ -321,9 +321,7 @@ allocation behind it stays, so the nightly run keeps waiting on such an order un
 The confirmation is tied to the list you were shown. If the order changes while the dialog is open (for
 example a shipment in picking or packing is reopened for repack, or an allocation is edited), confirming
 refuses with "The order changed since you opened this dialog", changes nothing, and the dialog reloads the
-current list so you can review it and confirm again. Activity-log entries for draft shipments retired by
-this release say the cause was the release of leftover allocation on a completed order, not a manual
-allocation edit.
+current list so you can review it and confirm again.
 Safe to repeat: with nothing left it does nothing.
 
 #### Reopening a picked or packed shipment

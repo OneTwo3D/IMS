@@ -479,7 +479,7 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
       // Lock stock levels for all affected products in the source warehouse
       const productIds = transfer.lines.map((l) => l.productId)
       if (productIds.length > 0) {
-        await tx.$queryRaw`SELECT "productId", "warehouseId" FROM stock_levels WHERE "productId" = ANY(${productIds}::text[]) AND "warehouseId" = ${transfer.fromWarehouseId} FOR UPDATE`
+        await tx.$queryRaw`SELECT "productId", "warehouseId" FROM stock_levels WHERE "productId" = ANY(${productIds}::text[]) AND "warehouseId" = ${transfer.fromWarehouseId} ORDER BY "productId", "warehouseId" FOR UPDATE`
       }
 
       // Validate available stock for each line before making any changes
@@ -829,6 +829,7 @@ export async function receiveTransfer(id: string): Promise<TransferResult> {
           FROM stock_levels
           WHERE "productId" = ANY(${productIds}::text[])
             AND "warehouseId" = ${transfer.toWarehouseId}
+          ORDER BY "productId", "warehouseId"
           FOR UPDATE
         `
       }
@@ -1029,6 +1030,7 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
         FROM stock_levels
         WHERE "productId" = ANY(${planProductIds}::text[])
           AND "warehouseId" = ${transfer.toWarehouseId}
+        ORDER BY "productId", "warehouseId"
         FOR UPDATE
       `
 
@@ -1279,6 +1281,7 @@ export async function cancelDispatchedTransfer(id: string): Promise<TransferResu
           FROM stock_levels
           WHERE "productId" = ANY(${productIds}::text[])
             AND "warehouseId" = ${transfer.fromWarehouseId}
+          ORDER BY "productId", "warehouseId"
           FOR UPDATE
         `
       }

@@ -2191,7 +2191,11 @@ test('completed-order release action: the confirm is bound to the previewed plan
       assert.equal(Number((await rig.db.orderAllocation.findFirstOrThrow({ where: { orderId: fx.orderId } })).qty), 4, 'nothing was released')
       assert.equal(await rig.db.activityLog.count({ where: { entityId: fx.orderId, action: 'completed_order_allocation_released' } }), 0)
       // A missing fingerprint is refused the same way.
-      assert.equal((await actions.releaseCompletedOrderLeftovers(fx.orderId, 'no fingerprint sent')).success, false)
+      const noFingerprint = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'no fingerprint sent')
+      assert.equal(noFingerprint.success, false)
+      assert.match(noFingerprint.error ?? '', /order changed since you opened this dialog/)
+      assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 2, 'nothing was deleted')
+      assert.equal(Number((await rig.db.orderAllocation.findFirstOrThrow({ where: { orderId: fx.orderId } })).qty), 4, 'nothing was released')
 
       // Reviewed again: the new plan goes through.
       const fresh = await actions.getCompletedOrderLeftovers(fx.orderId)
