@@ -331,16 +331,26 @@ test('o3d-2k5r r25 / o3d-a5zz: every SESSION advisory lock is taken on a connect
   // to build its own lock connection.
   assert.deepEqual(factories, ['lib/db/database-url-schema.mjs'], `exactly one file defines the session-lock config factory; found ${factories.join(', ') || 'none'}`)
 
-  // PRECONDITION, so this cannot pass by finding nothing: the four known holders are all present,
-  // and the detector really did classify them.
-  for (const holder of [
-    'lib/db/pinned-advisory-lock.ts',
-    'lib/connectors/xero/payment-write-lock.ts',
-    'lib/domain/wms/dispatch-sweep-lock.ts',
-    'app/api/backup/restore/route.ts',
-  ]) {
-    assert.ok(holders.includes(holder), `PRECONDITION: ${holder} takes a session advisory lock and the scan must see it; it saw ${holders.join(', ')}`)
-  }
+  // SET EQUALITY, NOT INCLUSION. The holders are declared here, and the scan must find exactly these:
+  // a new file that takes a session advisory lock fails this until it is added below (and to the
+  // table in docs/installation.md), and a declared holder that stops taking one fails it too. This
+  // also covers the precondition that the scan cannot pass by finding nothing. This list is the
+  // CONNECTION-HOLDER set; it is not a count of exclusion domains (the money post and the daily
+  // accounting batches share one holder and use different keys).
+  assert.deepEqual(
+    [...holders].sort(),
+    [
+      'app/api/backup/restore/route.ts',
+      'lib/connectors/woocommerce/sync/erasure-sweep-lease.ts',
+      'lib/connectors/woocommerce/sync/first-import-lock.ts',
+      'lib/connectors/xero/payment-write-lock.ts',
+      'lib/db/database-url-schema.mjs',
+      'lib/db/first-load-archive-target.ts',
+      'lib/db/pinned-advisory-lock.ts',
+      'lib/domain/wms/dispatch-sweep-lock.ts',
+    ],
+    'the set of files taking a SESSION advisory lock changed: declare the new holder here and in the lock table in docs/installation.md',
+  )
 
   assert.deepEqual(
     offenders,
