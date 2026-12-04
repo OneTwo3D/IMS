@@ -289,6 +289,22 @@ export const OPERATOR_RELEASE_SETTLEMENT_BASIS = 'OPERATOR_RELEASE'
 export const VERIFIED_REVERSAL_SETTLEMENT_BASIS = 'VERIFIED_REVERSAL'
 
 /**
+ * THE BASIS OF A CANCELLED ROW IMS ITSELF CHECKED AGAINST THE LEDGER AND WAS TOLD THERE IS NO SUCH DOCUMENT.
+ *
+ * Written by exactly one writer (`verifyAbsentInAccountingSystem`, lib/domain/accounting/verify-absent.ts), over a CANCELLED row that names
+ * no document and whose standing was ASSERTED_NOT_POSTED (an operator said "not posted") or UNKNOWN (retired with no pre-call proof), in the
+ * SAME compare-and-swap as the stamp. The ledger was asked read-only, by the number the row's own stored request carries, and answered
+ * DEFINITIVELY that no document holds it.
+ *
+ * It is a ledger answer, not an operator claim (OPERATOR_ASSERTION) and it is not a statement about what IMS did (HELD_SHADOW): it is the one
+ * thing that turns an unproven cancelled row into PROVEN_NOT_POSTED after the fact. It is "as of the lookup instant", recorded in the audit
+ * row; a request that was already on the wire and lands later is the residual window, stated in verify-absent.ts.
+ *
+ * Valid only on CANCELLED with no document id (ledger-standing.ts row 5b). On any other shape it reads UNKNOWN.
+ */
+export const VERIFIED_ABSENT_SETTLEMENT_BASIS = 'VERIFIED_ABSENT'
+
+/**
  * THE BASIS OF A ROW THAT IS A SHADOW (lib/security/producer-disposition.ts): IMS WOULD HAVE QUEUED THIS POSTING AND DID NOT.
  *
  * Written, at CREATE, together with status CANCELLED, no document id and `abandonedBeforeRemoteCall` true, by the one
@@ -308,6 +324,7 @@ export type SettlementBasis =
   | 'OPERATOR_ASSERTION'
   | 'OPERATOR_RELEASE'
   | 'VERIFIED_REVERSAL'
+  | 'VERIFIED_ABSENT'
   | 'HELD_SHADOW'
   /** A non-null value this build does not recognise. FAILS CLOSED: never read as a confirmation. */
   | 'UNKNOWN'
@@ -328,6 +345,7 @@ export function settlementBasisOf(settlementBasis: string | null | undefined): S
   if (settlementBasis === OPERATOR_ASSERTION_SETTLEMENT_BASIS) return 'OPERATOR_ASSERTION'
   if (settlementBasis === OPERATOR_RELEASE_SETTLEMENT_BASIS) return 'OPERATOR_RELEASE'
   if (settlementBasis === VERIFIED_REVERSAL_SETTLEMENT_BASIS) return 'VERIFIED_REVERSAL'
+  if (settlementBasis === VERIFIED_ABSENT_SETTLEMENT_BASIS) return 'VERIFIED_ABSENT'
   if (settlementBasis === HELD_SHADOW_SETTLEMENT_BASIS) return 'HELD_SHADOW'
   return 'UNKNOWN'
 }
@@ -344,6 +362,11 @@ export function isOperatorReleasedSettlement(settlementBasis: string | null | un
 /** Whether IMS verified this row's cancellation against the ledger (see VERIFIED_REVERSAL_SETTLEMENT_BASIS). */
 export function isVerifiedReversalSettlement(settlementBasis: string | null | undefined): boolean {
   return settlementBasisOf(settlementBasis) === 'VERIFIED_REVERSAL'
+}
+
+/** Whether IMS verified this row's document ABSENT from the ledger (see VERIFIED_ABSENT_SETTLEMENT_BASIS). */
+export function isVerifiedAbsentSettlement(settlementBasis: string | null | undefined): boolean {
+  return settlementBasisOf(settlementBasis) === 'VERIFIED_ABSENT'
 }
 
 /** Whether this row is a shadow IMS recorded instead of queuing the posting (see HELD_SHADOW_SETTLEMENT_BASIS). */

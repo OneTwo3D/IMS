@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/verify-absent.ts::assessVerifyAbsentRow::cmp-cancelled#1", class: "GUARD",
+    reason: "Verify absent in the accounting system: the eligibility gate. Only a CANCELLED row can be lifted to VERIFIED_ABSENT (the basis is valid on CANCELLED with no id only, ledger-standing.ts row 5b); a FAILED or in-flight row keeps its own remedies and is refused by name. The row's STANDING is not re-derived here: it is asked of ledgerStanding two statements later, and only ASSERTED_NOT_POSTED / UNKNOWN pass. The compare-and-swap that writes the stamp fences on the same status." },
   { key: "app/actions/sync-exceptions.ts::pruneResolvedDuplicateHolds::cmp-synced#1", class: "DISPLAY",
     reason: "#1127 R2 MED-5: clears a credit-note DUPLICATE HOLD (an inbox listing) once the held sync row is decided by anyone - settled (SYNCED, asserted or confirmed) or cancelled; it only shrinks the list of credit notes shown for a person, and the duplicate check itself runs again on the row's next attempt." },
   { key: "app/actions/sync-exceptions.ts::pruneResolvedDuplicateHolds::cmp-cancelled#1", class: "DISPLAY",

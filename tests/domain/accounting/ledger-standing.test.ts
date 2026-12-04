@@ -44,6 +44,7 @@ type Case = { n: number; name: string; row: LedgerStandingRow; opts?: { couldHav
 
 const OA = 'OPERATOR_ASSERTION'
 const VR = 'VERIFIED_REVERSAL'
+const VA = 'VERIFIED_ABSENT'
 const REL = 'OPERATOR_RELEASE'
 const HS = 'HELD_SHADOW'
 
@@ -59,6 +60,13 @@ const TABLE: Case[] = [
   { n: 4, name: 'CANCELLED NOT_POSTED settlement: OPERATOR_ASSERTION, no id', row: row({ status: 'CANCELLED', settlementBasis: OA }), expect: 'ASSERTED_NOT_POSTED' },
   { n: 5, name: 'CANCELLED + VERIFIED_REVERSAL, id kept', row: row({ status: 'CANCELLED', externalTransactionId: 'PAY-1', settlementBasis: VR }), expect: 'PROVEN_NOT_POSTED' },
   { n: 5, name: 'CANCELLED + VERIFIED_REVERSAL, no id', row: row({ status: 'CANCELLED', settlementBasis: VR }), expect: 'PROVEN_NOT_POSTED' },
+  // Row 5b: IMS asked the ledger and it said no such document exists. PROVEN only on CANCELLED with no id.
+  { n: 5, name: '5b: CANCELLED + VERIFIED_ABSENT, no id', row: row({ status: 'CANCELLED', settlementBasis: VA }), expect: 'PROVEN_NOT_POSTED' },
+  { n: 5, name: '5b: CANCELLED + VERIFIED_ABSENT, no id, even with the flag null/false (the basis alone decides)', row: row({ status: 'CANCELLED', settlementBasis: VA, abandonedBeforeRemoteCall: false }), expect: 'PROVEN_NOT_POSTED' },
+  { n: 5, name: '5b: CANCELLED + VERIFIED_ABSENT WITH an id is not a row this build writes', row: row({ status: 'CANCELLED', externalTransactionId: 'DOC-1', settlementBasis: VA }), expect: 'UNKNOWN' },
+  { n: 5, name: '5b: FAILED + VERIFIED_ABSENT is not a row this build writes', row: row({ status: 'FAILED', settlementBasis: VA }), expect: 'UNKNOWN' },
+  { n: 5, name: '5b: SYNCED + VERIFIED_ABSENT is not a row this build writes', row: row({ status: 'SYNCED', settlementBasis: VA }), expect: 'UNKNOWN' },
+  { n: 5, name: '5b: PENDING + VERIFIED_ABSENT is not a row this build writes', row: row({ status: 'PENDING', settlementBasis: VA }), expect: 'UNKNOWN' },
   // Row 5a: a shadow IMS recorded instead of queuing. SHADOW_NOT_SENT_BY_IMS only when it is exactly the shape the one writer makes.
   { n: 5, name: '5a: CANCELLED + HELD_SHADOW, no id (a shadow, with the sweep flag the writer sets)', row: row({ status: 'CANCELLED', settlementBasis: HS, abandonedBeforeRemoteCall: true }), expect: 'SHADOW_NOT_SENT_BY_IMS' },
   { n: 5, name: '5a: CANCELLED + HELD_SHADOW, no id and NO flag (the basis alone decides, not the flag)', row: row({ status: 'CANCELLED', settlementBasis: HS, abandonedBeforeRemoteCall: null }), expect: 'SHADOW_NOT_SENT_BY_IMS' },
@@ -122,7 +130,7 @@ const STATUSES = ['PENDING', 'PROCESSING', 'SYNCED', 'FAILED', 'CANCELLED']
 // '' is the empty-string id (counts as absent in both languages). A whitespace-only id is the
 // documented limit and is deliberately not in the population.
 const IDS: Array<string | null> = [null, '', 'DOC-1']
-const BASES: Array<string | null> = [null, OA, REL, VR, HS, 'SOMETHING_NEWER']
+const BASES: Array<string | null> = [null, OA, REL, VR, VA, HS, 'SOMETHING_NEWER']
 const FLAGS: Array<boolean | null> = [null, false, true]
 
 function population(): LedgerStandingRow[] {
@@ -147,7 +155,7 @@ test('o3d-f709: MAY_HAVE_REACHED_LEDGER_WHERE agrees with mayHaveReachedLedger o
     if (ts) admitted += 1; else refused += 1
   }
   console.log(`# cross product: ${pop.length} rows; may-have-reached admits ${admitted}, refuses ${refused}`)
-  assert.equal(pop.length, 5 * 3 * 6 * 3)
+  assert.equal(pop.length, 5 * 3 * 7 * 3)
   assert.ok(admitted > 0 && refused > 0, 'the population is split both ways, so the agreement is not vacuous')
 })
 
@@ -228,6 +236,8 @@ test('o3d-f709: the fragments are consistent with the table on the rows that mat
   const cases: Array<[string, LedgerStandingRow, boolean]> = [
     ['asserted NOT_POSTED is in MAY_HAVE', row({ settlementBasis: OA }), true],
     ['verified reversal with a kept id is NOT in MAY_HAVE', row({ externalTransactionId: 'P', settlementBasis: VR }), false],
+    ['verified ABSENT (no id) is NOT in MAY_HAVE', row({ settlementBasis: VA }), false],
+    ['verified ABSENT but naming a document IS in MAY_HAVE', row({ externalTransactionId: 'D', settlementBasis: VA }), true],
     ['swept pre-call is NOT in MAY_HAVE', row({ abandonedBeforeRemoteCall: true }), false],
     ['swept but naming a document IS in MAY_HAVE', row({ abandonedBeforeRemoteCall: true, externalTransactionId: 'D' }), true],
     ['an unrecognised basis is in MAY_HAVE', row({ settlementBasis: 'X' }), true],
@@ -257,6 +267,7 @@ test('o3d-f709 C1: workSlotStanding - OCCUPIED, BLOCKED (never FREE) for an asse
   assert.deepEqual(workSlotStanding(row({ abandonedBeforeRemoteCall: true })), { slot: 'FREE', asserted: false })
   assert.deepEqual(workSlotStanding(row({ status: 'FAILED' })), { slot: 'FREE', asserted: false })
   assert.deepEqual(workSlotStanding(row({ externalTransactionId: 'T', settlementBasis: VR })), { slot: 'FREE', asserted: false })
+  assert.deepEqual(workSlotStanding(row({ settlementBasis: VA })), { slot: 'FREE', asserted: false })
 })
 
 test('o3d-f709: the select constant names exactly the columns the row type requires', () => {

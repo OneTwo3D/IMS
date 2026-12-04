@@ -7,6 +7,7 @@ import {
   HELD_SHADOW_SETTLEMENT_BASIS,
   OPERATOR_ASSERTION_SETTLEMENT_BASIS,
   OPERATOR_RELEASE_SETTLEMENT_BASIS,
+  VERIFIED_ABSENT_SETTLEMENT_BASIS,
   VERIFIED_REVERSAL_SETTLEMENT_BASIS,
 } from '@/lib/domain/accounting/sync-row-settlement'
 
@@ -58,6 +59,10 @@ import {
 //       CANCELLED cancelled-sale settlement)                                     -> ASSERTED_POSTED
 //    4  CANCELLED + OPERATOR_ASSERTION + no id (the NOT_POSTED settlement)       -> ASSERTED_NOT_POSTED
 //    5  CANCELLED + VERIFIED_REVERSAL (id or not)                                -> PROVEN_NOT_POSTED
+//    5b CANCELLED + VERIFIED_ABSENT + no id                                      -> PROVEN_NOT_POSTED
+//       (IMS asked the ledger read-only, by the number the row's own stored request carries, and was told definitively that no
+//       document holds it: lib/domain/accounting/verify-absent.ts. On any other shape - a document id, a status other than
+//       CANCELLED - it is not a row this build writes: UNKNOWN.)
 //    5a CANCELLED + HELD_SHADOW + no id                                          -> SHADOW_NOT_SENT_BY_IMS
 //       (a shadow: IMS would have queued this posting and the producer-side hold said SHADOW, so no outbox job
 //       existed, the row was never claimable and no request can have been made BY IMS. That is ALL it proves: the
@@ -170,6 +175,7 @@ export function ledgerStanding(row: LedgerStandingRow, options: LedgerStandingOp
     && basis !== OPERATOR_ASSERTION_SETTLEMENT_BASIS
     && basis !== OPERATOR_RELEASE_SETTLEMENT_BASIS
     && basis !== VERIFIED_REVERSAL_SETTLEMENT_BASIS
+    && basis !== VERIFIED_ABSENT_SETTLEMENT_BASIS
     && basis !== HELD_SHADOW_SETTLEMENT_BASIS
   ) return 'UNKNOWN'
   // 2: an assertion on unfinished work has no writer.
@@ -182,6 +188,8 @@ export function ledgerStanding(row: LedgerStandingRow, options: LedgerStandingOp
   }
   // 5: IMS asked the ledger and it said the payment is gone.
   if (status === 'CANCELLED' && basis === VERIFIED_REVERSAL_SETTLEMENT_BASIS) return 'PROVEN_NOT_POSTED'
+  // 5b: IMS asked the ledger and it said no such document exists. Only on CANCELLED with no id; anything else is not a row this build writes.
+  if (basis === VERIFIED_ABSENT_SETTLEMENT_BASIS) return status === 'CANCELLED' && !id ? 'PROVEN_NOT_POSTED' : 'UNKNOWN'
   // 5a: a shadow IMS recorded instead of queuing. Anything but CANCELLED with no id is not a row this build writes.
   if (basis === HELD_SHADOW_SETTLEMENT_BASIS) return status === 'CANCELLED' && !id ? 'SHADOW_NOT_SENT_BY_IMS' : 'UNKNOWN'
   // 6 / 7: the connector's own writeback (or an operator release of a connector-issued id).
@@ -378,6 +386,8 @@ export const PROVEN_LEDGER_FACT_WHERE: Prisma.AccountingSyncLogWhereInput = {
  *   (b) no document, a basis that is neither NULL nor VR      rows 4 / 1
  *   (c) no document, NULL basis, no recorded pre-call proof   row 9
  *
+ * Row 5b (VERIFIED_ABSENT, no id) is excluded from (b) the same way VERIFIED_REVERSAL is.
+ *
  * Exported for retention (`UNRESOLVED_ABANDONED_CLAIM_WHERE`), which asks exactly "which CANCELLED
  * rows must I not delete".
  */
@@ -397,6 +407,8 @@ export const UNPROVEN_CANCELLED_WHERE: Prisma.AccountingSyncLogWhereInput = {
         ID_ABSENT,
         { settlementBasis: { not: null } },
         { settlementBasis: { not: VERIFIED_REVERSAL_SETTLEMENT_BASIS } },
+        // Row 5b: a ledger-verified-absent CANCELLED row with no id is proven not posted. (With an id it is (a) above.)
+        { settlementBasis: { not: VERIFIED_ABSENT_SETTLEMENT_BASIS } },
       ],
     },
     // (c)

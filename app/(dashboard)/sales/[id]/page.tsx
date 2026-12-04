@@ -32,6 +32,9 @@ import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments 
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
 import { getSalesOrderPegs } from '@/app/actions/pegging'
 import { SoDetailClient } from './so-detail-client'
+import { VerifyAbsentCard } from './verify-absent-card'
+import { getVerifyAbsentCandidates } from '@/lib/domain/accounting/verify-absent-candidates'
+import { VERIFY_ABSENT_ROLES } from '@/lib/domain/accounting/verify-absent'
 
 export const metadata: Metadata = { title: 'Sales Order' }
 
@@ -96,6 +99,9 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   // o3d-ngmt.21: the Delete control for a synced invoice — shown only for a user who may process sales, with the switch on, and for a document that reached Xero.
   const invoiceDeleteState = (await documentDeleteUiStates('SALES_INVOICE', [so.id], hasPermission(session.user.role, 'sales.process')))[so.id]
 
+  // The unproven cancelled invoice rows a verification could lift: offered to an Admin or Manager only (the action enforces the same).
+  const verifyAbsentCandidates = (VERIFY_ABSENT_ROLES as readonly string[]).includes(session.user.role) ? await getVerifyAbsentCandidates(id) : []
+
   // EXCHANGES INSIDE A RETURN: the refund dialog's replacement section. Asked only of a person who may refund; the catalogue is loaded only when the section is actually offered (switched on, permitted, no gate blocks it).
   const exchangeOffer = hasPermission(session.user.role, 'sales.refund') ? await getReturnExchangeOffer(id) : null
   const exchangeCatalogue = exchangeOffer?.offered
@@ -142,6 +148,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         invoiceDeleteState={invoiceDeleteState}
         pegs={pegs}
       />
+      <VerifyAbsentCard candidates={verifyAbsentCandidates} />
       <CustomFieldsCard
         key={JSON.stringify(customFields.fields.map((f) => [f.id, f.value, f.label, f.options]))}
         data={customFields}
