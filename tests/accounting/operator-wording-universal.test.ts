@@ -530,6 +530,9 @@ test('[o3d-1e7sl Codex r16] the sink guard is wired at BOTH sinks every refusing
  */
 type SiteVerdict = 'DESCRIPTION' | 'CHECKS_FIRST' | 'NON_ACCOUNTING' | 'MEMO'
 const UNGUARDED_SITES: Array<{ file: string; prefix: string; verdict: SiteVerdict; why: string; count?: number }> = [
+  { file: 'app/(dashboard)/sync/retry-all-failed-dialog.tsx', prefix: '{} row(s) were not attempted — run Retry All again', verdict: 'DESCRIPTION', why: 'states that a row was not attempted and was never re-queued; the re-run is the same Retry All, which reads the ledger before any re-queue' },
+  { file: 'app/actions/xero-sync.ts', prefix: 'Wait a minute, then run Retry All again.', verdict: 'DESCRIPTION', why: 'states that a row was not attempted and was never re-queued; the re-run is the same Retry All, which reads the ledger before any re-queue' },
+  { file: 'lib/domain/accounting/followup-retry-guard.ts', prefix: '{} failed row{} not attempted — run Retry All again.', verdict: 'DESCRIPTION', why: 'states that a row was not attempted and was never re-queued; the re-run is the same Retry All, which reads the ledger before any re-queue' },
   { file: 'app/(dashboard)/settings/system/page.tsx', prefix: 'Restart the service after rotating the secret', verdict: 'NON_ACCOUNTING', why: 'scheduler secret rotation, no ledger involved' },
   { file: 'app/(dashboard)/stock-control/stock-counts/stock-counts-client.tsx', prefix: 'Post this stock count?', verdict: 'NON_ACCOUNTING', why: 'inventory stock-count confirmation dialog' },
   { file: 'app/actions/sync-exceptions.ts', prefix: 'Ran the post-maintenance warehouse re-check by hand', verdict: 'NON_ACCOUNTING', why: 'WMS ASN re-check log' },
