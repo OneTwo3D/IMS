@@ -172,3 +172,34 @@ export function buildPurchaseOrderListWhere(filter: PoListFilter): Prisma.Purcha
   }
   return and.length ? { AND: and } : {}
 }
+
+export const PO_SORT_FIELDS = ['reference', 'supplier', 'created', 'status', 'total'] as const
+export type PoSortField = (typeof PO_SORT_FIELDS)[number]
+export type SortDirection = 'asc' | 'desc'
+
+/** The sort the list opens with: newest first. */
+export const DEFAULT_PO_SORT: { sort: PoSortField; dir: SortDirection } = { sort: 'created', dir: 'desc' }
+
+/** Reads `sort` and `dir` from the address; anything unknown falls back to the default. */
+export function normalisePoSort(
+  sort: string | null | undefined,
+  dir: string | null | undefined,
+): { sort: PoSortField; dir: SortDirection } {
+  const field = (PO_SORT_FIELDS as readonly string[]).includes(sort ?? '') ? (sort as PoSortField) : DEFAULT_PO_SORT.sort
+  const fallbackDir = field === DEFAULT_PO_SORT.sort ? DEFAULT_PO_SORT.dir : 'asc'
+  return { sort: field, dir: dir === 'asc' || dir === 'desc' ? dir : fallbackDir }
+}
+
+/** Database ordering for the PO list. Always ends on `id`, so paging is stable across ties. */
+export function buildPurchaseOrderListOrderBy(
+  sort: PoSortField = DEFAULT_PO_SORT.sort,
+  dir: SortDirection = DEFAULT_PO_SORT.dir,
+): Prisma.PurchaseOrderOrderByWithRelationInput[] {
+  const primary: Prisma.PurchaseOrderOrderByWithRelationInput =
+    sort === 'reference' ? { reference: dir }
+    : sort === 'supplier' ? { supplier: { name: dir } }
+    : sort === 'status' ? { status: dir }
+    : sort === 'total' ? { totalBase: dir }
+    : { createdAt: dir }
+  return sort === 'created' ? [primary, { id: dir }] : [primary, { createdAt: 'desc' }, { id: 'desc' }]
+}

@@ -6,6 +6,7 @@ import { useRouter, usePathname, useSearchParams } from 'next/navigation'
 import type { PoListResult, PoRow, PoStatus } from '@/app/actions/purchase-orders'
 import { PaginationBar } from '@/components/ui/pagination-bar'
 import { ArchivedBadge, OrderListSummary } from '@/components/lists/order-list-summary'
+import { normalisePoSort, type PoSortField } from '@/lib/domain/lists/order-list-query'
 import { orderListHref, shouldResyncSearchInput, withSearchQuery, type OrderListUrlState } from '@/lib/domain/lists/order-list-url'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -13,7 +14,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuSeparator, DropdownMenuCheckboxItem } from '@/components/ui/dropdown-menu'
 import { MobileRecordCard, MobileRecordField, MobileRecordList, ResponsiveTableLayout } from '@/components/ui/mobile-records'
-import { ChevronRight, Search, Settings2, Filter } from 'lucide-react'
+import { ChevronRight, Search, Settings2, Filter, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { formatMoney } from '@/lib/utils'
@@ -91,6 +92,11 @@ const ALL_COLUMNS: ColDef[] = [
   { key: 'updated', label: 'Updated' },
 ]
 
+/** Columns the server can sort by (the sort runs in the database, across every order). */
+const SORT_FIELD_BY_COL: Partial<Record<ColKey, PoSortField>> = {
+  reference: 'reference', supplier: 'supplier', status: 'status', total: 'total', created: 'created',
+}
+
 const DEFAULT_VISIBLE: ColKey[] = ['reference', 'supplier', 'status', 'total', 'expected', 'created', 'lines']
 const FIXED_COLS: ColKey[] = ['reference']
 const LS_KEY = 'po-list-cols'
@@ -162,7 +168,11 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
     includeArchived: searchParams.get('archived') === '1',
     invoiced: searchParams.get('invoiced') === '1',
     returned: searchParams.get('returned') === '1',
+    // Only a sort the user chose goes back into the address; the default stays out of it.
+    sort: searchParams.get('sort') ?? undefined,
+    dir: searchParams.get('dir') ?? undefined,
   }
+  const activeSort = normalisePoSort(urlState.sort, urlState.dir)
   const statusFilters = new Set(urlState.statuses as PoStatus[])
   const invoicedFilter = urlState.invoiced
   const returnedFilter = urlState.returned
@@ -195,6 +205,11 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
     }, 400)
     return () => clearTimeout(t)
   }, [search, lastPushedQ, router, pathname])
+
+  function toggleSort(field: PoSortField) {
+    const dir = activeSort.sort === field ? (activeSort.dir === 'asc' ? 'desc' : 'asc') : (field === 'created' ? 'desc' : 'asc')
+    navigate({ sort: field, dir })
+  }
 
   function toggleStatus(s: PoStatus) {
     const next = new Set(statusFilters)
@@ -484,8 +499,23 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
               <TableHeader className="bg-muted/50">
                 <TableRow>
                   {visCols.map((c) => (
-                    <TableHead key={c.key} className={c.align === 'right' ? 'text-right' : undefined}>
-                      {c.label}
+                    <TableHead
+                      key={c.key}
+                      className={c.align === 'right' ? 'text-right' : undefined}
+                      aria-sort={SORT_FIELD_BY_COL[c.key] && activeSort.sort === SORT_FIELD_BY_COL[c.key] ? (activeSort.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                    >
+                      {SORT_FIELD_BY_COL[c.key] ? (
+                        <button
+                          type="button"
+                          className={`inline-flex items-center gap-1 hover:text-foreground ${c.align === 'right' ? 'flex-row-reverse' : ''}`}
+                          onClick={() => toggleSort(SORT_FIELD_BY_COL[c.key]!)}
+                        >
+                          {c.label}
+                          {activeSort.sort === SORT_FIELD_BY_COL[c.key]
+                            ? (activeSort.dir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)
+                            : <ArrowUpDown className="h-3 w-3 opacity-40" />}
+                        </button>
+                      ) : c.label}
                     </TableHead>
                   ))}
                   <TableHead className="w-8" />

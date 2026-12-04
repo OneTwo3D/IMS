@@ -219,7 +219,7 @@ import { fxRateChangedMessage } from '@/lib/currencies/form-fx-rate'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase } from '@/lib/currencies/stored-document-rate'
 import { Prisma } from '@/app/generated/prisma/client'
 import {
-  ORDER_LIST_PAGE_SIZE, isShortListQuery, PO_STATUSES, buildListPage, buildPurchaseOrderListWhere, normaliseListQuery,
+  ORDER_LIST_PAGE_SIZE, isShortListQuery, PO_STATUSES, buildListPage, buildPurchaseOrderListWhere, buildPurchaseOrderListOrderBy, normalisePoSort, normaliseListQuery,
   normalisePage, normaliseStatuses, poListHidesArchived, type ListPage, type PoListFilter,
 } from '@/lib/domain/lists/order-list-query'
 import { addMoney, multiplyMoney, roundMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -764,6 +764,9 @@ export type PoListParams = {
   /** Comma-separated string (from the URL) or a list. Unknown values are ignored. */
   status?: string | string[]
   page?: number | string
+  /** Sort column and direction from the address. Unknown values fall back to newest first. */
+  sort?: string
+  dir?: string
   invoiced?: boolean
   returned?: boolean
   /** Include archived orders in the default view. Search always includes them. */
@@ -806,6 +809,7 @@ export async function getPurchaseOrders(params: PoListParams = {}): Promise<PoLi
     returned: params.returned === true,
     includeArchived: params.includeArchived === true,
   }
+  const order = normalisePoSort(params.sort, params.dir)
   const where = buildPurchaseOrderListWhere(filter)
   const hidesArchived = poListHidesArchived(filter)
   const pageSize = ORDER_LIST_PAGE_SIZE
@@ -817,7 +821,7 @@ export async function getPurchaseOrders(params: PoListParams = {}): Promise<PoLi
   const pos = await db.purchaseOrder.findMany({
     where,
     select: PO_SELECT,
-    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    orderBy: buildPurchaseOrderListOrderBy(order.sort, order.dir),
     skip: (page - 1) * pageSize,
     take: pageSize,
   })
