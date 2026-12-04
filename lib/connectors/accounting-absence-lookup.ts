@@ -26,7 +26,9 @@ export async function lookupDocumentAbsence(connector: AccountingConnectorId, qu
         import('./xero/api'),
         import('./xero/invoice-number-claim'),
       ])
-      return lookupAbsenceByXeroInvoiceNumber(query, { get: (path) => xeroGet(path) }, lookupXeroInvoiceNumberClaim)
+      const { lookupXeroInvoicesByReference } = await import('./xero/invoice-reference-claim')
+      const deps = { get: (path: string) => xeroGet(path) } as never
+      return lookupAbsenceByXeroInvoiceNumber(query, deps, lookupXeroInvoiceNumberClaim, lookupXeroInvoicesByReference)
     }
   }
 }
@@ -38,6 +40,7 @@ export async function lookupAbsenceByXeroInvoiceNumber(
   query: AbsenceQuery,
   deps: NonNullable<LookupGet>,
   lookup: typeof import('./xero/invoice-number-claim').lookupXeroInvoiceNumberClaim,
+  referenceLookup: typeof import('./xero/invoice-reference-claim').lookupXeroInvoicesByReference,
 ): Promise<AbsenceAnswer> {
   // Capture the raw rows so an answer that is NOT about the number asked can be told from an empty one.
   let rawNumbers: string[] | null = null
@@ -68,6 +71,22 @@ export async function lookupAbsenceByXeroInvoiceNumber(
   const strays = (rawNumbers ?? []).filter((number) => xeroInvoiceNumberIdentity(number) !== wanted)
   if (strays.length > 0) {
     return { kind: 'UNANSWERED', reason: `the lookup returned ${strays.length} document(s) that do not carry the number asked about, so its answer is not about that number` }
+  }
+  // SECOND QUESTION: any ACCREC invoice carrying the order's Reference, under ANY number (a hand post under the ledger's own number, or a renumbered document).
+  // Absent needs BOTH lookups empty, from the same organisation.
+  const byReference = await referenceLookup(query.reference, deps as never)
+  if (!byReference.ok) {
+    return { kind: 'UNANSWERED', reason: `the lookup by order reference failed: ${byReference.error}`, ...(byReference.unaskable ? { unaskable: true } : {}) }
+  }
+  if (byReference.tenantId !== result.tenantId) {
+    return { kind: 'UNANSWERED', reason: 'the two lookups were answered by different organisations, so their answers cannot be combined' }
+  }
+  if (byReference.claims.length > 0) {
+    return {
+      kind: 'FOUND',
+      tenantId: byReference.tenantId,
+      documents: byReference.claims.map((claim) => ({ id: claim.invoiceId, number: claim.invoiceNumber, status: claim.status })),
+    }
   }
   return { kind: 'ABSENT', tenantId: result.tenantId, connectionGeneration: result.connectionGeneration ?? null }
 }

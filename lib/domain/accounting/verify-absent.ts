@@ -54,18 +54,19 @@ export const VERIFY_ABSENT_IN_FLIGHT_WINDOW_MS = 900_000 + 300_000
 /**
  * A SALES_INVOICE posting refusal an operator RESOLVED BY HAND (handled_manually), SUPPRESSED, or CLAIMED for hand posting: the invoice may stand in the
  * ledger under a number IMS never asked about (hand-posted under the ledger's own number, or renumbered there), which the number lookup cannot see.
- * Verification refuses while one exists, and the order delete guard keeps blocking on it whatever the standing of the sync rows.
+ * Verification refuses while one exists (including one still outstanding), and the order delete guard keeps blocking on it whatever the standing of the sync rows.
  */
 export function handPostedSalesInvoiceRefusalWhere(orderId: string) {
   return {
     type: { in: ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] },
     referenceType: 'SalesOrder',
     referenceId: orderId,
-    OR: [{ resolution: 'handled_manually' }, { suppressedAt: { not: null } }, { handPostClaimedAt: { not: null } }],
+    // resolvedAt null = still OUTSTANDING: the operator may have keyed the hand post into the ledger and not marked it yet.
+    OR: [{ resolution: 'handled_manually' }, { suppressedAt: { not: null } }, { handPostClaimedAt: { not: null } }, { resolvedAt: null }],
   }
 }
 
-export const HAND_POST_RECORDED_REFUSAL = withLedgerCheck('An operator marked a posting for this order handled after posting it by hand (or is claiming to), so the invoice may stand in the accounting system under a number IMS never asked about, which a number lookup cannot see. IMS will not call this order proven absent and keeps blocking its hard delete: check the accounting system by hand, and cancel the order instead.')
+export const HAND_POST_RECORDED_REFUSAL = withLedgerCheck('A sales-invoice posting for this order is marked handled after hand posting, suppressed, claimed for hand posting or still outstanding (a hand post may be keyed in and not yet marked), so the invoice may stand in the accounting system under a number IMS never asked about, which a number lookup cannot see. IMS will not call this order proven absent and keeps blocking its hard delete: check the accounting system by hand, and cancel the order instead.')
 
 /** Only these roles may run it (checked by the server action; stated here so the UI and the test share it). */
 export const VERIFY_ABSENT_ROLES = ['ADMIN', 'MANAGER'] as const
@@ -79,6 +80,8 @@ export type AbsenceQuery = {
   documentKind: 'SALES_INVOICE'
   /** The document number the row's own stored request carries. */
   documentNumber: string
+  /** The Reference the create sent (the order number): the second thing the ledger is asked about, under ANY invoice number. */
+  reference: string
 }
 
 export type LedgerDocumentFound = {
@@ -155,6 +158,12 @@ export type VerifyAbsentAssessment =
   | VerifyAbsentRefusal
 
 const refuse = (code: VerifyAbsentRefusalCode, error: string): VerifyAbsentRefusal => ({ ok: false, code, error })
+
+function payloadReference(payload: unknown): string | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
+  const value = (payload as Record<string, unknown>).reference
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
 
 function payloadInvoiceNumber(payload: unknown): string | null {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
@@ -233,6 +242,7 @@ export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts, now: Date = new
     }
   }
   const documentNumber = payloadInvoiceNumber(row.payload)
+  const reference = payloadReference(row.payload)
   if (documentNumber === null) {
     return refuse(
       'NO_DOCUMENT_NUMBER',
@@ -241,6 +251,9 @@ export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts, now: Date = new
   }
   // WHICH ORGANISATION THE ROW WAS RAISED AGAINST. An empty answer from a different organisation proves nothing about this row, so a row that
   // records no comparable origin cannot be verified: the answer could not be bound to anything.
+  if (reference === null) {
+    return refuse('NO_DOCUMENT_NUMBER', 'This row\'s stored request carries no order reference, so IMS cannot also ask the accounting system whether the invoice stands under another number. Check it there by hand.')
+  }
   const origin = readAccountingOriginRecord({
     payload: row.payload,
     connectionProvenance: row.connectionProvenance,
@@ -256,7 +269,7 @@ export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts, now: Date = new
   }
   return {
     ok: true,
-    query: { documentKind: 'SALES_INVOICE', documentNumber },
+    query: { documentKind: 'SALES_INVOICE', documentNumber, reference },
     expectedProvenance: origin.provenance,
     priorStanding: standing,
   }

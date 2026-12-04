@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { lookupAbsenceByXeroInvoiceNumber } from '@/lib/connectors/accounting-absence-lookup'
 import { lookupXeroInvoiceNumberClaim } from '@/lib/connectors/xero/invoice-number-claim'
+import { lookupXeroInvoicesByReference } from '@/lib/connectors/xero/invoice-reference-claim'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -33,7 +34,7 @@ function facts(over: Partial<VerifyAbsentRowFacts> = {}): VerifyAbsentRowFacts {
     settlementBasis: 'OPERATOR_ASSERTION',
     abandonedBeforeRemoteCall: null,
     attemptRevision: 2,
-    payload: { invoiceNumber: 'INV-1001', _connectionProvenance: PROVENANCE },
+    payload: { invoiceNumber: 'INV-1001', reference: 'SO-77', _connectionProvenance: PROVENANCE },
     connectionProvenance: PROVENANCE,
     backReferenceEvidenceCompactedAt: null,
     ...over,
@@ -48,7 +49,7 @@ test('eligible: an operator-asserted NOT_POSTED sales invoice row, and a cancell
   const asserted = assessVerifyAbsentRow(facts())
   assert.equal(asserted.ok, true)
   if (asserted.ok) {
-    assert.deepEqual(asserted.query, { documentKind: 'SALES_INVOICE', documentNumber: 'INV-1001' })
+    assert.deepEqual(asserted.query, { documentKind: 'SALES_INVOICE', documentNumber: 'INV-1001', reference: 'SO-77' })
     assert.equal(asserted.expectedProvenance, PROVENANCE)
     assert.equal(asserted.priorStanding, 'ASSERTED_NOT_POSTED')
   }
@@ -71,9 +72,10 @@ const REFUSED_ROWS: Array<[string, Partial<VerifyAbsentRowFacts>, string]> = [
   ['an unrecognised basis', { settlementBasis: 'SOMETHING_NEWER' }, 'NOT_UNPROVEN'],
   ['a payload with no invoice number', { payload: { _connectionProvenance: PROVENANCE } }, 'NO_DOCUMENT_NUMBER'],
   ['an emptied (compacted) payload', { payload: {} }, 'NO_DOCUMENT_NUMBER'],
-  ['a blank invoice number', { payload: { invoiceNumber: '   ', _connectionProvenance: PROVENANCE } }, 'NO_DOCUMENT_NUMBER'],
-  ['a payload that records no organisation', { payload: { invoiceNumber: 'INV-1' }, connectionProvenance: null }, 'ORIGIN_UNKNOWN'],
-  ['a row raised while disconnected', { payload: { invoiceNumber: 'INV-1', _connectionProvenance: '!disconnected' }, connectionProvenance: '!disconnected' }, 'ORIGIN_UNKNOWN'],
+  ['a payload with no order reference', { payload: { invoiceNumber: 'INV-1', _connectionProvenance: PROVENANCE } }, 'NO_DOCUMENT_NUMBER'],
+  ['a blank invoice number', { payload: { invoiceNumber: '   ', reference: 'SO-77', _connectionProvenance: PROVENANCE } }, 'NO_DOCUMENT_NUMBER'],
+  ['a payload that records no organisation', { payload: { invoiceNumber: 'INV-1', reference: 'SO-77' }, connectionProvenance: null }, 'ORIGIN_UNKNOWN'],
+  ['a row raised while disconnected', { payload: { invoiceNumber: 'INV-1', reference: 'SO-77', _connectionProvenance: '!disconnected' }, connectionProvenance: '!disconnected' }, 'ORIGIN_UNKNOWN'],
   ['a row whose payload and column name different organisations', { connectionProvenance: 'xero:other' }, 'ORIGIN_UNKNOWN'],
 ]
 for (const [name, over, code] of REFUSED_ROWS) {
@@ -156,17 +158,21 @@ test('the stamp is read by the ledger-standing module as PROVEN_NOT_POSTED, and 
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 type Reply = { ok: boolean; status: number; data?: unknown; error?: string; tenantId?: string; connectionGeneration?: string | null }
-function arm(reply: Reply | (() => never), number = 'INV-1001') {
+const EMPTY_REF: Reply = { ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT }
+function arm(reply: Reply | (() => never), number = 'INV-1001', refReply: Reply = EMPTY_REF, reference = 'SO-77') {
   const seen: string[] = []
   const get = async (path: string) => {
     seen.push(path)
+    // The reference lookup is the one that carries a where clause; the number lookup is the first request.
+    if (path.includes('where=')) return refReply
     if (typeof reply === 'function') return reply()
     return reply
   }
   const run = () => lookupAbsenceByXeroInvoiceNumber(
-    { documentKind: 'SALES_INVOICE', documentNumber: number },
+    { documentKind: 'SALES_INVOICE', documentNumber: number, reference },
     { get: get as never },
     lookupXeroInvoiceNumberClaim,
+    lookupXeroInvoicesByReference,
   )
   return { seen, run }
 }
@@ -175,8 +181,48 @@ const inv = (over: Record<string, unknown> = {}) => ({ InvoiceID: 'id-1', Invoic
 test('Xero arm: {"Invoices":[]} with a tenant is ABSENT, and the request is the exact-number paged GET', async () => {
   const { seen, run } = arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT, connectionGeneration: 'g7' })
   assert.deepEqual(await run(), { kind: 'ABSENT', tenantId: TENANT, connectionGeneration: 'g7' })
-  assert.equal(seen.length, 1)
+  assert.equal(seen.length, 2, 'the number lookup, then the reference lookup')
   assert.match(seen[0], /^Invoices\?InvoiceNumbers=INV-1001&Statuses=DRAFT,SUBMITTED,AUTHORISED,PAID,VOIDED,DELETED&page=1&pageSize=\d+$/, 'every status is named, DELETED included, so the answer does not rest on a default filter')
+})
+
+test('Xero arm: the reference lookup names ACCREC, the exact reference and all six statuses', async () => {
+  const { seen, run } = arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT })
+  await run()
+  assert.equal(decodeURIComponent(seen[1]), 'Invoices?where=Type=="ACCREC"&&Reference=="SO-77"&Statuses=DRAFT,SUBMITTED,AUTHORISED,PAID,VOIDED,DELETED&page=1&pageSize=100')
+})
+
+test('Xero arm: an invoice found by REFERENCE under ANOTHER number is FOUND, naming that number (hand post / renumbered)', async () => {
+  const answer = await arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT }, 'INV-1001',
+    { ok: true, status: 200, data: { Invoices: [inv({ InvoiceNumber: 'INV-XERO-0042', Reference: 'SO-77', Status: 'PAID' })] }, tenantId: TENANT }).run()
+  assert.equal(answer.kind, 'FOUND')
+  if (answer.kind === 'FOUND') assert.deepEqual(answer.documents, [{ id: 'id-1', number: 'INV-XERO-0042', status: 'PAID' }])
+})
+
+test('Xero arm: reference lookup empty (with the number lookup empty) is ABSENT; error / no organisation / full page / stray document / other organisation are UNANSWERED', async () => {
+  assert.equal((await arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT }).run()).kind, 'ABSENT')
+  const bad: Array<[string, Reply]> = [
+    ['error', { ok: false, status: 500, error: 'boom' }],
+    ['no organisation', { ok: true, status: 200, data: { Invoices: [] } }],
+    ['no Invoices array', { ok: true, status: 200, data: {}, tenantId: TENANT }],
+    ['multi-page', { ok: true, status: 200, data: { Invoices: [], pagination: { pageCount: 3 } }, tenantId: TENANT }],
+    ['full page', { ok: true, status: 200, data: { Invoices: Array.from({ length: 100 }, (_, i) => inv({ InvoiceID: `r-${i}`, Reference: 'SO-77' })) }, tenantId: TENANT }],
+    ['stray document (filter not honoured)', { ok: true, status: 200, data: { Invoices: [inv({ Reference: 'SO-OTHER' })] }, tenantId: TENANT }],
+    ['other organisation', { ok: true, status: 200, data: { Invoices: [] }, tenantId: 'tenant-bbbb' }],
+  ]
+  for (const [label, ref] of bad) {
+    const answer = await arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT }, 'INV-1001', ref).run()
+    assert.equal(answer.kind, 'UNANSWERED', label)
+  }
+})
+
+test('Xero arm: a reference that would break the where clause is refused (unaskable) and the clause is never sent', async () => {
+  for (const reference of ['SO"1', 'SO\\1', 'SO\n1']) {
+    const { seen, run } = arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT }, 'INV-1001', EMPTY_REF, reference)
+    const answer = await run()
+    assert.equal(answer.kind, 'UNANSWERED', reference)
+    assert.equal(answer.kind === 'UNANSWERED' && answer.unaskable, true)
+    assert.equal(seen.filter((p) => p.includes('where=')).length, 0)
+  }
 })
 
 test('Xero arm: a held number is FOUND in any status (voided and deleted included)', async () => {
@@ -317,12 +363,34 @@ test('flow: an order with a hand-posted / suppressed / claimed SALES_INVOICE pos
   assert.deepEqual([calls.gate, calls.lookup, calls.transaction], [0, 0, 0])
 })
 
-test('the hand-post predicate covers handled_manually, suppressed and claimed, for invoices and invoice updates of THIS order only', async () => {
+test('the hand-post predicate, evaluated against refusal rows: blocks handled / suppressed / claimed / OUTSTANDING on this order only; a queued-resolved or other-order row does not', async () => {
   const { handPostedSalesInvoiceRefusalWhere } = await import('@/lib/domain/accounting/verify-absent')
-  const where = handPostedSalesInvoiceRefusalWhere('order-1')
-  assert.deepEqual(where.type.in, ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'])
-  assert.equal(where.referenceId, 'order-1')
-  assert.deepEqual(where.OR, [{ resolution: 'handled_manually' }, { suppressedAt: { not: null } }, { handPostClaimedAt: { not: null } }])
+  const { matchesWhere } = await import('@/tests/helpers/shopping-sync-log-fake')
+  const where = handPostedSalesInvoiceRefusalWhere('order-1') as unknown as Record<string, unknown>
+  const base = { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', resolution: null, resolvedAt: null, suppressedAt: null, handPostClaimedAt: null }
+  const at = new Date()
+  const blocks: Array<[string, Record<string, unknown>]> = [
+    ['outstanding', {}],
+    ['handled manually', { resolution: 'handled_manually', resolvedAt: at }],
+    ['suppressed', { resolvedAt: at, suppressedAt: at }],
+    ['claimed', { resolvedAt: at, handPostClaimedAt: at }],
+    ['an update row, outstanding', { type: 'SALES_INVOICE_UPDATE' }],
+  ]
+  for (const [label, over] of blocks) assert.equal(matchesWhere({ ...base, ...over }, where), true, label)
+  const passes: Array<[string, Record<string, unknown>]> = [
+    ['resolved queued', { resolution: 'queued', resolvedAt: at }],
+    ['another order', { referenceId: 'order-2', resolution: 'handled_manually', resolvedAt: at }],
+    ['another type', { type: 'INVOICE_PAYMENT' }],
+    ['another reference type', { referenceType: 'PurchaseOrder' }],
+  ]
+  for (const [label, over] of passes) assert.equal(matchesWhere({ ...base, ...over }, where), false, label)
+})
+
+test('flow: with NO refusal on the order, verify proceeds past the hand-post check (to the gate and the ledger)', async () => {
+  const { deps, calls } = flowDeps({ readGate: async () => 'stop here' })
+  const result = await verifyAbsentInAccountingSystem(input, deps)
+  assert.equal(result.ok === false && result.code, 'READS_NOT_PERMITTED')
+  assert.equal(calls.transaction, 0)
 })
 
 test('in flight: a request attempted within one claim lease plus the margin refuses with a retry time; past it, it passes', () => {

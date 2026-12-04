@@ -54,7 +54,7 @@ async function seedRow(d: D, orderId: string, over: Record<string, unknown> = {}
     data: {
       connector: 'xero', type: 'SALES_INVOICE', status: 'CANCELLED', referenceType: 'SalesOrder', referenceId: orderId,
       settlementBasis: 'OPERATOR_ASSERTION', attemptRevision: 3, errorMessage: 'Operator settled: not posted',
-      payload: { invoiceNumber: `INV-${randomUUID().slice(0, 8)}`, _connectionProvenance: PROVENANCE },
+      payload: { invoiceNumber: `INV-${randomUUID().slice(0, 8)}`, reference: 'SO-DB', _connectionProvenance: PROVENANCE },
       connectionProvenance: PROVENANCE,
       ...over,
     },
@@ -242,6 +242,7 @@ test('HAND-POSTED: verify refuses while a handled_manually / suppressed / claime
     ['handled_manually', { resolution: 'handled_manually', resolvedAt: new Date() }],
     ['suppressed', { suppressedAt: new Date() }],
     ['claimed', { handPostClaimedAt: new Date(), handPostClaimedBy: 'u-1' }],
+    ['outstanding (nothing resolved yet)', {}],
   ] as const) {
     const orderId = `VA-order-${randomUUID()}`
     t.after(async () => {
@@ -259,6 +260,41 @@ test('HAND-POSTED: verify refuses while a handled_manually / suppressed / claime
     await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { settlementBasis: 'VERIFIED_ABSENT' } })
     const blocked = await blockerFor(d, orderId)
     assert.ok(blocked, `${label}: the delete guard still blocks`)
-    assert.match(blocked.message, /handled after posting it by hand/)
+    assert.match(blocked.message, /marked handled after hand posting/)
   }
+})
+
+test('NOT HAND-POSTED (negative cases): a queued-resolved refusal, a refusal on ANOTHER order and a refusal of another type do not block verify or the guard', { skip }, async (t) => {
+  const d = await deps()
+  const orderId = `VA-order-${randomUUID()}`
+  const otherOrder = `VA-other-${randomUUID()}`
+  t.after(async () => {
+    await d.db.accountingPostingRefusal.deleteMany({ where: { referenceId: { in: [orderId, otherOrder] } } })
+    await d.db.activityLog.deleteMany({ where: { entityId: orderId } })
+    await d.db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } })
+  })
+  const mk = (data: Record<string, unknown>) => d.db.accountingPostingRefusal.create({ data: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: orderId, reason: 'x', committed: 'x', remedy: 'x', ...data } as never })
+  await mk({ resolution: 'queued', resolvedAt: new Date() })
+  await mk({ referenceId: otherOrder, resolution: 'handled_manually', resolvedAt: new Date(), suppressedAt: new Date() })
+  await mk({ type: 'INVOICE_PAYMENT', scope: 'p1' })
+  const row = await seedRow(d, orderId)
+  const { deps: flow, calls } = flowDeps(d, ABSENT)
+  const result = await d.service.verifyAbsentInAccountingSystem({ ...input, syncLogId: row.id }, flow)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(calls.lookup, 1)
+  assert.equal(await blockerFor(d, orderId), null, 'the guard does not block on non-matching refusals')
+})
+
+test('HAND-POSTED: an outstanding SALES_INVOICE_UPDATE refusal also blocks verify', { skip }, async (t) => {
+  const d = await deps()
+  const orderId = `VA-order-${randomUUID()}`
+  t.after(async () => {
+    await d.db.accountingPostingRefusal.deleteMany({ where: { referenceId: orderId } })
+    await d.db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } })
+  })
+  const row = await seedRow(d, orderId)
+  await d.db.accountingPostingRefusal.create({ data: { type: 'SALES_INVOICE_UPDATE', referenceType: 'SalesOrder', referenceId: orderId, reason: 'x', committed: 'x', remedy: 'x' } })
+  const { deps: flow } = flowDeps(d, ABSENT)
+  const result = await d.service.verifyAbsentInAccountingSystem({ ...input, syncLogId: row.id }, flow)
+  assert.equal(result.ok === false && result.code, 'HAND_POST_RECORDED')
 })
