@@ -371,3 +371,9 @@ test('caps an over-long event message and exception value', () => {
 test('a short message is left untouched by the cap', () => {
   assert.equal(scrubEvent({ message: 'short' } as Event)?.message, 'short')
 })
+
+test('caps logentry.message too', () => {
+  const out = scrubEvent({ logentry: { message: 'w'.repeat(5000) } } as Event) as { logentry?: { message?: string } } | null
+  assert.ok((out?.logentry?.message ?? '').length < 1100)
+  assert.match(out?.logentry?.message ?? '', /\[truncated\]$/)
+})

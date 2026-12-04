@@ -40,3 +40,22 @@ test('never throws on an unserialisable body', () => {
   cyclic.self = cyclic
   assert.equal(describeUpstreamBody(cyclic), '[unreadable body]')
 })
+
+test('a long quoted credential is fully scrubbed, not cut mid-token (access_token JWT)', () => {
+  const jwt = `eyJ${'A'.repeat(2400)}`
+  const out = describeUpstreamBody(`{"error":"invalid_grant","access_token":"${jwt}"}`)
+  assert.ok(!out.includes('AAAAAAAA'))
+  assert.match(out, /invalid_grant/)
+})
+
+test('a quoted credential that crosses the scrub window leaks nothing', () => {
+  const out = describeUpstreamBody(`{"error":"x","access_token":"${'B'.repeat(200000)}"}`)
+  assert.ok(!out.includes('BBBBBBBB'))
+  const url = describeUpstreamBody(`see https://h/p?${'q=1&'.repeat(30000)} {"password":"${'S'.repeat(100000)}"}`, { max: 400 })
+  assert.ok(!url.includes('SSSSSSSS'))
+})
+
+test('a null or non-object options argument does not throw', () => {
+  assert.equal(describeUpstreamBody('abc', null), 'abc')
+  assert.equal(describeUpstreamBody('x'.repeat(300), null).length, 201)
+})
