@@ -24,6 +24,7 @@ function stepsFor(allocations: Array<ReturnType<typeof alloc>>, shipments: Array
     committed: shipments.filter((s) => s.status !== 'PENDING').flatMap((s) => s.lines.map((l) => ({ ...l, warehouseId: s.warehouseId }))),
     refundedByLine: new Map(),
     noDemand: true,
+    perRowFloor: true,
   })
 }
 
@@ -34,6 +35,15 @@ test('release plan: allocation above what shipped is released, never below the s
   assert.equal(plan.releases.length, 1)
   assert.equal(plan.releases[0].releaseQty, '2')
   assert.equal(plan.releases[0].keepQty, '3')
+})
+
+test('release plan: per row, with no pooling across warehouses and no recipe reading: an over-shipped sibling row never hides a scope that still holds units', () => {
+  const allocations = [alloc('a1', 'L1', 'P1', 'W1', 4), alloc('a2', 'L1', 'P1', 'W2', 1), alloc('a3', 'L1', 'PX', 'W3', 2)]
+  const shipments = [ship('s1', 'SHIPPED', 'W1', [['L1', 'P1', 2]]), ship('s2', 'SHIPPED', 'W2', [['L1', 'P1', 3]])]
+  const plan = planCompletedOrderLeftovers({ allocations, shipments, trimSteps: stepsFor(allocations, shipments), warehouseRefusal: null })
+  assert.deepEqual(plan.releases.map((r) => [r.allocationId, r.releaseQty, r.keepQty]), [['a1', '2', '2'], ['a3', '2', '0']])
+  const after = [alloc('a1', 'L1', 'P1', 'W1', 2), alloc('a2', 'L1', 'P1', 'W2', 1)]
+  assert.equal(completedOrderStillHoldsUndispatched(after, shipments), false, 'the wait rule agrees: nothing left once the plan ran')
 })
 
 test('release plan: fully shipped or over-shipped scopes release nothing; a scope is judged on its own', () => {

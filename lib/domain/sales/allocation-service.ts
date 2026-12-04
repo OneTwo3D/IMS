@@ -2515,6 +2515,7 @@ export async function planUnshippedTrimForOrder(
   tx: Prisma.TransactionClient,
   orderId: string,
   noDemand: boolean,
+  perRowFloor = false,
 ): Promise<UnshippedTrimPlan> {
   const rawRows = await tx.orderAllocation.findMany({
     where: { orderId },
@@ -2524,6 +2525,15 @@ export async function planUnshippedTrimForOrder(
   const rows = rawRows.map((row) => ({ ...row, qty: toDecimal(row.qty) }))
   if (rows.length === 0) return { rows, committed: [], steps: [], demandRemains: true /* no rows: nothing proves the order fully shipped */ }
 
+  if (perRowFloor) {
+    // The per-row release needs no recipe, refund or demand reading: only the rows and what shipments commit from each.
+    const committedRows = await tx.shipmentLine.findMany({
+      where: { shipment: { orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
+      select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } },
+    })
+    const committedPerRow = committedRows.map((line) => ({ lineId: line.lineId, productId: line.productId, warehouseId: line.shipment.warehouseId, qty: line.qty }))
+    return { rows, committed: committedPerRow, steps: planUnshippedTrim({ lines: [], rows, committed: committedPerRow, refundedByLine: new Map(), noDemand: true, perRowFloor: true }), demandRemains: true }
+  }
   const lines = await tx.salesOrderLine.findMany({
     where: { orderId },
     select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
@@ -2580,9 +2590,11 @@ export async function trimUnshippedAllocationsForRefundTx(
     reverseAccounting?: boolean
     /** Default true. The release action passes false: the warehouse order is proven finished, so what it frees was never part of what was sent. */
     markWmsDirty?: boolean
+    /** The completed-order release: plan each row to its own committed floor (see planUnshippedTrim `perRowFloor`). Refund and close callers leave it off. */
+    perRowFloor?: boolean
   },
 ): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>; demandRemains: boolean }> {
-  const { rows, committed, steps, demandRemains } = await planUnshippedTrimForOrder(tx, params.orderId, params.noDemand)
+  const { rows, committed, steps, demandRemains } = await planUnshippedTrimForOrder(tx, params.orderId, params.noDemand, params.perRowFloor === true)
   if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
   if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
 

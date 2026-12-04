@@ -53,12 +53,25 @@ export function planUnshippedTrim(input: {
   refundedByLine: ReadonlyMap<string, DecimalInput>
   /** The order is cancelled or refunded in full: it has no demand, whatever the quantities say. */
   noDemand: boolean
+  /**
+   * The completed-order release: ignores recipes, pins and demand and trims EACH ROW to its own committed quantity (allocated less what shipments from
+   * that very (line, warehouse, product) cover). No pooling across warehouses and no line is skipped, so it plans exactly what the nightly wait rule
+   * (`completedOrderStillHoldsUndispatched`, per scope) counts as left. Refund and close callers leave it off and keep the planning above.
+   */
+  perRowFloor?: boolean
 }): TrimStep[] {
   const committedAtRow = new Map<string, Prisma.Decimal>()
   for (const row of input.committed) {
     committedAtRow.set(rowKey(row), (committedAtRow.get(rowKey(row)) ?? new Prisma.Decimal(0)).add(toDecimal(row.qty)))
   }
   const steps: TrimStep[] = []
+  if (input.perRowFloor) {
+    for (const row of input.rows) {
+      const excess = floorFulfillmentQty(toDecimal(row.qty).sub(committedAtRow.get(rowKey(row)) ?? 0))
+      if (excess.gt(EPSILON)) steps.push({ lineId: row.lineId, productId: row.productId, warehouseId: row.warehouseId, qty: excess })
+    }
+    return steps
+  }
   for (const line of input.lines) {
     const lineRows = input.rows.filter((row) => row.lineId === line.id)
     if (lineRows.length === 0) continue

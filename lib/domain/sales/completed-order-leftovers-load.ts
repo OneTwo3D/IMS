@@ -82,7 +82,7 @@ export async function loadCompletedOrderLeftoverPlan(client: Prisma.TransactionC
       select: { id: true, status: true, warehouseId: true, trackingNumber: true, shippingService: true, lines: { select: { lineId: true, productId: true, qty: true } } },
     }),
   ])
-  const { steps: trimSteps } = await planUnshippedTrimForOrder(client, orderId, true)
+  const { steps: trimSteps } = await planUnshippedTrimForOrder(client, orderId, true, true)
   const plan = planCompletedOrderLeftovers({
     allocations,
     trimSteps,

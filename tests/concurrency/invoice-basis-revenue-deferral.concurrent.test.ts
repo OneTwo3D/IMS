@@ -2550,7 +2550,7 @@ test('completed-order release action = the shared refund trim (no demand) with a
     const { lockSalesOrder, trimUnshippedAllocationsForRefundTx } = await import('@/lib/domain/sales/allocation-service')
     const trimDirect = (orderId: string, reverseAccounting: boolean) => rig.appDb.$transaction(async (tx) => {
       await lockSalesOrder(tx as never, orderId)
-      return trimUnshippedAllocationsForRefundTx(tx as never, { orderId, noDemand: true, userId: null, reverseAccounting, markWmsDirty: false })
+      return trimUnshippedAllocationsForRefundTx(tx as never, { orderId, noDemand: true, userId: null, reverseAccounting, markWmsDirty: false, perRowFloor: true })
     }, { timeout: 30_000 })
 
     // Run 1: the operator action on the stale-completed fixture.
@@ -2579,6 +2579,42 @@ test('completed-order release action = the shared refund trim (no demand) with a
     assert.deepEqual({ ...refundShaped, reversalAmount: 0, reversalCredits: [] }, { ...(viaAction as object), reversalAmount: 0, reversalCredits: [] })
     assert.equal(refundShaped.reversalAmount, 0)
     assert.deepEqual(refundShaped.reversalCredits, [])
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action releases every row the old per-row action did: a sibling row of a component the line does not name, is not skipped', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    // Stale-pin shape: a sibling row for a product the (simple) line's recipe does not name, in another warehouse, still holding 1 reserved unit.
+    // The per-warehouse over-shipment that pooling mishandles cannot be written through the integrity check, so it is pinned in the planner unit test.
+    const sibling = await rig.db.product.create({ data: { sku: `IBX-${suffixOf()}`, name: 'stale pin', type: 'SIMPLE' }, select: { id: true } })
+    const other = await rig.db.warehouse.create({ data: { code: `IW${suffixOf().slice(0, 8)}`, name: 'ib other' }, select: { id: true } })
+    await rig.db.orderAllocation.create({ data: { orderId: fx.orderId, lineId: fx.lineId, productId: sibling.id, warehouseId: other.id, qty: 1 } })
+    await rig.db.stockLevel.create({ data: { productId: sibling.id, warehouseId: other.id, quantity: 1, reservedQty: 1 } })
+    await asManager(rig, async (actions) => {
+      const preview = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(preview.success && preview.view)
+      // The OLD per-row plan (allocated less committed per row): the main row (2) and the sibling row (1), the over-shipped row nothing. Hard-coded from that arithmetic, not from the shared planner.
+      assert.deepEqual(preview.view.plan.releases.map((r) => [r.warehouseId, r.productId, r.releaseQty]), [[fx.mainId, fx.productId, '2'], [other.id, sibling.id, '1']])
+      const released = await releaseWithFreshPlan(actions, fx.orderId, 'old per-row result on a stale-pin and multi-warehouse order')
+      assert.equal(released.success, true, JSON.stringify(released))
+      assert.equal(released.releasedQty, '3')
+      const again = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(again.success && again.view === null, 'nothing is left to release, so the nightly wait rule has nothing to wait on')
+    })
+    const rows = await rig.db.orderAllocation.findMany({ where: { orderId: fx.orderId }, select: { productId: true, warehouseId: true, qty: true } })
+    const qtyAt = (productId: string, warehouseId: string) => Number(rows.find((r) => r.productId === productId && r.warehouseId === warehouseId)?.qty)
+    assert.equal(qtyAt(fx.productId, fx.mainId), 2)
+    assert.equal(rows.some((r) => r.productId === sibling.id), false, 'the stale-pin sibling row was released, not skipped')
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId, warehouseId: fx.mainId } })).reservedQty), 0)
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount ?? 0), 20, 'reversal = 2 released units x 10, as the old action posted')
+    // Equivalence with the refund trim stays pinned where the two planners agree (the single-row fixture above).
+    await rig.db.orderAllocation.deleteMany({ where: { orderId: fx.orderId, warehouseId: other.id } })
   } finally {
     await clean(rig, fixtures)
     await close(rig)

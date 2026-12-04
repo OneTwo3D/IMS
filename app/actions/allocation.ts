@@ -1524,9 +1524,13 @@ export async function releaseCompletedOrderLeftovers(
           cause: 'the release of leftover allocation on a completed order',
           reverseAccounting: true,
           markWmsDirty: false,
+          perRowFloor: true,
         })
         // Fail closed: the plan was recomputed under the same order lock, so any difference is a bug, not a race.
-        if (trim.steps.length !== plan.releases.length) throw new Error(LEFTOVER_PLAN_CHANGED_REFUSAL)
+        const planned = new Map(plan.releases.map((row) => [`${row.lineId}|${row.productId}|${row.warehouseId}`, toDecimal(row.releaseQty)]))
+        const executedMatches = trim.steps.length === planned.size
+          && trim.steps.every((step) => planned.get(`${step.lineId}|${step.productId}|${step.warehouseId}`)?.eq(toDecimal(step.qty)) === true)
+        if (!executedMatches) throw new Error(LEFTOVER_PLAN_CHANGED_REFUSAL)
         releasedQty = trim.steps.reduce((sum, step) => sum.add(step.qty), toDecimal(0))
       }
       if (plan.releases.length > 0) {
