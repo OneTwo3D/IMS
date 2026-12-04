@@ -38,6 +38,7 @@ import { decideCurrencyDefault, missingRateBackstop } from '@/lib/domain/manufac
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
 const STATUS_BADGE: Record<string, string> = {
   DRAFT: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
@@ -308,6 +309,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
     Promise.all([getBomProducts(), getWarehouses(), getSuppliers()]).then(([p, w, s]) => {
       setBomProducts(p)
       setWarehouses(w)
+      setWarehouseId((cur) => cur || pickDefaultWarehouseId(w))
       setSuppliers(s)
       setLoading(false)
     }).catch(() => { setLoading(false) })
@@ -540,7 +542,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 >
                   <option value="">Select warehouse...</option>
                   {warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>{w.name} ({w.code})</option>
+                    <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                   ))}
                 </select>
               </div>

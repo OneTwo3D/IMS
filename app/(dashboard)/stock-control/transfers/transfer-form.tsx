@@ -17,8 +17,9 @@ import { createTransfer, type TransferRow } from '@/app/actions/transfers'
 import { ProductLink } from '@/components/inventory/product-link'
 import type { ProductRow } from '@/app/actions/products'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string }
+type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 type StockLevels = Record<string, Record<string, StockLevelEntry>>
 
 type Props = {
@@ -52,8 +53,9 @@ function StockCell({ entry, dim, label }: { entry: StockLevelEntry; dim?: boolea
 }
 
 export function TransferFormDialog({ warehouses, products, stockLevels, onCreated, onClose }: Props) {
-  const [fromId, setFromId] = useState(warehouses[0]?.id ?? '')
-  const [toId, setToId] = useState(warehouses[1]?.id ?? warehouses[0]?.id ?? '')
+  const [fromId, setFromId] = useState(() => pickDefaultWarehouseId(warehouses))
+  // The destination is the first active warehouse that is not the source (the flagged default when it is not the source).
+  const [toId, setToId] = useState(() => pickDefaultWarehouseId(warehouses, pickDefaultWarehouseId(warehouses)))
   const [notes, setNotes] = useState('')
   const [lines, setLines] = useState<Line[]>([])
   const [nextKey, setNextKey] = useState(0)
@@ -114,7 +116,7 @@ export function TransferFormDialog({ warehouses, products, stockLevels, onCreate
               <Label className="text-sm">From Warehouse</Label>
               <Select value={fromId} onChange={(e) => setFromId(e.target.value)} className="h-9 max-sm:h-11 max-sm:text-base">
                 {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                  <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                 ))}
               </Select>
             </div>
@@ -122,7 +124,7 @@ export function TransferFormDialog({ warehouses, products, stockLevels, onCreate
               <Label className="text-sm">To Warehouse</Label>
               <Select value={toId} onChange={(e) => setToId(e.target.value)} className="h-9 max-sm:h-11 max-sm:text-base">
                 {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                  <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                 ))}
               </Select>
             </div>
