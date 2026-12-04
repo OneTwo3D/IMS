@@ -16,7 +16,14 @@ function registeredConnectorLabel(connector: string): string {
 }
 
 /** Outcome sentence shared by every "Retry all failed" button, so a partial refusal never reads as success. */
-export function describeRetryAllOutcome(result: { reset: number; refused?: number }): string {
+export function describeRetryAllOutcome(result: { reset: number; refused?: number; notAttempted?: number }): string {
+  const rest = result.notAttempted
+    ? ` ${result.notAttempted} row(s) were not attempted — run Retry All again (the ledger is checked for a limited number of documents per click).`
+    : ''
+  return describeRetryAllCore(result) + rest
+}
+
+function describeRetryAllCore(result: { reset: number; refused?: number }): string {
   return result.refused
     ? `Re-queued ${result.reset} failed row(s). ${result.refused} row(s) were NOT re-queued — `
       + 'each has a recorded reason in the sync warnings. Either retrying them could post a '

@@ -1,0 +1,2 @@
+### Xero Retry All: bounded ledger checks
+- "Retry All" over failed payments now reads at most 40 documents from Xero per click (Xero allows 60 calls a minute). Rows beyond the bound, or after a Xero 429, are reported as "not attempted -- run Retry All again"; they are not refusals and are not warned per scope. A 429 on a check that was made still refuses its row (fail closed), and all such refusals from one click share one summary activity entry. Help docs updated.

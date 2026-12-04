@@ -119,6 +119,16 @@ export const MONEY_MOVING_SYNC_TYPES = new Set([
   'CREDIT_NOTE_ALLOCATION',
 ])
 
+/**
+ * The most ledger reads one bulk retry click may make. Xero allows 60 calls a minute per tenant (IMS's own budget stops at 55 and
+ * other traffic shares it), so a click over a larger backlog reads this many documents and reports the rest as not attempted.
+ */
+export const MAX_LEDGER_PROBES_PER_RETRY = 40
+
+export function notAttemptedMessage(count: number): string {
+  return `${count} failed row${count === 1 ? ' was' : 's were'} not attempted — run Retry All again.`
+}
+
 export function isMoneyMovingSyncType(type: string): boolean {
   return MONEY_MOVING_SYNC_TYPES.has(type)
 }

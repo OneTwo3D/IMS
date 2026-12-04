@@ -13,12 +13,15 @@ import {
   deferredRevivalReason,
   effectiveTokenFor,
   isMoneyMovingSyncType,
+  MAX_LEDGER_PROBES_PER_RETRY,
+  notAttemptedMessage,
   planManualRetry,
   selectRevivableCandidates,
   type RetryCandidateRow,
 } from '@/lib/domain/accounting/followup-retry-guard'
 import type { LedgerSettlementProbe } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { probeLedgerSettlement, settlementProbeKey } from '@/lib/connectors/accounting-settlement-probe'
+import { isRateLimitError } from '@/lib/connectors/xero/deferral'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { NO_LIVE_RECEIPTS, loadLiveReceipts } from '@/lib/domain/accounting/payment-identity'
 import { getAuthorizationUrl, disconnect, isConnected, getGrantedScopes, missingScopes } from '@/lib/connectors/xero'
@@ -694,7 +697,7 @@ export async function retryFailedXeroSync(
   entryId?: string,
   expectedAttemptRevision?: number,
   bulkConfirmation?: BulkRetryConfirmation,
-): Promise<{ success: boolean; reset: number; refused?: number; error?: string; code?: string }> {
+): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; error?: string; code?: string }> {
   try {
     await requireSyncPermission()
 
@@ -750,7 +753,7 @@ export async function retryFailedXeroSync(
     // remote's deduplication window has closed, so the ledger itself has to say the attempt is
     // not already in it. The bulk path is the worst one — without this it re-queues every
     // ambiguous scope at once, each row under its own token.
-    const candidates = await db.accountingSyncLog.findMany({
+    let candidates = await db.accountingSyncLog.findMany({
       where: entryId
         ? { id: entryId, connector: 'xero', status: 'FAILED' as const }
         : { connector: 'xero', status: 'FAILED' as const, id: { in: confirmedRowIds ?? [] } },
@@ -790,19 +793,22 @@ export async function retryFailedXeroSync(
       return { success: false, reset: 0, error: message }
     }
 
-    const scopeKey = (row: { type: string; referenceType: string; referenceId: string }) =>
-      `${row.type}\u0000${row.referenceType}\u0000${row.referenceId}`
-    // Deduplicated by key but carrying the ORIGINAL typed row, so the Prisma filter keeps its
-    // enum types rather than being rebuilt from split strings.
-    const scopes = new Map<string, (typeof candidates)[number]>()
-    for (const row of candidates) if (!scopes.has(scopeKey(row))) scopes.set(scopeKey(row), row)
-
     // SETTLEMENT EVIDENCE FIRST, and deliberately OUTSIDE every transaction below: this is a
     // network read of the connector's ledger, and holding a lock across it would let one
     // unreachable remote block the accounting queue for as long as its timeout. One probe per
     // target DOCUMENT, shared by every row that names it.
+    //
+    // BOUNDED PER CLICK. Xero allows 60 calls a minute per tenant, so a "Retry All" over a large backlog
+    // must not spend more than MAX_LEDGER_PROBES_PER_RETRY reads. A row whose document would need a read
+    // beyond that, or after Xero has answered 429, is NOT ATTEMPTED: it stays FAILED, is not a refusal and
+    // gets no warning of its own; the result says to run Retry All again. A 429 on a probe that WAS made is
+    // still unknown and still refuses its row (fail closed).
     const probes = new Map<string, LedgerSettlementProbe>()
     const ledgerByCandidate = new Map<string, LedgerSettlementProbe>()
+    const notAttemptedIds = new Set<string>()
+    const rateLimitedIds = new Set<string>()
+    let probesIssued = 0
+    let probeRateLimited = false
     for (const candidate of candidates) {
       // Only money moves twice. A duplicate PDF or email is not a financial error, and probing
       // for one would put an API call behind every routine retry.
@@ -810,11 +816,27 @@ export async function retryFailedXeroSync(
       const key = settlementProbeKey(candidate)
       let probe = probes.get(key)
       if (!probe) {
+        if (probesIssued >= MAX_LEDGER_PROBES_PER_RETRY || probeRateLimited) {
+          notAttemptedIds.add(candidate.id)
+          continue
+        }
         probe = await probeLedgerSettlement('xero', candidate)
+        probesIssued++
         probes.set(key, probe)
+        if (!probe.ok && isRateLimitError(probe.reason)) probeRateLimited = true
       }
       ledgerByCandidate.set(candidate.id, probe)
+      if (!probe.ok && isRateLimitError(probe.reason)) rateLimitedIds.add(candidate.id)
     }
+    if (notAttemptedIds.size > 0) candidates = candidates.filter((row) => !notAttemptedIds.has(row.id))
+    const notAttempted = notAttemptedIds.size
+
+    const scopeKey = (row: { type: string; referenceType: string; referenceId: string }) =>
+      `${row.type}\u0000${row.referenceType}\u0000${row.referenceId}`
+    // Deduplicated by key but carrying the ORIGINAL typed row, so the Prisma filter keeps its
+    // enum types rather than being rebuilt from split strings.
+    const scopes = new Map<string, (typeof candidates)[number]>()
+    for (const row of candidates) if (!scopes.has(scopeKey(row))) scopes.set(scopeKey(row), row)
 
     let reset = 0
     /**
@@ -827,6 +849,7 @@ export async function retryFailedXeroSync(
      */
     const attemptFence: { refusal: { reason: string; message: string } | null } = { refusal: null }
     const refusedIds = new Set<string>()
+    const rateLimitedRefusedIds: string[] = []
     const refusals: string[] = []
     const refusedByScope = new Map<string, { reason: string; tokenCount: number; ids: string[]; siblingIds: string[] }>()
 
@@ -999,6 +1022,8 @@ export async function retryFailedXeroSync(
         // Collected, then logged ONCE PER SCOPE below. One sequential write per refused
         // candidate produced N near-duplicate warnings before any allowed row was reset.
         const previous = refusedByScope.get(key)
+        // A refusal that is only Xero's 429 on the probe is summarised ONCE for the click, below, not warned per scope.
+        if (rateLimitedIds.has(entry.id)) { rateLimitedRefusedIds.push(entry.id); continue }
         refusedByScope.set(key, {
           reason: previous?.reason ?? entry.reason,
           tokenCount: previous?.tokenCount ?? entry.tokenCount,
@@ -1027,6 +1052,22 @@ export async function retryFailedXeroSync(
       })
     }
 
+    if (rateLimitedRefusedIds.length > 0) {
+      await logActivity({
+        entityType: 'SYSTEM',
+        action: 'xero_manual_retry_probe_rate_limited',
+        tag: 'sync',
+        level: 'WARNING',
+        description: `Xero rate-limited the ledger check for ${rateLimitedRefusedIds.length} failed row(s) in this retry, so they were refused and left failed `
+          + `(a check that could not be made is never read as permission). ${notAttempted} further row(s) were not attempted. Wait a minute, then run Retry All again.`,
+        metadata: { syncLogIds: rateLimitedRefusedIds, notAttempted },
+      })
+    }
+
+    if (reset === 0 && refusedIds.size === 0 && notAttempted > 0) {
+      return { success: false, reset: 0, notAttempted, error: notAttemptedMessage(notAttempted) }
+    }
+
     if (reset === 0 && refusedIds.size > 0) {
       // Nothing to do and a reason worth showing: the single-row path returns it as the error
       // so the existing surfaces render it inline.
@@ -1036,6 +1077,7 @@ export async function retryFailedXeroSync(
         success: false,
         reset: 0,
         refused: refusedIds.size,
+        ...(notAttempted > 0 ? { notAttempted } : {}),
         error: [...refusals].sort()[0] ?? 'Nothing to retry',
       }
     }
@@ -1045,10 +1087,12 @@ export async function retryFailedXeroSync(
       action: 'xero_retry_failed',
       tag: 'sync',
       description: `Reset ${reset} failed Xero sync entry/entries for retry`
-        + (refusedIds.size > 0 ? `; left ${refusedIds.size} failed, each with a recorded reason` : ''),
+        + (refusedIds.size > 0 ? `; left ${refusedIds.size} failed, each with a recorded reason` : '')
+        + (notAttempted > 0 ? `; ${notAttempted} not attempted: ${notAttemptedMessage(notAttempted)}` : ''),
+      metadata: { reset, refused: refusedIds.size, notAttempted },
     })
     revalidatePath('/sync')
-    return { success: true, reset, ...(refusedIds.size > 0 ? { refused: refusedIds.size } : {}) }
+    return { success: true, reset, ...(refusedIds.size > 0 ? { refused: refusedIds.size } : {}), ...(notAttempted > 0 ? { notAttempted } : {}) }
   } catch (e) {
     return { success: false, reset: 0, error: String(e) }
   }

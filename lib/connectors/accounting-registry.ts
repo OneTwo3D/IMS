@@ -155,7 +155,7 @@ export type AccountingConnector = AccountingConnectorDef & {
     entryId?: string,
     expectedAttemptRevision?: number,
     bulkConfirmation?: BulkRetryConfirmation,
-  ): Promise<{ success: boolean; reset: number; refused?: number; error?: string; code?: string }>
+  ): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; error?: string; code?: string }>
   getSyncReadiness(): Promise<AccountingSyncReadiness>
 }
 

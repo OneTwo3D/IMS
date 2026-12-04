@@ -1472,6 +1472,8 @@ Two more refusals are about ordering rather than evidence:
   *same* document re-queues the oldest usable one and leaves the rest failed. Retry them afterwards
   if they are still needed — they are not lost, and nothing about them is wrong.
 
+- **A large "Retry All" is checked in batches.** Before re-queueing a payment, IMS reads its document from Xero, and Xero allows only 60 calls a minute. One click therefore checks at most 40 documents. Rows beyond that are **not attempted**: they stay failed, they are *not* counted as refused and get no warning of their own, and the result says "run Retry All again". Run it again to pick up the rest. If Xero answers "too many requests" part-way through, the check for that row could not be made, so the row is refused (IMS never reads a missing check as permission), the remaining rows are not attempted, and the whole click is summarised in **one** activity warning rather than one per row. Wait a minute before retrying.
+
 Every refusal is written to the activity log as a warning naming the rows involved, and the count
 appears beside the retry result as *refused*. **A refusal is not a failure of the retry** — it is
 IMS declining to move money twice on your behalf.
