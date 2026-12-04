@@ -2211,6 +2211,16 @@ The payment poller clears **Paid** on a bill whose payment Xero has demonstrably
 
 A failed registration whose stored request was missing a field Xero rejects before sending (no invoice id, no bank account, no amount) blocks nothing — that one *is* provable. So does a registration the IMS itself retired before it was ever sent (superseded by **Mark as paid**, or cancelled by the sweep while still queued) and one whose payment the poller verified as reversed in Xero.
 
+**The worker checks the ledger before it pays a bill.** If you recorded the supplier payment in Xero by hand and then marked the bill paid in IMS, the queued payment would pay the bill twice. So, before it sends any bill payment for the first time, the sync worker reads the bill from Xero (read-only) and looks at the amount still due:
+
+| What the worker reads | What it does | What to do |
+|---|---|---|
+| The bill is **already fully paid** (nothing due), or **less is due than this payment** (it would overpay the bill) | Sends nothing and does **not** mark the entry as posted. The entry is cancelled with a message naming the bill and both amounts, and an error is logged under the action `bill_payment_refused_ledger_settled` | Open the bill in Xero and look at its payments. If one of them is this payment, there is nothing more to do. If a balance is genuinely still owed, pay it in Xero directly |
+| The amount due covers the payment | Sends the payment as before | Nothing |
+| The bill cannot be read, states no readable amount due, or the daily limit of pre-posting ledger reads is spent | Sends nothing; the entry fails and is retried | Nothing, unless it keeps failing: check the Xero connection |
+
+An entry that has already been attempted once (its request may have reached Xero) is not judged by this check, because a bill its own earlier payment settled would read as paid; it is covered by the ledger check described above.
+
 **When the poller cannot decide, it leaves the bill marked Paid.** The same is true one step further in, on a voided invoice: if a payment registration finished *after* the Xero read the reversal was computed from, that read cannot say whether the payment it created is gone. Clearing **Paid** then would re-arm the button over money that may have moved, so the poll withholds the whole verdict, logs a warning naming the undecidable entries, and counts it on the poll result. The IMS resolves this by itself on the next Xero read that covers those registrations. If it never does, the daily reconcile keeps reporting the bill as a *suspect advance* — settle it in Xero, or cancel the named sync entry by hand.
 
 **Marking a bill paid needs somewhere to send the payment.** If the bill has already been posted to Xero but bill-payment posting is switched off, **Mark as paid** is refused rather than recorded locally: marking it paid with nothing queued would leave Xero showing the full amount outstanding and nothing to correct it. A bill that was never posted to Xero is unaffected — there is no second system to keep in step.

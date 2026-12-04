@@ -73,7 +73,9 @@ import {
   type AccountingOriginRecord,
 } from '@/lib/connectors/accounting-connection-provenance'
 import { withAccountingPostingIntent } from '@/lib/connectors/accounting-posting-intent'
-import { xeroUploadAttachment, xeroPost, type XeroBoundedCall } from './api'
+import { xeroUploadAttachment, xeroPost, xeroGet, type XeroBoundedCall } from './api'
+import { readBillLedgerStanding, type BillGet } from './bill-ledger-reading'
+import { judgeBillPaymentAgainstLedger } from '@/lib/domain/accounting/bill-payment-ledger-guard'
 import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readNotDuplicateAcks, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
 import { accountingBankAccountBelongsTo, accountingPostingKey, lookupPaymentAccount, getPaymentAccountMap } from '@/lib/accounting'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
@@ -6379,6 +6381,62 @@ async function refuseNonPositivePayment(params: {
   return { success: true, skipped: true }
 }
 
+/** Test seam for the bill payment ledger guard: every collaborator, defaulting to the real one. */
+export type BillPaymentGuardDeps = {
+  get?: BillGet
+  spend?: () => Promise<boolean>
+  attemptedBefore?: (entryId: string) => Promise<boolean>
+  retire?: (entryId: string, lease: HeldClaim, reason: string) => Promise<boolean>
+  log?: typeof logActivity
+}
+
+/**
+ * BILL PAYMENT LEDGER GUARD. A bill an operator already paid by hand in the ledger must not be paid again by a queued BILL_PAYMENT, whatever queued it (the
+ * first enqueue, a retry, a row already waiting). Runs inside the processor, AFTER the claim, the outbound hold and the cut-off (the case is only reached
+ * through them) and BEFORE the transport call: one read-only GET of the bill's AmountDue.
+ *   - already fully paid, or the payment exceeds the amount still due: nothing is sent and the row is NOT marked posted (an operator decides whether the
+ *     ledger's payment is this one). A never-attempted row is retired as CANCELLED with the reason (nothing was sent: true), an ERROR activity names the bill and
+ *     the figures; a row an earlier attempt may have reached is failed with the ledger-check wording instead (its call may have landed - never "not sent").
+ *   - the bill cannot be read (or states no readable AmountDue, or the daily settlement read budget is spent): not sent, failed for retry.
+ * Null when the payment may go ahead. An attempted row is judged by the money-post fence alone (a bill its own earlier payment settled would read "paid").
+ */
+export async function billPaymentLedgerRefusal(
+  params: { entryId: string; lease: HeldClaim; referenceType: string; referenceId: string; accountingInvoiceId: string; amount: number },
+  deps: BillPaymentGuardDeps = {},
+): Promise<EntryResult | null> {
+  const attempted = await (deps.attemptedBefore ?? (async (id) => (await db.accountingSyncLog.findUnique({ where: { id }, select: { remoteAttemptedAt: true } }))?.remoteAttemptedAt != null))(params.entryId)
+  if (attempted) return null
+  const spent = await (deps.spend ?? (() => spendSettlementXeroCalls(1)))()
+  if (!spent) {
+    return { success: false, error: 'Not sent yet: the daily limit of ledger reads IMS makes before posting has been reached, so it could not check that this bill is still unpaid. This entry will be retried.' }
+  }
+  const reading = await readBillLedgerStanding(params.accountingInvoiceId, deps.get ?? ((path) => xeroGet(path) as never))
+  const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: params.accountingInvoiceId, amount: params.amount, reading })
+  if (verdict.outcome === 'post') return null
+  if (verdict.outcome === 'unreadable') return { success: false, error: verdict.message }
+  const retired = await (deps.retire ?? ((id, lease, reason) => db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId: id, claim: lease, reason }))))(params.entryId, params.lease, verdict.message)
+  await (deps.log ?? logActivity)({
+    entityType: 'SYSTEM',
+    entityId: params.entryId,
+    action: 'bill_payment_refused_ledger_settled',
+    tag: 'accounting',
+    level: 'ERROR',
+    description: verdict.message,
+    metadata: {
+      syncLogId: params.entryId,
+      referenceType: params.referenceType,
+      referenceId: params.referenceId,
+      accountingInvoiceId: params.accountingInvoiceId,
+      refusal: verdict.kind,
+      amount: verdict.amount.toFixed(),
+      amountDue: verdict.amountDue.toFixed(),
+      retired,
+    },
+  }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
+  // Nothing was sent and nothing should be retried: handled, not a failure that burns retries. A lost claim retires nothing; the new holder decides.
+  return { success: true, skipped: true }
+}
+
 /** #1132 R2-MED-2: how long a refund delete's void waits after an attempt that sent nothing, and how many such waits it takes before it fails. */
 export const REFUND_DELETE_DEFER_DELAY_MS = 15 * 60_000
 /** 96 waits of 15 minutes: a day. Past that a not-sent attempt fails like any other (it spends retries, and the last raises an operator task). */
@@ -7859,6 +7917,9 @@ export async function processClaimedEntry(
       // o3d-q0x56.2: IMS's own settlement rate for this payment, or a named refusal - decided before any claim, fence or request.
       const billPaymentRate = await xeroPaymentCurrencyRate('BILL_PAYMENT', payload)
       if (!billPaymentRate.ok) return { success: false, error: billPaymentRate.error }
+      // The ledger already holds this bill as paid, or would be overpaid: refused before any account lookup, claim fence or request. See billPaymentLedgerRefusal.
+      const ledgerRefusal = await billPaymentLedgerRefusal({ entryId, lease, referenceType, referenceId, accountingInvoiceId, amount })
+      if (ledgerRefusal) return ledgerRefusal
       // Resolve bank account — accept either Xero AccountID (preferred) or a legacy account code.
       const account = await db.accountingAccount.findFirst({
         where: { connector: XERO_CONNECTOR, OR: [{ externalAccountId: bankAccountId }, { code: bankAccountId }] },
