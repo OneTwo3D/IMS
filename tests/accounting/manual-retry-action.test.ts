@@ -52,6 +52,8 @@ const state = {
   /** Probe answers by settlementProbeKey; anything unlisted answers "the ledger is empty". */
   probes: new Map<string, LedgerSettlementProbe>(),
   probeCalls: [] as string[],
+  /** Earlier activity entries, as the previously-refused lookup reads them. */
+  history: [] as Array<{ metadata: unknown }>,
 }
 
 const SELECTABLE = new Set(['id', 'type', 'referenceType', 'referenceId', 'payload', 'status', 'connector', 'attemptRevision'])
@@ -142,7 +144,10 @@ mock.module('@/lib/auth/server', {
 mock.module('next/cache', { namedExports: { revalidatePath: () => {} } })
 mock.module('@/lib/activity-log', {
   namedExports: {
-    logActivity: async (entry: { action: string; metadata?: Record<string, unknown> }) => { state.activities.push(entry) },
+    logActivity: async (entry: { action: string; metadata?: Record<string, unknown> }) => {
+      state.activities.push(entry)
+      if (entry.action === 'xero_manual_retry_refused' || entry.action === 'xero_manual_retry_probe_rate_limited') state.history.push({ metadata: entry.metadata })
+    },
     logActivityPersisted: async () => true,
   },
 })
@@ -150,6 +155,7 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       accountingSyncLog: syncLogClient('-'),
+      activityLog: { findMany: async () => state.history },
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
         const label = `tx${++txCounter}`
         return fn({
@@ -223,6 +229,7 @@ function seed(connector: string) {
   state.events = []
   state.probes = new Map()
   state.probeCalls = []
+  state.history = []
 }
 
 const statusOf = (id: string) => state.rows.find((r) => r.id === id)?.status
@@ -564,7 +571,7 @@ test('xero: "Retry All" re-queues only the rows created after the live-from inst
   })
 })
 
-// A bulk retry makes at most MAX_LEDGER_PROBES_PER_RETRY ledger reads (Xero allows 60 a minute per tenant).
+// A bulk retry makes at most MAX_LEDGER_FETCHES_PER_RETRY ledger reads (Xero allows 60 a minute per tenant).
 function seedBacklog(count: number) {
   clock = 0
   state.rows = Array.from({ length: count }, (_, i) =>
@@ -573,17 +580,18 @@ function seedBacklog(count: number) {
   state.events = []
   state.probes = new Map()
   state.probeCalls = []
+  state.history = []
 }
 
 test('xero: a bulk retry over more failed payments than the probe bound reads only the bound and reports the rest as not attempted, with no warnings for them', async () => {
-  const { MAX_LEDGER_PROBES_PER_RETRY } = await import('@/lib/domain/accounting/followup-retry-guard')
-  const total = MAX_LEDGER_PROBES_PER_RETRY + 7
+  const { MAX_LEDGER_FETCHES_PER_RETRY } = await import('@/lib/domain/accounting/followup-retry-guard')
+  const total = MAX_LEDGER_FETCHES_PER_RETRY + 7
   seedBacklog(total)
   const retry = await load(ACTIONS[0])
   const result = await retry()
-  assert.equal(state.probeCalls.length, MAX_LEDGER_PROBES_PER_RETRY)
+  assert.equal(state.probeCalls.length, MAX_LEDGER_FETCHES_PER_RETRY)
   assert.equal(result.success, true)
-  assert.equal(result.reset, MAX_LEDGER_PROBES_PER_RETRY)
+  assert.equal(result.reset, MAX_LEDGER_FETCHES_PER_RETRY)
   assert.equal(result.notAttempted, 7)
   assert.equal(result.refused, undefined, 'not attempted is not a refusal')
   assert.equal(state.rows.filter((r) => r.status === 'FAILED').length, 7, 'the rest stay FAILED')
@@ -620,4 +628,57 @@ test('xero: a 429 on the first read refuses that row and reports the rest not at
   assert.equal(result.reset, 0)
   assert.equal(result.refused, 1)
   assert.equal(result.notAttempted, 2)
+})
+
+test('xero: starvation: 45 permanently refused old documents do not keep newer ones from being reached across clicks', async () => {
+  seedBacklog(45 + 10)
+  // The oldest 45 are held by the ledger for good.
+  for (let i = 0; i < 45; i++) {
+    state.probes.set(`INVOICE_PAYMENT inv-p${i} `, { ok: true, provedComplete: true, records: [{ amount: toDecimal(10), date: '2026-08-01', id: `PAY-${i}` }] })
+  }
+  const retry = await load(ACTIONS[0])
+  const first = await retry()
+  assert.equal(first.reset, 0)
+  const afterFirst = state.rows.filter((r) => r.status === 'PENDING').length
+  assert.equal(afterFirst, 0, 'the first click spent its 40 reads on the oldest, all refused')
+  const second = await retry()
+  assert.ok(second.reset >= 10, `the second click reaches the newer documents first (reset ${second.reset})`)
+  for (let i = 45; i < 55; i++) assert.equal(statusOf(`p${i}`), 'PENDING', `p${i} reached`)
+})
+
+test('xero: a row whose probe got a 429 but is refused for ANOTHER reason keeps its own refusal warning', async () => {
+  seedBacklog(1)
+  state.rows.push(row({ id: 'q1', connector: 'xero', type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-p0', status: 'FAILED', payload: payload('inv-p0', { paymentId: 'other' }) }))
+  state.probes.set('INVOICE_PAYMENT inv-p0 ', { ok: false, reason: 'HTTP 429' })
+  // two failed rows, two tokens, one document: refused as ambiguous (multi-token), not as ledger-unknown
+  const retry = await load(ACTIONS[0])
+  const result = await retry()
+  assert.equal(result.reset, 0)
+  assert.ok(state.activities.some((a) => a.action === 'xero_manual_retry_refused'), 'the multi-token refusal is warned on its own')
+  assert.equal(state.activities.filter((a) => a.action === 'xero_manual_retry_probe_rate_limited').length, 0)
+})
+
+test('xero: the per-row retry keeps its own refusal action on a 429 and never mentions Retry All', async () => {
+  seedBacklog(1)
+  state.probes.set('INVOICE_PAYMENT inv-p0 ', { ok: false, reason: 'HTTP 429' })
+  const retry = await load(ACTIONS[0])
+  const result = await retry('p0')
+  assert.equal(result.success, false)
+  assert.doesNotMatch(String(result.error), /Retry All/)
+  assert.equal(state.activities.filter((a) => a.action === 'xero_manual_retry_refused').length, 1)
+  assert.equal(state.activities.filter((a) => a.action === 'xero_manual_retry_probe_rate_limited').length, 0)
+})
+
+test('xero: the summary names a daily limit differently and never prints "0 further"', async () => {
+  seedBacklog(2)
+  state.probes.set('INVOICE_PAYMENT inv-p0 ', { ok: false, reason: 'Xero HTTP 429 retry after 3600000ms' })
+  const retry = await load(ACTIONS[0])
+  await retry()
+  const summary = state.activities.find((a) => a.action === 'xero_manual_retry_probe_rate_limited')
+  assert.ok(summary)
+  assert.doesNotMatch(String(summary.description), /Wait a minute/)
+  const quiet = (seedBacklog(1), state.probes.set('INVOICE_PAYMENT inv-p0 ', { ok: false, reason: 'HTTP 429' }), await retry())
+  assert.equal(quiet.notAttempted, undefined)
+  const last = state.activities.filter((a) => a.action === 'xero_manual_retry_probe_rate_limited').at(-1)
+  assert.doesNotMatch(String(last?.description), /0 further/)
 })

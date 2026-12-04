@@ -95,3 +95,10 @@ export function rateLimitDeferralsOf(entry: { attemptRevision?: number | null; r
 export function isRateLimitError(message: string): boolean {
   return /rate limit|rate limited|http 429|status 429/i.test(message) || isOutboundWriteHeldText(message) || parseLocalBudgetRefusal(message) != null
 }
+
+/** A 429 that waiting a minute will not clear: IMS's own day budget, or a Retry-After long enough to be Xero's daily limit. */
+export function isDailyShapedRateLimit(message: string): boolean {
+  if (parseLocalBudgetRefusal(message)?.kind === 'day') return true
+  const hinted = message.match(/retry after (\d{1,12})ms/i)
+  return hinted != null && Number.parseInt(hinted[1] ?? '0', 10) > DAILY_SHAPED_RETRY_AFTER_MS
+}

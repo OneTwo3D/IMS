@@ -101,7 +101,7 @@ export type RetryCandidateRow = {
  */
 export type ManualRetryPlan =
   | { action: 'allow' }
-  | { action: 'refuse'; reason: string; tokenCount: number }
+  | { action: 'refuse'; reason: string; tokenCount: number; /** Set when the refusal is only that the ledger could not be read. */ cause?: 'ledger-unknown' }
 
 /**
  * Every sync type whose remote call MOVES MONEY.
@@ -120,13 +120,14 @@ export const MONEY_MOVING_SYNC_TYPES = new Set([
 ])
 
 /**
- * The most ledger reads one bulk retry click may make. Xero allows 60 calls a minute per tenant (IMS's own budget stops at 55 and
- * other traffic shares it), so a click over a larger backlog reads this many documents and reports the rest as not attempted.
+ * The most ledger FETCHES (GETs) one bulk retry click may spend. Xero allows 60 calls a minute per tenant (IMS's own budget stops at 55 and
+ * other traffic shares it). A probe usually costs one fetch but a credit-note allocation probe can cost many, so fetches are counted, not
+ * documents; the check happens before each probe, so the last probe may overshoot.
  */
-export const MAX_LEDGER_PROBES_PER_RETRY = 40
+export const MAX_LEDGER_FETCHES_PER_RETRY = 40
 
 export function notAttemptedMessage(count: number): string {
-  return `${count} failed row${count === 1 ? ' was' : 's were'} not attempted — run Retry All again.`
+  return `${count} failed row${count === 1 ? ' was' : 's were'} not attempted: to check ${count === 1 ? 'it' : 'them'} against the ledger and re-queue what is safe, run Retry All again.`
 }
 
 export function isMoneyMovingSyncType(type: string): boolean {
@@ -409,6 +410,7 @@ export function planManualRetry(params: {
   if (settlement.outcome === 'unknown') {
     return {
       action: 'refuse',
+      cause: 'ledger-unknown',
       tokenCount: tokens.size,
       reason: `IMS could not establish whether the attempt for ${reference} already reached the `
         + `ledger (${settlement.reason}). A manual retry is too late for the remote to deduplicate `
