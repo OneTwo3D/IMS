@@ -71,7 +71,8 @@ import { readFileSync } from 'node:fs'
 import { xeroGet, xeroPost, xeroPut } from '../lib/connectors/xero/api.ts'
 import { syncChartOfAccounts } from '../lib/connectors/xero/accounts.ts'
 import { xeroReportTaxType } from '../lib/connectors/xero/tax-rate-report-type.ts'
-import { serializeXeroReleaseWitness, xeroPinEstablishmentStatements } from '../lib/connectors/xero/tenant-guard.ts'
+import { serializeXeroReleaseWitness } from '../lib/connectors/xero/tenant-guard.ts'
+import { establishXeroPinRaw } from '../lib/connectors/xero/raw-pin-establishment.ts'
 
 const REQUIRED_TENANT = 'Demo Company (UK)'
 const TEMPLATE_PATH = new URL('./xero-demo-template.json', import.meta.url).pathname
@@ -167,9 +168,10 @@ async function guardTenant(db: Client) {
   if (!DRY_RUN && !REMAP_ONLY) {
     await db.query('begin')
     try {
-      for (const statement of xeroPinEstablishmentStatements(tenantId)) {
-        await db.query(statement.text, statement.values)
-      }
+      // The pin statements AND the organisation-change rule for the account mapping (a re-pin to a NEW tenant clears
+      // the previous organisation's codes; a mapping with no recorded owner refuses), shared with the OAuth bind.
+      const outcome = await establishXeroPinRaw(db, tenantId)
+      log(`account mapping: ${outcome.decision}`)
       await db.query('commit')
     } catch (e) {
       await db.query('rollback')

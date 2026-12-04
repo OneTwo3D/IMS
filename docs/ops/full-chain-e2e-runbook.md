@@ -230,6 +230,11 @@ it will **not** restore stage on the new owner's behalf.
      `XERO_BLOCKED_TENANT_IDS` needs an edit. Re-consent from **one** tab: two callbacks in flight at
      once bind one organisation and the other is refused, telling you to disconnect and retry.
 
+     `provision-xero-demo.ts` re-pins with the same account-mapping rule as an OAuth reconnect: a re-pin to a NEW
+     organisation clears the previous organisation's account codes, payment-account map, tax types and cached chart
+     (and switches sync off); the same organisation keeps them; a mapping with no recorded owner makes the script
+     refuse before writing the pin (confirm the mapping owner in the Xero settings, or clear it, then run again).
+
      If you clear the pin from the database instead, use
      `provision-xero-demo.ts --clear-tenant-pin` — it deletes the pin **and** records the release on
      the token row in one transaction. Deleting the `xero_expected_tenant_id` row by hand does not,
