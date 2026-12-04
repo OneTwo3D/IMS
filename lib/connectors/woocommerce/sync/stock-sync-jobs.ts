@@ -154,6 +154,7 @@ async function closeIfSuperseded(job: IntegrationOutboxRow): Promise<boolean> {
  * A live (unexpired) PROCESSING row, or any other status, is folded into as before.
  */
 async function resolveStockOutboxKey(productId: string, now: Date): Promise<string> {
+  // Reached ONLY after the producer-side verdict let the enqueue through (see enqueueStockOutboxRow): under the hold nothing here runs.
   const base = wcStockSyncIdempotencyKey(productId)
   const rows = await db.integrationOutbox.findMany({
     where: {
@@ -186,6 +187,22 @@ async function resolveStockOutboxKey(productId: string, now: Date): Promise<stri
     metadata: { productId, parkedOutboxId: newest.id, lockedAt: newest.lockedAt?.toISOString() ?? null, newIdempotencyKey: nextKey },
   }).catch(() => undefined)
   return nextKey
+}
+
+
+type StockOutboxEnqueue = Omit<Parameters<typeof enqueueIntegrationOutbox>[0], 'connector' | 'operation' | 'idempotencyKey'>
+
+/**
+ * Enqueue under the ORIGINAL key first, so the producer-side verdict (the hold) is asked exactly as before and a shadowed write reads and
+ * creates nothing. Only a write that passed is then resolved to the right generation: when that is a later one, the enqueue is repeated under it.
+ */
+async function enqueueStockOutboxRow(productId: string, now: Date, input: StockOutboxEnqueue) {
+  const baseKey = wcStockSyncIdempotencyKey(productId)
+  const row = await enqueueIntegrationOutbox({ connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: baseKey, ...input })
+  if (isOutboxEnqueueShadowed(row)) return row
+  const key = await resolveStockOutboxKey(productId, now)
+  if (key === baseKey) return row
+  return await enqueueIntegrationOutbox({ connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: key, ...input })
 }
 
 function samePayload(left: unknown, right: unknown): boolean {
@@ -364,10 +381,7 @@ async function migrateLegacyWcStockSyncJobs(productIds?: string[], limit = 100):
   })
 
   for (const job of jobs) {
-    const row = await enqueueIntegrationOutbox({
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      idempotencyKey: await resolveStockOutboxKey(job.productId, new Date()),
+    const row = await enqueueStockOutboxRow(job.productId, new Date(), {
       payloadJson: buildWcStockSyncOutboxPayload(
         job.productId,
         job.reason,
@@ -428,10 +442,7 @@ export async function enqueueWcStockSyncJobs(
 
   const queuedScope: string[] = []
   for (const productId of scope) {
-    const row = await enqueueIntegrationOutbox({
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      idempotencyKey: await resolveStockOutboxKey(productId, now),
+    const row = await enqueueStockOutboxRow(productId, now, {
       payloadJson: buildWcStockSyncOutboxPayload(productId, reason, options),
       nextAttemptAt: now,
       producer: { subjectType: 'Product', subjectId: productId, summary: { reason, force: options?.force === true } },
@@ -651,18 +662,12 @@ export async function processQueuedWcStockSyncJobs(options?: {
       // Whatever the outcome (success, failure, throw), and ONLY when a newer generation exists: that is the case in which a newer quantity
       // may already be on its way and this older send could land after it. An overrun on the newest row has nothing to re-order against,
       // and queueing from it would re-arm the row past its backoff and attempt cap.
-      let reassert = false
       try {
-        reassert = clock().getTime() - job.lockedAt.getTime() > WC_STOCK_SYNC_LEASE_MS && await hasNewerStockGeneration(job)
-      } catch {
-        reassert = false
-      }
-      if (reassert) {
-        try {
+        if (clock().getTime() - job.lockedAt.getTime() > WC_STOCK_SYNC_LEASE_MS && await hasNewerStockGeneration(job)) {
           await enqueueWcStockSyncJobs([payload.productId], 'IMS_CHANGE', { force: true })
-        } catch (error) {
-          summary.errors.push(`Product ${payload.productId}: could not queue the forced stock push after a lease overrun: ${error instanceof Error ? error.message : String(error)}`)
         }
+      } catch (error) {
+        summary.errors.push(`Product ${payload.productId}: could not queue the forced stock push after a lease overrun: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }

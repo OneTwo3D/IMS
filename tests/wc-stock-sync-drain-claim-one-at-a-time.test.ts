@@ -20,7 +20,7 @@ let pushThrows = false
 const forcedEnqueues: Array<{ productId: string; force: unknown }> = []
 
 mock.module('@/lib/db', {
-  namedExports: { db: { integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null, findMany: async () => newerGenerationRows }, stockSyncJob: { findMany: async () => [] }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
+  namedExports: { db: { integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null, findMany: async (a: { where: { OR?: unknown } }) => (a.where.OR ? [] : newerGenerationRows) }, stockSyncJob: { findMany: async () => [] }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined } })
 mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
