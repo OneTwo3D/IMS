@@ -453,18 +453,24 @@ export async function processShoppingOrderCompletions(options?: { idempotencyKey
 }
 
 /**
- * Durably schedule the storefront CANCEL or HOLD push for an order, INSIDE the transaction that flips it
+ * Durably schedule the storefront CANCEL, HOLD or HOLD-RELEASE push for an order, INSIDE the transaction that flips it
  * (o3d-6ldlj). Connector-neutral: each connector that pushes these owns its own jobs. Returns the job's
  * reference for the post-commit immediate attempt, or null when no connector has anything to push.
  */
 export async function scheduleShoppingOrderStatusPush(
   tx: Parameters<typeof import('@/lib/connectors/woocommerce/sync/order-status-jobs').scheduleWcOrderCancel>[0],
-  input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD'; flippedAt: Date },
+  input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD' | 'RELEASED_FROM_HOLD'; flippedAt: Date },
 ): Promise<import('@/lib/connectors/woocommerce/sync/order-status-jobs').WcOrderStatusJobRef | null> {
-  const { scheduleWcOrderCancel, scheduleWcOrderHold } = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')
-  return input.target === 'CANCELLED'
-    ? scheduleWcOrderCancel(tx, input)
-    : scheduleWcOrderHold(tx, input)
+  const { scheduleWcOrderCancel, scheduleWcOrderHold, scheduleWcOrderReleaseHold } = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')
+  switch (input.target) {
+    case 'CANCELLED': return scheduleWcOrderCancel(tx, input)
+    case 'ON_HOLD': return scheduleWcOrderHold(tx, input)
+    case 'RELEASED_FROM_HOLD': return scheduleWcOrderReleaseHold(tx, input)
+    default: {
+      const unhandled: never = input.target
+      throw new Error(`unhandled storefront status push target ${String(unhandled)}`)
+    }
+  }
 }
 
 /** Drain/attempt the scheduled storefront cancel/hold pushes (post-commit immediate attempt and the cron). */

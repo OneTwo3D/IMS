@@ -119,7 +119,11 @@ export type WcStatusPushEligibility =
   | 'ineligible-needs-operator'
   | 'ineligible-unknown'
 
-export type WcStatusPushTarget = { wc: 'cancelled'; ims: 'CANCELLED' } | { wc: 'on-hold'; ims: 'ON_HOLD' }
+export type WcStatusPushTarget =
+  | { wc: 'cancelled'; ims: 'CANCELLED' }
+  | { wc: 'on-hold'; ims: 'ON_HOLD' }
+  /** RELEASING A HOLD: the only write that may go over an `on-hold` store order, and over nothing else. */
+  | { wc: 'processing'; ims: 'PROCESSING' }
 
 /**
  * WooCommerce's OWN slugs and what each means for a cancel / hold, decided from the SLUG and never from the
@@ -153,6 +157,11 @@ export function classifyWcStatusPushEligibility(input: {
   if (slug === WC_PARTIAL_SHIPPED_STATUS || slug === withdrawal.submitted || slug === withdrawal.approved) {
     return 'ineligible-needs-operator'
   }
+  // 1b. RELEASING A HOLD moves WooCommerce from `on-hold` to `processing` and nothing else. By SLUG (never the mapping): a row
+  // mapping `on-hold` to anything must not change that. Every other status is not ours to move: pending / failed (unpaid, so
+  // `processing` would be a false payment), a custom status, anything unreadable. An operator decides.
+  if (target.wc === 'processing') return slug === 'on-hold' ? 'eligible' : 'ineligible-needs-operator'
+
   const canonical = Object.hasOwn(CANONICAL_PUSH_MEANING, slug) ? CANONICAL_PUSH_MEANING[slug] : null
   if (canonical !== null) return canTransitionSalesOrder(canonical, target.ims) ? 'eligible' : 'ineligible-unknown'
 
@@ -188,6 +197,9 @@ export function describeWcStatusPushOperatorCause(input: {
   }
   if (slug === withdrawal.approved) {
     return `it is "${slug}": an EU right-of-withdrawal request was approved`
+  }
+  if (target.wc === 'processing') {
+    return `it is "${slug}", not on-hold: releasing a hold only moves an on-hold store order to processing`
   }
   if (reading.imsStatus === target.ims) {
     return `it is the custom status "${slug}", which your Status Mapping reads as ${target.ims}, the state IMS is pushing, so IMS cannot tell what your store does with that status`

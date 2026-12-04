@@ -85,7 +85,14 @@ mock.module('@/lib/auth/server', {
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 
-function classify(status: string, target: 'cancelled' | 'on-hold'): FacadeResult | null {
+function classify(status: string, target: 'cancelled' | 'on-hold' | 'processing'): FacadeResult | null {
+  if (target === 'processing') {
+    // A hold release moves WooCommerce from on-hold to processing and from nothing else.
+    if (status === 'processing') return { success: true, outcome: { kind: 'already-at-target' } }
+    if (status === 'completed' || status === 'refunded' || status === 'cancelled') return { success: true, outcome: { kind: 'ineligible', wcStatus: status, class: 'finalised' } }
+    if (status === 'on-hold') return null
+    return { success: true, outcome: { kind: 'ineligible', wcStatus: status, class: 'needs-operator', detail: `it is "${status}", not on-hold: releasing a hold only moves an on-hold store order to processing` } }
+  }
   if (status === target) return { success: true, outcome: { kind: 'already-at-target' } }
   if (status === 'completed' || status === 'refunded' || (status === 'cancelled' && target === 'on-hold')) {
     return { success: true, outcome: { kind: 'ineligible', wcStatus: status, class: 'finalised' } }
@@ -104,8 +111,9 @@ mock.module('@/lib/shopping', {
     processShoppingOrderCompletions: async () => ({}),
     scheduleShoppingOrderCompletion: async () => null,
     // The REAL jobs behind the facade's names.
-    scheduleShoppingOrderStatusPush: async (tx: never, input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD'; flippedAt: Date }) => {
+    scheduleShoppingOrderStatusPush: async (tx: never, input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD' | 'RELEASED_FROM_HOLD'; flippedAt: Date }) => {
       const jobs = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')
+      if (input.target === 'RELEASED_FROM_HOLD') return jobs.scheduleWcOrderReleaseHold(tx, input)
       return input.target === 'CANCELLED' ? jobs.scheduleWcOrderCancel(tx, input) : jobs.scheduleWcOrderHold(tx, input)
     },
     processShoppingOrderStatusPushes: async (options?: object) => {
@@ -140,7 +148,7 @@ mock.module('@/lib/shopping', {
         }
       }
       if (wc.readFails) return { success: false, error: 'WooCommerce: HTTP 503', outcome: { kind: 'read-failed', error: 'HTTP 503' } }
-      const target = status === 'CANCELLED' ? 'cancelled' : 'on-hold'
+      const target = status === 'CANCELLED' ? 'cancelled' : (status === 'PROCESSING' ? 'processing' : 'on-hold')
       const verdict = classify(wc.status, target)
       if (verdict) return verdict
       // What the connector does right before its PUT.
@@ -215,11 +223,11 @@ async function loadDeps() {
 type Deps = Awaited<ReturnType<typeof loadDeps>>
 
 type Kind = {
-  name: 'cancel' | 'hold'
-  operation: 'order.cancel' | 'order.hold'
+  name: 'cancel' | 'hold' | 'release-hold'
+  operation: 'order.cancel' | 'order.hold' | 'order.release-hold'
   workerId: string
-  ims: 'CANCELLED' | 'ON_HOLD'
-  wcTarget: 'cancelled' | 'on-hold'
+  ims: 'CANCELLED' | 'ON_HOLD' | 'PROCESSING'
+  wcTarget: 'cancelled' | 'on-hold' | 'processing'
   schedule: Deps['scheduleWcOrderCancel']
   process: Deps['processWcOrderCancelJobs']
 }
@@ -1346,4 +1354,198 @@ test('o3d-6ldlj (arm 29c): the order.complete drain behaves the same — claimed
   assert.equal(await deps.db.integrationOutbox.count({ where: { idempotencyKey: { in: keys }, status: 'PROCESSING' } }), 0)
   assert.equal(await deps.parkStaleWcOrderStatusClaims(new Date(rig.clock().getTime() + 60_000)), 0)
   assert.deepEqual((await Promise.all(keys.map((k) => rowOf(deps, k)))).map((r) => r.status), Array(5).fill('SUCCEEDED'))
+})
+
+// ───────────────────────────── RELEASING A HOLD (order.release-hold) ─────────────────────────────
+
+const releaseKind = (deps: Deps): Kind => ({
+  name: 'release-hold',
+  operation: 'order.release-hold',
+  workerId: 'woocommerce-order-release-hold',
+  ims: 'PROCESSING',
+  wcTarget: 'processing',
+  schedule: deps.scheduleWcOrderReleaseHold,
+  process: deps.processWcOrderReleaseHoldJobs,
+})
+
+test('hold release (arm R1): releasing an order whose hold LANDED enqueues in the locked transaction and the post-commit attempt pushes processing — from every despatch-pending release target', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  let evaluated = 0
+  for (const target of ['PROCESSING', 'ALLOCATED'] as const) {
+    resetWc()
+    const orderId = await newOrder(deps, `release-${target}`, 'ON_HOLD')
+    wc.status = 'on-hold' // the hold landed in the store
+    assert.equal((await rowsForOrder(deps, orderId)).length, 0, 'precondition: no row before the release')
+    assert.deepEqual(await transition(deps, orderId, target, { pushStatusToWooCommerce: true }), { success: true })
+    assert.equal((await deps.db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).status, target)
+    const rows = await rowsForOrder(deps, orderId)
+    assert.equal(rows.length, 1, `${target}: exactly one durable row, written with the flip`)
+    assert.equal(rows[0].operation, 'order.release-hold')
+    await until(async () => (await rowsForOrder(deps, orderId))[0].status === 'SUCCEEDED', `${target} release attempt`)
+    assert.equal(wc.puts, 1, `${target}: one PUT`)
+    assert.deepEqual(wc.putLog, ['processing'])
+    assert.equal(wc.status, 'processing', 'the store order is no longer on hold')
+    evaluated++
+  }
+  assert.equal(evaluated, 2)
+})
+
+test('hold release (arm R2): NO row for a WooCommerce-driven release (pushStatusToWooCommerce:false) or an unlinked order, and no row for a move OUT of a hold that is not a release', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  resetWc()
+  const driven = await newOrder(deps, 'release-driven', 'ON_HOLD')
+  assert.deepEqual(await transition(deps, driven, 'PROCESSING', { pushStatusToWooCommerce: false }), { success: true })
+  assert.equal((await deps.db.salesOrder.findUniqueOrThrow({ where: { id: driven } })).status, 'PROCESSING', 'precondition: the flip itself happened')
+  assert.equal((await rowsForOrder(deps, driven)).length, 0)
+  const unlinked = await newOrder(deps, 'release-unlinked', 'ON_HOLD', { linked: false })
+  assert.deepEqual(await transition(deps, unlinked, 'PROCESSING', { pushStatusToWooCommerce: true }), { success: true })
+  assert.equal((await rowsForOrder(deps, unlinked)).length, 0)
+  // PROCESSING -> ALLOCATED is not a release of a hold.
+  const plain = await newOrder(deps, 'release-not-a-hold', 'PROCESSING')
+  assert.deepEqual(await transition(deps, plain, 'ALLOCATED', { pushStatusToWooCommerce: true }), { success: true })
+  assert.equal((await rowsForOrder(deps, plain)).length, 0)
+  assert.equal(wc.gets, 0, 'and not one WooCommerce request was made')
+})
+
+test('hold release (arm R3): a store order that is already COMPLETED, REFUNDED or CANCELLED is not touched — zero PUTs, a WARNING, a settled row and no exception; one already at processing is a success with zero PUTs', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const release = releaseKind(deps)
+  let evaluated = 0
+  for (const slug of ['completed', 'refunded', 'cancelled']) {
+    resetWc()
+    wc.status = slug
+    const { key } = await newRow(deps, release, `release-final-${slug}`, 'PROCESSING')
+    const run = await release.process({ idempotencyKeys: [key] })
+    assert.equal(run.claimed, 1, `${slug}: precondition: the row was claimed`)
+    assert.equal(wc.gets, 1, `${slug}: precondition: the store was read`)
+    assert.equal(wc.puts, 0, `${slug}: nothing written over a settled order`)
+    assert.equal(wc.status, slug)
+    assert.equal((await rowOf(deps, key)).status, 'SUCCEEDED', `${slug}: left alone is a settled outcome, not an exception`)
+    assert.equal(activity.filter((a) => a.action === 'wc_status_push_left_alone' && a.level === 'WARNING').length, 1, `${slug}: a WARNING says so`)
+    assert.match(String(activity.find((a) => a.action === 'wc_status_push_left_alone')?.description), /released from hold order/)
+    evaluated++
+  }
+  resetWc()
+  wc.status = 'processing' // the hold never landed
+  const { key } = await newRow(deps, release, 'release-never-held', 'PROCESSING')
+  await release.process({ idempotencyKeys: [key] })
+  assert.equal(wc.puts, 0)
+  assert.equal((await rowOf(deps, key)).status, 'SUCCEEDED')
+  evaluated++
+
+  resetWc()
+  wc.status = 'pending' // not on-hold: not ours to move
+  const operator = await newRow(deps, release, 'release-pending', 'PROCESSING')
+  await release.process({ idempotencyKeys: [operator.key] })
+  assert.equal(wc.puts, 0)
+  const parked = await rowOf(deps, operator.key)
+  assert.equal(parked.status, 'PERMANENT_FAILED', 'a status that is not on-hold needs an operator at once')
+  assert.match(String(parked.lastError), /hold release/)
+  evaluated++
+  assert.equal(evaluated, 5)
+})
+
+test('hold release (arm R4): under the outbound-write hold the release is SHADOWED — no row at enqueue — and a row queued before the hold is not claimed, not sent and spends no attempt', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const { PRODUCER_HOLD_ENFORCED_ENV } = await import('@/lib/security/producer-disposition-constants')
+  const { OUTBOUND_GRANT_ENV } = await import('@/lib/security/outbound-write-hold-constants')
+  const release = releaseKind(deps)
+  resetWc()
+  wc.status = 'on-hold'
+  const queued = await newRow(deps, release, 'release-queued-before-hold', 'PROCESSING') // queued while the hold was off
+  const orderId = await newOrder(deps, 'release-shadowed', 'ON_HOLD')
+  const saved = [process.env[PRODUCER_HOLD_ENFORCED_ENV], process.env[OUTBOUND_GRANT_ENV.woocommerce]]
+  process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'woocommerce'
+  process.env[OUTBOUND_GRANT_ENV.woocommerce] = 'https://shop.example.com'
+  try {
+    assert.deepEqual(await transition(deps, orderId, 'PROCESSING', { pushStatusToWooCommerce: true }), { success: true })
+    assert.equal((await deps.db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).status, 'PROCESSING', 'precondition: the release itself committed as it would without the storefront job')
+    assert.equal((await rowsForOrder(deps, orderId)).length, 0, 'shadowed: no durable job exists')
+    const run = await release.process({ idempotencyKeys: [queued.key] })
+    assert.equal(run.claimed, 0, 'the drain stands down')
+    const row = await rowOf(deps, queued.key)
+    assert.equal(row.status, 'PENDING')
+    assert.equal(row.attempts, 0, 'no attempt spent')
+  } finally {
+    if (saved[0] === undefined) delete process.env[PRODUCER_HOLD_ENFORCED_ENV]; else process.env[PRODUCER_HOLD_ENFORCED_ENV] = saved[0]
+    if (saved[1] === undefined) delete process.env[OUTBOUND_GRANT_ENV.woocommerce]; else process.env[OUTBOUND_GRANT_ENV.woocommerce] = saved[1]
+  }
+  assert.equal(wc.gets + wc.puts, 0, 'not one WooCommerce request while held')
+})
+
+test('hold release (arm R5): a HOLD followed quickly by a RELEASE never leaves the store on-hold — hold PUT on the wire, order released, the release waits its turn, then WooCommerce ends processing', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const [, hold] = kindsOf(deps)
+  const release = releaseKind(deps)
+  resetWc()
+  const orderId = await newOrder(deps, 'hold-release-race', 'ON_HOLD')
+  const holdRef = await deps.db.$transaction((tx) => hold.schedule(tx, { orderId, flippedAt: new Date(1_760_000_500_000) }))
+  assert.ok(holdRef)
+  const putGate = pausePut()
+  const holdRun = hold.process({ idempotencyKeys: [holdRef.key], attemptDeadlineMs: 600_000 })
+  await putGate.reached.promise
+  assert.equal(wc.puts, 0, 'precondition: the hold PUT is on the wire, not applied')
+
+  // The operator releases the hold while the hold PUT is delayed; the release job is due at once.
+  await setImsStatus(deps, orderId, 'PROCESSING')
+  const releaseRef = await deps.db.$transaction((tx) => release.schedule(tx, { orderId, flippedAt: new Date(1_760_000_600_000) }))
+  assert.ok(releaseRef)
+  assert.equal(releaseRef.operation, 'order.release-hold')
+  const early = await release.process({ idempotencyKeys: [releaseRef.key] })
+  assert.equal(early.claimed, 0, 'the release is DEFERRED while the hold PUT is in flight for the same order')
+  assert.equal(wc.puts, 0)
+  assert.equal((await rowOf(deps, releaseRef.key)).attempts, 0, 'deferral burns no attempt')
+
+  putGate.release.resolve() // the delayed hold PUT lands
+  await holdRun
+  assert.equal(wc.status, 'on-hold', 'precondition: the hold landed first (the store IS on-hold right now)')
+  const holdRow = await rowOf(deps, holdRef.key)
+  assert.equal(holdRow.status, 'RETRYABLE_FAILED', 'the hold job does not report done: IMS no longer wants on-hold')
+
+  const run = await release.process({ idempotencyKeys: [releaseRef.key] })
+  assert.equal(run.claimed, 1)
+  assert.equal(wc.status, 'processing', 'FINAL WooCommerce status is the latest IMS intent: not on-hold')
+  assert.deepEqual(wc.putLog, ['on-hold', 'processing'], 'sequenced: the hold first, the release last')
+  assert.equal((await rowOf(deps, releaseRef.key)).status, 'SUCCEEDED')
+
+  const getsBefore = wc.gets
+  await hold.process({ idempotencyKeys: [holdRef.key], now: new Date(holdRow.nextAttemptAt!.getTime() + 1) })
+  assert.equal(wc.gets, getsBefore, 'the hold job is superseded: zero further WooCommerce requests')
+  assert.equal(wc.status, 'processing')
+
+  // And when the release is claimed FIRST (the hold PUT never went out), the hold job is superseded and the store is simply left at processing.
+  resetWc()
+  const second = await newOrder(deps, 'hold-release-quick', 'ON_HOLD')
+  const h2 = await deps.db.$transaction((tx) => hold.schedule(tx, { orderId: second, flippedAt: new Date(1_760_000_700_000) }))
+  await setImsStatus(deps, second, 'PROCESSING')
+  const r2 = await deps.db.$transaction((tx) => release.schedule(tx, { orderId: second, flippedAt: new Date(1_760_000_800_000) }))
+  assert.ok(h2 && r2)
+  await release.process({ idempotencyKeys: [r2.key] })
+  await hold.process({ idempotencyKeys: [h2.key] })
+  assert.equal(wc.puts, 0, 'the store never left processing, so nothing was written at all')
+  assert.equal(wc.status, 'processing')
+  assert.deepEqual([(await rowOf(deps, h2.key)).status, (await rowOf(deps, r2.key)).status], ['SUCCEEDED', 'SUCCEEDED'])
+})
+
+test('hold release (arm R6): a release that is itself superseded (held again or cancelled before it ran) sends ZERO WooCommerce requests', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const release = releaseKind(deps)
+  let evaluated = 0
+  for (const imsNow of ['ON_HOLD', 'CANCELLED']) {
+    resetWc()
+    wc.status = 'on-hold'
+    const { key } = await newRow(deps, release, `release-superseded-${imsNow}`, imsNow)
+    const run = await release.process({ idempotencyKeys: [key] })
+    assert.equal(run.claimed, 1, `${imsNow}: precondition: claimed`)
+    assert.equal(wc.gets + wc.puts, 0, `${imsNow}: zero WooCommerce requests`)
+    assert.equal((await rowOf(deps, key)).status, 'SUCCEEDED')
+    evaluated++
+  }
+  assert.equal(evaluated, 2)
 })

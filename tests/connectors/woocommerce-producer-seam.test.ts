@@ -260,7 +260,7 @@ test('DIFFERENTIAL, outbox, switch ON and no grant: NO row is created, one shado
 test('outbox: each of the three order jobs and the stock job is governed; Xero, accounting and sales jobs are never decided here; an unregistered WooCommerce job is a shadow when ON', async () => {
   const { enqueueIntegrationOutbox, isOutboxEnqueueShadowed } = await import('@/lib/domain/integrations/outbox')
   await withEnv(ON, async () => {
-    for (const operation of ['stock.push', 'order.complete', 'order.cancel', 'order.hold']) {
+    for (const operation of ['stock.push', 'order.complete', 'order.cancel', 'order.hold', 'order.release-hold']) {
       const { client, calls } = outboxClient()
       const payloadJson = operation === 'stock.push' ? { productId: 'p', reason: 'IMS_CHANGE' } : { orderId: 'o-1' }
       const result = await enqueueIntegrationOutbox({ connector: 'woocommerce', operation, idempotencyKey: `k:${operation}`, payloadJson, producer: { obligationAt: new Date() } }, { client })

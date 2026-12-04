@@ -223,6 +223,8 @@ export const IMS_TO_WC: Partial<Record<SalesOrderStatus, string>> = {
   SHIPPED: 'completed',
   CANCELLED: 'cancelled',
   ON_HOLD: 'on-hold',
+  // Releasing a hold. Pushed ONLY by the durable `order.release-hold` job, which the classifier limits to an `on-hold` store order.
+  PROCESSING: 'processing',
 }
 
 /**
@@ -324,7 +326,7 @@ export async function pushImsStatusToWc(orderId: string, newStatus: SalesOrderSt
     // of how many this is; only the unreadable status is logged here, as the completion path does.
     const statusPushTarget: WcStatusPushTarget | null = externalStatus === 'cancelled'
       ? { wc: 'cancelled', ims: 'CANCELLED' }
-      : (externalStatus === 'on-hold' ? { wc: 'on-hold', ims: 'ON_HOLD' } : null)
+      : (externalStatus === 'on-hold' ? { wc: 'on-hold', ims: 'ON_HOLD' } : (externalStatus === 'processing' ? { wc: 'processing', ims: 'PROCESSING' } : null))
     if (statusPushTarget) {
       if (currentWc.error) {
         await logActivity({

@@ -1,0 +1,4 @@
+### WooCommerce: releasing a hold in IMS now reaches the store
+- Moving an order out of On hold in IMS used to change nothing in WooCommerce, so a hold that had already landed there stayed on-hold in the store. IMS now saves a durable `woocommerce/order.release-hold` job in the same transaction as the release and pushes `processing`, with the same retries, Sync > Exceptions and Replay as the cancel and hold pushes.
+- The push only ever moves a store order from on-hold to processing, and confirms it from WooCommerce's reply. A completed, refunded or cancelled store order is never touched; any other status (unpaid, partly shipped, EU withdrawal, custom) goes to Sync > Exceptions for an operator. A release that came from WooCommerce itself is never pushed back, and a hold followed quickly by a release ends on processing.
+- Under the outbound-write hold the release is shadowed like the other order pushes.

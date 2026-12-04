@@ -2915,6 +2915,17 @@ export async function applySalesOrderStatusTransition(
                 orderId: id, target: 'ON_HOLD', enabled: ownsStorefrontStatus,
               })
             }
+            // Releasing a hold: the IMS order leaves ON_HOLD for a despatch-pending status. A hold that already landed in
+            // WooCommerce would otherwise stay on-hold in the store. The job is limited to moving an `on-hold` store order to
+            // `processing` (never over a completed, refunded or cancelled one), and is dropped if the order is held again.
+            if (
+              beforeStatus === 'ON_HOLD'
+              && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING')
+            ) {
+              storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
+                orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
+              })
+            }
             if (targetStatus === 'PICKING') {
               const allocCount = await lockedTx.orderAllocation.count({ where: { orderId: id } })
               if (allocCount === 0) {

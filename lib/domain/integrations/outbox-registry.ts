@@ -395,6 +395,26 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
       },
       replay: 'unsafe-to-replay',
     },
+    // RELEASING A HOLD. As `order.hold`, for the opposite flip: IMS moved the order OUT of ON_HOLD (to PROCESSING, or on to
+    // ALLOCATED / PICKING / PACKING), and a hold that had already landed in WooCommerce would otherwise leave the store order
+    // on-hold for ever. A third NAMED operation (its own verdict, its own customer-visible effect: the processing e-mail), same
+    // shape and same verdict as `order.hold`. The classifier lets the PUT go ONLY over an `on-hold` store order; a completed,
+    // refunded or cancelled one is left alone, and any other status (pending, failed, partial-shipped, withdrawal, custom) needs
+    // an operator. Replay is safe because every attempt re-reads IMS and WooCommerce first.
+    'order.release-hold': {
+      name: 'orderReleaseHold',
+      destination: 'woocommerce',
+      schema: WcOrderStatusOutboxPayloadSchema,
+      effects: {
+        keyedBy: 'effect-sequence',
+        guardedEffect: 'the WooCommerce status PUT to processing, behind a fresh IMS re-read, a fresh GET and classifyWcStatusPushEligibility on every attempt',
+        effectsOutsideTheGuard: [
+          'shoppingSyncLog SYNCED row for the status push (read by the webhook echo check)',
+          'logActivity wc_status_pushed / wc_status_push_left_alone / wc_release_hold_retry / wc_release_hold_dead_lettered',
+        ],
+      },
+      replay: 'unsafe-to-replay',
+    },
     // The My Account invoice flag. ONE guarded effect (a PUT of the order meta `_ims_invoice_pdf_available` = yes, an ABSOLUTE constant: two
     // runs, or two runs in the wrong order, leave the same value) followed by effects the guard does not cover (the publication marker row
     // and the activity log). The meta is a constant and nothing computed is delivered late, so a stale reclaim could not write a WRONG value;
