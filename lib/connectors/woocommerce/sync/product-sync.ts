@@ -3,7 +3,7 @@
  */
 
 import { readWcHsCodeMirror } from './hs-code-mirror'
-import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, WC_CEILING_ADVANCE_OVERLAP_MS, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
+import { advancePullCursor, wcPullCursorCandidate } from './read-cursor'
 import { readWcProductPushDecision } from './product-push-gate'
 import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identifier-split-flag'
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
@@ -2711,8 +2711,6 @@ export async function syncAllWcProducts(
    * incomplete read and the cursor below must not move — see describeWcPageWalkCeilingStall.
    */
   let endedOnEmptyPage = false
-  let newestModifiedMs: number | null = null
-  let newestModifiedUnreadable = false
 
   async function reportProgress(message: string, currentPage = page) {
     if (!onProgress) return
@@ -2803,11 +2801,6 @@ export async function syncAllWcProducts(
       per_page: '100',
       page: String(page),
       status: 'any',
-      // ORDERED OVER THE CURSOR FIELD , so a run that hits the page ceiling knows everything older than the newest row it read has been read and
-      // can carry its cursor there. WordPress's posts controller (which the products controller extends) accepts `orderby=modified`. Ties on one modified
-      // second are not ordered by the store; the stall advance below never trusts the newest second (it steps back a margin), so they cannot be skipped by it.
-      orderby: 'modified',
-      order: 'asc',
     }
     if (modifiedAfter) params.modified_after = modifiedAfter
 
@@ -2839,11 +2832,6 @@ export async function syncAllWcProducts(
     await reportProgress('Importing WooCommerce products...')
 
     for (const product of products) {
-      // The newest `date_modified_gmt` read so far: the walk is ascending, so everything older than it has been read. A row with no readable time
-      // means that cannot be established, and the stall then stays an ERROR.
-      const modifiedMs = Date.parse(`${String((product as { date_modified_gmt?: unknown }).date_modified_gmt ?? '').replace(/Z$/, '')}Z`)
-      if (Number.isNaN(modifiedMs)) newestModifiedUnreadable = true
-      else if (newestModifiedMs === null || modifiedMs > newestModifiedMs) newestModifiedMs = modifiedMs
       if (!product.sku) {
         processedProducts++
         result.skipped++
@@ -2937,41 +2925,18 @@ export async function syncAllWcProducts(
   // next run rebuilds the identical `modified_after` window, re-reads the identical 100,000
   // products and stops in the identical place — for ever, never reaching what is past it. So it
   // says so, and it escalates, rather than logging one line that reads as "wait and it will clear".
-  //
-  // RECOVERY. The walk is `orderby=modified` ascending, so at the ceiling everything older than the newest row read has been read. The cursor
-  // is carried to that row's GMT time less a margin (WC_CEILING_ADVANCE_OVERLAP_MS) when that is later than the stored cursor: the margin keeps the
-  // possibly part-read newest second, and any local/GMT skew, in the next run's window. Rows sharing one second are therefore re-read, never skipped.
-  // With no progress possible (more rows within the margin of one time than the ceiling covers, or a row with no readable modified time) the ERROR stands.
   const ranOutOfCeiling = !endedOnEmptyPage && result.errors.length === 0
-  let partialCursor: string | null = null
   if (ranOutOfCeiling) {
-    partialCursor = newestModifiedUnreadable || newestModifiedMs === null
-      ? null
-      : wcPartialAdvanceCursor(newestModifiedMs - WC_CEILING_ADVANCE_OVERLAP_MS, lastSyncSetting?.value)
-    if (partialCursor) {
-      const message = describeWcPageWalkCeilingPartialAdvance('product', cursorKey, partialCursor)
-      result.warnings = [...(result.warnings ?? []), message]
-      await logActivity({
-        entityType: 'SYNC',
-        action: 'wc_product_sync_ceiling_partial_advance',
-        tag: 'sync',
-        level: 'WARNING',
-        description: message,
-        metadata: { mode, cursorKey, modifiedAfter, advancedTo: partialCursor, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
-        resolveUser: false,
-      })
-    } else {
-      result.errors.push(describeWcPageWalkCeilingStall('product', cursorKey))
-      await logActivity({
-        entityType: 'SYNC',
-        action: 'wc_product_sync_ceiling_stall',
-        tag: 'sync',
-        level: 'ERROR',
-        description: result.errors[result.errors.length - 1],
-        metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
-        resolveUser: false,
-      })
-    }
+    result.errors.push(describeWcPageWalkCeilingStall('product', cursorKey))
+    await logActivity({
+      entityType: 'SYNC',
+      action: 'wc_product_sync_ceiling_stall',
+      tag: 'sync',
+      level: 'ERROR',
+      description: result.errors[result.errors.length - 1],
+      metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
+      resolveUser: false,
+    })
   }
 
   // Record the burials and the recoveries BEFORE the cursor moves past them, so a burial that is
@@ -3008,7 +2973,7 @@ export async function syncAllWcProducts(
   }
 
   if (result.errors.length === 0) {
-    const cursorAt = partialCursor ?? wcPullCursorCandidate(readStartedAtMs)
+    const cursorAt = wcPullCursorCandidate(readStartedAtMs)
     await db.$transaction(async (tx) => {
       // Inside, and FIRST, so a failure to record the burial aborts the burial. `userId` is passed
       // explicitly because the session lookup logActivity falls back on is a cache() read with no
@@ -3020,8 +2985,7 @@ export async function syncAllWcProducts(
       await advancePullCursor(tx, cursorKey, cursorAt)
       // A clean reconcile reads every product the poll would (status=any), so the poll cursor follows it:
       // webhooks no longer move that cursor, and in webhook-primary mode no poll runs to do it.
-      // A partial (ceiling) advance proves only the position it reached, so it is never carried to the poll cursor.
-      if (mode !== 'poll' && !partialCursor) await advancePullCursor(tx, 'last_wc_product_sync_at', cursorAt)
+      if (mode !== 'poll') await advancePullCursor(tx, 'last_wc_product_sync_at', cursorAt)
     })
   } else if (result.permanentErrors.length > 0) {
     // The cursor is HELD by a transient failure, so these SKUs are re-read and re-reported by the

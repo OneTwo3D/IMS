@@ -23,6 +23,8 @@ const handled = new Set<number>()
 
 /** The orders the store holds; it honours `modified_after` / `modified_before` / `page` (the sweep pages by keyset on modification time). */
 let storeOrders: StoreOrder[] = []
+/** When set, answers GET /orders instead of the honest store (a store that ignores the requested order). */
+let servePatch: ((params: Record<string, string>) => StoreOrder[]) | null = null
 
 function settingRow(key: string): SettingRow | null {
   const value = settings.get(key)
@@ -69,7 +71,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
       if (_path === '/orders' && (params?.status === 'cancelled' || params?.status === 'trash')) return { data: [], totalPages: 1, totalItems: 0 }
       const page = String(params.page ?? '1')
       fetchedPages.push(page)
-      const rows = serveWcOrders(storeOrders, params)
+      const rows = servePatch ? servePatch(params) : serveWcOrders(storeOrders, params)
       return { data: rows, totalPages: 1, totalItems: rows.length, error: null }
     },
     // The REAL describer, so the sentence the stall test reads is the shipped one.
@@ -167,4 +169,21 @@ test('a normal walk is unchanged: it reaches an empty page, advances, and escala
   assert.equal(handled.size, 2)
   assert.deepEqual(activity.filter((a) => /ceiling/.test(String(a.action))), [])
   assert.ok(settingUpserts.includes('last_wc_order_sync_at'))
+})
+
+test('a store that returns rows out of modified order gets no partial advance: ERROR, cursor held', async () => {
+  // A plugin that overrides the sort: the walk is served newest first, so `position` would run ahead of unread rows.
+  const orders: StoreOrder[] = []
+  for (let id = 1; id <= 2600; id++) orders.push(stamped(id, T0 + id * 6 * 3600_000))
+  storeOrders = orders
+  handled.clear()
+  servePatch = (params) => serveWcOrders(storeOrders, { ...params, orderby: 'date' }).reverse()
+
+  const result = await runSweep()
+  servePatch = null
+
+  assert.equal(result.errors.length, 1)
+  assert.match(result.errors[0], /RETRYING CANNOT CLEAR IT/)
+  assert.equal(settings.get('last_wc_order_sync_at'), '2026-07-01T00:00:00.000Z', 'the cursor did not move')
+  assert.equal(activity.filter((a) => a.action === 'wc_order_sync_ceiling_partial_advance').length, 0)
 })

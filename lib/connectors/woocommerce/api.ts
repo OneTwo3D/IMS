@@ -158,11 +158,12 @@ export function describeUnendedWcPageWalk(collection: string, pagesRead: number)
  * the header was fine, the store is fine, and the retry is the thing that cannot help. An operator
  * reading it would wait for a transient problem to clear.
  *
- * RECOVERY: both walks now read in `modified` ascending order, so a walk that hits the ceiling with
- * progress carries its cursor to the newest point it fully read and the next run continues from there
- * (see `wcPartialAdvanceCursor` in sync/read-cursor.ts). THIS message is for what remains: a run that
- * could make no progress at all (more rows within the safety margin of one modified time than the ceiling
- * covers, or rows with no readable modified time). Both remedies below are things a human does.
+ * RECOVERY (orders only): the order sweep is keyset-paged over `modified` ascending, so a sweep that hits
+ * the ceiling with progress carries its cursor to the proven position and the next run continues from there
+ * (see `wcPartialAdvanceCursor` in sync/read-cursor.ts), provided the rows were observed ascending. The
+ * PRODUCT walk is unchanged: it still pages by offset in the store's default order, so a ceiling stall there
+ * has no sound partial advance and always reports this message. THIS message is for what remains: a run that
+ * could make no progress at all. Both remedies below are things a human does.
  */
 export function describeWcPageWalkCeilingStall(collection: string, cursorKey: string): string {
   return `The WooCommerce ${collection} walk reached its ${MAX_WC_PAGE_WALK_PAGES}-page ceiling `
