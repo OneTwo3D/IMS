@@ -1,0 +1,2 @@
+### Tests: WooCommerce store-credit import (database tier)
+- New database-backed test runs the real `importWcOrder` for a Smart Coupons credit order: the credit lands in `storeCreditForeign` (not `discountAmount`) and the queued sales invoice registers no payment; an unknown-type coupon and a credit that is also inside the lines are each refused as `coupon_refused` with the `wc_coupon_import_refused` ERROR entry and no order created. No behaviour change.
