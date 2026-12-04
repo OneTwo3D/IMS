@@ -11,7 +11,7 @@ import { OutboundWriteHeldError } from '../../lib/security/outbound-write-grant.
 
 process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 
-const state = { runnable: [] as string[], pushError: null as string | null, pushes: 0, orderCount: 1, errorFor: null as ((call: number) => string | null) | null }
+const state = { stamps: 0, held: false, runnable: [] as string[], pushError: null as string | null, pushes: 0, orderCount: 1, errorFor: null as ((call: number) => string | null) | null }
 
 mock.module('@/lib/integration-plugins', { namedExports: { getIntegrationPluginState: async () => ({ mintsoft: true }) } })
 mock.module('@/lib/connectors/wms/types', { namedExports: { WMS_CONNECTOR_IDS: ['mintsoft'] } })
@@ -30,6 +30,7 @@ mock.module('@/lib/connectors/wms/registry', {
 mock.module('@/lib/shopping', {
   namedExports: {
     listRunnableShoppingConnectorIds: async () => state.runnable,
+    wmsOrderStatusPushHeld: async () => state.held,
     pushWmsOrderStatusToShopping: async () => {
       state.pushes += 1
       const error = state.errorFor ? state.errorFor(state.pushes) : state.pushError
@@ -40,7 +41,7 @@ mock.module('@/lib/shopping', {
 mock.module('@/lib/domain/sales/allocation-service', { namedExports: { lockSalesOrder: async () => undefined } })
 const dbMock = {
   $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(dbMock),
-  setting: { upsert: async () => ({}) },
+  setting: { upsert: async () => { state.stamps += 1; return {} } },
   salesOrder: {
     count: async () => 0,
     findMany: async () => Array.from({ length: state.orderCount }, (_, index) => ({ id: `order-${index + 1}`, shoppingLinks: [{ externalOrderNumber: `SO-${index + 1}` }], wmsOrderStatus: null })),
@@ -107,6 +108,28 @@ test('twenty held pushes followed by one genuine failure answers failed: the err
     assert.equal(cronOutcome('wms-order-status', onlyHeld as never), 'held')
   } finally {
     state.errorFor = null
+    state.orderCount = 1
+  }
+})
+
+test('under the producer hold the push is skipped for every order, one summary line is logged, and the read stamp still advances', async () => {
+  state.runnable = ['woocommerce']
+  state.held = true
+  state.orderCount = 3
+  state.stamps = 0
+  const info = mock.method(console, 'info', () => {})
+  try {
+    const result = await run()
+    assert.equal(state.pushes, 0, 'no push is attempted while held')
+    assert.equal(result.errors, undefined)
+    assert.equal(result.failed, 0)
+    assert.equal(state.stamps, 1, 'the read-sync last-success stamp is written exactly as without a hold')
+    assert.equal(cronOutcome('wms-order-status', result as never), 'ok')
+    const lines = info.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes('storefront status updates held'))
+    assert.deepEqual(lines, ['[wms-order-status-sweep] 3 storefront status updates held'])
+  } finally {
+    info.mock.restore()
+    state.held = false
     state.orderCount = 1
   }
 })

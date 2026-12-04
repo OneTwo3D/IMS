@@ -48,7 +48,7 @@ test('installer bootstrap schedules the always-on durability crons (o3d-67y)', a
   // These run every store regardless of which integrations are configured; registry
   // registration alone does not touch the OS crontab until an operator saves the
   // scheduler, so the durability backstops must be bootstrapped at install time.
-  for (const slug of ['delivery-status', 'refund-reservation-release']) {
+  for (const slug of ['delivery-status', 'refund-reservation-release', 'wms-watchdog', 'read-sync-liveness']) {
     assert.match(jobs, new RegExp(`\\|${slug}\\|`), `bootstrap crontab must include ${slug}`)
   }
 })
@@ -94,4 +94,6 @@ test('installer bootstrap: each job is at its registry default, and the success 
   assert.equal(bySlug.get('fx-rates'), '07:00 daily')
   assert.equal(bySlug.get('refund-reservation-release'), 'every 15 min')
   assert.equal(bySlug.get('wc-withdrawal-sweep'), 'every 15 min')
+  assert.equal(bySlug.get('wms-watchdog'), '15 * * * *')
+  assert.equal(bySlug.get('read-sync-liveness'), '25 * * * *')
 })

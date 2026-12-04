@@ -233,6 +233,9 @@ export async function runWmsOrderStatusSweep(
     else pushFailures += 1
   }
   let pushSkipped = 0
+  // Storefront status updates not attempted because the producer hold keeps them (decided once per sweep, logged once at the end).
+  let pushHeldByHold = 0
+  let storefrontHeld: boolean | undefined
   let probeFailures = 0
   let storefrontRunnable: boolean | undefined
   // Orders whose read did not RESOLVE even though nothing threw: a null fetch whose presence probe
@@ -472,12 +475,18 @@ export async function runWmsOrderStatusSweep(
           // above must not be followed by a push built from the lookup.
           const beforePush = await db.salesOrder.findUnique({ where: { id: order.id }, select: { erasedAt: true } })
           if (beforePush?.erasedAt) continue
-          const { pushWmsOrderStatusToShopping, listRunnableShoppingConnectorIds } = await import('@/lib/shopping')
+          const { pushWmsOrderStatusToShopping, listRunnableShoppingConnectorIds, wmsOrderStatusPushHeld } = await import('@/lib/shopping')
           // No runnable storefront connector (the plugin is off, or sync is switched off) is a state chosen on purpose, not a failed push: nothing
           // is pushed, wcPushedStatus stays unchanged so the push happens once a connector runs, and it is counted as skipped, not as an error.
           storefrontRunnable ??= (await listRunnableShoppingConnectorIds()).length > 0
           if (!storefrontRunnable) {
             pushSkipped += 1
+            continue
+          }
+          // The hold is asked once, with the verdict the push itself asks: a held installation logs one summary line, not a refusal per order.
+          storefrontHeld ??= await wmsOrderStatusPushHeld()
+          if (storefrontHeld) {
+            pushHeldByHold += 1
             continue
           }
           const pushResult = await pushWmsOrderStatusToShopping(order.id, {
@@ -523,6 +532,8 @@ export async function runWmsOrderStatusSweep(
         .catch(() => {})
     }
   }
+
+  if (pushHeldByHold > 0) console.info(`[wms-order-status-sweep] ${pushHeldByHold} storefront status updates held`)
 
   // The LAST-SUCCESS stamp (read-sync liveness). Reached only by a run that resolved a connector and a
   // lookup source (every skip above returned before here) and read every order it selected without an
