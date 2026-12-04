@@ -1,0 +1,2 @@
+### Email outbox drain survives a refused settlement write (fix)
+- If the database refuses the write that settles a row after a failed send, the drain now logs a warning (row id, claim token, phase, both errors) and carries on, instead of aborting the batch. Later rows are still processed and the `email_outbox_processed` activity record is still written, with `settlementWriteFailed` in its metadata. The stranded row stays PROCESSING and is taken by the stale reclaim. The sent/failed/reclaimed counts will not add up to `processed` for such a run.

@@ -2526,6 +2526,7 @@ export async function processPendingEmailOutbox(
     }
   }
 
+  let settlementWritesFailed = 0
   for (const email of pending) {
     // Set the moment a send is known to have an UNKNOWN outcome, before any settlement write. If that write throws, the catch below must
     // settle terminal FAILED with this reason, never PENDING: the message may already have been accepted.
@@ -2775,7 +2776,7 @@ export async function processPendingEmailOutbox(
       // on the strength of a database error: (a) the sender reported SUCCESS and a later write threw -> the message WAS delivered, settle SENT;
       // (b) the sender itself threw -> delivery is unknown, settle FAILED with the unknown-outcome notice. Both are the same for every kind,
       // PO included (a PO whose row is SENT or FAILED is never reclaimed). The settle is retried a few times because it is the one write that
-      // keeps the row out of the PO's single stale reclaim; if the database stays down for all of them the error escapes and the row is left to that reclaim.
+      // keeps the row out of the PO's single stale reclaim; if the database stays down for all of them the failure is logged at warning below and the row is left to that reclaim.
       if (smtp.attempted && smtp.senderLeftUnanswered && unknownOutcomeReason === null) {
         unknownOutcomeReason = `Outcome unknown: the mail sender failed before reporting a result (${String(error)}), so the message may or may not have been delivered.`
       }
@@ -2791,25 +2792,43 @@ export async function processPendingEmailOutbox(
           availableAt: permanentFailure ? email.availableAt : new Date(now().getTime() + getBackoffMs(email.attempts)),
           processingStartedAt: null,
         }
-      let settled: boolean
-      if (smtp.attempted) {
-        let lastFailure: unknown
-        settled = false
-        for (let tryNo = 0; tryNo < 3; tryNo++) {
-          try {
-            settled = await settleClaimedEmail(client, claim, settleData)
-            lastFailure = undefined
-            break
-          } catch (settleError) {
-            lastFailure = settleError
-            if (tryNo < 2) await new Promise((resolve) => setTimeout(resolve, 200 * (tryNo + 1)))
+      let settled = false
+      let settleWriteFailed = false
+      try {
+        if (smtp.attempted) {
+          let lastFailure: unknown
+          settled = false
+          for (let tryNo = 0; tryNo < 3; tryNo++) {
+            try {
+              settled = await settleClaimedEmail(client, claim, settleData)
+              lastFailure = undefined
+              break
+            } catch (settleError) {
+              lastFailure = settleError
+              if (tryNo < 2) await new Promise((resolve) => setTimeout(resolve, 200 * (tryNo + 1)))
+            }
           }
+          if (lastFailure !== undefined) throw lastFailure
+        } else {
+          settled = await settleClaimedEmail(client, claim, settleData)
         }
-        if (lastFailure !== undefined) throw lastFailure
-      } else {
-        settled = await settleClaimedEmail(client, claim, settleData)
+      } catch (settleError) {
+        // THE LAST STATEMENT OUTSIDE ANY HANDLER. The write that would settle this row is the one that threw, so there is nothing further to
+        // try: the row is left PROCESSING under its claim and the stale-reclaim fence takes it after EMAIL_CLAIM_STALE_MS. What must NOT happen
+        // is the error escaping, which would skip every later row in the batch and the `email_outbox_processed` record written after the loop.
+        // No result counter is bumped (none describes this outcome and a sixth field would churn every deep-equal on the result), so the
+        // sent/failed/conflicted numbers WILL NOT ADD UP to `processed` for such a run; that is the honest signal. The count is carried in the
+        // activity record's metadata as `settlementWriteFailed` instead.
+        settleWriteFailed = true
+        settlementWritesFailed++
+        console.warn(
+          `[email-outbox] row ${claim.id}: could not settle the row after ${smtp.thrownPhase} — the settlement write threw `
+          + `(claim token ${claim.token}). The row stays PROCESSING and is left to the stale reclaim. `
+          + `Original error: ${String(error)}. Settlement error: ${String(settleError)}`,
+        )
       }
-      if (settled) { if (deliveredByAnswer) result.sent++; else result.failed++ }
+      if (settleWriteFailed) { /* nothing was settled; counted above, no conflict to diagnose */ }
+      else if (settled) { if (deliveredByAnswer) result.sent++; else result.failed++ }
       // THE PHASE IS DERIVED TOO, for the same reason the flag is — AND IT IS DERIVED FROM THE WHOLE
       // OF THE ROW'S PROGRESS, not from one flag (r22, Codex LOW). This `catch` covers the
       // preparation and the attachment decode BEFORE the sender, and the suppression upsert and the
@@ -2849,7 +2868,7 @@ export async function processPendingEmailOutbox(
         + `${result.conflicted} reclaimed after a send, ${result.conflictedWithoutSend} reclaimed before one, `
         + `${result.unresolvedAfterSend} unresolved after a send, ${result.unresolvedWithoutSend} unresolved before one, `
         + `out of ${result.processed} processed, ${result.parked} parked at the send cap`,
-      metadata: result,
+      metadata: settlementWritesFailed > 0 ? { ...result, settlementWriteFailed: settlementWritesFailed } : result,
       resolveUser: false,
     })
   }

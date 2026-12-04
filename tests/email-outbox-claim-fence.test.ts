@@ -144,6 +144,8 @@ type MakeClientOptions = {
    * a double that threw for that one too would abort the drain instead of reaching `recordConflict`.
    */
   throwOnFirstTerminalWrite?: () => void
+  /** MAKE EVERY TERMINAL `updateMany` THROW, including the drain's catch's own settlement write. */
+  throwOnEveryTerminalWrite?: boolean
   /**
    * MAKE THE FIRST `emailSuppression.findUnique` THROW — the read between the claim and the sender
    * (r30, Codex r29 MEDIUM 1).
@@ -258,6 +260,9 @@ async function makeClient(rows: EmailOutboxRow[], options: MakeClientOptions = {
           updateManyCalls.push({ where, data, count: committed })
           options.commitThenThrowOnFirstTerminalWrite()
           throw new Error('the settlement write committed and its answer was lost')
+        }
+        if (options.throwOnEveryTerminalWrite && data.status !== 'PROCESSING') {
+          throw new Error('the settlement write could not reach the database')
         }
         if (options.throwOnFirstTerminalWrite && data.status !== 'PROCESSING' && !terminalWriteFailed) {
           terminalWriteFailed = true
@@ -3605,4 +3610,38 @@ test('every customer send carries a deadline shorter than the stale window, so a
     },
   } as unknown as EmailOutboxHarness)
   assert.deepEqual(seen, [EMAIL_DEFAULT_SEND_DEADLINE_MS])
+})
+
+test('a refused settlement write in the catch does not kill the batch, and the activity record is still written', async () => {
+  const { client, rows } = await makeClient([makeRow({ id: 'e1' }), makeRow({ id: 'e2' })], { throwOnEveryTerminalWrite: true })
+  const warnings: string[] = []
+  const originalWarn = console.warn
+  console.warn = (...args: unknown[]) => { warnings.push(args.map((arg) => String(arg)).join(' ')) }
+  const activity: Array<{ action: string; metadata?: Record<string, unknown> }> = []
+  let prepared = 0
+  try {
+    const result = await drain({
+      client,
+      now: () => T0,
+      logActivity: async (entry: { action: string; metadata?: Record<string, unknown> }) => { activity.push(entry) },
+      async prepareQueuedEmail() {
+        prepared += 1
+        throw new Error('the invoice PDF could not be rendered')
+      },
+      async sendEmail() { return { success: true } },
+    } as unknown as EmailOutboxHarness)
+    assert.equal(prepared, 2, 'the second row must still be processed after the first row refused its settlement')
+    assert.equal(result.processed, 2)
+    assert.equal(result.failed, 0)
+    assert.equal(result.sent, 0)
+    assert.equal(result.conflicted + result.conflictedWithoutSend + result.unresolvedAfterSend + result.unresolvedWithoutSend, 0)
+  } finally {
+    console.warn = originalWarn
+  }
+  const record = activity.find((entry) => entry.action === 'email_outbox_processed')
+  assert.ok(record, 'the email_outbox_processed activity record must still be written')
+  assert.equal(record.metadata?.settlementWriteFailed, 2)
+  assert.deepEqual(rows.map((row) => row.status), ['PROCESSING', 'PROCESSING'], 'stranded rows stay PROCESSING for the stale reclaim')
+  assert.equal(warnings.length, 2)
+  assert.match(warnings[0], /row e1: could not settle the row after .*claim token .*Original error: .*invoice PDF.*Settlement error: .*could not reach the database/)
 })
