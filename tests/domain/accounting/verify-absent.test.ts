@@ -176,7 +176,7 @@ test('Xero arm: {"Invoices":[]} with a tenant is ABSENT, and the request is the 
   const { seen, run } = arm({ ok: true, status: 200, data: { Invoices: [] }, tenantId: TENANT, connectionGeneration: 'g7' })
   assert.deepEqual(await run(), { kind: 'ABSENT', tenantId: TENANT, connectionGeneration: 'g7' })
   assert.equal(seen.length, 1)
-  assert.match(seen[0], /^Invoices\?InvoiceNumbers=INV-1001&page=1&pageSize=\d+$/)
+  assert.match(seen[0], /^Invoices\?InvoiceNumbers=INV-1001&Statuses=DRAFT,SUBMITTED,AUTHORISED,PAID,VOIDED,DELETED&page=1&pageSize=\d+$/, 'every status is named, DELETED included, so the answer does not rest on a default filter')
 })
 
 test('Xero arm: a held number is FOUND in any status (voided and deleted included)', async () => {
@@ -245,6 +245,7 @@ function flowDeps(over: Partial<VerifyAbsentDeps> & { row?: Partial<VerifyAbsent
   const deps: VerifyAbsentDeps = {
     client: {
       accountingSyncLog: { findUnique: (async () => row) as never, findMany: (async () => []) as never },
+      accountingPostingRefusal: { findFirst: (async () => (over as { handPosted?: boolean }).handPosted ? { id: 'r' } : null) as never },
       $transaction: (async () => { calls.transaction += 1; throw new Error('no transaction expected') }) as never,
     },
     lookup: over.lookup ?? (async () => {
@@ -303,4 +304,45 @@ test('flow: the wrong organisation refuses before anything is recorded', async (
   const result = await verifyAbsentInAccountingSystem(input, deps)
   assert.equal(result.ok === false && result.code, 'WRONG_ORGANISATION')
   assert.equal(calls.transaction, 0)
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 5. Review r1: a hand-posted invoice, and a request that may still be landing.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+test('flow: an order with a hand-posted / suppressed / claimed SALES_INVOICE posting refusal is refused BEFORE the gate or the ledger', async () => {
+  const { deps, calls } = flowDeps({ handPosted: true } as never)
+  const result = await verifyAbsentInAccountingSystem(input, deps)
+  assert.equal(result.ok === false && result.code, 'HAND_POST_RECORDED')
+  assert.deepEqual([calls.gate, calls.lookup, calls.transaction], [0, 0, 0])
+})
+
+test('the hand-post predicate covers handled_manually, suppressed and claimed, for invoices and invoice updates of THIS order only', async () => {
+  const { handPostedSalesInvoiceRefusalWhere } = await import('@/lib/domain/accounting/verify-absent')
+  const where = handPostedSalesInvoiceRefusalWhere('order-1')
+  assert.deepEqual(where.type.in, ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'])
+  assert.equal(where.referenceId, 'order-1')
+  assert.deepEqual(where.OR, [{ resolution: 'handled_manually' }, { suppressedAt: { not: null } }, { handPostClaimedAt: { not: null } }])
+})
+
+test('in flight: a request attempted within one claim lease plus the margin refuses with a retry time; past it, it passes', () => {
+  const now = new Date('2026-12-04T12:00:00Z')
+  const ago = (ms: number) => new Date(now.getTime() - ms)
+  for (const field of ['remoteAttemptedAt', 'attemptedInvoiceNumberAt'] as const) {
+    const recent = assessVerifyAbsentRow(facts({ [field]: ago(60_000) }), now)
+    assert.equal(recent.ok === false && recent.code, 'POSSIBLY_IN_FLIGHT', field)
+    if (!recent.ok) assert.match(recent.error, /Try again after 2026-12-04T12:19:00\.000Z/)
+    const edge = assessVerifyAbsentRow(facts({ [field]: ago(1_199_000) }), now)
+    assert.equal(edge.ok === false && edge.code, 'POSSIBLY_IN_FLIGHT', `${field} just inside the window`)
+    const old = assessVerifyAbsentRow(facts({ [field]: ago(1_200_001) }), now)
+    assert.equal(old.ok, true, `${field} past the window`)
+  }
+  assert.equal(assessVerifyAbsentRow(facts({ remoteAttemptedAt: null, attemptedInvoiceNumberAt: null }), now).ok, true)
+})
+
+test('the mark-handled wording for a verified-absent row does not say never sent', async () => {
+  const { describeSyncRowStanding } = await import('@/lib/domain/accounting/posting-mark-handled')
+  const text = describeSyncRowStanding({ status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: 'VERIFIED_ABSENT' })
+  assert.match(text, /verified absent/)
+  assert.doesNotMatch(text, /never sent/)
 })

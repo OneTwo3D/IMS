@@ -48,6 +48,25 @@ import { OPERATOR_ASSERTION_SETTLEMENT_BASIS, isDailyBatchSyncType } from '@/lib
 /** The sync types a verification can be asked of: the document is looked up by the number its own stored request carries. */
 export const VERIFY_ABSENT_SYNC_TYPE = 'SALES_INVOICE'
 
+/** One claim lease (INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry, 15 min) plus five minutes for the ledger call and its retries. */
+export const VERIFY_ABSENT_IN_FLIGHT_WINDOW_MS = 900_000 + 300_000
+
+/**
+ * A SALES_INVOICE posting refusal an operator RESOLVED BY HAND (handled_manually), SUPPRESSED, or CLAIMED for hand posting: the invoice may stand in the
+ * ledger under a number IMS never asked about (hand-posted under the ledger's own number, or renumbered there), which the number lookup cannot see.
+ * Verification refuses while one exists, and the order delete guard keeps blocking on it whatever the standing of the sync rows.
+ */
+export function handPostedSalesInvoiceRefusalWhere(orderId: string) {
+  return {
+    type: { in: ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] },
+    referenceType: 'SalesOrder',
+    referenceId: orderId,
+    OR: [{ resolution: 'handled_manually' }, { suppressedAt: { not: null } }, { handPostClaimedAt: { not: null } }],
+  }
+}
+
+export const HAND_POST_RECORDED_REFUSAL = withLedgerCheck('An operator marked a posting for this order handled after posting it by hand (or is claiming to), so the invoice may stand in the accounting system under a number IMS never asked about, which a number lookup cannot see. IMS will not call this order proven absent and keeps blocking its hard delete: check the accounting system by hand, and cancel the order instead.')
+
 /** Only these roles may run it (checked by the server action; stated here so the UI and the test share it). */
 export const VERIFY_ABSENT_ROLES = ['ADMIN', 'MANAGER'] as const
 
@@ -96,6 +115,8 @@ export type VerifyAbsentRefusalCode =
   | 'NOT_UNPROVEN'
   | 'NO_DOCUMENT_NUMBER'
   | 'ORIGIN_UNKNOWN'
+  | 'HAND_POST_RECORDED'
+  | 'POSSIBLY_IN_FLIGHT'
   | 'READS_NOT_PERMITTED'
   | 'LEDGER_UNANSWERED'
   | 'LEDGER_HOLDS_DOCUMENT'
@@ -119,6 +140,8 @@ export type VerifyAbsentRowFacts = {
   payload: unknown
   connectionProvenance: string | null
   backReferenceEvidenceCompactedAt: Date | null
+  remoteAttemptedAt?: Date | null
+  attemptedInvoiceNumberAt?: Date | null
 }
 
 export type VerifyAbsentAssessment =
@@ -145,7 +168,7 @@ function payloadInvoiceNumber(payload: unknown): string | null {
  * Eligible: a SALES_INVOICE row that is CANCELLED, names no document, carries no basis other than the operator's own assertion (or none), and
  * stands ASSERTED_NOT_POSTED or UNKNOWN. The standing is asked of `ledgerStanding`, never re-derived here.
  */
-export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts): VerifyAbsentAssessment {
+export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts, now: Date = new Date()): VerifyAbsentAssessment {
   if (isDailyBatchSyncType(row.type)) {
     return refuse(
       'DAILY_BATCH_NOT_LOOKUPABLE',
@@ -193,6 +216,21 @@ export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts): VerifyAbsentAs
       'This row is not one a verification can lift: only a cancelled row that an operator settled as not posted, or that was retired with no pre-call proof, can be verified. '
       + 'A shadow IMS recorded instead of sending, or a row whose basis this build does not recognise, stays unproven.',
     )
+  }
+  // A REQUEST THAT MAY STILL BE LANDING. A row retired while its worker was mid-POST can be verified seconds later, before the ledger has committed the
+  // create: the lookup would be empty and the late invoice would have nothing to attach to. Refuse until one claim lease plus a margin for the ledger call
+  // has passed since the last time a request was attempted for this row.
+  const lastAttempt = [row.remoteAttemptedAt, row.attemptedInvoiceNumberAt]
+    .filter((at): at is Date => at instanceof Date)
+    .reduce<Date | null>((latest, at) => (latest === null || at > latest ? at : latest), null)
+  if (lastAttempt !== null) {
+    const safeAt = new Date(lastAttempt.getTime() + VERIFY_ABSENT_IN_FLIGHT_WINDOW_MS)
+    if (safeAt > now) {
+      return refuse(
+        'POSSIBLY_IN_FLIGHT',
+        `A request for this invoice was attempted at ${lastAttempt.toISOString()} and may still be landing in the accounting system, so an empty answer now would prove nothing. Try again after ${safeAt.toISOString()}.`,
+      )
+    }
   }
   const documentNumber = payloadInvoiceNumber(row.payload)
   if (documentNumber === null) {

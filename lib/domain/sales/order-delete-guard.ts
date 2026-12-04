@@ -1,3 +1,4 @@
+import { handPostedSalesInvoiceRefusalWhere, HAND_POST_RECORDED_REFUSAL } from '@/lib/domain/accounting/verify-absent'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -479,6 +480,15 @@ export async function findSalesOrderDeleteBlocker(
             + 'instead, use "Reopen for repack" on each picked/packed shipment (o3d-2k5): that reverts '
             + 'it to a PENDING draft, and a PENDING draft is deliberately not a blocker here.'),
     })
+  }
+  // A SALES INVOICE AN OPERATOR HAND-POSTED (posting refusal handled_manually / suppressed / claimed): it may stand in the ledger under a number IMS never
+  // asked about, so no sync-row standing - a VERIFIED_ABSENT stamp included - can license the delete. (A model a test double lacks is skipped.)
+  const refusalModel = tx.accountingPostingRefusal as typeof tx.accountingPostingRefusal | undefined
+  const handPostedInvoice = refusalModel
+    ? await refusalModel.findFirst({ where: handPostedSalesInvoiceRefusalWhere(orderId) as Prisma.AccountingPostingRefusalWhereInput, select: { id: true } })
+    : null
+  if (handPostedInvoice) {
+    blockers.push({ code: 'accounting_sync_live', message: HAND_POST_RECORDED_REFUSAL })
   }
   const orderKeyed: Prisma.AccountingSyncLogWhereInput[] = [
     { referenceType: SALES_ORDER_REFERENCE_TYPE, referenceId: orderId },

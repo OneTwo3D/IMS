@@ -265,7 +265,9 @@ export function describeSyncRowStanding(sync: LedgerStandingRow): string {
         ? `${sync.status}, verified reversed in the ledger (it may have been posted earlier)`
         : provenCauseOf(sync) === 'REJECTED_BEFORE_POSTING'
           ? `${sync.status}, rejected before posting`
-          : `${sync.status}, never sent (recorded before the remote call)`
+          : provenCauseOf(sync) === 'VERIFIED_ABSENT'
+            ? `${sync.status}, verified absent in the ledger (IMS asked the accounting system for its number and it had no such document; this does not say whether a request was ever made)`
+            : `${sync.status}, never sent (recorded before the remote call)`
     case 'SHADOW_NOT_SENT_BY_IMS':
       return `${sync.status}, recorded as a shadow (IMS did not send it; whether the operation's owner posted it is not known)`
     case 'LIVE_WORK':

@@ -235,3 +235,30 @@ test('THE REAL READ GATE refuses (naming why) while the connector sync toggle is
     }
   }
 })
+
+test('HAND-POSTED: verify refuses while a handled_manually / suppressed / claimed refusal exists, and the guard keeps blocking even with a VERIFIED_ABSENT stamp', { skip }, async (t) => {
+  const d = await deps()
+  for (const [label, data] of [
+    ['handled_manually', { resolution: 'handled_manually', resolvedAt: new Date() }],
+    ['suppressed', { suppressedAt: new Date() }],
+    ['claimed', { handPostClaimedAt: new Date(), handPostClaimedBy: 'u-1' }],
+  ] as const) {
+    const orderId = `VA-order-${randomUUID()}`
+    t.after(async () => {
+      await d.db.accountingPostingRefusal.deleteMany({ where: { referenceId: orderId } })
+      await d.db.activityLog.deleteMany({ where: { entityId: orderId } })
+      await d.db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } })
+    })
+    const row = await seedRow(d, orderId)
+    await d.db.accountingPostingRefusal.create({ data: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: orderId, reason: 'x', committed: 'x', remedy: 'x', ...data } })
+    const { deps: flow, calls } = flowDeps(d, ABSENT)
+    const result = await d.service.verifyAbsentInAccountingSystem({ ...input, syncLogId: row.id }, flow)
+    assert.equal(result.ok === false && result.code, 'HAND_POST_RECORDED', label)
+    assert.equal(calls.lookup, 0)
+    // even a stamp that exists (written by an earlier build or by hand) cannot unlock the delete
+    await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { settlementBasis: 'VERIFIED_ABSENT' } })
+    const blocked = await blockerFor(d, orderId)
+    assert.ok(blocked, `${label}: the delete guard still blocks`)
+    assert.match(blocked.message, /handled after posting it by hand/)
+  }
+})

@@ -10,7 +10,7 @@
  * an explicitly paged `GET Invoices?InvoiceNumbers=<n>`, where a full page, a multi-page answer, an answer with no organisation, a comma in the
  * number (a list separator) and a document with no id are all LOOKUP FAILURES, never an empty answer. On top of that it refuses an answer in
  * which Xero returned documents that are NOT under the number asked (the filter was not honoured: the answer is not about this number), and
- * it reports every document that holds the number, whatever its status, as FOUND.
+ * it reports every document that holds the number, whatever its status, as FOUND. The request names every status explicitly (DRAFT, SUBMITTED, AUTHORISED, PAID, VOIDED, DELETED) so that "DELETED = not absent" does not rest on the ledger's default filter.
  *
  * ACCREC only, like the create fence: a supplier bill sharing the number is not a claim on the sales-invoice sequence (lookupXeroInvoiceNumberClaim).
  */
@@ -51,7 +51,7 @@ export async function lookupAbsenceByXeroInvoiceNumber(
       return response
     },
   }
-  const result = await lookup(query.documentNumber, recording)
+  const result = await lookup(query.documentNumber, recording, { allStatuses: true })
   if (!result.ok) {
     return { kind: 'UNANSWERED', reason: result.error, ...(result.unaskable ? { unaskable: true } : {}) }
   }

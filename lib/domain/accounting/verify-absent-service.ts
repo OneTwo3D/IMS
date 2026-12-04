@@ -4,6 +4,8 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { VERIFIED_ABSENT_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import {
   assessVerifyAbsentRow,
+  handPostedSalesInvoiceRefusalWhere,
+  HAND_POST_RECORDED_REFUSAL,
   classifyAbsenceAnswer,
   verifiedAbsentNote,
   VERIFY_ABSENT_SYNC_TYPE,
@@ -29,6 +31,7 @@ import {
 
 export type VerifyAbsentClient = {
   accountingSyncLog: Pick<Prisma.TransactionClient['accountingSyncLog'], 'findUnique' | 'findMany'>
+  accountingPostingRefusal: Pick<Prisma.TransactionClient['accountingPostingRefusal'], 'findFirst'>
   $transaction: <T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) => Promise<T>
 }
 
@@ -77,6 +80,8 @@ const ROW_SELECT = {
   payload: true,
   connectionProvenance: true,
   backReferenceEvidenceCompactedAt: true,
+  remoteAttemptedAt: true,
+  attemptedInvoiceNumberAt: true,
   errorMessage: true,
 } as const
 
@@ -96,8 +101,10 @@ export async function verifyAbsentInAccountingSystem(
     return { ok: false, code: 'ROW_MISSING', error: 'That accounting sync row no longer exists, so nothing was recorded. Reload the order.' }
   }
   const facts: VerifyAbsentRowFacts = row
-  const assessed = assessVerifyAbsentRow(facts)
+  const assessed = assessVerifyAbsentRow(facts, now())
   if (!assessed.ok) return assessed
+  const handPosted = await deps.client.accountingPostingRefusal.findFirst({ where: handPostedSalesInvoiceRefusalWhere(row.referenceId) as never, select: { id: true } })
+  if (handPosted) return { ok: false, code: 'HAND_POST_RECORDED', error: HAND_POST_RECORDED_REFUSAL }
   if (row.referenceType !== 'SalesOrder' || !isRegisteredAccountingConnector(row.connector)) {
     return {
       ok: false,
