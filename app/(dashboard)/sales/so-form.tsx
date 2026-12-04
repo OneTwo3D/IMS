@@ -26,6 +26,7 @@ import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { SHOP_DESYNC_WARNING } from '@/lib/domain/sales/order-edit-affordance'
 import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored, fxBlocksSubmit, isFxRateChangedError, usableRate, type MoneyAnchor } from '@/lib/currencies/form-fx-rate'
+import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -220,7 +221,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
   const latest = useRef({ lines: [] as LineItem[], orderDiscount: '', shippingAmount: 0, fees: [] as FeeLine[] })
   // Pre-select the default warehouse (falls back to the first one).
   const [warehouseId, setWarehouseId] = useState(
-    order ? (order.shipFromWarehouseId ?? '') : (warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? ''),
+    order ? (order.shipFromWarehouseId ?? '') : pickDefaultWarehouseId(warehouses),
   )
   // A quote is a draft with a validity date (o3d-ngmt.16). Editing a quote keeps it a quote; a new order may be saved as one.
   const editingQuote = order?.isQuote === true
