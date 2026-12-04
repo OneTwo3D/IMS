@@ -95,7 +95,7 @@ test('Xero: the refusal sentence and the where-fragment agree, exempt a PDF fetc
   assert.deepEqual(xeroNotBeforeCutoffWhere(null), {}, 'no floor: the spread adds nothing')
   const fragment = xeroNotBeforeCutoffWhere(new Date(CUTOFF)) as { NOT: { createdAt: { lt: Date }; type: { notIn: string[] } } }
   assert.equal(fragment.NOT.createdAt.lt.toISOString(), '2026-12-01T00:00:00.000Z')
-  assert.deepEqual([...fragment.NOT.type.notIn].sort(), ['INVOICE_EMAIL', 'INVOICE_PDF', 'WC_INVOICE_NOTE'], 'the invoice note writes to WooCommerce, so the Xero floor does not govern it')
+  assert.deepEqual([...fragment.NOT.type.notIn].sort(), ['INVOICE_EMAIL', 'INVOICE_PDF', 'TAX_RATE_SYNC', 'WC_INVOICE_NOTE'], 'the invoice note writes to WooCommerce and the tax-rate writer is retired, so the Xero floor does not govern them')
   const text = xeroBeforeCutoffRefusal({ createdAt: before, type: 'BILL_PAYMENT' }, { env, now: NOW })!
   assert.deepEqual(unconditionalMoneySentences(text), [], text)
   assert.match(text, /check Xero before acting/)
