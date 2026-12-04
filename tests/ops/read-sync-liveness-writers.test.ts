@@ -216,7 +216,18 @@ test('[wc] a failed sweep does not advance the stamp - a fetch error that return
 
 test('[wc] a sweep that ran out of ceiling, and one before the initial import, do not advance the stamp', async () => {
   neverEnds = true
-  const ceiling = await runWcSweep('poll')
+  // A ceiling stall that can still make progress carries the cursor forward but is not a finished sweep: the stamp stays put.
+  const partial = await runWcSweep('poll')
+  assert.equal(partial.errors.length, 0)
+  assert.equal(upserts.includes(WC_ORDER_SWEEP_LAST_SUCCESS_SETTING), false)
+
+  // One that cannot progress (the cursor is already at the position every order here can prove) is an ERROR.
+  reset()
+  settings.set('wc_initial_import_completed', 'true')
+  settings.set('wc_sync_order_statuses', '["processing"]')
+  settings.set('last_wc_order_sync_at', '2026-08-01T08:55:00.000Z')
+  const { syncNewWcOrders: syncStalled } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const ceiling = await syncStalled({ mode: 'poll' })
   assert.equal(ceiling.errors.length, 1)
   assert.equal(upserts.includes(WC_ORDER_SWEEP_LAST_SUCCESS_SETTING), false)
 
