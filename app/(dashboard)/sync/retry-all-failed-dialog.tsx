@@ -5,6 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { useRenderSync } from '@/lib/react/use-render-sync'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { getFailedAccountingSyncSummary, retryFailedAccountingSync } from '@/app/actions/accounting-sync'
+import { notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
 import { accountingRetryDuplicateCaution } from '@/lib/domain/accounting/idempotency-retention'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
@@ -16,7 +17,14 @@ function registeredConnectorLabel(connector: string): string {
 }
 
 /** Outcome sentence shared by every "Retry all failed" button, so a partial refusal never reads as success. */
-export function describeRetryAllOutcome(result: { reset: number; refused?: number }): string {
+export function describeRetryAllOutcome(result: { reset: number; refused?: number; notAttempted?: number }): string {
+  const rest = result.notAttempted
+    ? ` ${notAttemptedMessage(result.notAttempted)}`
+    : ''
+  return describeRetryAllCore(result) + rest
+}
+
+function describeRetryAllCore(result: { reset: number; refused?: number }): string {
   return result.refused
     ? `Re-queued ${result.reset} failed row(s). ${result.refused} row(s) were NOT re-queued — `
       + 'each has a recorded reason in the sync warnings. Either retrying them could post a '
@@ -78,7 +86,7 @@ export function RetryAllFailedDialog({
         onOpenChange(false)
         onDone(describeRetryAllOutcome(result), true)
       } else {
-        setError(result.error ?? 'Failed to re-queue the failed rows.')
+        setError((result.error ?? 'Failed to re-queue the failed rows.') + (result.notAttempted ? ` ${notAttemptedMessage(result.notAttempted)}` : ''))
       }
     } finally {
       setPending(false)

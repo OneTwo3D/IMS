@@ -755,7 +755,7 @@ export async function retryFailedAccountingSync(
   entryId?: string,
   expectedAttemptRevision?: number,
   bulkConfirmation?: BulkRetryConfirmation,
-): Promise<{ success: boolean; reset: number; refused?: number; error?: string; code?: string }> {
+): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; error?: string; code?: string }> {
   await requirePermission('sync')
   // The bulk confirmation is enforced inside the connector's retry, which every caller reaches.
   const connector = await getActiveAccountingConnector()

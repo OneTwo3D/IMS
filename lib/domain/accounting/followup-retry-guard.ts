@@ -101,7 +101,7 @@ export type RetryCandidateRow = {
  */
 export type ManualRetryPlan =
   | { action: 'allow' }
-  | { action: 'refuse'; reason: string; tokenCount: number }
+  | { action: 'refuse'; reason: string; tokenCount: number; /** Set when the refusal is only that the ledger could not be read. */ cause?: 'ledger-unknown' }
 
 /**
  * Every sync type whose remote call MOVES MONEY.
@@ -118,6 +118,8 @@ export const MONEY_MOVING_SYNC_TYPES = new Set([
   'PURCHASE_CREDIT_NOTE_ALLOCATION',
   'CREDIT_NOTE_ALLOCATION',
 ])
+
+export { MAX_LEDGER_FETCHES_PER_RETRY, notAttemptedMessage } from './retry-not-attempted'
 
 export function isMoneyMovingSyncType(type: string): boolean {
   return MONEY_MOVING_SYNC_TYPES.has(type)
@@ -399,6 +401,7 @@ export function planManualRetry(params: {
   if (settlement.outcome === 'unknown') {
     return {
       action: 'refuse',
+      cause: 'ledger-unknown',
       tokenCount: tokens.size,
       reason: `IMS could not establish whether the attempt for ${reference} already reached the `
         + `ledger (${settlement.reason}). A manual retry is too late for the remote to deduplicate `

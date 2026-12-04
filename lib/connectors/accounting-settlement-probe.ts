@@ -2190,6 +2190,8 @@ export async function probeXeroSettlement(
 export async function probeLedgerSettlement(
   connector: AccountingConnectorId,
   target: SettlementProbeTarget,
+  /** Optional: receives the number of ledger GETs this probe made, so a caller can budget the calls and not the documents. */
+  observe?: { fetches: number },
 ): Promise<LedgerSettlementProbe> {
   // o3d-r948 r6 — THE TWO-SNAPSHOT PROVENANCE READ WAS HERE, AND IS GONE.
   //
@@ -2220,6 +2222,7 @@ export async function probeLedgerSettlement(
         const served: Array<{ tenantId?: string | null; connectionGeneration?: string | null }> = []
         const fetcher: XeroFetcher = async <T>(path: string) => {
           const res = await xeroGet<T>(path)
+          if (observe) observe.fetches++
           served.push({ tenantId: res.tenantId ?? null, connectionGeneration: res.connectionGeneration ?? null })
           return res
         }
