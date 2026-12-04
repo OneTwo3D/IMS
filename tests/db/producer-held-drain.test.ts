@@ -506,3 +506,55 @@ for (const state of ['absent', 'unknown'] as const) {
     })
   })
 }
+
+for (const outboxEnabled of ['true', 'false'] as const) {
+  test(`TAX_RATE_SYNC UNDER THE HOLD (outbox ${outboxEnabled}): a queued row is claimed and retired CANCELLED, and no Xero call is made`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    t.after(() => cleanupXero(d, tag))
+    posted.length = 0
+    const row = await seedXeroRow(d, `${tag}-rate`, 'TAX_RATE_SYNC')
+    await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { referenceType: 'TaxRate', payload: { name: 'Probe', components: [] } as never } })
+    const control = await seedXeroRow(d, `${tag}-ctl`)
+    await withEnv({ ...xeroLive, XERO_ACCOUNTING_OUTBOX_ENABLED: outboxEnabled }, async () => {
+      setAttestation(d, 'absent', XERO_ATTESTATION)
+      assert.notEqual(d.seam.xeroRowDeliveryHold({ type: 'COGS_JOURNAL' }), null, 'PRECONDITION: the hold is enforced and holds a real write type')
+      assert.equal(d.seam.xeroHeldDeliveryTypes().includes('TAX_RATE_SYNC' as never), false)
+      for (let drain = 1; drain <= 3; drain++) await d.processor.processPendingXeroSync()
+      const sync = await syncOf(d, row.id)
+      assert.equal(sync?.status, 'CANCELLED', 'the queued tax-rate push was retired, not left queued behind the hold')
+      assert.equal(sync?.externalTransactionId ?? null, null)
+      assert.deepEqual(posted, [], 'no Xero transport call for the tax-rate row or the held control row')
+      assert.equal((await syncOf(d, control.id))?.status, 'PENDING', 'control: a real write type is still held')
+      if (outboxEnabled === 'true') assert.equal((await outboxOf(d, row.id))?.status, 'SUCCEEDED')
+    })
+  })
+}
+
+// The rows that really exist predate the retirement, so they are OLDER than the Xero cut-off. The cut-off must not strand them.
+for (const outboxEnabled of ['true', 'false'] as const) {
+  for (const attestation of ['absent', 'present'] as const) {
+    test(`TAX_RATE_SYNC CREATED BEFORE THE CUT-OFF (outbox ${outboxEnabled}, confirmation ${attestation}): retired CANCELLED, no Xero call, the cut-off does not strand it`, { skip }, async (t) => {
+      const d = await deps()
+      const tag = tagOf()
+      t.after(() => cleanupXero(d, tag))
+      posted.length = 0
+      const row = await seedXeroRow(d, `${tag}-oldrate`, 'TAX_RATE_SYNC')
+      await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { referenceType: 'TaxRate', payload: { name: 'Probe', components: [] } as never, createdAt: new Date(CUTOFF.getTime() - 2 * DAY) } })
+      const control = await seedXeroRow(d, `${tag}-oldctl`)
+      await d.db.accountingSyncLog.update({ where: { id: control.id }, data: { createdAt: new Date(CUTOFF.getTime() - 2 * DAY) } })
+      await withEnv({ ...xeroLive, XERO_ACCOUNTING_OUTBOX_ENABLED: outboxEnabled }, async () => {
+        setAttestation(d, attestation, XERO_ATTESTATION)
+        assert.notEqual(d.seam.xeroCutoffFloor(), null, 'PRECONDITION: a cut-off floor is in force')
+        assert.equal(d.seam.xeroBeforeCutoffRefusal({ createdAt: new Date(CUTOFF.getTime() - 2 * DAY), type: 'TAX_RATE_SYNC' }), null, 'the retired writer is not refused by the cut-off')
+        assert.notEqual(d.seam.xeroBeforeCutoffRefusal({ createdAt: new Date(CUTOFF.getTime() - 2 * DAY), type: 'COGS_JOURNAL' }), null, 'CONTROL: a real write type is still refused')
+        for (let drain = 1; drain <= 3; drain++) await d.processor.processPendingXeroSync()
+        const sync = await syncOf(d, row.id)
+        assert.equal(sync?.status, 'CANCELLED', 'the pre-cut-off tax-rate push was retired, not left queued')
+        assert.deepEqual(posted, [], 'no Xero transport call')
+        assert.equal((await syncOf(d, control.id))?.status, 'PENDING', 'control: a pre-cut-off real write is not delivered')
+        if (outboxEnabled === 'true') assert.equal((await outboxOf(d, row.id))?.status, 'SUCCEEDED')
+      })
+    })
+  }
+}

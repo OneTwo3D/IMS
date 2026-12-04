@@ -284,6 +284,13 @@ export function payloadDateIsUnknown(payload: unknown): boolean {
 }
 
 /**
+ * Sync types whose writer is retired: a row of such a type is never delivered. The processor claims it and retires it (cancels it unsent) before the producer
+ * decision and before any transport call (processClaimedEntry), so it needs no delivery hold; holding it would only leave it queued for ever, because a held
+ * row is never claimed and so never reaches the retirement. TAX_RATE_SYNC: Xero is the tax-rate master (lib/accounting/tax-rate-master.ts).
+ */
+export const RETIRED_WRITER_SYNC_TYPES: readonly string[] = ['TAX_RATE_SYNC']
+
+/**
  * THE DELIVERY GATE OF ONE QUEUED ACCOUNTING ROW, per operation: asked at the claim boundary, after the producer decision said LIVE. It answers for the
  * row's OWN operation (a bill and a daily batch are step X; the invoice note is step X too but writes to WooCommerce), so a destination opened by an
  * earlier step never lets a later step's row out. When the only thing missing is the owner's confirmation (absent, or not read yet) the row is HELD and
@@ -296,6 +303,8 @@ export function xeroRowDeliveryHold(input: {
   attestations?: ReadonlySet<string>
 }): { message: string; awaiting: boolean } | null {
   if (Object.prototype.hasOwnProperty.call(ACCOUNTING_SYNC_TYPE_EXCLUSIONS, input.type)) return null
+  // A RETIRED WRITER IS NEVER HELD: the claim must reach it so it is retired, not left queued behind the hold (see RETIRED_WRITER_SYNC_TYPES).
+  if (RETIRED_WRITER_SYNC_TYPES.includes(input.type)) return null
   const target = destinationAndOperationForSyncType(input.type)
   if (!target) return null
   const context = {
@@ -385,6 +394,8 @@ export function xeroBeforeCutoffRefusal(
   context?: FloorContext,
 ): string | null {
   if (row.type !== undefined && Object.prototype.hasOwnProperty.call(ACCOUNTING_SYNC_TYPE_EXCLUSIONS, row.type)) return null
+  // A retired writer is never sent, so no cut-off can protect anything by refusing it: it must reach the processor that retires it, however old it is.
+  if (row.type !== undefined && RETIRED_WRITER_SYNC_TYPES.includes(row.type)) return null
   for (const connector of floorDestinationsForType(row.type)) {
     if (connector !== 'xero' && connector !== 'woocommerce') continue
     // A row of a type the map names for WooCommerce is judged by its OWN operation's floor; a type nobody classified by the destination-level one.
@@ -406,7 +417,7 @@ function beforeFloorsClause(
   extra: Record<string, unknown>,
 ): { NOT?: Record<string, unknown> } {
   const parts: Record<string, unknown>[] = []
-  if (xeroFloor !== null) parts.push({ ...extra, createdAt: { lt: xeroFloor }, type: { notIn: NOT_A_XERO_WRITE } })
+  if (xeroFloor !== null) parts.push({ ...extra, createdAt: { lt: xeroFloor }, type: { notIn: [...NOT_A_XERO_WRITE, ...RETIRED_WRITER_SYNC_TYPES] } })
   if (wooFloor !== null && WOO_SYNC_TYPES.length > 0) parts.push({ ...extra, createdAt: { lt: wooFloor }, type: { in: [...WOO_SYNC_TYPES] } })
   if (wooDestinationFloor !== null && UNMAPPED_SYNC_TYPES.length > 0) parts.push({ ...extra, createdAt: { lt: wooDestinationFloor }, type: { in: [...UNMAPPED_SYNC_TYPES] } })
   if (parts.length === 0) return {}

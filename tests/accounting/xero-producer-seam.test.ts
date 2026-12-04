@@ -5,7 +5,9 @@ import test from 'node:test'
 import { AccountingSyncType } from '@/app/generated/prisma/client'
 import {
   destinationAndOperationForSyncType,
+  xeroHeldDeliveryTypes,
   xeroObligationAt,
+  xeroRowDeliveryHold,
   xeroProducerSeamVerdict,
 } from '@/lib/domain/accounting/xero-producer-seam'
 import { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } from '@/lib/security/producer-disposition-constants'
@@ -142,4 +144,15 @@ test('the business-event date is the ONE declared field: a date without a time i
     console.log(`# obligation ${label}: ${got?.toISOString() ?? 'undefined'}`)
     assert.equal(got?.toISOString(), expected, label)
   }
+})
+
+test('a retired-writer row (TAX_RATE_SYNC) is never held by the delivery gate, so the claim reaches the processor that retires it; other write types stay held', () => {
+  for (const env of [ENFORCED, { [PRODUCER_HOLD_ENFORCED_ENV]: 'all' }, FULL]) {
+    assert.equal(xeroRowDeliveryHold({ type: 'TAX_RATE_SYNC', env, now: NOW }), null, 'TAX_RATE_SYNC is not held')
+    assert.ok(!xeroHeldDeliveryTypes({ env, now: NOW }).includes('TAX_RATE_SYNC'), 'TAX_RATE_SYNC is not in the held set a selection leaves out')
+  }
+  // Control: the hold still bites for a real write type, so the assertion above is not vacuous.
+  assert.ok(xeroHeldDeliveryTypes({ env: { [PRODUCER_HOLD_ENFORCED_ENV]: 'all' }, now: NOW }).length > 0)
+  // It is still a SHADOW for the producer decision: that is why it must be retired before the decision is asked (processClaimedEntry), never sent.
+  assert.equal(xeroProducerSeamVerdict({ connector: 'xero', type: 'TAX_RATE_SYNC', payload: {}, env: FULL, now: NOW }).kind, 'shadow')
 })

@@ -274,6 +274,22 @@ export async function getTaxRates(activeOnly = true): Promise<TaxRateRow[]> {
   }))
 }
 
+/**
+ * The tax-rate push is retired (the accounting system is the tax-rate master), so saving a rate with components returns the refusal
+ * from `maybeQueueTaxRateSync`. It used to be dropped, leaving the operator no sign that nothing was sent. It is now one WARNING in the
+ * activity log; the save itself is unchanged and stays a success.
+ */
+async function noteTaxRateSyncRefusal(rateName: string, refusal: { refused: true; message: string }, componentCount: number): Promise<void> {
+  if (componentCount === 0) return
+  await logActivity({
+    entityType: 'SETTING',
+    tag: 'settings',
+    action: 'tax_rate_sync_refused_master',
+    level: 'WARNING',
+    description: `Tax rate "${rateName}" was saved in IMS only. ${refusal.message}`,
+  })
+}
+
 export async function createTaxRate(input: {
   name: string
   rate: number
@@ -342,7 +358,7 @@ export async function createTaxRate(input: {
     // inviting the operator to create it a second time.
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'created', description: `Created tax rate: ${input.name} (${input.rate}%)` })
-      await maybeQueueTaxRateSync({
+      await noteTaxRateSyncRefusal(created.name, await maybeQueueTaxRateSync({
         id: created.id,
         name: created.name,
         accountingTaxType: created.accountingTaxType,
@@ -353,7 +369,7 @@ export async function createTaxRate(input: {
           accountingTaxType: component.accountingTaxType,
           active: component.active,
         })),
-      })
+      }), created.components.length)
       revalidatePath('/settings', 'layout')
     }, 'Failed to complete follow-up work after the tax rate was created')
     if (postCommit.status === 'failed') return { success: true, warning: postCommit.error }
@@ -487,7 +503,7 @@ export async function updateTaxRate(id: string, input: {
         },
       })
       if (refreshed) {
-        await maybeQueueTaxRateSync({
+        await noteTaxRateSyncRefusal(refreshed.name, await maybeQueueTaxRateSync({
           id: refreshed.id,
           name: refreshed.name,
           accountingTaxType: refreshed.accountingTaxType,
@@ -498,7 +514,7 @@ export async function updateTaxRate(id: string, input: {
             accountingTaxType: component.accountingTaxType,
             active: component.active,
           })),
-        })
+        }), refreshed.components.length)
       }
       revalidatePath('/settings', 'layout')
       revalidatePath('/sales')
