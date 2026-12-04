@@ -51,6 +51,13 @@
  *      halting the sync. Step 2 normally consumes it first; this is what makes
  *      the state impossible whichever of the two happens.
  *
+ * ACCOUNT MAPPING ON RE-PIN. Re-pinning applies the same rule as an OAuth reconnect: a re-pin to a NEW organisation clears the
+ * previous organisation's account codes, payment-account map, tax types and cached chart (and switches sync off); the SAME
+ * organisation keeps them. A mapping with NO recorded owner makes the script refuse before writing the pin. After a Demo reset
+ * that mapping is the old organisation's, so do NOT confirm its owner in the settings (that stamps stale values as owned): run
+ * again with --clear-mapping, which clears it exactly as a known organisation change does, in the same transaction as the pin.
+ * The pin transaction takes the same locks as the OAuth bind, so it is safe against a concurrent reconnect.
+ *
  * SAFETY: refuses to run unless the connected tenant is literally
  * 'Demo Company (UK)', re-read live from GET /Organisation — a stale token row is
  * not enough. The tenant is resolved BY NAME, never by a stored id
@@ -78,6 +85,8 @@ const REQUIRED_TENANT = 'Demo Company (UK)'
 const TEMPLATE_PATH = new URL('./xero-demo-template.json', import.meta.url).pathname
 const DRY_RUN = process.argv.includes('--dry-run')
 const CLEAR_TENANT_PIN = process.argv.includes('--clear-tenant-pin')
+// Demo-reset recovery for a mapping with no recorded owner: clear it (same clear as a known organisation change) in the pin transaction.
+const CLEAR_MAPPING = process.argv.includes('--clear-mapping')
 // Remap-only: re-point tax_rates.accounting_tax_type at the ids the LIVE org
 // actually uses, matching by name. Creates nothing, writes no settings, moves no
 // tenant pin — so unlike a full provision it is safe against ANY instance that
@@ -170,7 +179,7 @@ async function guardTenant(db: Client) {
     try {
       // The pin statements AND the organisation-change rule for the account mapping (a re-pin to a NEW tenant clears
       // the previous organisation's codes; a mapping with no recorded owner refuses), shared with the OAuth bind.
-      const outcome = await establishXeroPinRaw(db, tenantId)
+      const outcome = await establishXeroPinRaw(db, tenantId, { clearOwnerlessMapping: CLEAR_MAPPING })
       log(`account mapping: ${outcome.decision}`)
       await db.query('commit')
     } catch (e) {

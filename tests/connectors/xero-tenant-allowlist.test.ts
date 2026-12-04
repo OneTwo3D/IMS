@@ -1498,7 +1498,7 @@ test('the provisioner re-pins through that statement set, in one transaction', (
   const body = script.slice(script.indexOf('async function guardTenant'), script.indexOf('async function remapOnly'))
   const transaction = body.slice(body.indexOf("db.query('begin')"), body.indexOf("db.query('commit')"))
 
-  assert.match(transaction, /establishXeroPinRaw\(db, tenantId\)/,
+  assert.match(transaction, /establishXeroPinRaw\(db, tenantId, \{ clearOwnerlessMapping: CLEAR_MAPPING \}\)/,
     'the pin and the consumption arrive together (xeroPinEstablishmentStatements inside), with the mapping rule')
   assert.doesNotMatch(body, /insert into settings \(key, value, "updatedAt"\) values \('xero_expected_tenant_id'/,
     'and not as a bare INSERT of the pin, which is the r9 defect itself')
