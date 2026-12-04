@@ -164,3 +164,12 @@ export type StockCountListFilter = 'ALL' | 'DRAFT' | 'IN_PROGRESS' | 'COMPLETED'
 export function filterCountsByStatus<T extends { status: StockCountStatusValue }>(counts: T[], filter: StockCountListFilter): T[] {
   return filter === 'ALL' ? counts : counts.filter((c) => c.status === filter)
 }
+
+export const RECONCILE_FIRST_HINT = 'Reconcile first to compare against current stock'
+export const RECONCILE_AGAIN_SUFFIX = ' Stock changed since you reconciled: press Refresh reconciliation, then authorise again.'
+
+// "Authorise and post variances" is only offered once the count has been reconciled against current stock. The server stays the backstop
+// (it refuses a never-reconciled line or one whose on-hand moved), so this only keeps the screen from offering an action that cannot work.
+export function canAuthorisePost(input: { reconciledAt: Date | string | null | undefined; pending: boolean }): boolean {
+  return !input.pending && input.reconciledAt != null
+}

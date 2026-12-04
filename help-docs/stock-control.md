@@ -76,7 +76,7 @@ The list shows every count with its **Date** (when it was created), **Reference*
 2. The count appears in the list with a reference, its warehouse, a status (**Draft**, **In progress**, **Completed** or **Cancelled**) and a **Counted / lines** tally. Click the row to open it.
 3. For each line you see the **Book qty**, and type the **Counted** quantity; the **Variance** (counted minus book) updates as you type, red for a shortage and green for a surplus. Lines you leave empty are not posted. Click **Save counts** whenever you want to keep your entries and come back later.
 4. Click **Reconcile** (once reconciled, the button reads **Refresh reconciliation**). Nothing is booked yet; see below.
-5. Optionally pick a **Variance reason** (from your adjustment reasons) and click **Authorise and post variances**. You are asked to confirm, because posting books stock adjustments that consume or create FIFO layers and cannot be undone. At least one line must be counted.
+5. Optionally pick a **Variance reason** (from your adjustment reasons) and click **Authorise and post variances**. The button stays disabled, with the hint "Reconcile first to compare against current stock", until the count has been reconciled. You are asked to confirm, because posting books stock adjustments that consume or create FIFO layers and cannot be undone. At least one line must be counted.
 6. **Cancel count** abandons the count without posting anything.
 
 ### Prepared counts: choose the products first
@@ -114,7 +114,7 @@ The activity log records who bulk-accepted, which kind of lines, how many were a
 Posting is a two-step check so a count is never booked against stock that has since moved:
 
 1. **Reconcile** stamps, for every counted line, the on-hand figure the count is being reconciled against and refreshes the line's book quantity and variance to it. Nothing is booked.
-2. **Authorise and post variances** re-reads on-hand under the stock lock. If any counted product's on-hand is no longer the figure it was reconciled against (a receipt landed, an order shipped, the warehouse stock sync ran), or the line was never reconciled, or its counted figure changed after the reconcile, nothing is posted. A table lists each affected product with its earlier on-hand (or "not reconciled"), current on-hand, counted quantity and revised variance, and your counts are kept. Reconcile again to accept the current figures, then authorise again, or investigate first.
+2. **Authorise and post variances** re-reads on-hand under the stock lock. If any counted product's on-hand is no longer the figure it was reconciled against (a receipt landed, an order shipped, the warehouse stock sync ran), or the line was never reconciled, or its counted figure changed after the reconcile, nothing is posted. A table lists each affected product with its earlier on-hand (or "not reconciled"), current on-hand, counted quantity and revised variance, and your counts are kept. The message tells you to press **Refresh reconciliation** to accept the current figures, then authorise again, or investigate first.
 
 Counts under a warehouse that mirrors the warehouse system in **Align To WMS** mode are blocked, because the stock sync would overwrite them. A warehouse in notification-only mode asks you to confirm ("Post anyway?") before posting. See [Warehouse (Mintsoft)](warehouse.md).
 

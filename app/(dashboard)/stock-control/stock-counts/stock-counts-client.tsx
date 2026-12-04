@@ -24,7 +24,7 @@ import {
   type StockCountRow,
 } from '@/app/actions/stock-counts'
 import type { AdjustmentReasonOption } from '@/app/actions/stock'
-import { filterCountsByStatus, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
+import { canAuthorisePost, filterCountsByStatus, RECONCILE_AGAIN_SUFFIX, RECONCILE_FIRST_HINT, type StockCountListFilter } from '@/lib/domain/inventory/stock-count-plan'
 import {
   VARIANCE_SORTS,
   VARIANCE_TABS,
@@ -308,8 +308,10 @@ function StockCountRowView({
       }
       if (res.success) onChanged(okMsg)
       else {
-        setLocalError(res.message ?? 'Action failed.')
-        setDrift(res.drift ?? [])
+        const drifted = res.drift ?? []
+        const base = res.message ?? 'Action failed.'
+        setLocalError(drifted.length > 0 && !base.includes('Refresh reconciliation') ? base + RECONCILE_AGAIN_SUFFIX : base)
+        setDrift(drifted)
       }
     })
   }
@@ -536,7 +538,7 @@ function StockCountRowView({
                 </Select>
                 <Button
                   size="sm"
-                  disabled={pending}
+                  disabled={!canAuthorisePost({ reconciledAt: count.reconciledAt, pending })}
                   onClick={() => {
                     if (!confirm('Post this stock count? Variances will be booked as stock adjustments (creating/consuming FIFO layers). This cannot be undone.')) return
                     // Atomic: the counts are persisted inside the post transaction.
@@ -545,6 +547,7 @@ function StockCountRowView({
                 >
                   Authorise and post variances
                 </Button>
+                {!count.reconciledAt && <span className="text-xs text-muted-foreground">{RECONCILE_FIRST_HINT}</span>}
                 <Button
                   size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive gap-1" disabled={pending}
                   onClick={() => { if (confirm('Cancel this stock count? No adjustments will be posted.')) run(() => cancelStockCount(count.id), 'Stock count cancelled.') }}
