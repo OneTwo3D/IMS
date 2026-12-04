@@ -65,7 +65,6 @@ function harness(over: Partial<BillPaymentGuardDeps> & { due?: unknown; status?:
         ? { ok: false, status: over.status, error: 'boom' }
         : { ok: true, status: 200, data: { Invoices: [{ InvoiceID: BILL, InvoiceNumber: 'BILL-77', CurrencyCode: 'GBP', AmountDue: over.due }] } as never }
     },
-    spend: async () => true,
     attemptedBefore: async () => false,
     retire: async (_id, _lease, reason) => { calls.retire.push(reason); return true },
     log: (async (entry: Record<string, unknown>) => { calls.log.push(entry) }) as never,
@@ -111,13 +110,6 @@ test('processor guard: unreadable AmountDue -> failure (retryable)', async () =>
   const result = await h.run(100)
   assert.ok(result && result.success === false)
   assert.equal(h.calls.retire.length, 0)
-})
-
-test('processor guard: spent read budget -> failure (retryable), no read made', async () => {
-  const h = harness({ due: 0, spend: async () => false })
-  const result = await h.run(100)
-  assert.ok(result && result.success === false)
-  assert.equal(h.calls.get.length, 0)
 })
 
 test('processor guard: a row an earlier attempt may have reached is left to the money-post fence (no read, no retirement)', async () => {

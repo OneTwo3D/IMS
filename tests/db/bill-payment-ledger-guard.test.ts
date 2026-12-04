@@ -42,7 +42,7 @@ test('[db] a claimed BILL_PAYMENT row is retired when the ledger shows the bill 
   })
   const run = (id: string, referenceId: string, amountDue: number, at = claimedAt) => billPaymentLedgerRefusal(
     { entryId: id, lease: claimHeldFrom(at), referenceType: 'PurchaseOrder', referenceId, accountingInvoiceId: BILL, amount: 100 },
-    { get: getWith(amountDue), spend: async () => true },
+    { get: getWith(amountDue) },
   )
 
   assert.deepEqual(await run(paid.id, 'x', 0), { success: true, skipped: true })

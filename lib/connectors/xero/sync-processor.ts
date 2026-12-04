@@ -6384,7 +6384,6 @@ async function refuseNonPositivePayment(params: {
 /** Test seam for the bill payment ledger guard: every collaborator, defaulting to the real one. */
 export type BillPaymentGuardDeps = {
   get?: BillGet
-  spend?: () => Promise<boolean>
   attemptedBefore?: (entryId: string) => Promise<boolean>
   retire?: (entryId: string, lease: HeldClaim, reason: string) => Promise<boolean>
   log?: typeof logActivity
@@ -6397,7 +6396,7 @@ export type BillPaymentGuardDeps = {
  *   - already fully paid, or the payment exceeds the amount still due: nothing is sent and the row is NOT marked posted (an operator decides whether the
  *     ledger's payment is this one). A never-attempted row is retired as CANCELLED with the reason (nothing was sent: true), an ERROR activity names the bill and
  *     the figures; a row an earlier attempt may have reached is failed with the ledger-check wording instead (its call may have landed - never "not sent").
- *   - the bill cannot be read (or states no readable AmountDue, or the daily settlement read budget is spent): not sent, failed for retry.
+ *   - the bill cannot be read (or states no readable AmountDue): not sent, failed for retry.
  * Null when the payment may go ahead. An attempted row is judged by the money-post fence alone (a bill its own earlier payment settled would read "paid").
  */
 export async function billPaymentLedgerRefusal(
@@ -6406,10 +6405,6 @@ export async function billPaymentLedgerRefusal(
 ): Promise<EntryResult | null> {
   const attempted = await (deps.attemptedBefore ?? (async (id) => (await db.accountingSyncLog.findUnique({ where: { id }, select: { remoteAttemptedAt: true } }))?.remoteAttemptedAt != null))(params.entryId)
   if (attempted) return null
-  const spent = await (deps.spend ?? (() => spendSettlementXeroCalls(1)))()
-  if (!spent) {
-    return { success: false, error: 'Not sent yet: the daily limit of ledger reads IMS makes before posting has been reached, so it could not check that this bill is still unpaid. This entry will be retried.' }
-  }
   const reading = await readBillLedgerStanding(params.accountingInvoiceId, deps.get ?? ((path) => xeroGet(path) as never))
   const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: params.accountingInvoiceId, amount: params.amount, reading })
   if (verdict.outcome === 'post') return null

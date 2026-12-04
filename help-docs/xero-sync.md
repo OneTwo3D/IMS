@@ -2217,7 +2217,7 @@ A failed registration whose stored request was missing a field Xero rejects befo
 |---|---|---|
 | The bill is **already fully paid** (nothing due), or **less is due than this payment** (it would overpay the bill) | Sends nothing and does **not** mark the entry as posted. The entry is cancelled with a message naming the bill and both amounts, and an error is logged under the action `bill_payment_refused_ledger_settled` | Open the bill in Xero and look at its payments. If one of them is this payment, there is nothing more to do. If a balance is genuinely still owed, pay it in Xero directly |
 | The amount due covers the payment | Sends the payment as before | Nothing |
-| The bill cannot be read, states no readable amount due, or the daily limit of pre-posting ledger reads is spent | Sends nothing; the entry fails and is retried | Nothing, unless it keeps failing: check the Xero connection |
+| The bill cannot be read or states no readable amount due | Sends nothing; the entry fails and is retried | Nothing, unless it keeps failing: check the Xero connection |
 
 An entry that has already been attempted once (its request may have reached Xero) is not judged by this check, because a bill its own earlier payment settled would read as paid; it is covered by the ledger check described above.
 
