@@ -28,6 +28,33 @@ export function wcPullCursorCandidate(readStartedAtMs: number): string {
   return new Date(readStartedAtMs - WC_PULL_CURSOR_OVERLAP_MS).toISOString()
 }
 
+/**
+ * How far a CEILING-STALL advance steps back from the newest modified time a product walk read. `orderby=modified` can sort by the site-local modified
+ * field while the cursor is compared on the GMT one (up to an hour apart, and repeating an hour across a DST rollback), and rows sharing the newest
+ * second may be only partly read, so the proven boundary is the newest row's GMT time less this margin. Same bound as the order sweep's keyset overlap.
+ */
+export const WC_CEILING_ADVANCE_OVERLAP_MS = 65 * 60 * 1000
+
+/**
+ * The cursor a walk that ran out of page ceiling may carry itself to, or null when it must not move.
+ *
+ * `provenMs` is the point up to which the walk (read in `modified` ascending order) is known to have read everything. The cursor moves only to a
+ * time STRICTLY LATER than the stored one: no progress means the caller keeps its ERROR (the window holds more than the ceiling can cover).
+ */
+export function wcPartialAdvanceCursor(provenMs: number | null | undefined, storedCursor: string | null | undefined): string | null {
+  if (provenMs === null || provenMs === undefined || !Number.isFinite(provenMs)) return null
+  const storedMs = storedCursor ? Date.parse(storedCursor) : NaN
+  if (Number.isFinite(storedMs) && provenMs <= storedMs) return null
+  return new Date(provenMs).toISOString()
+}
+
+/** What a walk reports when it ran out of ceiling but moved its cursor to the boundary it had proven (the next run continues from there). */
+export function describeWcPageWalkCeilingPartialAdvance(collection: string, cursorKey: string, advancedTo: string): string {
+  return `The WooCommerce ${collection} walk reached its page ceiling before the window was exhausted, so this run is INCOMPLETE. `
+    + `Rows are read oldest-modified first, so the cursor "${cursorKey}" was advanced to ${advancedTo} (the newest point fully read, `
+    + 'less a safety margin) and the next run continues from there. Nothing is skipped; the backlog is still being worked through.'
+}
+
 /** The later of a stored cursor and a candidate. A cursor never moves backwards through a commit. */
 export function laterCursor(current: string | null | undefined, candidate: string): string {
   const currentMs = current ? Date.parse(current) : NaN

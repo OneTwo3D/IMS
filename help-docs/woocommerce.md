@@ -503,12 +503,15 @@ already refuse to advance on. The initial import goes further: an incomplete rea
 outright**, because that pass is what unlocks ongoing live order sync, and a backfill cut short at its
 first page has still "imported at least one order".
 
-**When a cursor walk runs out of ceiling, retrying cannot clear it.** The product sync and the order
-sweep read a window defined by their own cursor, and the incomplete read holds that cursor — so the
-next run rebuilds the same window, reads the same pages and stops in the same place, and the rows past
-the ceiling are never reached. That is not a transient failure waiting to clear, so it is raised as an
-ERROR in the activity log naming the stuck cursor, and the remedy is a human one: narrow the window so
-the cursor can advance, or raise the ceiling for that store.
+**When a cursor walk runs out of ceiling, it carries on from where it got to.** The product sync and the order
+sweep read a window defined by their own cursor, oldest-modified first. If the window holds more rows than the page
+ceiling covers, the run moves the cursor to the newest point it fully read (less a safety margin of about an hour, so
+rows sharing the same modified second are read again rather than skipped) and records a WARNING in the activity log;
+the next run continues from there, and the backlog clears over a few runs. Rows are read more than once at the
+margin, which is harmless (the import is idempotent). Only when a run cannot move the cursor at all (more rows within
+that margin of one modified time than the ceiling covers) is it raised as an ERROR naming the stuck cursor, because
+retrying then rebuilds the identical window: narrow the window so the cursor can advance, or raise the ceiling for that
+store.
 
 **A historical import that did not read its whole window says so.** That job has no cursor to hold, so
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you
