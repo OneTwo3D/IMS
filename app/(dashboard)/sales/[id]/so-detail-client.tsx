@@ -49,6 +49,7 @@ import { resolveSalesOrderDeleteBlock } from '@/lib/domain/sales/order-delete-af
 import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditScope } from '@/lib/domain/sales/order-edit-affordance'
 import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, type ExchangeCatalogueRow } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
+import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
 import { summariseFulfilment, FULFILMENT_TONE_CLASS } from '@/lib/domain/sales/fulfilment-summary'
@@ -2219,6 +2220,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           refundedByLine={refundedByLine}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
+      )}
+
+      {/* Completed order leftovers: Admin / Manager only; renders nothing unless something is left to release or discard */}
+      {so.status === 'COMPLETED' && (currentUserRole === 'ADMIN' || currentUserRole === 'MANAGER') && (
+        <CompletedOrderLeftoversPanel orderId={so.id} />
       )}
 
       {/* Shipments Panel */}

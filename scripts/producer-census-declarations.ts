@@ -86,6 +86,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/allocation.ts::updateAllocation::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
+  d('app/actions/allocation.ts::releaseCompletedOrderLeftovers::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/allocation.ts::addAllocation::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/allocation.ts::deallocateOrder::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',

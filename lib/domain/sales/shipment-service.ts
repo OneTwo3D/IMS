@@ -787,8 +787,28 @@ export async function discardCancelledOrderShipmentsInTx(
     )
   }
 
+  return deleteNonDispatchedShipmentsInTx(tx, orderId, order, audit, {
+    statuses: ['PENDING', 'PICKING', 'PACKED'],
+    action: 'cancelled_order_shipments_discarded',
+    orderKind: 'cancelled order',
+    reason: null,
+  })
+}
+
+/**
+ * The shared delete-with-audit core of the two discard paths (a cancelled order's leftovers, a completed order's undispatched drafts).
+ * Never touches a SHIPPED shipment. Idempotent: nothing matching writes nothing. The audit row is written through the same client BEFORE the
+ * delete and carries each shipment's tracking number. The caller MUST already hold the order's row lock.
+ */
+export async function deleteNonDispatchedShipmentsInTx(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  order: { orderNumber: string | null; externalOrderNumber: string | null },
+  audit: { userId?: string | null },
+  opts: { statuses: Array<'PENDING' | 'PICKING' | 'PACKED'>; action: string; orderKind: string; reason: string | null; markWmsDirty?: boolean },
+): Promise<{ discarded: DiscardedCancelledShipment[] }> {
   const doomed = await tx.shipment.findMany({
-    where: { orderId, status: { in: ['PENDING', 'PICKING', 'PACKED'] } },
+    where: { orderId, status: { in: opts.statuses } },
     select: {
       id: true,
       status: true,
@@ -816,14 +836,16 @@ export async function discardCancelledOrderShipmentsInTx(
       userId: audit.userId ?? null,
       entityType: 'SALES_ORDER',
       entityId: orderId,
-      action: 'cancelled_order_shipments_discarded',
+      action: opts.action,
       tag: 'sales',
       level: 'WARNING',
-      description: `Discarded ${discarded.length} non-dispatched shipment(s) left on cancelled order ${orderRef}`
+      description: `Discarded ${discarded.length} non-dispatched shipment(s) left on ${opts.orderKind} ${orderRef}`
+        + (opts.reason ? ` (reason: ${opts.reason})` : '')
         + (carryingLabels > 0
           ? ` — ${carryingLabels} carried a tracking number that IMS no longer references, cancel the label(s) with the carrier if unused`
           : ''),
       metadata: {
+        reason: opts.reason,
         discardedShipmentCount: discarded.length,
         discardedShipments: discarded,
         discardedTrackingNumbers: discarded
@@ -833,7 +855,7 @@ export async function discardCancelledOrderShipmentsInTx(
     },
   })
   await tx.shipment.deleteMany({ where: { id: { in: discarded.map((row) => row.id) } } })
-  await markWmsScopeDirtyInTx(tx, orderId)
+  if (opts.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, orderId)
   return { discarded }
 }
 

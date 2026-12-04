@@ -283,6 +283,43 @@ the order and use **Discard shipments**. That deletes the remaining non-dispatch
 any already-dispatched one (reverse those with a refund), records what it removed — including
 tracking numbers — in the activity log, and is safe to repeat.
 
+#### Releasing leftover allocation on a completed order
+
+A **completed** order can be left holding allocation for units that never shipped, or a draft (pending)
+shipment that was never dispatched. The Stock Allocation panel does not show on a completed order, and
+the nightly Allocated Inventory reversal for that order keeps waiting ("needs a person") until nothing
+is left to ship. **Admin and Manager** users see **Release leftover allocation / discard drafts** on
+the completed order's page, but only when there is something to release or discard. It lists exactly
+what will change (the draft shipments to delete, and per line, product and warehouse the allocation to
+release), asks for a **reason** (required, kept in the activity log) and a confirmation. It then, in
+one step: deletes the order's draft shipments, and releases each allocation row down to **everything
+committed to shipments from it, shipped or in picking or packing**, back to stock, through the same
+release as a normal deallocation. The release itself may queue the **DR Inventory / CR Allocated
+Inventory** reversal for the released units (the nightly run then finds nothing left to wait on and does
+not reverse them a second time); do not post it by hand.
+
+It **refuses as a whole, changing nothing (neither drafts nor allocation)**, when the warehouse could
+still pick goods for the order. A warehouse order counts as finished when it was cancelled there, when a
+push provably created nothing, or when it is synced (or merged) and everything that was sent has been
+despatched and recorded in IMS with no amend or push pending for it (a despatch always leaves the push
+record marked "changed"; on a completed order that mark means nothing and is ignored, except for a
+split-warehouse push, which the sweep still examines). It refuses while a warehouse order is still open,
+a create is in flight or of unknown outcome, an amend is in flight or of unknown outcome, a change was
+frozen, the push was parked with an order that may exist, or part of what was sent is not yet despatched.
+It goes ahead when no warehouse order was ever created. One case can be confirmed by the operator: while
+warehouse writes are held on this installation and IMS has no push record for the order, the store plugin
+may have created a warehouse order IMS cannot see. Check the warehouse system, tick **"I have checked the
+warehouse system: the warehouse order for this order is fully despatched or cancelled"**, and the action
+goes ahead, with that confirmation written to the activity log beside the reason. The confirmation never
+overrides a refusal that rests on an IMS push state.
+
+It also refuses, naming the product and warehouse, when the stock level's reservation would no longer
+cover what other orders, production and this order's own picked or packed units hold there, because
+releasing would take stock they rely on. There is no screen to correct a reserved quantity: an engineer
+must correct it, and the Analytics Stock Allocations report shows the difference. A shipment in picking or packing is never touched, and
+allocation behind it stays, so the nightly run keeps waiting on such an order until it is dispatched.
+Safe to repeat: with nothing left it does nothing.
+
 #### Reopening a picked or packed shipment
 
 A shipment can only move forward, but a **picking or packed** one can be sent back to a pending draft
