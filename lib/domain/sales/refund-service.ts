@@ -74,6 +74,7 @@ import {
 } from '@/lib/domain/sales/return-expectation'
 import {
   allocationOpenBalance,
+  allocationOpenBalanceFromSources,
   assertedJournalRemedy,
   cappedAllocationCredit,
   describeJournalRowState,
@@ -3411,7 +3412,12 @@ async function stageRefundAccountingReversals(
     )
     const openAllocatedContra: number = allocationBasisUnresolved != null
       ? 0
-      : allocationOpenBalance(provedAllocationDebit, relieved)
+      : allocationOpenBalanceFromSources({
+        recordedDebit: provedAllocationDebit,
+        groupBRelief: postedGroupBAllocationRelief,
+        refundRelief: priorRefundAllocationRelief,
+        reversalRelief: allocationReversalRelief,
+      })
 
     // o3d-o97 r3 — THE DEBIT CAP. The line-driven reversal reverses whatever the refund's lines
     // consumed; nothing bounded it by what the account actually holds. Even at the posted basis a

@@ -53,7 +53,7 @@ import { logActivityInTransaction } from '@/lib/activity-log'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
-import { proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
+import { allocationOpenBalanceFromSources, proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import {
   assertNoSalesInvoicePostingInFlight,
   cancelPendingSalesInvoiceSyncForOrder,
@@ -70,7 +70,7 @@ import {
 import type { SalesOrderStatus } from '@/lib/domain/workflows/status-types'
 import { applyPegCapsToStockMap, applyPegHoldsToStockMap, evaluateOrderPegsInTx, loadPegContext } from '@/lib/domain/sales/peg-service'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, workSlotStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
-import { addMoney, roundQuantity, subtractMoney, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
@@ -1018,38 +1018,40 @@ async function recordStandingAllocationDebitOnCancel(
 }
 
 /**
- * Unpaid-invoice deferral: everything already relieved from an order's Group A2 debit OTHER than allocation reversals —
- * each journaled shipment's and each refund's recorded `allocatedReliefAmount` (soft-deleted refunds included: their
- * journals stay in the ledger). Refused when a relief cannot be read: a journaled shipment with no recorded relief (a
- * row from before the column), or a refund with none that still owes its accounting or whose staging is not proved
- * NOT_STAGED.
+ * THE RECORDED GROUP B / REFUND RELIEF AGAINST AN ORDER'S GROUP A2 DEBIT, and the first relief that cannot be read, if any.
+ * Every journaled (or dispatched) shipment's `allocatedReliefAmount` and every refund's (soft-deleted refunds included:
+ * their journals stay in the ledger). `unreadable` names a journaled shipment with no recorded relief (a row from before
+ * the column), a dispatched shipment the daily batch has not journaled yet (`wait`), or a refund that still owes its
+ * accounting or whose staging is not proved NOT_STAGED. The totals count only what IS recorded.
  */
-async function wholeOrderAllocatedRelief(
+async function recordedAllocatedRelief(
   tx: Prisma.TransactionClient,
   orderId: string,
-): Promise<{ ok: true; total: Prisma.Decimal } | { ok: false; reason: string; /** Journaling will change the answer: wait for the daily batch rather than post by hand. */ wait?: true }> {
+): Promise<{ groupB: Prisma.Decimal; refunds: Prisma.Decimal; unreadable: { reason: string; /** Journaling will change the answer: wait for the daily batch rather than post by hand. */ wait?: true } | null }> {
   const [shipments, refunds] = await Promise.all([
     tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
     // soft-delete exception (ledger cascade): a deleted refund's relief journal is still in the ledger.
     tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } }),
   ])
-  let total = toDecimal(0)
+  let groupB = toDecimal(0)
+  let refundTotal = toDecimal(0)
+  let unreadable: { reason: string; wait?: true } | null = null
   for (const shipment of shipments) {
     // A dispatched shipment the daily batch has not journaled yet WILL relieve Allocated Inventory when it is journaled (Group B credits it without a cap),
     // so reversing the whole open debit now would credit the same units twice. Refused (retry once it is journaled).
-    if (shipment.status === 'SHIPPED' && shipment.shipmentJournalDate == null) return { ok: false, reason: `dispatched shipment ${shipment.id} has not been journaled yet, and journaling it will relieve Allocated Inventory itself`, wait: true }
-    if (shipment.allocatedReliefAmount == null) return { ok: false, reason: `journaled shipment ${shipment.id} records no Allocated Inventory relief` }
-    total = addMoney(total, shipment.allocatedReliefAmount)
+    if (shipment.status === 'SHIPPED' && shipment.shipmentJournalDate == null) { unreadable ??= { reason: `dispatched shipment ${shipment.id} has not been journaled yet, and journaling it will relieve Allocated Inventory itself`, wait: true }; continue }
+    if (shipment.allocatedReliefAmount == null) { unreadable ??= { reason: `journaled shipment ${shipment.id} records no Allocated Inventory relief` }; continue }
+    groupB = addMoney(groupB, shipment.allocatedReliefAmount)
   }
   for (const refund of refunds) {
-    if (refund.accountingRetryRequired) return { ok: false, reason: `refund ${refund.id} still owes its accounting` }
+    if (refund.accountingRetryRequired) { unreadable ??= { reason: `refund ${refund.id} still owes its accounting` }; continue }
     if (refund.allocatedReliefAmount != null) {
-      total = addMoney(total, refund.allocatedReliefAmount)
+      refundTotal = addMoney(refundTotal, refund.allocatedReliefAmount)
     } else if (refund.reversalStagingState !== 'NOT_STAGED') {
-      return { ok: false, reason: `refund ${refund.id} records no Allocated Inventory relief` }
+      unreadable ??= { reason: `refund ${refund.id} records no Allocated Inventory relief` }
     }
   }
-  return { ok: true, total }
+  return { groupB, refunds: refundTotal, unreadable }
 }
 
 /**
@@ -1135,7 +1137,7 @@ const TRIM_NO_HAND_POST =
  *
  *     AND THE CREDIT IS CAPPED AT WHAT IS STILL OPEN. One order can be trimmed many times, and each
  *     shrink's snapshot arithmetic knows only its own units; nothing bounded their sum by what A2
- *     actually debited. `allocationBatchAmount` less `allocationReversalAmount` is that bound.
+ *     actually debited. The shared open balance (`allocationOpenBalanceFromSources`: A2's debit less Group B, refund and reversal relief) is that bound.
  *   * It reverses what was recorded, never the pin revalued since. `unitCostBase` on these very
  *     entries is rewritten in place by `updateSnapshotsForCostLayerChange` when a landed cost
  *     arrives late, and that revaluation posts to COGS/Inventory and never to Allocated Inventory.
@@ -1378,40 +1380,43 @@ async function reverseOrphanedAllocationPostingInner(
   // crediting more than A2 ever debited. The bound is the order's own record: what A2 posted, less
   // what earlier reversals have already credited back out. Read under the same order row lock as the
   // running total it is netted against, so the cap and the increment cannot see different states.
-  let openAllocatedContra = roundQuantity(
-    subtractMoney(toDecimal(proof.recordedDebit), toDecimal(order?.allocationReversalAmount ?? 0)),
-    2,
-  ).toNumber()
-  // Unpaid-invoice deferral: the WHOLE open debit is reckoned against every relief, not only earlier reversals — each
-  // journaled shipment's and each refund's recorded `allocatedReliefAmount` (the refund path's own two sources). A
-  // relief that cannot be read refuses: crediting the whole recorded debit over a relief already taken would drive
-  // Allocated Inventory below zero. (A trim's own snapshot amount needs none of this: it names only its own units.)
-  if (wholeOpenDebit) {
-    const relief = await wholeOrderAllocatedRelief(tx, orderId)
-    if (!relief.ok) {
-      await tx.activityLog.create({
-        data: {
-          entityType: 'SALES_ORDER',
-          entityId: orderId,
-          action: 'allocation_reversal_unproved',
-          tag: 'accounting',
-          level: 'ERROR',
-          description: withLedgerCheck(
-            `Order ${orderRef}: ${wholeOpenDebit.why}, but NO Allocated Inventory reversal was raised: ${relief.reason}, so how much of `
-            + `the £${proof.recordedDebit.toFixed(2)} Group A2 debited is still open cannot be established. `
-            + (retriedByUnwind || invoiceBasis
-              ? `${relief.wait ? 'A dispatched shipment is not journaled yet: wait for the daily batch to journal it. ' : ''}${refusalAdvice('')}`
-              : relief.wait
-              // A dispatched shipment the daily batch has not journaled yet will relieve part of this debit itself: a hand-post now would be credited twice.
-              ? `Wait for the daily batch to journal that shipment; then post by hand only what the Stranded Allocated check reports for this order. ${LATER_REVERSAL_WARNING}`
-              : refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`)),
-          ),
-        },
-      })
-      return 'not_reversed'
-    }
-    openAllocatedContra = roundQuantity(subtractMoney(toDecimal(openAllocatedContra), relief.total), 2).toNumber()
+  // The open balance is the SHARED one (`allocationOpenBalanceFromSources`, the refund's own arithmetic): A2's debit less
+  // Group B's per-shipment relief, every earlier refund's relief and earlier reversals' credits. A trim used to net only
+  // the reversals, so a shrink after a dispatch or refund could credit back pounds already relieved and drive the contra
+  // negative. A relief that cannot be read refuses the WHOLE-open-debit reversal (below); a trim, which names only its own
+  // units, nets what IS recorded and does not refuse over the rest.
+  const recordedRelief = await recordedAllocatedRelief(tx, orderId)
+  // Unpaid-invoice deferral: the WHOLE open debit is reckoned against every relief. A relief that cannot be read refuses:
+  // crediting the whole recorded debit over a relief already taken would drive Allocated Inventory below zero.
+  if (wholeOpenDebit && recordedRelief.unreadable) {
+    const relief = recordedRelief.unreadable
+    await tx.activityLog.create({
+      data: {
+        entityType: 'SALES_ORDER',
+        entityId: orderId,
+        action: 'allocation_reversal_unproved',
+        tag: 'accounting',
+        level: 'ERROR',
+        description: withLedgerCheck(
+          `Order ${orderRef}: ${wholeOpenDebit.why}, but NO Allocated Inventory reversal was raised: ${relief.reason}, so how much of `
+          + `the £${proof.recordedDebit.toFixed(2)} Group A2 debited is still open cannot be established. `
+          + (retriedByUnwind || invoiceBasis
+            ? `${relief.wait ? 'A dispatched shipment is not journaled yet: wait for the daily batch to journal it. ' : ''}${refusalAdvice('')}`
+            : relief.wait
+            // A dispatched shipment the daily batch has not journaled yet will relieve part of this debit itself: a hand-post now would be credited twice.
+            ? `Wait for the daily batch to journal that shipment; then post by hand only what the Stranded Allocated check reports for this order. ${LATER_REVERSAL_WARNING}`
+            : refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`)),
+        ),
+      },
+    })
+    return 'not_reversed'
   }
+  const openAllocatedContra = allocationOpenBalanceFromSources({
+    recordedDebit: proof.recordedDebit,
+    groupBRelief: recordedRelief.groupB,
+    refundRelief: recordedRelief.refunds,
+    reversalRelief: order?.allocationReversalAmount ?? 0,
+  })
   if (openAllocatedContra <= 0 && wholeOpenDebit) return 'nothing_open'
   if (openAllocatedContra <= 0) {
     await tx.activityLog.create({
@@ -1425,7 +1430,7 @@ async function reverseOrphanedAllocationPostingInner(
           `Re-allocation removed ${sumCostLayerSnapshotQty(orphaned).toString()} recorded unit(s) from order `
           + `${orderRef} carrying £${snapshotText} of recorded Group A2 basis, but the whole of `
           + `the £${proof.recordedDebit.toFixed(2)} A2 debited to Allocated Inventory for this order has `
-          + `already been credited back by earlier reversals. No further reversal was raised — crediting `
+          + `already been credited back or relieved by earlier reversals, dispatched shipments and refunds. No further reversal was raised — crediting `
           + `again would move pounds the account never held.`,
       },
     })
@@ -1443,7 +1448,7 @@ async function reverseOrphanedAllocationPostingInner(
         description:
           `Re-allocation orphaned units carrying £${snapshotText} of recorded Group A2 basis on `
           + `order ${orderRef}, but only £${openAllocatedContra.toFixed(2)} of the £`
-          + `${proof.recordedDebit.toFixed(2)} A2 debited is still open after earlier reversals. The `
+          + `${proof.recordedDebit.toFixed(2)} A2 debited is still open after earlier reversals, dispatched shipments and refunds. The `
           + `reversal was capped at the open balance; the difference was never in Allocated Inventory to `
           + `credit back.`,
       },

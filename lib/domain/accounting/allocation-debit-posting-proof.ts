@@ -74,7 +74,7 @@ import {
   parseAllocationDebitPasses,
   sumAllocationDebitPasses,
 } from '@/lib/domain/accounting/allocation-debit-passes'
-import { roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { addMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import {
   LEDGER_STANDING_SELECT,
   ledgerStanding,
@@ -143,6 +143,23 @@ export function isAssertedJournalRefusal(reason: string): boolean {
 export function allocationOpenBalance(debit: DecimalInput, relieved: DecimalInput): number {
   const open = subtractMoney(toDecimal(debit), toDecimal(relieved))
   return open.gt(0) ? roundQuantity(open, 2).toNumber() : 0
+}
+
+/**
+ * THE OPEN ALLOCATED-INVENTORY BALANCE FROM ITS RELIEF SOURCES: the A2 debit less the three things that relieve it
+ * (Group B's per-shipment relief, every earlier refund's relief, every earlier ALLOCATION_REVERSAL's credit), floored
+ * at zero. PURE, and the ONE definition of how the sources combine: the refund's posting path and the allocation
+ * reversal's cap both call it, so a reversal can never credit more than the refund would consider open. How each source
+ * is PROVED stays with its caller (the refund proves from journals; the reversal reads the recorded figures).
+ */
+export function allocationOpenBalanceFromSources(sources: {
+  recordedDebit: DecimalInput
+  groupBRelief: DecimalInput
+  refundRelief: DecimalInput
+  reversalRelief: DecimalInput
+}): number {
+  const relieved = addMoney(addMoney(toDecimal(sources.groupBRelief), toDecimal(sources.refundRelief)), toDecimal(sources.reversalRelief))
+  return allocationOpenBalance(sources.recordedDebit, relieved)
 }
 
 /** THE CAP: a credit is the LESSER of what the lines value and the open balance. Shared, as above. */
