@@ -5486,6 +5486,19 @@ dump as an **open descriptor**: the redirection, the publishing rename and the p
 A component that cannot be stat'ed, or cannot be entered, is a **refusal** — not an absence of
 evidence. The refusal **names the component that failed** and says what to do about it.
 
+**The same question is asked at pre-flight, before anything is stopped.** `scripts/update.sh` runs
+the walk once, in a read-only *check* mode, right after the port checks and before the pull, the
+build, the service stop, the cron fence and the connection fence. A bad `IMS_BACKUP_DIR` is
+therefore refused before this run stops, fences or migrates anything new, with the message
+"NOTHING NEW HAS BEEN STOPPED, FENCED OR MIGRATED BY THIS RUN". If a previous run left a fence
+standing, it has already been *adopted* (re-stopped and re-fenced) by then, as for every other
+pre-flight refusal; fix the variable and re-run. The check mode is the same function body as the
+real walk and differs in one thing only: it **creates nothing**. A component that does not exist yet
+is accepted when its parent passes and is writable by the run (the real run creates it private
+later; this is a prediction, not a proof), so `--dry-run` runs the check too. A dangling symbolic
+link, a file, or a foreign owner is refused exactly as in the real walk. It is an early refusal, not the guarantee: the authoritative check is still taken at the
+dump, where the walk opens the descriptor the dump, the publication and the prune are aimed at.
+
 <a id="the-dumps-own-permissions"></a>
 #### The dump's own permissions, and why a POSIX default ACL does not decide them
 
@@ -5541,10 +5554,12 @@ rather than falling back to a creation whose mode a default ACL could decide.
 symbolic link at any component is refused, because nothing proves the path its target resolves
 through — the same rule, and the same reason, as the state roots in *Putting a state root on another disk*, above.
 
-**The refusal happens at the migration step, with the service already stopped.** Nothing is
-migrated, the schema is untouched and the previous release is still the one on disk, so a re-run
-after fixing `IMS_BACKUP_DIR` is clean — but the site is down while you fix it. Validate the value
-before you start a cutover; moving the check into pre-flight is filed as a follow-up to `o3d-noka`.
+**An ordinary refusal comes at pre-flight; the authoritative one is still at the dump.** The
+pre-flight check (above) catches a value that fails the rule before this run stops anything new. If
+something changes between that check and the dump (a component replaced, a mount made read-only),
+the dump-time walk refuses instead, with the service already stopped. Nothing is then migrated, the
+schema is untouched and the previous release is still the one on disk, so a re-run after fixing
+`IMS_BACKUP_DIR` is clean.
 
 Note that `APP_DIR/.env` carries a *different* variable also spelled `BACKUP_DIR` — that one is the
 application's own upload/backup area under the state directory, it is owned by the service account
