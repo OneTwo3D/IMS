@@ -2767,7 +2767,7 @@ page say which of these a row is:
 | **asserted: not posted** | An operator settled the row "did not post". A claim, not proof | that nothing reached Xero — a lost response or a late webhook leaves the same row |
 | **unproven** | A failed row, or one retired by something that could not tell whether a request had already been sent | that nothing was sent |
 | **never sent** | The row was retired before any request was made, and that was recorded at the time (orphan sweep, supersession) | — |
-| **verified absent** | IMS asked Xero, read-only, for the row's invoice number and Xero answered that no such document exists (an Admin or Manager ran *Verify absent*; logged with who, when and the answer). As of the check; a voided or deleted invoice that Xero still lists counts as found, never as absent | that a request was never made, or that none can land later |
+| **verified absent** | IMS asked Xero, read-only, for the row's invoice number and Xero answered that no such document exists (an Admin or Manager ran *Verify absent*; logged with who, when and the answer). As of the check; a voided or deleted invoice that Xero still lists counts as found, never as absent | that it was never sent, or that nothing can land later |
 | **verified reversed** | IMS asked Xero and it reported the payment gone. It may have been posted earlier; the id on the row is kept for the audit trail | that it was never sent |
 | **rejected before posting** | The row's own stored request is missing something the connector requires, so it was refused before any request could be accepted | — |
 

@@ -2,6 +2,7 @@ import {
   ACCOUNTING_CONNECTION_RAISED_DISCONNECTED,
   readAccountingOriginRecord,
 } from '@/lib/connectors/accounting-connection-provenance'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { accountingIdProvenanceFor } from '@/lib/connectors/accounting-id-provenance'
 import { ledgerStanding, type LedgerStanding } from '@/lib/domain/accounting/ledger-standing'
 import { OPERATOR_ASSERTION_SETTLEMENT_BASIS, isDailyBatchSyncType } from '@/lib/domain/accounting/sync-row-settlement'
@@ -148,8 +149,10 @@ export function assessVerifyAbsentRow(row: VerifyAbsentRowFacts): VerifyAbsentAs
   if (isDailyBatchSyncType(row.type)) {
     return refuse(
       'DAILY_BATCH_NOT_LOOKUPABLE',
-      'A daily accounting batch journal cannot be verified absent: it is posted without any reference the accounting system can be searched by, so there is nothing to ask it. '
-      + 'Check the journal in the accounting system by hand; the batch remedies (reverse the journal only if it exists, cancel the order instead of deleting it) stand.',
+      withLedgerCheck(
+        'A daily accounting batch journal cannot be verified absent: it is posted without any reference the accounting system can be searched by, so there is nothing to ask it. '
+        + 'Check the journal in the accounting system by hand; the batch remedies (reverse the journal only if it exists, cancel the order instead of deleting it) stand.',
+      ),
     )
   }
   if (row.type !== VERIFY_ABSENT_SYNC_TYPE) {
@@ -277,11 +280,13 @@ export function classifyAbsenceAnswer(
       ledgerAnswered: true,
       refusal: refuse(
         'LEDGER_HOLDS_DOCUMENT',
-        `The accounting system HOLDS a document with invoice number ${number}: ${listed}. `
-        + (gone
-          ? 'It is VOIDED or DELETED there, which is not the same as never having existed: the ledger keeps a record of it, so this is not treated as absent and the order cannot be hard-deleted. Cancel the order instead, which keeps the record. '
-          : 'The row is therefore NOT proven absent. ')
-        + 'If this invoice belongs to the order, it needs an explicit reversal or credit note in the accounting system.',
+        withLedgerCheck(
+          `The accounting system HOLDS a document with invoice number ${number}: ${listed}. `
+          + (gone
+            ? 'It is VOIDED or DELETED there, which is not the same as never having existed: the ledger keeps a record of it, so this is not treated as absent and the order cannot be hard-deleted. Cancel the order instead, which keeps the record. '
+            : 'The row is therefore NOT proven absent. ')
+          + 'If this invoice belongs to the order, it needs an explicit reversal or credit note in the accounting system.',
+        ),
       ),
     }
   }
