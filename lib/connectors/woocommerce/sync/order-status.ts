@@ -19,6 +19,31 @@ import type { SalesOrderStatus as WorkflowSalesOrderStatus } from '@/lib/domain/
 
 type SalesOrderStatus = string
 
+/** The slice of the Prisma client the hold proof reads, so a real-database test can hand it the real client. */
+type SyncLogReader = { shoppingSyncLog: Pick<typeof db.shoppingSyncLog, 'findMany'> }
+
+/**
+ * Whether the NEWEST status IMS pushed for this order to this store order is an on-hold that landed.
+ *
+ * Only the newest counts. An older on-hold row proves nothing once a later push (the release, `processing`) has
+ * been written after it: the store may have been put on hold again by WooCommerce itself, and IMS must not push
+ * `processing` over a hold it did not make. Only landed (SYNCED) rows of this connector are read; rows with no
+ * status in the payload (other pushes for the same order) are skipped.
+ */
+export async function imsHoldIsNewestStatusPush(client: SyncLogReader, input: { orderId: string; externalOrderId: string }): Promise<boolean> {
+  const rows = await client.shoppingSyncLog.findMany({
+    where: { connector: 'woocommerce', direction: 'TO_CONNECTOR', status: 'SYNCED', entityType: 'SalesOrder', entityId: input.orderId, externalId: input.externalOrderId },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { payload: true },
+    take: 25,
+  })
+  for (const row of rows) {
+    const status = (row.payload as { status?: unknown } | null)?.status
+    if (typeof status === 'string') return status === 'on-hold'
+  }
+  return false
+}
+
 // ---------------------------------------------------------------------------
 // WC → IMS status sync
 // ---------------------------------------------------------------------------
@@ -352,10 +377,7 @@ export async function pushImsStatusToWc(orderId: string, newStatus: WcStatusPush
           // unpaid order on its own (bank transfer, cheque), and IMS must never turn that into processing. The proof is
           // the sync-log row written when IMS's on-hold push landed.
           if (statusPushTarget.wc === 'processing') {
-            const proof = await db.shoppingSyncLog.findFirst({
-              where: { direction: 'TO_CONNECTOR', entityType: 'SalesOrder', entityId: orderId, externalId: wcLink.externalOrderId, payload: { path: ['status'], equals: 'on-hold' } },
-              select: { id: true },
-            })
+            const proof = await imsHoldIsNewestStatusPush(db, { orderId, externalOrderId: wcLink.externalOrderId })
             if (!proof) {
               return {
                 kind: 'ineligible', wcStatus: wcStatus ?? 'on-hold', class: 'needs-operator',
