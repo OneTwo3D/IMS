@@ -7265,20 +7265,26 @@ async function retireFxJournalRow(args: {
 
 /**
  * A queued TAX_RATE_SYNC row meets the retirement of the tax-rate writer (lib/accounting/tax-rate-master.ts). It is REFUSED, not sent and not
- * silently succeeded: the claim-fenced retirement closes it CANCELLED with the reason on the row (nothing was sent, so CANCELLED is true),
+ * silently succeeded: the claim-fenced retirement closes it CANCELLED with the reason on the row (a row with no recorded attempt sent nothing; one with an attempt stamp is worded as possibly sent),
  * a WARNING says so, and the entry is handed back as skipped so its outbox job completes. A FAILED row would stay on the exceptions list and
  * keep its alarm for ever, because nothing re-queues a tax-rate push. The row carries no ledger document, so there is nothing to reverse.
  */
 async function retireTaxRateSyncRow(params: { entryId: string; lease: HeldClaim; referenceType: string; referenceId: string }): Promise<EntryResult> {
   const reason = TAX_RATE_MASTER_REFUSAL
+  // A row stuck mid-attempt from before the retirement carries a remote attempt stamp: its earlier call may have reached Xero, so "nothing was sent" is only said
+  // of a row with no recorded attempt, and the other is told to check the rate in the accounting system. Read before the write; the stamp is never cleared.
+  const attempted = (await db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { remoteAttemptedAt: true } }))?.remoteAttemptedAt != null
   const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId: params.entryId, claim: params.lease, reason }))
+  const outcome = attempted
+    ? 'was cancelled by this retirement; an earlier attempt of it may have reached Xero, so check the tax rate in the accounting system'
+    : 'was cancelled and nothing was sent to Xero'
   await logActivity({
     entityType: 'SYSTEM',
     action: 'xero_tax_rate_sync_refused_master',
     tag: 'accounting',
     level: 'WARNING',
-    description: `${reason} The queued tax-rate push (sync row ${params.entryId}, ${params.referenceType} ${params.referenceId}) was cancelled and nothing was sent to Xero.`,
-    metadata: { syncLogId: params.entryId, referenceType: params.referenceType, referenceId: params.referenceId, retired },
+    description: `${reason} The queued tax-rate push (sync row ${params.entryId}, ${params.referenceType} ${params.referenceId}) ${outcome}.`,
+    metadata: { syncLogId: params.entryId, referenceType: params.referenceType, referenceId: params.referenceId, retired, earlierAttemptPossible: attempted },
     resolveUser: false,
   }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
   return { success: true, skipped: true }

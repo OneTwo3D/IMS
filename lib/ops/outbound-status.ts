@@ -196,6 +196,9 @@ function renderProducerStatusLines(report: OutboundStatusReport): string[] {
     lines.push(`    shadows: ${counts.shadowsLastWindow} new in the last ${PRODUCER_STATUS_WINDOW_HOURS}h, ${counts.shadowsTotal} distinct and ${counts.shadowOccurrencesTotal} counting repeats in total (by reason: ${reasons})`)
     lines.push(`    queued: ${counts.queued.syncLog} accounting sync row(s), ${counts.queued.outbox} outbox job(s), ${counts.queued.links} warehouse order link(s)`)
     lines.push(`    sent in the last ${PRODUCER_STATUS_WINDOW_HOURS}h: ${counts.sentLastWindow.syncLog} sync row(s), ${counts.sentLastWindow.outbox} outbox job(s), ${counts.sentLastWindow.links} order link(s)`)
+    if (counts.retiredWriterFailed) {
+      lines.push(`    FAILED tax-rate push row(s) of the retired writer: ${counts.retiredWriterFailed} - never re-sent and not cancelled (the record cannot show nothing was sent): check the tax rate in the accounting system`)
+    }
     const pre = derivePreCutoffTotal(counts)
     lines.push(entry.phase === 'P2'
       ? `    queued BEFORE the live-from instant: ${pre}${pre > 0 ? ' - IMS will not deliver these; retire them with npm run retire:held-backlog' : ''}`

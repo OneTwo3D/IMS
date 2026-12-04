@@ -30,15 +30,12 @@ export type TaxRateDriftStatus = {
 export type CurrentTaxRateDrift = {
   /** ISO timestamp of the last completed sweep, or null if none has run. */
   lastCheckedAt: string | null
-  /** Whether IMS→Xero tax-rate sync is enabled (so the operator can push a fix). */
-  syncEnabled: boolean
   byTaxRateId: Record<string, TaxRateDriftStatus>
   count: number
 }
 
-const EMPTY = (lastCheckedAt: string | null, syncEnabled: boolean): CurrentTaxRateDrift => ({
+const EMPTY = (lastCheckedAt: string | null): CurrentTaxRateDrift => ({
   lastCheckedAt,
-  syncEnabled,
   byTaxRateId: {},
   count: 0,
 })
@@ -77,24 +74,22 @@ export function parseDriftSnapshot(json: string | null | undefined, detectedAt: 
 
 export async function getCurrentTaxRateDrift(): Promise<CurrentTaxRateDrift> {
   const { db } = await import('@/lib/db')
-  const { isAccountingSyncTypeEnabled } = await import('@/lib/accounting')
 
-  const [checkedSetting, snapshotSetting, syncEnabled] = await Promise.all([
+  const [checkedSetting, snapshotSetting] = await Promise.all([
     db.setting.findUnique({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING } }),
     db.setting.findUnique({ where: { key: TAX_RATE_DRIFT_SNAPSHOT_SETTING } }),
-    isAccountingSyncTypeEnabled('TAX_RATE_SYNC').catch(() => false),
   ])
 
   const lastCheckedAt = checkedSetting?.value ?? null
-  if (!lastCheckedAt) return EMPTY(null, syncEnabled)
+  if (!lastCheckedAt) return EMPTY(null)
 
   // Suppress indefinitely-stale drift: if the cron stopped completing sweeps
   // (e.g. Xero disconnected), don't keep asserting the old snapshot as current.
   const checkedMs = new Date(lastCheckedAt).getTime()
   if (!Number.isFinite(checkedMs) || Date.now() - checkedMs > DRIFT_MAX_STALENESS_MS) {
-    return EMPTY(lastCheckedAt, syncEnabled)
+    return EMPTY(lastCheckedAt)
   }
 
   const byTaxRateId = parseDriftSnapshot(snapshotSetting?.value, lastCheckedAt)
-  return { lastCheckedAt, syncEnabled, byTaxRateId, count: Object.keys(byTaxRateId).length }
+  return { lastCheckedAt, byTaxRateId, count: Object.keys(byTaxRateId).length }
 }

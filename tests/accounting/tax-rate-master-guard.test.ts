@@ -30,12 +30,10 @@ test('the Xero transport refuses without any request', async () => {
   } finally { globalThis.fetch = realFetch }
 })
 
-test('STRUCTURAL: the operator action and the queue processor carry the guard and never call the Xero writer', () => {
+test('STRUCTURAL: the operator action is gone and the queue processor carries the guard and never call the Xero writer', () => {
   const settings = readFileSync('app/actions/settings.ts', 'utf8')
-  const start = settings.indexOf('export async function generateMissingXeroTaxRates')
-  const body = settings.slice(start, settings.indexOf('\n}\n', start))
-  assert.match(body, /TAX_RATE_MASTER_REFUSAL/)
-  assert.doesNotMatch(body, /putXeroTaxRate|xeroPost/)
+  assert.doesNotMatch(settings, /generateMissingXeroTaxRates/, 'the retired create-missing-rates action is gone, not left as a refusing stub')
+  assert.doesNotMatch(settings, /putXeroTaxRate/)
 
   const processor = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   assert.doesNotMatch(processor, /putXeroTaxRate/, 'the processor has no tax-rate writer left')

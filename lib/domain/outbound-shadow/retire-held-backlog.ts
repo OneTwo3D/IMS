@@ -7,7 +7,7 @@ import { REVISION_BUMPING_CONNECTOR_WHERE, attemptProvenNeverMade } from '@/lib/
 import { MONEY_MOVING_SYNC_TYPES } from '@/lib/domain/accounting/followup-retry-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
-import { destinationAndOperationForSyncType, NOT_A_XERO_WRITE, WOO_SYNC_TYPES } from '@/lib/domain/accounting/xero-producer-seam'
+import { destinationAndOperationForSyncType, NOT_A_XERO_WRITE, RETIRED_WRITER_SYNC_TYPES, WOO_SYNC_TYPES } from '@/lib/domain/accounting/xero-producer-seam'
 import { wmsConnectorIdsFor } from '@/lib/connectors/wms/producer-seam'
 import { ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS } from '@/lib/domain/integrations/outbox-admin'
 import { INTEGRATION_OUTBOX_STATUS } from '@/lib/domain/integrations/outbox'
@@ -329,7 +329,8 @@ export async function planHeldBacklogRetirement(
       const rows = await client.accountingSyncLog.findMany({
         where: {
           connector: 'xero', status: { in: ['PENDING', 'PROCESSING'] },
-          type: (destination === 'xero' ? { notIn: [...NOT_A_XERO_WRITE] } : { in: [...WOO_SYNC_TYPES] }) as never,
+          // A retired writer's row (TAX_RATE_SYNC) is not backlog: the cut-off never refuses it, the processor claims and retires it with its own notice.
+          type: (destination === 'xero' ? { notIn: [...NOT_A_XERO_WRITE, ...RETIRED_WRITER_SYNC_TYPES] } : { in: [...WOO_SYNC_TYPES] }) as never,
           ...before,
         },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -455,7 +456,7 @@ async function retireXeroSyncLog(tx: Prisma.TransactionClient, item: RetirementI
   })
   // The row's OWN destination decides the cut-off and the attribution: the invoice note is WooCommerce's, every other write type Xero's.
   const destination = item.destination
-  const ownedHere = row ? (destination === 'xero' ? !NOT_A_XERO_WRITE.includes(row.type) : WOO_SYNC_TYPES.includes(row.type)) : false
+  const ownedHere = row ? (destination === 'xero' ? !NOT_A_XERO_WRITE.includes(row.type) && !RETIRED_WRITER_SYNC_TYPES.includes(row.type) : WOO_SYNC_TYPES.includes(row.type)) : false
   const cutoff = effectiveRetirementCutoff(scope, destination)
   if (!row || row.connector !== 'xero' || !ownedHere || (row.status !== 'PENDING' && row.status !== 'PROCESSING') || !stillBeforeCutoff(row.createdAt, cutoff)) {
     return { item, result: 'changed_since_plan', detail: CHANGED_SINCE_PLANNING }
