@@ -357,7 +357,7 @@ test('[o3d-j625] it is not "always refuse": with the chart still active the row 
 // connector cannot express it, and the case immediately above proves the agreement for the one there is.
 // The generalisation is now type-checked only (everything is keyed by `AccountingConnectorId`) — the
 // registry says so itself: "do not read a green suite as evidence that a second accounting connector would
-// work". Recorded in o3d-5ktph; verbatim at
+// work". Verbatim at
 // `git show da093f85:tests/accounting/chart-connector-routing.test.ts`.
 
 test('[o3d-j625] a chart read while NO connector was on writes nothing, even though one has since come on', async () => {
@@ -388,31 +388,124 @@ test('[o3d-j625] a chart read while NO connector was on writes nothing, even tho
   assert.equal(outcome.connector, null)
 })
 
-// o3d-j625 r12 (merging o3d-remove-parked-connectors) — A CASE THAT NO LONGER HAS A SUBJECT.
+// SECOND-CONNECTOR SEAM (test-only, no production change).
 //
-// '[o3d-j625] a chart and a PIN that name different ledgers are refused, not reconciled' pinned that a
-// `connector` PROOF and a `chartConnector` naming DIFFERENT ledgers is a refusal rather than a choice
-// between them. Both parameters are typed to the connector registry, and the registry has one entry, so
-// "different ledgers" cannot be constructed: there is no second routable id to disagree with.
-//
-// NOT replaced with a weaker case, deliberately. The nearest expressible states — `chartConnector: null`
-// with a pin — answer `not-configured`, which is a DIFFERENT verdict about a different fact, and a test
-// asserting that while claiming to cover this rule would be the "proof of an adjacent property" the
-// review brief names. The rule is still enforced in `lib/accounting.ts` (the pin/chart comparison is
-// unchanged); it is the TEST that is now unobservable. Recoverable verbatim from
-// `git show da093f85:tests/accounting/chart-connector-routing.test.ts`.
+// The registry holds one connector, so "two ledgers that disagree" has no routable subject in the types.
+// These cases recover it at the BOUNDARY: a synthetic second id is cast in where a registry id is typed, and
+// where the case needs it to be ACTIVE it is pushed onto the live `ACCOUNTING_CONNECTORS` array for the
+// duration of the case (the facade walks that array to resolve the active connector, and the plugin mock
+// above answers from `enabledPlugins`). Nothing routes to a second QUEUE — that would need a production
+// seam — so every case here is one that is decided BEFORE the queue switch.
+const SECOND_LEDGER = 'second-ledger-test-only'
+type RoutableId = Parameters<typeof import('@/lib/accounting').queueAccountingSync>[0]['chartConnector']
 
-// o3d-j625 r12 (merging o3d-remove-parked-connectors) — REMOVED, and what it covered now lives below.
-//
-// '[o3d-j625] the refusal is RECORDED, because almost every site it protects ignores the return value'
-// switched the active connector to the SECOND one mid-case and asserted the refusal record names the
-// connector that is active NOW (r2, Codex MEDIUM 2) as well as the retired chart. With one registered
-// connector a retired chart can only mean NOTHING is active, which is precisely the case below — and that
-// case asserts the same record, the same action, and the nullable half of the same field. So the loss is
-// the NAMED-successor half of MEDIUM 2, not the record itself. Recorded in o3d-5ktph.
-//
-// The description assertions that went with it (NOTHING WAS QUEUED / still OUTSTANDING / the posting is
-// named) are re-asserted below so they are not lost with the case.
+async function withSecondLedgerRegistered<T>(body: () => Promise<T>): Promise<T> {
+  const { ACCOUNTING_CONNECTORS } = await import('@/lib/connectors/accounting-registry')
+  const registry = ACCOUNTING_CONNECTORS as unknown as Array<{ id: string; label: string; available: boolean }>
+  registry.push({ id: SECOND_LEDGER, label: 'Second ledger (test)', available: true })
+  try {
+    return await body()
+  } finally {
+    registry.splice(registry.findIndex((entry) => entry.id === SECOND_LEDGER), 1)
+  }
+}
+
+test('[o3d-j625] a chart and a PIN that name different ledgers are refused, not reconciled', async () => {
+  reset(['xero'])
+  const { queueAccountingSync } = await import('@/lib/accounting')
+
+  const outcome = await queueAccountingSync({
+    ...salesInvoiceRequest('X-SALES'),
+    // The proof says these pounds belong in Xero's books; the payload is written in the other ledger's
+    // account numbers. Honouring either one writes the other one's mistake.
+    connector: 'xero',
+    chartConnector: SECOND_LEDGER as unknown as RoutableId,
+  })
+
+  assert.equal(routed.length, 0)
+  assert.equal(outcome.queued, false)
+  assert.equal(outcome.reason, 'refused')
+  assert.equal(outcome.connector, 'xero', 'the pin is what the caller is owed an answer about')
+})
+
+test('[o3d-j625] the same disagreement, the other way round (pin to the second ledger, Xero chart), is refused too', async () => {
+  reset(['xero'])
+  const { queueAccountingSync } = await import('@/lib/accounting')
+
+  const outcome = await queueAccountingSync({
+    ...salesInvoiceRequest('X-SALES'),
+    connector: SECOND_LEDGER as unknown as 'xero',
+    chartConnector: 'xero',
+  })
+
+  assert.equal(routed.length, 0)
+  assert.equal(outcome.queued, false)
+  assert.equal(outcome.reason, 'refused')
+  assert.equal(outcome.connector, SECOND_LEDGER)
+})
+
+test('[o3d-j625] the refusal is RECORDED, and names the connector it was refused in favour of', async () => {
+  await withSecondLedgerRegistered(async () => {
+    reset(['xero'])
+    const { getAccountingSettings, queueAccountingSync } = await import('@/lib/accounting')
+    const settings = await getAccountingSettings()
+    assert.equal(settings.connector, 'xero', 'precondition: the chart is Xero’s')
+    // The switch commits: Xero off, the second ledger on.
+    enabledPlugins = [SECOND_LEDGER]
+
+    const outcome = await queueAccountingSync({
+      ...salesInvoiceRequest(settings.salesAccount),
+      chartConnector: settings.connector,
+    })
+
+    assert.equal(routed.length, 0)
+    assert.equal(outcome.queued, false)
+    assert.equal(outcome.reason, 'refused')
+    const refusals = activity.filter((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')
+    assert.equal(refusals.length, 1, `the refusal must leave a record. Activity: ${JSON.stringify(activity)}`)
+    assert.match(refusals[0].description, /NOTHING WAS QUEUED/)
+    assert.match(refusals[0].description, /still OUTSTANDING/)
+    assert.match(refusals[0].description, /SALES_INVOICE for SalesOrder order-1/)
+    assert.equal(refusals[0].metadata?.chartConnector, 'xero')
+    // The half that decides what an operator does next: what IS active now.
+    assert.equal(
+      refusals[0].metadata?.activeConnector,
+      SECOND_LEDGER,
+      'the refusal must name the connector that is active NOW, not only the retired chart',
+    )
+    assert.match(
+      refusals[0].description,
+      new RegExp(`active accounting connector is now ${SECOND_LEDGER}`),
+      `the description must name both ends of the switch. Got: ${refusals[0].description}`,
+    )
+  })
+})
+
+test('[o3d-j625] a chart naming the second ledger is refused while Xero is the active connector (agreement is not about Xero)', async () => {
+  await withSecondLedgerRegistered(async () => {
+    reset(['xero'])
+    const { queueAccountingSync } = await import('@/lib/accounting')
+
+    const outcome = await queueAccountingSync({
+      ...salesInvoiceRequest('SECOND-SALES'),
+      chartConnector: SECOND_LEDGER as unknown as RoutableId,
+    })
+
+    assert.equal(routed.length, 0, 'codes written for another ledger must never reach the active ledger’s queue')
+    assert.equal(outcome.queued, false)
+    assert.equal(outcome.reason, 'refused')
+    assert.equal(outcome.connector, SECOND_LEDGER, 'the answer names the chart it was given')
+    assert.equal(
+      activity.find((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')?.metadata?.activeConnector,
+      'xero',
+    )
+  })
+})
+
+// STILL NOT COVERED, and why: anything that needs a row to be ROUTED to a second connector's queue (the
+// old "rig can see the defect" controls, and "a second connector's chart routes to that connector's
+// queue"). The facade's queue switch is exhaustive over the one registered id; reaching a second queue
+// would need a production seam, which this change deliberately does not add.
 
 test('[o3d-j625 r2] and when NOTHING is active, the refusal says that rather than naming a connector', async () => {
   // The other end of MEDIUM 2: `activeConnector` is nullable, and a record whose only statement about
