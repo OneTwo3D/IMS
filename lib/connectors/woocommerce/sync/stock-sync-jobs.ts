@@ -238,19 +238,27 @@ async function warnParkedStockRow(input: { productId: string; parkedOutboxId: st
 export async function sweepParkedWcStockPushRows(options?: { now?: Date; limit?: number }): Promise<{ examined: number; opened: number; errors: string[] }> {
   const now = options?.now ?? new Date()
   const out: { examined: number; opened: number; errors: string[] } = { examined: 0, opened: 0, errors: [] }
-  const parked = await db.integrationOutbox.findMany({
-    where: {
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
-      lockedAt: { lt: new Date(now.getTime() - WC_STOCK_SYNC_LEASE_MS) },
-      // A row already handled carries the marker (stamped once its next generation is opened). Left in the query it would fill the page for ever
-      // once enough parked rows pile up, and a newly parked row behind them would never be reached.
-      OR: [{ lastError: null }, { NOT: { lastError: { startsWith: PARKED_ROW_MARKER } } }],
-    },
-    orderBy: { lockedAt: 'asc' },
-    take: options?.limit ?? 100,
-  })
+  // PARKED ROWS WITH NO NEWER GENERATION, IN THE QUERY. A parked row stays PROCESSING until an operator dead-letters it, so rows that already
+  // have their next generation would otherwise fill the page for ever and hide a newly parked row behind them. "Newer exists" is asked as an
+  // EXACT-KEY probe of the very next generation (`<base>:g<n+1>`), which the unique index on idempotencyKey serves; generations are only ever
+  // opened one past the newest, so a row with any newer generation has this one. The marker is NOT used here: it is stamped before the next
+  // generation is enqueued, so a failed enqueue after a written warning must still be re-swept. The page is bounded by LIMIT.
+  const cutoff = new Date(now.getTime() - WC_STOCK_SYNC_LEASE_MS)
+  const candidates = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT o.id FROM integration_outbox o
+    WHERE o.connector = ${WC_STOCK_SYNC_CONNECTOR} AND o.operation = ${WC_STOCK_SYNC_OPERATION}
+      AND o.status = ${INTEGRATION_OUTBOX_STATUS.PROCESSING}
+      AND o."lockedAt" < ${cutoff}
+      AND NOT EXISTS (
+        SELECT 1 FROM integration_outbox n
+        WHERE n."idempotencyKey" = regexp_replace(o."idempotencyKey", ':g[0-9]+$', '')
+          || ':g' || ((COALESCE(substring(o."idempotencyKey" from ':g([0-9]+)$')::bigint, 0) + 1)::text)
+      )
+    ORDER BY o."lockedAt" ASC
+    LIMIT ${options?.limit ?? 100}`
+  const parked = candidates.length === 0
+    ? []
+    : await db.integrationOutbox.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, orderBy: { lockedAt: 'asc' } })
   const handled = new Set<string>()
   for (const row of parked) {
     out.examined++

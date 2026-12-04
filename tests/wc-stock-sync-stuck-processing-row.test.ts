@@ -17,10 +17,10 @@ let seq = 0
 const activity: Array<Record<string, unknown>> = []
 let activityFails = false
 
-type Where = { lockedBy?: string; lockedAt?: Date | { lt: Date } | null; lastError?: string | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<Record<string, unknown>> }
+type Where = { lockedBy?: string; lockedAt?: Date | { lt: Date } | null; lastError?: string | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string | { in: string[] }; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<Record<string, unknown>> }
 
 function matches(row: Row, where: Where): boolean {
-  if (where.id !== undefined && row.id !== where.id) return false
+  if (where.id !== undefined && (typeof where.id === 'string' ? row.id !== where.id : !where.id.in.includes(row.id))) return false
   if (where.connector !== undefined && row.connector !== where.connector) return false
   if (where.operation !== undefined && row.operation !== where.operation) return false
   if (where.status !== undefined) {
@@ -53,6 +53,17 @@ function matches(row: Row, where: Where): boolean {
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      // The sweep's candidate query. Mirrors its SQL: PROCESSING past the cutoff, and NO row at the exact next-generation key.
+      $queryRaw: async (_strings: TemplateStringsArray, connector: string, operation: string, status: string, cutoff: Date, limit: number) => rows
+        .filter((r) => r.connector === connector && r.operation === operation && r.status === status && r.lockedAt !== null && r.lockedAt.getTime() < cutoff.getTime())
+        .filter((r) => {
+          const m = /^(.*):g([0-9]+)$/.exec(r.idempotencyKey)
+          const next = `${m ? m[1] : r.idempotencyKey}:g${(m ? Number(m[2]) : 0) + 1}`
+          return !rows.some((n) => n.idempotencyKey === next)
+        })
+        .sort((x, y) => x.lockedAt!.getTime() - y.lockedAt!.getTime())
+        .slice(0, limit)
+        .map((r) => ({ id: r.id })),
       integrationOutbox: {
         findMany: async ({ where }: { where: Where }) => rows.filter((r) => matches(r, where)).map((r) => ({ ...r })),
         findUnique: async ({ where }: { where: { id: string } }) => rows.find((r) => r.id === where.id) ?? null,
@@ -71,6 +82,7 @@ mock.module('@/lib/db', {
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (o: Record<string, unknown>) => { activity.push(o) }, logActivityPersisted: async (o: Record<string, unknown>) => { if (activityFails) return false; activity.push(o); return true } } })
 const claimSnapshots: Array<{ scoped: boolean; rows: string[] }> = []
+let failEnqueueOf: string | null = null
 let drainHeld = false
 mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: drainHeld }) } })
 mock.module('@/lib/connectors/woocommerce/sync/stock-sync', { namedExports: { pushStockToWc: async () => ({ synced: 1, errors: [], message: 'ok' }) } })
@@ -79,6 +91,7 @@ mock.module('@/lib/domain/integrations/outbox', {
     buildOutboxIdempotencyKey: (...p: string[]) => p.join(':'),
     INTEGRATION_OUTBOX_STATUS: { PENDING: 'PENDING', PROCESSING: 'PROCESSING', SUCCEEDED: 'SUCCEEDED', PERMANENT_FAILED: 'PERMANENT_FAILED', RETRYABLE_FAILED: 'RETRYABLE_FAILED' },
     enqueueIntegrationOutbox: async (input: { connector: string; operation: string; idempotencyKey: string; payloadJson: unknown; nextAttemptAt?: Date }) => {
+      if (failEnqueueOf !== null && input.idempotencyKey === failEnqueueOf) { failEnqueueOf = null; throw new Error('connection reset') }
       const existing = rows.find((r) => r.idempotencyKey === input.idempotencyKey)
       if (existing) return existing
       const row: Row = {
@@ -241,7 +254,7 @@ test('sweep: a parked row with no newer generation gets the next generation as a
   assert.equal((rows[1].payloadJson as { force: boolean }).force, true)
   assert.equal(activity.length, 1)
   assert.match(String(activity[0].description), /SKU-1/)
-  // idempotent: the handled row carries the marker, so the second sweep does not even select it
+  // idempotent: the handled row now has its next generation, so the second sweep does not even select it
   assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 0, opened: 0, errors: [] })
   assert.equal(rows.length, 2)
   assert.equal(activity.length, 1)
@@ -257,6 +270,24 @@ test('sweep: a live row, a non-PROCESSING row and a parked row that already has 
   assert.equal(out.opened, 0)
   assert.equal(rows.length, 3)
   assert.equal(activity.length, 0)
+})
+
+test('sweep: an enqueue that fails AFTER the warning was written is swept again, opens :g1, and does not warn twice', async () => {
+  rows = []; activity.length = 0
+  seedProcessing(BASE, LEASE_MS + 60_000)
+  const { sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  failEnqueueOf = `${BASE}:g1`
+  const first = await sweepParkedWcStockPushRows()
+  assert.equal(first.opened, 0)
+  assert.equal(first.errors.length, 1)
+  assert.equal(activity.length, 1, 'the warning was written before the enqueue failed')
+  assert.match(String(rows[0].lastError), /^Parked past the drain lease/)
+  assert.equal(rows.length, 1, 'no :g1 yet')
+  const second = await sweepParkedWcStockPushRows()
+  assert.deepEqual(second, { examined: 1, opened: 1, errors: [] })
+  assert.equal(rows[1].idempotencyKey, `${BASE}:g1`)
+  assert.equal(activity.length, 1, 'no second warning')
+  assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 0, opened: 0, errors: [] })
 })
 
 test('the marker keeps the parked row\'s own last error after it', async () => {

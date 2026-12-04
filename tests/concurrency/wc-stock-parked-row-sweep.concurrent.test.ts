@@ -129,3 +129,34 @@ test(
     assert.equal(await db.activityLog.count({ where: { entityId: product.id } }), 0)
   },
 )
+
+test(
+  'handled parked rows beyond the page limit do not hide a newly parked row (the NOT EXISTS runs in Postgres)',
+  { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' },
+  async (t) => {
+    const deps = await loadDeps()
+    const { db } = deps
+    const lease = deps.INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default
+    const products = [] as Array<{ id: string; sku: string; base: string }>
+    for (let i = 0; i < 4; i++) {
+      const p = await seedProduct(db)
+      const base = deps.buildOutboxIdempotencyKey('woocommerce', 'stock.push', p.id)
+      products.push({ ...p, base })
+      t.after(cleanup(deps, p.id, base))
+    }
+    const payload = (id: string) => ({ productId: id, reason: 'IMS_CHANGE', force: false, webhookQty: null })
+    // three OLD parked rows that already have their next generation (one of them parked at generation 1, so its next key is :g2)
+    for (const [i, p] of products.slice(0, 3).entries()) {
+      const parkedKey = i === 2 ? `${p.base}:g1` : p.base
+      const nextKey = i === 2 ? `${p.base}:g2` : `${p.base}:g1`
+      await db.integrationOutbox.create({ data: { connector: 'woocommerce', operation: 'stock.push', idempotencyKey: parkedKey, payloadJson: payload(p.id), status: 'PROCESSING', attempts: 1, lockedAt: new Date(Date.now() - lease * 10 - i), lockedBy: 'woocommerce-stock-sync' } })
+      await db.integrationOutbox.create({ data: { connector: 'woocommerce', operation: 'stock.push', idempotencyKey: nextKey, payloadJson: payload(p.id), status: 'PENDING' } })
+    }
+    const fresh = products[3]
+    await db.integrationOutbox.create({ data: { connector: 'woocommerce', operation: 'stock.push', idempotencyKey: fresh.base, payloadJson: payload(fresh.id), status: 'PROCESSING', attempts: 1, lockedAt: new Date(Date.now() - lease * 2), lockedBy: 'woocommerce-stock-sync' } })
+    const out = await deps.sweepParkedWcStockPushRows({ limit: 3 })
+    assert.equal(out.errors.length, 0)
+    assert.ok(await db.integrationOutbox.findUnique({ where: { idempotencyKey: `${fresh.base}:g1` } }), 'the newly parked row was reached')
+    assert.equal(await db.activityLog.count({ where: { entityId: fresh.id, action: 'stock_sync_parked_row' } }), 1)
+  },
+)
