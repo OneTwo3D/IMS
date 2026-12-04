@@ -1,6 +1,6 @@
 'use client'
 
-import { useActionState, useEffect, useState } from 'react'
+import { useActionState, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/dialog'
 import type { ProductFormState } from '@/app/actions/products'
 import { COUNTRY_LIST, defaultCountryOfOriginLabel, toIsoCountryCode } from '@/lib/countries'
+import { fieldErrorText, focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type VariableProduct = { id: string; sku: string; name: string }
@@ -133,11 +134,39 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   })
 
 
+  // A field's server error clears as soon as the user edits that field; a new
+  // submit result (new `state`) resets the dismissals.
+  const [dismissed, setDismissed] = useState<{ state: typeof state; keys: ReadonlySet<string> }>({ state, keys: new Set() })
+  const dismissedKeys = dismissed.state === state ? dismissed.keys : new Set<string>()
+  if (dismissed.state !== state) setDismissed({ state, keys: new Set() })
+
   function set<K extends keyof typeof fields>(key: K, value: (typeof fields)[K]) {
     setFields((prev) => ({ ...prev, [key]: value }))
+    if (key in (state.errors ?? {})) {
+      setDismissed((prev) => ({ state: prev.state, keys: new Set([...(prev.state === state ? prev.keys : []), key as string]) }))
+    }
   }
 
-  const e = state.errors ?? {}
+  const formRef = useRef<HTMLFormElement>(null)
+  const messageRef = useRef<HTMLParagraphElement>(null)
+  // After a failed submit, bring the first invalid field (or the form-level
+  // message) into view and focus it.
+  useEffect(() => {
+    if (!state.errors && !state.message) return
+    if (!focusFirstInvalid(formRef.current)) messageRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [state])
+
+  const fe = (key: string, label: string) => fieldErrorText(state.errors, key, label, dismissedKeys)
+  const e = {
+    sku: fe('sku', 'SKU'),
+    type: fe('type', 'Type'),
+    name: fe('name', 'Name'),
+    categoryName: fe('categoryName', 'Category'),
+    preferredSupplierId: fe('preferredSupplierId', 'Preferred supplier'),
+    parentId: fe('parentId', 'Parent product'),
+    barcode: fe('barcode', 'Barcode'),
+    mpn: fe('mpn', 'MPN'),
+  }
   const cleanedCategoryPath = fields.categoryName
     .split('>')
     .map((segment) => segment.trim().replace(/\s+/g, ' '))
@@ -148,7 +177,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   const willCreateCategory = cleanedCategoryPath.length > 0 && !categoryMatchesExisting
 
   const formContent = (
-    <form id="product-detail-form" action={formAction} className="space-y-6">
+    <form ref={formRef} id="product-detail-form" action={formAction} className="space-y-6">
       {inline && headerSlot && createPortal(
         <Button type="submit" form="product-detail-form" disabled={isPending}>
           {isPending ? 'Saving…' : 'Save Product'}
@@ -156,7 +185,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         headerSlot,
       )}
       {state.message && (
-        <p className="text-sm text-destructive">{state.message}</p>
+        <p ref={messageRef} role="alert" className="text-sm text-destructive">{state.message}</p>
       )}
 
       <input
@@ -194,15 +223,18 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
             onChange={(ev) => set('sku', ev.target.value)}
             placeholder="e.g. OT3D-001"
             aria-invalid={!!e.sku}
+            aria-describedby={e.sku ? 'sku-error' : undefined}
             className={e.sku ? 'border-destructive' : ''}
           />
-          {e.sku && <p className="text-xs text-destructive">{e.sku[0]}</p>}
+          {e.sku && <p id="sku-error" className="text-xs text-destructive">{e.sku}</p>}
         </div>
 
         <div className="space-y-1.5">
           <Label htmlFor="type">Type *</Label>
           <Select
             id="type"
+            aria-invalid={!!e.type}
+            aria-describedby={e.type ? 'type-error' : undefined}
             name="type"
             value={fields.type}
             onChange={(ev) => set('type', ev.target.value)}
@@ -211,7 +243,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
               <option key={t.value} value={t.value}>{t.label}</option>
             ))}
           </Select>
-          {e.type && <p className="text-xs text-destructive">{e.type[0]}</p>}
+          {e.type && <p id="type-error" className="text-xs text-destructive">{e.type}</p>}
         </div>
       </div>
 
@@ -224,9 +256,10 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           onChange={(ev) => set('name', ev.target.value)}
           placeholder="Product name"
           aria-invalid={!!e.name}
+            aria-describedby={e.name ? 'name-error' : undefined}
           className={e.name ? 'border-destructive' : ''}
         />
-        {e.name && <p className="text-xs text-destructive">{e.name[0]}</p>}
+        {e.name && <p id="name-error" className="text-xs text-destructive">{e.name}</p>}
       </div>
 
       <div className="space-y-1.5">
@@ -234,6 +267,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         <div className="flex gap-2">
           <Input
             id="categoryName"
+            aria-invalid={!!e.categoryName}
+            aria-describedby={e.categoryName ? 'categoryName-error' : undefined}
             name="categoryName"
             value={fields.categoryName}
             onChange={(ev) => set('categoryName', ev.target.value)}
@@ -263,7 +298,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         {willCreateCategory && (
           <p className="text-xs text-muted-foreground">Will create new category &ldquo;{cleanedCategoryPath}&rdquo;.</p>
         )}
-        {e.categoryName && <p className="text-xs text-destructive">{e.categoryName[0]}</p>}
+        {e.categoryName && <p id="categoryName-error" className="text-xs text-destructive">{e.categoryName}</p>}
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-4 items-end">
@@ -271,6 +306,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <Label htmlFor="preferredSupplierId">Preferred Supplier</Label>
           <Select
             id="preferredSupplierId"
+            aria-invalid={!!e.preferredSupplierId}
+            aria-describedby={e.preferredSupplierId ? 'preferredSupplierId-error' : undefined}
             name="preferredSupplierId"
             value={fields.preferredSupplierId}
             onChange={(ev) => set('preferredSupplierId', ev.target.value)}
@@ -280,7 +317,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
               <option key={supplier.id} value={supplier.id}>{supplier.name}</option>
             ))}
           </Select>
-          {e.preferredSupplierId && <p className="text-xs text-destructive">{e.preferredSupplierId[0]}</p>}
+          {e.preferredSupplierId && <p id="preferredSupplierId-error" className="text-xs text-destructive">{e.preferredSupplierId}</p>}
         </div>
         <label className="flex items-center gap-2 h-9 text-sm">
           <input
@@ -312,6 +349,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <Label htmlFor="parentId">Parent Product</Label>
           <Select
             id="parentId"
+            aria-invalid={!!e.parentId}
+            aria-describedby={e.parentId ? 'parentId-error' : undefined}
             name="parentId"
             value={fields.parentId}
             onChange={(ev) => set('parentId', ev.target.value)}
@@ -326,7 +365,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
               ? 'Simple variants must stay attached to a variable parent.'
               : 'Leave blank for a standalone product, or select a variable parent to make this a child variant.'}
           </p>
-          {e.parentId && <p className="text-xs text-destructive">{e.parentId[0]}</p>}
+          {e.parentId && <p id="parentId-error" className="text-xs text-destructive">{e.parentId}</p>}
         </div>
       )}
 
@@ -336,23 +375,27 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <Label htmlFor="barcode">Barcode / EAN</Label>
           <Input
             id="barcode"
+            aria-invalid={!!e.barcode}
+            aria-describedby={e.barcode ? 'barcode-error' : undefined}
             name="barcode"
             value={fields.barcode}
             onChange={(ev) => set('barcode', ev.target.value)}
             placeholder="e.g. 5060000000000"
           />
-          {e.barcode && <p className="text-xs text-destructive">{e.barcode[0]}</p>}
+          {e.barcode && <p id="barcode-error" className="text-xs text-destructive">{e.barcode}</p>}
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="mpn">MPN</Label>
           <Input
             id="mpn"
+            aria-invalid={!!e.mpn}
+            aria-describedby={e.mpn ? 'mpn-error' : undefined}
             name="mpn"
             value={fields.mpn}
             onChange={(ev) => set('mpn', ev.target.value)}
             placeholder="e.g. ABC-123"
           />
-          {e.mpn && <p className="text-xs text-destructive">{e.mpn[0]}</p>}
+          {e.mpn && <p id="mpn-error" className="text-xs text-destructive">{e.mpn}</p>}
         </div>
       </div>
 
