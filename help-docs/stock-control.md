@@ -9,7 +9,7 @@ Use stock adjustments to correct stock levels when physical counts differ from t
 
 ### Single Adjustment
 
-On a product's page, use the stock adjustment form: choose the warehouse, enter the quantity change (positive to add, negative to remove), choose the **Reason** (required when reasons are configured), and optionally add a note. Click **Apply Adjustment**.
+On a product's page, use the stock adjustment form: choose the warehouse (it starts as the default warehouse, or the first active one when none is flagged), enter the quantity change (positive to add, negative to remove), choose the **Reason** (required when reasons are configured), and optionally add a note. Click **Apply Adjustment**.
 
 - **Unit cost** (base currency). Leave blank to use the product's average cost: the average of the open layers in that warehouse (every open layer counts, including layers at zero cost and layers recreated by a transfer, so zero-cost stock pulls the default down), or, when that average is 0 (no open layers, or all of them at 0), the historical average across every layer the product has ever received in any warehouse, used-up layers included. It is **required for an addition when the product has no existing cost** at all, because stock booked at zero would be sold later at zero cost; the form then refuses with a message asking for a unit cost. Enter **0** only for genuinely free stock such as samples. (With the reason-and-unit-cost setting on, which is not yet the case, a blank cost is not an average at all; see below.)
 - **A value that rounds to 0.00 posts no journal** and raises nothing in the exception inbox, whether the stock is free (unit cost 0) or the removal consumed layers that cost nothing. The stock movement and the cost layers are still written.
@@ -134,7 +134,7 @@ Warehouse transfers move stock from one warehouse to another. They need at least
 ### Creating a Transfer
 
 1. Click **New Transfer**.
-2. Select the **source warehouse** and the **destination warehouse**, and optionally add notes.
+2. Select the **source warehouse** and the **destination warehouse**, and optionally add notes. The source starts as the default warehouse (Settings > Warehouses), and the destination as the first other active warehouse.
 3. Search for products and add them as lines, entering the quantity to transfer. The list shows stock at the source (on hand, with available in brackets when they differ); a quantity above what is available at the source is shown in red.
 4. Save the transfer as a draft.
 

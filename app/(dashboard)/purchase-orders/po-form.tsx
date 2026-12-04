@@ -33,8 +33,9 @@ import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { LineNotesField } from './po-line-note'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string; country?: string | null; contactName?: string | null; email?: string | null; phone?: string | null; addressLine1?: string | null; addressLine2?: string | null; city?: string | null; postcode?: string | null; availableForPurchaseOrders?: boolean }
+type Warehouse = { id: string; code: string; name: string; country?: string | null; contactName?: string | null; email?: string | null; phone?: string | null; addressLine1?: string | null; addressLine2?: string | null; city?: string | null; postcode?: string | null; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
 type Props = {
   suppliers: SupplierRow[]
@@ -300,7 +301,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
     : { state: 'ok', rate: existingPo.fxRateToBase, fetchedAt: '', source: 'order', manualOverride: false }
   const { fx, load: loadFxRate } = useFormFxRate(initialFx)
   const fxRate = fx ? usableRate(fx) : null
-  const [destinationWarehouseId, setDestinationWarehouseId] = useState(existingPo?.destinationWarehouseId ?? '')
+  const [destinationWarehouseId, setDestinationWarehouseId] = useState(() => existingPo ? (existingPo.destinationWarehouseId ?? '') : pickDefaultWarehouseId(selectablePoWarehouses(warehouses)))
   const [supplierRef, setSupplierRef] = useState(existingPo?.supplierRef ?? '')
   const [skipPreferredSupplierUpdate, setSkipPreferredSupplierUpdate] = useState(existingPo?.skipPreferredSupplierUpdate ?? false)
   const [expectedDelivery, setExpectedDelivery] = useState(
@@ -1013,7 +1014,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
             >
               <option value="">Not specified</option>
               {selectablePoWarehouses(warehouses, existingPo?.destinationWarehouseId).map((w) => (
-                <option key={w.id} value={w.id}>{w.code} — {w.name}{w.availableForPurchaseOrders === false ? ' (restricted: not available in purchase orders)' : ''}</option>
+                <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{w.availableForPurchaseOrders === false ? ' (restricted: not available in purchase orders)' : ''}</option>
               ))}
             </select>
             {destWarehouse && (destWarehouse.addressLine1 || destWarehouse.city || destWarehouse.contactName) && (

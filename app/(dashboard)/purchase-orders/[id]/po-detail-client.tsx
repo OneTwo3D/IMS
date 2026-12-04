@@ -68,8 +68,9 @@ import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/d
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
 import { businessDateYmd } from '@/lib/business-date'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean }
+type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
 type Props = {
   po: PoDetail
@@ -189,7 +190,7 @@ function ReceiveDialog({
   // Warehouses with "Available in purchase orders" off are not offered, except the order's own destination (kept, with a warning).
   const receiptWarehouses = selectablePoWarehouses(warehouses, po.destinationWarehouseId)
   const destinationRestricted = Boolean(po.destinationWarehouseId && warehouses.find((w) => w.id === po.destinationWarehouseId)?.availableForPurchaseOrders === false)
-  const defaultWarehouseId = po.destinationWarehouseId ?? receiptWarehouses[0]?.id ?? ''
+  const defaultWarehouseId = po.destinationWarehouseId ?? pickDefaultWarehouseId(receiptWarehouses)
   const destinationWarehouseName = po.destinationWarehouseId
     ? warehouses.find((w) => w.id === po.destinationWarehouseId)?.name ?? '(unknown warehouse)'
     : null
@@ -338,7 +339,7 @@ function ReceiveDialog({
                       >
                         <option value="">Select…</option>
                         {receiptWarehouses.map((w) => (
-                          <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                          <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                         ))}
                       </select>
                       {lineDiverges(l) && (
@@ -452,7 +453,7 @@ function ReturnDialog({
   // submission collapse to one server-side return (deduped via a unique key).
   const idempotencyKey = useMemo(() => crypto.randomUUID(), [])
 
-  const defaultWarehouseId = po.destinationWarehouseId ?? warehouses[0]?.id ?? ''
+  const defaultWarehouseId = po.destinationWarehouseId ?? pickDefaultWarehouseId(selectablePoWarehouses(warehouses, po.destinationWarehouseId))
 
   const [returnLines, setReturnLines] = useState<ReturnLineState[]>(
     po.lines
@@ -578,7 +579,7 @@ function ReturnDialog({
                       >
                         <option value="">Select…</option>
                         {warehouses.map((w) => (
-                          <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                          <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                         ))}
                       </select>
                     </TableCell>

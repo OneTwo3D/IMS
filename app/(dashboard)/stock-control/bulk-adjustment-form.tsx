@@ -20,8 +20,9 @@ import type { AdjustmentReasonOption } from '@/app/actions/stock'
 import { getAdjustmentDefaultUnitCosts, type AdjustmentDefaultUnitCost } from '@/app/actions/stock'
 import { describeDefaultUnitCost } from '@/components/inventory/adjustment-default-cost'
 import { ProductLink } from '@/components/inventory/product-link'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string }
+type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
   warehouses: Warehouse[]
@@ -60,7 +61,7 @@ export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, r
   // 0tr0: stable idempotency token for this bulk submission (see handleSave).
   const idempotencyTokenRef = useRef<string | null>(null)
 
-  const defaultWarehouseId = warehouses[0]?.id ?? ''
+  const defaultWarehouseId = pickDefaultWarehouseId(warehouses)
 
   // o3d-0ypv9 (switch on): the unit cost each line's blank addition defaults to (latest cost layer, never an average).
   const [costDefaults, setCostDefaults] = useState<Record<string, AdjustmentDefaultUnitCost | null>>({})
@@ -255,7 +256,7 @@ export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, r
                     <ProductLink productId={line.productId} sku={line.productSku} name={line.productName} />
                   </div>
                   <Select value={line.warehouseId} onChange={(e) => updateLine(line.key, 'warehouseId', e.target.value)} aria-label="Warehouse" className="h-8 text-xs">
-                    {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code} — {w.name}</option>))}
+                    {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                   </Select>
                   {reasons.length > 0 ? (
                     <Select value={line.reasonId} onChange={(e) => updateLine(line.key, 'reasonId', e.target.value)} aria-label="Reason" className="h-8 text-xs">

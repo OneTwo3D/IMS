@@ -8,8 +8,9 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { adjustStock, getAdjustmentDefaultUnitCosts, type AdjustmentDefaultUnitCost, type AdjustmentReasonOption } from '@/app/actions/stock'
 import { describeDefaultUnitCost } from '@/components/inventory/adjustment-default-cost'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string; type: string }
+type Warehouse = { id: string; code: string; name: string; type: string; isDefault?: boolean }
 
 type Props = {
   productId: string
@@ -37,7 +38,7 @@ export function StockAdjustmentForm({ productId, warehouses, reasons, reasonCost
   // input is suppressHydrationWarning. Rotated on each successful save (see below).
   const [idempotencyToken, setIdempotencyToken] = useState(() => crypto.randomUUID())
   // o3d-0ypv9: the selected warehouse, tracked only so the switch-on cost default follows it.
-  const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? '')
+  const [warehouseId, setWarehouseId] = useState(() => pickDefaultWarehouseId(warehouses))
 
   // Show success message immediately (render-time state adjustment)
   if (state.success && !prevSuccess) {
@@ -49,7 +50,7 @@ export function StockAdjustmentForm({ productId, warehouses, reasons, reasonCost
   }
 
   // A primitive, not the `warehouses` array: every router.refresh() hands down a new array, which would re-run the effect below forever.
-  const defaultWarehouseId = warehouses[0]?.id ?? ''
+  const defaultWarehouseId = pickDefaultWarehouseId(warehouses)
   // Handle side effects (router refresh + delayed form reset)
   useEffect(() => {
     if (!state.success) return
@@ -104,7 +105,7 @@ export function StockAdjustmentForm({ productId, warehouses, reasons, reasonCost
             >
               {warehouses.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.code} — {w.name}
+                  {formatWarehouseLabel(w)}
                 </option>
               ))}
             </Select>

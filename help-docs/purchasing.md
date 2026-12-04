@@ -20,7 +20,7 @@ The main purchasing page shows purchase orders in a searchable table, 50 per pag
 2. Select a **supplier** from your supplier list.
 3. Confirm the **currency** (defaults to the supplier's currency).
 4. The **FX rate to base currency** is shown read-only: it is the rate in Settings > Accounting > FX Rates for the order's currency, read when the order is saved. It cannot be typed here (see [FX rate](#fx-rate) below).
-5. Select the **destination warehouse** where the goods will be received.
+5. Select the **destination warehouse** where the goods will be received. On a new order it starts as the warehouse flagged **Default** in Settings > Warehouses (or the first active one when none is flagged); change it if the goods go elsewhere. An existing order keeps its saved destination. **Receive Goods** starts each line at the order's destination, or at the default warehouse when the order has none.
    Warehouses marked **Restricted** (Settings > Inventory > Warehouses, "Available in Purchase Orders" off) are not offered, and the server refuses them. An order saved earlier with a warehouse that was restricted afterwards keeps showing it, and you can leave it as it is.
 6. Add lines by searching for products. The system pre-fills the last purchase price for that supplier if one exists.
 7. Enter quantities and adjust prices as needed.

@@ -96,7 +96,7 @@ The list view shows all manufacturing orders with search and filtering options:
 
 1. Click **New Manufacturing Order**
 2. **Search for a product** — only BOM-type products with components are shown, including BOM variants
-3. **Select a warehouse** where stock will be consumed from and produced into
+3. **Select a warehouse** where stock will be consumed from and produced into (it starts as the default warehouse; change it if needed)
 4. Choose the order type:
 
 ### Assembly

@@ -129,6 +129,7 @@ export type WarehouseOption = {
   id: string
   code: string
   name: string
+  isDefault: boolean
 }
 
 export type SupplierOption = {
@@ -265,7 +266,7 @@ export async function getWarehouses(): Promise<WarehouseOption[]> {
   await requireInternalUser()
   return db.warehouse.findMany({
     where: { active: true },
-    select: { id: true, code: true, name: true },
+    select: { id: true, code: true, name: true, isDefault: true },
     orderBy: { name: 'asc' },
   })
 }
