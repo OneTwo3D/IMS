@@ -2317,6 +2317,7 @@ test('o3d-4kfh r6 (finding 4): discarding a cancelled order\'s shipments deletes
     metadata: { discardedTrackingNumbers: string[] }
   }
   assert.equal(entry.action, 'cancelled_order_shipments_discarded')
+  assert.equal('reason' in entry.metadata, false, 'a cancelled-order discard carries no reason key: its metadata shape is what it always was')
   assert.deepEqual(
     entry.metadata.discardedTrackingNumbers,
     ['TRACK-PICKING'],

@@ -845,7 +845,8 @@ export async function deleteNonDispatchedShipmentsInTx(
           ? ` — ${carryingLabels} carried a tracking number that IMS no longer references, cancel the label(s) with the carrier if unused`
           : ''),
       metadata: {
-        reason: opts.reason,
+        // Only when one was given: the cancelled-order discard never carried this key.
+        ...(opts.reason ? { reason: opts.reason } : {}),
         discardedShipmentCount: discarded.length,
         discardedShipments: discarded,
         discardedTrackingNumbers: discarded

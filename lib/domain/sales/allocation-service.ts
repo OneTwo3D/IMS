@@ -20,7 +20,7 @@ import {
   scaleFulfillmentRequirements,
   type DecimalFulfillmentRequirement,
 } from '@/lib/products/fulfillment-coverage'
-import { planUnshippedTrim, unshippedDemandRemains } from '@/lib/domain/sales/refund-unshipped-trim-plan'
+import { planUnshippedTrim, unshippedDemandRemains, type TrimStep } from '@/lib/domain/sales/refund-unshipped-trim-plan'
 import {
   loadFulfillmentProductGraph,
   type FulfillmentGraphNode,
@@ -2499,6 +2499,61 @@ export async function updateSalesOrderStatusUnderLock(
 
 const POST_DISPATCH_ORDER_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'COMPLETED', 'DELIVERED'])
 
+export type UnshippedTrimPlan = {
+  rows: Array<{ id: string; lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>
+  committed: Array<{ lineId: string; productId: string; warehouseId: string }>
+  steps: TrimStep[]
+  demandRemains: boolean
+}
+
+/**
+ * Reads the order's rows and plans the shipment-safe trim (`planUnshippedTrim`) WITHOUT writing anything. The ONE place the trim is planned: the refund
+ * trim, the close-as-shipped release, the no-refund close and the completed-order leftovers preview/release all take their steps from here, so what a
+ * preview lists is exactly what the write will do. Run inside the order-locked transaction (or a read-only one for a preview).
+ */
+export async function planUnshippedTrimForOrder(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  noDemand: boolean,
+): Promise<UnshippedTrimPlan> {
+  const rawRows = await tx.orderAllocation.findMany({
+    where: { orderId },
+    orderBy: { id: 'asc' },
+    select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true },
+  })
+  const rows = rawRows.map((row) => ({ ...row, qty: toDecimal(row.qty) }))
+  if (rows.length === 0) return { rows, committed: [], steps: [], demandRemains: true /* no rows: nothing proves the order fully shipped */ }
+
+  const lines = await tx.salesOrderLine.findMany({
+    where: { orderId },
+    select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
+  })
+  const graph = await loadFulfillmentProductGraph(tx, lines.map((line) => line.productId).filter((id): id is string => !!id))
+  const trimLines = lines.filter((line) => line.productId).map((line) => ({
+    id: line.id,
+    qty: line.qty,
+    requirements: lineFulfillmentRequirements(
+      { id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements },
+      graph,
+    ),
+  }))
+  const refundLines = await loadNettedRefundLines(tx, { refund: { orderId } })
+  const refundedByLine = new Map<string, Prisma.Decimal>()
+  for (const refundLine of refundLines) {
+    if (!refundLine.salesOrderLineId) continue
+    refundedByLine.set(refundLine.salesOrderLineId, (refundedByLine.get(refundLine.salesOrderLineId) ?? new Prisma.Decimal(0)).add(toDecimal(refundLine.qty)))
+  }
+  const committedRaw = await tx.shipmentLine.findMany({
+    where: { shipment: { orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
+    select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } },
+  })
+  const committed = committedRaw.map((line) => ({ lineId: line.lineId, productId: line.productId, warehouseId: line.shipment.warehouseId, qty: line.qty }))
+
+  const steps = planUnshippedTrim({ lines: trimLines, rows, committed, refundedByLine, noDemand })
+  const demandRemains = unshippedDemandRemains({ lines: trimLines, committed, refundedByLine })
+  return { rows, committed, steps, demandRemains }
+}
+
 /**
  * Give back the UNSHIPPED reservation of the units a refund removed from an order that already has a shipment.
  *
@@ -2512,58 +2567,46 @@ const POST_DISPATCH_ORDER_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'C
  */
 export async function trimUnshippedAllocationsForRefundTx(
   tx: Prisma.TransactionClient,
-  params: { orderId: string; noDemand: boolean; userId: string | null; cause?: string },
+  params: {
+    orderId: string
+    noDemand: boolean
+    userId: string | null
+    cause?: string
+    /**
+     * The completed-order leftovers release: the trim also settles the ACCOUNTING record of the units it frees, through the same rules a manual
+     * allocation reduction uses (the declared-set journal guard, the posted record carried onto the surviving rows, and the Allocated Inventory reversal
+     * of the units that left the order). Off for a refund, whose own cost reversal has already consumed those units from the record.
+     */
+    reverseAccounting?: boolean
+    /** Default true. The release action passes false: the warehouse order is proven finished, so what it frees was never part of what was sent. */
+    markWmsDirty?: boolean
+  },
 ): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>; demandRemains: boolean }> {
-  const rows = await tx.orderAllocation.findMany({
-    where: { orderId: params.orderId },
-    select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true },
-  })
-  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains: true /* no rows: nothing proves the order fully shipped */ }
-
-  const lines = await tx.salesOrderLine.findMany({
-    where: { orderId: params.orderId },
-    select: { id: true, productId: true, qty: true, fulfillmentRequirements: true },
-  })
-  const graph = await loadFulfillmentProductGraph(tx, lines.map((line) => line.productId).filter((id): id is string => !!id))
-  const trimLines = lines.filter((line) => line.productId).map((line) => ({
-    id: line.id,
-    qty: line.qty,
-    requirements: lineFulfillmentRequirements(
-      { id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements },
-      graph,
-    ),
-  }))
-  const refundLines = await loadNettedRefundLines(tx, { refund: { orderId: params.orderId } })
-  const refundedByLine = new Map<string, Prisma.Decimal>()
-  for (const refundLine of refundLines) {
-    if (!refundLine.salesOrderLineId) continue
-    refundedByLine.set(refundLine.salesOrderLineId, (refundedByLine.get(refundLine.salesOrderLineId) ?? new Prisma.Decimal(0)).add(toDecimal(refundLine.qty)))
-  }
-  const committed = await tx.shipmentLine.findMany({
-    where: { shipment: { orderId: params.orderId, status: { not: UNCOMMITTED_SHIPMENT_STATUS } } },
-    select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } },
-  })
-
-  const steps = planUnshippedTrim({
-    lines: trimLines,
-    rows,
-    committed: committed.map((line) => ({ lineId: line.lineId, productId: line.productId, warehouseId: line.shipment.warehouseId, qty: line.qty })),
-    refundedByLine,
-    noDemand: params.noDemand,
-  })
-  const demandRemains = unshippedDemandRemains({
-    lines: trimLines,
-    committed: committed.map((line) => ({ lineId: line.lineId, productId: line.productId, warehouseId: line.shipment.warehouseId, qty: line.qty })),
-    refundedByLine,
-  })
+  const { rows, committed, steps, demandRemains } = await planUnshippedTrimForOrder(tx, params.orderId, params.noDemand)
+  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
   if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
 
+  const stepKey = (row: { lineId: string; productId: string; warehouseId: string }) => `${row.lineId}|${row.productId}|${row.warehouseId}`
+  const stepQtyByRow = new Map(steps.map((step) => [stepKey(step), toDecimal(step.qty)]))
+  const scopes = [...new Map(steps.map((step) => [`${step.lineId}|${step.productId}`, { lineId: step.lineId, productId: step.productId }])).values()]
+  if (params.reverseAccounting) {
+    // The complete set this trim leaves on the order, declared to the accounting guard before anything is written (the journal-safe path).
+    const nextAllocations = rows
+      .map((row) => ({ lineId: row.lineId, productId: row.productId, warehouseId: row.warehouseId, qty: canonicalAllocationQty(row.qty.sub(stepQtyByRow.get(stepKey(row)) ?? 0)) }))
+      .filter((row) => row.qty.gt(0))
+    await resetAllocationAccountingIfStaged(tx, params.orderId, { nextAllocations })
+  }
   await lockStockLevels(tx, [...new Set(steps.map((step) => step.productId))], [...new Set(steps.map((step) => step.warehouseId))])
+  // The posted records, read under the row lock this transaction holds until commit and before the first row write (see lockAccountedRecordsForScope).
+  const lockedScopeRecords = new Map<string, Awaited<ReturnType<typeof lockAccountedRecordsForScope>>>()
+  if (params.reverseAccounting) {
+    for (const scope of scopes) lockedScopeRecords.set(`${scope.lineId}|${scope.productId}`, await lockAccountedRecordsForScope(tx, params.orderId, scope.lineId, scope.productId))
+  }
   for (const step of steps) {
     const row = rows.find((candidate) => candidate.lineId === step.lineId && candidate.productId === step.productId && candidate.warehouseId === step.warehouseId)
     if (!row) continue
     const remaining = toDecimal(row.qty).sub(step.qty)
-    const stillCommitted = committed.some((line) => line.lineId === row.lineId && line.productId === row.productId && line.shipment.warehouseId === row.warehouseId)
+    const stillCommitted = committed.some((line) => line.lineId === row.lineId && line.productId === row.productId && line.warehouseId === row.warehouseId)
     if (remaining.lte(ALLOCATION_EPSILON_DECIMAL) && !stillCommitted) {
       await tx.orderAllocation.delete({ where: { id: row.id } })
     } else {
@@ -2571,11 +2614,19 @@ export async function trimUnshippedAllocationsForRefundTx(
     }
     await applyAllocationReservationDelta(tx, [{ productId: step.productId, warehouseId: step.warehouseId, qty: step.qty }], 'release', params.orderId)
   }
-  await markWmsScopeDirtyInTx(tx, params.orderId)
+  if (params.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, params.orderId)
   const reconciliation = await reconcilePendingShipments(tx, params.orderId, {
     cause: params.cause ?? 'a refund releasing the unshipped reservation of its units',
     userId: params.userId,
   })
+  if (params.reverseAccounting) {
+    await clearDormantFulfillmentPinsInTx(tx, params.orderId)
+    for (const scope of scopes) {
+      await refileAccountedRecordsForScope(tx, params.orderId, scope, lockedScopeRecords.get(`${scope.lineId}|${scope.productId}`) ?? [])
+    }
+    const integrityError = await validateAllocationIntegrity(tx, params.orderId, [...new Set(scopes.map((scope) => scope.lineId))])
+    if (integrityError) throw new Error(integrityError)
+  }
   return {
     trimmed: steps.length,
     syncProductIds: [...new Set(steps.map((step) => step.productId))],
