@@ -15,14 +15,15 @@ type Reestablish = (notBefore: number) => Promise<void>
  * THE ONE WAY A CONNECTION THAT WILL TAKE A SESSION ADVISORY LOCK IS BUILT (o3d-2k5r r25, Codex
  * HIGH; o3d-a5zz).
  *
- * WHY A FACTORY AND NOT A NOTE ON EACH CALL SITE. There are four holders of a session advisory lock
- * in this repository — `lib/db/pinned-advisory-lock.ts` (which `withMoneyPostLock` and the daily
- * accounting batches run on), `lib/connectors/xero/payment-write-lock.ts`,
+ * WHY A FACTORY AND NOT A NOTE ON EACH CALL SITE. There are several holders of a session advisory lock
+ * in this repository -- the exact set is declared in `tests/db/guarded-pool-routing.test.ts`, which
+ * fails on any difference -- among them `lib/db/pinned-advisory-lock.ts` (which `withMoneyPostLock` and
+ * the daily accounting batches run on), `lib/connectors/xero/payment-write-lock.ts`,
  * `lib/domain/wms/dispatch-sweep-lock.ts` and the restore selection-lock holder in
- * `app/api/backup/restore/route.ts` — and each used to build its own `new Pool({
- * ...pgConnectionConfig(url) })`. Four copies of one requirement is four chances to fix three and
- * leave one, and the one left is silent: the lock still returns `true`, and only the second holder
- * finds out. The requirement is therefore a property of THIS function. A fifth holder that writes
+ * `app/api/backup/restore/route.ts` -- and each used to build its own `new Pool({
+ * ...pgConnectionConfig(url) })`. Several copies of one requirement are several chances to fix all but
+ * one, and the one left is silent: the lock still returns `true`, and only the second holder
+ * finds out. The requirement is therefore a property of THIS function. A new holder that writes
  * its own pool is a failure of `tests/db/guarded-pool-routing.test.ts`, not a thing someone has to
  * remember.
  *
