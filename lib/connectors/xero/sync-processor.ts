@@ -73,7 +73,9 @@ import {
   type AccountingOriginRecord,
 } from '@/lib/connectors/accounting-connection-provenance'
 import { withAccountingPostingIntent } from '@/lib/connectors/accounting-posting-intent'
-import { xeroUploadAttachment, xeroPost, type XeroBoundedCall } from './api'
+import { xeroUploadAttachment, xeroPost, xeroGet, type XeroBoundedCall } from './api'
+import { readBillLedgerStanding, type BillGet } from './bill-ledger-reading'
+import { judgeBillPaymentAgainstLedger } from '@/lib/domain/accounting/bill-payment-ledger-guard'
 import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readNotDuplicateAcks, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
 import { accountingBankAccountBelongsTo, accountingPostingKey, lookupPaymentAccount, getPaymentAccountMap } from '@/lib/accounting'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
@@ -6379,6 +6381,98 @@ async function refuseNonPositivePayment(params: {
   return { success: true, skipped: true }
 }
 
+async function recordBillPaymentLedgerRefusal(
+  params: { entryId: string; referenceType: string; referenceId: string; payload?: SyncPayload },
+  detail: { message: string; kind: string; amount: string; amountDue: string; accountingInvoiceId: string },
+): Promise<void> {
+  const posting = accountingPostingKeyForRow({ type: 'BILL_PAYMENT', referenceType: params.referenceType, referenceId: params.referenceId, payload: params.payload ?? {} })
+  const outcome = await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
+    kind: 'bill_payment_ledger_settled',
+    chartConnector: XERO_CONNECTOR,
+    activeConnector: XERO_CONNECTOR,
+    reason: `bill_payment_${detail.kind.toLowerCase()}`,
+    committed: `the bill is recorded as paid in IMS, but a payment of ${detail.amount} was not sent: the accounting connector shows bill ${detail.accountingInvoiceId} with ${detail.amountDue || 'no readable amount'} still due (${detail.kind === 'ALREADY_PAID' ? 'already fully paid' : detail.kind === 'OVERPAYMENT' ? 'less than this payment' : 'a voided or deleted bill'})`,
+    remedy: `Open the bill in the accounting system and check its payments against this one: if the payment is there, mark this item handled; if a balance is genuinely owed, record it there by hand and then mark this item handled. ${detail.kind === 'NOT_PAYABLE' ? 'For a voided or deleted bill nothing is owed on it: if IMS now shows the bill as unpaid, just mark this item handled. ' : ''}${detail.message}`,
+    detail: { syncLogId: params.entryId, accountingInvoiceId: detail.accountingInvoiceId, refusal: detail.kind, amount: detail.amount, amountDue: detail.amountDue },
+  })
+  // The item is written after the retirement committed (a separate transaction: the posting-key lock may wait, which a caller's transaction must not). A write that did
+  // not land is therefore REPORTED, never swallowed: an ERROR naming the row, so the divergence still has a trail an operator can find.
+  if (!outcome.recorded) {
+    await logActivity({
+      entityType: 'SYSTEM',
+      entityId: params.entryId,
+      action: 'bill_payment_refusal_item_not_recorded',
+      tag: 'accounting',
+      level: 'ERROR',
+      description: `The bill payment for ${params.referenceType} ${params.referenceId} was refused and its sync row retired, but the exception-inbox item could not be written (${outcome.because}). ${detail.message}`,
+      metadata: { syncLogId: params.entryId, accountingInvoiceId: detail.accountingInvoiceId, refusal: detail.kind },
+    }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
+  }
+}
+
+/** Test seam for the bill payment ledger guard: every collaborator, defaulting to the real one. */
+export type BillPaymentGuardDeps = {
+  get?: BillGet
+  attemptedBefore?: (entryId: string) => Promise<boolean>
+  retire?: (entryId: string, lease: HeldClaim, reason: string) => Promise<boolean>
+  log?: typeof logActivity
+  /** Raises the exception-inbox item; defaults to recordAccountingPostingRefusal. */
+  recordRefusal?: (detail: { message: string; kind: string; amount: string; amountDue: string; accountingInvoiceId: string }) => Promise<void>
+}
+
+/**
+ * BILL PAYMENT LEDGER GUARD. A bill an operator already paid by hand in the ledger must not be paid again by a queued BILL_PAYMENT, whatever queued it (the
+ * first enqueue, a retry, a row already waiting). Runs inside the processor, AFTER the claim, the outbound hold and the cut-off (the case is only reached
+ * through them) and BEFORE the transport call: one read-only GET of the bill's AmountDue.
+ *   - already fully paid, a voided or deleted bill, or the payment exceeds the amount still due: nothing is sent and the row is
+ *     NOT marked posted (an operator decides whether the ledger's payment is this one). The row is retired as CANCELLED with the reason (nothing was sent: true),
+ *     an ERROR activity is logged, and an OUTSTANDING item is raised in the exception inbox (recordAccountingPostingRefusal, kind bill_payment_ledger_settled) naming the
+ *     bill, the payment and the amount due - a retired row alone would hide a real IMS/ledger divergence.
+ *   - the bill cannot be read, states no readable AmountDue, is in another currency than the payment, or is DRAFT/SUBMITTED (awaiting approval; the same payment posts once it is approved): not sent, failed for retry.
+ * Null when the payment may go ahead. A row that has been ATTEMPTED (remoteAttemptedAt set) is not judged here at all: it returns null and is left to the money-post fence
+ * (its own marker and settlement match), because a bill its own earlier payment settled would read "paid". Known limit: a hand payment recorded after a failed, stamped attempt
+ * is therefore only caught by that fence.
+ */
+export async function billPaymentLedgerRefusal(
+  params: { entryId: string; lease: HeldClaim; referenceType: string; referenceId: string; accountingInvoiceId: string; amount: number; payload?: SyncPayload },
+  deps: BillPaymentGuardDeps = {},
+): Promise<EntryResult | null> {
+  const attempted = await (deps.attemptedBefore ?? (async (id) => (await db.accountingSyncLog.findUnique({ where: { id }, select: { remoteAttemptedAt: true } }))?.remoteAttemptedAt != null))(params.entryId)
+  if (attempted) return null
+  const reading = await readBillLedgerStanding(params.accountingInvoiceId, deps.get ?? ((path) => xeroGet(path) as never))
+  const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: params.accountingInvoiceId, amount: params.amount, currency: typeof params.payload?.currency === 'string' ? params.payload.currency : null, reading })
+  if (verdict.outcome === 'post') return null
+  if (verdict.outcome === 'unreadable') return { success: false, error: verdict.message }
+  const retired = await (deps.retire ?? ((id, lease, reason) => db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId: id, claim: lease, reason }))))(params.entryId, params.lease, verdict.message)
+  await (deps.log ?? logActivity)({
+    entityType: 'SYSTEM',
+    entityId: params.entryId,
+    action: 'bill_payment_refused_ledger_settled',
+    tag: 'accounting',
+    level: 'ERROR',
+    description: verdict.message,
+    metadata: {
+      syncLogId: params.entryId,
+      referenceType: params.referenceType,
+      referenceId: params.referenceId,
+      accountingInvoiceId: params.accountingInvoiceId,
+      refusal: verdict.kind,
+      amount: verdict.amount.toFixed(),
+      amountDue: verdict.amountDue.toFixed(),
+      retired,
+    },
+  }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
+  // THE OPERATOR-VISIBLE ITEM. A CANCELLED row reads as resolved on every sync surface, so without this a real IMS/ledger divergence (IMS says paid, the ledger still
+  // owes or is settled by something else) would vanish. Raised only when this attempt retired the row (a lost claim leaves the decision to the new holder), keyed on
+  // this row's own posting, outstanding until an operator marks it handled. recordAccountingPostingRefusal reports a failed write and does not rethrow.
+  if (retired) {
+    const detail = { message: verdict.message, kind: verdict.kind, amount: verdict.amount.toFixed(), amountDue: verdict.amountDue === null ? '' : verdict.amountDue.toFixed(), accountingInvoiceId: params.accountingInvoiceId }
+    await (deps.recordRefusal ?? ((d) => recordBillPaymentLedgerRefusal(params, d)))(detail)
+  }
+  // Nothing was sent and nothing should be retried: handled, not a failure that burns retries. A lost claim retires nothing; the new holder decides.
+  return { success: true, skipped: true }
+}
+
 /** #1132 R2-MED-2: how long a refund delete's void waits after an attempt that sent nothing, and how many such waits it takes before it fails. */
 export const REFUND_DELETE_DEFER_DELAY_MS = 15 * 60_000
 /** 96 waits of 15 minutes: a day. Past that a not-sent attempt fails like any other (it spends retries, and the last raises an operator task). */
@@ -7859,6 +7953,9 @@ export async function processClaimedEntry(
       // o3d-q0x56.2: IMS's own settlement rate for this payment, or a named refusal - decided before any claim, fence or request.
       const billPaymentRate = await xeroPaymentCurrencyRate('BILL_PAYMENT', payload)
       if (!billPaymentRate.ok) return { success: false, error: billPaymentRate.error }
+      // The ledger already holds this bill as paid, or would be overpaid: refused before any account lookup, claim fence or request. See billPaymentLedgerRefusal.
+      const ledgerRefusal = await billPaymentLedgerRefusal({ entryId, lease, referenceType, referenceId, accountingInvoiceId, amount, payload })
+      if (ledgerRefusal) return ledgerRefusal
       // Resolve bank account — accept either Xero AccountID (preferred) or a legacy account code.
       const account = await db.accountingAccount.findFirst({
         where: { connector: XERO_CONNECTOR, OR: [{ externalAccountId: bankAccountId }, { code: bankAccountId }] },

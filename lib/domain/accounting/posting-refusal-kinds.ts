@@ -73,6 +73,10 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'STOCK_IN_TRANSIT', referenceType: 'PurchaseOrder', clearing: 'retried',
     how: 'The landed-cost journal outbox retries it, but gives up after a fixed number of attempts.',
   },
+  bill_payment_ledger_settled: {
+    type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', clearing: 'retried',
+    how: 'Not in this case: the sync worker found the bill already settled, overpaid by this payment, or voided in the accounting system and sent nothing, and the cancelled payment is never retried by IMS. Only marking the bill paid again queues another (which clears this item), and that needs the bill to read unpaid in IMS again. Check the bill\'s payments there, then mark this item handled. (Not classed as nothing-posts-it-again because this posting\'s key is reused by successive payments of a bill, so marking it handled records no suppression.)',
+  },
   refund_credit_note: {
     type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', clearing: 'retried',
     how: 'The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time.',
