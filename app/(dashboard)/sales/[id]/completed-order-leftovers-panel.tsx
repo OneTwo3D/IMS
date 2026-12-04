@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
-import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers'
+import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers-text'
 import {
   getCompletedOrderLeftovers,
   releaseCompletedOrderLeftovers,

@@ -11,8 +11,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
  * disagree about what a wait means.
  */
 
-/** The text the operator confirms for the no-link-while-warehouse-writes-are-held case. Recorded in the audit row with the reason. */
-export const WAREHOUSE_CHECKED_ACKNOWLEDGEMENT = 'I have checked the warehouse system: the warehouse order for this order is fully despatched or cancelled'
+export { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers-text'
 
 export type LeftoverAllocationRow = { id?: string; lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal | number | string }
 export type LeftoverShipmentLine = { lineId: string; productId: string; qty: Prisma.Decimal | number | string }

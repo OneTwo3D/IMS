@@ -52,7 +52,8 @@ import {
   type PendingShipmentReconciliation,
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
-import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT, completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
+import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers-text'
+import { completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 import { loadCompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers-load'
 import { loadReservationSourceRows, type ReservationBreakdownClient } from '@/lib/domain/inventory/reservation-breakdown'
 import {
