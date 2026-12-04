@@ -204,6 +204,10 @@ type MakeClientOptions = {
   pauseBeforeFirstReclaim?: () => Promise<void>
   /** Attempt history: make `emailOutboxAttempt.create` throw for these events (the history write failing, not the send). */
   failAttemptEvents?: readonly string[]
+  /** Attempt history: make `emailOutboxAttempt.findMany` (the suppression branch's read) throw. */
+  failAttemptReads?: boolean
+  /** Build the client WITHOUT an attempt delegate: the behaviour before the history existed. */
+  noAttemptDelegate?: boolean
 }
 
 async function makeClient(rows: EmailOutboxRow[], options: MakeClientOptions = {}): Promise<{
@@ -327,12 +331,13 @@ async function makeClient(rows: EmailOutboxRow[], options: MakeClientOptions = {
     emailOutboxAttempt: {
       async create(args: unknown) {
         const { data } = args as { data: Record<string, unknown> }
-        if (options.failAttemptEvents?.includes(String(data.event))) throw new Error(`the attempt history write for ${String(data.event)} failed`)
+        if (options.failAttemptEvents?.includes(String(data.event)) || options.failAttemptEvents?.includes('*')) throw new Error(`the attempt history write for ${String(data.event)} failed`)
         attemptStore.push({ ...data })
         return data
       },
       async findMany(args: unknown) {
         const { where } = args as { where: { emailOutboxId: string } }
+        if (options.failAttemptReads) throw new Error('the attempt history read failed')
         return attemptStore.filter((row) => row.emailOutboxId === where.emailOutboxId).map((row) => ({ ...row })) as never
       },
       [EMAIL_OUTBOX_IN_MEMORY_ROWS]: () => attemptStore,
@@ -351,7 +356,7 @@ async function makeClient(rows: EmailOutboxRow[], options: MakeClientOptions = {
   const client = await createEmailOutboxHarnessClient({
     emailOutbox: delegates.emailOutbox,
     emailSuppression: delegates.emailSuppression,
-    emailOutboxAttempt: delegates.emailOutboxAttempt,
+    ...(options.noAttemptDelegate ? {} : { emailOutboxAttempt: delegates.emailOutboxAttempt }),
   })
   minting = false
 
@@ -3734,7 +3739,7 @@ test('attempt history: a sender that threw leaves SEND_ENTERED + SEND_THREW, and
   const history = summariseSendHistory(await readEmailAttemptHistory(world.client.emailOutboxAttempt, 'email-1'))
   assert.equal(history.accepted, false)
   assert.equal(history.enteredWithoutAnswer, true)
-  assert.match(describeSuppressedRow(history, 'hard bounce', 1), /never recorded an answer/)
+  assert.match(describeSuppressedRow(history, 'hard bounce', 1), /never recorded a definite answer/)
 })
 
 test('attempt history: a rejected send records REJECTED with a closed error code, no mail-server text', async () => {
@@ -3745,20 +3750,89 @@ test('attempt history: a rejected send records REJECTED with a closed error code
   assert.equal(JSON.stringify(world.attempts).includes('customer@example.test'), false, 'the attempt history must not carry the recipient address')
 })
 
-test('attempt history: if SEND_ENTERED cannot be written the sender is never called; if ACCEPTED cannot be written the send still settles SENT', async () => {
-  const blocked = await makeClient([makeRow()], { failAttemptEvents: ['SEND_ENTERED'] })
-  let sends = 0
-  await drain(attemptHarness(blocked.client, async () => { sends++; return { success: true } }, () => T0))
-  assert.equal(sends, 0, 'nothing may be handed to a mail server without a record that it might have been')
+test('attempt history: a history write or read failure at ANY step leaves send, retry, park and fail behaviour identical to having no history', async () => {
+  type Scenario = { name: string; row: Partial<EmailOutboxRow>; sender: EmailOutboxHarness['sendEmail']; suppressed?: boolean; at?: Date }
+  const scenarios: Scenario[] = [
+    { name: 'delivered', row: {}, sender: async () => ({ success: true }) },
+    { name: 'transient failure', row: {}, sender: async () => ({ success: false, error: 'try later' }) },
+    { name: 'permanent failure', row: {}, sender: async () => ({ success: false, permanent: true, error: 'no' }) },
+    { name: 'unknown outcome', row: {}, sender: async () => ({ success: false, permanent: true, unknownOutcome: true, error: 'unknown' }) },
+    { name: 'sender throws', row: {}, sender: async () => { throw new Error('socket reset') } },
+    { name: 'suppressed', row: {}, sender: async () => { throw new Error('must not send') }, suppressed: true },
+  ]
+  const quiet = { error: console.error, warn: console.warn }
+  console.error = () => undefined
+  console.warn = () => undefined
+  try {
+    for (const scenario of scenarios) {
+      const outcome = async (options: MakeClientOptions) => {
+        let sends = 0
+        const world = await makeClient([makeRow(scenario.row)], {
+          ...options,
+          ...(scenario.suppressed ? { suppressions: { 'customer@example.test': { id: 's1', reason: 'hard bounce' } } } : {}),
+        })
+        const result = await drain(attemptHarness(world.client, async (m) => { sends++; return scenario.sender(m) }, () => T0))
+        const row = world.rows[0] as unknown as Record<string, unknown>
+        return { sends, result, status: row.status, attempts: row.attempts, sendEnteredAt: row.sendEnteredAt, lockedBy: row.lockedBy, sentAt: row.sentAt, availableAt: row.availableAt, lastError: String(row.lastError ?? '').split(' (')[0] }
+      }
+      const baseline = await outcome({ noAttemptDelegate: true })
+      for (const failing of [{ failAttemptEvents: ['*'] }, { failAttemptReads: true }, ...['CLAIMED', 'SEND_ENTERED', 'ACCEPTED', 'REJECTED', 'UNKNOWN_OUTCOME', 'SEND_THREW', 'SUPPRESSED_BEFORE_DISPATCH'].map((e) => ({ failAttemptEvents: [e] }))]) {
+        assert.deepEqual(await outcome(failing), baseline, `${scenario.name} with ${JSON.stringify(failing)} differs from the no-history behaviour`)
+      }
+    }
+  } finally {
+    console.error = quiet.error
+    console.warn = quiet.warn
+  }
+})
 
-  const lossy = await makeClient([makeRow()], { failAttemptEvents: ['ACCEPTED'] })
+test('attempt history: a failed history read in the suppression branch says no history could be read, not "never sent"', async () => {
+  const world = await makeClient([makeRow()], { failAttemptReads: true, suppressions: { 'customer@example.test': { id: 's1', reason: 'hard bounce' } } })
   const log = console.error
   console.error = () => undefined
   try {
-    const result = await drain(attemptHarness(lossy.client, async () => ({ success: true }), () => T0))
-    assert.equal(result.sent, 1)
+    await drain(attemptHarness(world.client, async () => { throw new Error('must not send') }, () => T0))
   } finally {
     console.error = log
   }
-  assert.equal((lossy.rows[0] as unknown as { status: string }).status, 'SENT')
+  assert.match((world.rows[0] as unknown as { lastError: string }).lastError, /^Suppressed recipient: hard bounce \(no attempt history could be read/)
+})
+
+test('attempt history: an earlier UNKNOWN_OUTCOME is not an answer; a later suppression says a copy may have been sent', async () => {
+  const world = await makeClient([makeRow({ kind: 'PURCHASE_ORDER', referenceType: 'PurchaseOrder', referenceId: 'po-1' })], { throwOnEveryTerminalWrite: true })
+  const quiet = { error: console.error, warn: console.warn }
+  console.error = () => undefined
+  console.warn = () => undefined
+  try {
+    await drain(attemptHarness(world.client, async () => ({ success: false, permanent: true, unknownOutcome: true, error: 'unknown' }), () => T0))
+  } finally {
+    console.error = quiet.error
+    console.warn = quiet.warn
+  }
+  assert.deepEqual(attemptEvents(world.attempts), ['CLAIMED', 'SEND_ENTERED', 'UNKNOWN_OUTCOME'])
+  const next = await makeClient([{ ...world.rows[0] }], { suppressions: { 'customer@example.test': { id: 's1', reason: 'hard bounce' } } })
+  next.attempts.push(...world.attempts)
+  await drain(attemptHarness(next.client, async () => { throw new Error('must not send') }, () => T_RECLAIM))
+  const lastError = (next.rows[0] as unknown as { lastError: string }).lastError
+  assert.match(lastError, /a copy may already have been handed to a mail server/)
+})
+
+test('attempt history: on the purchase-order send-guard path the history is written after the guard returns, in order', async () => {
+  const world = await makeClient([makeRow({ kind: 'PURCHASE_ORDER', referenceType: 'PurchaseOrder', referenceId: 'po-1' })])
+  let insideGuardAfterSend = -1
+  const prepare = (async () => ({
+    to: 'customer@example.test',
+    subject: 'PO',
+    html: 'x',
+    attachments: [],
+    sendGuard: async (send: (signal: AbortSignal) => Promise<unknown>) => {
+      const value = await send(new AbortController().signal)
+      insideGuardAfterSend = world.attempts.length
+      return { value }
+    },
+  })) as unknown as EmailOutboxHarness['prepareQueuedEmail']
+  const result = await drain({ client: world.client, sendEmail: async () => ({ success: true, messageId: '<po@mail.test>' }), prepareQueuedEmail: prepare, logActivity: noLog, now: () => T0 })
+  assert.equal(result.sent, 1)
+  assert.equal(insideGuardAfterSend, 1, 'only CLAIMED may exist while the guard (its transaction and backstop race) is open')
+  assert.deepEqual(attemptEvents(world.attempts), ['CLAIMED', 'SEND_ENTERED', 'ACCEPTED'])
 })

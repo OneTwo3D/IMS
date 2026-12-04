@@ -50,8 +50,8 @@ export type EmailOutboxAttemptDelegate = {
   findMany(args: unknown): Promise<EmailOutboxAttemptRow[]>
 }
 
-/** Events that close an attempt that entered the sender: after one of these the answer is known (or known to be unknown). */
-const ANSWER_EVENTS: ReadonlySet<string> = new Set(['ACCEPTED', 'REJECTED', 'UNKNOWN_OUTCOME'])
+/** Events that close an attempt that entered the sender with a DEFINITE answer. UNKNOWN_OUTCOME and SEND_THREW are not answers: a copy may have been sent. */
+const ANSWER_EVENTS: ReadonlySet<string> = new Set(['ACCEPTED', 'REJECTED'])
 
 export type EmailOutboxSendHistory = {
   /** Any attempt on this row was ACCEPTED by a mail server. */
@@ -83,17 +83,18 @@ export const SUPPRESSED_BEFORE_DISPATCH_PREFIX = 'Suppressed recipient'
  * The lastError for a row whose recipient is suppressed at claim time, read from the row's own attempt history rather than assumed to
  * be a refusal before dispatch. `priorAttempts` is the row's attempts counter, used only to notice a row that has a past but no history.
  */
-export function describeSuppressedRow(history: EmailOutboxSendHistory, suppressionReason: string, priorAttempts: number): string {
+export function describeSuppressedRow(history: EmailOutboxSendHistory | null, suppressionReason: string, priorAttempts: number): string {
+  if (history === null) return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (no attempt history could be read, so whether an earlier attempt was sent is not established).`
   if (history.accepted) {
     return `${SENT_EARLIER_LATER_SUPPRESSED_PREFIX}: a mail server ACCEPTED an earlier attempt${history.acceptedAt ? ` (${history.acceptedAt.toISOString()})` : ''}; `
       + `the recipient was suppressed afterwards (${suppressionReason}). A copy WAS handed over - this is not an undelivered email.`
   }
   if (history.enteredWithoutAnswer) {
-    return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} - but an earlier attempt entered the sender and never recorded an answer, `
+    return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} - but an earlier attempt entered the sender and never recorded a definite answer, `
       + 'so a copy may already have been handed to a mail server. Not proven undelivered.'
   }
   if (history.empty && priorAttempts > 0) {
-    return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (earlier attempts predate the attempt history, so whether one was sent cannot be read back).`
+    return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (no attempt history recorded for earlier attempts, so whether one was sent is not established).`
   }
   return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason}`
 }

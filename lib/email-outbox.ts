@@ -2591,15 +2591,13 @@ export async function processPendingEmailOutbox(
 
   const attemptLog = client.emailOutboxAttempt
   /**
-   * Append one event to the row's attempt history. `must`: a failure throws (used only where nothing has been handed to a mail server
-   * yet, so the row is simply retried). `best-effort`: a failure is logged and swallowed (used after the transport has answered, where
-   * throwing would put the settlement of an already-delivered copy at risk).
+   * Append one event to the row's attempt history. HISTORY IS OBSERVABILITY: a failed write is logged and swallowed, never thrown, so it cannot
+   * change whether, how often or how an email is sent, retried, parked or failed.
    */
   const recordAttempt = async (
     emailId: string,
     claimToken: string,
     event: EmailOutboxAttemptEvent,
-    mode: 'must' | 'best-effort',
     fields: { errorKind?: EmailOutboxAttemptErrorKind; providerMessageId?: string } = {},
   ): Promise<void> => {
     if (!attemptLog) return
@@ -2615,7 +2613,6 @@ export async function processPendingEmailOutbox(
         },
       })
     } catch (writeError) {
-      if (mode === 'must') throw writeError
       console.error(`[email-outbox] row ${emailId}: could not record attempt event ${event} (claim ${claimToken}): ${String(writeError)}`)
     }
   }
@@ -2672,20 +2669,25 @@ export async function processPendingEmailOutbox(
     // ONE PROGRESS RECORD PER ROW, opened before anything that could lose the row. Every
     // `recordConflict` below reads its answer off this object, so no path can report a send this row
     // never made — nor a thrown send for a write that threw after the sender had finished.
+    let deferredHistory: Array<() => Promise<void>> | null = null
+    const history = (write: () => Promise<void>): Promise<void> => {
+      if (deferredHistory) { deferredHistory.push(write); return Promise.resolve() }
+      return write()
+    }
     const smtp = openRowProgress({
-      beforeSend: () => recordAttempt(email.id, token, 'SEND_ENTERED', 'must'),
-      afterAnswer: (answer) => answer.success
-        ? recordAttempt(email.id, token, 'ACCEPTED', 'best-effort', { providerMessageId: answer.messageId })
+      beforeSend: () => history(() => recordAttempt(email.id, token, 'SEND_ENTERED')),
+      afterAnswer: (answer) => history(() => answer.success
+        ? recordAttempt(email.id, token, 'ACCEPTED', { providerMessageId: answer.messageId })
         : answer.unknownOutcome
-          ? recordAttempt(email.id, token, 'UNKNOWN_OUTCOME', 'best-effort')
-          : recordAttempt(email.id, token, 'REJECTED', 'best-effort', {
+          ? recordAttempt(email.id, token, 'UNKNOWN_OUTCOME')
+          : recordAttempt(email.id, token, 'REJECTED', {
             errorKind: answer.invalidRecipient ? 'INVALID_RECIPIENT' : answer.permanent ? 'PERMANENT' : 'TRANSIENT',
-          }),
-      afterThrow: () => recordAttempt(email.id, token, 'SEND_THREW', 'best-effort'),
+          })),
+      afterThrow: () => history(() => recordAttempt(email.id, token, 'SEND_THREW')),
     })
 
     try {
-      await recordAttempt(email.id, token, 'CLAIMED', 'must')
+      await recordAttempt(email.id, token, 'CLAIMED')
       // THE SUPPRESSION CHECK RUNS AFTER THE CLAIM, AND SINCE r30 INSIDE THE FENCED REGION (Codex
       // r29 MEDIUM 1).
       //
@@ -2714,11 +2716,16 @@ export async function processPendingEmailOutbox(
         // READ THE ROW'S OWN ATTEMPT HISTORY BEFORE WRITING THE LABEL. This branch also catches a row an earlier attempt already got
         // ACCEPTED by a mail server (its SENT write failed, or its worker died after the send), and "Suppressed recipient" reads as a
         // refusal before dispatch. The history says which it is.
-        const history = summariseSendHistory(await readEmailAttemptHistory(attemptLog, email.id))
-        await recordAttempt(email.id, token, 'SUPPRESSED_BEFORE_DISPATCH', 'best-effort')
+        let sendHistory: ReturnType<typeof summariseSendHistory> | null = null
+        try {
+          sendHistory = summariseSendHistory(await readEmailAttemptHistory(attemptLog, email.id))
+        } catch (readError) {
+          console.error(`[email-outbox] row ${email.id}: could not read the attempt history: ${String(readError)}`)
+        }
+        await recordAttempt(email.id, token, 'SUPPRESSED_BEFORE_DISPATCH')
         const settled = await smtp.settlementWrite(() => settleClaimedEmail(client, claim, {
           status: 'FAILED',
-          lastError: describeSuppressedRow(history, suppression.reason, email.attempts),
+          lastError: describeSuppressedRow(sendHistory, suppression.reason, email.attempts),
           processingStartedAt: null,
         }))
         // NO SEND WAS ATTEMPTED ON THIS PATH — the suppression branch returns before the sender is
@@ -2733,7 +2740,7 @@ export async function processPendingEmailOutbox(
       // queued; or the erasure replaced the stored address while this row was claimed (the confirm below). Each is a
       // FENCED terminal write that also erases the address from the row, so the refusal itself keeps nothing.
       const refuseRecipient = async (reason: string, options: { keepAddress?: boolean; event?: EmailOutboxAttemptEvent } = {}): Promise<void> => {
-        await recordAttempt(email.id, token, options.event ?? 'REFUSED_BEFORE_DISPATCH', 'best-effort')
+        await recordAttempt(email.id, token, options.event ?? 'REFUSED_BEFORE_DISPATCH')
         const settled = await smtp.settlementWrite(() => settleClaimedEmail(client, claim, {
           status: 'FAILED',
           ...(options.keepAddress ? {} : { toEmail: ERASED_RECIPIENT_PLACEHOLDER }),
@@ -2798,7 +2805,17 @@ export async function processPendingEmailOutbox(
       let sendResult: Awaited<ReturnType<typeof smtp.send>>
       if (prepared?.sendGuard) {
         // The kind's own delivery-boundary check, held across the send (see PURCHASE_ORDER_EMAIL_SEND_LOCK_NAMESPACE). A refusal sent nothing.
-        const guarded = await prepared.sendGuard((signal) => smtp.send({ ...outgoing, signal }))
+        // The guard holds an interactive transaction and races the send against a backstop; history inserts must not take a second pool
+        // connection inside it nor count against the backstop, so they are buffered and written once the guard has returned.
+        deferredHistory = []
+        let guarded: { refused?: string; unknown?: string; value?: Awaited<ReturnType<typeof smtp.send>> } | undefined
+        try {
+          guarded = await prepared.sendGuard((signal) => smtp.send({ ...outgoing, signal }))
+        } finally {
+          const queued = deferredHistory
+          deferredHistory = null
+          for (const write of queued) await write()
+        }
         if (guarded.refused !== undefined) {
           await refuseRecipient(guarded.refused, { keepAddress: true })
           continue
@@ -2810,7 +2827,7 @@ export async function processPendingEmailOutbox(
           await recordUnknownOutcomeOnReference(email, guarded.unknown)
           continue
         }
-        sendResult = guarded.value
+        sendResult = guarded.value as Awaited<ReturnType<typeof smtp.send>>
       } else {
         sendResult = await smtp.send(outgoing)
       }

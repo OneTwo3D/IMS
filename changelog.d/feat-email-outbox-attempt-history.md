@@ -3,3 +3,4 @@
 - The suppression branch now reads that history: a row an earlier attempt already got accepted is marked `Sent earlier; later suppressed` instead of `Suppressed recipient: ...`, and one whose earlier attempt entered the sender without a recorded answer says a copy may have been sent.
 - Read-only view: `scripts/email-outbox-parked.ts --history --row <id>`, and the parked list prints each row's history. Additive migration `20261204160000_email_outbox_attempts`; rows sent before it have no history.
 - Docs: documents-email (the email queue section) and its help-docs copy.
+- History is observability only: a failed history write or read never changes whether, how often or how an email is sent, retried, parked or failed.
