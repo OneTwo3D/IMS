@@ -122,7 +122,7 @@ test(
         await seedRow('row-plain', 'ACCOUNTING_INVOICE')
         await drain(async () => { throw new Error('must not send') }, T0)
         const row = await db.emailOutbox.findUniqueOrThrow({ where: { id: 'row-plain' } })
-        assert.equal(row.lastError, 'Suppressed recipient: complaint')
+        assert.equal(row.lastError, 'Suppressed recipient: complaint (history records no send attempt)')
         assert.deepEqual(await events('row-plain'), ['CLAIMED', 'SUPPRESSED_BEFORE_DISPATCH'])
       })
 

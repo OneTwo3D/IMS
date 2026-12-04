@@ -2191,8 +2191,8 @@ export async function processPendingEmailOutbox(
         return sendEntered && !sendReturned
       },
       send: async (...args: Parameters<typeof sendOverSmtp>) => {
-        // The SEND_ENTERED event is written BEFORE the flag flips and before the transport is called, and a failure to write it throws
-        // here, where nothing has been handed to any mail server: the row is retried rather than sent with no record that it might have been.
+        // SEND_ENTERED is written best-effort before the transport is called (a failed write is logged and the send still goes ahead; on the
+        // PO guard path it is buffered until the guard returns). A missing event therefore proves nothing about whether a copy was sent.
         await hooks.beforeSend()
         sendEntered = true
         let answer: Awaited<ReturnType<typeof sendOverSmtp>>
@@ -2725,7 +2725,7 @@ export async function processPendingEmailOutbox(
         await recordAttempt(email.id, token, 'SUPPRESSED_BEFORE_DISPATCH')
         const settled = await smtp.settlementWrite(() => settleClaimedEmail(client, claim, {
           status: 'FAILED',
-          lastError: describeSuppressedRow(sendHistory, suppression.reason, email.attempts),
+          lastError: describeSuppressedRow(sendHistory, suppression.reason, email.attempts, !!email.sendEnteredAt),
           processingStartedAt: null,
         }))
         // NO SEND WAS ATTEMPTED ON THIS PATH — the suppression branch returns before the sender is

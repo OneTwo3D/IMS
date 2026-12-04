@@ -4,8 +4,9 @@
  * WHY. `email_outbox` keeps one status and one lastError per row, and every attempt overwrites the one before. A FAILED row therefore
  * could not prove a copy was never handed to a mail server: an accepted send whose SENT update failed went back to PENDING, and a
  * suppression added before the retry then stamped it `Suppressed recipient: ...`, which reads as a refusal BEFORE dispatch. Each
- * event below is its own INSERT (never an update), written in its own statement at the moment it happens, so "never dispatched" is an
- * observation and an accepted send is on record even when the later SENT write failed.
+ * event below is its own INSERT (never an update), so an accepted send is on record even when the later SENT write failed. HISTORY IS
+ * BEST-EFFORT: a failed write is logged and the send proceeds, so a MISSING event proves nothing; only a recorded one does. On the
+ * purchase-order send-guard path the events are buffered and written when the guard returns, so `createdAt` is the flush time there.
  *
  * `claimToken` is the drain's per-claim token, so the events of one attempt group together. No mail-server free text is stored (it can
  * echo the recipient address); `errorKind` is a closed code and the row's lastError keeps the text.
@@ -17,7 +18,7 @@ export const EMAIL_OUTBOX_ATTEMPT_EVENTS = [
   'SUPPRESSED_BEFORE_DISPATCH',
   /** The attempt ended before any dispatch (recipient erased, kind disabled, guard refused). */
   'REFUSED_BEFORE_DISPATCH',
-  /** Written immediately BEFORE the sender is called: from here a copy may reach a mail server. */
+  /** Written (best-effort) just before the sender is called, or after the guard returns on the PO guard path: from here a copy may reach a mail server. */
   'SEND_ENTERED',
   /** The sender returned success: a mail server accepted the message. `providerMessageId` when it gave one. */
   'ACCEPTED',
@@ -83,20 +84,20 @@ export const SUPPRESSED_BEFORE_DISPATCH_PREFIX = 'Suppressed recipient'
  * The lastError for a row whose recipient is suppressed at claim time, read from the row's own attempt history rather than assumed to
  * be a refusal before dispatch. `priorAttempts` is the row's attempts counter, used only to notice a row that has a past but no history.
  */
-export function describeSuppressedRow(history: EmailOutboxSendHistory | null, suppressionReason: string, priorAttempts: number): string {
+export function describeSuppressedRow(history: EmailOutboxSendHistory | null, suppressionReason: string, priorAttempts: number, priorSendEntered = false): string {
   if (history === null) return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (no attempt history could be read, so whether an earlier attempt was sent is not established).`
   if (history.accepted) {
     return `${SENT_EARLIER_LATER_SUPPRESSED_PREFIX}: a mail server ACCEPTED an earlier attempt${history.acceptedAt ? ` (${history.acceptedAt.toISOString()})` : ''}; `
       + `the recipient was suppressed afterwards (${suppressionReason}). A copy WAS handed over - this is not an undelivered email.`
   }
-  if (history.enteredWithoutAnswer) {
+  if (history.enteredWithoutAnswer || priorSendEntered) {
     return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} - but an earlier attempt entered the sender and never recorded a definite answer, `
       + 'so a copy may already have been handed to a mail server. Not proven undelivered.'
   }
   if (history.empty && priorAttempts > 0) {
     return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (no attempt history recorded for earlier attempts, so whether one was sent is not established).`
   }
-  return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason}`
+  return `${SUPPRESSED_BEFORE_DISPATCH_PREFIX}: ${suppressionReason} (history records no send attempt)`
 }
 
 export async function readEmailAttemptHistory(delegate: EmailOutboxAttemptDelegate | undefined, emailOutboxId: string): Promise<EmailOutboxAttemptRow[]> {

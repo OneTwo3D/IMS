@@ -3721,7 +3721,7 @@ test('attempt history: a suppression with no earlier send keeps the plain pre-di
   await drain(attemptHarness(world.client, async () => { throw new Error('must not send') }, () => T0))
   const row = world.rows[0] as unknown as { status: string; lastError: string }
   assert.equal(row.status, 'FAILED')
-  assert.equal(row.lastError, 'Suppressed recipient: hard bounce')
+  assert.equal(row.lastError, 'Suppressed recipient: hard bounce (history records no send attempt)')
   assert.deepEqual(attemptEvents(world.attempts), ['CLAIMED', 'SUPPRESSED_BEFORE_DISPATCH'])
 })
 
@@ -3751,7 +3751,7 @@ test('attempt history: a rejected send records REJECTED with a closed error code
 })
 
 test('attempt history: a history write or read failure at ANY step leaves send, retry, park and fail behaviour identical to having no history', async () => {
-  type Scenario = { name: string; row: Partial<EmailOutboxRow>; sender: EmailOutboxHarness['sendEmail']; suppressed?: boolean; at?: Date }
+  type Scenario = { name: string; row: Partial<EmailOutboxRow>; sender: EmailOutboxHarness['sendEmail']; suppressed?: boolean; at?: Date; guard?: 'value' | 'refused' | 'unknown' | 'throw' }
   const scenarios: Scenario[] = [
     { name: 'delivered', row: {}, sender: async () => ({ success: true }) },
     { name: 'transient failure', row: {}, sender: async () => ({ success: false, error: 'try later' }) },
@@ -3759,6 +3759,10 @@ test('attempt history: a history write or read failure at ANY step leaves send, 
     { name: 'unknown outcome', row: {}, sender: async () => ({ success: false, permanent: true, unknownOutcome: true, error: 'unknown' }) },
     { name: 'sender throws', row: {}, sender: async () => { throw new Error('socket reset') } },
     { name: 'suppressed', row: {}, sender: async () => { throw new Error('must not send') }, suppressed: true },
+    { name: 'PO guard: delivered', row: { kind: 'PURCHASE_ORDER' }, sender: async () => ({ success: true }), guard: 'value' },
+    { name: 'PO guard: refused', row: { kind: 'PURCHASE_ORDER' }, sender: async () => ({ success: true }), guard: 'refused' },
+    { name: 'PO guard: unknown', row: { kind: 'PURCHASE_ORDER' }, sender: async () => ({ success: true }), guard: 'unknown' },
+    { name: 'PO guard: throws after send', row: { kind: 'PURCHASE_ORDER' }, sender: async () => ({ success: true }), guard: 'throw' },
   ]
   const quiet = { error: console.error, warn: console.warn }
   console.error = () => undefined
@@ -3771,7 +3775,22 @@ test('attempt history: a history write or read failure at ANY step leaves send, 
           ...options,
           ...(scenario.suppressed ? { suppressions: { 'customer@example.test': { id: 's1', reason: 'hard bounce' } } } : {}),
         })
-        const result = await drain(attemptHarness(world.client, async (m) => { sends++; return scenario.sender(m) }, () => T0))
+        const sender: EmailOutboxHarness['sendEmail'] = async (m) => { sends++; return scenario.sender(m) }
+        const guard = scenario.guard
+        const prepare = guard === undefined ? noPrepare : (async () => ({
+          to: 'customer@example.test',
+          subject: 'PO',
+          html: 'x',
+          attachments: [],
+          sendGuard: async (send: (signal: AbortSignal) => Promise<unknown>) => {
+            if (guard === 'refused') return { refused: 'guard refused' }
+            const value = await send(new AbortController().signal)
+            if (guard === 'unknown') return { unknown: 'guard backstop' }
+            if (guard === 'throw') throw new Error('guard failed after the send')
+            return { value }
+          },
+        })) as unknown as EmailOutboxHarness['prepareQueuedEmail']
+        const result = await drain({ client: world.client, sendEmail: sender, prepareQueuedEmail: prepare, logActivity: noLog, now: () => T0 })
         const row = world.rows[0] as unknown as Record<string, unknown>
         return { sends, result, status: row.status, attempts: row.attempts, sendEnteredAt: row.sendEnteredAt, lockedBy: row.lockedBy, sentAt: row.sentAt, availableAt: row.availableAt, lastError: String(row.lastError ?? '').split(' (')[0] }
       }
