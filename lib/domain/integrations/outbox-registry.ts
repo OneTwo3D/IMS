@@ -286,7 +286,7 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
     // here is invisible on the exception inbox (the admin outbox API can still list PROCESSING rows
     // to somebody who already suspects one), the daily reconcile corrects the QUANTITY once a day
     // (the `/api/cron/wc-reconcile` cron-table row, as above) without touching the row, and every
-    // stock change in between is folded into the park and waits.
+    // stock change in between WAS folded into the park and waited (no longer: see the UPDATE note below).
     // What this branch does fix is the VERDICT — `unsafe-to-replay` here and on `xero/accounting.post`
     // — so no second worker is handed the row at all. o3d-22jw tracks the black hole; o3d-7qdb tracks
     // an operator remedy that does not rest on elapsed time.
@@ -294,7 +294,12 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
     // THE PARK IS STILL A PARK, and that is deliberate. An automatic drain would be another worker
     // executing the same absolute push, which is the exact reordering hazard this entry is
     // `unsafe-to-replay` for; a self-healing sweep here would reintroduce the defect while looking
-    // like the fix. The real fix is the monotonic push generation named above.
+    // like the fix. (The parked row is still never replayed; the later-change loss is closed by a new generation row, below.)
+    // UPDATE: the black hole described above is closed WITHOUT replaying the parked row. `enqueueWcStockSyncJobs` no longer folds a
+    // change into a PROCESSING row whose lock is past the drain lease: it queues a new row under a generation key (`...:g1`, `:g2`), the
+    // parked row stays PROCESSING and visible in the admin, and a `stock_sync_parked_row` warning names it. An older generation's job is closed
+    // as superseded rather than requeued or retried once a newer generation exists, and a worker that outlived the lease while a newer
+    // generation exists queues a forced push when it finishes, so the newest absolute quantity is sent after any older one.
     'stock.push': {
       name: 'stockSync',
       destination: 'woocommerce',

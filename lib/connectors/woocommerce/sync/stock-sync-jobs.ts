@@ -22,6 +22,7 @@ import {
   type IntegrationOutboxRow,
 } from '@/lib/domain/integrations/outbox'
 import { INTEGRATION_OUTBOX_OPERATIONS } from '@/lib/domain/integrations/outbox-registry'
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 import { wooDrainHold } from '../producer-egress'
 import { PRODUCER_HELD_RETRY_DELAY_MS } from '@/lib/security/producer-disposition-constants'
 import { runWithWcAttemptFence } from '../attempt-fence'
@@ -77,6 +78,131 @@ async function expandProductScope(productIds: string[]): Promise<string[]> {
 
 function wcStockSyncIdempotencyKey(productId: string): string {
   return buildOutboxIdempotencyKey(WC_STOCK_SYNC_CONNECTOR, WC_STOCK_SYNC_OPERATION, productId)
+}
+
+/** The lease the stock drain claims under (it passes no override, so the claim default). */
+const WC_STOCK_SYNC_LEASE_MS = INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default
+
+/** Generation `n` of a product's stock job. Generation 0 is the original key; later generations only exist behind a parked row. */
+function wcStockSyncGenerationKey(productId: string, generation: number): string {
+  return generation <= 0
+    ? wcStockSyncIdempotencyKey(productId)
+    : buildOutboxIdempotencyKey(WC_STOCK_SYNC_CONNECTOR, WC_STOCK_SYNC_OPERATION, productId, `g${generation}`)
+}
+
+function wcStockSyncGenerationPrefix(productId: string): string {
+  return `${wcStockSyncIdempotencyKey(productId)}:g`
+}
+
+function generationOfKey(productId: string, key: string): number | null {
+  if (key === wcStockSyncIdempotencyKey(productId)) return 0
+  const prefix = wcStockSyncGenerationPrefix(productId)
+  if (!key.startsWith(prefix)) return null
+  const suffix = key.slice(prefix.length)
+  return /^[0-9]+$/.test(suffix) ? Number(suffix) : null
+}
+
+function splitStockKey(key: string): { base: string; generation: number } {
+  const m = /^(.*):g([0-9]+)$/.exec(key)
+  return m ? { base: m[1], generation: Number(m[2]) } : { base: key, generation: 0 }
+}
+
+/** True when a NEWER generation row than this job's own exists for the same product: this row's quantity is already stale. */
+async function hasNewerStockGeneration(job: { idempotencyKey?: string | null }): Promise<boolean> {
+  if (!job.idempotencyKey) return false
+  const { base, generation } = splitStockKey(job.idempotencyKey)
+  const rows = await db.integrationOutbox.findMany({
+    where: { connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: { startsWith: `${base}:g` } },
+    select: { idempotencyKey: true },
+  })
+  return rows.some((row) => splitStockKey(row.idempotencyKey).generation > generation)
+}
+
+/**
+ * An older generation's job must never go back in front of a worker once a newer generation exists: two claimable rows for one product
+ * let the older quantity land last. So instead of requeueing / retrying it, close it (fenced on this claim) with a note. The newer
+ * generation carries the latest absolute quantity, so nothing is lost. Returns true when the row was closed as superseded.
+ */
+async function closeIfSuperseded(job: IntegrationOutboxRow): Promise<boolean> {
+  if (!(await hasNewerStockGeneration(job))) return false
+  const closed = await db.integrationOutbox.updateMany({
+    where: {
+      id: job.id,
+      status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
+      lockedBy: WC_STOCK_SYNC_WORKER_ID,
+      lockedAt: job.lockedAt,
+    },
+    data: {
+      status: INTEGRATION_OUTBOX_STATUS.SUCCEEDED,
+      nextAttemptAt: null,
+      lastError: 'Superseded by a newer stock job generation for this product; closed without re-sending',
+      lockedAt: null,
+      lockedBy: null,
+    },
+  })
+  return closed.count > 0
+}
+
+/**
+ * WHICH KEY A NEW STOCK CHANGE FOR THIS PRODUCT IS WRITTEN UNDER.
+ *
+ * A product has one live stock job, folded into by every change. That is right while a worker is genuinely executing it, and wrong when
+ * the worker is dead: the row is PROCESSING and `unsafe-to-replay`, so nothing reclaims it, and folding into it strands every later change
+ * (and the product's WooCommerce stock) behind it for ever. So when the NEWEST generation's row is PROCESSING and its lock is older than
+ * the drain lease, the holder is presumed dead and the change goes into a NEW row under the next generation key. The parked row is left
+ * exactly as it is: still PROCESSING, still unsafe to replay, still visible in the outbox admin, and the warning logged here names it.
+ * A live (unexpired) PROCESSING row, or any other status, is folded into as before.
+ */
+async function resolveStockOutboxKey(productId: string, now: Date): Promise<string> {
+  // Reached ONLY after the producer-side verdict let the enqueue through (see enqueueStockOutboxRow): under the hold nothing here runs.
+  const base = wcStockSyncIdempotencyKey(productId)
+  const rows = await db.integrationOutbox.findMany({
+    where: {
+      connector: WC_STOCK_SYNC_CONNECTOR,
+      operation: WC_STOCK_SYNC_OPERATION,
+      OR: [{ idempotencyKey: base }, { idempotencyKey: { startsWith: wcStockSyncGenerationPrefix(productId) } }],
+    },
+    select: { id: true, idempotencyKey: true, status: true, lockedAt: true },
+  })
+  let newest: { id: string; key: string; generation: number; status: string; lockedAt: Date | null } | null = null
+  for (const row of rows) {
+    const generation = generationOfKey(productId, row.idempotencyKey)
+    if (generation === null) continue
+    if (!newest || generation > newest.generation) {
+      newest = { id: row.id, key: row.idempotencyKey, generation, status: row.status, lockedAt: row.lockedAt }
+    }
+  }
+  if (!newest) return base
+  const expired = newest.status === INTEGRATION_OUTBOX_STATUS.PROCESSING
+    && newest.lockedAt !== null
+    && newest.lockedAt.getTime() < now.getTime() - WC_STOCK_SYNC_LEASE_MS
+  if (!expired) return newest.key
+  const nextKey = wcStockSyncGenerationKey(productId, newest.generation + 1)
+  await logActivity({
+    entityType: 'SYNC',
+    action: 'stock_sync_parked_row',
+    tag: 'sync',
+    level: 'WARNING',
+    description: `WooCommerce stock push job ${newest.id} for a product has been PROCESSING past its lease; its worker is presumed dead. It is left parked (unsafe to replay) and the latest stock is queued as a new job. Review the parked row in the outbox admin.`,
+    metadata: { productId, parkedOutboxId: newest.id, lockedAt: newest.lockedAt?.toISOString() ?? null, newIdempotencyKey: nextKey },
+  }).catch(() => undefined)
+  return nextKey
+}
+
+
+type StockOutboxEnqueue = Omit<Parameters<typeof enqueueIntegrationOutbox>[0], 'connector' | 'operation' | 'idempotencyKey'>
+
+/**
+ * Enqueue under the ORIGINAL key first, so the producer-side verdict (the hold) is asked exactly as before and a shadowed write reads and
+ * creates nothing. Only a write that passed is then resolved to the right generation: when that is a later one, the enqueue is repeated under it.
+ */
+async function enqueueStockOutboxRow(productId: string, now: Date, input: StockOutboxEnqueue) {
+  const baseKey = wcStockSyncIdempotencyKey(productId)
+  const row = await enqueueIntegrationOutbox({ connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: baseKey, ...input })
+  if (isOutboxEnqueueShadowed(row)) return row
+  const key = await resolveStockOutboxKey(productId, now)
+  if (key === baseKey) return row
+  return await enqueueIntegrationOutbox({ connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: key, ...input })
 }
 
 function samePayload(left: unknown, right: unknown): boolean {
@@ -155,7 +281,8 @@ async function applyStockOutboxPayload(options: ApplyStockOutboxPayloadOptions):
         ...(redate ? { createdAt: new Date() } : {}),
         connector: WC_STOCK_SYNC_CONNECTOR,
         operation: WC_STOCK_SYNC_OPERATION,
-        idempotencyKey: wcStockSyncIdempotencyKey(options.productId),
+        // the row keeps the key it was found under: a generation row stays on its generation key
+        idempotencyKey: current.idempotencyKey,
         payloadJson: payload,
         status: options.status,
         ...(options.attempts !== undefined ? { attempts: options.attempts } : {}),
@@ -220,6 +347,8 @@ export async function completeClaimedJob(job: IntegrationOutboxRow): Promise<'su
     throw new Error(`WooCommerce stock outbox job ${job.id} could not be completed by ${WC_STOCK_SYNC_WORKER_ID}`)
   }
 
+  if (await closeIfSuperseded(job)) return 'succeeded'
+
   const requeued = await db.integrationOutbox.updateMany({
     where: {
       id: job.id,
@@ -252,10 +381,7 @@ async function migrateLegacyWcStockSyncJobs(productIds?: string[], limit = 100):
   })
 
   for (const job of jobs) {
-    const row = await enqueueIntegrationOutbox({
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      idempotencyKey: wcStockSyncIdempotencyKey(job.productId),
+    const row = await enqueueStockOutboxRow(job.productId, new Date(), {
       payloadJson: buildWcStockSyncOutboxPayload(
         job.productId,
         job.reason,
@@ -316,10 +442,7 @@ export async function enqueueWcStockSyncJobs(
 
   const queuedScope: string[] = []
   for (const productId of scope) {
-    const row = await enqueueIntegrationOutbox({
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      idempotencyKey: wcStockSyncIdempotencyKey(productId),
+    const row = await enqueueStockOutboxRow(productId, now, {
       payloadJson: buildWcStockSyncOutboxPayload(productId, reason, options),
       nextAttemptAt: now,
       producer: { subjectType: 'Product', subjectId: productId, summary: { reason, force: options?.force === true } },
@@ -397,6 +520,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       connector: WC_STOCK_SYNC_CONNECTOR,
       operation: WC_STOCK_SYNC_OPERATION,
       idempotencyKeys: productIds?.map(wcStockSyncIdempotencyKey),
+      idempotencyKeyPrefixes: productIds?.map(wcStockSyncGenerationPrefix),
       limit: WC_DRAIN_SCAN_WINDOW,
       claimLimit: 1,
       excludeIds: attempted,
@@ -441,6 +565,9 @@ export async function processQueuedWcStockSyncJobs(options?: {
 
     // The writes this claim dispatches are counted (lib/security/write-ledger.ts): a hold that follows a write that already left is not the job's only outcome.
     const ledger = createWriteLedger()
+    // THE SLOW WORKER'S LATE PUSH. If this attempt outlived the lease, a newer enqueue may already have queued the latest quantity under a
+    // new generation (the row looked dead), and this send is an OLDER absolute value that can land after it. Once it is finished, queue
+    // one forced push so the newest quantity is sent last.
     try {
       const result = await runInWriteLedger(ledger, () => runWithWcAttemptFence(
         { signal: new AbortController().signal, stillOwned: async () => true, mayStillSend: async () => (await currentOutboxRowBeforeCutoff(job)) === null },
@@ -454,7 +581,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       // A push the producer-side hold refused AFTER this job was claimed (the confirmation went away between the drain's ask and the push) is handed
       // back unsent, with NO attempt spent: a hold is the installation's decision, not a failure of the work, and must never march the job to PERMANENT_FAILED.
       if (result.held === true) {
-        await markIntegrationOutboxRetryableFailure({
+        if (!(await closeIfSuperseded(job))) await markIntegrationOutboxRetryableFailure({
           id: job.id,
           workerId: WC_STOCK_SYNC_WORKER_ID,
           lockedAt: job.lockedAt,
@@ -471,7 +598,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       }
 
       if (shouldRetainJob(result, payload)) {
-        await markIntegrationOutboxRetryableFailure({
+        if (!(await closeIfSuperseded(job))) await markIntegrationOutboxRetryableFailure({
           id: job.id,
           workerId: WC_STOCK_SYNC_WORKER_ID,
           lockedAt: job.lockedAt,
@@ -520,7 +647,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       summary.synced += result.synced
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      await markIntegrationOutboxRetryableFailure({
+      if (!(await closeIfSuperseded(job).catch(() => false))) await markIntegrationOutboxRetryableFailure({
         id: job.id,
         workerId: WC_STOCK_SYNC_WORKER_ID,
         lockedAt: job.lockedAt,
@@ -531,6 +658,17 @@ export async function processQueuedWcStockSyncJobs(options?: {
       })
       summary.failed++
       summary.errors.push(message)
+    } finally {
+      // Whatever the outcome (success, failure, throw), and ONLY when a newer generation exists: that is the case in which a newer quantity
+      // may already be on its way and this older send could land after it. An overrun on the newest row has nothing to re-order against,
+      // and queueing from it would re-arm the row past its backoff and attempt cap.
+      try {
+        if (clock().getTime() - job.lockedAt.getTime() > WC_STOCK_SYNC_LEASE_MS && await hasNewerStockGeneration(job)) {
+          await enqueueWcStockSyncJobs([payload.productId], 'IMS_CHANGE', { force: true })
+        }
+      } catch (error) {
+        summary.errors.push(`Product ${payload.productId}: could not queue the forced stock push after a lease overrun: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 

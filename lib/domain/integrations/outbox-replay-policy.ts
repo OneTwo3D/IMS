@@ -138,7 +138,10 @@ export type OutboxReplaySafety =
    * work does not happen until a human acts, and for an operation whose enqueue path folds new work
    * into the existing row rather than creating another, that means the work keeps NOT happening —
    * every later change is absorbed by the parked row and waits behind it. `woocommerce/stock.push`
-   * is exactly that shape.
+   * WAS exactly that shape and no longer is: its enqueue stops folding into a PROCESSING row whose
+   * lock is past the drain lease and queues the change as a new generation row instead (the parked
+   * row is left as it is and a `stock_sync_parked_row` warning names it). The park itself is still
+   * a park: nothing reclaims or replays it.
    *
    * ROUND 2 PAID FOR THAT PARK WITH A CLAIM THAT WAS FALSE (Codex round 3, HIGH). It said the trade
    * was acceptable because "a parked row is visible in the outbox admin" and the daily reconcile

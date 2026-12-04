@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+/**
+ * A stock job left PROCESSING by a dead worker is unsafe to replay, so nothing reclaims it. A later stock change must not be folded into it
+ * (it would wait behind the park for ever): once its lock is older than the drain lease the change goes into a NEW PENDING row under the next
+ * generation key, and the parked row is left exactly as it was. A live (unexpired) PROCESSING row still absorbs the change. The DB and the
+ * outbox enqueue are an in-memory store; nothing touches the network.
+ */
+type Row = {
+  id: string; connector: string; operation: string; idempotencyKey: string; status: string; payloadJson: unknown
+  lockedAt: Date | null; lockedBy: string | null; createdAt: Date; updatedAt: Date; attempts: number; nextAttemptAt: Date | null; lastError: string | null
+}
+const LEASE_MS = 600_000
+let rows: Row[] = []
+let seq = 0
+const activity: Array<Record<string, unknown>> = []
+
+type Where = { lockedBy?: string; lockedAt?: Date | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<{ idempotencyKey: string | { startsWith: string } }> }
+
+function matches(row: Row, where: Where): boolean {
+  if (where.id !== undefined && row.id !== where.id) return false
+  if (where.connector !== undefined && row.connector !== where.connector) return false
+  if (where.operation !== undefined && row.operation !== where.operation) return false
+  if (where.status !== undefined) {
+    if (typeof where.status === 'string' ? row.status !== where.status : row.status === where.status.not) return false
+  }
+  if (where.lockedBy !== undefined && row.lockedBy !== where.lockedBy) return false
+  if (where.lockedAt !== undefined && row.lockedAt?.getTime() !== where.lockedAt?.getTime()) return false
+  if (where.createdAt !== undefined && row.createdAt.getTime() !== where.createdAt.getTime()) return false
+  if (where.updatedAt !== undefined && row.updatedAt.getTime() !== where.updatedAt.getTime()) return false
+  if (where.idempotencyKey && !row.idempotencyKey.startsWith(where.idempotencyKey.startsWith)) return false
+  if (where.OR) {
+    return where.OR.some((c) => (typeof c.idempotencyKey === 'string'
+      ? row.idempotencyKey === c.idempotencyKey
+      : row.idempotencyKey.startsWith(c.idempotencyKey.startsWith)))
+  }
+  return true
+}
+
+mock.module('@/lib/db', {
+  namedExports: {
+    db: {
+      integrationOutbox: {
+        findMany: async ({ where }: { where: Where }) => rows.filter((r) => matches(r, where)).map((r) => ({ ...r })),
+        findUnique: async ({ where }: { where: { id: string } }) => rows.find((r) => r.id === where.id) ?? null,
+        updateMany: async ({ where, data }: { where: Where; data: Partial<Row> }) => {
+          const hit = rows.filter((r) => matches(r, where))
+          for (const r of hit) Object.assign(r, data)
+          return { count: hit.length }
+        },
+      },
+      stockSyncJob: { findMany: async () => [] },
+      stockSyncState: { upsert: async () => ({}) },
+      productComponent: { findMany: async () => [] },
+    },
+  },
+})
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async (o: Record<string, unknown>) => { activity.push(o) } } })
+mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
+mock.module('@/lib/connectors/woocommerce/sync/stock-sync', { namedExports: { pushStockToWc: async () => ({ synced: 1, errors: [], message: 'ok' }) } })
+mock.module('@/lib/domain/integrations/outbox', {
+  namedExports: {
+    buildOutboxIdempotencyKey: (...p: string[]) => p.join(':'),
+    INTEGRATION_OUTBOX_STATUS: { PENDING: 'PENDING', PROCESSING: 'PROCESSING', SUCCEEDED: 'SUCCEEDED', PERMANENT_FAILED: 'PERMANENT_FAILED', RETRYABLE_FAILED: 'RETRYABLE_FAILED' },
+    enqueueIntegrationOutbox: async (input: { connector: string; operation: string; idempotencyKey: string; payloadJson: unknown; nextAttemptAt?: Date }) => {
+      const existing = rows.find((r) => r.idempotencyKey === input.idempotencyKey)
+      if (existing) return existing
+      const row: Row = {
+        id: `row-${++seq}`, connector: input.connector, operation: input.operation, idempotencyKey: input.idempotencyKey, status: 'PENDING',
+        payloadJson: input.payloadJson, lockedAt: null, lockedBy: null, createdAt: new Date(), updatedAt: new Date(), attempts: 0,
+        nextAttemptAt: input.nextAttemptAt ?? null, lastError: null,
+      }
+      rows.push(row)
+      return row
+    },
+    isOutboxEnqueueShadowed: () => false,
+    markIntegrationOutboxPermanentFailure: async () => undefined,
+    markIntegrationOutboxRetryableFailure: async () => undefined,
+    currentOutboxRowBeforeCutoff: async () => null,
+    outboxRowBeforeCutoff: () => null,
+    refuseClaimedJobBeforeCutoff: async () => null,
+    claimIntegrationOutboxWork: async () => [],
+  },
+})
+
+const PRODUCT = 'prod1'
+const BASE = 'woocommerce:stock.push:prod1'
+
+function seedProcessing(key: string, lockAgeMs: number, payload: Record<string, unknown> = { productId: PRODUCT, reason: 'MANUAL', force: false, webhookQty: null }): Row {
+  const row: Row = {
+    id: `row-${++seq}`, connector: 'woocommerce', operation: 'stock.push', idempotencyKey: key, status: 'PROCESSING', payloadJson: payload,
+    lockedAt: new Date(Date.now() - lockAgeMs), lockedBy: 'woocommerce-stock-sync', createdAt: new Date(Date.now() - lockAgeMs), updatedAt: new Date(),
+    attempts: 1, nextAttemptAt: null, lastError: null,
+  }
+  rows.push(row)
+  return row
+}
+
+test('a PROCESSING row past its lease is left parked and the change gets a new PENDING row under the next generation key', async () => {
+  rows = []; activity.length = 0
+  const parked = seedProcessing(BASE, LEASE_MS + 60_000)
+  const before = JSON.stringify(parked)
+  const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  const queued = await enqueueWcStockSyncJobs([PRODUCT], 'WC_WEBHOOK', { webhookQty: 7 })
+  assert.deepEqual(queued, [PRODUCT])
+  assert.equal(rows.length, 2)
+  assert.equal(JSON.stringify(rows[0]), before, 'the parked row is untouched: still PROCESSING, same lock, same payload')
+  const fresh = rows[1]
+  assert.equal(fresh.idempotencyKey, `${BASE}:g1`)
+  assert.equal(fresh.status, 'PENDING')
+  assert.deepEqual(fresh.payloadJson, { productId: PRODUCT, reason: 'WC_WEBHOOK', force: false, webhookQty: 7 })
+  assert.equal(activity.length, 1, 'the parked row is surfaced to an operator as a warning')
+  assert.equal(activity[0].level, 'WARNING')
+  assert.equal((activity[0].metadata as { parkedOutboxId: string }).parkedOutboxId, parked.id)
+})
+
+test('later changes fold into the new generation row, and a stuck generation row opens the next generation', async () => {
+  rows = []; activity.length = 0
+  seedProcessing(BASE, LEASE_MS + 60_000)
+  const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  await enqueueWcStockSyncJobs([PRODUCT], 'DAILY_RECONCILIATION')
+  assert.equal(rows.length, 2, 'the second change folds into the g1 row (PENDING), it does not open a third')
+  assert.equal((rows[1].payloadJson as { reason: string }).reason, 'DAILY_RECONCILIATION')
+  // that generation's worker dies too
+  Object.assign(rows[1], { status: 'PROCESSING', lockedAt: new Date(Date.now() - LEASE_MS - 1000), lockedBy: 'woocommerce-stock-sync' })
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.equal(rows.length, 3)
+  assert.equal(rows[2].idempotencyKey, `${BASE}:g2`)
+  assert.equal(rows[2].status, 'PENDING')
+  assert.equal(rows[0].status, 'PROCESSING')
+  assert.equal(rows[1].status, 'PROCESSING')
+})
+
+test('a live PROCESSING row (lock inside the lease) still absorbs the change, as before', async () => {
+  rows = []; activity.length = 0
+  const live = seedProcessing(BASE, 30_000)
+  const createdAt = live.createdAt.getTime()
+  const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await enqueueWcStockSyncJobs([PRODUCT], 'WC_WEBHOOK', { webhookQty: 3 })
+  assert.equal(rows.length, 1, 'no new row')
+  assert.equal(rows[0].status, 'PROCESSING')
+  assert.deepEqual(rows[0].payloadJson, { productId: PRODUCT, reason: 'WC_WEBHOOK', force: false, webhookQty: 3 })
+  assert.ok(rows[0].createdAt.getTime() > createdAt, 'the generation stamp still moves')
+  assert.equal(activity.length, 0)
+})
+
+test('no existing row: the first job uses the original key', async () => {
+  rows = []; activity.length = 0
+  const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].idempotencyKey, BASE)
+})
+
+function claimSnapshot(row: Row): Row {
+  return { ...row }
+}
+
+test('an older generation whose completion would requeue it is closed as superseded when a newer generation exists', async () => {
+  rows = []; activity.length = 0
+  const older = seedProcessing(BASE, 60_000)
+  const job = claimSnapshot(older)
+  // a live producer merged into the job after the claim (payload and generation stamp moved), which is what makes completion requeue it
+  older.payloadJson = { productId: PRODUCT, reason: 'IMS_CHANGE', force: false, webhookQty: 9 }
+  older.createdAt = new Date(older.createdAt.getTime() + 5)
+  older.updatedAt = new Date(older.updatedAt.getTime() + 5)
+  rows.push({ ...older, id: `row-${++seq}`, idempotencyKey: `${BASE}:g1`, status: 'PENDING', lockedAt: null, lockedBy: null })
+  const { completeClaimedJob } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  const outcome = await completeClaimedJob(job as never)
+  assert.equal(outcome, 'succeeded')
+  assert.equal(older.status, 'SUCCEEDED', 'closed, not put back in front of a worker')
+  assert.match(String(older.lastError), /Superseded/)
+  assert.equal(rows[1].status, 'PENDING', 'the newer generation is untouched')
+})
+
+test('control: with no newer generation the same completion requeues the row', async () => {
+  rows = []; activity.length = 0
+  const only = seedProcessing(BASE, 60_000)
+  const job = claimSnapshot(only)
+  only.payloadJson = { productId: PRODUCT, reason: 'IMS_CHANGE', force: false, webhookQty: 9 }
+  only.createdAt = new Date(only.createdAt.getTime() + 5)
+  only.updatedAt = new Date(only.updatedAt.getTime() + 5)
+  const { completeClaimedJob } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  assert.equal(await completeClaimedJob(job as never), 'requeued')
+  assert.equal(only.status, 'PENDING')
+})
