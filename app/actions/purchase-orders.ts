@@ -1,5 +1,6 @@
 'use server'
 
+import { warehouseLabel } from '@/lib/po-warehouse-labels'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { businessDateYmd } from '@/lib/business-date'
 import { supplierCreditNoteDocumentDay } from '@/lib/domain/accounting/document-date'
@@ -354,6 +355,7 @@ export type PoReturn = {
     productName: string
     qtyReturned: number
     warehouseId: string | null
+    warehouseName: string | null
   }[]
 }
 
@@ -1143,6 +1145,15 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     const approver = await db.user.findUnique({ where: { id: po.approvedById }, select: { name: true, email: true } })
     row.approvedByName = approver ? (approver.name || approver.email) : 'a former user'
   }
+  const historyWarehouseIds = [...new Set(
+    [...po.receipts.flatMap((r) => r.lines), ...po.returns.flatMap((r) => r.lines)]
+      .map((l) => l.warehouseId)
+      .filter((w): w is string => Boolean(w)),
+  )]
+  const historyWarehouses = historyWarehouseIds.length
+    ? await db.warehouse.findMany({ where: { id: { in: historyWarehouseIds } }, select: { id: true, name: true } })
+    : []
+  const warehouseNamesById = new Map(historyWarehouses.map((w) => [w.id, w.name]))
   const detail: PoDetail = {
     ...row,
     lines: mappedLines,
@@ -1159,7 +1170,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
         productName: rl.poLine.product.name,
         qtyReceived: Number(rl.qtyReceived),
         warehouseId: rl.warehouseId,
-        warehouseName: null,
+        warehouseName: warehouseLabel(rl.warehouseId, warehouseNamesById),
       })),
     })),
     returns: po.returns.map((r) => ({
@@ -1176,6 +1187,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
         productName: rl.poLine.product.name,
         qtyReturned: Number(rl.qtyReturned),
         warehouseId: rl.warehouseId,
+        warehouseName: warehouseLabel(rl.warehouseId, warehouseNamesById),
       })),
     })),
     invoices: po.invoices.map((inv) => ({
