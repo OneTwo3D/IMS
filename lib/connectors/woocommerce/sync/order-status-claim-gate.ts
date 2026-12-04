@@ -1,7 +1,7 @@
 /**
  * ONE WRITER OF A WOOCOMMERCE ORDER'S STATUS AT A TIME (o3d-6ldlj, Codex round 2).
  *
- * `order.cancel`, `order.hold` and `order.complete` jobs have separate claims, so nothing stopped a hold PUT that
+ * `order.cancel`, `order.hold`, `order.release-hold` and `order.complete` jobs have separate claims, so nothing stopped a hold PUT that
  * was in flight from landing AFTER the cancel PUT of the same order (both rows SUCCEEDED, WooCommerce on-hold,
  * IMS cancelled). This gate sequences them PER ORDER: a job may be claimed only while no OTHER status job for the
  * same order is PROCESSING inside its lease. Used as `claimGate` of `claimIntegrationOutboxWork`, which takes a
@@ -14,7 +14,7 @@
 import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 import type { IntegrationOutboxClient, IntegrationOutboxRow } from '@/lib/domain/integrations/outbox'
 
-export const WC_ORDER_STATUS_WRITER_OPERATIONS = ['order.cancel', 'order.hold', 'order.complete'] as const
+export const WC_ORDER_STATUS_WRITER_OPERATIONS = ['order.cancel', 'order.hold', 'order.release-hold', 'order.complete'] as const
 
 export function wcOrderIdOf(row: Pick<IntegrationOutboxRow, 'payloadJson'>): string | null {
   const id = (row.payloadJson as { orderId?: unknown } | null)?.orderId

@@ -32,8 +32,9 @@ const IMS_FULFILMENT_IN_PROGRESS: ReadonlySet<string> = new Set(['ALLOCATED', 'P
  * The apply below runs through the full transition bypass, which skips the state machine. So the machine is
  * asked HERE, and a move it does not allow is refused: a SHIPPED / COMPLETED / DELIVERED order never goes
  * backwards because a stale retry, an unrelated plugin save or an admin edit carries `processing`.
- * IMS never pushes `processing` to WooCommerce, so an order allocation moved to ALLOCATED / PICKING / PACKING
- * still reads `processing` there: that status is not a request to undo the fulfilment progress.
+ * IMS pushes `processing` only to release a hold it put there itself (the order.release-hold job), never as fulfilment
+ * progress, so an order allocation moved to ALLOCATED / PICKING / PACKING still reads `processing` there: that status is
+ * not a request to undo the fulfilment progress.
  */
 export function wcStatusSyncRefusal(from: string, to: string): string | null {
   if (from === to) return null
@@ -42,7 +43,7 @@ export function wcStatusSyncRefusal(from: string, to: string): string | null {
     return `IMS does not allow ${from} -> ${to}`
   }
   if (IMS_FULFILMENT_IN_PROGRESS.has(from) && to === 'PROCESSING') {
-    return `${from} is further along than WooCommerce's processing; IMS never pushes processing`
+    return `${from} is further along than WooCommerce's processing, which IMS does not move backwards`
   }
   return null
 }
@@ -253,9 +254,17 @@ export type WcStatusPushOutcome =
   | { kind: 'write-failed'; error: string }
   | { kind: 'error'; error: string }
 
-export async function pushImsStatusToWc(orderId: string, newStatus: SalesOrderStatus): Promise<WcStatusPushOutcome> {
+/**
+ * What a status push is asked for. An IMS status that has a WooCommerce equivalent (IMS_TO_WC), or the dedicated
+ * `RELEASED_FROM_HOLD`: the ONLY way `processing` is ever pushed (the durable order.release-hold job), so no generic
+ * caller handing over PROCESSING can write it.
+ */
+export type WcStatusPushRequest = SalesOrderStatus | 'RELEASED_FROM_HOLD'
+export const WC_RELEASE_HOLD_REQUEST = 'RELEASED_FROM_HOLD' as const
+
+export async function pushImsStatusToWc(orderId: string, newStatus: WcStatusPushRequest): Promise<WcStatusPushOutcome> {
   try {
-    const externalStatus = IMS_TO_WC[newStatus]
+    const externalStatus = newStatus === WC_RELEASE_HOLD_REQUEST ? 'processing' : IMS_TO_WC[newStatus]
     if (!externalStatus) return { kind: 'not-applicable' } // no WC equivalent
 
     const order = await db.salesOrder.findUnique({
@@ -324,7 +333,7 @@ export async function pushImsStatusToWc(orderId: string, newStatus: SalesOrderSt
     // of how many this is; only the unreadable status is logged here, as the completion path does.
     const statusPushTarget: WcStatusPushTarget | null = externalStatus === 'cancelled'
       ? { wc: 'cancelled', ims: 'CANCELLED' }
-      : (externalStatus === 'on-hold' ? { wc: 'on-hold', ims: 'ON_HOLD' } : null)
+      : (externalStatus === 'on-hold' ? { wc: 'on-hold', ims: 'ON_HOLD' } : (externalStatus === 'processing' ? { wc: 'processing', ims: 'PROCESSING' } : null))
     if (statusPushTarget) {
       if (currentWc.error) {
         await logActivity({
@@ -338,6 +347,22 @@ export async function pushImsStatusToWc(orderId: string, newStatus: SalesOrderSt
       const { eligibility, slug, cause } = await readWcStatusPushEligibility(wcStatus, statusPushTarget)
       switch (eligibility) {
         case 'eligible':
+          // A release moves an on-hold store order to processing, which means PAID to WooCommerce (customer email, and
+          // in P1 possibly the warehouse). So it only goes over a hold IMS ITSELF put there: WooCommerce also holds an
+          // unpaid order on its own (bank transfer, cheque), and IMS must never turn that into processing. The proof is
+          // the sync-log row written when IMS's on-hold push landed.
+          if (statusPushTarget.wc === 'processing') {
+            const proof = await db.shoppingSyncLog.findFirst({
+              where: { direction: 'TO_CONNECTOR', entityType: 'SalesOrder', entityId: orderId, externalId: wcLink.externalOrderId, payload: { path: ['status'], equals: 'on-hold' } },
+              select: { id: true },
+            })
+            if (!proof) {
+              return {
+                kind: 'ineligible', wcStatus: wcStatus ?? 'on-hold', class: 'needs-operator',
+                detail: 'it is on-hold but IMS has no record of putting it on hold (WooCommerce, or a payment method such as bank transfer, holds an unpaid order itself), and releasing it would tell WooCommerce the order is paid',
+              }
+            }
+          }
           break
         case 'already-at-target':
           return { kind: 'already-at-target' }

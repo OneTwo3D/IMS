@@ -57,7 +57,7 @@ test('PRECONDITION: the real tree is green, and the census reached every part of
   assert.ok(report.counts.transportSites > report.counts.transportWrites, 'the reads were seen too, and are not writes')
   assert.equal(report.counts.outboxEnqueueSites, 6)
   assert.equal(report.counts.mapOperationsGoverned, report.counts.mapOperations)
-  assert.equal(report.counts.registryEntries, 12)
+  assert.equal(report.counts.registryEntries, 13)
 })
 
 test('MUTATION WOO-1 (the consultation is moved AFTER its effect): red, naming the function', () => {
@@ -197,7 +197,7 @@ test('WOO-5 reads the registry as SYNTAX: the real registry yields every entry w
   const real = scanOutboxRegistrySource(realText('lib/domain/integrations/outbox-registry.ts'))
   const flat = Object.entries(real).flatMap(([connector, operations]) => Object.entries(operations).map(([operation, entry]) => `${connector}/${operation}=${entry.destination}`))
   console.log(`# registry by syntax: ${flat.join(' ')}`)
-  assert.equal(flat.length, 12)
+  assert.equal(flat.length, 13)
   assert.ok(flat.includes('woocommerce/stock.push=woocommerce'))
   assert.ok(flat.includes('xero/accounting.post=xero'))
   assert.ok(flat.includes('mintsoft/inbound.booked-in=internal'))

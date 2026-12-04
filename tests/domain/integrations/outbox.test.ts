@@ -978,6 +978,9 @@ test('every registered outbox operation declares a known replay-safety answer an
       // The My Account invoice flag: one guarded meta PUT (an absolute constant) behind a fresh IMS read and the publication marker,
       // with the marker row and the activity log outside that guard: an effect sequence, hence unsafe-to-replay; a dead claim is parked.
       'woocommerce/order.invoice-document',
+      // Releasing a hold: assessed as order.hold, for the opposite flip: a status PUT to processing behind a fresh IMS re-read, a fresh GET and
+      // the classifier on every attempt, with the sync-log row and the activity log outside that guard. An effect sequence, hence unsafe-to-replay.
+      'woocommerce/order.release-hold',
       'woocommerce/stock.push',
       // The TrackShip re-fire: a signed POST to the companion plugin that fires TrackShip for a tracking number it holds no shipment for, behind a
       // fresh read of the switch and the re-fire state, with the state row and the activity log outside that guard: an effect sequence, hence
@@ -1006,6 +1009,8 @@ test('the seven verdicts are the round-3 corrected ones', () => {
     // effect sequence over a guarded status PUT, so no safe verdict.
     'woocommerce/order.cancel': 'unsafe-to-replay',
     'woocommerce/order.hold': 'unsafe-to-replay',
+    // A hold release is the same effect sequence over a guarded status PUT, so no safe verdict.
+    'woocommerce/order.release-hold': 'unsafe-to-replay',
     // The My Account invoice flag: an effect sequence over one guarded meta PUT, so no safe verdict.
     'woocommerce/order.invoice-document': 'unsafe-to-replay',
     // The TrackShip re-fire: an effect sequence over one signed POST to the companion plugin, so no safe verdict.
@@ -1041,9 +1046,9 @@ test('o3d-zvec.15 (arm 14): woocommerce/order.complete is an effect sequence, un
   assert.equal(entry.schema.safeParse({}).success, false)
 })
 
-test('o3d-6ldlj (registry): woocommerce/order.cancel and order.hold are two NAMED effect sequences, unsafe to replay, never stale-reclaimed, each with a described guarded effect and outside-the-guard effects', () => {
+test('o3d-6ldlj (registry): woocommerce/order.cancel, order.hold and order.release-hold are three NAMED effect sequences, unsafe to replay, never stale-reclaimed, each with a described guarded effect and outside-the-guard effects', () => {
   let evaluated = 0
-  for (const [operation, name, wcStatus] of [['order.cancel', 'orderCancel', 'cancelled'], ['order.hold', 'orderHold', 'on-hold']] as const) {
+  for (const [operation, name, wcStatus] of [['order.cancel', 'orderCancel', 'cancelled'], ['order.hold', 'orderHold', 'on-hold'], ['order.release-hold', 'orderReleaseHold', 'processing']] as const) {
     const entry = INTEGRATION_OUTBOX_REGISTRY.woocommerce[operation]
     assert.ok(entry, `${operation}: precondition: the operation is registered`)
     assert.equal(entry.effects.keyedBy, 'effect-sequence', operation)
@@ -1061,7 +1066,7 @@ test('o3d-6ldlj (registry): woocommerce/order.cancel and order.hold are two NAME
     assert.equal(entry.schema.safeParse({}).success, false, operation)
     evaluated++
   }
-  assert.equal(evaluated, 2)
+  assert.equal(evaluated, 3)
   // Not one parameterised `order.status`: a single operation would have to be keyed by a sub-operation and would
   // average a cancel and a hold into one verdict.
   assert.equal(Object.keys(INTEGRATION_OUTBOX_REGISTRY.woocommerce).some((k) => k === 'order.status'), false)

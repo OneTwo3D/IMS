@@ -103,6 +103,7 @@ export const PRIMITIVES: Readonly<Record<string, Primitive>> = {
   scheduleWcOrderCompletion: { family: 'outbox' },
   scheduleWcOrderCancel: { family: 'outbox' },
   scheduleWcOrderHold: { family: 'outbox' },
+  scheduleWcOrderReleaseHold: { family: 'outbox' },
   scheduleWcInvoiceDocument: { family: 'outbox' },
   // ---- The lib/shopping.ts facade --------------------------------------------------------------------------------
   enqueueStockSync: { family: 'woocommerce-facade' },

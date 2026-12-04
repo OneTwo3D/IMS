@@ -2570,7 +2570,7 @@ export async function updateSalesOrderStatus(
  * created.
  *
  * Gated like every other order status change (`sales.process`). The status moves to COMPLETED in IMS only: IMS pushes only
- * SHIPPED / CANCELLED / ON_HOLD to the storefront, and a WooCommerce `completed` is what emails the customer, so nothing is
+ * SHIPPED / CANCELLED / ON_HOLD (and the release of a hold, as `processing`) to the storefront, and a WooCommerce `completed` is what emails the customer, so nothing is
  * pushed here and the storefront order keeps the status it has (a later storefront `processing` is ignored for a COMPLETED order
  * by the status sync's own state-machine check).
  */
@@ -2747,7 +2747,7 @@ export async function applySalesOrderStatusTransition(
 
 
     // o3d-zvec.15 / o3d-6ldlj: whether this transition owns the storefront status push (false for a WooCommerce-driven
-    // transition, which would only echo). Decided before the transactions so the SHIPPED / CANCELLED / ON_HOLD
+    // transition, which would only echo). Decided before the transactions so the SHIPPED / CANCELLED / ON_HOLD / hold-release
     // branches can enqueue their durable job inside them. A caller that does not own it NEVER creates a row.
     const ownsStorefrontStatus = options?.pushStatusToWooCommerce ?? true
     let storefrontStatusPush: ShoppingStatusPushRef = null
@@ -2913,6 +2913,17 @@ export async function applySalesOrderStatusTransition(
               // updateSalesOrderStatusUnderLock took; the push itself happens after the commit.
               storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
                 orderId: id, target: 'ON_HOLD', enabled: ownsStorefrontStatus,
+              })
+            }
+            // Releasing a hold: the IMS order leaves ON_HOLD for a despatch-pending status. A hold that already landed in
+            // WooCommerce would otherwise stay on-hold in the store. The job is limited to moving an `on-hold` store order to
+            // `processing` (never over a completed, refunded or cancelled one), and is dropped if the order is held again.
+            if (
+              beforeStatus === 'ON_HOLD'
+              && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING')
+            ) {
+              storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
+                orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
               })
             }
             if (targetStatus === 'PICKING') {

@@ -317,7 +317,7 @@ test('STOCK, the daily reconcile: a push the hold shadowed does NOT stamp last_w
 
 test('ORDER JOBS: shipping, cancelling or holding an order commits with a shadow and NO job when ON; OFF creates the job', async () => {
   const { scheduleWcOrderCompletion } = await import('@/lib/connectors/woocommerce/sync/order-completion-jobs')
-  const { scheduleWcOrderCancel, scheduleWcOrderHold } = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')
+  const { scheduleWcOrderCancel, scheduleWcOrderHold, scheduleWcOrderReleaseHold } = await import('@/lib/connectors/woocommerce/sync/order-status-jobs')
   const tx = fakeDb as never
   const link = { id: 'link-1' }
   const txWithLink = new Proxy(fakeDb, { get: (target, prop) => (prop === 'shoppingOrderLink' ? { findFirst: async () => link } : (target as never)[prop as never]) }) as never
@@ -329,16 +329,19 @@ test('ORDER JOBS: shipping, cancelling or holding an order commits with a shadow
     assert.ok(calls.includes('integrationOutbox.create'))
     const cancel = await scheduleWcOrderCancel(txWithLink, { orderId: 'o-1', flippedAt: new Date('2026-06-01T00:00:00Z') })
     assert.equal(cancel?.operation, 'order.cancel')
+    const release = await scheduleWcOrderReleaseHold(txWithLink, { orderId: 'o-1', flippedAt: new Date('2026-06-01T00:00:00Z') })
+    assert.equal(release?.operation, 'order.release-hold', 'CONTROL: OFF returns the release job')
   })
   reset()
   await withEnv(SEAM_ON, async () => {
     const shipped = await scheduleWcOrderCompletion(txWithLink, { orderId: 'o-1', shippedAt: new Date('2026-06-01T00:00:00Z') })
     const cancelled = await scheduleWcOrderCancel(txWithLink, { orderId: 'o-1', flippedAt: new Date('2026-06-01T00:00:00Z') })
     const held = await scheduleWcOrderHold(txWithLink, { orderId: 'o-1', flippedAt: new Date('2026-06-01T00:00:00Z') })
-    console.log(`# order jobs ON: ${JSON.stringify([shipped, cancelled, held])} shadows=${JSON.stringify(shadows.map((s) => [s.operation, s.subjectId]))}`)
-    assert.deepEqual([shipped, cancelled, held], [null, null, null], 'no durable job exists, which is what null means to every caller')
+    const released = await scheduleWcOrderReleaseHold(txWithLink, { orderId: 'o-1', flippedAt: new Date('2026-06-01T00:00:00Z') })
+    console.log(`# order jobs ON: ${JSON.stringify([shipped, cancelled, held, released])} shadows=${JSON.stringify(shadows.map((s) => [s.operation, s.subjectId]))}`)
+    assert.deepEqual([shipped, cancelled, held, released], [null, null, null, null], 'no durable job exists, which is what null means to every caller')
     assert.ok(!calls.includes('integrationOutbox.create'))
-    assert.equal(shadows.length, 3)
+    assert.equal(shadows.length, 4, 'the hold release is shadowed too')
     assert.ok(shadows.every((s) => s.operation === 'order.status' && s.subjectType === 'SalesOrder' && s.subjectId === 'o-1'))
   })
 })

@@ -22,7 +22,7 @@ export type ShoppingStatusPushRef = Awaited<ReturnType<typeof scheduleShoppingOr
  */
 export async function scheduleManualStatusPush(
   tx: Parameters<typeof scheduleShoppingOrderStatusPush>[0],
-  input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD'; enabled: boolean; flippedAt?: Date },
+  input: { orderId: string; target: 'CANCELLED' | 'ON_HOLD' | 'RELEASED_FROM_HOLD'; enabled: boolean; flippedAt?: Date },
 ): Promise<ShoppingStatusPushRef> {
   if (!input.enabled) return null
   return scheduleShoppingOrderStatusPush(tx, {

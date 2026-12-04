@@ -279,7 +279,7 @@ export const WRITER_OWNERSHIP_MAP = [
   row('woocommerce', 'order.status', { P1: 'woo-mintsoft-plugin', P2: 'IMS' }, {
     step: 'mintsoft',
     obligationTime: 'required',
-    outboxOperations: ['woocommerce/order.complete', 'woocommerce/order.cancel', 'woocommerce/order.hold'],
+    outboxOperations: ['woocommerce/order.complete', 'woocommerce/order.cancel', 'woocommerce/order.hold', 'woocommerce/order.release-hold'],
     note: 'The plugin\'s /order/{id}/status route. The obligation time is the status change time.',
   }),
   row('woocommerce', 'order.tracking', { P1: 'woo-mintsoft-plugin', P2: 'IMS' }, {
