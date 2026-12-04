@@ -85,7 +85,7 @@ export async function establishXeroPinRaw(db: RawSqlClient, tenantId: string, op
     throw new Error(
       'ABORT: the Xero account mapping has no recorded owner (no xero_account_mapping_tenant_id, or it is held for confirmation), '
       + `so re-pinning to ${tenantId} could leave another organisation's account codes active. Nothing was written. `
-      + 'If this is a Demo reset and the mapping is the previous organisation\'s, run again with --clear-mapping, which clears it exactly as a known organisation change does. Do not confirm the owner: that would stamp the old organisation\'s values as owned.',
+      + 'After a Demo reset this is the previous organisation\'s mapping: the --clear-mapping flag clears it exactly as a known organisation change does. Confirming the owner instead would stamp the old organisation\'s values as owned.',
     )
   }
 
