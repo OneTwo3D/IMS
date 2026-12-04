@@ -1575,3 +1575,35 @@ test('hold release (arm R7): release then SHIP while the release is still queued
   await release.process({ idempotencyKeys: [key] })
   assert.equal(wc.gets + wc.puts, 0)
 })
+
+test('hold release proof (arm R8): the proof is the NEWEST landed status push, on a real database — present, stale after a hold -> release cycle, and not-SYNCED ignored', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const { imsHoldIsNewestStatusPush } = await import('@/lib/connectors/woocommerce/sync/order-status')
+  const orderId = await newOrder(deps, 'proof', 'ON_HOLD')
+  const link = await deps.db.shoppingOrderLink.findFirstOrThrow({ where: { orderId }, select: { externalOrderId: true } })
+  const input = { orderId, externalOrderId: link.externalOrderId }
+  let at = 1_760_000_000_000
+  const push = (status: string, extra: { status?: 'SYNCED' | 'FAILED'; entityId?: string; externalId?: string } = {}) =>
+    deps.db.shoppingSyncLog.create({
+      data: {
+        direction: 'TO_CONNECTOR', status: extra.status ?? 'SYNCED', entityType: 'SalesOrder',
+        entityId: extra.entityId ?? orderId, externalId: extra.externalId ?? link.externalOrderId,
+        payload: { status }, createdAt: new Date((at += 1000)),
+      },
+    })
+  t.after(() => deps.db.shoppingSyncLog.deleteMany({ where: { entityId: orderId } }))
+
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), false, 'no row: no proof')
+  await push('on-hold')
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), true, 'a landed on-hold push is the proof')
+  await push('on-hold', { entityId: 'some-other-order' })
+  await push('processing', { status: 'FAILED' })
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), true, 'a processing push that did not land, and another order, do not displace it')
+  await push('processing') // the release landed
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), false, 'stale proof: the hold was released, a later native hold is not IMS\'s')
+  await push('on-hold')
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), true, 'a fresh IMS hold proves again')
+  await deps.db.shoppingSyncLog.updateMany({ where: { entityId: orderId, externalId: link.externalOrderId }, data: { status: 'FAILED' } })
+  assert.equal(await imsHoldIsNewestStatusPush(deps.db, input), false, 'rows that are not SYNCED are ignored')
+})

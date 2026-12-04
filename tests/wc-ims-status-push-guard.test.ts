@@ -49,7 +49,7 @@ mock.module('@/lib/db', {
       shoppingStatusMapping: { findMany: async () => state.mappings },
       setting: { findMany: async () => [] },
       shoppingSyncLog: {
-        findFirst: async (args: Row) => { state.proofQueries.push(args); return state.holdProven ? { id: 'log-1' } : null },
+        findMany: async (args: Row) => { state.proofQueries.push(args); return state.holdProven ? [{ payload: { status: 'on-hold' } }] : [] },
         create: async ({ data }: { data: Row }) => { state.syncLogs.push(data); return data },
       },
     },
@@ -167,10 +167,12 @@ test('hold release (proof): an on-hold store order IMS never put on hold (WooCom
     assert.match(String(outcome.detail), /no record of putting it on hold.*unpaid.*paid/)
   }
   assert.deepEqual(state.puts, [], 'no PUT: it could mark an unpaid order as paid')
-  // The proof is IMS's own successful push of on-hold for THIS order and THIS store order.
+  // The proof is the NEWEST landed status push IMS made for THIS order and THIS store order, and it must be on-hold.
   assert.deepEqual(state.proofQueries[0], {
-    where: { direction: 'TO_CONNECTOR', entityType: 'SalesOrder', entityId: 'so-1', externalId: '1001', payload: { path: ['status'], equals: 'on-hold' } },
-    select: { id: true },
+    where: { connector: 'woocommerce', direction: 'TO_CONNECTOR', status: 'SYNCED', entityType: 'SalesOrder', entityId: 'so-1', externalId: '1001' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { payload: true },
+    take: 25,
   })
 
   state.holdProven = true
