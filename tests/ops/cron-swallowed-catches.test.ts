@@ -119,6 +119,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/domain/incumbent-evidence/record.ts::recordWcIncumbentEvidence": { count: 1, reason: "never throws into the import; the unrecorded evidence is reported as `unrecorded: true`" },
   "lib/domain/incumbent-evidence/record.ts::startWcIncumbentEvidence": { count: 1, reason: "never throws into the import" },
   "lib/domain/inventory/invariants.ts::collectDisproportionateCommittedKitFindings": { count: 1, reason: "reported as an invariant finding, not judged against the current graph" },
+  "lib/domain/inventory/invariants.ts::collectUnreadableFulfillmentPinFindings": { count: 1, reason: "the unparseable pin IS the result: it is reported as a sales_line_fulfillment_pin_unreadable finding, never judged against the current graph" },
   "lib/domain/wms/dispatch-sweep.ts::settleOrderLevelVerify": { count: 1, reason: "carried: an unverifiable storefront order becomes `verified: false`, which holds the link" },
   "lib/domain/wms/dispatch-sweep.ts::reconcileSplitOrder": { count: 1, reason: "carried: an unverifiable pre-cutover part becomes `verified: false`, which leaves the order pending" },
   "lib/domain/wms/dispatch-sweep.ts::processOne": { count: 3, reason: "a withdrawal park, the operator row for a WMS-terminal order, or the refused-action record that did not commit leaves the link a candidate again and HOLDS the read watermark (passClean = false; read-sync liveness watches it)" },
