@@ -30,6 +30,7 @@ import {
   xeroTenantBindingRaceMessage, XERO_PIN_RELEASE_WITNESS_SETTING_KEY, XERO_TENANT_PIN_SETTING_KEY,
   type XeroConnectionSummary, type XeroReleaseWitness, type XeroStoredBinding, type XeroTenantAllowList,
 } from './tenant-guard'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const XERO_AUTHORIZE_URL = 'https://login.xero.com/identity/connect/authorize'
 const XERO_CONNECTOR = 'xero'
@@ -926,7 +927,7 @@ export async function exchangeCodeForTokens(
 
     if (!tokenRes.ok) {
       const err = await tokenRes.text()
-      return { success: false, error: `Token exchange failed: ${err}` }
+      return { success: false, error: `Token exchange failed: ${describeUpstreamBody(err)}` }
     }
 
     const tokenData: TokenResponse = await tokenRes.json()
@@ -938,7 +939,7 @@ export async function exchangeCodeForTokens(
 
     if (!connRes.ok) {
       const connErr = await connRes.text().catch(() => '')
-      return { success: false, error: `Failed to fetch Xero connections (HTTP ${connRes.status}): ${connErr}` }
+      return { success: false, error: `Failed to fetch Xero connections (HTTP ${connRes.status}): ${describeUpstreamBody(connErr)}` }
     }
 
     // A revoked authorisation answers 200 with an EMPTY ARRAY rather than an error, so "no organisations"
@@ -1083,7 +1084,7 @@ export async function refreshToken(): Promise<XeroAccessGrant | null> {
 
       if (!res.ok) {
         const errorBody = await res.text().catch(() => '')
-        await logRefreshFailure(`Xero token refresh failed (HTTP ${res.status}): ${errorBody || 'Unknown error'}`)
+        await logRefreshFailure(`Xero token refresh failed (HTTP ${res.status}): ${describeUpstreamBody(errorBody) || 'Unknown error'}`)
         return null
       }
 

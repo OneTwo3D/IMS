@@ -9,6 +9,7 @@ import {
   type ShoppingWebhookEventRow,
 } from '@/lib/connectors/shopping-webhook-inbox'
 import type { ShoppingWebhookResource } from '@/lib/shopping'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 export type ProcessShoppingWebhookEventResult =
   | { status: 'processed'; eventId: string }
@@ -96,7 +97,7 @@ async function assertSuccessfulResponse(response: Response, connectorLabel: stri
     errorBody = await response.text().catch(() => '')
   }
   throw new ShoppingWebhookProcessingError(
-    `${connectorLabel} webhook processing returned HTTP ${response.status}: ${JSON.stringify(errorBody)}`,
+    `${connectorLabel} webhook processing returned HTTP ${response.status}: ${describeUpstreamBody(errorBody) || '(empty body)'}`,
     isRetryableHttpStatus(response.status),
   )
 }

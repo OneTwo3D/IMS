@@ -6,6 +6,7 @@ import { WC_CREDENTIAL_SETTING_KEYS, resolveWcCredentials } from './credentials'
 import { validateWooCommerceBaseUrl } from './url-safety'
 import { currentWcAttemptSignal } from './attempt-fence'
 import { wooEgressHold } from './producer-egress'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const GENERIC_WC_NOT_CONFIGURED_ERROR = 'WooCommerce integration is not configured.'
 
@@ -20,9 +21,9 @@ async function readErrorDetails(res: Response): Promise<string> {
   try {
     if (contentType.includes('application/json')) {
       const body = await res.json() as { code?: string; message?: string }
-      return [body.code, body.message].filter(Boolean).join(': ') || JSON.stringify(body)
+      return describeUpstreamBody([body.code, body.message].filter(Boolean).join(': ') || body, { max: 500 })
     }
-    return (await res.text()).slice(0, 500)
+    return describeUpstreamBody(await res.text(), { max: 500 })
   } catch {
     return res.statusText
   }

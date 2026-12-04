@@ -42,6 +42,10 @@ Name the release branch `release/x.y.z`. Immediately before merging, merge `orig
 
 A PR records its changelog entry as a new file in `changelog.d/`, not as an edit to `CHANGELOG.md`. Open PRs then never conflict on the changelog. The release cut collects the fragments (see `changelog.d/README.md`).
 
+## Quoting upstream response bodies in errors
+
+An error message can reach the error tracker (GlitchTip) as free text, and an upstream reply may hold customer or product text or a credential in a form the scrubber does not list. Never interpolate a response body into a thrown error, a stored `lastError` or a returned `error` string directly: use `describeUpstreamBody(body, { max })` from `lib/observability/upstream-body.ts`, which collapses whitespace, runs the shared scrubber and caps the length (200 characters by default). Keep the HTTP status in the message beside the excerpt. As a backstop, `scrubEvent` caps the event message and every exception value at 1000 characters.
+
 ## Documentation Updates
 
 Documentation updates are **mandatory** in the same PR as the code change they describe, and CI enforces it. Code is the source of truth: where a doc and the code disagree, fix the doc. If the code looks wrong, do not document the wrong behaviour as intended; file a bead for the code instead.
