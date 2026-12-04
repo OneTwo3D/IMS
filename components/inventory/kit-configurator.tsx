@@ -12,6 +12,7 @@ import {
   type ProductComponentDuplicateMatch,
   type ProductComponentRow,
 } from '@/app/actions/products'
+import { BOM_UNSAVED_MESSAGE, bomLinesDirty } from '@/lib/inventory/product-page-mode'
 
 type SimpleProduct = { id: string; sku: string; name: string }
 
@@ -36,6 +37,9 @@ export function KitConfigurator({ productId, productType, initialComponents, all
       : []
   )
   const [nextKey, setNextKey] = useState(initialComponents.length)
+  const [savedLines, setSavedLines] = useState(
+    initialComponents.map((c) => ({ componentId: c.componentId, qty: c.qty })),
+  )
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [duplicateWarnings, setDuplicateWarnings] = useState<ProductComponentDuplicateMatch[]>([])
@@ -91,6 +95,19 @@ export function KitConfigurator({ productId, productType, initialComponents, all
     }
   }, [productId, validLines])
 
+  const dirty = bomLinesDirty(savedLines, lines)
+
+  // Browser-level guard for reload / tab close / external navigation while BOM edits are unsaved.
+  useEffect(() => {
+    if (!dirty) return
+    function onBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault()
+      e.returnValue = BOM_UNSAVED_MESSAGE
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
+
   async function handleSave() {
     setSaving(true)
     setMessage('')
@@ -101,6 +118,7 @@ export function KitConfigurator({ productId, productType, initialComponents, all
       )
       setSaving(false)
       if (result.success) {
+        setSavedLines(validLines.map((line) => ({ componentId: line.componentId, qty: line.qty })))
         setDuplicateWarnings(result.warnings ?? [])
         const inProgress = result.inProgressProductionOrders ?? []
         if (inProgress.length > 0) {
@@ -127,8 +145,20 @@ export function KitConfigurator({ productId, productType, initialComponents, all
   const selectedIds = new Set(lines.map((l) => l.componentId).filter(Boolean))
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3" data-bom-dirty={dirty ? 'true' : 'false'}>
       <p className="text-xs text-muted-foreground">{hint}</p>
+      <p className="text-xs text-muted-foreground">
+        Saved separately: the <span className="font-medium">Save Product</span> button in the page header does not save these components. Use <span className="font-medium">Save {label}</span> below.
+      </p>
+      {dirty && (
+        <Alert className="border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
+          <AlertTriangle className="h-4 w-4 text-amber-700 dark:text-amber-300" />
+          <AlertTitle>Unsaved {label} changes</AlertTitle>
+          <AlertDescription className="text-amber-900 dark:text-amber-200">
+            You have unsaved Bill of Materials changes. They are lost if you leave this page or cancel editing; click Save {label} to keep them.
+          </AlertDescription>
+        </Alert>
+      )}
 
       {duplicateWarnings.length > 0 && (
         <Alert className="border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
