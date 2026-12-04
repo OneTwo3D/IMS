@@ -19,6 +19,13 @@ export type WmsAsnRow = {
   totalReceivedQty: string
 }
 
+export type WmsForeignAsnMarkRow = {
+  id: string
+  externalAsnId: string
+  reason: string
+  createdAt: string
+}
+
 // The label-free shape a WMS connector's state action produces. The facade
 // (app/actions/wms-asn.ts) decorates it with the active connector's display
 // label before handing it to core flows, so connectors never hardcode it.
@@ -30,6 +37,8 @@ type WmsAsnStateCore = {
   destinationWarehouseCode: string | null
   bindingExternalWarehouseId: string | null
   existingAsns: WmsAsnRow[]
+  /** Remote ASNs an operator marked as warehouse-made for this order (they no longer block creating an ASN). Absent = none. */
+  foreignAsnMarks?: WmsForeignAsnMarkRow[]
 }
 
 export type WmsPurchaseOrderAsnStateCore = WmsAsnStateCore
@@ -92,4 +101,6 @@ export type WmsCreateAsnResult = {
   error?: string
   message?: string
   externalAsnId?: string
+  /** Remote ASN ids the refusal names that an operator may mark as warehouse-made (not created by IMS), when that would lift it. */
+  markableAsnIds?: string[]
 }

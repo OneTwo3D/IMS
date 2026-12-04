@@ -43,6 +43,7 @@ import type {
 } from '@/lib/connectors/wms/asn-types'
 import { createWmsPurchaseOrderAsn } from '@/app/actions/wms-asn'
 import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
+import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { getTrackingUrl } from '@/lib/tracking'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
@@ -622,10 +623,14 @@ function ReturnDialog({
 function WmsAsnDialog({
   po,
   connectorLabel,
+  foreignAsnMarks,
+  canManage,
   onClose,
 }: {
   po: PoDetail
   connectorLabel: string
+  foreignAsnMarks: WmsPurchaseOrderAsnState['foreignAsnMarks']
+  canManage: boolean
   onClose: () => void
 }) {
   const router = useRouter()
@@ -637,6 +642,7 @@ function WmsAsnDialog({
   const [carrier, setCarrier] = useState('')
   const [autoCallback, setAutoCallback] = useState(true)
   const [error, setError] = useState('')
+  const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
   const outstandingLines = po.lines.filter((line) => line.qtyToReceive > 0)
 
@@ -665,6 +671,7 @@ function WmsAsnDialog({
         return
       }
 
+      setMarkableAsnIds(result.markableAsnIds ?? [])
       setError(result.error ?? `Failed to create ${connectorLabel} ASN`)
     })
   }
@@ -771,6 +778,14 @@ function WmsAsnDialog({
           </label>
 
           {error && <p className="text-sm text-destructive">{error}</p>}
+          <ForeignAsnMarksPanel
+            sourceType="PURCHASE_ORDER"
+            sourceId={po.id}
+            markableAsnIds={markableAsnIds}
+            marks={foreignAsnMarks ?? []}
+            canManage={canManage}
+            connectorLabel={connectorLabel}
+          />
         </div>
 
         <DialogFooter>
@@ -2652,6 +2667,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
             <p className="text-sm text-muted-foreground">{wmsAsnState.blockedReason}</p>
           )}
 
+          <ForeignAsnMarksPanel
+            sourceType="PURCHASE_ORDER"
+            sourceId={po.id}
+            marks={wmsAsnState.foreignAsnMarks ?? []}
+            canManage={wmsAsnState.canManage}
+            connectorLabel={wmsAsnState.connectorLabel}
+          />
+
           {wmsAsnState.existingAsns.length > 0 ? (
             <Table className="min-w-[640px]">
               <TableHeader>
@@ -3038,7 +3061,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
 
       {/* WMS ASN dialog */}
       {showWmsAsn && (
-        <WmsAsnDialog po={po} connectorLabel={wmsAsnState.connectorLabel} onClose={() => setShowWmsAsn(false)} />
+        <WmsAsnDialog po={po} connectorLabel={wmsAsnState.connectorLabel} foreignAsnMarks={wmsAsnState.foreignAsnMarks} canManage={wmsAsnState.canManage} onClose={() => setShowWmsAsn(false)} />
       )}
 
       {/* Return dialog */}

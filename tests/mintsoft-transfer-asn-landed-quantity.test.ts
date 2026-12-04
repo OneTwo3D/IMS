@@ -384,6 +384,7 @@ const db: Record<string, unknown> = {
     findMany: async () => [transferRow()],
   },
   wmsAsnMap: wmsAsnMapDelegate,
+  wmsAsnPushAttempt: { create: async () => ({ id: 'attempt-1' }), updateMany: async () => ({ count: 0 }), findFirst: async () => null },
   wmsAsnLineMap: wmsAsnLineMapDelegate,
   product: {
     findMany: async (args: { where: { id: { in: string[] } } }) => args.where.id.in.map((id) => ({

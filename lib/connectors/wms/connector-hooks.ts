@@ -46,6 +46,12 @@ export type WmsAsnActions = {
    * Optional: a connector whose ASN has a terminal state of its own does not need it.
    */
   closeAsnShort?(externalAsnId: unknown, reason: unknown): Promise<{ success: boolean; error?: string; message?: string }>
+  /**
+   * Record / remove an operator's ruling that a remote ASN naming this order was made by the warehouse and is not ours.
+   * Optional: only a connector whose duplicate recovery can refuse on such an ASN needs it.
+   */
+  markForeignAsn?(sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER', sourceId: unknown, externalAsnId: unknown, reason: unknown): Promise<{ success: boolean; error?: string; message?: string }>
+  unmarkForeignAsn?(sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER', sourceId: unknown, externalAsnId: unknown): Promise<{ success: boolean; error?: string; message?: string }>
 }
 
 /** What set a product/bundle sync running. Shared so the dispatcher and every connector agree. */

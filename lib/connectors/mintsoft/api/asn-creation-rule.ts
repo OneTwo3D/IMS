@@ -140,6 +140,12 @@ export type MintsoftAsnDifference =
   | { kind: 'same' }
   | { kind: 'reference'; remoteReference: string | null }
   | { kind: 'lineIdentityUnreadable' }
+  /**
+   * An OPERATOR has ruled that this remote ASN id was made by the warehouse by hand and is not the one IMS created for this source
+   * (`wms_foreign_asn_marks`; the action that records it refuses an id IMS has mapped as its own). Reported ahead of every content
+   * comparison, because the whole point is an ASN whose content cannot prove it.
+   */
+  | { kind: 'operatorMarkedForeign' }
   /** Readable, and it shares NO source line with the reservation: another consignment entirely. */
   | { kind: 'linesUnrelated'; missingSourceLineIds: string[]; remoteItemCount: number }
   /**
@@ -158,6 +164,7 @@ export const MINTSOFT_ASN_DIFFERENCE_KINDS = [
   'same',
   'reference',
   'lineIdentityUnreadable',
+  'operatorMarkedForeign',
   'linesUnrelated',
   'linesOverlap',
   'quantityUnreadable',
@@ -165,6 +172,8 @@ export const MINTSOFT_ASN_DIFFERENCE_KINDS = [
   'quantityRounded',
   'warehouse',
 ] as const satisfies ReadonlyArray<MintsoftAsnDifference['kind']>
+
+const NO_FOREIGN_ASN_IDS: ReadonlySet<string> = new Set()
 
 const REFERENCE_KEYS = ['POReference', 'Reference', 'reference'] as const
 const WAREHOUSE_KEYS = ['WarehouseId', 'warehouseId'] as const
@@ -209,10 +218,33 @@ function roundingCouldExplain(expectedQty: number, remoteQty: number | null | un
 }
 
 /**
+ * THE ONLY SHAPE AN OPERATOR MAY RULE ON: at least one item, and NONE of them carries a readable `SourceLineId` (null, absent or blank), which is what an
+ * ASN made by hand in the warehouse's own UI looks like. A row with even one IMS-keyed or numeric-keyed item is not this shape: it can hold our own lines.
+ */
+export function isWarehouseMadeAsnShape(asn: WmsAsnRef): boolean {
+  const items = remoteItems(asn)
+  return items != null && items.length > 0 && items.every((item) => readMintsoftAsnItemLineIdentity(item).kind === 'unreadable')
+}
+
+/**
+ * WHICH OF THE OPERATOR'S "WAREHOUSE-MADE" MARKS APPLY TO A ROW. None, for an ASN IMS has mapped as its own: the action that records a mark
+ * refuses such an id, and this is the second line should one get in some other way (a mark, then IMS adopting that id). Kept here, with the
+ * rest of what the map means, so the matcher decides nothing about mapped-ness.
+ */
+export function foreignMarksThatApplyTo(
+  mapState: MintsoftAsnMapState,
+  foreignExternalAsnIds: ReadonlySet<string>,
+): ReadonlySet<string> {
+  // Only for an ASN IMS has READ the map for and found unmapped; `unknown` (map unreadable) and `mapped` apply no mark: fail closed.
+  return mapState === 'unmapped' ? foreignExternalAsnIds : NO_FOREIGN_ASN_IDS
+}
+
+/**
  * IS THIS REMOTE ASN THE ONE EXPECTED, AND IF NOT, HOW NOT?
  *
  * PRECEDENCE, and why it is this way round:
  *   1. the reference, because everything below is only asked of an ASN carrying OUR reference;
+ *   1b. an id an operator marked as warehouse-made for this source, before any content is read;
  *   2. a line identity that cannot be READ, before the line sets are compared — comparing first is what let
  *      a degraded `SourceLineId` read as "a different ASN" and pushed a second ASN for the same lines
  *      (round 5, Codex HIGH 2);
@@ -224,12 +256,21 @@ function roundingCouldExplain(expectedQty: number, remoteQty: number | null | un
 export function compareMintsoftAsnAgainstExpectation(
   asn: WmsAsnRef,
   expectation: MintsoftAsnExpectation,
+  /**
+   * The remote ASN ids an operator has marked as warehouse-made FOR THIS SOURCE, read by the caller (the rule stays pure). An id in
+   * here is answered before anything about its content is read; every other id is unaffected. Defaults to none, which is what the
+   * post-create read-back wants: an ASN just created for this request is never one an operator disowned.
+   */
+  foreignExternalAsnIds: ReadonlySet<string> = NO_FOREIGN_ASN_IDS,
 ): MintsoftAsnDifference {
   const remoteReference = rawString(asn.raw, REFERENCE_KEYS)
   if (remoteReference !== expectation.reference.trim()) return { kind: 'reference', remoteReference }
 
   const items = remoteItems(asn)
   if (items?.some((item) => readMintsoftAsnItemLineIdentity(item).kind === 'unreadable')) {
+    // The operator's ruling applies HERE and nowhere else: only where the row would otherwise refuse as unreadable AND it is truly
+    // warehouse-made (every item without a SourceLineId). A mixed row carries some of our own ids and stays refused.
+    if (isWarehouseMadeAsnShape(asn) && foreignExternalAsnIds.has(asn.externalAsnId)) return { kind: 'operatorMarkedForeign' }
     // A warehouse-made ASN (every SourceLineId null) quoting our reference refuses too (o3d-66ca1): it can
     // never be proven not-ours from its content (a lost create plus a later product-link change would
     // defeat any such proof), so only an operator can say so.
@@ -301,6 +342,10 @@ export function isProofThatMintsoftAsnIsNotThisOne(
       // both creators put the reservation's reference in. Another reference is another purchase order or
       // transfer: determinate, and the only reason the tenant-wide scan is affordable at all. Needs no map:
       // a create for THIS reference cannot have produced a row carrying another one.
+      return true
+    case 'operatorMarkedForeign':
+      // The operator's ruling (owner decision 2026-10-01): a warehouse-made ASN quoting our reference can never be proven not-ours from
+      // its content, so a person says so, per ASN id and per source. Absence-proof for THIS row only; every other row is judged as before.
       return true
     case 'linesUnrelated':
       // Every identity on the row was READABLE (that is checked first), so the item set is known exactly,
@@ -376,6 +421,8 @@ export function describeMintsoftAsnDifference(
     case 'lineIdentityUnreadable':
       return 'it carries an item whose SourceLineId cannot be read (absent, null or blank), so its lines '
         + 'cannot be told apart from the ones that were sent'
+    case 'operatorMarkedForeign':
+      return 'an operator marked it as made by the warehouse and not by IMS'
     case 'linesUnrelated':
       return (difference.missingSourceLineIds.length > 0
         ? `it carries none of the source lines that were sent (not ${difference.missingSourceLineIds.join(', ')})`

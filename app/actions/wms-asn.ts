@@ -181,3 +181,40 @@ export async function closeWmsAsnShort(
   if (!resolved.actions.closeAsnShort) return { success: false, error: 'This warehouse connector does not support closing an ASN short.' }
   return resolved.actions.closeAsnShort(externalAsnId, reason)
 }
+
+/**
+ * Mark / un-mark a remote ASN as warehouse-made (not created by IMS) so it stops blocking ASN creation for ONE order. The delegate
+ * (mintsoft-sync.ts: mark/unmark…AsnForeign) takes the gate of the ASN create it unblocks, repeated here for the reason the recheck
+ * above gives: a dispatcher is an endpoint in its own right.
+ */
+export async function markWmsPurchaseOrderAsnForeign(poId: unknown, externalAsnId: unknown, reason: unknown) {
+  await requirePermission('purchasing.receive')
+  const resolved = await resolveWmsAsn()
+  if (!resolved.actions) return asnUnavailable(resolved)
+  if (!resolved.actions.markForeignAsn) return { success: false, error: 'This warehouse connector does not support marking an ASN as warehouse-made.' }
+  return resolved.actions.markForeignAsn('PURCHASE_ORDER', poId, externalAsnId, reason)
+}
+
+export async function unmarkWmsPurchaseOrderAsnForeign(poId: unknown, externalAsnId: unknown) {
+  await requirePermission('purchasing.receive')
+  const resolved = await resolveWmsAsn()
+  if (!resolved.actions) return asnUnavailable(resolved)
+  if (!resolved.actions.unmarkForeignAsn) return { success: false, error: 'This warehouse connector does not support marking an ASN as warehouse-made.' }
+  return resolved.actions.unmarkForeignAsn('PURCHASE_ORDER', poId, externalAsnId)
+}
+
+export async function markWmsTransferAsnForeign(transferId: unknown, externalAsnId: unknown, reason: unknown) {
+  await requirePermission('stock_control.transfer')
+  const resolved = await resolveWmsAsn()
+  if (!resolved.actions) return asnUnavailable(resolved)
+  if (!resolved.actions.markForeignAsn) return { success: false, error: 'This warehouse connector does not support marking an ASN as warehouse-made.' }
+  return resolved.actions.markForeignAsn('STOCK_TRANSFER', transferId, externalAsnId, reason)
+}
+
+export async function unmarkWmsTransferAsnForeign(transferId: unknown, externalAsnId: unknown) {
+  await requirePermission('stock_control.transfer')
+  const resolved = await resolveWmsAsn()
+  if (!resolved.actions) return asnUnavailable(resolved)
+  if (!resolved.actions.unmarkForeignAsn) return { success: false, error: 'This warehouse connector does not support marking an ASN as warehouse-made.' }
+  return resolved.actions.unmarkForeignAsn('STOCK_TRANSFER', transferId, externalAsnId)
+}

@@ -18,6 +18,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
+import { listForeignAsnMarks, markForeignAsn, readForeignAsnIds, unmarkForeignAsn, type ForeignAsnResult, type ForeignAsnSourceType } from '@/lib/domain/wms/foreign-asn-marks'
 import { alignmentConfirmationSurvivesSave, alignmentDryRunEvidenceQuery } from '@/lib/domain/wms/alignment-dry-run'
 import { lockMintsoftCourierServiceMap, lockMintsoftDispatchSettings } from '@/lib/connectors/mintsoft/settings/dispatch-settings-lock'
 import { resetWmsDeltaCursors } from '@/lib/domain/wms/dispatch-sweep'
@@ -36,6 +37,7 @@ import {
   DEFAULT_MINTSOFT_CONNECTION_LABEL,
   fetchMintsoftAsnsForDuplicateRecovery,
   findRecoverableMintsoftAsn,
+  MintsoftAsnRecoveryLineIdentityUnreadableError,
   type MintsoftAsnMapKnowledge,
   MintsoftAsnCreateVerificationError,
   getMintsoftSettings,
@@ -1783,6 +1785,17 @@ export async function getMintsoftOnboardingConnectionData(): Promise<MintsoftOnb
   }
 }
 
+/** The marks as the PO/transfer screens show them. A failed read shows none: the marks only ever lift a refusal, so none is the safe view. */
+async function readMintsoftForeignAsnMarkViews(sourceType: ForeignAsnSourceType, sourceId: string) {
+  try {
+    const rows = await listForeignAsnMarks(db, 'mintsoft', sourceType, sourceId)
+    return rows.map((row) => ({ id: row.id, externalAsnId: row.externalAsnId, reason: row.reason, createdAt: row.createdAt.toISOString() }))
+  } catch (error) {
+    console.error('Could not read the warehouse-made ASN marks.', error)
+    return []
+  }
+}
+
 export async function getMintsoftPurchaseOrderAsnState(
   poId: string,
 ): Promise<MintsoftPurchaseOrderAsnState> {
@@ -1909,6 +1922,7 @@ export async function getMintsoftPurchaseOrderAsnState(
     destinationWarehouseCode: po.destinationWarehouse?.code ?? null,
     bindingExternalWarehouseId: binding?.externalWarehouseId ?? null,
     existingAsns: existingAsns.map(mapMintsoftPurchaseOrderAsnRow),
+    foreignAsnMarks: await readMintsoftForeignAsnMarkViews('PURCHASE_ORDER', poId),
   }
 }
 
@@ -2009,6 +2023,9 @@ export async function getMintsoftTransferAsnStates(
         }),
   ])
 
+  const foreignMarksByTransferId = new Map(await Promise.all(
+    transfers.map(async (transfer) => [transfer.id, await readMintsoftForeignAsnMarkViews('STOCK_TRANSFER', transfer.id)] as const),
+  ))
   const bindingByWarehouseId = new Map(bindings.map((binding) => [binding.warehouseId, binding]))
   const hasMintsoftProductLink = new Map(products.map((product) => [product.id, product.wmsProductLinks.length > 0]))
   const existingAsnsByTransferId = new Map<string, typeof existingAsns>()
@@ -2068,6 +2085,7 @@ export async function getMintsoftTransferAsnStates(
       destinationWarehouseCode: transfer.toWarehouse.code,
       bindingExternalWarehouseId: binding?.externalWarehouseId ?? null,
       existingAsns: mappedAsns,
+      foreignAsnMarks: foreignMarksByTransferId.get(transfer.id) ?? [],
     } satisfies MintsoftTransferAsnState]
   }))
 }
@@ -3121,6 +3139,78 @@ export async function closeMintsoftAsnShort(
   }
 }
 
+const MintsoftForeignAsnInputSchema = z.object({
+  sourceId: z.string().trim().min(1, 'Order is required.'),
+  externalAsnId: MintsoftExternalAsnIdSchema,
+})
+
+/**
+ * MARK / UNMARK A REMOTE ASN AS WAREHOUSE-MADE (owner decision 2026-10-01). Warehouse staff make ASNs in the warehouse UI quoting the order's
+ * number; the duplicate-recovery refusal then names an ASN IMS cannot prove is not ours and no one could clear it. An operator who can see
+ * the ASN says so, for that ASN id and that order only (see `lib/domain/wms/foreign-asn-marks.ts` for why an ASN IMS tracks can never be
+ * marked). Audited in the same transaction as the mark. Purchase orders take `purchasing.receive`, transfers `stock_control.transfer`,
+ * the permission of the ASN create each one unblocks.
+ */
+async function runForeignAsnChange(
+  sourceType: ForeignAsnSourceType,
+  sourceId: unknown,
+  externalAsnId: unknown,
+  change: (tx: Prisma.TransactionClient, id: { sourceId: string; externalAsnId: string }) => Promise<ForeignAsnResult>,
+): Promise<{ success: boolean; error?: string; message?: string }> {
+  const parsed = MintsoftForeignAsnInputSchema.safeParse({ sourceId, externalAsnId })
+  if (!parsed.success) return { success: false, error: getValidationErrorMessage(parsed.error) }
+  try {
+    const result = await db.$transaction((tx) => change(tx, parsed.data), { maxWait: 5000, timeout: 15000 })
+    if (!result.success) return { success: false, error: result.error }
+    revalidatePath(sourceType === 'PURCHASE_ORDER' ? `/purchase-orders/${parsed.data.sourceId}` : '/stock-control/transfers')
+    return { success: true, message: result.message }
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return { success: false, error: `ASN ${parsed.data.externalAsnId} is already marked as warehouse-made for this order.` }
+    }
+    console.error(error)
+    return { success: false, error: error instanceof Error ? error.message : 'Could not record the ruling.' }
+  }
+}
+
+export async function markMintsoftPurchaseOrderAsnForeign(
+  poId: unknown,
+  externalAsnId: unknown,
+  reason: unknown,
+): Promise<{ success: boolean; error?: string; message?: string }> {
+  const session = await requirePermission('purchasing.receive')
+  return runForeignAsnChange('PURCHASE_ORDER', poId, externalAsnId, (tx, id) =>
+    markForeignAsn(tx, { connector: 'mintsoft', sourceType: 'PURCHASE_ORDER', ...id, reason, userId: session.user.id ?? null }))
+}
+
+export async function unmarkMintsoftPurchaseOrderAsnForeign(
+  poId: unknown,
+  externalAsnId: unknown,
+): Promise<{ success: boolean; error?: string; message?: string }> {
+  const session = await requirePermission('purchasing.receive')
+  return runForeignAsnChange('PURCHASE_ORDER', poId, externalAsnId, (tx, id) =>
+    unmarkForeignAsn(tx, { connector: 'mintsoft', sourceType: 'PURCHASE_ORDER', ...id, userId: session.user.id ?? null }))
+}
+
+export async function markMintsoftTransferAsnForeign(
+  transferId: unknown,
+  externalAsnId: unknown,
+  reason: unknown,
+): Promise<{ success: boolean; error?: string; message?: string }> {
+  const session = await requirePermission('stock_control.transfer')
+  return runForeignAsnChange('STOCK_TRANSFER', transferId, externalAsnId, (tx, id) =>
+    markForeignAsn(tx, { connector: 'mintsoft', sourceType: 'STOCK_TRANSFER', ...id, reason, userId: session.user.id ?? null }))
+}
+
+export async function unmarkMintsoftTransferAsnForeign(
+  transferId: unknown,
+  externalAsnId: unknown,
+): Promise<{ success: boolean; error?: string; message?: string }> {
+  const session = await requirePermission('stock_control.transfer')
+  return runForeignAsnChange('STOCK_TRANSFER', transferId, externalAsnId, (tx, id) =>
+    unmarkForeignAsn(tx, { connector: 'mintsoft', sourceType: 'STOCK_TRANSFER', ...id, userId: session.user.id ?? null }))
+}
+
 /**
  * THE RECEIPT A RECOVERED (OR CREATED) ASN ALREADY OWES — o3d-bhvu ROUND 8, CODEX HIGH.
  *
@@ -3282,10 +3372,50 @@ async function readMintsoftAsnMapKnowledge(remoteAsns: readonly WmsAsnRef[]): Pr
   }
 }
 
+/**
+ * THE REMOTE ASN IDS AN OPERATOR HAS MARKED AS WAREHOUSE-MADE FOR ONE SOURCE (the rule stays pure, so it is read here). If the read fails the
+ * answer is the EMPTY set: that rules fewer rows out, so a refusal stays a refusal. It can never turn a refusal into a create.
+ */
+async function readMintsoftForeignAsnIds(sourceType: ForeignAsnSourceType, sourceId: string): Promise<Set<string>> {
+  try {
+    return await readForeignAsnIds(db, 'mintsoft', sourceType, sourceId)
+  } catch (error) {
+    console.error('Could not read the warehouse-made ASN marks; treating none as marked.', error)
+    return new Set()
+  }
+}
+
+/**
+ * THE DURABLE RECORD OF A PUSH THAT WAS SENT (`wms_asn_push_attempts`), written just before `createAsn` and independent of the reservation row,
+ * so a discarded or retired reservation does not erase it. Unresolved = the outcome of that push is not known. It is resolved when an ASN is
+ * recorded for the source, or when a later complete duplicate-recovery lookup (started after the push) finds none of ours. The mark action refuses
+ * while any is unresolved: that push may have landed as the very warehouse ASN the operator is looking at.
+ */
+async function recordMintsoftAsnPushAttempt(sourceType: ForeignAsnSourceType, sourceId: string): Promise<void> {
+  await db.wmsAsnPushAttempt.create({ data: { connector: 'mintsoft', sourceType, sourceId } })
+}
+
+/** Best-effort: a failed resolve leaves the attempt unresolved, which only keeps the mark action refused. */
+async function resolveMintsoftAsnPushAttempts(sourceType: ForeignAsnSourceType, sourceId: string, startedBefore?: Date): Promise<void> {
+  try {
+    await db.wmsAsnPushAttempt.updateMany({
+      where: { connector: 'mintsoft', sourceType, sourceId, resolvedAt: null, ...(startedBefore ? { createdAt: { lt: startedBefore } } : {}) },
+      data: { resolvedAt: new Date() },
+    })
+  } catch (error) {
+    console.error('Could not resolve the ASN push attempts.', error)
+  }
+}
+
+/** The colliding ASN ids an operator may mark as warehouse-made, taken from the refusal that names them (else none). */
+function markableAsnIdsFromError(error: unknown): string[] {
+  return error instanceof MintsoftAsnRecoveryLineIdentityUnreadableError ? [...error.markableExternalAsnIds] : []
+}
+
 export async function createMintsoftPurchaseOrderAsn(
   poId: unknown,
   input: unknown,
-): Promise<{ success: boolean; error?: string; message?: string; externalAsnId?: string; shadowed?: boolean }> {
+): Promise<{ success: boolean; error?: string; message?: string; externalAsnId?: string; shadowed?: boolean; markableAsnIds?: string[] }> {
   await requirePermission('purchasing.receive')
 
   const parsedId = MintsoftBindingDeleteSchema.safeParse(poId)
@@ -4006,8 +4136,9 @@ export async function createMintsoftPurchaseOrderAsn(
     // across the whole tenant (review M3): an ASN an earlier attempt created while the binding pointed at
     // another warehouse must still be found; findRecoverableMintsoftAsn then refuses it by name rather than
     // adopting it or creating a second one.
+    const lookupStartedAt = new Date()
     const remoteAsns = await fetchMintsoftAsnsForDuplicateRecovery()
-    return findRecoverableMintsoftAsn(remoteAsns, {
+    const found = findRecoverableMintsoftAsn(remoteAsns, {
       reference: reservation.reference,
       externalWarehouseId: reservation.externalWarehouseId,
       // OUTPUT BOUNDARY: matching a remote ASN's quantities against the reservation (o3d-papk: the branded
@@ -4016,7 +4147,12 @@ export async function createMintsoftPurchaseOrderAsn(
       // o3d-bhvu round 7 / o3d-54al: an ASN IMS has ALREADY MAPPED is a partial it recorded, not what a lost
       // create left behind, and that is the only thing that tells the two apart.
       mapKnowledge: await readMintsoftAsnMapKnowledge(remoteAsns),
+      // Warehouse-made ASNs an operator ruled out for THIS source.
+      foreignExternalAsnIds: await readMintsoftForeignAsnIds('PURCHASE_ORDER', String(parsedId.data)),
     })
+    // The complete list proved no ASN of ours is there (or adopted one): an earlier push for this source that was started before this lookup did not land.
+    await resolveMintsoftAsnPushAttempts('PURCHASE_ORDER', String(parsedId.data), lookupStartedAt)
+    return found
   }
 
   async function claimPendingAsnCreation(asnMapId: string): Promise<boolean> {
@@ -4259,6 +4395,10 @@ export async function createMintsoftPurchaseOrderAsn(
           throw new Error(`${recheckedMismatch} Please retry creating the Mintsoft ASN.`)
         }
 
+        // THE DURABLE "A PUSH WAS SENT" RECORD, written before the push and failing closed (a throw here sends nothing): it outlives the
+        // reservation (discard or retirement), unlike a row on `wms_asn_maps`, and is what stops an operator marking a warehouse ASN as
+        // foreign while this push may have landed as it.
+        await recordMintsoftAsnPushAttempt('PURCHASE_ORDER', String(parsedId.data))
         const createdAsn = await connector.createAsn({
           externalWarehouseId: reservation.externalWarehouseId,
           reference: reservation.reference,
@@ -4281,6 +4421,8 @@ export async function createMintsoftPurchaseOrderAsn(
         outcome = await finalizePendingAsn(reservation, createdAsn, 'created')
       }
     }
+
+    await resolveMintsoftAsnPushAttempts('PURCHASE_ORDER', String(parsedId.data))
 
     await db.wmsSyncJob.update({
       where: { id: job.id },
@@ -4442,6 +4584,7 @@ export async function createMintsoftPurchaseOrderAsn(
     return {
       success: false,
       error: message,
+      ...(markableAsnIdsFromError(error).length > 0 ? { markableAsnIds: markableAsnIdsFromError(error) } : {}),
     }
   }
 }
@@ -4449,7 +4592,7 @@ export async function createMintsoftPurchaseOrderAsn(
 export async function createMintsoftTransferAsn(
   transferId: unknown,
   input: unknown,
-): Promise<{ success: boolean; error?: string; message?: string; externalAsnId?: string; shadowed?: boolean }> {
+): Promise<{ success: boolean; error?: string; message?: string; externalAsnId?: string; shadowed?: boolean; markableAsnIds?: string[] }> {
   await requirePermission('stock_control.transfer')
 
   const parsedId = MintsoftBindingDeleteSchema.safeParse(transferId)
@@ -5226,8 +5369,9 @@ export async function createMintsoftTransferAsn(
     // across the whole tenant (review M3): an ASN an earlier attempt created while the binding pointed at
     // another warehouse must still be found; findRecoverableMintsoftAsn then refuses it by name rather than
     // adopting it or creating a second one.
+    const lookupStartedAt = new Date()
     const remoteAsns = await fetchMintsoftAsnsForDuplicateRecovery()
-    return findRecoverableMintsoftAsn(remoteAsns, {
+    const found = findRecoverableMintsoftAsn(remoteAsns, {
       reference: reservation.reference,
       externalWarehouseId: reservation.externalWarehouseId,
       // OUTPUT BOUNDARY: matching a remote ASN's quantities against the reservation (o3d-zzgp: the branded
@@ -5236,7 +5380,11 @@ export async function createMintsoftTransferAsn(
       // o3d-bhvu round 7 / o3d-54al: an ASN IMS has ALREADY MAPPED is a partial it recorded, not what a lost
       // create left behind, and that is the only thing that tells the two apart.
       mapKnowledge: await readMintsoftAsnMapKnowledge(remoteAsns),
+      // Warehouse-made ASNs an operator ruled out for THIS source.
+      foreignExternalAsnIds: await readMintsoftForeignAsnIds('STOCK_TRANSFER', String(parsedId.data)),
     })
+    await resolveMintsoftAsnPushAttempts('STOCK_TRANSFER', String(parsedId.data), lookupStartedAt)
+    return found
   }
 
   async function claimPendingAsnCreation(asnMapId: string): Promise<boolean> {
@@ -5481,6 +5629,10 @@ export async function createMintsoftTransferAsn(
           throw new Error(`${recheckedMismatch} Please retry creating the Mintsoft ASN.`)
         }
 
+        // THE DURABLE "A PUSH WAS SENT" RECORD, written before the push and failing closed (a throw here sends nothing): it outlives the
+        // reservation (discard or retirement), unlike a row on `wms_asn_maps`, and is what stops an operator marking a warehouse ASN as
+        // foreign while this push may have landed as it.
+        await recordMintsoftAsnPushAttempt('STOCK_TRANSFER', String(parsedId.data))
         const createdAsn = await connector.createAsn({
           externalWarehouseId: reservation.externalWarehouseId,
           reference: reservation.reference,
@@ -5503,6 +5655,8 @@ export async function createMintsoftTransferAsn(
         outcome = await finalizePendingAsn(reservation, createdAsn, 'created')
       }
     }
+
+    await resolveMintsoftAsnPushAttempts('STOCK_TRANSFER', String(parsedId.data))
 
     await db.wmsSyncJob.update({
       where: { id: job.id },
@@ -5663,6 +5817,7 @@ export async function createMintsoftTransferAsn(
     return {
       success: false,
       error: message,
+      ...(markableAsnIdsFromError(error).length > 0 ? { markableAsnIds: markableAsnIdsFromError(error) } : {}),
     }
   }
 }

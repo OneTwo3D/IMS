@@ -2,6 +2,8 @@ import type { WmsAsnRef } from '@/lib/connectors/wms/types'
 import {
   compareMintsoftAsnAgainstExpectation,
   describeMintsoftAsnDifference,
+  foreignMarksThatApplyTo,
+  isWarehouseMadeAsnShape,
   isProofThatMintsoftAsnIsNotThisOne,
   readMintsoftAsnMapState,
   requireMintsoftAsnCreationVerdict,
@@ -86,19 +88,32 @@ export type MintsoftAsnRecoveryCriteria = MintsoftAsnExpectation & {
    * this exists to prevent), and neither is a safe silent default.
    */
   mapKnowledge: MintsoftAsnMapKnowledge
+  /**
+   * The remote ASN ids an operator has marked as warehouse-made for THIS source (the caller reads `wms_foreign_asn_marks`). Required,
+   * like `mapKnowledge`: a caller that forgets it cannot compile. An empty set is the honest answer when nothing is marked or the
+   * read failed (fewer rows ruled out, which refuses more, never less).
+   */
+  foreignExternalAsnIds: ReadonlySet<string>
 }
 
 export class MintsoftAsnRecoveryLineIdentityUnreadableError extends Error {
-  constructor(externalAsnIds: readonly string[], reference: string) {
+  /** The colliding remote ASN ids, so the screen can offer "mark as warehouse-made" for each without parsing the message. */
+  readonly externalAsnIds: readonly string[]
+  /** The subset an operator may mark as warehouse-made: every item unkeyed, and IMS has no map row for it. A mixed row is never offered. */
+  readonly markableExternalAsnIds: readonly string[]
+  constructor(externalAsnIds: readonly string[], reference: string, markableExternalAsnIds: readonly string[] = []) {
     super(
       `Mintsoft ASN${externalAsnIds.length > 1 ? 's' : ''} ${externalAsnIds.join(', ')} carr${externalAsnIds.length > 1 ? 'y' : 'ies'} `
       + `reference ${reference}, but came back with an item whose SourceLineId cannot be read (absent, null or `
       + 'blank). An ASN whose line identity cannot be read cannot be told apart from the one an earlier '
       + 'attempt created for these lines, so this is refused rather than answered with "no such ASN exists". '
       + 'Nothing was created and NO ASN WILL BE CREATED for this reservation until the items read back with '
-      + 'their SourceLineIds: check the ASN in Mintsoft, then retry.',
+      + 'their SourceLineIds: check the ASN in Mintsoft, then retry. If the warehouse made it by hand and it is not the one IMS '
+      + 'sent, an operator can mark it as warehouse-made on the order (that ignores it for this order only).',
     )
     this.name = 'MintsoftAsnRecoveryLineIdentityUnreadableError'
+    this.externalAsnIds = [...externalAsnIds]
+    this.markableExternalAsnIds = [...markableExternalAsnIds]
   }
 }
 
@@ -246,9 +261,12 @@ function refusalFor(
     case 'warehouse':
       return new MintsoftAsnRecoveryWarehouseMismatchError(asn.externalAsnId, difference.remoteWarehouseId, criteria.externalWarehouseId)
     case 'lineIdentityUnreadable':
-      return new MintsoftAsnRecoveryLineIdentityUnreadableError([asn.externalAsnId], criteria.reference.trim())
+      // UNREACHABLE by construction: `decideMintsoftAsnCreation` answers every unreadable row before it asks for a single-candidate refusal, because
+      // only it knows the map state that decides which ids are markable. Failing loudly beats a refusal that silently offers no button.
+      throw new Error(`Mintsoft ASN ${asn.externalAsnId}: an unreadable line identity reached the single-candidate refusal (unreachable).`)
     case 'same':
     case 'reference':
+    case 'operatorMarkedForeign':
     case 'linesUnrelated':
       // Ruled out or adopted before this point. Refusing rather than falling through to "create" keeps the
       // rule true of a difference kind added later that nobody wired up here.
@@ -270,22 +288,28 @@ export function decideMintsoftAsnCreation(
 ): MintsoftAsnCreationVerdict {
   const reference = criteria.reference.trim()
   const unresolved = asns
-    .map((asn) => ({
-      asn,
-      difference: compareMintsoftAsnAgainstExpectation(asn, criteria),
+    .map((asn) => {
       // ROUND 7: the ONLY thing IMS's own records contribute, read here and nowhere else in this file.
-      mapState: readMintsoftAsnMapState(asn, criteria.mapKnowledge),
-    }))
+      const mapState = readMintsoftAsnMapState(asn, criteria.mapKnowledge)
+      return {
+        asn,
+        // An operator's "warehouse-made" mark never applies to an ASN IMS has mapped as its own: a mapped row is judged on its content.
+        difference: compareMintsoftAsnAgainstExpectation(asn, criteria, foreignMarksThatApplyTo(mapState, criteria.foreignExternalAsnIds)),
+        mapState,
+      }
+    })
     .filter(({ difference, mapState }) => !isProofThatMintsoftAsnIsNotThisOne(difference, mapState))
 
   // BEFORE anything else, because a row we cannot key is a row we cannot EXCLUDE (round 5, Codex HIGH 2),
   // and every such row is named, in SORTED order, so the refusal does not depend on the list's page order.
-  const unreadable = unresolved
-    .filter(({ difference }) => difference.kind === 'lineIdentityUnreadable')
-    .map(({ asn }) => asn.externalAsnId)
-    .sort()
+  const unreadableRows = unresolved.filter(({ difference }) => difference.kind === 'lineIdentityUnreadable')
+  const unreadable = unreadableRows.map(({ asn }) => asn.externalAsnId).sort()
   if (unreadable.length > 0) {
-    return { kind: 'refused', error: new MintsoftAsnRecoveryLineIdentityUnreadableError(unreadable, reference) }
+    const markable = unreadableRows
+      .filter(({ asn, mapState }) => mapState === 'unmapped' && isWarehouseMadeAsnShape(asn))
+      .map(({ asn }) => asn.externalAsnId)
+      .sort()
+    return { kind: 'refused', error: new MintsoftAsnRecoveryLineIdentityUnreadableError(unreadable, reference, markable) }
   }
 
   if (unresolved.length > 1) {

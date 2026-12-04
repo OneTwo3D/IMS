@@ -294,7 +294,7 @@ test('a rebind between a lost attempt and the retry still finds the earlier ASN,
   assert.throws(
     () => findRecoverableMintsoftAsn(asns, {
       reference: 'PO-TARGET', externalWarehouseId: '6', lines: [{ sourceLineId: 'line-9999', expectedQty: 4 }],
-      mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
+      foreignExternalAsnIds: new Set<string>(), mapKnowledge: { kind: 'readable', mappedExternalAsnIds: new Set() },
     }),
     (error: unknown) => error instanceof Error && error.name === 'MintsoftAsnRecoveryWarehouseMismatchError' && /ASN 9999/.test(error.message),
   )
@@ -308,7 +308,8 @@ test('both ASN creators decide recover-or-create through findRecoverableMintsoft
   assert.equal((source.match(/\bfetchMintsoftAsns\(/g) ?? []).length, 0, 'no call to the booked-in rollback list')
   assert.equal((source.match(/async function findExistingRemoteAsn\(/g) ?? []).length, 2, 'both creators still recover first')
   assert.equal((source.match(/await fetchMintsoftAsnsForDuplicateRecovery\(\)/g) ?? []).length, 2, 'both read the tenant-wide list')
-  assert.equal((source.match(/return findRecoverableMintsoftAsn\(remoteAsns, \{/g) ?? []).length, 2, 'both decide through the shared matcher')
+  assert.equal((source.match(/const found = findRecoverableMintsoftAsn\(remoteAsns, \{/g) ?? []).length, 2, 'both decide through the shared matcher')
+  assert.equal((source.match(/\n    return found\n/g) ?? []).length, 2, 'and return exactly its verdict')
   assert.equal((source.match(/POReference/g) ?? []).length, 0, 'no creator keeps its own reference matching')
 
   // ROUND 7 (Codex HIGH), and o3d-54al's mechanism: the verdict needs to know which remote ASN ids IMS has

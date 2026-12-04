@@ -5,6 +5,7 @@ import { useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
 import { ChevronDown, ChevronUp, Pencil, X, Truck, PackageCheck, Ban, Loader2, Upload } from 'lucide-react'
 import { createWmsTransferAsn } from '@/app/actions/wms-asn'
+import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
 import type {
   WmsCreateAsnInput,
@@ -249,6 +250,7 @@ function WmsTransferAsnDialog({
   const [carrier, setCarrier] = useState('')
   const [autoCallback, setAutoCallback] = useState(true)
   const [error, setError] = useState('')
+  const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
   const outstandingLines = transfer.lines.filter((line) => line.qty > line.qtyReceived)
   const hasOpenAsn = wmsAsnState.existingAsns.some((asn) => asn.closedAt == null)
@@ -278,6 +280,7 @@ function WmsTransferAsnDialog({
         return
       }
 
+      setMarkableAsnIds(result.markableAsnIds ?? [])
       setError(result.error ?? `Failed to create ${wmsAsnState.connectorLabel} ASN`)
     })
   }
@@ -441,6 +444,14 @@ function WmsTransferAsnDialog({
             <p className="text-sm text-muted-foreground">{wmsAsnState.blockedReason}</p>
           )}
           {error && <p className="text-sm text-destructive">{error}</p>}
+          <ForeignAsnMarksPanel
+            sourceType="STOCK_TRANSFER"
+            sourceId={transfer.id}
+            markableAsnIds={markableAsnIds}
+            marks={wmsAsnState.foreignAsnMarks ?? []}
+            canManage={wmsAsnState.canManage}
+            connectorLabel={wmsAsnState.connectorLabel}
+          />
         </div>
 
         <DialogFooter>
