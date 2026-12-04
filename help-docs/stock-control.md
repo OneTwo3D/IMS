@@ -248,6 +248,8 @@ This means:
 
 If you ever see a cost-layer invariant failure in the activity log or the inventory invariant report (e.g. `cost_layer_negative_remaining_quantity`), that's a data-integrity issue requiring repair — never normal operation. See [Troubleshooting](troubleshooting.md).
 
+The same report warns when a sales line's stored fulfilment recipe (the snapshot taken when the order was allocated) cannot be read (`sales_line_fulfillment_pin_unreadable`) or was captured for a different product than the line now has (`sales_line_fulfillment_pin_product_mismatch`). Such an order is never judged against the current kit definition: the 15-minute reallocation sweep skips it, logs `reallocation_sweep_failed` against the order, and carries on with the rest. Re-allocating the order rebuilds the snapshot.
+
 
 ## Activity Log
 
