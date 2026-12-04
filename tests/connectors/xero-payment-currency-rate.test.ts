@@ -56,6 +56,9 @@ const state = {
   liveSalesOrder: false,
   /** The currency the ledger's own copy of the invoice is in (the probe reads it). */
   ledgerCurrency: 'GBP',
+  /** The AmountDue / Status the ledger's copy of the bill states (bill payment ledger guard). Defaults: an unpaid, authorised bill. */
+  ledgerAmountDue: null as number | null,
+  ledgerStatus: 'AUTHORISED',
   /** o3d-n2ci4: exception-inbox rows recorded (recordAccountingPostingRefusal, captured below). */
   refusals: [] as Array<{ key: Record<string, unknown>; record: Record<string, unknown> }>,
   /** o3d-n2ci4: a terminal write (CANCELLED / FAILED) finds the claim moved on and matches nothing. */
@@ -260,7 +263,8 @@ mock.module('@/lib/security/connector-fetch', {
               InvoiceID: 'XBILL-ISSUED-BY-A',
               CurrencyCode: state.ledgerCurrency,
               Total: 250,
-              AmountDue: 250,
+              Status: state.ledgerStatus,
+              AmountDue: state.ledgerAmountDue ?? 250,
               AmountPaid: 0,
               Payments: [],
             }],
@@ -290,6 +294,8 @@ function reset(payload: Record<string, unknown>, activeTenantId: string | null =
   state.refusals = []
   state.loseClaimOnTerminalWrite = false
   state.answerDatabaseClock = false
+  state.ledgerAmountDue = null
+  state.ledgerStatus = 'AUTHORISED'
 }
 
 async function runXeroSync() {
@@ -544,3 +550,54 @@ for (const type of ['BILL_PAYMENT', 'INVOICE_PAYMENT'] as const) {
     assert.equal(payments.length, 1)
   })
 }
+
+// BILL PAYMENT LEDGER GUARD, WIRED INTO THE CASE (whole processor, mock wire): a refusal sends nothing, never marks the row posted, and raises the inbox item.
+const GUARD_BILL = { ...BILL, amount: 100, currency: 'GBP' }
+async function guardedBillPost(ledger: { due?: number; status?: string; currency?: string }) {
+  const result = await post(GUARD_BILL, 'BILL_PAYMENT', ledger.currency ?? 'GBP', () => {
+    state.ledgerAmountDue = ledger.due ?? 250
+    state.ledgerStatus = ledger.status ?? 'AUTHORISED'
+    state.rows[0]!.referenceType = 'PurchaseInvoice'
+    state.rows[0]!.referenceId = 'bill-1'
+  })
+  return result
+}
+test('bill payment guard: a bill the ledger shows fully paid is never POSTED, the row is not marked posted, and an inbox item names bill, payment and amount due', async () => {
+  const { payments, row } = await guardedBillPost({ due: 0 })
+  assert.equal(payments.length, 0, 'no POST reached the wire')
+  assert.equal(row.status, 'CANCELLED')
+  assert.equal(row.externalTransactionId, null)
+  assert.match(row.errorMessage ?? '', /already fully paid/)
+  const item = state.refusals.find((r) => r.record.kind === 'bill_payment_ledger_settled')
+  assert.ok(item, 'an exception-inbox item was raised')
+  assert.equal(item.key.type, 'BILL_PAYMENT')
+  assert.equal(item.key.referenceType, 'PurchaseInvoice')
+  assert.match(String(item.record.committed), /XBILL-ISSUED-BY-A/)
+  assert.match(String(item.record.committed), /100/)
+  assert.match(String(item.record.remedy), /check its payments/)
+})
+test('bill payment guard: less due than the payment (overpayment) is never POSTED and is raised', async () => {
+  const { payments, row } = await guardedBillPost({ due: 40 })
+  assert.equal(payments.length, 0)
+  assert.equal(row.status, 'CANCELLED')
+  assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 1)
+})
+test('bill payment guard: a VOIDED bill gets its own refusal, not "already fully paid", and nothing is POSTED', async () => {
+  const { payments, row } = await guardedBillPost({ due: 0, status: 'VOIDED' })
+  assert.equal(payments.length, 0)
+  assert.match(row.errorMessage ?? '', /VOIDED/)
+  assert.doesNotMatch(row.errorMessage ?? '', /already fully paid/)
+})
+test('bill payment guard: a bill in another currency than the payment is not judged and not POSTED; the row is retryable (not retired, no inbox item)', async () => {
+  const { payments, row } = await guardedBillPost({ due: 250, currency: 'EUR' })
+  assert.equal(payments.length, 0)
+  assert.notEqual(row.status, 'CANCELLED')
+  assert.match(row.errorMessage ?? '', /in EUR in the accounting connector but this payment is in GBP/)
+  assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
+})
+test('bill payment guard: a bill with more still due than the payment posts exactly once and raises nothing', async () => {
+  const { payments, result } = await guardedBillPost({ due: 250 })
+  assert.equal(result.succeeded, 1, state.rows[0]!.errorMessage ?? '')
+  assert.equal(payments.length, 1)
+  assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
+})

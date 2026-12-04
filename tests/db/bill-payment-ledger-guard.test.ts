@@ -30,18 +30,19 @@ test('[db] a claimed BILL_PAYMENT row is retired when the ledger shows the bill 
   const { db, billPaymentLedgerRefusal, claimHeldFrom } = await load()
   const claimedAt = new Date()
   const mk = (poId: string) => db.accountingSyncLog.create({
-    data: { connector: 'xero', type: 'BILL_PAYMENT', status: 'PROCESSING', processingStartedAt: claimedAt, referenceType: 'PurchaseOrder', referenceId: poId, payload: { accountingInvoiceId: BILL, bankAccountId: 'b', amount: 100, currency: 'GBP' } } as never,
+    data: { connector: 'xero', type: 'BILL_PAYMENT', status: 'PROCESSING', processingStartedAt: claimedAt, referenceType: 'PurchaseInvoice', referenceId: poId, payload: { accountingInvoiceId: BILL, bankAccountId: 'b', amount: 100, currency: 'GBP' } } as never,
     select: { id: true },
   })
-  const paid = await mk(`po-${randomUUID()}`)
-  const due = await mk(`po-${randomUUID()}`)
-  const stale = await mk(`po-${randomUUID()}`)
+  const paid = await mk(`inv-${randomUUID()}`)
+  const due = await mk(`inv-${randomUUID()}`)
+  const stale = await mk(`inv-${randomUUID()}`)
   t.after(async () => {
+    await db.accountingPostingRefusal.deleteMany({ where: { type: 'BILL_PAYMENT', referenceId: { in: ['x', 'y', 'z'] } } }).catch(() => {})
     await db.activityLog.deleteMany({ where: { entityId: { in: [paid.id, due.id, stale.id] } } }).catch(() => {})
     await db.accountingSyncLog.deleteMany({ where: { id: { in: [paid.id, due.id, stale.id] } } }).catch(() => {})
   })
   const run = (id: string, referenceId: string, amountDue: number, at = claimedAt) => billPaymentLedgerRefusal(
-    { entryId: id, lease: claimHeldFrom(at), referenceType: 'PurchaseOrder', referenceId, accountingInvoiceId: BILL, amount: 100 },
+    { entryId: id, lease: claimHeldFrom(at), referenceType: 'PurchaseInvoice', referenceId, accountingInvoiceId: BILL, amount: 100 },
     { get: getWith(amountDue) },
   )
 
@@ -52,6 +53,10 @@ test('[db] a claimed BILL_PAYMENT row is retired when the ledger shows the bill 
   assert.equal(retired.processingStartedAt, null)
   assert.match(retired.errorMessage ?? '', /BILL-DB/)
   assert.match(retired.errorMessage ?? '', /already fully paid/)
+  const inbox = await db.accountingPostingRefusal.findFirst({ where: { type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', referenceId: 'x' } })
+  assert.equal(inbox?.kind, 'bill_payment_ledger_settled', 'an OUTSTANDING exception-inbox item stands for the retired row')
+  assert.equal(inbox?.resolvedAt, null)
+  assert.match(String(inbox?.committed), /bill-db-1/)
   const logged = await db.activityLog.findFirst({ where: { entityId: paid.id, action: 'bill_payment_refused_ledger_settled' } })
   assert.equal(logged?.level, 'ERROR')
 

@@ -12,7 +12,7 @@ import { billPaymentLedgerRefusal, type BillPaymentGuardDeps } from '@/lib/conne
  */
 
 const BILL = 'bill-1'
-const ok = (amountDue: string | null): BillLedgerReading => ({ ok: true, billNumber: 'BILL-77', amountDue: amountDue === null ? null : toDecimal(amountDue), currency: 'GBP' })
+const ok = (amountDue: string | null): BillLedgerReading => ({ ok: true, billNumber: 'BILL-77', amountDue: amountDue === null ? null : toDecimal(amountDue), currency: 'GBP', status: 'AUTHORISED' })
 
 test('judge: due covers the payment -> post; exactly the due amount -> post', () => {
   assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 40, reading: ok('100.00') }).outcome, 'post')
@@ -70,7 +70,7 @@ function harness(over: Partial<BillPaymentGuardDeps> & { due?: unknown; status?:
     log: (async (entry: Record<string, unknown>) => { calls.log.push(entry) }) as never,
     ...over,
   }
-  const run = (amount: number) => billPaymentLedgerRefusal({ entryId: 'e1', lease: claimHeldFrom(new Date()), referenceType: 'PurchaseOrder', referenceId: 'po1', accountingInvoiceId: BILL, amount }, deps)
+  const run = (amount: number) => billPaymentLedgerRefusal({ entryId: 'e1', lease: claimHeldFrom(new Date()), referenceType: 'PurchaseInvoice', referenceId: 'inv1', accountingInvoiceId: BILL, amount }, deps)
   return { run, calls }
 }
 
@@ -117,4 +117,40 @@ test('processor guard: a row an earlier attempt may have reached is left to the 
   assert.equal(await h.run(100), null)
   assert.equal(h.calls.get.length, 0)
   assert.equal(h.calls.retire.length, 0)
+})
+
+test('judge: a VOIDED / DELETED / DRAFT bill is its own refusal, not "already fully paid"', () => {
+  for (const status of ['VOIDED', 'DELETED', 'DRAFT']) {
+    const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 100, reading: { ...(ok('0.00') as Extract<BillLedgerReading, { ok: true }>), status } })
+    assert.ok(verdict.outcome === 'refuse' && verdict.kind === 'NOT_PAYABLE', status)
+    assert.match(verdict.message, new RegExp(status))
+    assert.doesNotMatch(verdict.message, /already fully paid/)
+  }
+})
+
+test('judge: a currency mismatch between bill and payment is unreadable, never judged; a match or an unstated payment currency is judged', () => {
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 10, currency: 'EUR', reading: ok('100.00') }).outcome, 'unreadable')
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 10, currency: 'gbp', reading: ok('100.00') }).outcome, 'post')
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 10, reading: ok('100.00') }).outcome, 'post')
+})
+
+test('judge: the overpayment tolerance is half a minor unit of the bill currency (JPY whole units, KWD three decimals)', () => {
+  const read = (due: string, currency: string): BillLedgerReading => ({ ok: true, billNumber: null, amountDue: toDecimal(due), currency, status: 'AUTHORISED' })
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 1000, currency: 'JPY', reading: read('1000', 'JPY') }).outcome, 'post')
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 1001, currency: 'JPY', reading: read('1000', 'JPY') }).outcome, 'refuse')
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 5.001, currency: 'KWD', reading: read('5.000', 'KWD') }).outcome, 'refuse')
+  assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 5.0004, currency: 'KWD', reading: read('5.000', 'KWD') }).outcome, 'post')
+})
+
+test('processor guard: a refusal raises the exception-inbox item (bill, payment, amount due) only when this attempt retired the row', async () => {
+  const raised: Array<Record<string, string>> = []
+  const h = harness({ due: 0, recordRefusal: async (d) => { raised.push(d) } })
+  await h.run(100)
+  assert.equal(raised.length, 1)
+  assert.equal(raised[0].accountingInvoiceId, BILL)
+  assert.equal(raised[0].amount, '100')
+  assert.equal(raised[0].amountDue, '0')
+  const lost = harness({ due: 0, retire: async () => false, recordRefusal: async (d) => { raised.push(d) } })
+  await lost.run(100)
+  assert.equal(raised.length, 1, 'a lost claim raises nothing')
 })

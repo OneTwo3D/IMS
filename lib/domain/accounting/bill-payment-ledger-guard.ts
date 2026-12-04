@@ -27,13 +27,18 @@ export type BillLedgerReading =
       amountDue: Decimal | null
       /** The bill's currency, when it stated a valid one. */
       currency: string | null
+      /** The ledger's own status for the bill (upper-cased), or null when it stated none. */
+      status: string | null
     }
   | { ok: false; reason: string }
 
 export type BillPaymentLedgerVerdict =
   | { outcome: 'post' }
-  | { outcome: 'refuse'; kind: 'ALREADY_PAID' | 'OVERPAYMENT'; message: string; amountDue: Decimal; amount: Decimal }
+  | { outcome: 'refuse'; kind: 'ALREADY_PAID' | 'OVERPAYMENT' | 'NOT_PAYABLE'; message: string; amountDue: Decimal; amount: Decimal }
   | { outcome: 'unreadable'; message: string }
+
+/** Ledger statuses in which a bill cannot take a payment at all (never a settled bill: that is PAID, or nothing due). */
+const NOT_PAYABLE_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DELETED', 'DRAFT', 'SUBMITTED'])
 
 function money(value: Decimal): string {
   return value.toFixed(Math.max(2, value.decimalPlaces()))
@@ -44,6 +49,8 @@ export function judgeBillPaymentAgainstLedger(params: {
   accountingInvoiceId: string
   /** The payment IMS is about to send, in the bill's own currency (the figure that goes on the wire). */
   amount: number | string
+  /** The currency IMS states the payment in (the payload's own). When both it and the bill's are stated and differ, the figures are not comparable. */
+  currency?: string | null
   reading: BillLedgerReading
 }): BillPaymentLedgerVerdict {
   const { reading } = params
@@ -62,8 +69,27 @@ export function judgeBillPaymentAgainstLedger(params: {
         + 'payment is still owed. Posting could pay it twice; this entry will be retried.',
     }
   }
+  const paymentCurrency = typeof params.currency === 'string' && /^[A-Za-z]{3}$/.test(params.currency.trim()) ? params.currency.trim().toUpperCase() : null
+  if (paymentCurrency !== null && reading.currency !== null && paymentCurrency !== reading.currency) {
+    return {
+      outcome: 'unreadable',
+      message: `Not sent: bill ${name} is in ${reading.currency} in the accounting connector but this payment is in ${paymentCurrency}, so IMS cannot tell `
+        + 'whether the amount is still owed. The bill may have been re-raised in another currency, or this entry points at the wrong bill. Check the bill in the ledger.',
+    }
+  }
   const amount = toDecimal(params.amount)
   const due = reading.amountDue
+  if (reading.status !== null && NOT_PAYABLE_STATUSES.has(reading.status)) {
+    return {
+      outcome: 'refuse',
+      kind: 'NOT_PAYABLE',
+      amountDue: due,
+      amount,
+      message: `Not sent: bill ${name} is ${reading.status} in the accounting connector, which cannot take a payment, and this entry would pay ${money(amount)}${reading.currency ? ` ${reading.currency}` : ''}. `
+        + 'Nothing was sent and this entry was not marked as posted. Check the bill in the ledger: if it was voided or deleted by mistake, restore it; '
+        + 'if it was replaced, the payment belongs on the replacement bill.',
+    }
+  }
   const currencyText = reading.currency ? ` ${reading.currency}` : ''
   if (compareDecimal(due, 0) <= 0) {
     return {

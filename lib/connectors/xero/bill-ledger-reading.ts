@@ -10,7 +10,7 @@ import { readSingleXeroDocument } from './single-document'
 
 export type BillGet = <T>(path: string) => Promise<{ ok: boolean; status: number; data?: T; error?: string }>
 
-type XeroBillBody = { InvoiceID?: string; InvoiceNumber?: string; CurrencyCode?: string; AmountDue?: unknown }
+type XeroBillBody = { InvoiceID?: string; InvoiceNumber?: string; CurrencyCode?: string; AmountDue?: unknown; Status?: unknown }
 
 export async function readBillLedgerStanding(accountingInvoiceId: string, get: BillGet): Promise<BillLedgerReading> {
   let res: Awaited<ReturnType<BillGet>>
@@ -29,5 +29,6 @@ export async function readBillLedgerStanding(accountingInvoiceId: string, get: B
     billNumber: number || null,
     amountDue: readLedgerStatedAmount(read.document.AmountDue, currency),
     currency,
+    status: typeof read.document.Status === 'string' && read.document.Status.trim() ? read.document.Status.trim().toUpperCase() : null,
   }
 }

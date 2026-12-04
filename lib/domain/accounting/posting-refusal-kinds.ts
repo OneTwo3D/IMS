@@ -73,6 +73,10 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'STOCK_IN_TRANSIT', referenceType: 'PurchaseOrder', clearing: 'retried',
     how: 'The landed-cost journal outbox retries it, but gives up after a fixed number of attempts.',
   },
+  bill_payment_ledger_settled: {
+    type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', clearing: 'retried',
+    how: 'The sync worker found the bill already settled, overpaid by this payment, or unable to take a payment in the accounting system and sent nothing. Marking the bill paid again queues a payment (which clears this item), but only once the bill reads unpaid in IMS again, so nothing is guaranteed to raise it.',
+  },
   refund_credit_note: {
     type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', clearing: 'retried',
     how: 'The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time.',
