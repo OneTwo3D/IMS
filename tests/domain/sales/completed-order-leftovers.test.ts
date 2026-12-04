@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  completedOrderLeftoverPlanFingerprint,
   completedOrderLeftoversIsEmpty,
   completedOrderStillHoldsUndispatched,
   planCompletedOrderLeftovers,
@@ -87,4 +88,23 @@ test('the wait rule and the release rule agree: after the planned release and dr
   const after = plan.releases.map((r) => ({ ...alloc(r.allocationId, r.lineId, r.productId, r.warehouseId, Number(r.keepQty)) }))
   const remaining = shipments.filter((s) => s.status !== 'PENDING')
   assert.equal(completedOrderStillHoldsUndispatched(after, remaining), false)
+})
+
+test('plan fingerprint: stable for the same plan whatever the row order, and changes when a draft, a release or a kept shipment changes', () => {
+  const base = {
+    allocations: [alloc('a1', 'L1', 'P1', 'W1', 5), alloc('a2', 'L2', 'P2', 'W1', 2)],
+    shipments: [ship('s1', 'SHIPPED', 'W1', [['L1', 'P1', 2]]), ship('s2', 'PENDING', 'W1', [['L1', 'P1', 2]]), ship('s3', 'PACKED', 'W1', [['L2', 'P2', 1]])],
+    warehouseRefusal: null,
+  }
+  const fp = (input: typeof base) => completedOrderLeftoverPlanFingerprint(planCompletedOrderLeftovers(input))
+  const reference = fp(base)
+  assert.match(reference, /^[0-9a-f]{64}$/)
+  assert.equal(fp({ ...base, allocations: [...base.allocations].reverse(), shipments: [...base.shipments].reverse() }), reference, 'row order does not matter')
+  assert.equal(fp({ ...base, warehouseRefusal: 'x' as never }), reference, 'the live warehouse refusal is not part of the plan identity')
+  // A packed shipment reopened for repack becomes a draft: it was listed as kept, it would now be deleted.
+  assert.notEqual(fp({ ...base, shipments: base.shipments.map((s) => (s.id === 's3' ? { ...s, status: 'PENDING' } : s)) }), reference)
+  // A different release quantity.
+  assert.notEqual(fp({ ...base, allocations: [alloc('a1', 'L1', 'P1', 'W1', 4), base.allocations[1]] }), reference)
+  // A draft's tracking number changes what the operator is told to cancel.
+  assert.notEqual(fp({ ...base, shipments: base.shipments.map((s) => (s.id === 's2' ? { ...s, trackingNumber: 'T1' } : s)) }), reference)
 })

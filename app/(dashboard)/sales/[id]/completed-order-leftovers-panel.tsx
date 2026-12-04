@@ -41,8 +41,8 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
   function confirm() {
     setError('')
     startTransition(async () => {
-      const result = await releaseCompletedOrderLeftovers(orderId, reason, acknowledged)
-      if (!result.success) { setError(result.error ?? 'Failed'); return }
+      const result = await releaseCompletedOrderLeftovers(orderId, reason, acknowledged, view?.planFingerprint ?? '')
+      if (!result.success) { setError(result.error ?? 'Failed'); load(); return }
       setOpen(false)
       setReason('')
       setAcknowledged(false)

@@ -206,9 +206,9 @@ export async function createStockCount(input: unknown): Promise<StockCountResult
         const created = await db.$transaction(async (tx) => {
           // Lock the warehouse's stock-level rows so the snapshot is consistent.
           if (productIds && productIds.length > 0) {
-            await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} AND "productId" = ANY(${productIds}::text[]) FOR UPDATE`
+            await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} AND "productId" = ANY(${productIds}::text[]) ORDER BY "productId", "warehouseId" FOR UPDATE`
           } else {
-            await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} FOR UPDATE`
+            await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} ORDER BY "productId", "warehouseId" FOR UPDATE`
           }
           const levels = await tx.stockLevel.findMany({
             where: { warehouseId, ...(productIds && productIds.length > 0 ? { productId: { in: productIds } } : {}) },
@@ -384,7 +384,7 @@ async function reconcileCountTx(
   const productIds = counted.map((l) => l.productId)
   if (productIds.length > 0) {
     await materialiseStockRowsTx(tx, count.warehouseId, productIds)
-    await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${count.warehouseId} AND "productId" = ANY(${productIds}::text[]) FOR UPDATE`
+    await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${count.warehouseId} AND "productId" = ANY(${productIds}::text[]) ORDER BY "productId", "warehouseId" FOR UPDATE`
   }
   const levels = productIds.length > 0
     ? await tx.stockLevel.findMany({ where: { warehouseId: count.warehouseId, productId: { in: productIds } }, select: { productId: true, quantity: true } })
@@ -704,7 +704,7 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
       const productIds = countedLines.map((l) => l.productId)
       if (productIds.length > 0) {
         await materialiseStockRowsTx(tx, count.warehouseId, productIds)
-        await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${count.warehouseId} AND "productId" = ANY(${productIds}::text[]) FOR UPDATE`
+        await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${count.warehouseId} AND "productId" = ANY(${productIds}::text[]) ORDER BY "productId", "warehouseId" FOR UPDATE`
       }
       const levels = productIds.length
         ? await tx.stockLevel.findMany({ where: { warehouseId: count.warehouseId, productId: { in: productIds } }, select: { productId: true, quantity: true } })
@@ -923,7 +923,7 @@ async function loadCountableProductsTx(tx: Prisma.TransactionClient, productIds:
 
 /** Lock the warehouse's stock rows for these products and return each one's book quantity (0 where there is no row). */
 async function snapshotBookQtyTx(tx: Prisma.TransactionClient, warehouseId: string, productIds: string[]): Promise<Map<string, Prisma.Decimal>> {
-  await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} AND "productId" = ANY(${productIds}::text[]) FOR UPDATE`
+  await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} AND "productId" = ANY(${productIds}::text[]) ORDER BY "productId", "warehouseId" FOR UPDATE`
   const levels = await tx.stockLevel.findMany({ where: { warehouseId, productId: { in: productIds } }, select: { productId: true, quantity: true } })
   return new Map(levels.map((l) => [l.productId, new Prisma.Decimal(l.quantity)]))
 }

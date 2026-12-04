@@ -53,7 +53,7 @@ import {
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
 import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers-text'
-import { completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
+import { completedOrderLeftoversIsEmpty, completedOrderLeftoverPlanFingerprint, LEFTOVER_PLAN_CHANGED_REFUSAL, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 import { loadCompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers-load'
 import { loadReservationSourceRows, type ReservationBreakdownClient } from '@/lib/domain/inventory/reservation-breakdown'
 import {
@@ -584,6 +584,7 @@ async function applyAllocationUpdateInTx(
   userId: string,
   shrinkOnly = false,
   nextAllocations?: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>,
+  reconcileCause = 'a manual allocation edit',
 ): Promise<PendingShipmentReconciliation> {
   let pendingShipmentReconciliation = EMPTY_PENDING_SHIPMENT_RECONCILIATION
   // Switch return_condition_check_enabled, RE-CHECKED under the warehouse row lock (shared; the type change takes it exclusively), so a
@@ -857,7 +858,7 @@ async function applyAllocationUpdateInTx(
   // truth. Same shared rule as the allocator, the deallocation teardown and the rebalancer —
   // a draft the edit still backs is left completely alone (including its tracking number).
   pendingShipmentReconciliation = await reconcilePendingShipments(tx, locked.orderId, {
-    cause: 'a manual allocation edit',
+    cause: reconcileCause,
     userId: userId,
   })
 
@@ -1363,6 +1364,8 @@ export async function discardCancelledOrderShipments(
 export type CompletedOrderLeftoversView = {
   orderRef: string
   plan: CompletedOrderLeftoverPlan
+  /** Identifies this exact plan; the confirm must send it back and is refused if the order's plan has changed since. */
+  planFingerprint: string
   /** Display names for the ids in the plan, so the confirmation shows exactly what will change. */
   productLabels: Record<string, string>
   warehouseLabels: Record<string, string>
@@ -1384,6 +1387,7 @@ async function loadCompletedOrderLeftoversView(
   return {
     orderRef: order.orderNumber ?? order.externalOrderNumber ?? orderId.slice(0, 8),
     plan,
+    planFingerprint: completedOrderLeftoverPlanFingerprint(plan),
     productLabels: Object.fromEntries(products.map((product) => [product.id, `${product.sku} ${product.name}`])),
     warehouseLabels: Object.fromEntries(warehouses.map((warehouse) => [warehouse.id, warehouse.name])),
   }
@@ -1458,6 +1462,7 @@ const releaseCompletedOrderLeftoversSchema = z.object({
   orderId: z.string().min(1),
   reason: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(500, 'The reason is at most 500 characters'),
   acknowledgeWarehouseChecked: z.boolean().optional(),
+  planFingerprint: z.string().max(128),
 })
 
 /**
@@ -1476,10 +1481,11 @@ export async function releaseCompletedOrderLeftovers(
   orderId: string,
   reason: string,
   acknowledgeWarehouseChecked = false,
+  planFingerprint = '',
 ): Promise<{ success: boolean; error?: string; discardedDraftCount?: number; releasedRowCount?: number; releasedQty?: string }> {
   try {
     const session = await requireRole('ADMIN', 'MANAGER')
-    const parsed = releaseCompletedOrderLeftoversSchema.safeParse({ orderId, reason, acknowledgeWarehouseChecked })
+    const parsed = releaseCompletedOrderLeftoversSchema.safeParse({ orderId, reason, acknowledgeWarehouseChecked, planFingerprint })
     if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid input' }
 
     const result = await db.$transaction(async (tx) => {
@@ -1494,6 +1500,8 @@ export async function releaseCompletedOrderLeftovers(
       }
       const plan = await loadCompletedOrderLeftoverPlan(tx, parsed.data.orderId)
       if (completedOrderLeftoversIsEmpty(plan)) return { discarded: 0, releasedRows: 0, releasedQty: toDecimal(0), productIds: [] as string[] }
+      // The confirm is bound to the plan the operator was shown: recomputed here under the order lock, any difference refuses (nothing changed).
+      if (completedOrderLeftoverPlanFingerprint(plan) !== parsed.data.planFingerprint) throw new Error(LEFTOVER_PLAN_CHANGED_REFUSAL)
       // ONE refusal for the whole action: the warehouse could still pick goods for this order. Neither drafts nor allocation change.
       // The ONE exception: no IMS link at all while warehouse writes are held (the store plugin may have created the order), where an operator who checked
       // the warehouse system can acknowledge. A refusal that rests on an IMS link state is never overridden by it.
@@ -1528,6 +1536,7 @@ export async function releaseCompletedOrderLeftovers(
           session.user.id,
           true,
           nextAllocations,
+          'the release of leftover allocation on a completed order',
         )
         releasedQty = releasedQty.add(toDecimal(release.releaseQty))
       }
