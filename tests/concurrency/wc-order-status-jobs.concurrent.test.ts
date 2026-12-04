@@ -148,7 +148,7 @@ mock.module('@/lib/shopping', {
         }
       }
       if (wc.readFails) return { success: false, error: 'WooCommerce: HTTP 503', outcome: { kind: 'read-failed', error: 'HTTP 503' } }
-      const target = status === 'CANCELLED' ? 'cancelled' : (status === 'PROCESSING' ? 'processing' : 'on-hold')
+      const target = status === 'CANCELLED' ? 'cancelled' : (status === 'RELEASED_FROM_HOLD' ? 'processing' : 'on-hold')
       const verdict = classify(wc.status, target)
       if (verdict) return verdict
       // What the connector does right before its PUT.
@@ -1548,4 +1548,30 @@ test('hold release (arm R6): a release that is itself superseded (held again or 
     evaluated++
   }
   assert.equal(evaluated, 2)
+})
+
+test('hold release (arm R7): release then SHIP while the release is still queued — the release is NOT dropped: it clears on-hold, then the completion finds the store in flight', { skip }, async (t) => {
+  const deps = await loadDeps()
+  t.after(() => teardown(deps))
+  const release = releaseKind(deps)
+  let evaluated = 0
+  for (const imsNow of ['SHIPPED', 'COMPLETED', 'DELIVERED']) {
+    resetWc()
+    wc.status = 'on-hold' // the hold landed
+    const { key } = await newRow(deps, release, `release-then-ship-${imsNow}`, imsNow) // released, then moved on before the job ran
+    const run = await release.process({ idempotencyKeys: [key] })
+    assert.equal(run.claimed, 1, `${imsNow}: precondition: claimed`)
+    assert.equal(wc.gets, 1, `${imsNow}: the store was read (not superseded)`)
+    assert.deepEqual(wc.putLog, ['processing'], `${imsNow}: on-hold cleared`)
+    assert.equal(wc.status, 'processing')
+    assert.equal((await rowOf(deps, key)).status, 'SUCCEEDED')
+    evaluated++
+  }
+  assert.equal(evaluated, 3)
+  // Held again or cancelled is still superseded.
+  resetWc()
+  wc.status = 'on-hold'
+  const { key } = await newRow(deps, release, 'release-then-cancel', 'CANCELLED')
+  await release.process({ idempotencyKeys: [key] })
+  assert.equal(wc.gets + wc.puts, 0)
 })

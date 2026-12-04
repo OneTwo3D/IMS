@@ -390,7 +390,7 @@ export async function pushWmsOrderStatusToShopping(
  * runnable connector. A connector with no IMS->store status push returns
  * `{ success: true, skipped: true }` rather than failing the order update.
  */
-export async function pushSalesOrderStatus(orderId: string, status: SalesOrderStatus): Promise<PushOrderStatusResult> {
+export async function pushSalesOrderStatus(orderId: string, status: SalesOrderStatus | 'RELEASED_FROM_HOLD'): Promise<PushOrderStatusResult> {
   const connectors = await listRunnableShoppingConnectorIds()
   if (connectors.length === 0) return { success: true, skipped: true }
 

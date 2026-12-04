@@ -25,6 +25,9 @@ const state = {
   linked: true,
   mappings: [] as Array<{ externalStatus: string; imsStatus: string }>,
   fetchThrows: false,
+  /** Whether the sync log holds IMS's own successful on-hold push for the order (the proof a release needs). */
+  holdProven: true,
+  proofQueries: [] as Row[],
   /** How the store answers a successful PUT: as asked, with another status, or with none. */
   putAnswer: 'as-asked' as 'as-asked' | 'rewrites-to-processing' | 'rewrites-to-on-hold' | 'no-status' | 'prefixed',
 }
@@ -46,6 +49,7 @@ mock.module('@/lib/db', {
       shoppingStatusMapping: { findMany: async () => state.mappings },
       setting: { findMany: async () => [] },
       shoppingSyncLog: {
+        findFirst: async (args: Row) => { state.proofQueries.push(args); return state.holdProven ? { id: 'log-1' } : null },
         create: async ({ data }: { data: Row }) => { state.syncLogs.push(data); return data },
       },
     },
@@ -82,10 +86,12 @@ beforeEach(() => {
   state.linked = true
   state.mappings = []
   state.fetchThrows = false
+  state.holdProven = true
+  state.proofQueries.length = 0
   state.putAnswer = 'as-asked'
 })
 
-async function push(status: 'CANCELLED' | 'ON_HOLD' | 'SHIPPED' | 'PROCESSING') {
+async function push(status: 'CANCELLED' | 'ON_HOLD' | 'SHIPPED' | 'PROCESSING' | 'RELEASED_FROM_HOLD') {
   const { pushImsStatusToWc } = await import('@/lib/connectors/woocommerce/sync/order-status')
   return pushImsStatusToWc('so-1', status)
 }
@@ -130,7 +136,7 @@ test('o3d-6ldlj (a): a PROCESSING order is cancelled / held with one PUT each', 
 
 test('hold release (a): an ON-HOLD store order is moved to processing with ONE PUT, confirmed by the PUT response, and the echo marker is recorded', async () => {
   state.wcStatus = 'on-hold'
-  const outcome = await push('PROCESSING')
+  const outcome = await push('RELEASED_FROM_HOLD')
   assert.equal(state.fetches.length, 1, 'precondition: WooCommerce was asked what state the order is in')
   assert.deepEqual(outcome, { kind: 'pushed' })
   assert.deepEqual(state.puts, [{ path: '/orders/1001', body: { status: 'processing' } }])
@@ -142,11 +148,48 @@ test('hold release (a): an ON-HOLD store order is moved to processing with ONE P
     state.syncLogs.length = 0
     state.wcStatus = 'on-hold'
     state.putAnswer = answer
-    const unconfirmed = await push('PROCESSING')
+    const unconfirmed = await push('RELEASED_FROM_HOLD')
     assert.equal(state.puts.length, 1, `${answer}: precondition: the PUT went out`)
     assert.equal(unconfirmed.kind, 'unconfirmed', answer)
     assert.deepEqual(state.syncLogs, [], `${answer}: nothing recorded as pushed`)
   }
+})
+
+test('hold release (proof): an on-hold store order IMS never put on hold (WooCommerce\'s own unpaid hold: bank transfer, cheque) is NEVER released: needs-operator with a clear cause, zero PUTs; with IMS\'s own on-hold push on record it is released', async () => {
+  state.wcStatus = 'on-hold'
+  state.holdProven = false
+  const outcome = await push('RELEASED_FROM_HOLD')
+  assert.equal(state.fetches.length, 1, 'precondition: the status was read')
+  assert.equal(state.proofQueries.length, 1, 'precondition: the proof was asked for')
+  assert.equal(outcome.kind, 'ineligible')
+  if (outcome.kind === 'ineligible') {
+    assert.equal(outcome.class, 'needs-operator')
+    assert.match(String(outcome.detail), /no record of putting it on hold.*unpaid.*paid/)
+  }
+  assert.deepEqual(state.puts, [], 'no PUT: it could mark an unpaid order as paid')
+  // The proof is IMS's own successful push of on-hold for THIS order and THIS store order.
+  assert.deepEqual(state.proofQueries[0], {
+    where: { direction: 'TO_CONNECTOR', entityType: 'SalesOrder', entityId: 'so-1', externalId: '1001', payload: { path: ['status'], equals: 'on-hold' } },
+    select: { id: true },
+  })
+
+  state.holdProven = true
+  assert.deepEqual(await push('RELEASED_FROM_HOLD'), { kind: 'pushed' })
+  assert.equal(state.puts.length, 1)
+
+  // The proof is only asked for when the store is on-hold: already processing needs none.
+  state.proofQueries.length = 0
+  state.puts.length = 0
+  state.holdProven = false
+  state.wcStatus = 'processing'
+  assert.deepEqual(await push('RELEASED_FROM_HOLD'), { kind: 'already-at-target' })
+  assert.deepEqual([state.proofQueries.length, state.puts.length], [0, 0])
+})
+
+test('hold release (no generic path): a plain PROCESSING request is not pushable (no WooCommerce equivalent), so no generic caller can write processing', async () => {
+  state.wcStatus = 'on-hold'
+  assert.deepEqual(await push('PROCESSING'), { kind: 'not-applicable' })
+  assert.deepEqual([state.fetches.length, state.puts.length], [0, 0])
 })
 
 test('hold release (b): a COMPLETED, REFUNDED or CANCELLED store order is never touched, whatever the mapping says: finalised, ZERO PUTs', async () => {
@@ -157,7 +200,7 @@ test('hold release (b): a COMPLETED, REFUNDED or CANCELLED store order is never 
       state.fetches.length = 0
       state.wcStatus = slug
       state.mappings = mapping ? [{ externalStatus: slug, imsStatus: mapping }] : []
-      const outcome = await push('PROCESSING')
+      const outcome = await push('RELEASED_FROM_HOLD')
       assert.equal(state.fetches.length, 1, `${slug}/${mapping}: precondition: the status was read`)
       assert.deepEqual(outcome, { kind: 'ineligible', wcStatus: slug, class: 'finalised' }, `${slug}/${mapping}`)
       assert.deepEqual(state.puts, [], `${slug}/${mapping}: no PUT over a settled order`)
@@ -170,7 +213,7 @@ test('hold release (b): a COMPLETED, REFUNDED or CANCELLED store order is never 
 test('hold release (c): a store order already at processing (the hold never landed) is a success with ZERO PUTs; any other status needs an operator and sends nothing; an unreadable one is a retry', async () => {
   state.wcStatus = 'processing'
   state.mappings = [{ externalStatus: 'processing', imsStatus: 'ON_HOLD' }]
-  assert.deepEqual(await push('PROCESSING'), { kind: 'already-at-target' })
+  assert.deepEqual(await push('RELEASED_FROM_HOLD'), { kind: 'already-at-target' })
   assert.deepEqual(state.puts, [])
   state.mappings = []
 
@@ -179,7 +222,7 @@ test('hold release (c): a store order already at processing (the hold never land
     state.puts.length = 0
     state.fetches.length = 0
     state.wcStatus = slug
-    const outcome = await push('PROCESSING')
+    const outcome = await push('RELEASED_FROM_HOLD')
     assert.equal(state.fetches.length, 1, `${slug}: precondition: read`)
     assert.equal(outcome.kind, 'ineligible', slug)
     if (outcome.kind === 'ineligible') {
@@ -193,7 +236,7 @@ test('hold release (c): a store order already at processing (the hold never land
 
   state.puts.length = 0
   state.fetchError = 'HTTP 503'
-  assert.deepEqual(await push('PROCESSING'), { kind: 'read-failed', error: 'HTTP 503' })
+  assert.deepEqual(await push('RELEASED_FROM_HOLD'), { kind: 'read-failed', error: 'HTTP 503' })
   assert.deepEqual(state.puts, [], 'a failed read never becomes a blind PUT')
 })
 
@@ -202,7 +245,7 @@ test('hold release (d): the release PUT is refused once IMS no longer wants it (
   for (const [wanted, puts] of [[false, 0], [true, 1]] as const) {
     state.puts.length = 0
     state.wcStatus = 'on-hold'
-    const outcome = await runWithWcAttemptFence({ signal: new AbortController().signal, stillOwned: async () => true, stillWanted: async () => wanted }, () => push('PROCESSING'))
+    const outcome = await runWithWcAttemptFence({ signal: new AbortController().signal, stillOwned: async () => true, stillWanted: async () => wanted }, () => push('RELEASED_FROM_HOLD'))
     assert.equal(state.puts.length, puts, `wanted=${wanted}`)
     assert.equal(outcome.kind, wanted ? 'pushed' : 'error')
   }

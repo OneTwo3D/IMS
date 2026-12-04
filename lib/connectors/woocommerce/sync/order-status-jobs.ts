@@ -48,8 +48,14 @@ import {
 } from '@/lib/domain/integrations/outbox-registry'
 
 const CONNECTOR = 'woocommerce'
-/** The IMS statuses an order released from ON_HOLD can be in (the despatch-pending ones the state machine allows from ON_HOLD). */
-export const WC_RELEASED_FROM_HOLD_IMS_STATUSES: readonly string[] = ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING']
+/**
+ * The IMS statuses an order released from ON_HOLD may be in while the release is still WANTED: the despatch-pending ones the
+ * state machine allows from ON_HOLD, AND the ones it can reach afterwards (shipped, completed, delivered). A release that is
+ * still in back-off when the order ships must not be dropped as superseded: the completion push reads an `on-hold` store
+ * order as not ready and would dead-letter, so the release has to clear the hold first. (The store itself decides, per attempt:
+ * a store order already completed is left alone.)
+ */
+export const WC_RELEASED_FROM_HOLD_IMS_STATUSES: readonly string[] = ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED']
 export const WC_ORDER_STATUS_PUSH_MAX_ATTEMPTS = 8
 
 type StatusPushTxClient = (Prisma.TransactionClient | typeof db) & IntegrationOutboxClient
@@ -59,10 +65,10 @@ export type WcOrderStatusJobDescriptor = {
   operation: 'order.cancel' | 'order.hold' | 'order.release-hold'
   workerId: string
   /** The IMS status handed to the facade, which derives the WooCommerce slug from it. */
-  imsTarget: 'CANCELLED' | 'ON_HOLD' | 'PROCESSING'
+  imsTarget: 'CANCELLED' | 'ON_HOLD' | 'RELEASED_FROM_HOLD'
   /**
    * The IMS statuses the order may be in for the write to still be WANTED. One for cancel / hold; for a hold release the
-   * statuses a released order can be in (it may have been allocated on since), never ON_HOLD (held again) or a closed one.
+   * statuses a released order can be in (allocated or shipped on since), never ON_HOLD (held again) or CANCELLED.
    */
   imsWanted: readonly string[]
   /** The WooCommerce slug being pushed (text only: the connector derives it from `imsTarget`). */
@@ -106,7 +112,7 @@ export const WC_ORDER_HOLD_JOB: WcOrderStatusJobDescriptor = {
 export const WC_ORDER_RELEASE_HOLD_JOB: WcOrderStatusJobDescriptor = {
   operation: INTEGRATION_OUTBOX_OPERATIONS.woocommerce.orderReleaseHold,
   workerId: 'woocommerce-order-release-hold',
-  imsTarget: 'PROCESSING',
+  imsTarget: 'RELEASED_FROM_HOLD',
   imsWanted: WC_RELEASED_FROM_HOLD_IMS_STATUSES,
   wcTarget: 'processing',
   noun: 'hold release',
