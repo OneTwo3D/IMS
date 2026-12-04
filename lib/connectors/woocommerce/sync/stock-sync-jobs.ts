@@ -1,5 +1,5 @@
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityPersisted } from '@/lib/activity-log'
 import { COMPONENT_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
 import { pushStockToWc } from './stock-sync'
 import type { StockSyncReason } from '@/app/generated/prisma/enums'
@@ -178,17 +178,103 @@ async function resolveStockOutboxKey(productId: string, now: Date): Promise<stri
     && newest.lockedAt.getTime() < now.getTime() - WC_STOCK_SYNC_LEASE_MS
   if (!expired) return newest.key
   const nextKey = wcStockSyncGenerationKey(productId, newest.generation + 1)
-  await logActivity({
-    entityType: 'SYNC',
-    action: 'stock_sync_parked_row',
-    tag: 'sync',
-    level: 'WARNING',
-    description: `WooCommerce stock push job ${newest.id} for a product has been PROCESSING past its lease; its worker is presumed dead. It is left parked (unsafe to replay) and the latest stock is queued as a new job. Review the parked row in the outbox admin.`,
-    metadata: { productId, parkedOutboxId: newest.id, lockedAt: newest.lockedAt?.toISOString() ?? null, newIdempotencyKey: nextKey },
-  }).catch(() => undefined)
+  await warnParkedStockRow({ productId, parkedOutboxId: newest.id, lockedAt: newest.lockedAt, nextKey })
   return nextKey
 }
 
+
+/** Stamped on the parked row's `lastError` by whoever is first to open the next generation behind it: the once-only claim on the warning. */
+const PARKED_ROW_MARKER = 'Parked past the drain lease; its worker is presumed dead. Not replayed (unsafe to replay); the latest stock was queued as a newer job.'
+
+/**
+ * The operator-visible warning for a parked stock row, raised ONCE per parked row however many enqueues and sweeps reach it at the same time:
+ * the first caller to stamp the marker on the row (a single conditional UPDATE) writes the entry, the rest see the marker and stay quiet.
+ * The entry names the product's SKU. If the entry cannot be written the marker is taken off again, so the next enqueue or sweep warns instead
+ * of the operator never hearing about the row.
+ */
+async function warnParkedStockRow(input: { productId: string; parkedOutboxId: string; lockedAt: Date | null; nextKey: string }): Promise<void> {
+  const current = await db.integrationOutbox.findUnique({ where: { id: input.parkedOutboxId }, select: { lastError: true } })
+  if (!current) return
+  const previousError = current.lastError
+  if (previousError?.startsWith(PARKED_ROW_MARKER)) return
+  // The marker is PREFIXED to the row's own last error, which the operator reviewing the row still needs; the claim is conditional on that
+  // error being unchanged, so of several racing callers exactly one stamps it.
+  const stamped = previousError ? `${PARKED_ROW_MARKER} | Previous error: ${previousError}` : PARKED_ROW_MARKER
+  const claimed = await db.integrationOutbox.updateMany({
+    where: { id: input.parkedOutboxId, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lastError: previousError },
+    data: { lastError: stamped },
+  })
+  if (claimed.count === 0) return
+  const product = await db.product.findUnique({ where: { id: input.productId }, select: { sku: true } }).catch(() => null)
+  const sku = product?.sku ?? null
+  const written = await logActivityPersisted({
+    entityType: 'SYNC',
+    entityId: input.productId,
+    action: 'stock_sync_parked_row',
+    tag: 'sync',
+    level: 'WARNING',
+    description: `WooCommerce stock push job ${input.parkedOutboxId} for product ${sku ?? input.productId} has been PROCESSING past its lease; its worker is presumed dead. It is left parked (unsafe to replay) and the latest stock is queued as a new job. Review the parked row in the outbox admin.`,
+    metadata: { productId: input.productId, sku, parkedOutboxId: input.parkedOutboxId, lockedAt: input.lockedAt?.toISOString() ?? null, newIdempotencyKey: input.nextKey },
+  })
+  if (written) return
+  console.error(`[wc-stock-sync] could not write the parked-row warning for outbox ${input.parkedOutboxId} (product ${sku ?? input.productId}); will warn again on the next pass`)
+  await db.integrationOutbox.updateMany({
+    where: { id: input.parkedOutboxId, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lastError: stamped },
+    data: { lastError: previousError },
+  }).catch(() => undefined)
+}
+
+/**
+ * THE DRAIN SWEEP FOR PARKED STOCK ROWS. Opening the next generation behind a parked row happens on the next stock change for that product,
+ * so a worker killed mid-push (a deploy restart) with changes folded into its row left the product's WooCommerce stock stale until another
+ * change arrived or the daily reconcile ran. This closes that gap: every stock job still PROCESSING past the drain lease, with no newer
+ * generation behind it, gets the next generation opened as a FORCED push (so it is sent even if it matches the last pushed quantity) and the
+ * parked-row warning raised. The parked row itself is untouched apart from the warning marker.
+ *
+ * IDEMPOTENT under concurrent sweeps and concurrent enqueues: the next generation is one unique key, so every caller lands on the same row
+ * (the create conflict returns it and the payload is merged), and the warning is claimed with a conditional UPDATE. Once a newer generation
+ * exists the parked row no longer qualifies, so a second pass does nothing. Held writes are shadowed by the enqueue, so nothing is queued.
+ */
+export async function sweepParkedWcStockPushRows(options?: { now?: Date; limit?: number }): Promise<{ examined: number; opened: number; errors: string[] }> {
+  const now = options?.now ?? new Date()
+  const out: { examined: number; opened: number; errors: string[] } = { examined: 0, opened: 0, errors: [] }
+  // PARKED ROWS WITH NO NEWER GENERATION, IN THE QUERY. A parked row stays PROCESSING until an operator dead-letters it, so rows that already
+  // have their next generation would otherwise fill the page for ever and hide a newly parked row behind them. "Newer exists" is asked as an
+  // EXACT-KEY probe of the very next generation (`<base>:g<n+1>`), which the unique index on idempotencyKey serves; generations are only ever
+  // opened one past the newest, so a row with any newer generation has this one. The marker is NOT used here: it is stamped before the next
+  // generation is enqueued, so a failed enqueue after a written warning must still be re-swept. The page is bounded by LIMIT.
+  const cutoff = new Date(now.getTime() - WC_STOCK_SYNC_LEASE_MS)
+  const candidates = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT o.id FROM integration_outbox o
+    WHERE o.connector = ${WC_STOCK_SYNC_CONNECTOR} AND o.operation = ${WC_STOCK_SYNC_OPERATION}
+      AND o.status = ${INTEGRATION_OUTBOX_STATUS.PROCESSING}
+      AND o."lockedAt" < ${cutoff}
+      AND NOT EXISTS (
+        SELECT 1 FROM integration_outbox n
+        WHERE n."idempotencyKey" = regexp_replace(o."idempotencyKey", ':g[0-9]+$', '')
+          || ':g' || ((COALESCE(substring(o."idempotencyKey" from ':g([0-9]+)$')::bigint, 0) + 1)::text)
+      )
+    ORDER BY o."lockedAt" ASC
+    LIMIT ${options?.limit ?? 100}`
+  const parked = candidates.length === 0
+    ? []
+    : await db.integrationOutbox.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, orderBy: { lockedAt: 'asc' } })
+  const handled = new Set<string>()
+  for (const row of parked) {
+    out.examined++
+    try {
+      const payload = parseWcStockSyncPayload({ id: row.id, payloadJson: row.payloadJson })
+      if (handled.has(payload.productId)) continue
+      if (await hasNewerStockGeneration(row)) continue
+      handled.add(payload.productId)
+      const queued = await enqueueWcStockSyncJobs([payload.productId], 'IMS_CHANGE', { force: true })
+      if (queued.includes(payload.productId)) out.opened++
+    } catch (error) {
+      out.errors.push(`Parked stock job ${row.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return out
+}
 
 type StockOutboxEnqueue = Omit<Parameters<typeof enqueueIntegrationOutbox>[0], 'connector' | 'operation' | 'idempotencyKey'>
 
@@ -510,6 +596,13 @@ export async function processQueuedWcStockSyncJobs(options?: {
   // about to start, so a job at the back of a 25-row drain cannot age past the lease while it waits, and the drain stops claiming once
   // its wall-clock budget is spent.
   const clock = options?.clock ?? (() => new Date())
+  // The cron drain (no product scope) also opens the next generation behind any stock job a dead worker left PROCESSING past its lease, so the
+  // folded changes in it are pushed now instead of waiting for the next change to that product or the daily reconcile.
+  if (productIds === undefined) {
+    const swept = await sweepParkedWcStockPushRows({ now: clock() })
+    summary.errors.push(...swept.errors)
+  }
+
   const startedAt = clock().getTime()
   const budgetMs = options?.drainBudgetMs ?? WC_DRAIN_CLAIM_BUDGET_MS
   const attempted: string[] = []

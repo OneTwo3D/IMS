@@ -436,6 +436,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Performs the stock push to WooCommerce (drain of the stock queue, a reconcile, or a manual push).'),
   d('lib/connectors/woocommerce/sync/stock-sync-jobs.ts::processQueuedWcStockSyncJobs::enqueueWcStockSyncJobs#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'After a push that outlived the lease, queues one forced stock push so the newest quantity is sent last; goes through the same producer-side hold.'),
+  d('lib/connectors/woocommerce/sync/stock-sync-jobs.ts::sweepParkedWcStockPushRows::enqueueWcStockSyncJobs#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Drain sweep: opens the next generation as a forced stock push behind a job a dead worker left PROCESSING past its lease; goes through the same producer-side hold (shadowed while held).'),
   d('lib/connectors/woocommerce/sync/stock-sync-jobs.ts::enqueueAndProcessImmediateWcStockSync::enqueueWcStockSyncJobs#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Immediate stock sync: enqueues the job rows, then processes them in-process.'),
   d('lib/connectors/woocommerce/sync/stock-sync.ts::safeWcPost::wcPost#1', 'woocommerce', 'stock', 'direct-write', 'not-applicable',

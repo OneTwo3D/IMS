@@ -928,7 +928,7 @@ Stock sync and order allocation use warehouses marked with **Sync to Store**:
 
 If the process that was pushing a product's stock to WooCommerce crashes or is killed, its job stays "processing" in the outbox. IMS never re-runs such a job on its own, because a second send could land an older quantity after a newer one.
 
-- **What you see.** After the job has been processing for more than ten minutes, the next stock change for that product writes a `stock_sync_parked_row` WARNING to the activity log naming the stuck job. The change itself is queued as a new job carrying the latest quantity, so the store is brought up to date normally (while the stock push is on and not held).
+- **What you see.** Once the job has been processing for more than ten minutes, the stock sync run (which runs every few minutes) or the next stock change for that product, whichever comes first, writes a `stock_sync_parked_row` WARNING to the activity log. It names the product's SKU and the stuck job, and it appears once per stuck job. The latest stock is queued at the same time as a new, forced job, so the store is brought up to date within the next run instead of waiting for another change or the daily reconcile (while the stock push is on and not held).
 - **What to do with the parked job.** Nothing is urgent: it no longer blocks the product. Open it in the integration outbox admin, check the product's stock on the store, and when satisfied dead-letter it so it stops showing as processing. Later stock changes do not revive it.
 - **Older jobs are closed.** If an older job for the product is retried or requeued while a newer one exists, IMS closes it as superseded instead of sending its older quantity.
 
