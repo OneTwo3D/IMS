@@ -558,6 +558,10 @@ Navigate to **Purchases > Suppliers** in the sidebar to manage your supplier lis
 - **VAT Number**, **Account Number** and **Delivery Time (days)** -- delivery time shows the average from your PO history beside the figure you enter.
 - **Payment Terms** -- The agreed payment terms (e.g. Net 30, Net 60).
 
+### Deactivating and reactivating a supplier
+
+Each row has an **Edit** button and a **Deactivate** button (hover for the label; the supplier's name is in the label). Deactivate asks you to confirm and names the supplier. A deactivated supplier is no longer offered when you create or edit a purchase order, but its existing purchase orders, receipts and history are kept unchanged and nothing is deleted. Click **Reactivate** on the row to bring it back; reactivating needs no confirmation. The permission needed is the same as for editing a supplier.
+
 ### Importing suppliers from CSV
 
 The supplier CSV (export it from the Suppliers page for the exact columns) carries the supplier's currency and, in the `purchaseTaxType` column, its **default tax rate** as a Xero tax type (for example `INPUT2` for 20% VAT on expenses, `ZERORATEDINPUT` for zero-rated purchases, `NONE` for no VAT). The import sets the supplier's tax rate to the one **active tax rate that can be used for purchases** (used for Purchases or Both) and carries that Xero tax type. If no such rate exists, or more than one does, the row is refused and reported (create the missing Purchases rates from Xero's stored list with **Settings > Accounting > Tax > Import purchase tax rates from Xero**; the first load does this itself); the tax rate is never chosen by name. A blank `purchaseTaxType` leaves an existing supplier's tax rate unchanged. The first-load import (a new installation) is stricter: it refuses a supplier with a blank currency or a blank tax class instead of defaulting them, so a base-currency supplier must say `GBP` explicitly (see `docs/first-load-input-spec.md`).

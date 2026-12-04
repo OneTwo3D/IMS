@@ -18,6 +18,8 @@ import {
 } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { createSupplier, updateSupplier, importSuppliersCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CurrencyRow } from '@/app/actions/currencies'
@@ -361,7 +363,15 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
     setPrevEditId(null)
   }
 
+  const [confirmDeactivate, setConfirmDeactivate] = useState<SupplierRow | null>(null)
+
+  function requestToggleActive(s: SupplierRow) {
+    if (s.active) setConfirmDeactivate(s)
+    else handleToggleActive(s)
+  }
+
   function handleToggleActive(s: SupplierRow) {
+    setConfirmDeactivate(null)
     setToggling(s.id)
     startTransition(async () => {
       await updateSupplier(s.id, { active: !s.active })
@@ -444,12 +454,18 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
                 </TableCell>
                 <TableCell className="px-4">
                   <div className="flex items-center gap-1 justify-end">
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(s)}>
+                    <Button
+                      variant="ghost" size="sm" className="h-7 w-7 p-0"
+                      aria-label={`Edit ${s.name}`} title={`Edit ${s.name}`}
+                      onClick={() => setEditing(s)}
+                    >
                       <Pencil className="h-3 w-3" />
                     </Button>
                     <Button
                       variant="ghost" size="sm" className="h-7 w-7 p-0"
-                      onClick={() => handleToggleActive(s)}
+                      aria-label={s.active ? `Deactivate ${s.name}` : `Reactivate ${s.name}`}
+                      title={s.active ? `Deactivate ${s.name}` : `Reactivate ${s.name}`}
+                      onClick={() => requestToggleActive(s)}
                       disabled={toggling === s.id}
                     >
                       {toggling === s.id
@@ -465,6 +481,21 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
           </TableBody>
         </Table>
       )}
+
+      {(() => {
+        const copy = supplierDeactivateCopy(confirmDeactivate?.name ?? '')
+        return (
+          <ConfirmDialog
+            open={confirmDeactivate !== null}
+            onOpenChange={(open) => { if (!open) setConfirmDeactivate(null) }}
+            title={copy.title}
+            confirmLabel={copy.confirmLabel}
+            destructive
+            description={<ul className="list-disc space-y-1 pl-5">{copy.effects.map((line) => <li key={line}>{line}</li>)}</ul>}
+            onConfirm={() => { if (confirmDeactivate) handleToggleActive(confirmDeactivate) }}
+          />
+        )
+      })()}
 
       {editing !== undefined && (
         <SupplierFormDialog
