@@ -2329,7 +2329,7 @@ export async function ledgerClearsFollowUpRevival(params: {
       ledgerCheckScopeForPost({ type: params.type, connector: params.connector, attemptSyncLogId: params.syncLogId, postingPayload: params.payload }),
       params.loadOperatorLedgerChecks,
     )
-    : { verdict: classifyLedgerSettlement(attempt, probe), liftedByCheckIds: [] as string[], remedy: null }
+    : { verdict: classifyLedgerSettlement(attempt, probe), liftedByCheckIds: [] as string[], consultedCheckIds: [] as string[], remedy: null }
   const verdict = judged.verdict
   if (verdict.outcome === 'clear') {
     return judged.liftedByCheckIds.length > 0 ? { clear: true, liftedByCheckIds: judged.liftedByCheckIds } : { clear: true }
@@ -2843,7 +2843,7 @@ export async function authoriseMoneyPost(
             currency: contenderAttempt.currency,
             date: contenderAttempt.date,
             marker,
-          }), 'post')}`
+          }), contender.own ? 'post' : 'post-rival')}`
           : ''),
     }
   }

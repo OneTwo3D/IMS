@@ -18,6 +18,13 @@ import {
   type LedgerSettlementProbe,
   type SettlementVerdict,
 } from './ledger-settlement-evidence'
+import {
+  classifyLedgerSettlementWithOperatorChecks,
+  describeAttemptForLedgerCheck,
+  describeLedgerCheckRemedy,
+  ledgerCheckScopeForPost,
+  type OperatorLedgerCheck,
+} from './operator-ledger-check'
 
 /**
  * o3d-0m56 — an operator action that looks safe must not be able to post a payment twice.
@@ -283,6 +290,14 @@ export function planManualRetry(params: {
    * default it the other way. An empty map is valid and means every sibling is "possibly the same".
    */
   identity: { orderId: string | null; liveReceipts: LiveReceipts }
+  /**
+   * The operator ledger checks recorded for the TARGET attempt (operator-ledger-check.ts), loaded by the
+   * caller. The target is judged by the same rule the revival gate and the post fence use
+   * (`classifyLedgerSettlementWithOperatorChecks` over `ledgerCheckScopeForPost`): scope is attempt F, the
+   * receipt is F's own. Only the target's verdict reads them; the rivals are judged exactly as before.
+   * Absent = no check applies, the refusing answer.
+   */
+  operatorLedgerChecks?: { connector: string; checks: readonly OperatorLedgerCheck[] }
 }): ManualRetryPlan {
   const { type, reference, target, siblings, ledger } = params
   const moneyMoving = isMoneyMovingSyncType(type)
@@ -387,7 +402,16 @@ export function planManualRetry(params: {
   // simply fail the same way again, which is visible and harmless.
   if (!couldHaveReachedTheLedger(type, target.payload)) return { action: 'allow' }
 
-  const settlement = verdictFor(target)
+  const targetAttempt = describeAttempt(type, target.payload, settlementMarkerFor(target.effectiveToken))
+  const checked = params.operatorLedgerChecks
+    ? classifyLedgerSettlementWithOperatorChecks(
+      targetAttempt,
+      judgedLedger,
+      ledgerCheckScopeForPost({ type, connector: params.operatorLedgerChecks.connector, attemptSyncLogId: target.id, postingPayload: target.payload }),
+      params.operatorLedgerChecks.checks,
+    )
+    : null
+  const settlement = checked ? checked.verdict : verdictFor(target)
   if (settlement.outcome === 'present') {
     return {
       action: 'refuse',
@@ -406,7 +430,17 @@ export function planManualRetry(params: {
       reason: `IMS could not establish whether the attempt for ${reference} already reached the `
         + `ledger (${settlement.reason}). A manual retry is too late for the remote to deduplicate `
         + 'it, so retrying could post a second payment. Check the ledger for an existing payment '
-        + 'against this document before acting.',
+        + 'against this document before acting.'
+        + (checked?.remedy
+          ? ` ${describeLedgerCheckRemedy(checked.remedy, describeAttemptForLedgerCheck({
+            syncLogId: target.id,
+            status: 'FAILED',
+            amount: targetAttempt.amount === null ? null : targetAttempt.amount.toFixed(),
+            currency: targetAttempt.currency,
+            date: targetAttempt.date,
+            marker: settlementMarkerFor(target.effectiveToken),
+          }), 'post')}`
+          : ''),
     }
   }
 

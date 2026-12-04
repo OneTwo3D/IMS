@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import test from 'node:test'
+import test, { describe } from 'node:test'
 
 import {
   deferredRevivalReason,
@@ -13,6 +13,7 @@ import {
 } from '@/lib/domain/accounting/followup-retry-guard'
 import type { LedgerSettlementProbe } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { settlementRecordFingerprint } from '@/lib/domain/accounting/operator-ledger-check'
 import { NO_LIVE_RECEIPTS } from '@/lib/domain/accounting/payment-identity'
 
 /**
@@ -813,4 +814,71 @@ test('a sibling carrying a creditNoteId a PAYMENT does not have is still a conte
     { action: 'allow' },
     'two credit notes offsetting one bill are two legitimate settlements',
   )
+})
+
+/**
+ * The operator ledger check at the manual Retry. The operator's Retry of a FAILED attempt reads the checks
+ * recorded for THAT attempt and its own receipt, under the same rule as the post fence and the revival
+ * gate (judged by `classifyLedgerSettlementWithOperatorChecks`; the caller loads the checks).
+ */
+describe('operator ledger check at the manual retry', () => {
+  const UNREADABLE = { id: 'PAY-H', amount: null, unreadableAmount: '40.005', date: '2026-08-02', reference: null }
+  const BOUND = { tenantId: 'tenant-A', connectionGeneration: 'gen-1' }
+  const unreadableLedger = (): LedgerSettlementProbe =>
+    ({ ok: true, provedComplete: true, records: [UNREADABLE], answeredBy: BOUND }) as unknown as LedgerSettlementProbe
+  const failed = {
+    id: 'log-f', effectiveToken: 'log-f', status: 'FAILED',
+    payload: { ...postable('INV-1'), paymentId: 'pay-f', currency: 'GBP' },
+  }
+  const checkFor = (over: Record<string, unknown> = {}) => ({
+    id: 'chk-1', syncLogId: 'log-f', paymentId: 'pay-f', connector: 'xero', ledgerDocumentId: 'INV-1',
+    ledgerRecordIds: ['PAY-H'], ledgerRecordFingerprints: [settlementRecordFingerprint(UNREADABLE)],
+    tenantId: 'tenant-A', connectionGeneration: 'gen-1', ...over,
+  })
+  const run = (checks: ReturnType<typeof checkFor>[] | undefined, target = failed) => plan({
+    ...scopeArgs, target, siblings: [target], ledger: unreadableLedger(),
+    ...(checks ? { operatorLedgerChecks: { connector: 'xero', checks } } : {}),
+  })
+
+  test('no check: an unreadable record still refuses (unchanged)', () => {
+    const verdict = run(undefined)
+    assert.equal(verdict.action, 'refuse')
+    assert.equal(verdict.action === 'refuse' ? verdict.cause : null, 'ledger-unknown')
+    assert.equal(run([]).action, 'refuse')
+  })
+
+  test('a matching check for this attempt and its receipt lets the retry through', () => {
+    assert.deepEqual(run([checkFor()]), { action: 'allow' })
+  })
+
+  test('a check for a DIFFERENT attempt, receipt, connector, document or connection does not apply', () => {
+    for (const over of [
+      { syncLogId: 'log-other' }, { paymentId: 'pay-other' }, { connector: 'other' },
+      { ledgerDocumentId: 'INV-2' }, { tenantId: 'tenant-B' }, { connectionGeneration: 'gen-2' },
+      { ledgerRecordIds: ['PAY-X'] }, { ledgerRecordFingerprints: ['v1:stale'] },
+    ]) {
+      const refused = run([checkFor(over)])
+      assert.equal(refused.action, 'refuse', JSON.stringify(over))
+      assert.equal(refused.action === 'refuse' ? refused.cause : null, 'ledger-unknown', `${JSON.stringify(over)} stays the unreadable-record hold`)
+    }
+  })
+
+  test('a check never clears a payment IMS can match to the attempt', () => {
+    const matched = { id: 'PAY-M', amount: toDecimal(10), date: '2026-08-01', reference: null }
+    const ledger = { ok: true, provedComplete: true, records: [UNREADABLE, matched], answeredBy: BOUND } as unknown as LedgerSettlementProbe
+    const verdict = plan({
+      ...scopeArgs, target: failed, siblings: [failed], ledger,
+      operatorLedgerChecks: { connector: 'xero', checks: [checkFor()] },
+    })
+    assert.equal(verdict.action, 'refuse')
+    assert.equal(verdict.action === 'refuse' ? verdict.cause : 'n/a', undefined, 'refused as PRESENT, not as an unreadable ledger')
+    assert.match(verdict.action === 'refuse' ? verdict.reason : '', /already holds a settlement/)
+  })
+
+  test('the unreadable-record refusal tells the operator what lifts it, and says Retry reads the check', () => {
+    const verdict = run([])
+    const reason = verdict.action === 'refuse' ? verdict.reason : ''
+    assert.match(reason, /WHAT LIFTS THIS HOLD: open payment PAY-H on document INV-1/)
+    assert.match(reason, /and so does Retry on the Sync Dashboard/)
+  })
 })

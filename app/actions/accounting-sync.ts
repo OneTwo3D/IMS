@@ -22,11 +22,12 @@ import { logActivity } from '@/lib/activity-log'
 import { type BulkRetryConfirmation } from '@/lib/typed-confirmation'
 import { probeLedgerSettlement } from '@/lib/connectors/accounting-settlement-probe'
 import {
-  classifyLedgerSettlement,
   describeAttempt,
   settlementMarkerFor,
 } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { effectiveTokenFor, isMoneyMovingSyncType } from '@/lib/domain/accounting/followup-retry-guard'
+import { judgeAttemptWithOperatorChecks, ledgerCheckScopeForPost } from '@/lib/domain/accounting/operator-ledger-check'
+import { loadOperatorLedgerChecks } from '@/lib/domain/accounting/operator-ledger-check-store'
 import { holdMoneyPostDocumentForTransaction, MONEY_POST_IN_FLIGHT_REFUSAL } from '@/lib/domain/accounting/money-post-lock'
 import { settlementDocumentKey } from '@/lib/domain/accounting/money-post-document'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
@@ -796,11 +797,22 @@ export async function reconcileSettledAccountingSyncRow(
     // Read the ledger BEFORE opening the transaction: a network call inside the scope lock would
     // let one slow remote block every payment enqueue in the system.
     const probe = await probeLedgerSettlement(connector, { type: row.type, payload: row.payload })
-    const settlement = classifyLedgerSettlement(
-      describeAttempt(row.type, row.payload, settlementMarkerFor(effectiveTokenFor(connector, row))),
+    // The operator ledger check is honoured here too, under the rule every other gate uses and in the same
+    // scope (this attempt, its own receipt). A covering check sets the unreadable record(s) aside and the
+    // attempt is judged again against the rest of the ledger, so the second pass can end in `clear` (the
+    // refusal then says nothing matches once those records are set aside, and Retry is the next step), in
+    // `present` on a LATER measurable record (the row closes, as it would without a check, and the audit
+    // entry names the checks that took part) or in `unknown`.
+    const marker = settlementMarkerFor(effectiveTokenFor(connector, row))
+    const judged = await judgeAttemptWithOperatorChecks(
+      describeAttempt(row.type, row.payload, marker),
       probe,
+      ledgerCheckScopeForPost({ type: row.type, connector, attemptSyncLogId: row.id, postingPayload: row.payload }),
+      (scope) => loadOperatorLedgerChecks(db, { syncLogIds: [scope.attemptSyncLogId], paymentId: scope.paymentId, connector: scope.connector }),
     )
-    const decision = decideSettledRowReconciliation({ row, settlement, isMoneyMoving: isMoneyMovingSyncType })
+    const decision = decideSettledRowReconciliation({
+      row, settlement: judged.verdict, isMoneyMoving: isMoneyMovingSyncType, consultedCheckIds: judged.consultedCheckIds,
+    })
     if (!decision.resolve) return { success: false, error: decision.reason }
 
     // Under the scope lock and fenced on FAILED, so this cannot race a retry or an automatic
@@ -851,6 +863,7 @@ export async function reconcileSettledAccountingSyncRow(
         connector,
         type: row.type,
         externalTransactionId: decision.externalTransactionId,
+        ...(decision.consultedCheckIds.length > 0 ? { operatorLedgerCheckIds: decision.consultedCheckIds } : {}),
       },
     })
     revalidatePath('/sync')
