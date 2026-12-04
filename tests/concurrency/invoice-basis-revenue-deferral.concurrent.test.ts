@@ -1702,6 +1702,56 @@ test('no-refund close L6: an order whose goods have all shipped has nothing to r
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// A TRIM'S ALLOCATION REVERSAL IS CAPPED AT THE TRUE OPEN BALANCE: A2's debit less Group B's shipment relief, every earlier refund's
+// relief and earlier reversals (the shared `allocationOpenBalanceFromSources`), not only the earlier reversals.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/** Re-allocation orphaned 3 units whose A2 record says 10 each (30), on an order whose open balance is lower. */
+async function trimOrphaning(rig: Rig, orderId: string, layerId: string) {
+  const { lockSalesOrder, reverseOrphanedAllocationPosting } = await import('@/lib/domain/sales/allocation-service')
+  const orphaned = [{ costLayerId: layerId, qty: '3', unitCostBase: '10', postedUnitCostBase: '10' }]
+  return rig.appDb.$transaction(async (tx) => {
+    await lockSalesOrder(tx as never, orderId)
+    return reverseOrphanedAllocationPosting(tx as never, orderId, orphaned as never)
+  }, { timeout: 30_000 })
+}
+
+const trimReversalCredits = async (rig: Rig, orderId: string) => (await rig.db.accountingSyncLog.findMany({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId } }))
+  .map((row) => ((row.payload as { lines: Array<{ accountCode: string; credit?: number }> }).lines.find((line) => line.credit != null)?.credit ?? 0))
+
+test('a shrink after a PART DISPATCH credits the true open balance (A2 40 less Group B 20 = 20), not the 30 the orphaned units carried nor 40 less reversals', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'invoice-stands')
+    const outcome = await trimOrphaning(rig, fx.orderId, fx.layerId)
+    assert.equal(outcome, 'reversed')
+    assert.deepEqual(await trimReversalCredits(rig, fx.orderId), [20], 'capped at what Group B left open')
+    assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount), 20)
+    assert.equal(await trimOrphaning(rig, fx.orderId, fx.layerId), 'nothing_open', 'and a second shrink finds nothing left to credit')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('a shrink after a dispatch AND a refund nets both reliefs (40 - 20 - 5 = 15)', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'invoice-stands')
+    await rig.db.salesOrderRefund.create({
+      data: { orderId: fx.orderId, totalForeign: 5, totalBase: 5, allocatedReliefAmount: 5, reversalStagingState: 'NOT_STAGED' },
+    })
+    assert.equal(await trimOrphaning(rig, fx.orderId, fx.layerId), 'reversed')
+    assert.deepEqual(await trimReversalCredits(rig, fx.orderId), [15])
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // The Allocated reversal's exception-inbox rows on an INVOICE-basis order: the nightly unwind is the ONLY path, so no row it owns can
 // be marked handled or claimed for a hand-post, and every row clears itself once the debit is reversed or is found not open.
 // ---------------------------------------------------------------------------------------------------------------------------------

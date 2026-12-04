@@ -410,6 +410,7 @@ const tx = {
       }]
     }),
   },
+  salesOrderRefund: { findMany: async () => [] },
   shipment: {
     findFirst: async () => state.journaledShipment,
     // PENDING drafts with their own lines and label metadata, ordered oldest-first exactly as

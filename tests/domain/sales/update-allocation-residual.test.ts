@@ -337,6 +337,7 @@ const tx = {
       return {}
     },
   },
+  salesOrderRefund: { findMany: async () => [] },
   shipment: {
     findFirst: async () => null,
     // Honours the PENDING equality predicate and returns each draft's own lines plus its label
