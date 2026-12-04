@@ -52,11 +52,9 @@ import {
   type PendingShipmentReconciliation,
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
-import {
-  completedOrderLeftoversIsEmpty,
-  loadCompletedOrderLeftoverPlan,
-  type CompletedOrderLeftoverPlan,
-} from '@/lib/domain/sales/completed-order-leftovers'
+import { completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
+import { loadCompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers-load'
+import { loadReservationSourceRows, type ReservationBreakdownClient } from '@/lib/domain/inventory/reservation-breakdown'
 import {
   confirmSalesOrderShipments,
   deleteNonDispatchedShipmentsInTx,
@@ -776,7 +774,8 @@ async function applyAllocationUpdateInTx(
   // an allocation row claiming nothing, which every structural check then reads as a component
   // missing from the set — while the reservation moved by 0.00004.
   // The allocation set is about to change: the warehouse's part of the order must be re-derived.
-  await markWmsScopeDirtyInTx(tx, locked.orderId)
+  // The release action runs only when no warehouse order can still pick goods, and what it frees was never part of what the warehouse was sent.
+  if (!shrinkOnly) await markWmsScopeDirtyInTx(tx, locked.orderId)
   if (requestedQty.lte(0)) {
     await tx.orderAllocation.delete({ where: { id: allocationId } })
   } else {
@@ -1368,7 +1367,7 @@ export type CompletedOrderLeftoversView = {
 }
 
 async function loadCompletedOrderLeftoversView(
-  client: typeof db | Prisma.TransactionClient,
+  client: Prisma.TransactionClient,
   orderId: string,
 ): Promise<CompletedOrderLeftoversView | null> {
   const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { status: true, orderNumber: true, externalOrderNumber: true } })
@@ -1399,11 +1398,49 @@ export async function getCompletedOrderLeftovers(
     await requireRole('ADMIN', 'MANAGER')
     const order = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
     if (!order || order.status !== 'COMPLETED') return { success: true, view: null }
-    const view = await loadCompletedOrderLeftoversView(db, orderId)
+    const view = await db.$transaction((tx) => loadCompletedOrderLeftoversView(tx, orderId))
     if (!view || (completedOrderLeftoversIsEmpty(view.plan) && view.plan.blockedShipments.length === 0)) return { success: true, view: null }
     return { success: true, view }
   } catch (e) {
     return { success: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/**
+ * Reservation drift guard: before a release gives units back, the (product, warehouse) reservation must still cover EVERY known holder (this order's
+ * residual, other orders, production). reservedQty is one aggregate shared by all of them, so if it is lower than the sum of what is known to hold it,
+ * a release would take stock another order is relying on. Refuse, naming the product and warehouse and the remedy; nothing has been changed yet.
+ */
+async function assertReleaseKeepsOtherReservations(tx: Prisma.TransactionClient, orderId: string, plan: CompletedOrderLeftoverPlan): Promise<void> {
+  const scopes = new Map<string, { productId: string; warehouseId: string }>()
+  for (const row of plan.releases) scopes.set(`${row.productId}|${row.warehouseId}`, { productId: row.productId, warehouseId: row.warehouseId })
+  if (scopes.size === 0) return
+  const productIds = [...new Set([...scopes.values()].map((scope) => scope.productId))]
+  const warehouseIds = [...new Set([...scopes.values()].map((scope) => scope.warehouseId))]
+  await lockStockLevels(tx, productIds, warehouseIds)
+  for (const scope of scopes.values()) {
+    const [level, sources, product, warehouse] = await Promise.all([
+      tx.stockLevel.findFirst({ where: scope, select: { reservedQty: true } }),
+      loadReservationSourceRows(tx as unknown as ReservationBreakdownClient, scope),
+      tx.product.findUnique({ where: { id: scope.productId }, select: { sku: true } }),
+      tx.warehouse.findUnique({ where: { id: scope.warehouseId }, select: { name: true } }),
+    ])
+    const reserved = toDecimal(level?.reservedQty ?? 0)
+    // What OTHER holders (other orders, production) are known to hold there. This order's own stale remainder is deliberately not counted: it is what is
+    // being given back. After the release the aggregate must still cover every other holder in full.
+    const knownOthers = sources
+      .filter((row) => !(row.source === 'sales_order' && row.referenceId === orderId))
+      .reduce((sum, row) => sum.add(toDecimal(row.qty)), toDecimal(0))
+    const releasing = plan.releases
+      .filter((row) => row.productId === scope.productId && row.warehouseId === scope.warehouseId)
+      .reduce((sum, row) => sum.add(toDecimal(row.releaseQty)), toDecimal(0))
+    if (reserved.sub(releasing).lt(knownOthers.sub('0.0001'))) {
+      throw new Error(
+        `Cannot release ${releasing.toString()} unit(s) of ${product?.sku ?? scope.productId} at ${warehouse?.name ?? scope.warehouseId}: the stock level reserves ${reserved.toString()} `
+        + `and other orders or production are known to hold ${knownOthers.toString()} there, so releasing would take stock another order relies on. Nothing was changed. `
+        + 'Correct the reservation first (Analytics > Stock Allocations shows the difference for this product and warehouse), then try again.',
+      )
+    }
   }
 }
 
@@ -1445,7 +1482,9 @@ export async function releaseCompletedOrderLeftovers(
       }
       const plan = await loadCompletedOrderLeftoverPlan(tx, parsed.data.orderId)
       if (completedOrderLeftoversIsEmpty(plan)) return { discarded: 0, releasedRows: 0, releasedQty: toDecimal(0), productIds: [] as string[] }
-      if (plan.drafts.length > 0 && plan.draftRefusal) throw new Error(plan.draftRefusal)
+      // ONE refusal for the whole action: the warehouse could still pick goods for this order. Neither drafts nor allocation change.
+      if (plan.warehouseRefusal) throw new Error(plan.warehouseRefusal)
+      await assertReleaseKeepsOtherReservations(tx, parsed.data.orderId, plan)
 
       const orderRef = order.orderNumber ?? order.externalOrderNumber ?? parsed.data.orderId.slice(0, 8)
       const { discarded } = await deleteNonDispatchedShipmentsInTx(tx, parsed.data.orderId, order, { userId: session.user.id }, {
@@ -1453,6 +1492,7 @@ export async function releaseCompletedOrderLeftovers(
         action: 'completed_order_drafts_discarded',
         orderKind: 'completed order',
         reason: parsed.data.reason,
+        markWmsDirty: false,
       })
       let releasedQty = toDecimal(0)
       // The complete set of rows this release leaves on the order. Declared to the accounting guard, which refuses any set that drops a row

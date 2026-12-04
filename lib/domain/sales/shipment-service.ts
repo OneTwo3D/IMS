@@ -805,7 +805,7 @@ export async function deleteNonDispatchedShipmentsInTx(
   orderId: string,
   order: { orderNumber: string | null; externalOrderNumber: string | null },
   audit: { userId?: string | null },
-  opts: { statuses: Array<'PENDING' | 'PICKING' | 'PACKED'>; action: string; orderKind: string; reason: string | null },
+  opts: { statuses: Array<'PENDING' | 'PICKING' | 'PACKED'>; action: string; orderKind: string; reason: string | null; markWmsDirty?: boolean },
 ): Promise<{ discarded: DiscardedCancelledShipment[] }> {
   const doomed = await tx.shipment.findMany({
     where: { orderId, status: { in: opts.statuses } },
@@ -855,7 +855,7 @@ export async function deleteNonDispatchedShipmentsInTx(
     },
   })
   await tx.shipment.deleteMany({ where: { id: { in: discarded.map((row) => row.id) } } })
-  await markWmsScopeDirtyInTx(tx, orderId)
+  if (opts.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, orderId)
   return { discarded }
 }
 

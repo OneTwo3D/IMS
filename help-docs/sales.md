@@ -292,13 +292,24 @@ is left to ship. **Admin and Manager** users see **Release leftover allocation /
 the completed order's page, but only when there is something to release or discard. It lists exactly
 what will change (the draft shipments to delete, and per line, product and warehouse the allocation to
 release), asks for a **reason** (required, kept in the activity log) and a confirmation. It then, in
-one step: deletes the order's draft shipments, and releases each allocation down to what shipped, back
-to stock, through the same release as a normal deallocation, so stock and the Allocated Inventory
-accounting reversal move the same way. Allocation behind shipped units is never released, and a
-shipment in picking or packing is never touched (dispatch it instead). Draft shipments are **not**
-discarded, and nothing at all changes, when the order has been sent to the warehouse or has a recorded
-despatch: sort the warehouse order out first. Safe to repeat: with nothing left it does nothing. The
-nightly run then reverses the order's Allocated Inventory itself; do not post it by hand.
+one step: deletes the order's draft shipments, and releases each allocation row down to **everything
+committed to shipments from it, shipped or in picking or packing**, back to stock, through the same
+release as a normal deallocation. The release itself may queue the **DR Inventory / CR Allocated
+Inventory** reversal for the released units (the nightly run then finds nothing left to wait on and does
+not reverse them a second time); do not post it by hand.
+
+It **refuses as a whole, changing nothing (neither drafts nor allocation)**, when the warehouse could
+still pick goods for the order: a warehouse order exists that is not proven finished (still open there,
+a create in flight or of unknown outcome, parked with an order that may exist, part of what was sent not
+yet despatched, or the sent scope changed afterwards), or the order has no push record while warehouse
+writes are held and one may have been created elsewhere. It goes ahead when no warehouse order was ever
+created, or the warehouse order is finished (cancelled there, or everything that was sent has been
+despatched and recorded in IMS). It also refuses, naming the product and warehouse, when the stock
+level's reservation is lower than what other orders or production are known to hold there, because
+releasing would take stock another order relies on; correct the reservation first (the Analytics Stock
+Allocations report shows the difference). A shipment in picking or packing is never touched, and
+allocation behind it stays, so the nightly run keeps waiting on such an order until it is dispatched.
+Safe to repeat: with nothing left it does nothing.
 
 #### Reopening a picked or packed shipment
 

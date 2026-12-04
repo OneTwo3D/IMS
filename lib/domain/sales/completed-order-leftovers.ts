@@ -71,7 +71,7 @@ export type LeftoverRelease = {
   productId: string
   warehouseId: string
   allocatedQty: string
-  /** What stays: the quantity committed to shipments (shipped, or picked / packed) from this scope. */
+  /** What stays: the quantity committed to shipments (shipped, or picking / packed) from this scope. */
   keepQty: string
   releaseQty: string
 }
@@ -80,38 +80,21 @@ export type LeftoverBlockedShipment = { id: string; status: string }
 
 export type CompletedOrderLeftoverPlan = {
   drafts: LeftoverDraft[]
-  /** Why the drafts cannot be discarded (a warehouse order was pushed, or a despatch was recorded). Null when they can. */
-  draftRefusal: string | null
+  /**
+   * Why NOTHING here may be changed: the warehouse could still pick goods for this order (a warehouse order may exist and is not proven
+   * finished, or the push left no link under the write hold). Null = no warehouse order is in the way. It refuses drafts AND allocation.
+   */
+  warehouseRefusal: string | null
   releases: LeftoverRelease[]
   /** Shipments in PICKING / PACKED: committed, never touched here. Allocation behind them stays. */
   blockedShipments: LeftoverBlockedShipment[]
-}
-
-export type WmsLinkEvidence = {
-  externalOrderId: string | null
-  pushedAt: Date | null
-  cancelledAt: Date | null
-  despatchSettledAt: Date | null
-  despatchApplicationCount: number
-}
-
-/** The refusal text when a warehouse order exists for the order. Null = no WMS evidence in the way of discarding a draft. */
-export function wmsDraftDiscardRefusal(link: WmsLinkEvidence | null): string | null {
-  if (!link) return null
-  if (link.despatchApplicationCount > 0 || link.despatchSettledAt) {
-    return 'This order has a recorded warehouse despatch, so its draft shipments are tied to warehouse evidence and are not discarded here.'
-  }
-  if ((link.externalOrderId || link.pushedAt) && !link.cancelledAt) {
-    return 'This order has been sent to the warehouse (a live warehouse order exists), so its draft shipments are not discarded here. Cancel or resolve the warehouse order first.'
-  }
-  return null
 }
 
 /** Pure planner: what the release action would change, from the order's current rows. */
 export function planCompletedOrderLeftovers(input: {
   allocations: Array<LeftoverAllocationRow & { id: string }>
   shipments: Array<LeftoverShipment & { id: string }>
-  link: WmsLinkEvidence | null
+  warehouseRefusal: string | null
 }): CompletedOrderLeftoverPlan {
   const drafts: LeftoverDraft[] = input.shipments
     .filter((shipment) => shipment.status === 'PENDING')
@@ -145,39 +128,9 @@ export function planCompletedOrderLeftovers(input: {
       releaseQty: release.toString(),
     })
   }
-  return { drafts, draftRefusal: drafts.length > 0 ? wmsDraftDiscardRefusal(input.link) : null, releases, blockedShipments }
+  return { drafts, warehouseRefusal: input.warehouseRefusal, releases, blockedShipments }
 }
 
 export function completedOrderLeftoversIsEmpty(plan: CompletedOrderLeftoverPlan): boolean {
   return plan.drafts.length === 0 && plan.releases.length === 0
-}
-
-type LeftoverReadClient = Pick<Prisma.TransactionClient, 'orderAllocation' | 'shipment' | 'wmsOrderPushLink'>
-
-/** Reads the order's rows and plans. Run inside the order-locked transaction for the action, or on `db` for the preview. */
-export async function loadCompletedOrderLeftoverPlan(client: LeftoverReadClient, orderId: string): Promise<CompletedOrderLeftoverPlan> {
-  const [allocations, shipments, link] = await Promise.all([
-    client.orderAllocation.findMany({ where: { orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } }),
-    client.shipment.findMany({
-      where: { orderId },
-      select: { id: true, status: true, warehouseId: true, trackingNumber: true, shippingService: true, lines: { select: { lineId: true, productId: true, qty: true } } },
-    }),
-    client.wmsOrderPushLink.findUnique({
-      where: { orderId },
-      select: { externalOrderId: true, pushedAt: true, cancelledAt: true, despatchSettledAt: true, _count: { select: { despatchApplications: true } } },
-    }),
-  ])
-  return planCompletedOrderLeftovers({
-    allocations,
-    shipments: shipments.map((shipment) => ({ ...shipment, status: String(shipment.status) })),
-    link: link
-      ? {
-        externalOrderId: link.externalOrderId,
-        pushedAt: link.pushedAt,
-        cancelledAt: link.cancelledAt,
-        despatchSettledAt: link.despatchSettledAt,
-        despatchApplicationCount: link._count.despatchApplications,
-      }
-      : null,
-  })
 }

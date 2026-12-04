@@ -2638,7 +2638,7 @@ export async function applyAllocationReservationDelta(
       throw new Error(
         `Cannot release ${qty.toString()} reserved unit(s) of product ${row.productId} @ ${row.warehouseId}: `
         + 'reservedQty is lower than the release, or no stock level exists. Releasing anyway would '
-        + 'zero the reservations of other orders sharing this product/warehouse (o3d-4kfh).',
+        + 'zero the reservations of other orders sharing this product/warehouse.',
       )
     }
     releasedAny = true

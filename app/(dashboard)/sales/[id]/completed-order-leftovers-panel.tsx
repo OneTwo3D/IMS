@@ -64,7 +64,8 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
           )}
         </div>
       </div>
-      {hasWork && <Button size="sm" variant="outline" onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
+      {plan.warehouseRefusal && <p className="text-sm text-destructive">{plan.warehouseRefusal}</p>}
+      {hasWork && !plan.warehouseRefusal && <Button size="sm" variant="outline" onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
@@ -73,15 +74,11 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
             {plan.drafts.length > 0 && (
               <div>
                 <p className="font-medium">Draft shipments that will be deleted</p>
-                {plan.draftRefusal
-                  ? <p className="text-destructive">{plan.draftRefusal}</p>
-                  : (
-                    <ul className="list-disc pl-5">
-                      {plan.drafts.map((draft) => (
-                        <li key={draft.id}>{warehouse(draft.warehouseId)}: {draft.lineCount} line(s), {draft.totalQty} unit(s){draft.trackingNumber ? `, tracking ${draft.trackingNumber} (cancel the label with the carrier if unused)` : ''}</li>
-                      ))}
-                    </ul>
-                  )}
+                <ul className="list-disc pl-5">
+                  {plan.drafts.map((draft) => (
+                    <li key={draft.id}>{warehouse(draft.warehouseId)}: {draft.lineCount} line(s), {draft.totalQty} unit(s){draft.trackingNumber ? `, tracking ${draft.trackingNumber} (cancel the label with the carrier if unused)` : ''}</li>
+                  ))}
+                </ul>
               </div>
             )}
             {plan.releases.length > 0 && (
@@ -89,12 +86,13 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
                 <p className="font-medium">Allocation that will be released back to stock</p>
                 <ul className="list-disc pl-5">
                   {plan.releases.map((row) => (
-                    <li key={row.allocationId}>{product(row.productId)} at {warehouse(row.warehouseId)}: release {row.releaseQty} (allocated {row.allocatedQty}, keeps {row.keepQty} that shipped or is committed)</li>
+                    <li key={row.allocationId}>{product(row.productId)} at {warehouse(row.warehouseId)}: release {row.releaseQty} (allocated {row.allocatedQty}, keeps {row.keepQty} committed to shipments, shipped or in picking or packing)</li>
                   ))}
                 </ul>
-                <p className="text-muted-foreground mt-1">Stock and the Allocated Inventory accounting move the same way as a normal deallocation. Allocation backing shipped units is never released.</p>
+                <p className="text-muted-foreground mt-1">Stock and the Allocated Inventory accounting move the same way as a normal deallocation. Allocation behind units committed to shipments is never released.</p>
               </div>
             )}
+            {plan.warehouseRefusal && <p className="text-destructive" data-testid="leftovers-warehouse-refusal">{plan.warehouseRefusal}</p>}
             <div className="space-y-1">
               <Label htmlFor="leftovers-reason">Reason (required, kept in the activity log)</Label>
               <Textarea id="leftovers-reason" value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} />
@@ -103,7 +101,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)} disabled={pending}>Cancel</Button>
-            <Button onClick={confirm} disabled={pending || reason.trim().length < 5 || Boolean(plan.draftRefusal && plan.drafts.length > 0)}>
+            <Button onClick={confirm} disabled={pending || reason.trim().length < 5 || Boolean(plan.warehouseRefusal)}>
               {pending ? 'Working...' : 'Confirm release'}
             </Button>
           </DialogFooter>

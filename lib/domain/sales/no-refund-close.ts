@@ -53,6 +53,35 @@ export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'external
 
 export type NoRefundCloseAssessment = { eligible: true } | { eligible: false; reason: string }
 
+/**
+ * Is the warehouse order behind this link proven FINISHED, so that the warehouse can no longer pick goods for the order? The one repo rule for it
+ * (the no-refund close and the completed-order leftovers release share it). Eligible = finished or nothing live: CANCELLED at the warehouse, a failed
+ * or parked push that provably created nothing, or a SYNCED / MERGED order whose whole sent scope was despatched and applied with no unsent scope change.
+ * Everything else (an order still open there, a create in flight or of unknown outcome, an unfinished despatch, a changed scope) is "may still pick".
+ */
+export function assessWarehouseOrderFinished(link: NoRefundCloseWmsLink, thenDo = 'close the order here'): NoRefundCloseAssessment {
+  // CANCELLED: the warehouse order was withdrawn. VALIDATION_FAILED / DEAD_LETTER leave nothing behind ONLY when no warehouse order exists and no create was
+  // ever dispatched: the push sweep also parks DEAD_LETTER when a real warehouse order may exist (a cancel it could not confirm, a merged or foreign id, an exhausted
+  // verify), and a closed order leaves the dispatch poll, so a later despatch would never be seen.
+  if (link.state === 'CANCELLED') return { eligible: true }
+  if (link.state === 'VALIDATION_FAILED' || link.state === 'DEAD_LETTER') {
+    if (createNeverDispatched(link)) return { eligible: true }
+    return {
+      eligible: false,
+      reason: 'The warehouse push for this order failed or was parked, but it may already have created an order there (an id is recorded, a create was dispatched, or a cancel was not confirmed). Check with the warehouse first: if it holds no order for this one, cancel or clear the push, then ' + thenDo + '.',
+    }
+  }
+  // SYNCED / MERGED with the warehouse's part despatched and applied: nothing more will come from it and IMS never cancels it there, so it is not "live"
+  // unless the scope changed or part of it is still undespatched.
+  if ((link.state === 'SYNCED' || link.state === 'MERGED') && link.sentScopeDespatched && !link.scopeOpen) return { eligible: true }
+  return {
+    eligible: false,
+    reason: link.despatchSettledAt || link.sentScopeDespatched || link.scopeOpen
+      ? 'IMS cannot show that everything the warehouse was sent has been despatched (part of it is undespatched, the sent scope changed afterwards, or the despatch was not recorded against this order). Check with the warehouse first, then ' + thenDo + '.'
+      : 'The warehouse still holds an order for this one that has not finished despatching, and the part not despatched would stay live there. Let the warehouse finish it, or have it cancelled at the warehouse, then ' + thenDo + '.',
+  }
+}
+
 /** The `action` of the activity-log entry the close writes. It is only the entry the operator reads: a repeated close is recognised by the durable `noRefundClosedAt` column, not by this row. */
 export const NO_REFUND_CLOSE_ACTION = 'closed_without_refund_invoice_gone'
 
@@ -83,26 +112,8 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
   }
   const link = facts.wmsLink
   if (link) {
-    // CANCELLED: the warehouse order was withdrawn. VALIDATION_FAILED / DEAD_LETTER leave nothing behind ONLY when no warehouse order exists and no create was
-    // ever dispatched: the push sweep also parks DEAD_LETTER when a real warehouse order may exist (a cancel it could not confirm, a merged or foreign id, an exhausted
-    // verify), and a closed order leaves the dispatch poll, so a later despatch would never be seen.
-    if (link.state === 'CANCELLED') return { eligible: true }
-    if (link.state === 'VALIDATION_FAILED' || link.state === 'DEAD_LETTER') {
-      if (createNeverDispatched(link)) return { eligible: true }
-      return {
-        eligible: false,
-        reason: 'The warehouse push for this order failed or was parked, but it may already have created an order there (an id is recorded, a create was dispatched, or a cancel was not confirmed). Check with the warehouse first: if it holds no order for this one, cancel or clear the push, then close the order here.',
-      }
-    }
-    // SYNCED / MERGED with the warehouse's part despatched and applied: nothing more will come from it and IMS never cancels it there, so it is not "live"
-    // unless the scope changed or part of it is still undespatched.
-    if ((link.state === 'SYNCED' || link.state === 'MERGED') && link.sentScopeDespatched && !link.scopeOpen) return { eligible: true }
-    return {
-      eligible: false,
-      reason: link.despatchSettledAt || link.sentScopeDespatched || link.scopeOpen
-        ? 'IMS cannot show that everything the warehouse was sent has been despatched (part of it is undespatched, the sent scope changed afterwards, or the despatch was not recorded against this order). Check with the warehouse first, then close the order here.'
-        : 'The warehouse still holds an order for this one that has not finished despatching, and the part not despatched would stay live there. Let the warehouse finish it, or have it cancelled at the warehouse, then close the order here.',
-    }
+    const finished = assessWarehouseOrderFinished(link)
+    if (!finished.eligible) return finished
   }
   return { eligible: true }
 }
