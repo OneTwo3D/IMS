@@ -96,7 +96,7 @@ export const PAYMENT_ACCOUNT_MAP_KEY = 'accounting_payment_account_map'
 /** Present ('true') while a mapping of unknown provenance is held for confirmation. See the header. */
 export const XERO_ACCOUNT_MAPPING_UNCONFIRMED_KEY = 'xero_account_mapping_unconfirmed'
 
-const SYNC_ENABLED_KEY = 'xero_sync_enabled'
+export const SYNC_ENABLED_KEY = 'xero_sync_enabled'
 
 /** The account roles (twenty), derived from the settings module's own key list so a sixteenth is covered. */
 export const XERO_ACCOUNT_ROLE_KEYS: readonly string[] = XERO_SETTING_KEYS.filter(
@@ -177,7 +177,7 @@ export async function readPreviousMappingOrganisation(
 }
 
 /** A mapping row counts as present when it holds something other than the empty defaults. */
-function holdsMapping(key: string, value: string): boolean {
+export function holdsMapping(key: string, value: string): boolean {
   const trimmed = value.trim()
   if (trimmed === '') return false
   return !(key === PAYMENT_ACCOUNT_MAP_KEY && trimmed === '{}')
@@ -234,6 +234,25 @@ async function readSyncEnabled(tx: AccountMappingRebindTx): Promise<boolean> {
   return (await tx.setting.findUnique({ where: { key: SYNC_ENABLED_KEY } }))?.value?.trim() === 'true'
 }
 
+export type MappingResetDecision = 'same' | 'stamp-only' | 'hold' | 'clear'
+
+/**
+ * THE ONE SPELLING of the rebind rule, as a pure verdict: what a bind to `newTenantId` must do to the account mapping.
+ * `bindXeroTenant` (through `resetAccountMappingForOrganisationChange`) and the raw-SQL pin writers
+ * (`establishXeroPinRaw`) both ask it, so they cannot disagree.
+ *
+ *   same        the previous organisation is KNOWN to be the new one: touch nothing.
+ *   stamp-only  the organisation changed or is unproven but nothing is mapped: clear caches, own the empty slate.
+ *   hold        unproven provenance WITH a mapping: keep it, hold sync, stamp nothing.
+ *   clear       KNOWN different with a mapping: clear every mapped piece, then own the empty slate.
+ */
+export function mappingResetDecision(params: { previousTenantId: string | null; newTenantId: string; mappingPresent: boolean }): MappingResetDecision {
+  if (params.previousTenantId !== null && params.previousTenantId === params.newTenantId) return 'same'
+  if (!params.mappingPresent) return 'stamp-only'
+  if (params.previousTenantId === null) return 'hold'
+  return 'clear'
+}
+
 /**
  * Apply the rebind rule inside the binding transaction. Call it AFTER the binding rows are written and
  * pass the organisation read BEFORE them.
@@ -247,7 +266,8 @@ export async function resetAccountMappingForOrganisationChange(
 
   // KNOWN SAME (the stamp, or a token row that pre-dates any hold, names the organisation being bound):
   // nothing about the organisation changed, so nothing is cleared, the chart cache included.
-  if (previous.tenantId !== null && previous.tenantId === newTenantId) {
+  const decision = mappingResetDecision({ previousTenantId: previous.tenantId, newTenantId, mappingPresent: presence.any })
+  if (decision === 'same') {
     await writeStamp(tx, newTenantId)
     return { kind: 'none' }
   }
@@ -263,7 +283,7 @@ export async function resetAccountMappingForOrganisationChange(
 
   // Nothing mapped: nothing else to clear or hold. Stamp the organisation (which also retires a hold: with
   // no mapping left there is nothing to be unsure about).
-  if (!presence.any) {
+  if (decision === 'stamp-only') {
     await writeStamp(tx, newTenantId)
     return { kind: 'none' }
   }
@@ -273,7 +293,7 @@ export async function resetAccountMappingForOrganisationChange(
   // UNKNOWN or HELD, with a mapping: keep it, hold sync, stamp nothing, PERSIST the hold. While a hold is
   // active the previous organisation is `hold`, so a second consent (to the same organisation or a
   // different one) lands here again and cannot promote a token row into ownership.
-  if (previous.tenantId === null) {
+  if (decision === 'hold') {
     await setHold(tx)
     if (syncWasEnabled) await tx.setting.deleteMany({ where: { key: { in: [SYNC_ENABLED_KEY] } } })
     return { kind: 'unconfirmed', previous, keptKeys: presence.settingKeys, chartRowsCleared, syncWasEnabled }
