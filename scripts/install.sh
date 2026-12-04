@@ -10964,6 +10964,8 @@ CRON_JOBS=(
   "*/15 * * * *|delivery-status|Delivery Status Check"
   "*/15 * * * *|refund-reservation-release|Refund Reservation Release"
   "*/15 * * * *|wc-withdrawal-sweep|WooCommerce Withdrawal Sweep"
+  "15 * * * *|wms-watchdog|WMS Silent-Failure Watchdog"
+  "25 * * * *|read-sync-liveness|Read-Sync Liveness Alarm"
 )
 
 # A cron schedule in words, for the summary: "HH:MM daily", "hourly", "every N min", or the expression.

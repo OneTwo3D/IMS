@@ -66,6 +66,14 @@ export type WooSeamInput = {
   context?: ProducerDecisionContext
 }
 
+/**
+ * Whether the producer hold would shadow this operation, answered WITHOUT recording a shadow. It is the same verdict the seam
+ * below asks, so a caller that wants to skip a whole batch of held work asks one rule, not a second copy of it.
+ */
+export function wooProducerWouldShadow(operation: WooOperation, obligationAt?: Date, context?: ProducerDecisionContext): boolean {
+  return producerSeamVerdict('woocommerce', operation, obligationAt, context).kind === 'shadow'
+}
+
 export async function wooProducerSeam(input: WooSeamInput): Promise<WooSeamAnswer> {
   let obligationAt = input.obligationAt
   if (obligationAt === undefined && input.resolveObligationAt) {

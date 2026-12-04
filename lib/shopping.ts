@@ -27,7 +27,7 @@ import type { WmsOrderStatusMeta } from '@/lib/connectors/woocommerce/sync/wms-s
 export type { WmsOrderStatusMeta } from '@/lib/connectors/woocommerce/sync/wms-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { wooDrainHold } from '@/lib/connectors/woocommerce/producer-egress'
-import { wooProducerSeam, type WooShadow } from '@/lib/connectors/woocommerce/producer-seam'
+import { wooProducerSeam, wooProducerWouldShadow, type WooShadow } from '@/lib/connectors/woocommerce/producer-seam'
 import { getShoppingConnector, SHOPPING_CONNECTORS, type ShoppingConnectorId } from '@/lib/connectors/shopping-registry'
 
 /**
@@ -347,6 +347,22 @@ export async function pushPartialShipmentToShopping(
  * can see it (WooCommerce writes `_oti_wms_*` meta the companion plugin renders). WMS- and
  * storefront-neutral; a second storefront implements its own surface.
  */
+/**
+ * Whether every runnable storefront connector would hold the WMS-status push (the producer hold keeps it as a shadow). Asks the verdict
+ * {@link pushWmsOrderStatusToShopping} itself asks, and records nothing, so a sweep can skip the whole batch instead of shadowing each order.
+ * False when no connector is runnable (that is the caller's own skip, not a hold).
+ */
+export async function wmsOrderStatusPushHeld(): Promise<boolean> {
+  const connectors = await listRunnableShoppingConnectorIds()
+  if (connectors.length === 0) return false
+  return connectors.every((connector) => {
+    switch (connector) {
+      case 'woocommerce':
+        return wooProducerWouldShadow('order.wms-status-meta')
+    }
+  })
+}
+
 export async function pushWmsOrderStatusToShopping(
   orderId: string,
   input: WmsOrderStatusMeta,
