@@ -233,7 +233,7 @@ it will **not** restore stage on the new owner's behalf.
      `provision-xero-demo.ts` re-pins with the same account-mapping rule as an OAuth reconnect: a re-pin to a NEW
      organisation clears the previous organisation's account codes, payment-account map, tax types and cached chart
      (and switches sync off); the same organisation keeps them; a mapping with no recorded owner makes the script
-     refuse before writing the pin (confirm the mapping owner in the Xero settings, or clear it, then run again).
+     refuse before writing the pin. After a Demo reset that mapping is the previous organisation's, so do **not** confirm its owner in the Xero settings (that stamps the stale values as owned); run again with `provision-xero-demo.ts --clear-mapping`, which clears it exactly as a known organisation change does, in the same transaction as the pin. The pin transaction takes the same locks as the OAuth reconnect.
 
      If you clear the pin from the database instead, use
      `provision-xero-demo.ts --clear-tenant-pin` — it deletes the pin **and** records the release on

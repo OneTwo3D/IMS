@@ -95,3 +95,42 @@ test('an empty slate is simply stamped', { skip }, async () => {
     assert.equal(await setting(db, 'xero_expected_tenant_id'), NEW_ORG)
   })
 })
+
+test('--clear-mapping: an ownerless mapping is cleared like a known change, in the same transaction', { skip }, async () => {
+  const { establishXeroPinRaw } = await import('@/lib/connectors/xero/raw-pin-establishment')
+  await inRolledBackTransaction(async (db) => {
+    await seedMapping(db, null)
+    await db.query(`insert into tax_rate_components (id, tax_rate_id, name, rate, accounting_tax_type, updated_at) values ('rawpin-comp', 'rawpin-rate', 'c', 0.1, 'TAX009', now() - interval '1 day')`)
+    const outcome = await establishXeroPinRaw(db, NEW_ORG, { clearOwnerlessMapping: true })
+    assert.equal(outcome.decision, 'clear')
+    assert.equal(await setting(db, 'xero_expected_tenant_id'), NEW_ORG)
+    assert.equal(await setting(db, 'xero_sales_account'), null)
+    assert.equal(await setting(db, 'xero_sync_enabled'), null)
+    assert.equal(await setting(db, 'xero_account_mapping_tenant_id'), NEW_ORG)
+    assert.equal((await db.query(`select 1 from tax_rates where id = 'rawpin-rate' and accounting_tax_type is null`)).rowCount, 1)
+    assert.equal((await db.query(`select 1 from accounting_accounts where id = 'rawpin-acct'`)).rowCount, 0)
+    assert.equal((await db.query(`select 1 from tax_rate_components where accounting_tax_type is not null`)).rowCount, 0)
+    assert.equal((await db.query(`select 1 from tax_rate_components where id = 'rawpin-comp' and updated_at > now() - interval '1 hour'`)).rowCount, 1, 'updated_at bumped')
+  })
+})
+
+test('the refusal points at --clear-mapping, not at confirming the owner', { skip }, async () => {
+  const { establishXeroPinRaw } = await import('@/lib/connectors/xero/raw-pin-establishment')
+  await inRolledBackTransaction(async (db) => {
+    await seedMapping(db, null)
+    await assert.rejects(() => establishXeroPinRaw(db, NEW_ORG), /--clear-mapping/)
+  })
+})
+
+test('outside a transaction the writer refuses before writing anything', { skip }, async () => {
+  const { establishXeroPinRaw } = await import('@/lib/connectors/xero/raw-pin-establishment')
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const db = new pg.Client({ connectionString: process.env.DATABASE_URL })
+  await db.connect()
+  try {
+    await assert.rejects(() => establishXeroPinRaw(db, NEW_ORG), /inside one transaction/)
+  } finally {
+    await db.end()
+  }
+})

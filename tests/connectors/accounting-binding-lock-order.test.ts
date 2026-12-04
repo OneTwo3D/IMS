@@ -189,3 +189,51 @@ test('o3d-2w2j r2: the ONE writer still not routed through it, re-checked rather
   assert.match(clear.slice(ins), /row\.pinReleasedGeneration/,
     'which it really does use, so the third step depends on the second')
 })
+
+/* ------------------------------------------------------------------------------------------------
+ * THE RAW-SQL PIN WRITER TAKES THE BIND'S LOCKS FIRST.
+ * ---------------------------------------------------------------------------------------------- */
+
+test('the raw pin writer takes the advisory lock and the mapping row locks before every read and write', async () => {
+  const { establishXeroPinRaw } = await import('@/lib/connectors/xero/raw-pin-establishment')
+  const statements: string[] = []
+  const db = {
+    async query(text: string) {
+      statements.push(text.replace(/\s+/g, ' ').trim())
+      if (/pg_current_xact_id_if_assigned/.test(text)) return { rows: [{ in_tx: true }] }
+      if (/count\(\*\)/.test(text)) return { rows: [{ n: 0 }] }
+      return { rows: [] }
+    },
+  }
+  await establishXeroPinRaw(db, 'tenant-new')
+
+  const advisory = statements.findIndex((s) => /pg_advisory_xact_lock/.test(s))
+  const rowLock = statements.findIndex((s) => /FOR UPDATE/.test(s))
+  const firstRead = statements.findIndex((s) => /^select (key, value|count)/.test(s))
+  const firstPinWrite = statements.findIndex((s) => /xero_expected_tenant_id|accounting_tokens/.test(s))
+  assert.equal(advisory, 0, 'the advisory lock is the first statement, as in bindXeroTenant')
+  assert.ok(rowLock > advisory && rowLock < firstRead, 'the mapping rows are row-locked before the first decision read')
+  assert.ok(firstPinWrite > rowLock, 'and the pin is written only after both locks')
+  assert.match(statements[rowLock], /xero_inventory_account.*xero_transit_account|ANY\(\$1::text\[\]\)/)
+})
+
+test('the raw pin writer refuses to run outside a transaction', async () => {
+  const { establishXeroPinRaw } = await import('@/lib/connectors/xero/raw-pin-establishment')
+  const written: string[] = []
+  const db = {
+    async query(text: string) {
+      if (/pg_current_xact_id_if_assigned/.test(text)) return { rows: [{ in_tx: false }] }
+      written.push(text)
+      return { rows: [] }
+    },
+  }
+  await assert.rejects(() => establishXeroPinRaw(db, 'tenant-new'), /inside one transaction/)
+  assert.ok(!written.some((s) => /xero_expected_tenant_id|accounting_tokens/.test(s)), 'no pin statement ran')
+})
+
+test('the raw pin writer reuses the shared lock helper rather than spelling its own lock SQL', () => {
+  const source = readFileSync('lib/connectors/xero/raw-pin-establishment.ts', 'utf8')
+  assert.match(source, /lockAccountingMappingSelection\(/)
+  assert.ok(!/pg_advisory_xact_lock|FOR UPDATE/.test(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')),
+    'the lock SQL lives in integration-plugin-selection-lock.ts only')
+})
