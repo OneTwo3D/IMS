@@ -584,7 +584,7 @@ function seedBacklog(count: number) {
 }
 
 test('xero: a bulk retry over more failed payments than the probe bound reads only the bound and reports the rest as not attempted, with no warnings for them', async () => {
-  const { MAX_LEDGER_FETCHES_PER_RETRY } = await import('@/lib/domain/accounting/followup-retry-guard')
+  const { MAX_LEDGER_FETCHES_PER_RETRY } = await import('@/lib/domain/accounting/retry-not-attempted')
   const total = MAX_LEDGER_FETCHES_PER_RETRY + 7
   seedBacklog(total)
   const retry = await load(ACTIONS[0])

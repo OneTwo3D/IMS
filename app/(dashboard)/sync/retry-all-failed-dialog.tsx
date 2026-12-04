@@ -5,7 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { useRenderSync } from '@/lib/react/use-render-sync'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { getFailedAccountingSyncSummary, retryFailedAccountingSync } from '@/app/actions/accounting-sync'
-import { notAttemptedMessage } from '@/lib/domain/accounting/followup-retry-guard'
+import { notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
 import { accountingRetryDuplicateCaution } from '@/lib/domain/accounting/idempotency-retention'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'

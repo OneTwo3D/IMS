@@ -13,14 +13,13 @@ import {
   deferredRevivalReason,
   effectiveTokenFor,
   isMoneyMovingSyncType,
-  MAX_LEDGER_FETCHES_PER_RETRY,
-  notAttemptedMessage,
   planManualRetry,
   selectRevivableCandidates,
   type RetryCandidateRow,
 } from '@/lib/domain/accounting/followup-retry-guard'
 import type { LedgerSettlementProbe } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { probeLedgerSettlement, settlementProbeKey } from '@/lib/connectors/accounting-settlement-probe'
+import { MAX_LEDGER_FETCHES_PER_RETRY, notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
 import { isDailyShapedRateLimit, isRateLimitError } from '@/lib/connectors/xero/deferral'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { NO_LIVE_RECEIPTS, loadLiveReceipts } from '@/lib/domain/accounting/payment-identity'
