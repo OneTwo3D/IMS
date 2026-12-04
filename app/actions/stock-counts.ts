@@ -51,6 +51,11 @@ export type StockCountLineRow = {
   id: string
   productId: string
   sku: string
+  /** Product name for the floor view; null when it could not be looked up (the list and fetch paths fill it, a just-saved count shows the SKU until the next refresh). */
+  productName: string | null
+  /** Product barcode (matched by the scan box) and primary image, when the product has them. */
+  barcode: string | null
+  imageUrl: string | null
   expectedQty: number
   countedQty: number | null
   variance: number | null
@@ -111,12 +116,15 @@ const COUNT_SELECT = {
   },
 } as const
 
-function mapCount(c: Prisma.StockCountGetPayload<{ select: typeof COUNT_SELECT }>, unitCosts: Map<string, number> = new Map()): StockCountRow {
+function mapCount(c: Prisma.StockCountGetPayload<{ select: typeof COUNT_SELECT }>, unitCosts: Map<string, number> = new Map(), display: Map<string, { name: string; barcode: string | null; imageUrl: string | null }> = new Map()): StockCountRow {
   const planEditable = isStockCountPlanEditable(c.status) && c.prepared
   const lines: StockCountLineRow[] = c.lines.map((l) => ({
     id: l.id,
     productId: l.productId,
     sku: l.sku,
+    productName: display.get(l.productId)?.name ?? null,
+    barcode: display.get(l.productId)?.barcode ?? null,
+    imageUrl: display.get(l.productId)?.imageUrl ?? null,
     expectedQty: Number(l.expectedQty),
     countedQty: l.countedQty == null ? null : Number(l.countedQty),
     variance: l.variance == null ? null : Number(l.variance),
@@ -164,9 +172,13 @@ async function unitCostsForWarehouse(warehouseId: string, productIds: string[]):
 // Unit cost is a cost figure: the cost layers are not even read unless the caller holds inventory.prices (canViewStockValue), so every
 // line's unitCost is null for other roles. Triage (small variance, review) uses quantity and percentage only, never value.
 async function mapCountsWithCost(rows: Array<Prisma.StockCountGetPayload<{ select: typeof COUNT_SELECT }>>, costVisible: boolean): Promise<StockCountRow[]> {
+  // Display only: the product names shown beside each SKU. Read once for every line on the page.
+  const productIds = [...new Set(rows.flatMap((r) => r.lines.map((l) => l.productId)))]
+  const products = productIds.length === 0 ? [] : await db.product.findMany({ where: { id: { in: productIds } }, select: { id: true, name: true, barcode: true, imageUrl: true } })
+  const names = new Map(products.map((p) => [p.id, { name: p.name, barcode: p.barcode, imageUrl: p.imageUrl }]))
   return Promise.all(rows.map(async (r) => {
     const open = r.status === 'DRAFT' || r.status === 'IN_PROGRESS'
-    return mapCount(r, costVisible && open ? await unitCostsForWarehouse(r.warehouseId, r.lines.map((l) => l.productId)) : undefined)
+    return mapCount(r, costVisible && open ? await unitCostsForWarehouse(r.warehouseId, r.lines.map((l) => l.productId)) : undefined, names)
   }))
 }
 

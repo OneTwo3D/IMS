@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { ClipboardCheck, ChevronDown, ChevronUp, Ban, Loader2 } from 'lucide-react'
@@ -36,6 +36,10 @@ import {
   type VarianceSort,
   type VarianceTab,
 } from '@/lib/domain/inventory/stock-count-triage'
+import {
+  countDraftKey, findLineForScan, parseCountDraft, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
+} from '@/lib/domain/inventory/stock-count-floor'
+import { ProductThumb } from '@/components/inventory/product-thumb'
 import { formatMoney } from '@/lib/utils'
 import { ProductPickerDialog } from './product-picker-dialog'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
@@ -118,9 +122,9 @@ export function StockCountsClient({
         <div className="flex items-center gap-2">
           <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as StockCountListFilter)} className="h-8 text-xs w-40" aria-label="Filter by status">
             <option value="ALL">All statuses</option>
-            <option value="DRAFT">Draft</option>
-            <option value="IN_PROGRESS">In progress</option>
-            <option value="COMPLETED">Completed</option>
+            <option value="DRAFT">Not started</option>
+            <option value="IN_PROGRESS">Counting in progress</option>
+            <option value="COMPLETED">Posted</option>
             <option value="CANCELLED">Cancelled</option>
           </Select>
         <Button size="sm" onClick={() => { setError(null); setNotice(null); setShowNew(true) }} disabled={warehouses.length === 0}>New count</Button>
@@ -215,8 +219,8 @@ function NewCountDialog({ warehouses, onClose, onCreated }: { warehouses: Wareho
         <DialogHeader><DialogTitle>New stock count</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <div>
-            <p className="text-xs text-muted-foreground mb-1">Location</p>
-            <Select value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)}>
+            <label htmlFor="new-count-location" className="block text-xs text-muted-foreground mb-1">Location</label>
+            <Select id="new-count-location" value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)}>
               {warehouses.map((w) => <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>)}
             </Select>
           </div>
@@ -275,6 +279,15 @@ function StockCountRowView({
     () => Object.fromEntries(count.lines.map((l) => [l.id, l.countedQty == null ? '' : String(l.countedQty)])),
   )
   const [reasonId, setReasonId] = useState('')
+  // Floor counting: blind mode hides the book figure; unsaved counts survive a refresh in this browser.
+  const [blind, setBlind] = useState(false)
+  const [scanQuery, setScanQuery] = useState('')
+  const [scanMessage, setScanMessage] = useState<string | null>(null)
+  const [focusLineId, setFocusLineId] = useState<string | null>(null)
+  const [restoredCount, setRestoredCount] = useState(0)
+  const [draftChecked, setDraftChecked] = useState(false)
+  const tableRef = useRef<HTMLDivElement>(null)
+  const scanRef = useRef<HTMLInputElement>(null)
   const [adding, setAdding] = useState(false)
   const [addBusy, setAddBusy] = useState(false)
   const [addError, setAddError] = useState<string | null>(null)
@@ -283,6 +296,28 @@ function StockCountRowView({
   const [localError, setLocalError] = useState<string | null>(null)
   // Lines whose on-hand moved since they were reconciled (the authorise refusal, or what a re-reconcile just refreshed).
   const [drift, setDrift] = useState<NonNullable<Awaited<ReturnType<typeof postStockCount>>['drift']>>([])
+
+  // Restore typed-but-unsaved counts (localStorage, keyed by count id) once the count is open for counting.
+  useEffect(() => {
+    if (!expanded || !editable || draftChecked) return
+    let restored: Record<string, string> = {}
+    try { restored = parseCountDraft(window.localStorage.getItem(countDraftKey(count.id)), count.lines) } catch { /* storage unavailable: nothing to restore */ }
+    const n = Object.keys(restored).length
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-off hydration from browser storage, which does not exist on the server render
+    if (n > 0) { setCountsByLine((prev) => ({ ...prev, ...restored })); setRestoredCount(n) }
+    setDraftChecked(true)
+  }, [expanded, editable, draftChecked, count.id, count.lines])
+
+  // Keep the draft in step with what is typed. It empties itself once the typed figures equal the saved ones (after Save counts, Reconcile or Post), or the count closes.
+  useEffect(() => {
+    if (!draftChecked) return
+    try {
+      const key = countDraftKey(count.id)
+      const stored = editable ? serialiseCountDraft(unsavedCountEntries(countsByLine, count.lines)) : null
+      if (stored == null) window.localStorage.removeItem(key)
+      else window.localStorage.setItem(key, stored)
+    } catch { /* storage full or blocked: counting still works, it just is not kept */ }
+  }, [draftChecked, countsByLine, count.id, count.lines, editable])
 
   function run(fn: () => Promise<{ success?: boolean; message?: string; drift?: typeof drift }>, okMsg?: string) {
     setLocalError(null)
@@ -342,7 +377,35 @@ function StockCountRowView({
   const triaged = count.lines.map((l) => triageLine({ id: l.id, sku: l.sku, expectedQty: l.expectedQty, countedQty: editable ? typedCount(l) : l.countedQty, unitCost: l.unitCost }, threshold))
   const lineById = new Map(count.lines.map((l) => [l.id, l]))
   const tabTotals = tabCounts(triaged)
-  const shown = sortTriaged(filterByTab(triaged, varianceTab), !costVisible && varianceSort === 'VALUE' ? 'QTY' : varianceSort)
+  // Blind counting shows every line in the default order: the tabs and the sort would give the book figure away.
+  const blindNow = blind && editable
+  const shown = blindNow ? triaged : sortTriaged(filterByTab(triaged, varianceTab), !costVisible && varianceSort === 'VALUE' ? 'QTY' : varianceSort)
+  const searchableLines = count.lines.map((l) => ({ id: l.id, sku: l.sku, productName: l.productName, barcode: l.barcode }))
+
+  // After a scan: the line may only be on screen once the filter lets it through, so focus once it is rendered.
+  useEffect(() => {
+    if (!focusLineId) return
+    const input = tableRef.current?.querySelector<HTMLInputElement>(`input[data-count-line="${focusLineId}"]`)
+    if (!input) return
+    input.scrollIntoView({ block: 'center' })
+    input.focus()
+    input.select()
+    setFocusLineId(null)
+  }, [focusLineId, shown.length])
+
+  function handleScan() {
+    const { line, matches } = findLineForScan(searchableLines, scanQuery)
+    if (scanQuery.trim() === '') { setScanMessage(null); return }
+    if (!line) {
+      setScanMessage(matches === 0 ? `No line matches "${scanQuery.trim()}".` : `${matches} lines match "${scanQuery.trim()}". Scan the barcode or type more of the SKU.`)
+      scanRef.current?.select()
+      return
+    }
+    if (!blindNow && varianceTab !== 'ALL') onVarianceTab('ALL')
+    setScanMessage(null)
+    setScanQuery('')
+    setFocusLineId(line.id)
+  }
   const dirty = count.lines.some((l) => (typedCount(l) ?? null) !== l.countedQty)
   const [thresholdQty, setThresholdQty] = useState(String(threshold.qty || ''))
   const [thresholdPct, setThresholdPct] = useState(String(threshold.pct || ''))
@@ -391,14 +454,14 @@ function StockCountRowView({
         <TableCell className="font-medium">{count.reference}</TableCell>
         <TableCell>{count.warehouseCode} — {count.warehouseName}</TableCell>
         <TableCell className="text-xs">{count.prepared ? 'Prepared' : 'Whole location'}</TableCell>
-        <TableCell><span className={`inline-block rounded px-2 py-0.5 text-xs ${STATUS_CLASS[count.status]}`}>{count.status.replace('_', ' ')}</span></TableCell>
+        <TableCell><span className={`inline-block rounded px-2 py-0.5 text-xs ${STATUS_CLASS[count.status]}`}>{stockCountStatusLabel(count.status)}</span></TableCell>
         <TableCell className="text-right font-mono text-xs">{count.lineCount}</TableCell>
         <TableCell className="text-right font-mono text-xs">{count.countedCount} / {count.lineCount}</TableCell>
         <TableCell className="w-8">{expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</TableCell>
       </TableRow>
       {expanded && (
         <TableRow>
-          <TableCell colSpan={8} className="bg-muted/10 p-4">
+          <TableCell colSpan={8} className="bg-muted/10 p-2 sm:p-4">
             {localError && <p className="text-sm text-destructive mb-2">{localError}</p>}
             {drift.length > 0 && (
               <div className="border border-border rounded-md overflow-x-auto mb-2">
@@ -426,7 +489,37 @@ function StockCountRowView({
                 </table>
               </div>
             )}
-            <div className="flex flex-wrap items-center gap-2 mb-2">
+            {restoredCount > 0 && (
+              <p role="status" className="text-sm text-amber-800 dark:text-amber-300 mb-2">
+                Restored {restoredCount} unsaved count{restoredCount === 1 ? '' : 's'} from this browser. Click <span className="font-medium">Save counts</span> to keep {restoredCount === 1 ? 'it' : 'them'}.
+              </p>
+            )}
+            {editable && (
+              <div className="flex flex-wrap items-end gap-3 mb-2">
+                <div className="flex-1 min-w-[12rem]">
+                  <label htmlFor={`scan-${count.id}`} className="block text-xs text-muted-foreground mb-1">Scan barcode or search SKU / product</label>
+                  <Input
+                    id={`scan-${count.id}`}
+                    ref={scanRef}
+                    type="search"
+                    enterKeyHint="go"
+                    autoComplete="off"
+                    placeholder="Scan, then type the quantity"
+                    value={scanQuery}
+                    onChange={(e) => { setScanQuery(e.target.value); setScanMessage(null) }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleScan() } }}
+                    className="h-9"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-sm h-9 cursor-pointer">
+                  <input type="checkbox" checked={blind} onChange={(e) => setBlind(e.target.checked)} />
+                  Blind count
+                </label>
+              </div>
+            )}
+            {scanMessage && <p role="status" className="text-xs text-destructive mb-2">{scanMessage}</p>}
+            {blindNow && <p className="text-xs text-muted-foreground mb-2">Blind count is on: book quantities, variances and variance tabs are hidden so they do not influence what you count. Turn it off to review the variances.</p>}
+            {!blindNow && <div className="flex flex-wrap items-center gap-2 mb-2">
               {VARIANCE_TABS.map((tab) => (
                 <Button key={tab} size="sm" variant={varianceTab === tab ? 'default' : 'outline'} aria-pressed={varianceTab === tab} onClick={() => onVarianceTab(tab)}>
                   {TAB_LABEL[tab]} ({tabTotals[tab]})
@@ -445,15 +538,15 @@ function StockCountRowView({
                   Accept {tabTotals.SMALL} small-variance line(s)...
                 </Button>
               )}
-            </div>
-            {editable && (varianceTab === 'NONE' || varianceTab === 'SMALL') && (
+            </div>}
+            {editable && !blindNow && (varianceTab === 'NONE' || varianceTab === 'SMALL') && (
               <p className="text-xs text-muted-foreground mb-2">
                 {varianceTab === 'NONE'
                   ? 'Accepting reconciles lines whose count equals the stock on hand. Nothing is booked for them. Each line is checked again when you accept, and any that changed are left for review.'
                   : 'Small variance: the count differs from stock on hand by no more than the threshold below. Accepting reconciles the line; the difference is booked when you authorise and post the count.'}
               </p>
             )}
-            {editable && (
+            {editable && !blindNow && (
               <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
                 <span className="text-muted-foreground">Small variance is up to</span>
                 <Input type="number" min={0} value={thresholdQty} onChange={(e) => setThresholdQty(e.target.value)} className="h-7 w-20 text-right text-xs font-mono" aria-label="Small variance quantity" placeholder="qty" />
@@ -463,16 +556,16 @@ function StockCountRowView({
                 <Button size="sm" variant="outline" disabled={pending} onClick={handleSaveThreshold}>Save threshold</Button>
               </div>
             )}
-            <div className="border border-border rounded-md overflow-x-auto max-h-[420px] overflow-y-auto">
+            <div ref={tableRef} className="border border-border rounded-md overflow-x-auto max-h-[420px] overflow-y-auto">
               <table className="w-full text-sm">
                 <thead className="sticky top-0 bg-background">
                   <tr className="text-left text-xs text-muted-foreground">
                     {editable && count.prepared && <th className="px-3 py-1.5 w-8"><span className="sr-only">Remove</span></th>}
-                    <th className="px-3 py-1.5">SKU</th>
-                    <th className="px-3 py-1.5 text-right">Book qty</th>
-                    <th className="px-3 py-1.5 text-right">Counted</th>
-                    <th className="px-3 py-1.5 text-right">Variance</th>
-                    {costVisible && <th className="px-3 py-1.5 text-right">Est. value</th>}
+                    <th className="px-2 sm:px-3 py-1.5">Product</th>
+                    {!blindNow && <th className="px-2 sm:px-3 py-1.5 text-right">Book qty</th>}
+                    <th className="px-2 sm:px-3 py-1.5 text-right">Counted</th>
+                    {!blindNow && <th className="px-2 sm:px-3 py-1.5 text-right">Variance</th>}
+                    {costVisible && !blindNow && <th className="px-2 sm:px-3 py-1.5 text-right">Est. value</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -483,7 +576,7 @@ function StockCountRowView({
                     return (
                       <tr key={l.id} className="border-t border-border/50">
                         {editable && count.prepared && (
-                          <td className="px-3 py-1">
+                          <td className="px-2 sm:px-3 py-1">
                             <input
                               type="checkbox"
                               aria-label={`Select ${l.sku} to remove`}
@@ -494,25 +587,38 @@ function StockCountRowView({
                             />
                           </td>
                         )}
-                        <td className="px-3 py-1 font-mono text-xs">{l.sku}</td>
-                        <td className="px-3 py-1 text-right font-mono text-xs">{l.expectedQty}</td>
-                        <td className="px-3 py-1 text-right">
+                        <td className="px-2 sm:px-3 py-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ProductThumb productId={l.productId} imageUrl={l.imageUrl} name={l.productName ?? l.sku} />
+                            <div className="min-w-0">
+                              {l.productName && <div className="text-xs font-medium break-words">{l.productName}</div>}
+                              <div className="font-mono text-xs text-muted-foreground break-all">{l.sku}</div>
+                            </div>
+                          </div>
+                        </td>
+                        {!blindNow && <td className="px-2 sm:px-3 py-1 text-right font-mono text-xs">{l.expectedQty}</td>}
+                        <td className="px-2 sm:px-3 py-1 text-right">
                           {editable ? (
                             <Input
                               type="number"
+                              inputMode="decimal"
+                              data-count-line={l.id}
+                              aria-label={`Counted qty for ${l.sku}${l.productName ? ` (${l.productName})` : ''}`}
                               value={raw}
                               onChange={(e) => setCountsByLine((prev) => ({ ...prev, [l.id]: e.target.value }))}
-                              className="h-7 w-24 text-right text-xs font-mono ml-auto"
+                              // Scanner flow: scan, type the quantity, Enter, back to the scan box for the next item.
+                              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); scanRef.current?.focus(); scanRef.current?.select() } }}
+                              className="h-9 sm:h-7 w-20 sm:w-24 text-right text-xs font-mono ml-auto"
                             />
                           ) : (
                             <span className="font-mono text-xs">{l.countedQty ?? '—'}</span>
                           )}
                         </td>
-                        <td className={`px-3 py-1 text-right font-mono text-xs ${variance == null ? 'text-muted-foreground' : variance < 0 ? 'text-destructive' : variance > 0 ? 'text-green-700 dark:text-green-400' : ''}`}>
+                        {!blindNow && <td className={`px-2 sm:px-3 py-1 text-right font-mono text-xs ${variance == null ? 'text-muted-foreground' : variance < 0 ? 'text-destructive' : variance > 0 ? 'text-green-700 dark:text-green-400' : ''}`}>
                           {(editable ? variance : l.variance) ?? '—'}
-                        </td>
-                        {costVisible && (
-                          <td className="px-3 py-1 text-right font-mono text-xs text-muted-foreground">
+                        </td>}
+                        {costVisible && !blindNow && (
+                          <td className="px-2 sm:px-3 py-1 text-right font-mono text-xs text-muted-foreground">
                             {t.varianceValue == null ? '—' : formatMoney(t.varianceValue, '£')}
                           </td>
                         )}

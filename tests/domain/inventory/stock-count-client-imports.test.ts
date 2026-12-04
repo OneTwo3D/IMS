@@ -14,6 +14,7 @@ const ENTRIES = [
   'app/(dashboard)/stock-control/stock-counts/product-picker-dialog.tsx',
   'lib/domain/inventory/stock-count-triage.ts',
   'lib/domain/inventory/stock-count-plan.ts',
+  'lib/domain/inventory/stock-count-floor.ts',
 ]
 const FORBIDDEN = [
   /^@\/lib\/db(\/|$)/, /prisma/i, /^pg$/, /^server-only$/, /^node:/, /^(fs|path|crypto|module|child_process)$/,

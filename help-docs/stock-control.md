@@ -68,13 +68,17 @@ Each adjustment reason can be mapped to a Xero account. When adjustments are syn
 
 ### The count list
 
-The list shows every count with its **Date** (when it was created), **Reference**, **Location**, **Type** (Whole location or Prepared), **Status**, number of **Lines** and a **Counted / lines** tally. Use the status filter at the top right to show only Draft, In progress, Completed or Cancelled counts.
+The list shows every count with its **Date** (when it was created), **Reference**, **Location**, **Type** (Whole location or Prepared), **Status**, number of **Lines** and a **Counted / lines** tally. The **Status** reads **Not started** (nothing counted yet), **Counting in progress**, **Posted** (variances booked) or **Cancelled**; use the status filter at the top right to show only counts in one of those states.
 
 ### Running a count
 
 1. Click **New count**, pick the **Warehouse**, optionally add notes, and click **Create & snapshot**. This records the current book quantity of every stocked, operational product in that warehouse (archived products are left out). It is refused if the warehouse holds nothing countable.
-2. The count appears in the list with a reference, its warehouse, a status (**Draft**, **In progress**, **Completed** or **Cancelled**) and a **Counted / lines** tally. Click the row to open it.
+2. The count appears in the list with a reference, its warehouse, a status (**Not started**, **Counting in progress**, **Posted** or **Cancelled**) and a **Counted / lines** tally. Click the row to open it.
 3. For each line you see the **Book qty**, and type the **Counted** quantity; the **Variance** (counted minus book) updates as you type, red for a shortage and green for a surplus. Lines you leave empty are not posted. Click **Save counts** whenever you want to keep your entries and come back later.
+   - **Product and SKU:** each line shows the product name (and its picture, when it has one) above the SKU.
+   - **Scan or search:** type or scan into **Scan barcode or search SKU / product** and press Enter (a scanner does this itself). IMS jumps to the matching line and puts the cursor in its **Counted** box; type the quantity and press Enter to go back to the scan box for the next item. An exact SKU or barcode always matches; a partial entry matches when only one line fits, otherwise IMS tells you how many lines match.
+   - **Blind count:** tick **Blind count** to hide the **Book qty**, **Variance** and value columns, and the variance tabs, so the book figure does not influence the count. Untick it to review variances before reconciling.
+   - **Unsaved counts are kept in this browser:** figures you have typed but not saved survive a refresh or going back, and are shown again with a "Restored unsaved counts" notice. They are stored only in the browser you typed them in (not on the server, and not shared between devices), and are cleared once you click **Save counts**, **Reconcile** or post. Click **Save counts** to keep them on the server.
 4. Click **Reconcile** (once reconciled, the button reads **Refresh reconciliation**). Nothing is booked yet; see below.
 5. Optionally pick a **Variance reason** (from your adjustment reasons) and click **Authorise and post variances**. The button stays disabled, with the hint "Reconcile first to compare against current stock", until the count has been reconciled. You are asked to confirm, because posting books stock adjustments that consume or create FIFO layers and cannot be undone. At least one line must be counted.
 6. **Cancel count** abandons the count without posting anything.
