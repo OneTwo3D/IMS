@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
+import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT } from '@/lib/domain/sales/completed-order-leftovers'
 import {
   getCompletedOrderLeftovers,
   releaseCompletedOrderLeftovers,
@@ -22,6 +23,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
   const [view, setView] = useState<CompletedOrderLeftoversView | null>(null)
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
+  const [acknowledged, setAcknowledged] = useState(false)
   const [error, setError] = useState('')
   const [pending, startTransition] = useTransition()
 
@@ -39,10 +41,11 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
   function confirm() {
     setError('')
     startTransition(async () => {
-      const result = await releaseCompletedOrderLeftovers(orderId, reason)
+      const result = await releaseCompletedOrderLeftovers(orderId, reason, acknowledged)
       if (!result.success) { setError(result.error ?? 'Failed'); return }
       setOpen(false)
       setReason('')
+      setAcknowledged(false)
       load()
       router.refresh()
     })
@@ -65,7 +68,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
         </div>
       </div>
       {plan.warehouseRefusal && <p className="text-sm text-destructive">{plan.warehouseRefusal}</p>}
-      {hasWork && !plan.warehouseRefusal && <Button size="sm" variant="outline" onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
+      {hasWork && (!plan.warehouseRefusal || plan.warehouseAcknowledgeable) && <Button size="sm" variant="outline" onClick={() => { setError(''); setOpen(true) }}>Release leftover allocation / discard drafts</Button>}
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
@@ -93,6 +96,12 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
               </div>
             )}
             {plan.warehouseRefusal && <p className="text-destructive" data-testid="leftovers-warehouse-refusal">{plan.warehouseRefusal}</p>}
+            {plan.warehouseRefusal && plan.warehouseAcknowledgeable && (
+              <label className="flex items-start gap-2" data-testid="leftovers-warehouse-ack">
+                <input type="checkbox" className="mt-1" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+                <span>{WAREHOUSE_CHECKED_ACKNOWLEDGEMENT}</span>
+              </label>
+            )}
             <div className="space-y-1">
               <Label htmlFor="leftovers-reason">Reason (required, kept in the activity log)</Label>
               <Textarea id="leftovers-reason" value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} />
@@ -101,7 +110,7 @@ export function CompletedOrderLeftoversPanel({ orderId, refreshKey }: { orderId:
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)} disabled={pending}>Cancel</Button>
-            <Button onClick={confirm} disabled={pending || reason.trim().length < 5 || Boolean(plan.warehouseRefusal)}>
+            <Button onClick={confirm} disabled={pending || reason.trim().length < 5 || Boolean(plan.warehouseRefusal && !(plan.warehouseAcknowledgeable && acknowledged))}>
               {pending ? 'Working...' : 'Confirm release'}
             </Button>
           </DialogFooter>

@@ -299,15 +299,24 @@ Inventory** reversal for the released units (the nightly run then finds nothing 
 not reverse them a second time); do not post it by hand.
 
 It **refuses as a whole, changing nothing (neither drafts nor allocation)**, when the warehouse could
-still pick goods for the order: a warehouse order exists that is not proven finished (still open there,
-a create in flight or of unknown outcome, parked with an order that may exist, part of what was sent not
-yet despatched, or the sent scope changed afterwards), or the order has no push record while warehouse
-writes are held and one may have been created elsewhere. It goes ahead when no warehouse order was ever
-created, or the warehouse order is finished (cancelled there, or everything that was sent has been
-despatched and recorded in IMS). It also refuses, naming the product and warehouse, when the stock
-level's reservation is lower than what other orders or production are known to hold there, because
-releasing would take stock another order relies on; correct the reservation first (the Analytics Stock
-Allocations report shows the difference). A shipment in picking or packing is never touched, and
+still pick goods for the order. A warehouse order counts as finished when it was cancelled there, when a
+push provably created nothing, or when it is synced (or merged) and everything that was sent has been
+despatched and recorded in IMS with no amend or push pending for it (a despatch always leaves the push
+record marked "changed"; on a completed order that mark means nothing and is ignored, except for a
+split-warehouse push, which the sweep still examines). It refuses while a warehouse order is still open,
+a create is in flight or of unknown outcome, an amend is in flight or of unknown outcome, a change was
+frozen, the push was parked with an order that may exist, or part of what was sent is not yet despatched.
+It goes ahead when no warehouse order was ever created. One case can be confirmed by the operator: while
+warehouse writes are held on this installation and IMS has no push record for the order, the store plugin
+may have created a warehouse order IMS cannot see. Check the warehouse system, tick **"I have checked the
+warehouse system: the warehouse order for this order is fully despatched or cancelled"**, and the action
+goes ahead, with that confirmation written to the activity log beside the reason. The confirmation never
+overrides a refusal that rests on an IMS push state.
+
+It also refuses, naming the product and warehouse, when the stock level's reservation would no longer
+cover what other orders, production and this order's own picked or packed units hold there, because
+releasing would take stock they rely on. There is no screen to correct a reserved quantity: an engineer
+must correct it, and the Analytics Stock Allocations report shows the difference. A shipment in picking or packing is never touched, and
 allocation behind it stays, so the nightly run keeps waiting on such an order until it is dispatched.
 Safe to repeat: with nothing left it does nothing.
 

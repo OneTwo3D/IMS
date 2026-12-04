@@ -2307,7 +2307,8 @@ test('completed-order release action: reservation drift refuses with a plain mes
       await asManager(rig, async (actions) => {
         const refused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'drift check')
         assert.equal(refused.success, false)
-        assert.match(refused.error ?? '', /would take stock another order relies on/)
+        assert.match(refused.error ?? '', /would take stock they rely on/)
+        assert.match(refused.error ?? '', /engineer must correct/)
         assert.doesNotMatch(refused.error ?? '', /o3d-/)
         assert.match(refused.error ?? '', /Nothing was changed/)
       })
@@ -2319,6 +2320,107 @@ test('completed-order release action: reservation drift refuses with a plain mes
       await rig.db.salesOrderLine.deleteMany({ where: { orderId: other.id } })
       await rig.db.salesOrder.delete({ where: { id: other.id } })
     }
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action: a SYNCED link dirtied by a REAL despatch is finished once everything sent is despatched; a pending amend still refuses', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    // The stale draft (2 units) becomes a PACKED shipment of 1 unit that is then DESPATCHED for real; 1 unit stays stale.
+    await rig.db.shipment.deleteMany({ where: { orderId: fx.orderId, status: 'PENDING' } })
+    const packed = await rig.db.shipment.create({ data: { orderId: fx.orderId, warehouseId: fx.mainId, status: 'PACKED', lines: { create: [{ lineId: fx.lineId, productId: fx.productId, qty: 1, costLayerSnapshot: [] }] } } })
+    await rig.db.shipment.create({ data: { orderId: fx.orderId, warehouseId: fx.mainId, status: 'PENDING', lines: { create: [{ lineId: fx.lineId, productId: fx.productId, qty: 1, costLayerSnapshot: [] }] } } })
+    await rig.db.stockLevel.updateMany({ where: { productId: fx.productId, warehouseId: fx.mainId }, data: { quantity: 3, reservedQty: 2 } })
+    const link = await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', state: 'SYNCED' as never, externalOrderId: 'WX9', pushedAt: new Date(), attempts: 1, scopeDirtyAt: null, sentLineSkus: { [fx.lineId]: { own: 'S', sent: 'S', qty: 3 } } } })
+    const { transitionShipmentStatus } = await import('@/lib/domain/sales/shipment-service')
+    const shipped = await transitionShipmentStatus(rig.appDb as never, { shipmentId: packed.id, targetStatus: 'SHIPPED' })
+    assert.ok(shipped, 'the despatch went through')
+    assert.notEqual((await rig.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })).scopeDirtyAt, null, 'PRECONDITION: the real despatch marked the link dirty')
+    // The warehouse's own despatch record covers all 3 units sent (the 2 shipped earlier and this one).
+    const shippedIds = (await rig.db.shipment.findMany({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { id: true } })).map((row) => row.id)
+    await rig.db.wmsDespatchApplication.create({ data: { linkId: link.id, scopeVersion: 0, idempotencyKey: `k-${suffixOf()}`, shipmentIds: shippedIds, externalOrderId: 'WX9' } })
+
+    await asManager(rig, async (actions) => {
+      // An amend lease still live: an amend or push is in flight, so the warehouse picture may still change.
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: 'tok', amendLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) } })
+      let refused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'amend in flight')
+      assert.equal(refused.success, false)
+      assert.match(refused.error ?? '', /could still pick goods/)
+      assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'nothing changed')
+      // An amend of unknown outcome.
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: new Date() } })
+      refused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'amend unknown')
+      assert.equal(refused.success, false)
+      // Nothing pending: the dirty mark left by the despatch means nothing on a completed, non-mixed link.
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: null } })
+      const done = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'warehouse order fully despatched')
+      assert.equal(done.success, true, JSON.stringify(done))
+      assert.equal(done.discardedDraftCount, 1)
+      assert.equal(done.releasedQty, '1')
+    })
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action: no IMS link while warehouse writes are held needs the operator acknowledgement, recorded with the reason; it never overrides a link-state refusal', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    await rig.db.shipmentLine.updateMany({ where: { shipment: { orderId: fx.orderId, status: 'PENDING' } }, data: { qty: 2 } })
+    await rig.db.outboundShadowWrite.create({ data: { destination: 'mintsoft', operation: 'order.create', subjectType: 'SalesOrder', subjectId: fx.orderId, payloadDigest: 'a'.repeat(64), reason: 'held', owner: 'plugin', phase: 'P1', grantState: 'none' } })
+    await asManager(rig, async (actions) => {
+      const preview = await actions.getCompletedOrderLeftovers(fx.orderId)
+      assert.ok(preview.success && preview.view && preview.view.plan.warehouseAcknowledgeable, 'the preview offers the acknowledgement')
+      const refused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'no acknowledgement given')
+      assert.equal(refused.success, false)
+      assert.match(refused.error ?? '', /Check the warehouse system/)
+      assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'nothing changed')
+
+      // An IMS link state refusal is never overridden by the acknowledgement.
+      await rig.db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', state: 'SYNCED' as never, externalOrderId: 'WX7', pushedAt: new Date(), attempts: 1 } })
+      const stillRefused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'acknowledged but the link says open', true)
+      assert.equal(stillRefused.success, false)
+      assert.match(stillRefused.error ?? '', /could still pick goods/)
+      await rig.db.wmsOrderPushLink.delete({ where: { orderId: fx.orderId } })
+
+      const done = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'checked in the warehouse system', true)
+      assert.equal(done.success, true, JSON.stringify(done))
+      const audit = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: fx.orderId, action: 'completed_order_allocation_released' } })
+      assert.match(audit.description, /checked in the warehouse system/)
+      assert.match(audit.description, /I have checked the warehouse system/)
+      assert.equal((audit.metadata as { warehouseCheckedAcknowledged?: boolean }).warehouseCheckedAcknowledged, true)
+    })
+    await rig.db.outboundShadowWrite.deleteMany({ where: { subjectId: fx.orderId } })
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('completed-order release action: drift check also protects this order\'s own kept (packed) holding', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await staleCompleted(rig, fixtures)
+    await rig.db.shipment.deleteMany({ where: { orderId: fx.orderId, status: 'PENDING' } })
+    await rig.db.shipment.create({ data: { orderId: fx.orderId, warehouseId: fx.mainId, status: 'PACKED', lines: { create: [{ lineId: fx.lineId, productId: fx.productId, qty: 1, costLayerSnapshot: [] }] } } })
+    // 4 allocated, 2 shipped, 1 packed: the release frees 1 and the packed unit must stay reserved, but the aggregate holds only 1.
+    await rig.db.stockLevel.updateMany({ where: { productId: fx.productId, warehouseId: fx.mainId }, data: { reservedQty: 1 } })
+    await asManager(rig, async (actions) => {
+      const refused = await actions.releaseCompletedOrderLeftovers(fx.orderId, 'packed unit must stay reserved')
+      assert.equal(refused.success, false)
+      assert.match(refused.error ?? '', /picked or packed units/)
+    })
+    assert.equal(Number((await rig.db.orderAllocation.findFirstOrThrow({ where: { orderId: fx.orderId } })).qty), 4)
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId, warehouseId: fx.mainId } })).reservedQty), 1)
   } finally {
     await clean(rig, fixtures)
     await close(rig)

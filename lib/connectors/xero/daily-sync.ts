@@ -3276,7 +3276,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             }
             return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
           })
-          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). Dispatch what is left, or an Admin or Manager can use "Release leftover allocation / discard drafts" on the completed order's page to release the allocation and discard the undispatched drafts; the nightly run retries it once nothing is left to ship`)
+          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). An Admin or Manager should use "Release leftover allocation / discard drafts" on the completed order's page (or dispatch what is left). If that action refuses, because the warehouse could still pick goods for the order or because the stock level's reservation no longer covers other orders, resolve what it says first; the nightly run retries it once nothing is left to ship`)
           else {
             attempts += 1
             if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))

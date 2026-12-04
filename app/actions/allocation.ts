@@ -52,7 +52,7 @@ import {
   type PendingShipmentReconciliation,
   type RetiredPendingShipment,
 } from '@/lib/domain/sales/pending-shipment-reconciliation'
-import { completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
+import { WAREHOUSE_CHECKED_ACKNOWLEDGEMENT, completedOrderLeftoversIsEmpty, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 import { loadCompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers-load'
 import { loadReservationSourceRows, type ReservationBreakdownClient } from '@/lib/domain/inventory/reservation-breakdown'
 import {
@@ -73,6 +73,7 @@ import {
   allocationScopeKey,
   dispatchedAllocationLines,
   loadCommittedAllocationLines,
+  loadDispatchedAllocationLines,
   residualAllocationQty,
   sumDispatchedQtyByAllocationScope,
   UNCOMMITTED_SHIPMENT_STATUS,
@@ -1418,6 +1419,9 @@ async function assertReleaseKeepsOtherReservations(tx: Prisma.TransactionClient,
   const productIds = [...new Set([...scopes.values()].map((scope) => scope.productId))]
   const warehouseIds = [...new Set([...scopes.values()].map((scope) => scope.warehouseId))]
   await lockStockLevels(tx, productIds, warehouseIds)
+  const dispatchedByScope = sumDispatchedQtyByAllocationScope(await loadDispatchedAllocationLines(tx, orderId))
+  const ownRows = await tx.orderAllocation.findMany({ where: { orderId, productId: { in: productIds }, warehouseId: { in: warehouseIds } }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } })
+  const keepByRow = new Map(plan.releases.map((row) => [row.allocationId, toDecimal(row.keepQty)]))
   for (const scope of scopes.values()) {
     const [level, sources, product, warehouse] = await Promise.all([
       tx.stockLevel.findFirst({ where: scope, select: { reservedQty: true } }),
@@ -1426,19 +1430,24 @@ async function assertReleaseKeepsOtherReservations(tx: Prisma.TransactionClient,
       tx.warehouse.findUnique({ where: { id: scope.warehouseId }, select: { name: true } }),
     ])
     const reserved = toDecimal(level?.reservedQty ?? 0)
-    // What OTHER holders (other orders, production) are known to hold there. This order's own stale remainder is deliberately not counted: it is what is
-    // being given back. After the release the aggregate must still cover every other holder in full.
+    // What OTHER holders (other orders, production) are known to hold there. This order's own rows are counted separately below.
     const knownOthers = sources
       .filter((row) => !(row.source === 'sales_order' && row.referenceId === orderId))
       .reduce((sum, row) => sum.add(toDecimal(row.qty)), toDecimal(0))
     const releasing = plan.releases
       .filter((row) => row.productId === scope.productId && row.warehouseId === scope.warehouseId)
       .reduce((sum, row) => sum.add(toDecimal(row.releaseQty)), toDecimal(0))
-    if (reserved.sub(releasing).lt(knownOthers.sub('0.0001'))) {
+    // What this order KEEPS holding after the release: its rows' kept quantity less what has shipped (shipping already gave that reservation back),
+    // i.e. units committed to a picking or packed shipment. Those must stay reserved too.
+    const keptHolding = ownRows
+      .filter((row) => row.productId === scope.productId && row.warehouseId === scope.warehouseId)
+      .reduce((sum, row) => sum.add(residualAllocationQty({ lineId: row.lineId, productId: row.productId, warehouseId: row.warehouseId, qty: keepByRow.get(row.id) ?? row.qty }, dispatchedByScope)), toDecimal(0))
+    const required = knownOthers.add(keptHolding)
+    if (reserved.sub(releasing).lt(required.sub('0.0001'))) {
       throw new Error(
-        `Cannot release ${releasing.toString()} unit(s) of ${product?.sku ?? scope.productId} at ${warehouse?.name ?? scope.warehouseId}: the stock level reserves ${reserved.toString()} `
-        + `and other orders or production are known to hold ${knownOthers.toString()} there, so releasing would take stock another order relies on. Nothing was changed. `
-        + 'Correct the reservation first (Analytics > Stock Allocations shows the difference for this product and warehouse), then try again.',
+        `Cannot release ${releasing.toString()} unit(s) of ${product?.sku ?? scope.productId} at ${warehouse?.name ?? scope.warehouseId}: the stock level reserves ${reserved.toString()}, `
+        + `but after this release other orders, production and this order's own picked or packed units are known to need ${required.toString()}, so releasing would take stock they rely on. Nothing was changed. `
+        + 'An engineer must correct the stock level\'s reserved quantity first (there is no screen for it). The Analytics Stock Allocations report shows the difference for this product and warehouse.',
       )
     }
   }
@@ -1447,6 +1456,7 @@ async function assertReleaseKeepsOtherReservations(tx: Prisma.TransactionClient,
 const releaseCompletedOrderLeftoversSchema = z.object({
   orderId: z.string().min(1),
   reason: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(500, 'The reason is at most 500 characters'),
+  acknowledgeWarehouseChecked: z.boolean().optional(),
 })
 
 /**
@@ -1464,10 +1474,11 @@ const releaseCompletedOrderLeftoversSchema = z.object({
 export async function releaseCompletedOrderLeftovers(
   orderId: string,
   reason: string,
+  acknowledgeWarehouseChecked = false,
 ): Promise<{ success: boolean; error?: string; discardedDraftCount?: number; releasedRowCount?: number; releasedQty?: string }> {
   try {
     const session = await requireRole('ADMIN', 'MANAGER')
-    const parsed = releaseCompletedOrderLeftoversSchema.safeParse({ orderId, reason })
+    const parsed = releaseCompletedOrderLeftoversSchema.safeParse({ orderId, reason, acknowledgeWarehouseChecked })
     if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid input' }
 
     const result = await db.$transaction(async (tx) => {
@@ -1483,7 +1494,11 @@ export async function releaseCompletedOrderLeftovers(
       const plan = await loadCompletedOrderLeftoverPlan(tx, parsed.data.orderId)
       if (completedOrderLeftoversIsEmpty(plan)) return { discarded: 0, releasedRows: 0, releasedQty: toDecimal(0), productIds: [] as string[] }
       // ONE refusal for the whole action: the warehouse could still pick goods for this order. Neither drafts nor allocation change.
-      if (plan.warehouseRefusal) throw new Error(plan.warehouseRefusal)
+      // The ONE exception: no IMS link at all while warehouse writes are held (the store plugin may have created the order), where an operator who checked
+      // the warehouse system can acknowledge. A refusal that rests on an IMS link state is never overridden by it.
+      const acknowledged = Boolean(plan.warehouseRefusal && plan.warehouseAcknowledgeable && parsed.data.acknowledgeWarehouseChecked)
+      if (plan.warehouseRefusal && !acknowledged) throw new Error(plan.warehouseRefusal)
+      const auditReason = acknowledged ? `${parsed.data.reason} [confirmed by the operator: ${WAREHOUSE_CHECKED_ACKNOWLEDGEMENT}]` : parsed.data.reason
       await assertReleaseKeepsOtherReservations(tx, parsed.data.orderId, plan)
 
       const orderRef = order.orderNumber ?? order.externalOrderNumber ?? parsed.data.orderId.slice(0, 8)
@@ -1491,7 +1506,7 @@ export async function releaseCompletedOrderLeftovers(
         statuses: ['PENDING'],
         action: 'completed_order_drafts_discarded',
         orderKind: 'completed order',
-        reason: parsed.data.reason,
+        reason: auditReason,
         markWmsDirty: false,
       })
       let releasedQty = toDecimal(0)
@@ -1524,8 +1539,8 @@ export async function releaseCompletedOrderLeftovers(
             action: 'completed_order_allocation_released',
             tag: 'sales',
             level: 'WARNING',
-            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${parsed.data.reason})`,
-            metadata: { reason: parsed.data.reason, releases: plan.releases, discardedDraftCount: discarded.length },
+            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${auditReason})`,
+            metadata: { reason: parsed.data.reason, warehouseCheckedAcknowledged: acknowledged, releases: plan.releases, discardedDraftCount: discarded.length },
           },
         })
       }

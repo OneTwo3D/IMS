@@ -11,6 +11,9 @@ import { toDecimal } from '@/lib/domain/math/decimal'
  * disagree about what a wait means.
  */
 
+/** The text the operator confirms for the no-link-while-warehouse-writes-are-held case. Recorded in the audit row with the reason. */
+export const WAREHOUSE_CHECKED_ACKNOWLEDGEMENT = 'I have checked the warehouse system: the warehouse order for this order is fully despatched or cancelled'
+
 export type LeftoverAllocationRow = { id?: string; lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal | number | string }
 export type LeftoverShipmentLine = { lineId: string; productId: string; qty: Prisma.Decimal | number | string }
 export type LeftoverShipment = {
@@ -85,6 +88,11 @@ export type CompletedOrderLeftoverPlan = {
    * finished, or the push left no link under the write hold). Null = no warehouse order is in the way. It refuses drafts AND allocation.
    */
   warehouseRefusal: string | null
+  /**
+   * True ONLY for the no-link case while warehouse writes are held (another writer may have created the warehouse order and IMS cannot see it): an
+   * operator who has checked the warehouse system can acknowledge it. Never true for a refusal based on an IMS link state.
+   */
+  warehouseAcknowledgeable: boolean
   releases: LeftoverRelease[]
   /** Shipments in PICKING / PACKED: committed, never touched here. Allocation behind them stays. */
   blockedShipments: LeftoverBlockedShipment[]
@@ -95,6 +103,7 @@ export function planCompletedOrderLeftovers(input: {
   allocations: Array<LeftoverAllocationRow & { id: string }>
   shipments: Array<LeftoverShipment & { id: string }>
   warehouseRefusal: string | null
+  warehouseAcknowledgeable?: boolean
 }): CompletedOrderLeftoverPlan {
   const drafts: LeftoverDraft[] = input.shipments
     .filter((shipment) => shipment.status === 'PENDING')
@@ -128,7 +137,7 @@ export function planCompletedOrderLeftovers(input: {
       releaseQty: release.toString(),
     })
   }
-  return { drafts, warehouseRefusal: input.warehouseRefusal, releases, blockedShipments }
+  return { drafts, warehouseRefusal: input.warehouseRefusal, warehouseAcknowledgeable: Boolean(input.warehouseRefusal && input.warehouseAcknowledgeable), releases, blockedShipments }
 }
 
 export function completedOrderLeftoversIsEmpty(plan: CompletedOrderLeftoverPlan): boolean {
