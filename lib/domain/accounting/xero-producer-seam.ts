@@ -394,6 +394,8 @@ export function xeroBeforeCutoffRefusal(
   context?: FloorContext,
 ): string | null {
   if (row.type !== undefined && Object.prototype.hasOwnProperty.call(ACCOUNTING_SYNC_TYPE_EXCLUSIONS, row.type)) return null
+  // A retired writer is never sent, so no cut-off can protect anything by refusing it: it must reach the processor that retires it, however old it is.
+  if (row.type !== undefined && RETIRED_WRITER_SYNC_TYPES.includes(row.type)) return null
   for (const connector of floorDestinationsForType(row.type)) {
     if (connector !== 'xero' && connector !== 'woocommerce') continue
     // A row of a type the map names for WooCommerce is judged by its OWN operation's floor; a type nobody classified by the destination-level one.
@@ -415,7 +417,7 @@ function beforeFloorsClause(
   extra: Record<string, unknown>,
 ): { NOT?: Record<string, unknown> } {
   const parts: Record<string, unknown>[] = []
-  if (xeroFloor !== null) parts.push({ ...extra, createdAt: { lt: xeroFloor }, type: { notIn: NOT_A_XERO_WRITE } })
+  if (xeroFloor !== null) parts.push({ ...extra, createdAt: { lt: xeroFloor }, type: { notIn: [...NOT_A_XERO_WRITE, ...RETIRED_WRITER_SYNC_TYPES] } })
   if (wooFloor !== null && WOO_SYNC_TYPES.length > 0) parts.push({ ...extra, createdAt: { lt: wooFloor }, type: { in: [...WOO_SYNC_TYPES] } })
   if (wooDestinationFloor !== null && UNMAPPED_SYNC_TYPES.length > 0) parts.push({ ...extra, createdAt: { lt: wooDestinationFloor }, type: { in: [...UNMAPPED_SYNC_TYPES] } })
   if (parts.length === 0) return {}
