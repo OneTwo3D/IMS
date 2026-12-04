@@ -22,6 +22,7 @@
  * automatically.
  */
 import { EMAIL_OUTBOX_PARKED_STATUS } from '@/lib/email-outbox'
+import { readEmailAttemptHistory, type EmailOutboxAttemptDelegate, type EmailOutboxAttemptRow } from '@/lib/email-outbox-attempts'
 
 export type ParkedEmailAction = 'release' | 'cancel'
 
@@ -46,6 +47,8 @@ type ParkedEmailTx = {
 
 export type ParkedEmailClient = {
   emailOutbox: { findMany(args: unknown): Promise<ParkedEmailRow[]> }
+  /** Read-only attempt history (lib/email-outbox-attempts.ts); absent on a client that does not model it. */
+  emailOutboxAttempt?: Pick<EmailOutboxAttemptDelegate, 'findMany'>
   $transaction<T>(fn: (tx: ParkedEmailTx) => Promise<T>): Promise<T>
 }
 
@@ -126,4 +129,21 @@ export async function resolveParkedEmail(
     })
     return { resolved: true as const, action: params.action, id: params.id }
   })
+}
+
+/**
+ * READ-ONLY: the append-only attempt history of one outbox row, oldest first (what the drain did on each claim: started, entered the
+ * sender, accepted with the mail server's message id / rejected / unknown, suppressed or refused before dispatch). The row's own
+ * status and lastError are only its CURRENT state; this is the record to read when asking "was a copy ever handed to a mail server?".
+ */
+export async function listEmailAttemptHistory(client: ParkedEmailClient, emailOutboxId: string): Promise<EmailOutboxAttemptRow[]> {
+  return readEmailAttemptHistory(client.emailOutboxAttempt as EmailOutboxAttemptDelegate | undefined, emailOutboxId)
+}
+
+export function formatEmailAttemptHistory(events: readonly EmailOutboxAttemptRow[]): string[] {
+  if (events.length === 0) return ['  attempt history: none recorded (the row predates the attempt history, or nothing was attempted)']
+  return [
+    '  attempt history (oldest first):',
+    ...events.map((e) => `    ${e.createdAt.toISOString()}  ${e.event}${e.errorKind ? ` (${e.errorKind})` : ''}${e.providerMessageId ? `  message id ${e.providerMessageId}` : ''}  claim ${e.claimToken}`),
+  ]
 }

@@ -27,7 +27,10 @@ for (const pipelining of [true, false]) {
   test(`real transport (${mode}): a normal send succeeds`, async () => {
     const { result, server } = await run({ pipelining })
     try {
-      assert.deepEqual(result, { success: true })
+      // The accepted message's id (nodemailer's `info.messageId`) rides along; the attempt history records it.
+      assert.equal(result.success, true)
+      assert.equal(result.error, undefined)
+      assert.match(result.messageId ?? '', /^<.+>$/)
       assert.ok(server.commands().some((c) => /^DATA$/i.test(c)))
     } finally { await server.close() }
   })

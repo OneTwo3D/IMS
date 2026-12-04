@@ -6106,6 +6106,7 @@ model EmailOutbox {
   sentAt              DateTime?
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
+  attemptEvents       EmailOutboxAttempt[]
 
   /// A DB-native PARTIAL UNIQUE INDEX `email_outbox_undelivered_reference_uq` on
   /// (kind, referenceType, referenceId) WHERE status IN ('PENDING','PROCESSING','PARKED_SEND_CAP')
@@ -6115,6 +6116,25 @@ model EmailOutbox {
   @@index([status, availableAt])
   @@index([referenceType, referenceId])
   @@map("email_outbox")
+}
+
+/// Append-only history of what the drain did with one email_outbox row, one row per EVENT (never updated). A row's own
+/// status/lastError is only its CURRENT state and every attempt overwrites the one before; this answers "was a copy ever handed
+/// to a mail server?" as an observation. `claimToken` names the attempt (the drain's per-claim lockedBy token), so the events of
+/// one attempt group together. `event` is one of EMAIL_OUTBOX_ATTEMPT_EVENTS (lib/email-outbox-attempts.ts). No free text from the
+/// mail server is stored (it can echo the recipient address): `errorKind` is a closed code and the row's lastError keeps the text.
+model EmailOutboxAttempt {
+  id                String      @id @default(cuid())
+  emailOutboxId     String
+  claimToken        String
+  event             String
+  errorKind         String?
+  providerMessageId String?
+  createdAt         DateTime    @default(now())
+  emailOutbox       EmailOutbox @relation(fields: [emailOutboxId], references: [id], onDelete: Cascade)
+
+  @@index([emailOutboxId, createdAt])
+  @@map("email_outbox_attempts")
 }
 
 model EmailSuppression {

@@ -133,6 +133,14 @@ import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
 import { sendEmail } from '@/lib/mailer'
+import {
+  describeSuppressedRow,
+  readEmailAttemptHistory,
+  summariseSendHistory,
+  type EmailOutboxAttemptDelegate,
+  type EmailOutboxAttemptErrorKind,
+  type EmailOutboxAttemptEvent,
+} from '@/lib/email-outbox-attempts'
 import { writeInvalidRecipientOutcome, type InvalidRecipientWriter } from '@/lib/email-outbox-invalid-recipient'
 import { prepareQueuedEmail } from '@/lib/order-email'
 import { EmailKindDisabledError } from '@/lib/email-kind-disabled'
@@ -256,6 +264,8 @@ export type EmailOutboxClient = {
     findUnique(args: unknown): Promise<{ id: string; reason: string } | null>
     upsert(args: unknown): Promise<unknown>
   }
+  /** The append-only attempt history (lib/email-outbox-attempts.ts). Absent on a harness client that does not model it: nothing is recorded then. */
+  emailOutboxAttempt?: EmailOutboxAttemptDelegate
 }
 
 /**
@@ -403,6 +413,8 @@ export type InMemoryEmailOutboxDelegate<D> = D & {
 export type InMemoryEmailOutboxDelegates = {
   emailOutbox: InMemoryEmailOutboxDelegate<EmailOutboxClient['emailOutbox']>
   emailSuppression: InMemoryEmailOutboxDelegate<EmailOutboxClient['emailSuppression']>
+  /** Optional: an in-memory attempt history. Without it the harness records no attempts. */
+  emailOutboxAttempt?: InMemoryEmailOutboxDelegate<EmailOutboxAttemptDelegate>
 }
 
 /**
@@ -832,6 +844,15 @@ function captureSuppressionDelegate(delegate: Record<string, unknown>): EmailOut
  * only out of functions captured above — and it is the object registered, so a copy of it is not a
  * minted client.
  */
+function captureAttemptDelegate(delegate: Record<string, unknown>): EmailOutboxAttemptDelegate {
+  const create = captureDelegateMethod('emailOutboxAttempt', delegate, 'create')
+  const findMany = captureDelegateMethod('emailOutboxAttempt', delegate, 'findMany')
+  return Object.freeze({
+    create: async (args: unknown) => await create(args),
+    findMany: async (args: unknown) => (await findMany(args)) as Awaited<ReturnType<EmailOutboxAttemptDelegate['findMany']>>,
+  })
+}
+
 function mintEmailOutboxClient(
   emailOutbox: Record<string, unknown>,
   emailSuppression: Record<string, unknown>,
@@ -842,10 +863,12 @@ function mintEmailOutboxClient(
    * by omission.
    */
   outboxRows: (() => unknown) | null,
+  emailOutboxAttempt: Record<string, unknown> | null = null,
 ): EmailOutboxHarnessClient {
   const client = Object.freeze({
     emailOutbox: captureOutboxDelegate(emailOutbox),
     emailSuppression: captureSuppressionDelegate(emailSuppression),
+    ...(emailOutboxAttempt ? { emailOutboxAttempt: captureAttemptDelegate(emailOutboxAttempt) } : {}),
   })
   MINTED_HARNESS_CLIENTS.add(client)
   if (outboxRows !== null) MINTED_CLIENT_OUTBOX_ROWS.set(client, outboxRows)
@@ -944,7 +967,7 @@ export async function createEmailOutboxHarnessClient(
 
   // A STALE CALL FAILS LOUDLY. `writesTo` is gone (r26) and an ignored field would let a caller go
   // on believing it had declared something; anything unknown here is refused by name.
-  const unknownKeys = Reflect.ownKeys(fields).filter((key) => key !== 'emailOutbox' && key !== 'emailSuppression')
+  const unknownKeys = Reflect.ownKeys(fields).filter((key) => key !== 'emailOutbox' && key !== 'emailSuppression' && key !== 'emailOutboxAttempt')
   if (unknownKeys.length > 0) {
     refuseHarnessClientMint(
       `unknown member(s) ${unknownKeys.map((key) => String(key)).join(', ')}. \`writesTo\` WAS REMOVED in `
@@ -990,10 +1013,28 @@ export async function createEmailOutboxHarnessClient(
   // FRESH, FROZEN, AND BUILT ONLY OUT OF FUNCTIONS CAPTURED HERE (r28) — the caller's delegate
   // OBJECTS are not on the client at all, so a method swapped onto one of them after this line
   // cannot reach the drain. See `mintEmailOutboxClient`.
+  // The attempt delegate has no sweep to prove, but it must be in-memory too: one writing to a real database while the rows it names
+  // are in memory would append history for ids that exist nowhere. It shows the array its events live in, twice, the same array.
+  const attempt = fields.emailOutboxAttempt
+  if (attempt !== undefined) {
+    if (attempt === null || typeof attempt !== 'object') {
+      refuseHarnessClientMint(`\`emailOutboxAttempt\` is ${attempt === null ? 'null' : typeof attempt}; omit it or pass an in-memory delegate`)
+    }
+    const showStore = (attempt as Record<symbol, unknown>)[EMAIL_OUTBOX_IN_MEMORY_ROWS]
+    if (typeof showStore !== 'function') {
+      refuseHarnessClientMint('`emailOutboxAttempt` does not carry `[EMAIL_OUTBOX_IN_MEMORY_ROWS]`: only a delegate that shows the in-process array its events live in is accepted')
+    }
+    const first = (showStore as () => unknown).call(attempt)
+    if (!Array.isArray(first) || (showStore as () => unknown).call(attempt) !== first) {
+      refuseHarnessClientMint('`emailOutboxAttempt[EMAIL_OUTBOX_IN_MEMORY_ROWS]` must return the same live array every time')
+    }
+  }
+
   return mintEmailOutboxClient(
     emailOutbox as Record<string, unknown>,
     emailSuppression as Record<string, unknown>,
     outboxRows,
+    (attempt as Record<string, unknown> | undefined) ?? null,
   )
 }
 
@@ -1182,6 +1223,7 @@ export async function createEmailOutboxLaneClient(lane: { url: string }): Promis
     // place is the rule above — the lane's database is one this process watched its own CREATE
     // complete for, and it is refused outright if it resolves to the configured one.
     null,
+    prisma.emailOutboxAttempt as unknown as Record<string, unknown>,
   )
 
   return Object.freeze({
@@ -1826,6 +1868,7 @@ export function resolveEmailOutboxDependencies(options: ProcessEmailOutboxOption
       const snapshotClient: EmailOutboxClient = {
         emailOutbox: minted.emailOutbox,
         emailSuppression: minted.emailSuppression,
+        ...(minted.emailOutboxAttempt ? { emailOutboxAttempt: minted.emailOutboxAttempt } : {}),
       }
       validated[member] = snapshotClient
       // AND THE STORE THAT CLIENT'S OUTBOX DELEGATE SHOWED AT MINT TIME, taken from the module's own
@@ -2119,7 +2162,13 @@ export async function processPendingEmailOutbox(
    * four fields the drain acts on, taken inside the wrapper. So `delivered` below and the branching
    * at the call site are the same reading of a caller-supplied object, not two.
    */
-  const openRowProgress = () => {
+  /** What the attempt history needs from one send: written in its own statement around the transport call (lib/email-outbox-attempts.ts). */
+  type SendHooks = {
+    beforeSend(): Promise<void>
+    afterAnswer(answer: { success: boolean; permanent: boolean; invalidRecipient: boolean; unknownOutcome: boolean; messageId?: string }): Promise<void>
+    afterThrow(): Promise<void>
+  }
+  const openRowProgress = (hooks: SendHooks) => {
     let sendEntered = false
     let sendReturned = false
     let delivered = false
@@ -2142,8 +2191,17 @@ export async function processPendingEmailOutbox(
         return sendEntered && !sendReturned
       },
       send: async (...args: Parameters<typeof sendOverSmtp>) => {
+        // SEND_ENTERED is written best-effort before the transport is called (a failed write is logged and the send still goes ahead; on the
+        // PO guard path it is buffered until the guard returns). A missing event therefore proves nothing about whether a copy was sent.
+        await hooks.beforeSend()
         sendEntered = true
-        const answer = await sendOverSmtp(...args)
+        let answer: Awaited<ReturnType<typeof sendOverSmtp>>
+        try {
+          answer = await sendOverSmtp(...args)
+        } catch (thrown) {
+          await hooks.afterThrow()
+          throw thrown
+        }
         // THE ONE READING of each field of the caller's result.
         const snapshot = Object.freeze({
           success: answer.success === true,
@@ -2151,9 +2209,14 @@ export async function processPendingEmailOutbox(
           invalidRecipient: answer.invalidRecipient === true,
           unknownOutcome: answer.unknownOutcome === true,
           error: answer.error,
+          messageId: typeof answer.messageId === 'string' && answer.messageId !== '' ? answer.messageId : undefined,
         })
         sendReturned = true
         delivered = snapshot.success
+        // The answer is recorded in ITS OWN statement, straight after the transport returns and before anything else is written, so an
+        // accepted send is on record even when the SENT update after it fails. Best-effort: a failure here is logged, never thrown, because
+        // the settlement that follows is what keeps the row from being re-sent.
+        await hooks.afterAnswer(snapshot)
         return snapshot
       },
       /**
@@ -2526,6 +2589,34 @@ export async function processPendingEmailOutbox(
     }
   }
 
+  const attemptLog = client.emailOutboxAttempt
+  /**
+   * Append one event to the row's attempt history. HISTORY IS OBSERVABILITY: a failed write is logged and swallowed, never thrown, so it cannot
+   * change whether, how often or how an email is sent, retried, parked or failed.
+   */
+  const recordAttempt = async (
+    emailId: string,
+    claimToken: string,
+    event: EmailOutboxAttemptEvent,
+    fields: { errorKind?: EmailOutboxAttemptErrorKind; providerMessageId?: string } = {},
+  ): Promise<void> => {
+    if (!attemptLog) return
+    try {
+      await attemptLog.create({
+        data: {
+          emailOutboxId: emailId,
+          claimToken,
+          event,
+          errorKind: fields.errorKind ?? null,
+          providerMessageId: fields.providerMessageId ?? null,
+          createdAt: now(),
+        },
+      })
+    } catch (writeError) {
+      console.error(`[email-outbox] row ${emailId}: could not record attempt event ${event} (claim ${claimToken}): ${String(writeError)}`)
+    }
+  }
+
   let settlementWritesFailed = 0
   for (const email of pending) {
     // Set the moment a send is known to have an UNKNOWN outcome, before any settlement write. If that write throws, the catch below must
@@ -2578,9 +2669,25 @@ export async function processPendingEmailOutbox(
     // ONE PROGRESS RECORD PER ROW, opened before anything that could lose the row. Every
     // `recordConflict` below reads its answer off this object, so no path can report a send this row
     // never made — nor a thrown send for a write that threw after the sender had finished.
-    const smtp = openRowProgress()
+    let deferredHistory: Array<() => Promise<void>> | null = null
+    const history = (write: () => Promise<void>): Promise<void> => {
+      if (deferredHistory) { deferredHistory.push(write); return Promise.resolve() }
+      return write()
+    }
+    const smtp = openRowProgress({
+      beforeSend: () => history(() => recordAttempt(email.id, token, 'SEND_ENTERED')),
+      afterAnswer: (answer) => history(() => answer.success
+        ? recordAttempt(email.id, token, 'ACCEPTED', { providerMessageId: answer.messageId })
+        : answer.unknownOutcome
+          ? recordAttempt(email.id, token, 'UNKNOWN_OUTCOME')
+          : recordAttempt(email.id, token, 'REJECTED', {
+            errorKind: answer.invalidRecipient ? 'INVALID_RECIPIENT' : answer.permanent ? 'PERMANENT' : 'TRANSIENT',
+          })),
+      afterThrow: () => history(() => recordAttempt(email.id, token, 'SEND_THREW')),
+    })
 
     try {
+      await recordAttempt(email.id, token, 'CLAIMED')
       // THE SUPPRESSION CHECK RUNS AFTER THE CLAIM, AND SINCE r30 INSIDE THE FENCED REGION (Codex
       // r29 MEDIUM 1).
       //
@@ -2606,9 +2713,19 @@ export async function processPendingEmailOutbox(
       if (suppression) {
         // FENCED LIKE EVERY OTHER TERMINAL WRITE, and routed through the progress record (r30) so a
         // throw HERE is not described as a throw before the lookup.
+        // READ THE ROW'S OWN ATTEMPT HISTORY BEFORE WRITING THE LABEL. This branch also catches a row an earlier attempt already got
+        // ACCEPTED by a mail server (its SENT write failed, or its worker died after the send), and "Suppressed recipient" reads as a
+        // refusal before dispatch. The history says which it is.
+        let sendHistory: ReturnType<typeof summariseSendHistory> | null = null
+        try {
+          sendHistory = summariseSendHistory(await readEmailAttemptHistory(attemptLog, email.id))
+        } catch (readError) {
+          console.error(`[email-outbox] row ${email.id}: could not read the attempt history: ${String(readError)}`)
+        }
+        await recordAttempt(email.id, token, 'SUPPRESSED_BEFORE_DISPATCH')
         const settled = await smtp.settlementWrite(() => settleClaimedEmail(client, claim, {
           status: 'FAILED',
-          lastError: `Suppressed recipient: ${suppression.reason}`,
+          lastError: describeSuppressedRow(sendHistory, suppression.reason, email.attempts, !!email.sendEnteredAt),
           processingStartedAt: null,
         }))
         // NO SEND WAS ATTEMPTED ON THIS PATH — the suppression branch returns before the sender is
@@ -2622,7 +2739,8 @@ export async function processPendingEmailOutbox(
       // the preparer refuses because the order or customer was erased; the address the order now carries is not the one
       // queued; or the erasure replaced the stored address while this row was claimed (the confirm below). Each is a
       // FENCED terminal write that also erases the address from the row, so the refusal itself keeps nothing.
-      const refuseRecipient = async (reason: string, options: { keepAddress?: boolean } = {}): Promise<void> => {
+      const refuseRecipient = async (reason: string, options: { keepAddress?: boolean; event?: EmailOutboxAttemptEvent } = {}): Promise<void> => {
+        await recordAttempt(email.id, token, options.event ?? 'REFUSED_BEFORE_DISPATCH')
         const settled = await smtp.settlementWrite(() => settleClaimedEmail(client, claim, {
           status: 'FAILED',
           ...(options.keepAddress ? {} : { toEmail: ERASED_RECIPIENT_PLACEHOLDER }),
@@ -2687,7 +2805,17 @@ export async function processPendingEmailOutbox(
       let sendResult: Awaited<ReturnType<typeof smtp.send>>
       if (prepared?.sendGuard) {
         // The kind's own delivery-boundary check, held across the send (see PURCHASE_ORDER_EMAIL_SEND_LOCK_NAMESPACE). A refusal sent nothing.
-        const guarded = await prepared.sendGuard((signal) => smtp.send({ ...outgoing, signal }))
+        // The guard holds an interactive transaction and races the send against a backstop; history inserts must not take a second pool
+        // connection inside it nor count against the backstop, so they are buffered and written once the guard has returned.
+        deferredHistory = []
+        let guarded: { refused?: string; unknown?: string; value?: Awaited<ReturnType<typeof smtp.send>> } | undefined
+        try {
+          guarded = await prepared.sendGuard((signal) => smtp.send({ ...outgoing, signal }))
+        } finally {
+          const queued = deferredHistory
+          deferredHistory = null
+          for (const write of queued) await write()
+        }
         if (guarded.refused !== undefined) {
           await refuseRecipient(guarded.refused, { keepAddress: true })
           continue
@@ -2695,11 +2823,11 @@ export async function processPendingEmailOutbox(
         if (guarded.unknown !== undefined) {
           // The send may have been accepted but its outcome is unknown: terminal FAILED, never retried; a person re-queues it.
           unknownOutcomeReason = guarded.unknown
-          await refuseRecipient(guarded.unknown, { keepAddress: true })
+          await refuseRecipient(guarded.unknown, { keepAddress: true, event: 'UNKNOWN_OUTCOME' })
           await recordUnknownOutcomeOnReference(email, guarded.unknown)
           continue
         }
-        sendResult = guarded.value
+        sendResult = guarded.value as Awaited<ReturnType<typeof smtp.send>>
       } else {
         sendResult = await smtp.send(outgoing)
       }

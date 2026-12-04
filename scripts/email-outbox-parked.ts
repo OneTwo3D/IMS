@@ -9,6 +9,8 @@
  * WHAT TO DO
  *   1. List parked rows (read-only):
  *        tsx scripts/email-outbox-parked.ts
+ *      Any row's attempt history (read-only; what the drain did on each attempt, incl. whether a mail server ACCEPTED a copy):
+ *        tsx scripts/email-outbox-parked.ts --history --row <id>
  *   2. For the row, look at your mail server or email provider's log for the recipient and subject
  *      shown, and establish whether a copy went out.
  *   3. Then EITHER release it (it did not go out, or you want it sent anyway — the next drain sends it
@@ -39,12 +41,19 @@ function arg(name: string): string | undefined {
 
 async function main() {
   const { db } = await import('../lib/db')
-  const { listParkedEmails, resolveParkedEmail } = await import('../lib/email-outbox-parked')
+  const { listParkedEmails, resolveParkedEmail, listEmailAttemptHistory, formatEmailAttemptHistory } = await import('../lib/email-outbox-parked')
   const client = db as unknown as Parameters<typeof listParkedEmails>[0]
 
   const row = arg('row')
   const release = hasFlag('release')
   const cancel = hasFlag('cancel')
+
+  if (hasFlag('history')) {
+    if (!row) throw new Error('--history needs --row <id>')
+    if (release || cancel) throw new Error('--history is read-only; do not combine it with --release or --cancel')
+    console.log(formatEmailAttemptHistory(await listEmailAttemptHistory(client, row)).join('\n'))
+    return
+  }
 
   if (!row) {
     if (release || cancel) throw new Error('--release and --cancel need --row <id>')
@@ -61,6 +70,7 @@ async function main() {
         `  queued ${email.createdAt.toISOString()}, parked ${email.updatedAt.toISOString()}, `
           + `${email.attempts} attempt(s), ${email.staleReclaimCount} reclaim(s)`,
         `  ${email.lastError ?? ''}`,
+        ...formatEmailAttemptHistory(await listEmailAttemptHistory(client, email.id)),
       ].join('\n'))
     }
     return
