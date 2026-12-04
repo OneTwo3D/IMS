@@ -38,8 +38,9 @@ import {
 } from '@/lib/domain/inventory/stock-count-triage'
 import { formatMoney } from '@/lib/utils'
 import { ProductPickerDialog } from './product-picker-dialog'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type Warehouse = { id: string; code: string; name: string }
+type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 const TAB_LABEL: Record<VarianceTab, string> = { ALL: 'All lines', NONE: 'No variance', SMALL: 'Small variance', REVIEW: 'Needs review' }
 const SORT_LABEL: Record<VarianceSort, string> = { DEFAULT: 'Default order', QTY: 'Variance (quantity)', VALUE: 'Variance (value)' }
@@ -185,7 +186,7 @@ export function StockCountsClient({
 }
 
 function NewCountDialog({ warehouses, onClose, onCreated }: { warehouses: Warehouse[]; onClose: () => void; onCreated: (c: StockCountRow) => void }) {
-  const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? '')
+  const [warehouseId, setWarehouseId] = useState(pickDefaultWarehouseId(warehouses))
   const [notes, setNotes] = useState('')
   const [mode, setMode] = useState<'whole' | 'prepared'>('whole')
   const [picking, setPicking] = useState(false)
@@ -216,7 +217,7 @@ function NewCountDialog({ warehouses, onClose, onCreated }: { warehouses: Wareho
           <div>
             <p className="text-xs text-muted-foreground mb-1">Location</p>
             <Select value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)}>
-              {warehouses.map((w) => <option key={w.id} value={w.id}>{w.code} — {w.name}</option>)}
+              {warehouses.map((w) => <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>)}
             </Select>
           </div>
           <div className="flex gap-4 text-sm">

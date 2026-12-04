@@ -69,8 +69,9 @@ import { formatMoney } from '@/lib/utils'
 import { getTrackingUrl } from '@/lib/tracking'
 import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
-type WarehouseInfo = { id: string; code: string; name: string; type?: string }
+type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
 // Client-side display helper. Server allocation paths use Decimal coverage in
 // lib/products/fulfillment-coverage.ts; this keeps Prisma Decimal out of the
@@ -225,7 +226,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
   const [reason, setReason] = useState('')
   const [returnReasonId, setReturnReasonId] = useState('')
   // Nothing has shipped yet (the only orders that can take an exchange): there is no stock to return, and the server refuses a return warehouse before the order has shipped.
-  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? ((conditionCheck ? warehouses.find((w) => w.type !== 'QUARANTINE') : warehouses[0])?.id ?? '') : '')
+  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => w.type !== 'QUARANTINE') : warehouses) : '')
   // Switch return_condition_check_enabled: the returned items' condition; unsellable goes to a quarantine warehouse.
   const [returnCondition, setReturnCondition] = useState<'' | 'SELLABLE' | 'UNSELLABLE'>('')
   const conditionWarehouses = conditionCheck && returnCondition ? warehouses.filter((w) => (w.type === 'QUARANTINE') === (returnCondition === 'UNSELLABLE')) : warehouses
@@ -327,7 +328,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
           <div className="space-y-1.5"><Label>Return to Warehouse</Label>
             <select value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
               <option value="">No stock return</option>
-              {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{w.code} — {w.name}{conditionCheck && w.type === 'QUARANTINE' ? ' (quarantine)' : ''}</option>))}
+              {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{conditionCheck && w.type === 'QUARANTINE' ? ' (quarantine)' : ''}</option>))}
             </select></div>
         </div>
         <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
@@ -857,7 +858,7 @@ function AllocationPanel({
                   {isEditing ? (
                     <div className="flex items-center gap-2">
                       <select value={editWhId} onChange={(e) => setEditWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
-                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code}</option>))}
+                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                       </select>
                       <Input type="number" min={0} step={1} value={editQty} onChange={(e) => setEditQty(e.target.value)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className="h-7 text-xs" onClick={() => handleSaveEdit(a.id)} disabled={isPending}>Save</Button>
@@ -915,7 +916,7 @@ function AllocationPanel({
                     <div className="flex items-center gap-2">
                       <select value={addWhId} onChange={(e) => setAddWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
                         <option value="">Warehouse…</option>
-                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code}</option>))}
+                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                       </select>
                       <Input type="number" min={1} step={1} value={addQty} onChange={(e) => setAddQty(e.target.value)} placeholder={String(l.short)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className="h-7 text-xs" onClick={() => l.productId && handleAddAllocation(l.id, l.productId)} disabled={isPending || !addWhId}>Add</Button>
@@ -930,7 +931,7 @@ function AllocationPanel({
                         {l.backorderEligible ? (l.productType === 'KIT' ? 'Backorder (component-limited)' : 'Backorder') : 'Unallocated'}
                       </span>
                       {['PROCESSING', 'ALLOCATED'].includes(status) && l.productId && (
-                        <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setShowAddLine(l.id); setAddWhId(warehouses[0]?.id ?? ''); setAddQty(String(l.short)) }}>
+                        <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setShowAddLine(l.id); setAddWhId(pickDefaultWarehouseId(warehouses)); setAddQty(String(l.short)) }}>
                           Allocate
                         </button>
                       )}

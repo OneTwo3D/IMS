@@ -158,7 +158,7 @@ The exact allowed transitions are kept in the canonical workflow reference so UI
 
 ## Stock Allocation
 
-Stock allocation determines which warehouse(s) will fulfil each order line. The system uses an **OrderAllocation** model to track per-line, per-warehouse allocation.
+Stock allocation determines which warehouse(s) will fulfil each order line. When you allocate a short line by hand, the warehouse picker starts as the default warehouse (or the first active one when none is flagged). The system uses an **OrderAllocation** model to track per-line, per-warehouse allocation.
 
 ### Auto-Allocation
 
@@ -420,7 +420,7 @@ To process a refund:
 
 1. Open the sales order and select **Refund**
 2. Choose the items and quantities being returned
-3. Select the **return warehouse** where the stock will be received back
+3. Select the **return warehouse** where the stock will be received back (it starts as the default warehouse, or the first active one when none is flagged; with the condition check on, quarantine warehouses are skipped)
 4. Optionally pick a **Return reason** (the dialog shows the field only when return reasons are configured in Settings > Inventory), and type the free-text **Reason**, which stays required
 5. Confirm the refund
 
