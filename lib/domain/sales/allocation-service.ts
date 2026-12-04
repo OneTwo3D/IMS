@@ -467,7 +467,10 @@ export async function lockSalesOrder(
   else ordersLockedByTx.set(tx as object, new Set([orderId]))
 }
 
-
+// LOCK-ORDER RULE for stock_levels: every multi-row lock takes rows in ("productId","warehouseId") order. A caller that would lock rows one at a time
+// in the order its lines were entered (transfer validation, manufacturing start/complete) must first call this with all its products so the shared
+// order is taken up front; the per-row locks that follow re-take rows already held. A single-row statement (both columns pinned) needs no order.
+// order_allocations rows are a different table with a different order (id), shared with the Xero lockAllocationRecords.
 export async function lockStockLevels(
   tx: Prisma.TransactionClient,
   productIds: string[],
@@ -789,7 +792,7 @@ export async function lockAccountedRecordsForScope(
       SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId} AND "lineId" = ${lineId} AND "productId" = ${productId}
-      ORDER BY "productId", "warehouseId"
+      ORDER BY id
       FOR UPDATE
     `,
   )
@@ -808,7 +811,7 @@ export async function lockAccountedRecordsForOrder(
       SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId}
-      ORDER BY "productId", "warehouseId"
+      ORDER BY id
       FOR UPDATE
     `,
   )
