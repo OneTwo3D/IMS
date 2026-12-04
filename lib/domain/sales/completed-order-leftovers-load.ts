@@ -65,9 +65,10 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
 /** Reads the order's rows and plans. Run inside the order-locked transaction (the action) or a transaction of its own (the preview). */
 export async function loadCompletedOrderLeftoverPlan(client: Prisma.TransactionClient, orderId: string): Promise<CompletedOrderLeftoverPlan> {
   const [allocations, shipments] = await Promise.all([
-    client.orderAllocation.findMany({ where: { orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } }),
+    client.orderAllocation.findMany({ where: { orderId }, orderBy: { id: 'asc' }, select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true } }),
     client.shipment.findMany({
       where: { orderId },
+      orderBy: { id: 'asc' },
       select: { id: true, status: true, warehouseId: true, trackingNumber: true, shippingService: true, lines: { select: { lineId: true, productId: true, qty: true } } },
     }),
   ])

@@ -480,6 +480,7 @@ export async function lockStockLevels(
       FROM "stock_levels"
       WHERE "productId" IN (${Prisma.join(productIds)})
         AND "warehouseId" IN (${Prisma.join(warehouseIds)})
+      ORDER BY id
       FOR UPDATE
     `,
   )

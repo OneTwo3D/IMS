@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 
@@ -142,3 +143,23 @@ export function planCompletedOrderLeftovers(input: {
 export function completedOrderLeftoversIsEmpty(plan: CompletedOrderLeftoverPlan): boolean {
   return plan.drafts.length === 0 && plan.releases.length === 0
 }
+
+/**
+ * Fingerprint of what the release would change: the drafts it deletes, the allocation it releases (with what each row keeps) and the shipments
+ * it leaves alone. The preview returns it and the confirm must send it back; the confirm recomputes the plan under the order lock and refuses
+ * on any difference, so a change between the two (a reopen for repack, a dispatch, a re-allocation) cannot make the action delete or release
+ * something the operator was not shown. The warehouse refusal is excluded on purpose: it is re-evaluated live by the confirm anyway.
+ */
+export function completedOrderLeftoverPlanFingerprint(plan: CompletedOrderLeftoverPlan): string {
+  const byId = <T extends { id: string }>(rows: T[]) => [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const canonical = {
+    drafts: byId(plan.drafts).map((d) => [d.id, d.warehouseId, d.trackingNumber, d.shippingService, d.lineCount, d.totalQty]),
+    releases: [...plan.releases]
+      .sort((a, b) => (a.allocationId < b.allocationId ? -1 : a.allocationId > b.allocationId ? 1 : 0))
+      .map((r) => [r.allocationId, r.lineId, r.productId, r.warehouseId, r.allocatedQty, r.keepQty, r.releaseQty]),
+    blocked: byId(plan.blockedShipments).map((b) => [b.id, b.status]),
+  }
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
+}
+
+export const LEFTOVER_PLAN_CHANGED_REFUSAL = 'The order changed since you opened this dialog (a shipment or allocation was changed, for example by reopening a shipment for repack), so nothing was changed. Review what is listed now and confirm again.'
