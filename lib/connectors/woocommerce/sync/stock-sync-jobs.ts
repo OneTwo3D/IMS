@@ -193,13 +193,16 @@ const PARKED_ROW_MARKER = 'Parked past the drain lease; its worker is presumed d
  * of the operator never hearing about the row.
  */
 async function warnParkedStockRow(input: { productId: string; parkedOutboxId: string; lockedAt: Date | null; nextKey: string }): Promise<void> {
+  const current = await db.integrationOutbox.findUnique({ where: { id: input.parkedOutboxId }, select: { lastError: true } })
+  if (!current) return
+  const previousError = current.lastError
+  if (previousError?.startsWith(PARKED_ROW_MARKER)) return
+  // The marker is PREFIXED to the row's own last error, which the operator reviewing the row still needs; the claim is conditional on that
+  // error being unchanged, so of several racing callers exactly one stamps it.
+  const stamped = previousError ? `${PARKED_ROW_MARKER} | Previous error: ${previousError}` : PARKED_ROW_MARKER
   const claimed = await db.integrationOutbox.updateMany({
-    where: {
-      id: input.parkedOutboxId,
-      status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
-      OR: [{ lastError: null }, { NOT: { lastError: PARKED_ROW_MARKER } }],
-    },
-    data: { lastError: PARKED_ROW_MARKER },
+    where: { id: input.parkedOutboxId, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lastError: previousError },
+    data: { lastError: stamped },
   })
   if (claimed.count === 0) return
   const product = await db.product.findUnique({ where: { id: input.productId }, select: { sku: true } }).catch(() => null)
@@ -216,8 +219,8 @@ async function warnParkedStockRow(input: { productId: string; parkedOutboxId: st
   if (written) return
   console.error(`[wc-stock-sync] could not write the parked-row warning for outbox ${input.parkedOutboxId} (product ${sku ?? input.productId}); will warn again on the next pass`)
   await db.integrationOutbox.updateMany({
-    where: { id: input.parkedOutboxId, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lastError: PARKED_ROW_MARKER },
-    data: { lastError: null },
+    where: { id: input.parkedOutboxId, status: INTEGRATION_OUTBOX_STATUS.PROCESSING, lastError: stamped },
+    data: { lastError: previousError },
   }).catch(() => undefined)
 }
 
@@ -241,6 +244,9 @@ export async function sweepParkedWcStockPushRows(options?: { now?: Date; limit?:
       operation: WC_STOCK_SYNC_OPERATION,
       status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
       lockedAt: { lt: new Date(now.getTime() - WC_STOCK_SYNC_LEASE_MS) },
+      // A row already handled carries the marker (stamped once its next generation is opened). Left in the query it would fill the page for ever
+      // once enough parked rows pile up, and a newly parked row behind them would never be reached.
+      OR: [{ lastError: null }, { NOT: { lastError: { startsWith: PARKED_ROW_MARKER } } }],
     },
     orderBy: { lockedAt: 'asc' },
     take: options?.limit ?? 100,

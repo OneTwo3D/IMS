@@ -38,7 +38,11 @@ function matches(row: Row, where: Where): boolean {
   if (where.OR) {
     return where.OR.some((c) => {
       if ('lastError' in c) return row.lastError === c.lastError // { lastError: null }
-      if ('NOT' in c) return row.lastError !== (c.NOT as { lastError: string }).lastError
+      if ('NOT' in c) {
+        const n = (c.NOT as { lastError: string | { startsWith: string } }).lastError
+        if (row.lastError === null) return false // SQL: NOT (NULL LIKE ..) is not true
+        return typeof n === 'string' ? row.lastError !== n : !row.lastError.startsWith(n.startsWith)
+      }
       const k = c.idempotencyKey as string | { startsWith: string }
       return typeof k === 'string' ? row.idempotencyKey === k : row.idempotencyKey.startsWith(k.startsWith)
     })
@@ -66,7 +70,9 @@ mock.module('@/lib/db', {
   },
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (o: Record<string, unknown>) => { activity.push(o) }, logActivityPersisted: async (o: Record<string, unknown>) => { if (activityFails) return false; activity.push(o); return true } } })
-mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
+const claimSnapshots: Array<{ scoped: boolean; rows: string[] }> = []
+let drainHeld = false
+mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: drainHeld }) } })
 mock.module('@/lib/connectors/woocommerce/sync/stock-sync', { namedExports: { pushStockToWc: async () => ({ synced: 1, errors: [], message: 'ok' }) } })
 mock.module('@/lib/domain/integrations/outbox', {
   namedExports: {
@@ -89,7 +95,10 @@ mock.module('@/lib/domain/integrations/outbox', {
     currentOutboxRowBeforeCutoff: async () => null,
     outboxRowBeforeCutoff: () => null,
     refuseClaimedJobBeforeCutoff: async () => null,
-    claimIntegrationOutboxWork: async () => [],
+    claimIntegrationOutboxWork: async (input: { idempotencyKeys?: string[] }) => {
+      claimSnapshots.push({ scoped: input.idempotencyKeys !== undefined, rows: rows.map((r) => `${r.idempotencyKey}:${r.status}`) })
+      return []
+    },
   },
 })
 
@@ -201,7 +210,7 @@ test('control: with no newer generation the same completion requeues the row', a
 
 test('the warning is raised once per parked row, and again on the next pass when the entry could not be written', async () => {
   rows = []; activity.length = 0
-  seedProcessing(BASE, LEASE_MS + 60_000)
+  seedProcessing(BASE, LEASE_MS + 60_000).lastError = 'boom before the worker died'
   const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
   activityFails = true
   const errSpy = mock.method(console, 'error', () => undefined)
@@ -209,7 +218,7 @@ test('the warning is raised once per parked row, and again on the next pass when
     await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
   } finally { activityFails = false; errSpy.mock.restore() }
   assert.equal(activity.length, 0)
-  assert.equal(rows[0].lastError, null, 'the once-only marker is released when the entry was not written')
+  assert.equal(rows[0].lastError, 'boom before the worker died', 'the marker is released and the row\'s own error restored when the entry was not written')
   // the retry: the newest row is now PENDING g1, so force it parked-again to model the next pass finding the same parked row
   rows.pop()
   await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
@@ -232,8 +241,8 @@ test('sweep: a parked row with no newer generation gets the next generation as a
   assert.equal((rows[1].payloadJson as { force: boolean }).force, true)
   assert.equal(activity.length, 1)
   assert.match(String(activity[0].description), /SKU-1/)
-  // idempotent: the second sweep finds a newer generation and does nothing
-  assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 1, opened: 0, errors: [] })
+  // idempotent: the handled row carries the marker, so the second sweep does not even select it
+  assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 0, opened: 0, errors: [] })
   assert.equal(rows.length, 2)
   assert.equal(activity.length, 1)
 })
@@ -248,4 +257,66 @@ test('sweep: a live row, a non-PROCESSING row and a parked row that already has 
   assert.equal(out.opened, 0)
   assert.equal(rows.length, 3)
   assert.equal(activity.length, 0)
+})
+
+test('the marker keeps the parked row\'s own last error after it', async () => {
+  rows = []; activity.length = 0
+  const parked = seedProcessing(BASE, LEASE_MS + 60_000)
+  parked.lastError = 'HTTP 500 from the store'
+  const { sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await sweepParkedWcStockPushRows()
+  assert.match(String(rows[0].lastError), /^Parked past the drain lease.*Previous error: HTTP 500 from the store$/)
+  assert.equal(activity.length, 1)
+  assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 0, opened: 0, errors: [] })
+})
+
+test('sweep: handled parked rows piling up beyond the limit do not hide a newly parked row', async () => {
+  rows = []; activity.length = 0
+  const { sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  for (let i = 0; i < 5; i++) {
+    seedProcessing(`woocommerce:stock.push:old${i}`, LEASE_MS + 600_000 - i, { productId: `old${i}`, reason: 'MANUAL', force: false, webhookQty: null })
+  }
+  assert.equal((await sweepParkedWcStockPushRows({ limit: 5 })).opened, 5)
+  activity.length = 0
+  // five handled rows (older) now fill a limit-5 page; a fresh parked row is newer than all of them
+  seedProcessing(BASE, LEASE_MS + 60_000)
+  const out = await sweepParkedWcStockPushRows({ limit: 5 })
+  assert.deepEqual(out, { examined: 1, opened: 1, errors: [] })
+  assert.ok(rows.some((r) => r.idempotencyKey === `${BASE}:g1`))
+  assert.equal(activity.length, 1)
+})
+
+test('drain: an unscoped drain sweeps before it claims, so :g1 is claimable in the same pass', async () => {
+  rows = []; activity.length = 0; claimSnapshots.length = 0
+  seedProcessing(BASE, LEASE_MS + 60_000)
+  const { processQueuedWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await processQueuedWcStockSyncJobs({ migrateLegacy: false })
+  assert.ok(claimSnapshots.length >= 1)
+  assert.ok(claimSnapshots[0].rows.includes(`${BASE}:g1:PENDING`), 'g1 existed (PENDING) when the first claim ran')
+  assert.equal(activity.length, 1)
+})
+
+test('drain: a scoped (immediate) drain does not sweep', async () => {
+  rows = []; activity.length = 0; claimSnapshots.length = 0
+  seedProcessing('woocommerce:stock.push:other', LEASE_MS + 60_000, { productId: 'other', reason: 'MANUAL', force: false, webhookQty: null })
+  const { processQueuedWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await processQueuedWcStockSyncJobs({ productIds: [PRODUCT], migrateLegacy: false })
+  assert.equal(rows.length, 1)
+  assert.equal(activity.length, 0)
+  assert.equal(claimSnapshots[0]?.scoped, true)
+})
+
+test('drain: a held drain enqueues nothing and writes no marker', async () => {
+  rows = []; activity.length = 0; claimSnapshots.length = 0
+  const parked = seedProcessing(BASE, LEASE_MS + 60_000)
+  const { processQueuedWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  drainHeld = true
+  try {
+    const out = await processQueuedWcStockSyncJobs({ migrateLegacy: false })
+    assert.equal(out.held, true)
+  } finally { drainHeld = false }
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].lastError, parked.lastError)
+  assert.equal(activity.length, 0)
+  assert.equal(claimSnapshots.length, 0)
 })
