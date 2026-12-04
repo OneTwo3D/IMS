@@ -12,6 +12,7 @@ import type {
   WmsTransferAsnState,
 } from '@/lib/connectors/wms/asn-types'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Card } from '@/components/ui/card'
@@ -207,6 +208,7 @@ function EditDraftForm({
                   className={`h-7 w-16 text-right text-xs font-mono ${line.qty > from.available && from.available > 0 ? 'border-destructive' : ''}`}
                 />
                 <Button type="button" variant="ghost" size="icon" className="h-6 w-6 text-muted-foreground hover:text-destructive"
+                  title="Remove line" aria-label="Remove line"
                   onClick={() => setLines((prev) => prev.filter((l) => l.key !== line.key))}>
                   <X className="h-3 w-3" />
                 </Button>
@@ -602,6 +604,7 @@ function TransferCard({
   const [showPartialDialog, setShowPartialDialog] = useState(false)
   const [actioning, setActioning] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [confirmKind, setConfirmKind] = useState<'cancel' | 'cancelDispatch' | null>(null)
 
   async function handleDispatch() {
     // bgoq: dispatch irreversibly books stock OUT of the source warehouse and
@@ -633,9 +636,8 @@ function TransferCard({
   }
 
   async function handleCancel() {
-    // bgoq: confirm before cancelling a draft (a hover-revealed Ban icon is easy
-    // to misclick).
-    if (!confirm('Cancel this draft transfer?')) return
+    // Confirmation is the ConfirmDialog opened by the cancel button.
+    setConfirmKind(null)
     setActioning(true); setActionError(null)
     const res = await cancelTransfer(transfer.id)
     setActioning(false)
@@ -649,7 +651,7 @@ function TransferCard({
   }
 
   async function handleCancelDispatch() {
-    if (!confirm('Cancel this dispatch and return the stranded stock to the source warehouse? Use this only if the transfer will never be received.')) return
+    setConfirmKind(null)
     setActioning(true); setActionError(null)
     const res = await cancelDispatchedTransfer(transfer.id)
     setActioning(false)
@@ -668,6 +670,28 @@ function TransferCard({
 
   return (
     <>
+      <ConfirmDialog
+        open={confirmKind === 'cancel'}
+        onOpenChange={(o) => { if (!o) setConfirmKind(null) }}
+        title="Cancel transfer"
+        destructive
+        confirmLabel="Cancel transfer"
+        cancelLabel="Keep transfer"
+        pending={actioning}
+        description="Cancel this draft transfer? No stock has moved yet."
+        onConfirm={() => { void handleCancel() }}
+      />
+      <ConfirmDialog
+        open={confirmKind === 'cancelDispatch'}
+        onOpenChange={(o) => { if (!o) setConfirmKind(null) }}
+        title="Cancel dispatch"
+        destructive
+        confirmLabel="Cancel dispatch"
+        cancelLabel="Keep dispatch"
+        pending={actioning}
+        description="Cancel this dispatch and return the stranded stock to the source warehouse? Use this only if the transfer will never be received."
+        onConfirm={() => { void handleCancelDispatch() }}
+      />
       {/* Summary row */}
       <TableRow id={`transfer-${transfer.id}`} className="group cursor-pointer scroll-mt-4" onClick={() => { setExpanded((v) => !v); setEditing(false) }}>
         <TableCell className="font-mono text-xs font-medium whitespace-nowrap">{transfer.reference}</TableCell>
@@ -688,12 +712,12 @@ function TransferCard({
                 <Button size="sm" variant="outline" className="h-7 text-xs gap-1" onClick={handleDispatch} disabled={actioning}>
                   <Truck className="h-3 w-3" /> Dispatch
                 </Button>
-                <Button size="icon" variant="ghost" className="h-7 w-7 opacity-0 group-hover:opacity-100"
-                  title="Edit" onClick={() => { setEditing((v) => !v); setExpanded(true) }}>
+                <Button size="icon" variant="ghost" className="h-7 w-7"
+                  title="Edit transfer" aria-label="Edit transfer" onClick={() => { setEditing((v) => !v); setExpanded(true) }}>
                   <Pencil className="h-3 w-3" />
                 </Button>
-                <Button size="icon" variant="ghost" className="h-7 w-7 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive"
-                  title="Cancel transfer" onClick={handleCancel} disabled={actioning}>
+                <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                  title="Cancel transfer" aria-label="Cancel transfer" onClick={() => setConfirmKind('cancel')} disabled={actioning}>
                   <Ban className="h-3 w-3" />
                 </Button>
               </>
@@ -718,8 +742,8 @@ function TransferCard({
                     its dispatch is what let the same units be layered twice. Mirrors the
                     server-side precondition in cancelDispatchedTransfer. */}
                 {!transfer.lines.some((l) => Number(l.landedQty ?? 0) > 0) && (
-                  <Button size="icon" variant="ghost" className="h-7 w-7 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive"
-                    title="Cancel dispatch (return stranded stock to source)" onClick={handleCancelDispatch} disabled={actioning}>
+                  <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                    title="Cancel dispatch (return stranded stock to source)" aria-label="Cancel dispatch" onClick={() => setConfirmKind('cancelDispatch')} disabled={actioning}>
                     <Ban className="h-3 w-3" />
                   </Button>
                 )}
@@ -941,6 +965,7 @@ function MobileTransferCard({
   const [showPartialDialog, setShowPartialDialog] = useState(false)
   const [actioning, setActioning] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [confirmKind, setConfirmKind] = useState<'cancel' | 'cancelDispatch' | null>(null)
 
   async function handleDispatch() {
     // bgoq: dispatch irreversibly books stock OUT of the source warehouse and
@@ -970,9 +995,8 @@ function MobileTransferCard({
   }
 
   async function handleCancel() {
-    // bgoq: confirm before cancelling a draft (a hover-revealed Ban icon is easy
-    // to misclick).
-    if (!confirm('Cancel this draft transfer?')) return
+    // Confirmation is the ConfirmDialog opened by the cancel button.
+    setConfirmKind(null)
     setActioning(true); setActionError(null)
     const res = await cancelTransfer(transfer.id)
     setActioning(false)
@@ -1012,7 +1036,7 @@ function MobileTransferCard({
             <Button size="sm" variant="outline" className="h-8 text-xs gap-1" onClick={() => { setEditing((v) => !v); setExpanded(true) }}>
               <Pencil className="h-3 w-3" /> Edit
             </Button>
-            <Button size="sm" variant="ghost" className="h-8 text-xs text-destructive" onClick={handleCancel} disabled={actioning}>
+            <Button size="sm" variant="ghost" className="h-8 text-xs text-destructive" onClick={() => setConfirmKind('cancel')} disabled={actioning}>
               <Ban className="h-3 w-3" /> Cancel
             </Button>
           </>
@@ -1037,6 +1061,17 @@ function MobileTransferCard({
       </div>
 
       {actionError && <p className="mt-2 text-xs text-destructive">{actionError}</p>}
+      <ConfirmDialog
+        open={confirmKind === 'cancel'}
+        onOpenChange={(o) => { if (!o) setConfirmKind(null) }}
+        title="Cancel transfer"
+        destructive
+        confirmLabel="Cancel transfer"
+        cancelLabel="Keep transfer"
+        pending={actioning}
+        description="Cancel this draft transfer? No stock has moved yet."
+        onConfirm={() => { void handleCancel() }}
+      />
 
       {expanded && !editing && (
         <div className="mt-3 space-y-2 border-t border-border pt-3">
