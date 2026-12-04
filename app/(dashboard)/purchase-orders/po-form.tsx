@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect } from 'react'
+import { useState, useTransition, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search, X, Plus, Loader2, AlertTriangle, Pencil, Check } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -28,6 +28,7 @@ import { formatMoney } from '@/lib/utils'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
+import { focusFirstInvalid } from '@/lib/forms/field-errors'
 import { FX_RATE_CHANGED_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate, type FormFxRate } from '@/lib/currencies/form-fx-rate'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
@@ -415,6 +416,15 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
   const [lastPrices, setLastPrices] = useState<Record<string, { lastUnitCost: number; currency: string }>>({})
 
   const [error, setError] = useState('')
+  const [supplierError, setSupplierError] = useState('')
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const errorRef = useRef<HTMLParagraphElement>(null)
+  // After a failed submit, focus the invalid supplier field, or bring the
+  // form-level message (shown at the top of the dialog body) into view.
+  useEffect(() => {
+    if (!supplierError && !error) return
+    if (!focusFirstInvalid(bodyRef.current)) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [supplierError, error])
 
   // Load last-price map in edit mode so the "add product" search shows the
   // supplier's previous prices straight away.
@@ -492,6 +502,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
 
   async function handleSupplierChange(id: string) {
     setSupplierId(id)
+    if (id) setSupplierError('')
     const s = allSuppliers.find((sup) => sup.id === id)
     if (s) {
       setCurrencyAndRate(s.currency)
@@ -774,7 +785,8 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
 
   async function handleSubmit() {
     setError('')
-    if (!supplierId) { setError('Please select a supplier'); return }
+    setSupplierError('')
+    if (!supplierId) { setSupplierError('Select a supplier.'); return }
     if (!lines.length) { setError('Add at least one product line'); return }
     if (fxBlocksSubmit(fx)) { setError(fx?.state === 'missing' ? fx.message : 'The exchange rate is still loading'); return }
 
@@ -868,7 +880,8 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
     <DialogHeader>
       <DialogTitle>{isEditMode ? `Edit Purchase Order — ${existingPo?.reference ?? ''}` : 'New Purchase Order'}</DialogTitle>
     </DialogHeader>
-    <div className="space-y-6">
+    <div ref={bodyRef} className="space-y-6">
+      {error && <p ref={errorRef} role="alert" className="text-sm text-destructive">{error}</p>}
       {amendMode && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100 space-y-1">
           <p className="font-medium">Part of this order has already been received, billed or returned.</p>
@@ -895,7 +908,9 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
                   value={supplierId}
                   onChange={(e) => handleSupplierChange(e.target.value)}
                   disabled={amendMode}
-                  className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm"
+                  aria-invalid={!!supplierError}
+                  aria-describedby={supplierError ? 'supplier-error' : undefined}
+                  className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20"
                 >
                   <option value="">Select supplier…</option>
                   {allSuppliers.map((s) => (
@@ -934,6 +949,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
                 </Button>
               </div>
             )}
+            {supplierError && <p id="supplier-error" className="text-xs text-destructive">{supplierError}</p>}
           </div>
 
           <div className="space-y-1.5">
@@ -1510,7 +1526,6 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
         </div>
       )}
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
     </div>
     <DialogFooter>
       <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>

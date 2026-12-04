@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Plus, Pencil, X, Loader2, Check, ChevronLeft } from 'lucide-react'
@@ -23,6 +23,7 @@ import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CurrencyRow } from '@/app/actions/currencies'
+import { focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type Props = {
@@ -142,14 +143,26 @@ function SupplierFormDialog({
   const [isPending, startTransition] = useTransition()
   const [form, setForm] = useState<FormState>(supplier ? supplierToForm(supplier) : buildEmptyForm(baseCurrencyCode))
   const [error, setError] = useState('')
+  const [nameError, setNameError] = useState('')
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const errorRef = useRef<HTMLParagraphElement>(null)
 
   function set<K extends keyof FormState>(field: K, value: FormState[K]) {
     setForm((prev) => ({ ...prev, [field]: value }))
+    if (field === 'name') setNameError('')
   }
+
+  // On a failed submit, focus the invalid field, or bring the form-level
+  // message into view (it sits at the top of the dialog body).
+  useEffect(() => {
+    if (!nameError && !error) return
+    if (!focusFirstInvalid(bodyRef.current)) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [nameError, error])
 
   function handleSave() {
     setError('')
-    if (!form.name.trim()) { setError('Supplier name is required'); return }
+    setNameError('')
+    if (!form.name.trim()) { setNameError('Enter a supplier name.'); return }
 
     startTransition(async () => {
       const input = formToInput(form)
@@ -173,10 +186,19 @@ function SupplierFormDialog({
           <DialogTitle>{supplier ? 'Edit Supplier' : 'New Supplier'}</DialogTitle>
         </DialogHeader>
 
-        <div className="space-y-4 text-sm">
+        <div ref={bodyRef} className="space-y-4 text-sm">
+          {error && <p ref={errorRef} role="alert" className="text-destructive text-sm">{error}</p>}
           <div className="space-y-1.5">
-            <Label>Name *</Label>
-            <Input value={form.name} onChange={(e) => set('name', e.target.value)} className="h-9" />
+            <Label htmlFor="supplier-name">Name *</Label>
+            <Input
+              id="supplier-name"
+              value={form.name}
+              onChange={(e) => set('name', e.target.value)}
+              className="h-9"
+              aria-invalid={!!nameError}
+              aria-describedby={nameError ? 'supplier-name-error' : undefined}
+            />
+            {nameError && <p id="supplier-name-error" className="text-xs text-destructive">{nameError}</p>}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -328,7 +350,6 @@ function SupplierFormDialog({
             <Textarea value={form.notes} onChange={(e) => set('notes', e.target.value)} rows={2} className="text-sm resize-none" />
           </div>
 
-          {error && <p className="text-destructive text-sm">{error}</p>}
         </div>
 
         <DialogFooter>
