@@ -58,6 +58,8 @@ type SendEmailResult = {
   invalidRecipient?: boolean
   /** The message may or may not have been delivered; the failure is terminal and an operator must check before re-sending. */
   unknownOutcome?: boolean
+  /** The mail server's id for an accepted message (nodemailer `info.messageId`), when it gave one. Recorded in the email outbox attempt history. */
+  messageId?: string
 }
 
 
@@ -65,6 +67,11 @@ type SendEmailResult = {
 export const SEND_DEADLINE_UNKNOWN_OUTCOME = 'Outcome unknown: the mail server did not answer before the send deadline, so the message may or may not have been delivered. Check before re-sending.'
 /** The unknown outcome of a transport failure AFTER the message was handed over (the DATA reply was seen): the server's final answer was lost. */
 export const SEND_FINAL_REPLY_UNKNOWN_OUTCOME = 'Outcome unknown: the connection failed after the message was handed to the mail server and before its final answer arrived, so the message may or may not have been delivered. Check before re-sending.'
+
+function messageIdOf(info: unknown): string | undefined {
+  const id = (info as { messageId?: unknown } | null | undefined)?.messageId
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
 
 const emailSchema = z.email()
 const RESERVED_EXAMPLE_DOMAIN_PATTERN = /\bexample\.(com|org|net)\b/i
@@ -250,10 +257,11 @@ export async function sendEmailWithSmtpSettings(
         contentType: a.contentType ?? 'application/pdf',
       })),
     })
+    let acceptedMessageId: string | undefined
     if (deadlineMs) {
       let timer: ReturnType<typeof setTimeout> | undefined
       const outcome = await Promise.race([
-        sending.then(() => 'sent' as const),
+        sending.then((info) => { acceptedMessageId = messageIdOf(info); return 'sent' as const }),
         new Promise<'deadline'>((resolve) => { timer = setTimeout(() => resolve('deadline'), deadlineMs) }),
       ]).finally(() => { if (timer) clearTimeout(timer) })
       if (outcome === 'deadline') {
@@ -267,10 +275,10 @@ export async function sendEmailWithSmtpSettings(
         return classifySendFailure(null, 'deadline')
       }
     } else {
-      await sending
+      acceptedMessageId = messageIdOf(await sending)
     }
 
-    return { success: true }
+    return acceptedMessageId ? { success: true, messageId: acceptedMessageId } : { success: true }
   } catch (e) {
     if (unknownOutcomeProbe?.(e)) {
       // A transport timeout after DATA is the deadline in another form; any other failure after DATA is a lost final reply.

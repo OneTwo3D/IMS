@@ -48,6 +48,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   document_number_sequences: { kind: 'CONFIG_ALLOWED', reason: 'numbering patterns and counters of the documents IMS numbers itself: configuration an operator may set before the load; a first load takes its document numbers from the file and never mints one' },
   document_templates: { kind: 'CONFIG_ALLOWED', reason: 'configured document templates' },
   email_outbox: { kind: 'MUST_BE_EMPTY', reason: 'outbound email queue and suppressions' },
+  email_outbox_attempts: { kind: 'MUST_BE_EMPTY', reason: 'send history of the outbound email queue' },
   email_suppressions: { kind: 'MUST_BE_EMPTY', reason: 'outbound email queue and suppressions' },
   eu_vat_gift_card_line_resolutions: { kind: 'MUST_BE_EMPTY', reason: 'operator answers on WooCommerce order lines (EU VAT gift-card flag): business data this runner never writes' },
   external_wms_bindings: { kind: 'CONFIG_ALLOWED', reason: 'warehouse connector binding configuration' },
