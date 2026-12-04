@@ -15,8 +15,9 @@ const LEASE_MS = 600_000
 let rows: Row[] = []
 let seq = 0
 const activity: Array<Record<string, unknown>> = []
+let activityFails = false
 
-type Where = { lockedBy?: string; lockedAt?: Date | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<{ idempotencyKey: string | { startsWith: string } }> }
+type Where = { lockedBy?: string; lockedAt?: Date | { lt: Date } | null; lastError?: string | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<Record<string, unknown>> }
 
 function matches(row: Row, where: Where): boolean {
   if (where.id !== undefined && row.id !== where.id) return false
@@ -26,14 +27,21 @@ function matches(row: Row, where: Where): boolean {
     if (typeof where.status === 'string' ? row.status !== where.status : row.status === where.status.not) return false
   }
   if (where.lockedBy !== undefined && row.lockedBy !== where.lockedBy) return false
-  if (where.lockedAt !== undefined && row.lockedAt?.getTime() !== where.lockedAt?.getTime()) return false
+  if (where.lockedAt !== undefined) {
+    if (where.lockedAt !== null && !(where.lockedAt instanceof Date)) { if (!row.lockedAt || !(row.lockedAt.getTime() < where.lockedAt.lt.getTime())) return false }
+    else if (row.lockedAt?.getTime() !== (where.lockedAt as Date | null)?.getTime()) return false
+  }
+  if (where.lastError !== undefined && row.lastError !== where.lastError) return false
   if (where.createdAt !== undefined && row.createdAt.getTime() !== where.createdAt.getTime()) return false
   if (where.updatedAt !== undefined && row.updatedAt.getTime() !== where.updatedAt.getTime()) return false
   if (where.idempotencyKey && !row.idempotencyKey.startsWith(where.idempotencyKey.startsWith)) return false
   if (where.OR) {
-    return where.OR.some((c) => (typeof c.idempotencyKey === 'string'
-      ? row.idempotencyKey === c.idempotencyKey
-      : row.idempotencyKey.startsWith(c.idempotencyKey.startsWith)))
+    return where.OR.some((c) => {
+      if ('lastError' in c) return row.lastError === c.lastError // { lastError: null }
+      if ('NOT' in c) return row.lastError !== (c.NOT as { lastError: string }).lastError
+      const k = c.idempotencyKey as string | { startsWith: string }
+      return typeof k === 'string' ? row.idempotencyKey === k : row.idempotencyKey.startsWith(k.startsWith)
+    })
   }
   return true
 }
@@ -50,13 +58,14 @@ mock.module('@/lib/db', {
           return { count: hit.length }
         },
       },
+      product: { findUnique: async () => ({ sku: 'SKU-1' }) },
       stockSyncJob: { findMany: async () => [] },
       stockSyncState: { upsert: async () => ({}) },
       productComponent: { findMany: async () => [] },
     },
   },
 })
-mock.module('@/lib/activity-log', { namedExports: { logActivity: async (o: Record<string, unknown>) => { activity.push(o) } } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async (o: Record<string, unknown>) => { activity.push(o) }, logActivityPersisted: async (o: Record<string, unknown>) => { if (activityFails) return false; activity.push(o); return true } } })
 mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
 mock.module('@/lib/connectors/woocommerce/sync/stock-sync', { namedExports: { pushStockToWc: async () => ({ synced: 1, errors: [], message: 'ok' }) } })
 mock.module('@/lib/domain/integrations/outbox', {
@@ -100,12 +109,13 @@ function seedProcessing(key: string, lockAgeMs: number, payload: Record<string, 
 test('a PROCESSING row past its lease is left parked and the change gets a new PENDING row under the next generation key', async () => {
   rows = []; activity.length = 0
   const parked = seedProcessing(BASE, LEASE_MS + 60_000)
-  const before = JSON.stringify(parked)
+  const before = JSON.stringify({ ...parked, lastError: null })
   const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
   const queued = await enqueueWcStockSyncJobs([PRODUCT], 'WC_WEBHOOK', { webhookQty: 7 })
   assert.deepEqual(queued, [PRODUCT])
   assert.equal(rows.length, 2)
-  assert.equal(JSON.stringify(rows[0]), before, 'the parked row is untouched: still PROCESSING, same lock, same payload')
+  assert.equal(JSON.stringify({ ...rows[0], lastError: null }), before, 'the parked row is untouched (still PROCESSING, same lock, same payload) apart from the warning marker')
+  assert.match(String(rows[0].lastError), /^Parked past the drain lease/)
   const fresh = rows[1]
   assert.equal(fresh.idempotencyKey, `${BASE}:g1`)
   assert.equal(fresh.status, 'PENDING')
@@ -113,6 +123,8 @@ test('a PROCESSING row past its lease is left parked and the change gets a new P
   assert.equal(activity.length, 1, 'the parked row is surfaced to an operator as a warning')
   assert.equal(activity[0].level, 'WARNING')
   assert.equal((activity[0].metadata as { parkedOutboxId: string }).parkedOutboxId, parked.id)
+  assert.match(String(activity[0].description), /SKU-1/, 'the warning names the SKU')
+  assert.equal((activity[0].metadata as { sku: string }).sku, 'SKU-1')
 })
 
 test('later changes fold into the new generation row, and a stuck generation row opens the next generation', async () => {
@@ -185,4 +197,55 @@ test('control: with no newer generation the same completion requeues the row', a
   const { completeClaimedJob } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
   assert.equal(await completeClaimedJob(job as never), 'requeued')
   assert.equal(only.status, 'PENDING')
+})
+
+test('the warning is raised once per parked row, and again on the next pass when the entry could not be written', async () => {
+  rows = []; activity.length = 0
+  seedProcessing(BASE, LEASE_MS + 60_000)
+  const { enqueueWcStockSyncJobs } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  activityFails = true
+  const errSpy = mock.method(console, 'error', () => undefined)
+  try {
+    await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  } finally { activityFails = false; errSpy.mock.restore() }
+  assert.equal(activity.length, 0)
+  assert.equal(rows[0].lastError, null, 'the once-only marker is released when the entry was not written')
+  // the retry: the newest row is now PENDING g1, so force it parked-again to model the next pass finding the same parked row
+  rows.pop()
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.equal(activity.length, 1)
+  rows.pop()
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.equal(activity.length, 1, 'a second enqueue behind the same parked row does not warn again')
+})
+
+test('sweep: a parked row with no newer generation gets the next generation as a forced push and a SKU warning', async () => {
+  rows = []; activity.length = 0
+  const parked = seedProcessing(BASE, LEASE_MS + 60_000)
+  const { sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  const out = await sweepParkedWcStockPushRows()
+  assert.deepEqual(out, { examined: 1, opened: 1, errors: [] })
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].id, parked.id)
+  assert.equal(rows[1].idempotencyKey, `${BASE}:g1`)
+  assert.equal(rows[1].status, 'PENDING')
+  assert.equal((rows[1].payloadJson as { force: boolean }).force, true)
+  assert.equal(activity.length, 1)
+  assert.match(String(activity[0].description), /SKU-1/)
+  // idempotent: the second sweep finds a newer generation and does nothing
+  assert.deepEqual(await sweepParkedWcStockPushRows(), { examined: 1, opened: 0, errors: [] })
+  assert.equal(rows.length, 2)
+  assert.equal(activity.length, 1)
+})
+
+test('sweep: a live row, a non-PROCESSING row and a parked row that already has a newer generation are left alone', async () => {
+  rows = []; activity.length = 0
+  seedProcessing(BASE, 30_000) // live
+  const other = seedProcessing('woocommerce:stock.push:prod2', LEASE_MS + 1000, { productId: 'prod2', reason: 'MANUAL', force: false, webhookQty: null })
+  rows.push({ ...other, id: `row-${++seq}`, idempotencyKey: 'woocommerce:stock.push:prod2:g1', status: 'PENDING', lockedAt: null, lockedBy: null })
+  const { sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  const out = await sweepParkedWcStockPushRows()
+  assert.equal(out.opened, 0)
+  assert.equal(rows.length, 3)
+  assert.equal(activity.length, 0)
 })
