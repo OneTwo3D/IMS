@@ -564,8 +564,9 @@ test(
     // (2) THE PARK ITSELF IS STILL ON NO OPERATOR LIST (o3d-8td2 r8). Rounds 3-7 followed this assertion with a listing check:
     // the exception inbox's derived predicate returned this row, closing round 2's "the park is
     // invisible" HIGH. That whole surface was withdrawn — the listing, its guidance and the guards
-    // around them (o3d-7qdb) — so the row this test just built is once again on no operator surface
-    // anybody watches, and every later stock change for the product waits behind it. Nothing here
+    // around them (o3d-7qdb) — so the row this test just built is once again on no operator list,
+    // though the `stock_sync_parked_row` activity-log warning names it, and later stock changes no longer wait behind it: they are queued
+    // as a new generation row (asserted above). Nothing here
     // can assert that absence usefully; it is recorded so the gap is not mistaken for coverage.
   },
 )

@@ -102,6 +102,47 @@ function generationOfKey(productId: string, key: string): number | null {
   return /^[0-9]+$/.test(suffix) ? Number(suffix) : null
 }
 
+function splitStockKey(key: string): { base: string; generation: number } {
+  const m = /^(.*):g([0-9]+)$/.exec(key)
+  return m ? { base: m[1], generation: Number(m[2]) } : { base: key, generation: 0 }
+}
+
+/** True when a NEWER generation row than this job's own exists for the same product: this row's quantity is already stale. */
+async function hasNewerStockGeneration(job: { idempotencyKey?: string | null }): Promise<boolean> {
+  if (!job.idempotencyKey) return false
+  const { base, generation } = splitStockKey(job.idempotencyKey)
+  const rows = await db.integrationOutbox.findMany({
+    where: { connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: { startsWith: `${base}:g` } },
+    select: { idempotencyKey: true },
+  })
+  return rows.some((row) => splitStockKey(row.idempotencyKey).generation > generation)
+}
+
+/**
+ * An older generation's job must never go back in front of a worker once a newer generation exists: two claimable rows for one product
+ * let the older quantity land last. So instead of requeueing / retrying it, close it (fenced on this claim) with a note. The newer
+ * generation carries the latest absolute quantity, so nothing is lost. Returns true when the row was closed as superseded.
+ */
+async function closeIfSuperseded(job: IntegrationOutboxRow): Promise<boolean> {
+  if (!(await hasNewerStockGeneration(job))) return false
+  const closed = await db.integrationOutbox.updateMany({
+    where: {
+      id: job.id,
+      status: INTEGRATION_OUTBOX_STATUS.PROCESSING,
+      lockedBy: WC_STOCK_SYNC_WORKER_ID,
+      lockedAt: job.lockedAt,
+    },
+    data: {
+      status: INTEGRATION_OUTBOX_STATUS.SUCCEEDED,
+      nextAttemptAt: null,
+      lastError: 'Superseded by a newer stock job generation for this product; closed without re-sending',
+      lockedAt: null,
+      lockedBy: null,
+    },
+  })
+  return closed.count > 0
+}
+
 /**
  * WHICH KEY A NEW STOCK CHANGE FOR THIS PRODUCT IS WRITTEN UNDER.
  *
@@ -288,6 +329,8 @@ export async function completeClaimedJob(job: IntegrationOutboxRow): Promise<'su
     if (completed.count > 0) return 'succeeded'
     throw new Error(`WooCommerce stock outbox job ${job.id} could not be completed by ${WC_STOCK_SYNC_WORKER_ID}`)
   }
+
+  if (await closeIfSuperseded(job)) return 'succeeded'
 
   const requeued = await db.integrationOutbox.updateMany({
     where: {
@@ -514,7 +557,6 @@ export async function processQueuedWcStockSyncJobs(options?: {
     // THE SLOW WORKER'S LATE PUSH. If this attempt outlived the lease, a newer enqueue may already have queued the latest quantity under a
     // new generation (the row looked dead), and this send is an OLDER absolute value that can land after it. Once it is finished, queue
     // one forced push so the newest quantity is sent last.
-    let overranLease = false
     try {
       const result = await runInWriteLedger(ledger, () => runWithWcAttemptFence(
         { signal: new AbortController().signal, stillOwned: async () => true, mayStillSend: async () => (await currentOutboxRowBeforeCutoff(job)) === null },
@@ -524,12 +566,11 @@ export async function processQueuedWcStockSyncJobs(options?: {
           source: payload.reason,
         }),
       ))
-      overranLease = clock().getTime() - job.lockedAt.getTime() > WC_STOCK_SYNC_LEASE_MS
 
       // A push the producer-side hold refused AFTER this job was claimed (the confirmation went away between the drain's ask and the push) is handed
       // back unsent, with NO attempt spent: a hold is the installation's decision, not a failure of the work, and must never march the job to PERMANENT_FAILED.
       if (result.held === true) {
-        await markIntegrationOutboxRetryableFailure({
+        if (!(await closeIfSuperseded(job))) await markIntegrationOutboxRetryableFailure({
           id: job.id,
           workerId: WC_STOCK_SYNC_WORKER_ID,
           lockedAt: job.lockedAt,
@@ -546,7 +587,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       }
 
       if (shouldRetainJob(result, payload)) {
-        await markIntegrationOutboxRetryableFailure({
+        if (!(await closeIfSuperseded(job))) await markIntegrationOutboxRetryableFailure({
           id: job.id,
           workerId: WC_STOCK_SYNC_WORKER_ID,
           lockedAt: job.lockedAt,
@@ -595,7 +636,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
       summary.synced += result.synced
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      await markIntegrationOutboxRetryableFailure({
+      if (!(await closeIfSuperseded(job).catch(() => false))) await markIntegrationOutboxRetryableFailure({
         id: job.id,
         workerId: WC_STOCK_SYNC_WORKER_ID,
         lockedAt: job.lockedAt,
@@ -607,7 +648,16 @@ export async function processQueuedWcStockSyncJobs(options?: {
       summary.failed++
       summary.errors.push(message)
     } finally {
-      if (overranLease) {
+      // Whatever the outcome (success, failure, throw), and ONLY when a newer generation exists: that is the case in which a newer quantity
+      // may already be on its way and this older send could land after it. An overrun on the newest row has nothing to re-order against,
+      // and queueing from it would re-arm the row past its backoff and attempt cap.
+      let reassert = false
+      try {
+        reassert = clock().getTime() - job.lockedAt.getTime() > WC_STOCK_SYNC_LEASE_MS && await hasNewerStockGeneration(job)
+      } catch {
+        reassert = false
+      }
+      if (reassert) {
         try {
           await enqueueWcStockSyncJobs([payload.productId], 'IMS_CHANGE', { force: true })
         } catch (error) {

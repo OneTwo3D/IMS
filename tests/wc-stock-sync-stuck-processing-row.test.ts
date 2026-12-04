@@ -16,7 +16,7 @@ let rows: Row[] = []
 let seq = 0
 const activity: Array<Record<string, unknown>> = []
 
-type Where = { id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<{ idempotencyKey: string | { startsWith: string } }> }
+type Where = { lockedBy?: string; lockedAt?: Date | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<{ idempotencyKey: string | { startsWith: string } }> }
 
 function matches(row: Row, where: Where): boolean {
   if (where.id !== undefined && row.id !== where.id) return false
@@ -25,6 +25,11 @@ function matches(row: Row, where: Where): boolean {
   if (where.status !== undefined) {
     if (typeof where.status === 'string' ? row.status !== where.status : row.status === where.status.not) return false
   }
+  if (where.lockedBy !== undefined && row.lockedBy !== where.lockedBy) return false
+  if (where.lockedAt !== undefined && row.lockedAt?.getTime() !== where.lockedAt?.getTime()) return false
+  if (where.createdAt !== undefined && row.createdAt.getTime() !== where.createdAt.getTime()) return false
+  if (where.updatedAt !== undefined && row.updatedAt.getTime() !== where.updatedAt.getTime()) return false
+  if (where.idempotencyKey && !row.idempotencyKey.startsWith(where.idempotencyKey.startsWith)) return false
   if (where.OR) {
     return where.OR.some((c) => (typeof c.idempotencyKey === 'string'
       ? row.idempotencyKey === c.idempotencyKey
@@ -147,4 +152,37 @@ test('no existing row: the first job uses the original key', async () => {
   await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
   assert.equal(rows.length, 1)
   assert.equal(rows[0].idempotencyKey, BASE)
+})
+
+function claimSnapshot(row: Row): Row {
+  return { ...row }
+}
+
+test('an older generation whose completion would requeue it is closed as superseded when a newer generation exists', async () => {
+  rows = []; activity.length = 0
+  const older = seedProcessing(BASE, 60_000)
+  const job = claimSnapshot(older)
+  // a live producer merged into the job after the claim (payload and generation stamp moved), which is what makes completion requeue it
+  older.payloadJson = { productId: PRODUCT, reason: 'IMS_CHANGE', force: false, webhookQty: 9 }
+  older.createdAt = new Date(older.createdAt.getTime() + 5)
+  older.updatedAt = new Date(older.updatedAt.getTime() + 5)
+  rows.push({ ...older, id: `row-${++seq}`, idempotencyKey: `${BASE}:g1`, status: 'PENDING', lockedAt: null, lockedBy: null })
+  const { completeClaimedJob } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  const outcome = await completeClaimedJob(job as never)
+  assert.equal(outcome, 'succeeded')
+  assert.equal(older.status, 'SUCCEEDED', 'closed, not put back in front of a worker')
+  assert.match(String(older.lastError), /Superseded/)
+  assert.equal(rows[1].status, 'PENDING', 'the newer generation is untouched')
+})
+
+test('control: with no newer generation the same completion requeues the row', async () => {
+  rows = []; activity.length = 0
+  const only = seedProcessing(BASE, 60_000)
+  const job = claimSnapshot(only)
+  only.payloadJson = { productId: PRODUCT, reason: 'IMS_CHANGE', force: false, webhookQty: 9 }
+  only.createdAt = new Date(only.createdAt.getTime() + 5)
+  only.updatedAt = new Date(only.updatedAt.getTime() + 5)
+  const { completeClaimedJob } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  assert.equal(await completeClaimedJob(job as never), 'requeued')
+  assert.equal(only.status, 'PENDING')
 })
