@@ -3,14 +3,17 @@ import { cn } from '@/lib/utils'
 export function ResponsiveTableLayout({
   mobile,
   desktop,
+  breakpoint = 'md',
 }: {
   mobile: React.ReactNode
   desktop: React.ReactNode
+  /** Width at which the table replaces the cards. Use 'xl' for wide action columns. */
+  breakpoint?: 'md' | 'xl'
 }) {
   return (
     <>
-      <div className="md:hidden">{mobile}</div>
-      <div className="hidden md:block">{desktop}</div>
+      <div className={breakpoint === 'xl' ? 'xl:hidden' : 'md:hidden'}>{mobile}</div>
+      <div className={breakpoint === 'xl' ? 'hidden xl:block' : 'hidden md:block'}>{desktop}</div>
     </>
   )
 }

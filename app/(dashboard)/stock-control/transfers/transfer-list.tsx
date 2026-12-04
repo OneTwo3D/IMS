@@ -883,6 +883,7 @@ export function TransferList({
       </div>
 
       <ResponsiveTableLayout
+        breakpoint="xl"
         mobile={(
           <MobileRecordList className="p-3">
             {visible.map((transfer) => (

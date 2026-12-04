@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   LayoutDashboard,
   Package,
@@ -87,6 +87,13 @@ export function Sidebar({
 }: SidebarProps) {
   const [internalCollapsed, setCollapsed] = useState(false)
   const collapsed = forceExpanded ? false : internalCollapsed
+  // Tablet widths (<= 1024px): start collapsed to icons so the content keeps its room.
+  // Runs once on mount; the user's toggle is respected afterwards.
+  useEffect(() => {
+    if (forceExpanded) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- viewport width is only readable after mount (SSR renders expanded)
+    if (window.matchMedia('(max-width: 1024px)').matches) setCollapsed(true)
+  }, [forceExpanded])
   const can = (p: Permission) => hasPermission(userRole, p)
   const isSupplier = userRole === 'SUPPLIER'
   const settingsChildren = getSettingsChildren(accountingIntegrationEnabled)
