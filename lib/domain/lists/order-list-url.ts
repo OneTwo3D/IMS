@@ -14,6 +14,9 @@ export type OrderListUrlState = {
   /** Sales-order list only: a custom field key and the chosen value (lib/custom-fields/filter.ts). */
   customFieldKey?: string
   customFieldValue?: string
+  /** Purchase-order list only: the sort column and direction (omitted = newest first). */
+  sort?: string
+  dir?: string
 }
 
 export const EMPTY_ORDER_LIST_URL_STATE: OrderListUrlState = {
@@ -31,6 +34,7 @@ export function orderListHref(pathname: string, state: OrderListUrlState): strin
   if (state.returned) p.set('returned', '1')
   if (state.quotes) p.set('quotes', '1')
   if (state.customFieldKey && state.customFieldValue) { p.set('cf', state.customFieldKey); p.set('cfv', state.customFieldValue) }
+  if (state.sort) { p.set('sort', state.sort); if (state.dir) p.set('dir', state.dir) }
   if (state.page > 1) p.set('page', String(state.page))
   const qs = p.toString()
   return qs ? `${pathname}?${qs}` : pathname

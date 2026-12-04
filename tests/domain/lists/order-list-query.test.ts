@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import {
   PO_STATUSES, SO_INVOICING_FILTERS, SO_STATUSES, buildListPage, buildPurchaseOrderListWhere, buildSalesOrderListWhere,
-  normaliseListQuery, normalisePage, normaliseStatuses, poListHidesArchived, soListHides,
+  buildPurchaseOrderListOrderBy, normalisePoSort, normaliseListQuery, normalisePage, normaliseStatuses, poListHidesArchived, soListHides,
 } from '@/lib/domain/lists/order-list-query'
 import { EMPTY_ORDER_LIST_URL_STATE, orderListHref, orderListRangeLabel } from '@/lib/domain/lists/order-list-url'
 
@@ -137,4 +137,29 @@ test('the invoicing picks round-trip through the address, and unknown values are
   assert.equal(orderListHref('/sales', { ...EMPTY_ORDER_LIST_URL_STATE, invoicing: ['NOT_INVOICED', 'FULLY_INVOICED'] }), '/sales?invoicing=NOT_INVOICED%2CFULLY_INVOICED')
   assert.equal(orderListHref('/sales', EMPTY_ORDER_LIST_URL_STATE), '/sales')
   assert.deepEqual(normaliseStatuses('NOT_INVOICED,bogus,FULLY_INVOICED', SO_INVOICING_FILTERS), ['NOT_INVOICED', 'FULLY_INVOICED'])
+})
+
+test('PO sort: unknown field or direction falls back to newest first', () => {
+  assert.deepEqual(normalisePoSort(undefined, undefined), { sort: 'created', dir: 'desc' })
+  assert.deepEqual(normalisePoSort('"; drop', 'sideways'), { sort: 'created', dir: 'desc' })
+  assert.deepEqual(normalisePoSort('supplier', undefined), { sort: 'supplier', dir: 'asc' })
+  assert.deepEqual(normalisePoSort('total', 'desc'), { sort: 'total', dir: 'desc' })
+})
+
+test('PO sort: each main column orders in the database with a stable id tiebreak', () => {
+  assert.deepEqual(buildPurchaseOrderListOrderBy(), [{ createdAt: 'desc' }, { id: 'desc' }])
+  assert.deepEqual(buildPurchaseOrderListOrderBy('created', 'asc'), [{ createdAt: 'asc' }, { id: 'asc' }])
+  assert.deepEqual(buildPurchaseOrderListOrderBy('reference', 'asc')[0], { reference: 'asc' })
+  assert.deepEqual(buildPurchaseOrderListOrderBy('supplier', 'desc')[0], { supplier: { name: 'desc' } })
+  assert.deepEqual(buildPurchaseOrderListOrderBy('status', 'asc')[0], { status: 'asc' })
+  assert.deepEqual(buildPurchaseOrderListOrderBy('total', 'desc')[0], { totalBase: 'desc' })
+  for (const f of ['reference', 'supplier', 'status', 'total'] as const) {
+    assert.deepEqual(buildPurchaseOrderListOrderBy(f, 'asc').slice(1), [{ createdAt: 'desc' }, { id: 'desc' }])
+  }
+})
+
+test('PO list address keeps sort and page, and drops the sort when none is chosen', () => {
+  const base = { ...EMPTY_ORDER_LIST_URL_STATE, q: 'V1', page: 3 }
+  assert.equal(orderListHref('/purchase-orders', { ...base, sort: 'total', dir: 'desc' }), '/purchase-orders?q=V1&sort=total&dir=desc&page=3')
+  assert.equal(orderListHref('/purchase-orders', EMPTY_ORDER_LIST_URL_STATE), '/purchase-orders')
 })
