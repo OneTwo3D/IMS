@@ -8,7 +8,10 @@ import {
   type FulfillmentRequirement,
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
-import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import {
+  FulfillmentRequirementSnapshotError,
+  lineFulfillmentRequirements,
+} from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 
 export type CoverageOrderLine = { id: string; qty: unknown; productId: string | null }
@@ -53,6 +56,14 @@ export async function selectOrdersNeedingAllocation<T extends CoverageOrder>(
    * snapshot the lock exists to rule out (o3d-c9mi).
    */
   client: Prisma.TransactionClient | typeof db = db,
+  /**
+   * Opt-in per-ORDER isolation of an unreadable fulfilment-requirement pin. Without it (every
+   * decision-path caller) a present-but-unreadable pin still throws FulfillmentRequirementSnapshotError,
+   * fail-closed. With it, the order carrying the bad pin is left out of the result and reported here,
+   * and every other order is still judged — it is NEVER answered from the live graph. Only a batch
+   * scan such as the reallocation sweep, where one bad row must not cost the page, should pass this.
+   */
+  options: { onUnreadablePin?: (order: T, error: FulfillmentRequirementSnapshotError) => void } = {},
 ): Promise<T[]> {
   if (candidates.length === 0) return []
 
@@ -94,19 +105,32 @@ export async function selectOrdersNeedingAllocation<T extends CoverageOrder>(
   // Decimal one about which recipe the line was allocated from.
   const requirementsByLine = new Map<string, FulfillmentRequirement[]>()
   const decimalRequirementsByLine = new Map<string, DecimalFulfillmentRequirement[]>()
+  const unreadableOrderIds = new Set<string>()
   for (const order of candidates) {
-    for (const line of order.lines) {
-      if (!line.productId) continue
-      const resolvable = snapshotLineById.get(line.id) ?? { id: line.id, productId: line.productId }
-      const requirements = lineFulfillmentRequirements(resolvable, graph)
+    // Resolved into a per-order buffer and committed only when every line read, so an order with an
+    // unreadable pin contributes nothing at all rather than a half-resolved set.
+    const resolved: Array<[string, DecimalFulfillmentRequirement[]]> = []
+    try {
+      for (const line of order.lines) {
+        if (!line.productId) continue
+        const resolvable = snapshotLineById.get(line.id) ?? { id: line.id, productId: line.productId }
+        resolved.push([line.id, lineFulfillmentRequirements(resolvable, graph)])
+      }
+    } catch (error) {
+      if (!options.onUnreadablePin || !(error instanceof FulfillmentRequirementSnapshotError)) throw error
+      unreadableOrderIds.add(order.id)
+      options.onUnreadablePin(order, error)
+      continue
+    }
+    for (const [lineId, requirements] of resolved) {
       requirementsByLine.set(
-        line.id,
+        lineId,
         requirements.map((requirement) => ({
           productId: requirement.productId,
           factor: requirement.factor.toNumber(),
         })),
       )
-      decimalRequirementsByLine.set(line.id, requirements)
+      decimalRequirementsByLine.set(lineId, requirements)
     }
   }
 
@@ -166,6 +190,7 @@ export async function selectOrdersNeedingAllocation<T extends CoverageOrder>(
 
   return candidates.filter((order) => {
     if (fullyRefunded(order)) return false
+    if (unreadableOrderIds.has(order.id)) return false
     return order.lines.some((line) => {
       if (!line.productId) return false
       const reqs = requirementsByLine.get(line.id) ?? []

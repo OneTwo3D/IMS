@@ -355,3 +355,28 @@ test('o3d-i4qd: the per-row slack does not hide a real shortfall on a split line
 
   assert.deepEqual(needing.map((o) => o.id), ['SO-1'], 'a whole kit of missing demand is still demand')
 })
+
+// --- per-order isolation of an unreadable pin ---------------------------------------------------
+
+const badPin = { version: 1, productId: 'p1', requirements: [] }
+
+test('an unreadable pin still throws fail-closed when no isolation handler is passed', async () => {
+  const select = await load()
+  resetRefunds()
+  allocRows = []
+  lineSnapshotRows = [{ id: 'SO-1-l1', productId: 'p1', fulfillmentRequirements: badPin }]
+  await assert.rejects(() => select([order('SO-1', 5), order('SO-2', 5)]), /could not be read/)
+})
+
+test('with a handler, the bad order is reported and skipped, and the rest are still judged', async () => {
+  const select = await load()
+  resetRefunds()
+  allocRows = []
+  lineSnapshotRows = [{ id: 'SO-2-l1', productId: 'p1', fulfillmentRequirements: badPin }]
+  const reported: string[] = []
+  const needing = await select([order('SO-1', 5), order('SO-2', 5), order('SO-3', 5)], undefined, undefined, {
+    onUnreadablePin: (o) => { reported.push(o.id) },
+  })
+  assert.deepEqual(reported, ['SO-2'])
+  assert.deepEqual(needing.map((o) => o.id), ['SO-1', 'SO-3'], 'SO-2 is neither selected nor answered from the live graph')
+})
