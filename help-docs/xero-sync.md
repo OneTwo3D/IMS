@@ -1545,9 +1545,12 @@ entry's next automatic attempt reads the check.
 *Already paid in the accounting system? Check and close this entry*, judge the entry the same way the automatic
 attempt does: a check recorded for **that entry** and **its own receipt**, under the current Xero connection and
 covering every unreadable payment Xero shows, lifts the hold. Retry then proceeds (every other Retry check still
-applies: one live entry per document, no ambiguous earlier attempts). *Check and close* never closes the entry on
-a check, because a check says the payment is **not** that entry's; it answers that Xero holds no matching payment,
-and Retry is the next step. A check recorded for a different entry or receipt changes nothing, and with no check
+applies: one live entry per document, no ambiguous earlier attempts). *Check and close* does not close the entry
+on the check itself, because a check says the covered payment is **not** that entry's. IMS sets the covered
+payments aside and judges the entry again against the rest of what Xero holds. Usually nothing matches, and the
+answer is that IMS finds no matching payment once the checked records are set aside, so Retry is the next step.
+If a different, readable payment in Xero does match the entry, the entry is closed as settled, exactly as it would
+be without a check, and the activity log entry names the checks that took part. A check recorded for a different entry or receipt changes nothing, and with no check
 the entry is refused exactly as before.
 
 What a check does **not** do, by design:

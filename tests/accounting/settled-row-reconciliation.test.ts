@@ -24,7 +24,7 @@ const present = { outcome: 'present' as const, detail: '10.00 dated 2026-08-01 (
 
 test('a failed payment the ledger HOLDS can be closed, and records which settlement (o3d-0m56)', () => {
   const decision = decideSettledRowReconciliation({ ...args, row: failedPayment, settlement: present })
-  assert.deepEqual(decision, { resolve: true, externalTransactionId: 'PAY-1', detail: present.detail })
+  assert.deepEqual(decision, { resolve: true, externalTransactionId: 'PAY-1', detail: present.detail, consultedCheckIds: [] })
 })
 
 test('a payment the ledger does NOT hold cannot be closed (o3d-0m56)', () => {
@@ -104,9 +104,10 @@ test('the reconcile reads operator ledger checks through the shared judge, in th
   assert.match(body, /ledgerCheckScopeForPost\(\{ type: row\.type, connector, attemptSyncLogId: row\.id, postingPayload: row\.payload \}\)/,
     'scope is this attempt and the receipt of its own payload')
   assert.doesNotMatch(body, /classifyLedgerSettlement\(/, 'and no verdict is taken that skips the checks')
+  assert.match(body, /operatorLedgerCheckIds: decision\.consultedCheckIds/, 'and the audit entry names the checks that took part')
 })
 
-test('a check turns an unreadable-record hold into the "ledger holds no matching payment" answer, never into a close', async () => {
+test('a check turns an unreadable-record hold into the "no matching payment once the checked records are set aside" answer', async () => {
   const { judgeAttemptWithOperatorChecks, ledgerCheckScopeForPost, settlementRecordFingerprint } = await import('@/lib/domain/accounting/operator-ledger-check')
   const { describeAttempt } = await import('@/lib/domain/accounting/ledger-settlement-evidence')
   const record = { id: 'PAY-H', amount: null, unreadableAmount: '40.005', date: '2026-08-02', reference: null }
@@ -120,15 +121,39 @@ test('a check turns an unreadable-record hold into the "ledger holds no matching
   })
   const settle = async (checks: ReturnType<typeof check>[]) => {
     const judged = await judgeAttemptWithOperatorChecks(attempt, probe, scope, async () => checks)
-    return decideSettledRowReconciliation({ ...args, row: failedPayment, settlement: judged.verdict })
+    return decideSettledRowReconciliation({ ...args, row: failedPayment, settlement: judged.verdict, consultedCheckIds: judged.consultedCheckIds })
   }
   const covered = await settle([check()])
   assert.equal(covered.resolve, false)
-  assert.match(covered.resolve === false ? covered.reason : '', /does NOT hold a payment/)
+  assert.match(covered.resolve === false ? covered.reason : '', /once the record\(s\) an operator ledger check covers are set aside/)
   for (const other of [check({ syncLogId: 'log-x' }), check({ paymentId: 'pay-x' })]) {
     const refused = await settle([other])
     assert.equal(refused.resolve, false)
     assert.match(refused.resolve === false ? refused.reason : '', /could not read/, 'a check for another attempt or receipt changes nothing')
   }
   assert.match((await settle([]) as { reason: string }).reason, /could not read/)
+})
+
+test('a covering check can still end in `present` on a LATER measurable record: the row closes and names the check', async () => {
+  const { judgeAttemptWithOperatorChecks, ledgerCheckScopeForPost, settlementRecordFingerprint } = await import('@/lib/domain/accounting/operator-ledger-check')
+  const { describeAttempt } = await import('@/lib/domain/accounting/ledger-settlement-evidence')
+  const { toDecimal } = await import('@/lib/domain/math/decimal')
+  const unreadable = { id: 'PAY-H', amount: null, unreadableAmount: '40.005', date: '2026-08-02', reference: null }
+  const matching = { id: 'PAY-M', amount: toDecimal(100), date: '2026-08-01', reference: null }
+  const probe = { ok: true, provedComplete: true, records: [unreadable, matching], answeredBy: { tenantId: 't', connectionGeneration: 'g' } } as never
+  const payload = { accountingInvoiceId: 'INV-1', bankAccountId: 'B', amount: 100, currency: 'GBP', paymentDate: '2026-08-01', paymentId: 'pay-f' }
+  const check = {
+    id: 'chk-9', syncLogId: 'log-f', paymentId: 'pay-f', connector: 'xero', ledgerDocumentId: 'INV-1', ledgerRecordIds: ['PAY-H'],
+    ledgerRecordFingerprints: [settlementRecordFingerprint(unreadable)], tenantId: 't', connectionGeneration: 'g',
+  }
+  const judged = await judgeAttemptWithOperatorChecks(
+    describeAttempt('INVOICE_PAYMENT', payload, 'IMS-F'), probe,
+    ledgerCheckScopeForPost({ type: 'INVOICE_PAYMENT', connector: 'xero', attemptSyncLogId: 'log-f', postingPayload: payload }),
+    async () => [check],
+  )
+  assert.equal(judged.verdict.outcome, 'present')
+  assert.deepEqual(judged.consultedCheckIds, ['chk-9'], 'the check that took part is reported even though it did not clear')
+  const decision = decideSettledRowReconciliation({ ...args, row: failedPayment, settlement: judged.verdict, consultedCheckIds: judged.consultedCheckIds })
+  assert.equal(decision.resolve, true)
+  assert.deepEqual(decision.resolve ? decision.consultedCheckIds : null, ['chk-9'])
 })

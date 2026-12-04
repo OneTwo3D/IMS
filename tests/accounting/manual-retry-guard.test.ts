@@ -857,7 +857,9 @@ describe('operator ledger check at the manual retry', () => {
       { ledgerDocumentId: 'INV-2' }, { tenantId: 'tenant-B' }, { connectionGeneration: 'gen-2' },
       { ledgerRecordIds: ['PAY-X'] }, { ledgerRecordFingerprints: ['v1:stale'] },
     ]) {
-      assert.equal(run([checkFor(over)]).action, 'refuse', JSON.stringify(over))
+      const refused = run([checkFor(over)])
+      assert.equal(refused.action, 'refuse', JSON.stringify(over))
+      assert.equal(refused.action === 'refuse' ? refused.cause : null, 'ledger-unknown', `${JSON.stringify(over)} stays the unreadable-record hold`)
     }
   })
 
@@ -869,5 +871,14 @@ describe('operator ledger check at the manual retry', () => {
       operatorLedgerChecks: { connector: 'xero', checks: [checkFor()] },
     })
     assert.equal(verdict.action, 'refuse')
+    assert.equal(verdict.action === 'refuse' ? verdict.cause : 'n/a', undefined, 'refused as PRESENT, not as an unreadable ledger')
+    assert.match(verdict.action === 'refuse' ? verdict.reason : '', /already holds a settlement/)
+  })
+
+  test('the unreadable-record refusal tells the operator what lifts it, and says Retry reads the check', () => {
+    const verdict = run([])
+    const reason = verdict.action === 'refuse' ? verdict.reason : ''
+    assert.match(reason, /WHAT LIFTS THIS HOLD: open payment PAY-H on document INV-1/)
+    assert.match(reason, /and so does Retry on the Sync Dashboard/)
   })
 })

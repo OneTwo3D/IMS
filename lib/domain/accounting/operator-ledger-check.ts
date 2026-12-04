@@ -143,6 +143,12 @@ export type CheckedSettlementVerdict = {
   verdict: SettlementVerdict
   /** The check ids that lifted an unmeasurable-record hold. Non-empty ONLY when `verdict` is `clear` because of them. */
   liftedByCheckIds: string[]
+  /**
+   * Every check whose coverage let the judgement run a SECOND pass with the checked records set aside,
+   * whatever that pass concluded (`clear`, or `present`/`unknown` on a later record). Empty when no check
+   * contributed. The audit trail of a decision a check took part in.
+   */
+  consultedCheckIds: string[]
   /** Set when the verdict is an unmeasurable-record hold: what would (or why nothing can) lift it. */
   remedy: LedgerCheckRemedy | null
 }
@@ -249,33 +255,33 @@ export function classifyLedgerSettlementWithOperatorChecks(
   // (i) Only an unmeasurable-record hold is a question a ledger check answers. `present` in particular
   // is returned untouched: a check never clears a payment IMS can match to the attempt.
   if (first.outcome !== 'unknown' || first.cause !== 'record-unmeasurable' || !probe.ok) {
-    return { verdict: first, liftedByCheckIds: [], remedy: null }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: null }
   }
 
   // (ii) The WHOLE set the probe cannot measure, not just the first record the classifier stopped on.
   const unmeasurable = probe.records.filter(isUnmeasurableSettlementRecord)
   const recordIds = unmeasurable.map((record) => normaliseLedgerId(record.id))
   if (recordIds.some((id) => id === null)) {
-    return { verdict: first, liftedByCheckIds: [], remedy: { liftable: false, reason: 'record-without-id' } }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: { liftable: false, reason: 'record-without-id' } }
   }
   // (Codex r4 on #757) TWO UNREADABLE RECORDS UNDER ONE ID ARE NOT TWO STATES OF ONE PAYMENT IMS CAN TELL
   // APART BY ID. A check names records by id and pins each by fingerprint; with a duplicate id, which
   // entry the stored fingerprint speaks for is ambiguous, and treating the id as covered would set a NEW
   // record aside on the strength of a check about a different one. Fail closed before any check is read.
   if (new Set(recordIds).size !== recordIds.length) {
-    return { verdict: first, liftedByCheckIds: [], remedy: { liftable: false, reason: 'duplicate-record-ids' } }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: { liftable: false, reason: 'duplicate-record-ids' } }
   }
   const ownId = normaliseLedgerId(scope.attemptRecordedLedgerId)
   if (ownId !== null && recordIds.includes(ownId)) {
-    return { verdict: first, liftedByCheckIds: [], remedy: { liftable: false, reason: 'record-is-the-attempts-own' } }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: { liftable: false, reason: 'record-is-the-attempts-own' } }
   }
   // (iii)/(iv) need a probe that can say which connection served it.
   const binding = probe.answeredBy ?? null
   if (binding === null) {
-    return { verdict: first, liftedByCheckIds: [], remedy: { liftable: false, reason: 'connection-unbound' } }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: { liftable: false, reason: 'connection-unbound' } }
   }
   if (scope.paymentId === null || normaliseLedgerId(scope.ledgerDocumentId) === null) {
-    return { verdict: first, liftedByCheckIds: [], remedy: { liftable: false, reason: 'scope-unnamed' } }
+    return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy: { liftable: false, reason: 'scope-unnamed' } }
   }
   const named = { ...scope, paymentId: scope.paymentId, ledgerDocumentId: scope.ledgerDocumentId as string }
   const ids = recordIds as string[]
@@ -302,7 +308,7 @@ export function classifyLedgerSettlementWithOperatorChecks(
       .map((record) => (record.id as string).trim()),
     binding,
   }
-  if (unchecked.length > 0) return { verdict: first, liftedByCheckIds: [], remedy }
+  if (unchecked.length > 0) return { verdict: first, liftedByCheckIds: [], consultedCheckIds: [], remedy }
 
   // Every unmeasurable record is named by a check in scope. Judge the attempt AGAIN with those records
   // set aside, so the rest of the ledger still decides: a measurable record matching the attempt is
@@ -313,10 +319,11 @@ export function classifyLedgerSettlementWithOperatorChecks(
     ...probe,
     records: probe.records.filter((record) => !isUnmeasurableSettlementRecord(record)),
   })
-  if (second.outcome !== 'clear') return { verdict: second, liftedByCheckIds: [], remedy: null }
   const lifting = new Set<string>()
   for (const id of ids) for (const check of coveredBy(id)) lifting.add(check.id)
-  return { verdict: second, liftedByCheckIds: [...lifting].sort(), remedy: null }
+  const consultedCheckIds = [...lifting].sort()
+  if (second.outcome !== 'clear') return { verdict: second, liftedByCheckIds: [], consultedCheckIds, remedy: null }
+  return { verdict: second, liftedByCheckIds: consultedCheckIds, consultedCheckIds, remedy: null }
 }
 
 /* ------------------------------------------------------------------------------------------- *
@@ -337,13 +344,16 @@ export { LEDGER_CHECK_CONTROL_NAME, offersOperatorLedgerCheck } from './operator
  * Where the hold was met, which decides what happens after a check is recorded:
  *   registration — the recorder re-runs the receipt's guarded registration itself;
  *   post         — the entry's next automatic attempt reads the check, and so does the manual Retry;
+ *   post-rival   — the attempt named is ANOTHER entry's (a rival contender): the posting entry's next automatic
+ *                  attempt reads the check, but Retry loads only the retried entry's own scope;
  *   revival      — the next automatic enqueue of this follow-up reads it.
  */
-export type LedgerCheckContext = 'registration' | 'post' | 'revival'
+export type LedgerCheckContext = 'registration' | 'post' | 'post-rival' | 'revival'
 
 const AFTER_CHECK: Record<LedgerCheckContext, string> = {
   registration: 'IMS then registers this receipt again through the same checks.',
   post: 'This entry\'s next automatic attempt reads the check, and so does Retry on the Sync Dashboard.',
+  'post-rival': 'The next automatic attempt of the entry being sent reads the check. Retry on the Sync Dashboard reads checks only for the entry being retried itself, so Retry of another entry will not use it.',
   revival: 'The next automatic enqueue of this entry reads the check.',
 }
 

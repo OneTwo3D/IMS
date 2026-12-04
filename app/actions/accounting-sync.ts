@@ -798,17 +798,21 @@ export async function reconcileSettledAccountingSyncRow(
     // let one slow remote block every payment enqueue in the system.
     const probe = await probeLedgerSettlement(connector, { type: row.type, payload: row.payload })
     // The operator ledger check is honoured here too, under the rule every other gate uses and in the same
-    // scope (this attempt, its own receipt). A check never produces `present`, so it cannot close a row; it
-    // turns an unreadable-record hold into `clear`, and the refusal then says the ledger holds no matching
-    // payment, which is what makes Retry the right next step.
+    // scope (this attempt, its own receipt). A covering check sets the unreadable record(s) aside and the
+    // attempt is judged again against the rest of the ledger, so the second pass can end in `clear` (the
+    // refusal then says nothing matches once those records are set aside, and Retry is the next step), in
+    // `present` on a LATER measurable record (the row closes, as it would without a check, and the audit
+    // entry names the checks that took part) or in `unknown`.
     const marker = settlementMarkerFor(effectiveTokenFor(connector, row))
-    const settlement = (await judgeAttemptWithOperatorChecks(
+    const judged = await judgeAttemptWithOperatorChecks(
       describeAttempt(row.type, row.payload, marker),
       probe,
       ledgerCheckScopeForPost({ type: row.type, connector, attemptSyncLogId: row.id, postingPayload: row.payload }),
       (scope) => loadOperatorLedgerChecks(db, { syncLogIds: [scope.attemptSyncLogId], paymentId: scope.paymentId, connector: scope.connector }),
-    )).verdict
-    const decision = decideSettledRowReconciliation({ row, settlement, isMoneyMoving: isMoneyMovingSyncType })
+    )
+    const decision = decideSettledRowReconciliation({
+      row, settlement: judged.verdict, isMoneyMoving: isMoneyMovingSyncType, consultedCheckIds: judged.consultedCheckIds,
+    })
     if (!decision.resolve) return { success: false, error: decision.reason }
 
     // Under the scope lock and fenced on FAILED, so this cannot race a retry or an automatic
@@ -859,6 +863,7 @@ export async function reconcileSettledAccountingSyncRow(
         connector,
         type: row.type,
         externalTransactionId: decision.externalTransactionId,
+        ...(decision.consultedCheckIds.length > 0 ? { operatorLedgerCheckIds: decision.consultedCheckIds } : {}),
       },
     })
     revalidatePath('/sync')

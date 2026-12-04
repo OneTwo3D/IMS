@@ -17,7 +17,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
  */
 
 export type SettledRowReconciliation =
-  | { resolve: true; externalTransactionId: string | null; detail: string }
+  | { resolve: true; externalTransactionId: string | null; detail: string; consultedCheckIds: string[] }
   | { resolve: false; reason: string }
 
 export type ReconcilableRow = {
@@ -34,6 +34,12 @@ export function decideSettledRowReconciliation(params: {
   /** What the ledger says about this row's own attempt. */
   settlement: { outcome: 'clear' } | { outcome: 'present'; detail: string; matchedId: string | null } | { outcome: 'unknown'; reason: string }
   isMoneyMoving: (type: string) => boolean
+  /**
+   * The operator ledger checks that took part in the verdict (set the checked unreadable records aside before
+   * judging). Non-empty changes the wording of the "clear" refusal and is carried on a resolve so the audit
+   * entry can name them: a check's second pass can still end in `present`, on a later measurable record.
+   */
+  consultedCheckIds?: readonly string[]
 }): SettledRowReconciliation {
   const { row, settlement } = params
   if (!row) return { resolve: false, reason: 'That sync entry no longer exists.' }
@@ -64,10 +70,14 @@ export function decideSettledRowReconciliation(params: {
       // The important refusal. "It failed, just close it" is exactly what an operator wants to do
       // here, and doing it would leave an invoice outstanding in the ledger with nothing in IMS
       // still asking anyone to look at it.
-      reason: withLedgerCheck('The accounting connector does NOT hold a payment matching this entry, so there is '
+      reason: params.consultedCheckIds && params.consultedCheckIds.length > 0
+        ? withLedgerCheck('IMS finds no payment matching this entry once the record(s) an operator ledger check covers are set '
+          + 'aside, so there is nothing to reconcile: closing it would leave the document unpaid with nothing tracking '
+          + 'it. Retry the entry instead, or record the payment in the ledger by hand first.')
+        : withLedgerCheck('The accounting connector does NOT hold a payment matching this entry, so there is '
         + 'nothing to reconcile — closing it would leave the document unpaid with nothing tracking '
         + 'it. Retry the entry instead, or record the payment in the ledger by hand first.'),
     }
   }
-  return { resolve: true, externalTransactionId: settlement.matchedId, detail: settlement.detail }
+  return { resolve: true, externalTransactionId: settlement.matchedId, detail: settlement.detail, consultedCheckIds: [...(params.consultedCheckIds ?? [])] }
 }

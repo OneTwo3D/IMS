@@ -100,8 +100,9 @@ test('[o3d-llyw] fence precondition: a FAILED contender cannot be ruled out agai
   assert.match(error, /log-f/)
   assert.match(error, /WHAT LIFTS THIS HOLD: open payment PAY-H on document INV-1/)
   assert.match(error, /for receipt pay-new/)
-  assert.match(error, /next automatic attempt reads the check, and so does Retry on the Sync Dashboard/,
-    'and it says truthfully what happens after a check at THIS gate')
+  assert.match(error, /next automatic attempt of the entry being sent reads the check\. Retry on the Sync Dashboard reads checks only for the entry being retried itself/,
+    'and it says truthfully what happens after a check at THIS gate: a RIVAL contender, so no Retry promise')
+  assert.doesNotMatch(error, /and so does Retry/)
   assert.doesNotMatch(error, /registers this receipt again/)
 })
 

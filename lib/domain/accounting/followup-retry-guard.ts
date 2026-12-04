@@ -20,6 +20,8 @@ import {
 } from './ledger-settlement-evidence'
 import {
   classifyLedgerSettlementWithOperatorChecks,
+  describeAttemptForLedgerCheck,
+  describeLedgerCheckRemedy,
   ledgerCheckScopeForPost,
   type OperatorLedgerCheck,
 } from './operator-ledger-check'
@@ -400,14 +402,16 @@ export function planManualRetry(params: {
   // simply fail the same way again, which is visible and harmless.
   if (!couldHaveReachedTheLedger(type, target.payload)) return { action: 'allow' }
 
-  const settlement = params.operatorLedgerChecks
+  const targetAttempt = describeAttempt(type, target.payload, settlementMarkerFor(target.effectiveToken))
+  const checked = params.operatorLedgerChecks
     ? classifyLedgerSettlementWithOperatorChecks(
-      describeAttempt(type, target.payload, settlementMarkerFor(target.effectiveToken)),
+      targetAttempt,
       judgedLedger,
       ledgerCheckScopeForPost({ type, connector: params.operatorLedgerChecks.connector, attemptSyncLogId: target.id, postingPayload: target.payload }),
       params.operatorLedgerChecks.checks,
-    ).verdict
-    : verdictFor(target)
+    )
+    : null
+  const settlement = checked ? checked.verdict : verdictFor(target)
   if (settlement.outcome === 'present') {
     return {
       action: 'refuse',
@@ -426,7 +430,17 @@ export function planManualRetry(params: {
       reason: `IMS could not establish whether the attempt for ${reference} already reached the `
         + `ledger (${settlement.reason}). A manual retry is too late for the remote to deduplicate `
         + 'it, so retrying could post a second payment. Check the ledger for an existing payment '
-        + 'against this document before acting.',
+        + 'against this document before acting.'
+        + (checked?.remedy
+          ? ` ${describeLedgerCheckRemedy(checked.remedy, describeAttemptForLedgerCheck({
+            syncLogId: target.id,
+            status: 'FAILED',
+            amount: targetAttempt.amount === null ? null : targetAttempt.amount.toFixed(),
+            currency: targetAttempt.currency,
+            date: targetAttempt.date,
+            marker: settlementMarkerFor(target.effectiveToken),
+          }), 'post')}`
+          : ''),
     }
   }
 
