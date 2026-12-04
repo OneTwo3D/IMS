@@ -5849,7 +5849,17 @@ test('[update preflight] a bad IMS_BACKUP_DIR is refused at pre-flight with noth
   assert.equal(existsSync(join(root, 'not')), false, 'the pre-flight question must create no component')
   rmSync(marker)
 
-  // BAD, three ways. Each must refuse BEFORE the stop and say nothing has been stopped.
+  // ABSENT UNDER A PARENT THIS RUN CANNOT WRITE (read-only mount, or a mode that denies it): refused early.
+  const ro = join(root, 'ro')
+  mkdirSync(ro)
+  chmodSync(ro, 0o555)
+  const roRun = run(join(ro, 'backups'))
+  chmodSync(ro, 0o755)
+  assert.equal(roRun.status, 1, `an absent component under a non-writable parent must be refused:\n${roRun.stdout}${roRun.stderr}`)
+  assert.match(roRun.stderr, /not writable by this run/, roRun.stderr)
+  assert.equal(existsSync(marker), false, 'and nothing was stopped')
+
+  // BAD, several ways. Each must refuse BEFORE the stop and say nothing has been stopped.
   const writable = join(root, 'writable')
   mkdirSync(join(writable, 'inner'), { recursive: true })
   chmodSync(writable, 0o777)
@@ -5857,12 +5867,15 @@ test('[update preflight] a bad IMS_BACKUP_DIR is refused at pre-flight with noth
   mkdirSync(linkTarget)
   const linked = join(root, 'linked')
   symlinkSync(linkTarget, linked)
+  const dangling = join(root, 'dangling')
+  symlinkSync(join(root, 'no-such-target'), dangling)
   const aFile = join(root, 'afile')
   writeFileSync(aFile, '')
   const cases: Array<{ name: string, dir: string, extra?: RegExp }> = [
     { name: 'a group/other-writable ancestor', dir: join(writable, 'inner'), extra: /writable by group or other/ },
     { name: 'a symbolic link component', dir: join(linked, 'sub'), extra: /symbolic link/ },
     { name: 'a component that is a file', dir: join(aFile, 'sub'), extra: /not a real directory/ },
+    { name: 'a DANGLING symbolic link component', dir: join(dangling, 'sub'), extra: /symbolic link/ },
     { name: 'a relative path', dir: 'relative/backups', extra: /not an absolute path/ },
   ]
   for (const c of cases) {
@@ -5870,10 +5883,15 @@ test('[update preflight] a bad IMS_BACKUP_DIR is refused at pre-flight with noth
     assert.equal(ran.status, 1, `${c.name} must be refused at pre-flight:\n${ran.stdout}${ran.stderr}`)
     assert.doesNotMatch(ran.stdout, /REACHED_THE_END/, `${c.name}: the run must not go on`)
     assert.equal(existsSync(marker), false, `${c.name}: NOTHING may have been stopped`)
-    assert.match(ran.stderr, /NOTHING HAS BEEN STOPPED, FENCED OR MIGRATED/, `${c.name}: the refusal says so:\n${ran.stderr}`)
+    assert.match(ran.stderr, /NOTHING NEW HAS BEEN STOPPED, FENCED OR MIGRATED/, `${c.name}: the refusal says so:\n${ran.stderr}`)
     if (c.extra) assert.match(ran.stderr, c.extra, `${c.name}: and names the reason:\n${ran.stderr}`)
   }
   assert.equal(existsSync(join(linkTarget, 'sub')), false, 'the link was not followed and nothing was created through it')
+
+  // AN UNKNOWN MODE REFUSES instead of falling through to the mode that creates directories.
+  const badMode = runBash(['set -uo pipefail', ANCESTRY_LIB, `enter_root_owned_ancestry ${q(join(root, 'mode-made'))} what bogus; echo rc=$?`].join('\n'))
+  assert.match(badMode.stdout, /rc=1/, `${badMode.stdout}${badMode.stderr}`)
+  assert.equal(existsSync(join(root, 'mode-made')), false, 'an unknown mode creates nothing')
 
   // ORDER IN THE SHIPPED SCRIPT: the question is asked before the first thing that stops or fences.
   const at = UPDATE_SH.indexOf(PREFLIGHT_FIRST)

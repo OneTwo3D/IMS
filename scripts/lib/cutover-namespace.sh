@@ -330,6 +330,8 @@ chown_app_root_tree() {
 #
 #   open_root_owned_ancestry <dir> <what>     leaves ${IMS_ROOT_ANCESTRY_FD} open on <dir>
 #   close_root_owned_ancestry                 closes it again
+#   check_root_owned_ancestry <dir> <what>    the same walk, READ-ONLY, for an early refusal: creates
+#                                             nothing and leaves no descriptor open
 #
 # THE FINDING, IN ONE SENTENCE. update.sh writes a `pg_dump` of the whole database, publishes it
 # with `mv` and prunes beside it with `rm --`, all as root, into a directory an operator names with
@@ -570,6 +572,10 @@ enter_root_owned_ancestry() {
   local -a comps=()
   IMS_ROOT_ANCESTRY_REASON=""
   IMS_ROOT_ANCESTRY_INODE=""
+  case "${mode}" in
+    create|check) ;;
+    *) root_ancestry_refuse "enter_root_owned_ancestry was called with the unknown mode '${mode}' (expected create or check); it refuses rather than fall through to the mode that creates directories. Nothing has been written." || return 1 ;;
+  esac
   [[ "${dir}" == /* ]] || {
     root_ancestry_refuse "${what} (${dir}) is not an absolute path, and a relative one names a different directory for every process that reads it. Nothing has been written." || return 1
   }
@@ -626,12 +632,16 @@ enter_root_owned_ancestry() {
     if [[ "${mode}" == "check" ]]; then
       # READ-ONLY MODE (check_root_owned_ancestry): the SAME walk and the SAME per-component
       # questions, with the one side effect removed. A component that does not exist is not
-      # created, and not judged either: its parent has just passed the question above, and a
-      # directory the real walk would create under a parent that passes is made private by
-      # _root_ancestry_here_is_now_private(), so the answer for everything beneath it is "yes".
+      # created, and not judged either: its parent has just passed the question above, and the
+      # real walk would create it there and make it private. That is a prediction and not a proof,
+      # so the one thing that can be asked without writing is asked: may this process create
+      # entries in the parent at all (`-w .` catches a read-only mount and a mode that denies it).
       # Anything that IS there (a symbolic link, a file, a foreign owner) goes through the very
       # checks below. `-L` is tested too, so a dangling link is not read as "absent".
       if [[ ! -e "${comp}" && ! -L "${comp}" ]]; then
+        [[ -w . ]] || {
+          root_ancestry_refuse "${path} does not exist and ${above} is not writable by this run (a read-only filesystem, or a mode that denies it), so the real walk could not create it. Nothing has been written." || return 1
+        }
         IMS_ROOT_ANCESTRY_INODE=""
         return 0
       fi
@@ -721,7 +731,9 @@ check_root_owned_ancestry() {
     root_ancestry_refuse "this run cannot establish its own working directory, so it will not walk into ${dir} and back." || return 1
   }
   enter_root_owned_ancestry "${dir}" "${what}" check || rc=$?
-  cd "${saved}" >/dev/null 2>&1 || true
+  cd "${saved}" >/dev/null 2>&1 || {
+    root_ancestry_refuse "this run could not return to ${saved} after checking ${dir}. Nothing has been written." || return 1
+  }
   return "${rc}"
 }
 

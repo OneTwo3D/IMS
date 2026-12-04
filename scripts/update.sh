@@ -348,8 +348,8 @@ APP_USER="imsapp"
 readonly APP_DIR="${IMS_APP_DIR:-/opt/${APP_NAME}}"
 readonly DATA_DIR="${IMS_DATA_DIR:-/var/lib/${APP_NAME}}"
 # CONSTRAINED, NOT MERELY OVERRIDABLE (o3d-noka). The value is still whatever the operator sets, and
-# it is still only resolved at the pre-migration dump — but before a single byte is written there,
-# open_root_owned_ancestry() requires every component of it, from `/` down to and including this
+# it is first asked about at pre-flight (check_root_owned_ancestry(), read-only) and authoritatively
+# at the pre-migration dump — where, before a single byte is written, open_root_owned_ancestry() requires every component of it, from `/` down to and including this
 # directory, to be a real directory owned by root and writable by nobody else, and REFUSES by name
 # what is not. See the block at the dump, and docs/installation.md, "Where the pre-update dump may
 # go". Not `readonly`, for the reason it never was: install.sh's declarations are the argument.
@@ -5177,7 +5177,7 @@ info "Health checks will poll port ${APP_PORT}, from ${APP_PORT_SOURCE}."
 # in read-only "check" mode: it creates no directory, so it is also safe under --dry-run, which is
 # where an operator most wants it.
 check_root_owned_ancestry "${BACKUP_DIR}" "the backup directory (IMS_BACKUP_DIR)" || die \
-  "The pre-update database dump would have nowhere it may be written: ${IMS_ROOT_ANCESTRY_REASON} NOTHING HAS BEEN STOPPED, FENCED OR MIGRATED BY THIS RUN. Point IMS_BACKUP_DIR at a directory whose every component from / downwards is a real directory owned by root and writable by nobody else, or unset it and take the default /var/backups/${APP_NAME}; see docs/installation.md, 'Where the pre-update dump may go'."
+  "The pre-update database dump would have nowhere it may be written: ${IMS_ROOT_ANCESTRY_REASON} NOTHING NEW HAS BEEN STOPPED, FENCED OR MIGRATED BY THIS RUN: no code has been pulled, nothing has been built and the schema has not moved. If a previous run left a fence standing it has just been ADOPTED above. Point IMS_BACKUP_DIR at a directory whose every component from / downwards is a real directory owned by root and writable by nobody else, or unset it and take the default /var/backups/${APP_NAME}; see docs/installation.md, 'Where the pre-update dump may go'."
 if ! $NO_GIT; then
   header "Pulling latest code from git"
 
@@ -5621,11 +5621,12 @@ else
   # on, because a directory the walk creates is set to 0700 and that mode is read back too.
   #
   # WHAT IT COSTS, STATED: an ${IMS_BACKUP_DIR} under /var/lib/${APP_NAME} or anywhere else
-  # ${APP_USER} owns now REFUSES instead of dumping, and it refuses here, with the service already
-  # stopped. That is an operator-visible narrowing of a documented "anywhere" override; it is in
+  # ${APP_USER} owns now REFUSES instead of dumping, and it can refuse here, with the service already
+  # stopped, only if the pre-flight ask did not see it. That is an operator-visible narrowing of a documented "anywhere" override; it is in
   # docs/installation.md under "Where the pre-update dump may go", and the remedy is a bind mount
-  # under a root-owned path rather than a symbolic link. Validating it EARLIER, before anything is
-  # stopped, is worth having and is not this change: o3d-noka's follow-up.
+  # under a root-owned path rather than a symbolic link. The same question is ALSO asked at
+  # pre-flight, read-only, by check_root_owned_ancestry(), so an ordinary refusal comes before
+  # anything new is stopped; this statement stays the authoritative one.
   # ---------------------------------------------------------------------------
   open_root_owned_ancestry "${BACKUP_DIR}" "the backup directory (IMS_BACKUP_DIR)" || die \
     "The pre-update database dump has nowhere it may be written: ${IMS_ROOT_ANCESTRY_REASON} NOTHING HAS BEEN MIGRATED, the schema is untouched and this release is not on disk yet. Point IMS_BACKUP_DIR at a directory whose every component from / downwards is a real directory owned by root and writable by nobody else, or unset it and take the default /var/backups/${APP_NAME}; see docs/installation.md, 'Where the pre-update dump may go'."
