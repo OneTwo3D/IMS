@@ -5486,6 +5486,16 @@ dump as an **open descriptor**: the redirection, the publishing rename and the p
 A component that cannot be stat'ed, or cannot be entered, is a **refusal** — not an absence of
 evidence. The refusal **names the component that failed** and says what to do about it.
 
+**The same question is asked at pre-flight, before anything is stopped.** `scripts/update.sh` runs
+the walk once, in a read-only *check* mode, right after the port checks and before the pull, the
+build, the service stop, the cron fence and the connection fence. A bad `IMS_BACKUP_DIR` is
+therefore refused with the site still up and the message "NOTHING HAS BEEN STOPPED, FENCED OR
+MIGRATED BY THIS RUN"; fix the variable and re-run. The check mode is the same function body as the
+real walk and differs in one thing only: it **creates nothing**. A component that does not exist yet
+is accepted when its parent passes (the real run creates it private later), so `--dry-run` runs the
+check too. It is an early refusal, not the guarantee: the authoritative check is still taken at the
+dump, where the walk opens the descriptor the dump, the publication and the prune are aimed at.
+
 <a id="the-dumps-own-permissions"></a>
 #### The dump's own permissions, and why a POSIX default ACL does not decide them
 

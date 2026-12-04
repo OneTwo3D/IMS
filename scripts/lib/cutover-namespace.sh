@@ -566,7 +566,7 @@ _root_ancestry_here_is_now_private() {
 # and not a string. Callers go through open_root_owned_ancestry(), which restores the working
 # directory either way and hands back a descriptor.
 enter_root_owned_ancestry() {
-  local dir="$1" what="$2" self rel comp path here entry kind landed above i last created
+  local dir="$1" what="$2" mode="${3:-create}" self rel comp path here entry kind landed above i last created
   local -a comps=()
   IMS_ROOT_ANCESTRY_REASON=""
   IMS_ROOT_ANCESTRY_INODE=""
@@ -623,7 +623,21 @@ enter_root_owned_ancestry() {
     # component, and so whether it is entitled to set that directory's mode below. `mkdir` cannot
     # succeed on a name that already exists, so a success is proof of authorship.
     created=0
-    if (umask 077; mkdir -- "${comp}") 2>/dev/null; then created=1; fi
+    if [[ "${mode}" == "check" ]]; then
+      # READ-ONLY MODE (check_root_owned_ancestry): the SAME walk and the SAME per-component
+      # questions, with the one side effect removed. A component that does not exist is not
+      # created, and not judged either: its parent has just passed the question above, and a
+      # directory the real walk would create under a parent that passes is made private by
+      # _root_ancestry_here_is_now_private(), so the answer for everything beneath it is "yes".
+      # Anything that IS there (a symbolic link, a file, a foreign owner) goes through the very
+      # checks below. `-L` is tested too, so a dangling link is not read as "absent".
+      if [[ ! -e "${comp}" && ! -L "${comp}" ]]; then
+        IMS_ROOT_ANCESTRY_INODE=""
+        return 0
+      fi
+    elif (umask 077; mkdir -- "${comp}") 2>/dev/null; then
+      created=1
+    fi
     # ONE lstat, TAKING THE TYPE AND THE IDENTITY TOGETHER, so the two cannot describe different
     # directories. No `-L`, so a symlinked component reads as "symbolic link" and is refused.
     entry="$(LC_ALL=C stat -c '%F|%d:%i' "${comp}" 2>/dev/null || true)"
@@ -692,6 +706,23 @@ open_root_owned_ancestry() {
     root_ancestry_refuse "this run could not return to ${saved} after walking to ${dir}. Nothing has been written." || return 1
   }
   return 0
+}
+
+# THE EARLY, READ-ONLY ASK (pre-flight). The same walk as open_root_owned_ancestry(), run in the
+# walk's "check" mode: it creates nothing, leaves no descriptor open, and restores the working
+# directory. It exists so a caller can REFUSE a directory before it has stopped anything; it is an
+# early refusal and not the property itself, which is still taken at the point of use by
+# open_root_owned_ancestry() (the descriptor is what the dump, the publication and the prune are
+# aimed at). One rule, one function body, two modes: the mode only decides whether a missing
+# component is created or accepted as "would be created under a parent that passed".
+check_root_owned_ancestry() {
+  local dir="$1" what="$2" saved rc=0
+  saved="$(pwd -P)" || {
+    root_ancestry_refuse "this run cannot establish its own working directory, so it will not walk into ${dir} and back." || return 1
+  }
+  enter_root_owned_ancestry "${dir}" "${what}" check || rc=$?
+  cd "${saved}" >/dev/null 2>&1 || true
+  return "${rc}"
 }
 
 # THE CLOSE IS GROUPED, AND THAT IS NOT COSMETIC (o3d-noka r2, and it is o3d-secops r31's finding

@@ -4732,7 +4732,7 @@ const ANCESTRY_FUNCTIONS = ['root_ancestry_refuse', '_root_ancestry_here_is_priv
   // creates, and the file the dump is written into. They are lifted with the rest because the shipped
   // block calls them; a harness that left them out would be running a block that cannot work.
   '_root_ancestry_here_is_now_private',
-  'enter_root_owned_ancestry', 'open_root_owned_ancestry', 'close_root_owned_ancestry',
+  'enter_root_owned_ancestry', 'open_root_owned_ancestry', 'close_root_owned_ancestry', 'check_root_owned_ancestry',
   '_private_new_file_refuse', 'open_private_new_file', 'close_private_new_file'] as const
 const ANCESTRY_LIB = ANCESTRY_FUNCTIONS.map((name) => shellFunction(CUTOVER_NS_LIB, name)).join('\n')
 
@@ -5802,6 +5802,86 @@ test('[o3d-noka] the dump, the publication and the prune name the DESCRIPTOR, an
     assert.equal(shellFunctionDefinitions(UPDATE_SH, name, 'scripts/update.sh').length, 0,
       `${name}() must not be copied into scripts/update.sh`)
   }
+})
+
+/** The shipped pre-flight statement (an early, read-only ask of the same rule), lifted from update.sh:
+ *  the call line and the `die` message line that continues it. */
+const PREFLIGHT_FIRST = 'check_root_owned_ancestry "${BACKUP_DIR}" "the backup directory (IMS_BACKUP_DIR)" || die \\'
+const UPDATE_PREFLIGHT_GATE = (() => {
+  const lines = UPDATE_SH.split('\n')
+  const at = lines.indexOf(PREFLIGHT_FIRST)
+  assert.notEqual(at, -1, 'scripts/update.sh must ask the backup-directory question at pre-flight')
+  assert.equal(lines.lastIndexOf(PREFLIGHT_FIRST), at, 'and ask it exactly once')
+  return lines.slice(at, at + 2).join('\n')
+})()
+
+test('[update preflight] a bad IMS_BACKUP_DIR is refused at pre-flight with nothing stopped; a good one passes; nothing is created', (t) => {
+  assert.notEqual(process.getuid?.(), 0, 'this suite must run unprivileged, see the accept-path test')
+  const root = createTempDirSync('ims-preflight-backup-', t)
+  const marker = join(root, 'STOPPED')
+  // The "rest of the run": the first destructive step. If the pre-flight gate lets the run through,
+  // this records it; a refusal must exit before it.
+  const run = (backupDir: string) => runBash([
+    'set -uo pipefail',
+    ANCESTRY_LIB,
+    'error() { printf "ERROR: %s\\n" "$*" >&2; }',
+    'die() { error "$*"; exit 1; }',
+    'APP_NAME="one-two-inventory"',
+    `BACKUP_DIR=${q(backupDir)}`,
+    UPDATE_PREFLIGHT_GATE,
+    `systemctl() { echo "$*" >> ${q(marker)}; }`,
+    'systemctl stop one-two-inventory.service',
+    'echo REACHED_THE_END',
+  ].join('\n'))
+
+  // GOOD: an existing, correctly owned directory. Passes, and the stop is reached.
+  const good = join(root, 'good')
+  mkdirSync(good)
+  const okRun = run(good)
+  assert.match(okRun.stdout, /^REACHED_THE_END$/m, `a good directory must pass pre-flight:\n${okRun.stdout}${okRun.stderr}`)
+  assert.equal(existsSync(marker), true, 'and the run then proceeds to the stop')
+  rmSync(marker)
+
+  // GOOD BUT NOT YET THERE: passes without CREATING anything (the walk's read-only mode).
+  const absent = join(root, 'not', 'yet', 'there')
+  const absentRun = run(absent)
+  assert.match(absentRun.stdout, /^REACHED_THE_END$/m, `a missing directory under a private parent passes:\n${absentRun.stdout}${absentRun.stderr}`)
+  assert.equal(existsSync(join(root, 'not')), false, 'the pre-flight question must create no component')
+  rmSync(marker)
+
+  // BAD, three ways. Each must refuse BEFORE the stop and say nothing has been stopped.
+  const writable = join(root, 'writable')
+  mkdirSync(join(writable, 'inner'), { recursive: true })
+  chmodSync(writable, 0o777)
+  const linkTarget = join(root, 'target')
+  mkdirSync(linkTarget)
+  const linked = join(root, 'linked')
+  symlinkSync(linkTarget, linked)
+  const aFile = join(root, 'afile')
+  writeFileSync(aFile, '')
+  const cases: Array<{ name: string, dir: string, extra?: RegExp }> = [
+    { name: 'a group/other-writable ancestor', dir: join(writable, 'inner'), extra: /writable by group or other/ },
+    { name: 'a symbolic link component', dir: join(linked, 'sub'), extra: /symbolic link/ },
+    { name: 'a component that is a file', dir: join(aFile, 'sub'), extra: /not a real directory/ },
+    { name: 'a relative path', dir: 'relative/backups', extra: /not an absolute path/ },
+  ]
+  for (const c of cases) {
+    const ran = run(c.dir)
+    assert.equal(ran.status, 1, `${c.name} must be refused at pre-flight:\n${ran.stdout}${ran.stderr}`)
+    assert.doesNotMatch(ran.stdout, /REACHED_THE_END/, `${c.name}: the run must not go on`)
+    assert.equal(existsSync(marker), false, `${c.name}: NOTHING may have been stopped`)
+    assert.match(ran.stderr, /NOTHING HAS BEEN STOPPED, FENCED OR MIGRATED/, `${c.name}: the refusal says so:\n${ran.stderr}`)
+    if (c.extra) assert.match(ran.stderr, c.extra, `${c.name}: and names the reason:\n${ran.stderr}`)
+  }
+  assert.equal(existsSync(join(linkTarget, 'sub')), false, 'the link was not followed and nothing was created through it')
+
+  // ORDER IN THE SHIPPED SCRIPT: the question is asked before the first thing that stops or fences.
+  const at = UPDATE_SH.indexOf(PREFLIGHT_FIRST)
+  for (const later of ['header "Stopping and draining every writer"', 'header "Fencing the cron writers"', 'header "Pre-migration database backup (nothing is serving)"']) {
+    assert.ok(at < UPDATE_SH.indexOf(later), `the pre-flight ask must precede ${later}`)
+  }
+  // AND THE AUTHORITATIVE CHECK IS STILL AT THE POINT OF USE, taking the descriptor.
+  assert.match(UPDATE_BACKUP_BLOCK, /open_root_owned_ancestry "\$\{BACKUP_DIR\}"/, 'the point-of-use gate is kept')
 })
 
 test('[o3d-lnbn] scripts/backup.sh stays deleted: no second, ungated reader of the root-side dump, publish and prune', () => {

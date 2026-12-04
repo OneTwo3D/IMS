@@ -5169,6 +5169,15 @@ if [[ -n "${ENV_FILE_APP_PORT}" && "${ENV_FILE_APP_PORT}" != "${APP_PORT}" ]]; t
 fi
 
 info "Health checks will poll port ${APP_PORT}, from ${APP_PORT_SOURCE}."
+
+# THE BACKUP DIRECTORY IS ASKED ABOUT NOW, while nothing has been stopped. The authoritative check is
+# still the one at the dump (open_root_owned_ancestry(), whose descriptor is what the dump, the
+# publication and the prune are aimed at); this is an EARLY REFUSAL so an operator whose
+# IMS_BACKUP_DIR fails the rule is told before the service is down, not after. It is the same walk
+# in read-only "check" mode: it creates no directory, so it is also safe under --dry-run, which is
+# where an operator most wants it.
+check_root_owned_ancestry "${BACKUP_DIR}" "the backup directory (IMS_BACKUP_DIR)" || die \
+  "The pre-update database dump would have nowhere it may be written: ${IMS_ROOT_ANCESTRY_REASON} NOTHING HAS BEEN STOPPED, FENCED OR MIGRATED BY THIS RUN. Point IMS_BACKUP_DIR at a directory whose every component from / downwards is a real directory owned by root and writable by nobody else, or unset it and take the default /var/backups/${APP_NAME}; see docs/installation.md, 'Where the pre-update dump may go'."
 if ! $NO_GIT; then
   header "Pulling latest code from git"
 

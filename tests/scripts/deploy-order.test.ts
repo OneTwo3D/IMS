@@ -12244,6 +12244,7 @@ const CUTOVER_NS_OWNED = [
   '_root_ancestry_here_is_private',
   'enter_root_owned_ancestry',
   'open_root_owned_ancestry',
+  'check_root_owned_ancestry',
   'close_root_owned_ancestry',
   // o3d-noka r2. Privacy is SET and read back rather than inferred from a mode, because POSIX
   // default-ACL inheritance discards the umask r1 relied on: the directory the walk creates, and the
