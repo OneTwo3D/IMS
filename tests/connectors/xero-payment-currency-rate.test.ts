@@ -601,3 +601,14 @@ test('bill payment guard: a bill with more still due than the payment posts exac
   assert.equal(payments.length, 1)
   assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
 })
+for (const status of ['DRAFT', 'SUBMITTED']) {
+  test(`bill payment guard: a ${status} bill is not sent, NOT cancelled, no inbox item, and the row is left to retry`, async () => {
+    const { payments, row } = await guardedBillPost({ due: 250, status })
+    assert.equal(payments.length, 0)
+    assert.notEqual(row.status, 'CANCELLED')
+    assert.notEqual(row.status, 'SYNCED')
+    assert.match(row.errorMessage ?? '', new RegExp(`${status} in the accounting connector`))
+    assert.match(row.errorMessage ?? '', /IMS retries/)
+    assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
+  })
+}

@@ -6386,15 +6386,28 @@ async function recordBillPaymentLedgerRefusal(
   detail: { message: string; kind: string; amount: string; amountDue: string; accountingInvoiceId: string },
 ): Promise<void> {
   const posting = accountingPostingKeyForRow({ type: 'BILL_PAYMENT', referenceType: params.referenceType, referenceId: params.referenceId, payload: params.payload ?? {} })
-  await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
+  const outcome = await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
     kind: 'bill_payment_ledger_settled',
     chartConnector: XERO_CONNECTOR,
     activeConnector: XERO_CONNECTOR,
     reason: `bill_payment_${detail.kind.toLowerCase()}`,
-    committed: `the bill is recorded as paid in IMS, but a payment of ${detail.amount} was not sent: the accounting connector shows bill ${detail.accountingInvoiceId} with ${detail.amountDue || 'no readable amount'} still due (${detail.kind === 'ALREADY_PAID' ? 'already fully paid' : detail.kind === 'OVERPAYMENT' ? 'less than this payment' : 'a bill that cannot take a payment'})`,
-    remedy: `Open the bill in the accounting system and check its payments against this one: if the payment is there, mark this item handled; if a balance is genuinely owed, record it there by hand and then mark this item handled. ${detail.message}`,
+    committed: `the bill is recorded as paid in IMS, but a payment of ${detail.amount} was not sent: the accounting connector shows bill ${detail.accountingInvoiceId} with ${detail.amountDue || 'no readable amount'} still due (${detail.kind === 'ALREADY_PAID' ? 'already fully paid' : detail.kind === 'OVERPAYMENT' ? 'less than this payment' : 'a voided or deleted bill'})`,
+    remedy: `Open the bill in the accounting system and check its payments against this one: if the payment is there, mark this item handled; if a balance is genuinely owed, record it there by hand and then mark this item handled. ${detail.kind === 'NOT_PAYABLE' ? 'For a voided or deleted bill nothing is owed on it: if IMS now shows the bill as unpaid, just mark this item handled. ' : ''}${detail.message}`,
     detail: { syncLogId: params.entryId, accountingInvoiceId: detail.accountingInvoiceId, refusal: detail.kind, amount: detail.amount, amountDue: detail.amountDue },
   })
+  // The item is written after the retirement committed (a separate transaction: the posting-key lock may wait, which a caller's transaction must not). A write that did
+  // not land is therefore REPORTED, never swallowed: an ERROR naming the row, so the divergence still has a trail an operator can find.
+  if (!outcome.recorded) {
+    await logActivity({
+      entityType: 'SYSTEM',
+      entityId: params.entryId,
+      action: 'bill_payment_refusal_item_not_recorded',
+      tag: 'accounting',
+      level: 'ERROR',
+      description: `The bill payment for ${params.referenceType} ${params.referenceId} was refused and its sync row retired, but the exception-inbox item could not be written (${outcome.because}). ${detail.message}`,
+      metadata: { syncLogId: params.entryId, accountingInvoiceId: detail.accountingInvoiceId, refusal: detail.kind },
+    }).catch(() => { /* logging must never turn a safe refusal into a failure */ })
+  }
 }
 
 /** Test seam for the bill payment ledger guard: every collaborator, defaulting to the real one. */
@@ -6411,11 +6424,11 @@ export type BillPaymentGuardDeps = {
  * BILL PAYMENT LEDGER GUARD. A bill an operator already paid by hand in the ledger must not be paid again by a queued BILL_PAYMENT, whatever queued it (the
  * first enqueue, a retry, a row already waiting). Runs inside the processor, AFTER the claim, the outbound hold and the cut-off (the case is only reached
  * through them) and BEFORE the transport call: one read-only GET of the bill's AmountDue.
- *   - already fully paid, a bill that cannot take a payment (voided, deleted, draft), or the payment exceeds the amount still due: nothing is sent and the row is
+ *   - already fully paid, a voided or deleted bill, or the payment exceeds the amount still due: nothing is sent and the row is
  *     NOT marked posted (an operator decides whether the ledger's payment is this one). The row is retired as CANCELLED with the reason (nothing was sent: true),
  *     an ERROR activity is logged, and an OUTSTANDING item is raised in the exception inbox (recordAccountingPostingRefusal, kind bill_payment_ledger_settled) naming the
  *     bill, the payment and the amount due - a retired row alone would hide a real IMS/ledger divergence.
- *   - the bill cannot be read, states no readable AmountDue, or is in another currency than the payment: not sent, failed for retry.
+ *   - the bill cannot be read, states no readable AmountDue, is in another currency than the payment, or is DRAFT/SUBMITTED (awaiting approval; the same payment posts once it is approved): not sent, failed for retry.
  * Null when the payment may go ahead. A row that has been ATTEMPTED (remoteAttemptedAt set) is not judged here at all: it returns null and is left to the money-post fence
  * (its own marker and settlement match), because a bill its own earlier payment settled would read "paid". Known limit: a hand payment recorded after a failed, stamped attempt
  * is therefore only caught by that fence.

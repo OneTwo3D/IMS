@@ -37,8 +37,10 @@ export type BillPaymentLedgerVerdict =
   | { outcome: 'refuse'; kind: 'ALREADY_PAID' | 'OVERPAYMENT' | 'NOT_PAYABLE'; message: string; amountDue: Decimal; amount: Decimal }
   | { outcome: 'unreadable'; message: string }
 
-/** Ledger statuses in which a bill cannot take a payment at all (never a settled bill: that is PAID, or nothing due). */
-const NOT_PAYABLE_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DELETED', 'DRAFT', 'SUBMITTED'])
+/** Ledger statuses in which a bill is gone for good: the payment will never post. */
+const NOT_PAYABLE_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DELETED'])
+/** Ledger statuses a bill passes through on its way to being payable (awaiting approval): the same payment posts once it is approved, so it is retried, never cancelled. */
+const NOT_YET_PAYABLE_STATUSES: ReadonlySet<string> = new Set(['DRAFT', 'SUBMITTED'])
 
 function money(value: Decimal): string {
   return value.toFixed(Math.max(2, value.decimalPlaces()))
@@ -79,6 +81,13 @@ export function judgeBillPaymentAgainstLedger(params: {
   }
   const amount = toDecimal(params.amount)
   const due = reading.amountDue
+  if (reading.status !== null && NOT_YET_PAYABLE_STATUSES.has(reading.status)) {
+    return {
+      outcome: 'unreadable',
+      message: `Not sent yet: bill ${name} is ${reading.status} in the accounting connector (awaiting approval), which cannot take a payment yet. `
+        + 'Approve the bill in the accounting system; IMS retries this payment, which posts once the bill is approved.',
+    }
+  }
   if (reading.status !== null && NOT_PAYABLE_STATUSES.has(reading.status)) {
     return {
       outcome: 'refuse',
@@ -87,7 +96,7 @@ export function judgeBillPaymentAgainstLedger(params: {
       amount,
       message: `Not sent: bill ${name} is ${reading.status} in the accounting connector, which cannot take a payment, and this entry would pay ${money(amount)}${reading.currency ? ` ${reading.currency}` : ''}. `
         + 'Nothing was sent and this entry was not marked as posted. Check the bill in the ledger: if it was voided or deleted by mistake, restore it; '
-        + 'if it was replaced, the payment belongs on the replacement bill.',
+        + 'if it was replaced, the payment belongs on the replacement bill. If IMS has since shown the bill as unpaid, no hand payment is due for this entry.',
     }
   }
   const currencyText = reading.currency ? ` ${reading.currency}` : ''

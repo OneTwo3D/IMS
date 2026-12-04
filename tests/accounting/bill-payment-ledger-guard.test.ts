@@ -119,12 +119,20 @@ test('processor guard: a row an earlier attempt may have reached is left to the 
   assert.equal(h.calls.retire.length, 0)
 })
 
-test('judge: a VOIDED / DELETED / DRAFT bill is its own refusal, not "already fully paid"', () => {
-  for (const status of ['VOIDED', 'DELETED', 'DRAFT']) {
+test('judge: a VOIDED / DELETED bill is its own refusal, not "already fully paid"', () => {
+  for (const status of ['VOIDED', 'DELETED']) {
     const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 100, reading: { ...(ok('0.00') as Extract<BillLedgerReading, { ok: true }>), status } })
     assert.ok(verdict.outcome === 'refuse' && verdict.kind === 'NOT_PAYABLE', status)
     assert.match(verdict.message, new RegExp(status))
     assert.doesNotMatch(verdict.message, /already fully paid/)
+  }
+})
+
+test('judge: a DRAFT / SUBMITTED bill is NOT refused: not sent, retried, with the approve-it wording', () => {
+  for (const status of ['DRAFT', 'SUBMITTED']) {
+    const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 100, reading: { ...(ok('100.00') as Extract<BillLedgerReading, { ok: true }>), status } })
+    assert.equal(verdict.outcome, 'unreadable', status)
+    assert.ok(verdict.outcome === 'unreadable' && /Approve the bill in the accounting system; IMS retries/.test(verdict.message))
   }
 })
 
