@@ -16,6 +16,7 @@ import {
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import {
+  FulfillmentRequirementSnapshotError,
   lineFulfillmentRequirements,
   parseFulfillmentRequirementSnapshot,
 } from '@/lib/products/fulfillment-requirement-snapshot'
@@ -276,6 +277,7 @@ export async function collectUnreadableFulfillmentPinFindings(
           })
         }
       } catch (error) {
+        if (!(error instanceof FulfillmentRequirementSnapshotError)) throw error
         findings.push({
           severity: 'warning',
           code: 'sales_line_fulfillment_pin_unreadable',
