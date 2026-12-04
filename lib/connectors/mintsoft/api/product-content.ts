@@ -19,6 +19,7 @@
 
 import type { WmsProductContentResult, WmsProductContentUpdate } from '@/lib/connectors/wms/types'
 import { mintsoftRequest } from './client'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 export type MintsoftContentField = 'description' | 'shortDescription' | 'imageUrl'
 
@@ -80,7 +81,7 @@ export async function updateMintsoftProductContent(update: WmsProductContentUpda
   const body = result.data
   if (typeof body === 'object' && body !== null && !Array.isArray(body) && (body as { Success?: unknown }).Success === false) {
     const message = (body as { Message?: unknown }).Message
-    throw new MintsoftContentRefusedError(`Mintsoft rejected the content update${typeof message === 'string' && message.trim() ? `: ${message.trim().slice(0, 300)}` : ''}`)
+    throw new MintsoftContentRefusedError(`Mintsoft rejected the content update${typeof message === 'string' && message.trim() ? `: ${describeUpstreamBody(message, { max: 300 })}` : ''}`)
   }
   return { sent: true }
 }

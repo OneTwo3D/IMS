@@ -27,6 +27,7 @@ import {
   normalizeMintsoftStockLevels,
   normalizeMintsoftWarehouse,
 } from './normalizers'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 export type MintsoftRequestResult<T> = {
   data: T | null
@@ -498,9 +499,9 @@ function buildMintsoftAsnPayload(input: WmsAsnInput): Record<string, unknown> {
 export class MintsoftAsnCreateRejectedError extends Error {
   constructor(message: string | null, raw: unknown) {
     super(
-      `Mintsoft refused the ASN create: ${message?.trim() || 'it answered without Success or an ASN id'}. `
+      `Mintsoft refused the ASN create: ${(message && describeUpstreamBody(message, { max: 300 })) || 'it answered without Success or an ASN id'}. `
       + 'Mintsoft answers a REFUSED create with HTTP 200 and Success: false, so nothing was created and no '
-      + `ASN id exists to record (it replied ${JSON.stringify(raw)?.slice(0, 400) ?? 'nothing'}).`,
+      + `ASN id exists to record (it replied ${describeUpstreamBody(raw, { max: 400 }) || 'nothing'}).`,
     )
     this.name = 'MintsoftAsnCreateRejectedError'
   }

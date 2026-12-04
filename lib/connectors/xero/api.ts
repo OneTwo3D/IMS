@@ -12,6 +12,7 @@ import { recordOutboundWriteRefusal } from '@/lib/security/outbound-write-refusa
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
 import { persistDayLimitObservation } from './day-limit-observation'
 import { describeLocalBudgetRefusal, neutraliseLocalBudgetToken } from './deferral'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const XERO_BASE_URL = 'https://api.xero.com/api.xro/2.0'
 const XERO_CONNECTOR = 'xero'
@@ -988,10 +989,10 @@ async function xeroFetchWithAuth<T = unknown>(
       // STOCK_RECEIPT rejection stayed indistinguishable from a demo-tenant quirk and got
       // parked as a fixme (e2e/xero.spec.ts:134). Never throw the diagnostic away.
       if (errorMessage === `HTTP ${res.status}` && rawBody) {
-        errorMessage += `: ${rawBody.slice(0, 1000)}`
+        errorMessage += `: ${describeUpstreamBody(rawBody, { max: 1000 })}`
       }
     } catch {
-      errorMessage += ': ' + (rawBody.slice(0, 1000) || 'Unknown error (empty response body)')
+      errorMessage += ': ' + (describeUpstreamBody(rawBody, { max: 1000 }) || 'Unknown error (empty response body)')
     }
     return { ok: false, status: res.status, error: neutraliseLocalBudgetToken(errorMessage), tenantId: auth.tenantId, connectionGeneration: auth.connectionGeneration ?? null }
   }
@@ -1166,7 +1167,7 @@ export async function xeroGetRaw(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Unknown error')
-    return { ok: false, status: res.status, error: `Raw GET failed: ${neutraliseLocalBudgetToken(errText)}` }
+    return { ok: false, status: res.status, error: `Raw GET failed: ${neutraliseLocalBudgetToken(describeUpstreamBody(errText, { max: 500 }))}` }
   }
 
   const arrayBuffer = await res.arrayBuffer()
@@ -1223,7 +1224,7 @@ export async function xeroUploadAttachment(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Unknown error')
-    return { ok: false, status: res.status, error: `Attachment upload failed: ${neutraliseLocalBudgetToken(errText)}` }
+    return { ok: false, status: res.status, error: `Attachment upload failed: ${neutraliseLocalBudgetToken(describeUpstreamBody(errText, { max: 500 }))}` }
   }
 
   const data = await res.json().catch(() => ({}))

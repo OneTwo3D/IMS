@@ -11,6 +11,7 @@ import { connectorFetch } from '@/lib/security/connector-fetch'
 import { assertMintsoftKeyMintingAllowed, mintsoftHopGate, mintsoftProducerHoldEnforced } from '../producer-egress'
 import { validateExternalBaseUrl } from '@/lib/security/external-url-safety'
 import { getSettingValue, serializeSettingValue } from '@/lib/settings-store'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 // The cached 24-hour Mintsoft API key lives in the same setting slot that older
 // code treated as the credential itself. That keeps one canonical "current API
@@ -194,9 +195,9 @@ async function requestMintsoftAuthSession(
   })()
 
   if (!response.ok) {
-    const details = typeof parsedBody === 'string' && parsedBody.trim()
-      ? `: ${parsedBody.trim()}`
-      : ''
+    // Status plus a short scrubbed excerpt, never the whole body: this error can reach the error tracker as free text.
+    const excerpt = typeof parsedBody === 'string' ? describeUpstreamBody(parsedBody) : ''
+    const details = excerpt ? `: ${excerpt}` : ''
     throw new Error(`Mintsoft auth failed with status ${response.status}${details}`)
   }
 
@@ -260,9 +261,9 @@ export async function testMintsoftFixedApiKey(
   }
 
   if (!response.ok) {
-    const body = (await response.text().catch(() => '')).trim()
+    const body = describeUpstreamBody(await response.text().catch(() => ''))
     throw new Error(
-      `Mintsoft API key test failed with status ${response.status}${body ? `: ${body.slice(0, 200)}` : ''}`,
+      `Mintsoft API key test failed with status ${response.status}${body ? `: ${body}` : ''}`,
     )
   }
 }

@@ -20,6 +20,7 @@ import { connectorFetch } from '@/lib/security/connector-fetch'
 import { getSettingValues } from '@/lib/settings-store'
 import { validateWooCommerceBaseUrl } from '../url-safety'
 import { wooEgressHold } from '../producer-egress'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const PUSH_TIMEOUT_MS = 15_000
 
@@ -160,7 +161,7 @@ export async function pushPartialShipmentToWc(
 
     if (!res.ok) {
       const text = await res.text().catch(() => '')
-      return { supported: true, ok: false, error: `HTTP ${res.status}: ${text.slice(0, 200) || res.statusText}` }
+      return { supported: true, ok: false, error: `HTTP ${res.status}: ${describeUpstreamBody(text) || res.statusText}` }
     }
     const json = (await res.json().catch(() => ({}))) as { ok?: boolean; all_done?: boolean; duplicate?: boolean }
     return { supported: true, ok: json.ok !== false, allDone: json.all_done, duplicate: json.duplicate }

@@ -356,3 +356,18 @@ test('quoted credential values are removed whole, including text after spaces', 
   assert.match(scrubEvent({ message: 'password="SENTA SENTB" then order 173814' })?.message ?? '', /then order 173814$/)
   assert.match(scrubEvent({ message: 'api_key=SENTA&page=2' })?.message ?? '', /&page=2$/)
 })
+
+test('caps an over-long event message and exception value', () => {
+  const long = 'z'.repeat(5000)
+  const out = scrubEvent({ message: long, exception: { values: [{ type: 'Error', value: long }] } } as Event)
+  assert.ok(out)
+  assert.ok((out.message ?? '').length < 1100)
+  assert.match(out.message ?? '', /\[truncated\]$/)
+  const value = out.exception?.values?.[0]?.value ?? ''
+  assert.ok(value.length < 1100)
+  assert.match(value, /\[truncated\]$/)
+})
+
+test('a short message is left untouched by the cap', () => {
+  assert.equal(scrubEvent({ message: 'short' } as Event)?.message, 'short')
+})

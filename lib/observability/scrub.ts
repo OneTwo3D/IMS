@@ -121,6 +121,24 @@ function failedShell(event: unknown): Event {
   return shell
 }
 
+/** Longest event message / exception value kept. Error text is free text and may quote an upstream body; the tail is cut, not the head. */
+export const MAX_EVENT_TEXT = 1000
+
+function capText(value: unknown): unknown {
+  return typeof value === 'string' && value.length > MAX_EVENT_TEXT ? `${value.slice(0, MAX_EVENT_TEXT)}…[truncated]` : value
+}
+
+function capEventText(event: Record<string, unknown>): void {
+  event.message = capText(event.message)
+  if (event.message === undefined) delete event.message
+  const logentry = event.logentry
+  if (isRecord(logentry)) logentry.message = capText(logentry.message)
+  const exception = event.exception
+  if (isRecord(exception) && Array.isArray(exception.values)) {
+    for (const v of exception.values) if (isRecord(v)) v.value = capText(v.value)
+  }
+}
+
 // Generic so it fits both `beforeSend` (ErrorEvent) and `beforeSendTransaction` (TransactionEvent).
 export function scrubEvent<T extends Event>(event: T): T | null {
   try {
@@ -134,6 +152,7 @@ export function scrubEvent<T extends Event>(event: T): T | null {
     }
     const request = scrubbed.request
     if (isRecord(request)) delete request.cookies
+    capEventText(scrubbed)
 
     return scrubbed as T
   } catch {

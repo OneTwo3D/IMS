@@ -28,6 +28,7 @@ import { validateWooCommerceBaseUrl } from './url-safety'
 import { wooEgressHold } from './producer-egress'
 import { AELIA_PUSH_DISABLED_MESSAGE, getFxRateSource } from '@/lib/currencies/fx-source'
 import { FxTableBusyError, FxTableLockLostError, withFxTableHeldStill } from '@/lib/currencies/fx-table-lock'
+import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const HELPER_PATH = '/wp-json/oti/v1/fx-rates'
 const PUSH_TIMEOUT_MS = 15_000
@@ -98,7 +99,7 @@ export async function pushFxRatesToWc(rates: FxRatePush[]): Promise<FxRatePushRe
           return {
             supported: true,
             pushed: 0,
-            errors: [`HTTP ${res.status}: ${text.slice(0, 200) || res.statusText}`],
+            errors: [`HTTP ${res.status}: ${describeUpstreamBody(text) || res.statusText}`],
           }
         }
 
