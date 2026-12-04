@@ -214,6 +214,13 @@ test('the text report prints phase, shadows, queues, sent counts and the pre-cut
   assert.equal(json.producer.destinations.find((d) => d.connector === 'xero')!.counts!.preCutoffQueued !== undefined, true, 'the JSON carries the counts')
 })
 
+test('FAILED rows of a retired writer are printed with the operator wording, change no exit code, and are silent at zero', async () => {
+  const withFailed = (await producerReport(LIVE_XERO, countsRead(counts({ retiredWriterFailed: 2 })))).built
+  assert.match(renderOutboundStatusText(withFailed), /FAILED tax-rate push row\(s\) of the retired writer: 2 .*check the tax rate in the accounting system/)
+  assert.equal(outboundStatusExitCode(withFailed), 0, 'reported only: no exit code')
+  assert.doesNotMatch(renderOutboundStatusText((await producerReport(LIVE_XERO, countsRead(counts({ retiredWriterFailed: 0 })))).built), /retired writer/)
+})
+
 test('the CLI returns the new exit codes through the table and prints the producer half', async () => {
   const out: string[] = []
   const run = (env: Record<string, string | undefined>, read: ProducerCountsRead) => runOutboundStatusCli({

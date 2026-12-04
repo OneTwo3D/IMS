@@ -53,7 +53,7 @@ import {
   type RejectedAccountingDocumentUpdateWarning,
 } from '@/lib/domain/accounting/rejected-sync-warnings'
 import type { IntegrationConnectionTestState } from '@/lib/integration-connection-test-gate'
-import type { MissingTaxRatePreviewResult, MissingTaxRateGenerateResult } from '@/lib/tax/generate-missing-tax-rates'
+import type { MissingTaxRatePreviewResult } from '@/lib/tax/generate-missing-tax-rates'
 
 export type AccountingAccountRow = {
   id: string
@@ -517,9 +517,8 @@ export async function getAccountingIntegrationConnector() {
 //   * requireRole('ADMIN','FINANCE') on syncAccountingAccountBalanceSnapshots,
 //     which is what its delegate uses — gating it on 'sync' would lock FINANCE,
 //     which holds no 'sync' permission, out of its own balance snapshots.
-//   * 'settings.company' on the three tax-rate dispatchers, where the
-//     delegates agree on that permission (settings.ts:{autoLink,previewMissing,
-//     generateMissing}XeroTaxRates).
+//   * 'settings.company' on the two tax-rate dispatchers, where the
+//     delegates agree on that permission (settings.ts:{autoLink,previewMissing}XeroTaxRates).
 //
 // Reach change per principal: ADMIN unchanged. MANAGER passed the unguarded
 // dispatcher before, and is now refused by the Xero delegate (round 3 — this is
@@ -707,20 +706,6 @@ export async function previewMissingAccountingTaxRates(): Promise<MissingTaxRate
   await requirePermission('settings.company')
   const connector = await getActiveAccountingConnector()
   return (connector ?? getAccountingConnector('xero')).previewMissingTaxRates()
-}
-
-/**
- * Create the confirmed missing tax rates in the active accounting connector and
- * map each back onto its IMS rate. Only writes the user-confirmed IMS rate ids.
- * Connector-agnostic.
- */
-export async function generateMissingAccountingTaxRates(
-  taxRateIds: string[],
-  reportTypeOverrides?: Record<string, string>,
-): Promise<MissingTaxRateGenerateResult> {
-  await requirePermission('settings.company')
-  const connector = await getActiveAccountingConnector()
-  return (connector ?? getAccountingConnector('xero')).generateMissingTaxRates(taxRateIds, reportTypeOverrides)
 }
 
 export async function getAccountingSyncLogs(limit = 50): Promise<AccountingSyncLogRow[]> {

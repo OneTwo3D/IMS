@@ -29,15 +29,12 @@ import { isMaskedSecret } from '@/lib/security/secret-mask'
 import { STOREFRONT_CUSTOMER_EMAIL_ENABLED_AT_KEY, STOREFRONT_CUSTOMER_EMAIL_SETTING_KEY } from '@/lib/domain/storefront-customer-email/constants'
 import { refreshMutableDocumentTaxSnapshotsForRate } from '@/lib/tax/document-tax-snapshot-refresh'
 import { maybeQueueTaxRateSync } from '@/lib/accounting/tax-rate-sync-trigger'
-import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import {
   planMissingTaxRateCreations,
-  taxComponentsForCreation,
   type ImsRateForGeneration,
   type MissingTaxRatePreviewResult,
-  type MissingTaxRateGenerateResult,
 } from '@/lib/tax/generate-missing-tax-rates'
-import { xeroReportTaxType, XERO_REPORT_TAX_TYPES, isXeroReportTaxType } from '@/lib/connectors/xero/tax-rate-report-type'
+import { xeroReportTaxType, XERO_REPORT_TAX_TYPES } from '@/lib/connectors/xero/tax-rate-report-type'
 import { isQuarantineWarehouseType, listQuarantineWarehouseIssues, loadQuarantineBlockers, quarantineLeaveRefusal, quarantineTypeChangeRefusal, quarantineWarehouseSettingsRefusal, readReturnConditionCheckEnabled, type QuarantineWarehouseIssue } from '@/lib/domain/inventory/quarantine-warehouse'
 import {
   effectiveTaxRateFromComponents,
@@ -824,19 +821,6 @@ export async function previewMissingXeroTaxRates(): Promise<MissingTaxRatePrevie
   } catch (e) {
     return { success: false, toCreate: [], alreadyMapped: 0, skippedExisting: 0, externalRatesCount: 0, supported: true, error: String(e) }
   }
-}
-
-/**
- * RETIRED WRITER. This used to create the confirmed missing tax rates in Xero and map each back onto its IMS rate. Xero is the
- * tax-rate master (lib/accounting/tax-rate-master.ts), so nothing is created and nothing is sent: it refuses with the single
- * named reason. The preview (`previewMissingXeroTaxRates`) is a read and still works.
- */
-export async function generateMissingXeroTaxRates(
-  _taxRateIds: string[],
-  _reportTypeOverrides?: Record<string, string>,
-): Promise<MissingTaxRateGenerateResult> {
-  await requirePermission('settings.company')
-  return { success: false, created: 0, failed: [], externalRatesCount: 0, supported: true, error: TAX_RATE_MASTER_REFUSAL }
 }
 
 // ---------------------------------------------------------------------------

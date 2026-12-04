@@ -6068,6 +6068,8 @@ PRODUCER_HOLD_ENFORCED_DESTINATIONS=xero
 | 5 | failed | an unexpected error; some rows may have been retired (each row is its own transaction) and the next dry run says which |
 <!-- /producer-disposition:retirement -->
 
+A queued row of a retired writer (`TAX_RATE_SYNC`) is not backlog: neither the cut-off count nor this command selects it, and the queue processor retires it itself. FAILED rows of a retired writer are never re-sent and never cancelled (their record cannot show nothing was sent); `npm run outbound:status` prints how many there are, with the instruction to check the tax rate in the accounting system, and they change no exit code.
+
 #### Checking that two writers do not share a destination
 
 <!-- producer-disposition:writers-check -->

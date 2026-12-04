@@ -38,6 +38,12 @@ export type ProducerDestinationCounts = {
   sentLastWindow: ProducerQueueCounts
   /** Queued work the writer-side cut-off refuses to deliver. Zero once the backlog is retired. */
   preCutoffQueued: ProducerQueueCounts
+  /**
+   * FAILED accounting rows of a writer that is retired (TAX_RATE_SYNC). Nothing re-queues them and they are NOT cancelled for the operator: a non-money row
+   * carries no attempt stamp, so its record cannot prove no call left, and "cancelled, nothing sent" would be a claim IMS cannot back. Absent on a destination
+   * that has none. Reported only; it changes no exit code.
+   */
+  retiredWriterFailed?: number
 }
 
 export type ProducerCountsRead = {
@@ -172,6 +178,7 @@ export async function readProducerCountsFromDatabase(input: {
     const queued: ProducerQueueCounts = { outbox: 0, syncLog: 0, links: 0 }
     const sent: ProducerQueueCounts = { outbox: 0, syncLog: 0, links: 0 }
     const pre: ProducerQueueCounts = { outbox: 0, syncLog: 0, links: 0 }
+    let retiredWriterFailed = 0
 
     queued.outbox = await db.integrationOutbox.count({ where: { ...ownOutbox, status: { in: queuedStatuses } } })
     sent.outbox = await db.integrationOutbox.count({ where: { ...ownOutbox, status: INTEGRATION_OUTBOX_STATUS.SUCCEEDED, updatedAt: { gte: since } } })
@@ -179,13 +186,18 @@ export async function readProducerCountsFromDatabase(input: {
 
     if (destination === 'xero' || destination === 'woocommerce') {
       // An accounting row is counted under the destination it writes to: the WooCommerce invoice note under WooCommerce, with its own floor.
-      const { WOO_SYNC_TYPES, WOO_FLOORED_TYPES, NOT_A_XERO_WRITE } = await import('@/lib/domain/accounting/xero-producer-seam')
+      const { WOO_SYNC_TYPES, WOO_FLOORED_TYPES, NOT_A_XERO_WRITE, RETIRED_WRITER_SYNC_TYPES } = await import('@/lib/domain/accounting/xero-producer-seam')
       const ofThisDestination = destination === 'xero' ? { notIn: [...WOO_SYNC_TYPES] } : { in: [...WOO_SYNC_TYPES] }
       {
         queued.syncLog = await db.accountingSyncLog.count({ where: { connector: 'xero', type: ofThisDestination as never, status: { in: ['PENDING', 'PROCESSING'] } } })
         sent.syncLog = await db.accountingSyncLog.count({ where: { connector: 'xero', type: ofThisDestination as never, status: 'SYNCED', syncedAt: { gte: since } } })
         // A PDF fetch and an e-mail are not writes to Xero: the cut-off does not govern them and the retirement leaves them, so they are not counted.
-        const governed = destination === 'xero' ? { notIn: [...NOT_A_XERO_WRITE] } : { in: [...WOO_FLOORED_TYPES] }
+        // A retired writer's row is not residue either: the cut-off never refuses it, the processor claims it and retires it (RETIRED_WRITER_SYNC_TYPES).
+        const governed = destination === 'xero' ? { notIn: [...NOT_A_XERO_WRITE, ...RETIRED_WRITER_SYNC_TYPES] } : { in: [...WOO_FLOORED_TYPES] }
+        if (destination === 'xero') {
+          // FAILED rows of a retired writer are never re-delivered and never cleaned (their record cannot prove nothing was sent): counted so they are seen.
+          retiredWriterFailed = await db.accountingSyncLog.count({ where: { connector: 'xero', status: 'FAILED', type: { in: [...RETIRED_WRITER_SYNC_TYPES] as never } } })
+        }
         if (floor) pre.syncLog = await db.accountingSyncLog.count({ where: { connector: 'xero', status: { in: ['PENDING', 'PROCESSING'] }, createdAt: { lt: floor }, type: governed as never } })
       }
     }
@@ -208,6 +220,7 @@ export async function readProducerCountsFromDatabase(input: {
       queued,
       sentLastWindow: sent,
       preCutoffQueued: pre,
+      retiredWriterFailed,
     }
   }
 

@@ -1,6 +1,6 @@
 import type { BulkRetryConfirmation } from '@/lib/typed-confirmation'
 import type { IntegrationConnectionTestState } from '@/lib/integration-connection-test-gate'
-import type { MissingTaxRatePreviewResult, MissingTaxRateGenerateResult } from '@/lib/tax/generate-missing-tax-rates'
+import type { MissingTaxRatePreviewResult } from '@/lib/tax/generate-missing-tax-rates'
 
 /**
  * ONE ENTRY TODAY. The union, the
@@ -131,14 +131,6 @@ export type AccountingConnector = AccountingConnectorDef & {
   /** Preview which external tax rates would be created for active, unmapped IMS
    *  rates with no existing external name-match. Read-only — no writes. */
   previewMissingTaxRates(): Promise<MissingTaxRatePreviewResult>
-  /** Create the confirmed missing tax rates in the connector and map each back
-   *  onto its IMS rate. Only writes the passed (user-confirmed) IMS rate ids.
-   *  `reportTypeOverrides` maps a taxRateId to a user-chosen report type from the
-   *  preview's `reportTypeOptions`; omitted rates use the computed default. */
-  generateMissingTaxRates(
-    taxRateIds: string[],
-    reportTypeOverrides?: Record<string, string>,
-  ): Promise<MissingTaxRateGenerateResult>
   getSyncLogs(limit?: number): Promise<AccountingSyncLogRow[]>
   triggerSync(): Promise<{ success: boolean; result?: unknown; error?: string }>
   /**
@@ -274,10 +266,6 @@ const ACCOUNTING_CONNECTOR_FACTORIES: {
     async previewMissingTaxRates() {
       const { previewMissingXeroTaxRates } = await import('@/app/actions/settings')
       return previewMissingXeroTaxRates()
-    },
-    async generateMissingTaxRates(taxRateIds, reportTypeOverrides) {
-      const { generateMissingXeroTaxRates } = await import('@/app/actions/settings')
-      return generateMissingXeroTaxRates(taxRateIds, reportTypeOverrides)
     },
     async getSyncLogs(limit = 50) {
       const { getXeroSyncLogs } = await import('@/app/actions/xero-sync')

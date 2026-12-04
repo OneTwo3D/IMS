@@ -558,3 +558,81 @@ for (const outboxEnabled of ['true', 'false'] as const) {
     })
   }
 }
+
+// ───────────────────── TAX_RATE_SYNC (retired writer): census, backlog plan, wording and FAILED rows ─────────────────────
+
+const rateDescriptionOf = async (d: Deps, syncLogId: string) => (await d.db.activityLog.findFirst({
+  where: { action: 'xero_tax_rate_sync_refused_master', metadata: { path: ['syncLogId'], equals: syncLogId } },
+  select: { description: true, metadata: true },
+}))
+
+async function seedRate(d: Deps, tag: string, suffix: string, data: Record<string, unknown>) {
+  const row = await seedXeroRow(d, `${tag}-${suffix}`, 'TAX_RATE_SYNC')
+  await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { referenceType: 'TaxRate', payload: { name: 'Probe', components: [] } as never, ...data } as never })
+  return row
+}
+
+for (const outboxEnabled of ['true', 'false'] as const) {
+  test(`TAX_RATE_SYNC WORDING (outbox ${outboxEnabled}): a row with a recorded earlier attempt is not told "nothing was sent"; one without is; neither reaches Xero`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    t.after(async () => {
+      await d.db.activityLog.deleteMany({ where: { action: 'xero_tax_rate_sync_refused_master', metadata: { path: ['referenceId'], string_starts_with: tag } } }).catch(() => undefined)
+      await cleanupXero(d, tag)
+    })
+    posted.length = 0
+    const attempted = await seedRate(d, tag, 'att', { remoteAttemptedAt: new Date(Date.now() - 3600_000), referenceId: `${tag}-att` })
+    const clean = await seedRate(d, tag, 'clean', { referenceId: `${tag}-clean` })
+    await withEnv({ ...xeroLive, XERO_ACCOUNTING_OUTBOX_ENABLED: outboxEnabled }, async () => {
+      setAttestation(d, 'absent', XERO_ATTESTATION)
+      for (let drain = 1; drain <= 3; drain++) await d.processor.processPendingXeroSync()
+      assert.equal((await syncOf(d, attempted.id))?.status, 'CANCELLED')
+      assert.equal((await syncOf(d, clean.id))?.status, 'CANCELLED')
+      const a = await rateDescriptionOf(d, attempted.id)
+      const c = await rateDescriptionOf(d, clean.id)
+      assert.ok(a && c, 'both retirements were logged')
+      assert.match(a.description, /check the tax rate in the accounting system/)
+      assert.doesNotMatch(a.description, /nothing was sent/)
+      assert.match(c.description, /nothing was sent to Xero/)
+      assert.deepEqual(posted, [], 'no Xero transport call')
+    })
+  })
+}
+
+test('TAX_RATE_SYNC CENSUS + BACKLOG PLAN: a pre-cut-off tax-rate row is neither residue nor planned for retirement; a pre-cut-off real write still is; a FAILED row is counted, left FAILED, and never sent', { skip }, async (t) => {
+  const d = await deps()
+  const { readProducerCountsFromDatabase } = await import('../../lib/ops/outbound-producer-status.ts')
+  const { planHeldBacklogRetirement } = await import('../../lib/domain/outbound-shadow/retire-held-backlog.ts')
+  const tag = tagOf()
+  t.after(() => cleanupXero(d, tag))
+  posted.length = 0
+  const old = new Date(CUTOFF.getTime() - 2 * DAY)
+  const env = { ...xeroLive, XERO_ACCOUNTING_OUTBOX_ENABLED: 'true' }
+  const read = () => readProducerCountsFromDatabase({ destinations: ['xero'], now: new Date(), env })
+  const before = (await read()).byDestination.xero!
+  const rate = await seedRate(d, tag, 'rate', { createdAt: old })
+  const control = await seedXeroRow(d, `${tag}-ctl`)
+  await d.db.accountingSyncLog.update({ where: { id: control.id }, data: { createdAt: old } })
+  const failed = await seedRate(d, tag, 'failed', { createdAt: old, status: 'FAILED', retryCount: 3, errorMessage: 'boom' })
+  const after = (await read()).byDestination.xero!
+  assert.equal(after.preCutoffQueued.syncLog - before.preCutoffQueued.syncLog, 1, 'only the real write is residue; the tax-rate row is not')
+  assert.equal((after.retiredWriterFailed ?? 0) - (before.retiredWriterFailed ?? 0), 1, 'the FAILED tax-rate row is counted')
+  assert.equal(after.queued.syncLog - before.queued.syncLog, 2, 'both queued rows still count as queued')
+
+  const plan = await planHeldBacklogRetirement({ destinations: ['xero'], cutoffs: { xero: CUTOFF }, allQueued: false, limit: 1000 })
+  const ids = plan.items.map((item) => item.id)
+  assert.equal(ids.includes(rate.id), false, 'the tax-rate row is not in the retirement plan')
+  assert.equal(ids.includes(failed.id), false, 'a FAILED row is never in the plan')
+  assert.equal(ids.includes(control.id), true, 'CONTROL: the pre-cut-off real write is')
+  const all = await planHeldBacklogRetirement({ destinations: ['xero'], cutoffs: {}, allQueued: true, limit: 1000 })
+  assert.equal(all.items.some((item) => item.id === rate.id), false, '--all-queued leaves it to the processor too')
+
+  await withEnv(env, async () => {
+    setAttestation(d, 'absent', XERO_ATTESTATION)
+    for (let drain = 1; drain <= 3; drain++) await d.processor.processPendingXeroSync()
+  })
+  assert.equal((await syncOf(d, failed.id))?.status, 'FAILED', 'a FAILED row of the retired writer is not cancelled (its record cannot prove nothing was sent)')
+  assert.equal((await syncOf(d, rate.id))?.status, 'CANCELLED', 'the queued one is retired by the processor')
+  assert.deepEqual(posted, [], 'no Xero transport call')
+  await d.db.activityLog.deleteMany({ where: { action: 'xero_tax_rate_sync_refused_master', metadata: { path: ['syncLogId'], equals: rate.id } } })
+})
