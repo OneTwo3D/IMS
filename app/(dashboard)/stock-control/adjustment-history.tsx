@@ -256,11 +256,10 @@ export function AdjustmentHistory({ initialRows }: Props) {
                           </Button>
                         </div>
                       ) : (
-                        // vzlk-3: focus-visible:opacity-100 so keyboard users can reach
-                        // the edit affordance (hover-only made it invisible to them);
+                        // Always visible (hover-only hid it from touch and keyboard users);
                         // aria-label since the icon button has no text.
                         <Button size="icon" variant="ghost"
-                          className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                          className="h-6 w-6"
                           onClick={() => startEdit(row)} title="Edit" aria-label="Edit adjustment">
                           <Pencil className="h-3 w-3" />
                         </Button>
