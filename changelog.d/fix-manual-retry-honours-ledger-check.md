@@ -1,0 +1,2 @@
+### Sync: Retry and "Already paid?" now honour an operator ledger check
+- The Retry button on a FAILED customer-receipt entry, and the "Already paid in the accounting system? Check and close this entry" action, now read the operator "Checked the ledger" check recorded for that entry and its own receipt, under the same rule as the automatic revival and the pre-send check. A check for a different entry or receipt does not apply; with no check, behaviour is unchanged.

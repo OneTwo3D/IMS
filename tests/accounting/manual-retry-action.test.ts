@@ -54,6 +54,8 @@ const state = {
   probeCalls: [] as string[],
   /** Earlier activity entries, as the previously-refused lookup reads them. */
   history: [] as Array<{ metadata: unknown }>,
+  /** Operator ledger checks the store double returns, as recorded rows. */
+  checks: [] as Array<Record<string, unknown>>,
 }
 
 const SELECTABLE = new Set(['id', 'type', 'referenceType', 'referenceId', 'payload', 'status', 'connector', 'attemptRevision'])
@@ -139,6 +141,13 @@ mock.module('@/lib/auth/server', {
     requireFreshPermission: async () => ({ id: 'user-1' }),
     requireRole: async () => ({ id: 'user-1' }),
     freshAuthFailureResult: () => null,
+  },
+})
+mock.module('@/lib/domain/accounting/operator-ledger-check-store', {
+  namedExports: {
+    // Honours the store's own narrowing: the attempts asked for, the receipt, the connector.
+    loadOperatorLedgerChecks: async (_client: unknown, scope: { syncLogIds: string[]; paymentId: string | null; connector: string }) =>
+      state.checks.filter((c) => scope.syncLogIds.includes(c.syncLogId as string) && c.paymentId === scope.paymentId && c.connector === scope.connector),
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {} } })
@@ -681,4 +690,31 @@ test('xero: the summary names a daily limit differently and never prints "0 furt
   assert.equal(quiet.notAttempted, undefined)
   const last = state.activities.filter((a) => a.action === 'xero_manual_retry_probe_rate_limited').at(-1)
   assert.doesNotMatch(String(last?.description), /0 further/)
+})
+
+test('xero: the per-row retry honours an operator ledger check for THIS attempt and its own receipt, and only that', async () => {
+  const { settlementRecordFingerprint } = await import('@/lib/domain/accounting/operator-ledger-check')
+  const unreadable = { id: 'PAY-H', amount: null, unreadableAmount: '40.005', date: '2026-08-02', reference: null }
+  const checkFor = (over: Record<string, unknown> = {}) => ({
+    id: 'chk-1', syncLogId: 'f1', paymentId: 'pay-f', connector: 'xero', ledgerDocumentId: 'inv-f', ledgerRecordIds: ['PAY-H'],
+    ledgerRecordFingerprints: [settlementRecordFingerprint(unreadable)], tenantId: 't', connectionGeneration: 'g', ...over,
+  })
+  const attempt = async (checks: Array<Record<string, unknown>>) => {
+    clock = 0
+    state.rows = [row({ id: 'f1', connector: 'xero', type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-f', status: 'FAILED', payload: payload('inv-f', { paymentId: 'pay-f', currency: 'GBP' }) })]
+    state.activities = []; state.events = []; state.probeCalls = []; state.history = []
+    state.probes = new Map([['INVOICE_PAYMENT inv-f ', { ok: true, provedComplete: true, records: [unreadable], answeredBy: { tenantId: 't', connectionGeneration: 'g' } } as unknown as LedgerSettlementProbe]])
+    state.checks = checks
+    return (await load(ACTIONS[0]))('f1')
+  }
+  const withCheck = await attempt([checkFor()])
+  assert.equal(withCheck.success, true)
+  assert.equal(withCheck.reset, 1)
+  assert.equal(statusOf('f1'), 'PENDING')
+  for (const other of [[], [checkFor({ syncLogId: 'other-attempt' })], [checkFor({ paymentId: 'pay-other' })]]) {
+    const refused = await attempt(other)
+    assert.equal(refused.reset, 0)
+    assert.equal(statusOf('f1'), 'FAILED', 'no check for this attempt and receipt: unchanged, refused')
+  }
+  state.checks = []
 })

@@ -1541,6 +1541,15 @@ becomes `FAILED`. That refusal now names the same remedy. Open the listed paymen
 payment for this receipt, record **Checked the ledger** on that entry (choose the receipt it belongs to); the
 entry's next automatic attempt reads the check.
 
+**Retry and "Already paid?" read the check too.** The Retry button on a `FAILED` customer-receipt entry, and
+*Already paid in the accounting system? Check and close this entry*, judge the entry the same way the automatic
+attempt does: a check recorded for **that entry** and **its own receipt**, under the current Xero connection and
+covering every unreadable payment Xero shows, lifts the hold. Retry then proceeds (every other Retry check still
+applies: one live entry per document, no ambiguous earlier attempts). *Check and close* never closes the entry on
+a check, because a check says the payment is **not** that entry's; it answers that Xero holds no matching payment,
+and Retry is the next step. A check recorded for a different entry or receipt changes nothing, and with no check
+the entry is refused exactly as before.
+
 What a check does **not** do, by design:
 
 | Situation | What happens |

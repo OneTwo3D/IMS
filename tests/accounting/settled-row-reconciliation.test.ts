@@ -95,3 +95,40 @@ test('the sync page offers it for exactly the money types (o3d-0m56)', async () 
   }
   assert.match(client, /reconcileSettledAccountingSyncRow\(entryId\)/, 'and it must call the action')
 })
+
+test('the reconcile reads operator ledger checks through the shared judge, in the attempt\'s own scope', async () => {
+  const source = await readFile(path.join(process.cwd(), 'app/actions/accounting-sync.ts'), 'utf8')
+  const at = source.indexOf('export async function reconcileSettledAccountingSyncRow')
+  const body = source.slice(at, source.indexOf('\n}\n', at))
+  assert.match(body, /judgeAttemptWithOperatorChecks\(/, 'one judge, not a copy of the rule')
+  assert.match(body, /ledgerCheckScopeForPost\(\{ type: row\.type, connector, attemptSyncLogId: row\.id, postingPayload: row\.payload \}\)/,
+    'scope is this attempt and the receipt of its own payload')
+  assert.doesNotMatch(body, /classifyLedgerSettlement\(/, 'and no verdict is taken that skips the checks')
+})
+
+test('a check turns an unreadable-record hold into the "ledger holds no matching payment" answer, never into a close', async () => {
+  const { judgeAttemptWithOperatorChecks, ledgerCheckScopeForPost, settlementRecordFingerprint } = await import('@/lib/domain/accounting/operator-ledger-check')
+  const { describeAttempt } = await import('@/lib/domain/accounting/ledger-settlement-evidence')
+  const record = { id: 'PAY-H', amount: null, unreadableAmount: '40.005', date: '2026-08-02', reference: null }
+  const probe = { ok: true, provedComplete: true, records: [record], answeredBy: { tenantId: 't', connectionGeneration: 'g' } } as never
+  const payload = { accountingInvoiceId: 'INV-1', bankAccountId: 'B', amount: 100, currency: 'GBP', paymentDate: '2026-08-01', paymentId: 'pay-f' }
+  const attempt = describeAttempt('INVOICE_PAYMENT', payload, 'IMS-F')
+  const scope = ledgerCheckScopeForPost({ type: 'INVOICE_PAYMENT', connector: 'xero', attemptSyncLogId: 'log-f', postingPayload: payload })
+  const check = (over: Record<string, unknown> = {}) => ({
+    id: 'c', syncLogId: 'log-f', paymentId: 'pay-f', connector: 'xero', ledgerDocumentId: 'INV-1', ledgerRecordIds: ['PAY-H'],
+    ledgerRecordFingerprints: [settlementRecordFingerprint(record)], tenantId: 't', connectionGeneration: 'g', ...over,
+  })
+  const settle = async (checks: ReturnType<typeof check>[]) => {
+    const judged = await judgeAttemptWithOperatorChecks(attempt, probe, scope, async () => checks)
+    return decideSettledRowReconciliation({ ...args, row: failedPayment, settlement: judged.verdict })
+  }
+  const covered = await settle([check()])
+  assert.equal(covered.resolve, false)
+  assert.match(covered.resolve === false ? covered.reason : '', /does NOT hold a payment/)
+  for (const other of [check({ syncLogId: 'log-x' }), check({ paymentId: 'pay-x' })]) {
+    const refused = await settle([other])
+    assert.equal(refused.resolve, false)
+    assert.match(refused.resolve === false ? refused.reason : '', /could not read/, 'a check for another attempt or receipt changes nothing')
+  }
+  assert.match((await settle([]) as { reason: string }).reason, /could not read/)
+})

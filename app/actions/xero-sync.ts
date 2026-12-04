@@ -17,6 +17,8 @@ import {
   selectRevivableCandidates,
   type RetryCandidateRow,
 } from '@/lib/domain/accounting/followup-retry-guard'
+import { ledgerCheckScopeForPost } from '@/lib/domain/accounting/operator-ledger-check'
+import { loadOperatorLedgerChecks } from '@/lib/domain/accounting/operator-ledger-check-store'
 import type { LedgerSettlementProbe } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { probeLedgerSettlement, settlementProbeKey } from '@/lib/connectors/accounting-settlement-probe'
 import { MAX_LEDGER_FETCHES_PER_RETRY, notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
@@ -965,6 +967,13 @@ export async function retryFailedXeroSync(
             refused.push({ id: candidate.id, reason: beforeCutoff, tokenCount: 1 })
             continue
           }
+          // The operator ledger checks recorded for THIS attempt and its own receipt (operator-ledger-check.ts),
+          // read inside the scope lock like the sibling snapshot. Only a customer receipt carries a receipt id,
+          // so every other type reads none and keeps today's answer.
+          const checkScope = ledgerCheckScopeForPost({ type: String(candidate.type), connector: 'xero', attemptSyncLogId: candidate.id, postingPayload: candidate.payload })
+          const operatorLedgerChecks = checkScope.paymentId === null
+            ? undefined
+            : { connector: 'xero', checks: await loadOperatorLedgerChecks(tx, { syncLogIds: [candidate.id], paymentId: checkScope.paymentId, connector: 'xero' }) }
           const plan = planManualRetry({
             type: candidate.type,
             reference: `${candidate.referenceType} ${candidate.referenceId}`,
@@ -976,6 +985,7 @@ export async function retryFailedXeroSync(
             },
             siblings,
             identity: { orderId: scope.referenceType === 'SalesOrder' ? scope.referenceId : null, liveReceipts },
+            operatorLedgerChecks,
             // Never an empty ledger by default. Unreachable today — the loop above probes for
             // exactly the types the guard reads a ledger for, both through isMoneyMovingSyncType
             // — so no mutation can make this branch fire, and it is deliberate defence rather

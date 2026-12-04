@@ -336,14 +336,14 @@ export { LEDGER_CHECK_CONTROL_NAME, offersOperatorLedgerCheck } from './operator
 /**
  * Where the hold was met, which decides what happens after a check is recorded:
  *   registration — the recorder re-runs the receipt's guarded registration itself;
- *   post         — the entry's next automatic attempt reads the check (the manual Retry does not yet);
+ *   post         — the entry's next automatic attempt reads the check, and so does the manual Retry;
  *   revival      — the next automatic enqueue of this follow-up reads it.
  */
 export type LedgerCheckContext = 'registration' | 'post' | 'revival'
 
 const AFTER_CHECK: Record<LedgerCheckContext, string> = {
   registration: 'IMS then registers this receipt again through the same checks.',
-  post: 'This entry\'s next automatic attempt reads the check; Retry on the Sync Dashboard does not read ledger checks yet.',
+  post: 'This entry\'s next automatic attempt reads the check, and so does Retry on the Sync Dashboard.',
   revival: 'The next automatic enqueue of this entry reads the check.',
 }
 

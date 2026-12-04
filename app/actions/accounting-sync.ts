@@ -22,11 +22,12 @@ import { logActivity } from '@/lib/activity-log'
 import { type BulkRetryConfirmation } from '@/lib/typed-confirmation'
 import { probeLedgerSettlement } from '@/lib/connectors/accounting-settlement-probe'
 import {
-  classifyLedgerSettlement,
   describeAttempt,
   settlementMarkerFor,
 } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { effectiveTokenFor, isMoneyMovingSyncType } from '@/lib/domain/accounting/followup-retry-guard'
+import { judgeAttemptWithOperatorChecks, ledgerCheckScopeForPost } from '@/lib/domain/accounting/operator-ledger-check'
+import { loadOperatorLedgerChecks } from '@/lib/domain/accounting/operator-ledger-check-store'
 import { holdMoneyPostDocumentForTransaction, MONEY_POST_IN_FLIGHT_REFUSAL } from '@/lib/domain/accounting/money-post-lock'
 import { settlementDocumentKey } from '@/lib/domain/accounting/money-post-document'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
@@ -796,10 +797,17 @@ export async function reconcileSettledAccountingSyncRow(
     // Read the ledger BEFORE opening the transaction: a network call inside the scope lock would
     // let one slow remote block every payment enqueue in the system.
     const probe = await probeLedgerSettlement(connector, { type: row.type, payload: row.payload })
-    const settlement = classifyLedgerSettlement(
-      describeAttempt(row.type, row.payload, settlementMarkerFor(effectiveTokenFor(connector, row))),
+    // The operator ledger check is honoured here too, under the rule every other gate uses and in the same
+    // scope (this attempt, its own receipt). A check never produces `present`, so it cannot close a row; it
+    // turns an unreadable-record hold into `clear`, and the refusal then says the ledger holds no matching
+    // payment, which is what makes Retry the right next step.
+    const marker = settlementMarkerFor(effectiveTokenFor(connector, row))
+    const settlement = (await judgeAttemptWithOperatorChecks(
+      describeAttempt(row.type, row.payload, marker),
       probe,
-    )
+      ledgerCheckScopeForPost({ type: row.type, connector, attemptSyncLogId: row.id, postingPayload: row.payload }),
+      (scope) => loadOperatorLedgerChecks(db, { syncLogIds: [scope.attemptSyncLogId], paymentId: scope.paymentId, connector: scope.connector }),
+    )).verdict
     const decision = decideSettledRowReconciliation({ row, settlement, isMoneyMoving: isMoneyMovingSyncType })
     if (!decision.resolve) return { success: false, error: decision.reason }
 
