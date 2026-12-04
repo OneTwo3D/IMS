@@ -52,6 +52,7 @@ const fakeDb: object = new Proxy({}, {
   get: (_target, prop: string) => {
     if (prop === 'then') return undefined
     if (prop === '$executeRaw') return async () => 1
+    if (prop === '$queryRaw') return async () => []
     if (prop === '$transaction') return async (fn: (tx: object) => unknown) => fn(fakeDb)
     return modelProxy(prop)
   },
