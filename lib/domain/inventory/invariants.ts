@@ -15,7 +15,11 @@ import {
   type DecimalFulfillmentRequirement,
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
-import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import {
+  FulfillmentRequirementSnapshotError,
+  lineFulfillmentRequirements,
+  parseFulfillmentRequirementSnapshot,
+} from '@/lib/products/fulfillment-requirement-snapshot'
 
 export type InventoryInvariantSeverity = 'info' | 'warning' | 'critical'
 
@@ -207,8 +211,90 @@ type InventoryInvariantClient = {
   }
 }
 
+/**
+ * The capability {@link collectUnreadableFulfillmentPinFindings} needs: pinned sales lines, read in
+ * id-ordered keyset pages. Its own type so a fixture that cannot answer it is a compile error.
+ */
+export type InventoryInvariantFulfillmentPinClient = {
+  salesOrderLine: {
+    findMany(args: unknown): Promise<Array<{
+      id: string
+      orderId: string
+      productId: string | null
+      sku: string | null
+      fulfillmentRequirements: unknown
+    }>>
+  }
+}
+
 export type InventoryInvariantSqlClient = {
   $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>
+}
+
+const FULFILLMENT_PIN_PAGE_SIZE = 1000
+
+/**
+ * Detector for a sales line whose pinned fulfilment-requirement snapshot cannot be used, independent
+ * of shipment state or product type. `SalesOrderLine.fulfillmentRequirements` is fail-closed on every
+ * decision path: a present-but-unreadable pin throws rather than being answered from the live graph.
+ * That is deliberate, and this check is what makes it observable without touching any write path.
+ *
+ *  - `sales_line_fulfillment_pin_unreadable`: the pin is present and `parseFulfillmentRequirementSnapshot`
+ *    rejects it (the sweep skips such an order and reports it; this finds it before the sweep does).
+ *  - `sales_line_fulfillment_pin_product_mismatch`: the pin parses but was captured for a different
+ *    product than the line now references, so it is not evidence about this line.
+ *
+ * An ABSENT pin (never allocated, or pre-snapshot) is healthy and is not reported.
+ */
+export async function collectUnreadableFulfillmentPinFindings(
+  client: InventoryInvariantFulfillmentPinClient,
+): Promise<InventoryInvariantFinding[]> {
+  const findings: InventoryInvariantFinding[] = []
+  let cursor: string | undefined
+  for (;;) {
+    const rows = await client.salesOrderLine.findMany({
+      where: { fulfillmentRequirements: { not: Prisma.DbNull }, ...(cursor ? { id: { gt: cursor } } : {}) },
+      orderBy: { id: 'asc' },
+      take: FULFILLMENT_PIN_PAGE_SIZE,
+      select: { id: true, orderId: true, productId: true, sku: true, fulfillmentRequirements: true },
+    })
+    for (const row of rows) {
+      if (row.fulfillmentRequirements == null) continue
+      try {
+        const snapshot = parseFulfillmentRequirementSnapshot(row.fulfillmentRequirements, row.id)
+        if (snapshot && snapshot.productId !== row.productId) {
+          findings.push({
+            severity: 'warning',
+            code: 'sales_line_fulfillment_pin_product_mismatch',
+            message: `The pinned fulfilment requirements for sales line ${row.sku || row.id} were captured for a different product than the line now references`,
+            details: {
+              orderId: row.orderId,
+              lineId: row.id,
+              lineSku: row.sku ?? null,
+              lineProductId: row.productId,
+              pinProductId: snapshot.productId,
+            },
+          })
+        }
+      } catch (error) {
+        if (!(error instanceof FulfillmentRequirementSnapshotError)) throw error
+        findings.push({
+          severity: 'warning',
+          code: 'sales_line_fulfillment_pin_unreadable',
+          message: `The pinned fulfilment requirements for sales line ${row.sku || row.id} cannot be read`,
+          details: {
+            orderId: row.orderId,
+            lineId: row.id,
+            lineSku: row.sku ?? null,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })
+      }
+    }
+    if (rows.length < FULFILLMENT_PIN_PAGE_SIZE) break
+    cursor = rows[rows.length - 1].id
+  }
+  return findings
 }
 
 /**
@@ -428,6 +514,10 @@ function isKitGraphInvariantClient(client: unknown): client is InventoryInvarian
   const candidate = client as Partial<InventoryInvariantKitGraphClient> | null
   return typeof candidate?.shipmentLine?.findMany === 'function'
     && typeof candidate?.product?.findMany === 'function'
+}
+
+function isFulfillmentPinInvariantClient(client: unknown): client is InventoryInvariantFulfillmentPinClient {
+  return typeof (client as Partial<InventoryInvariantFulfillmentPinClient> | null)?.salesOrderLine?.findMany === 'function'
 }
 
 function isSqlInventoryInvariantClient(client: unknown): client is InventoryInvariantSqlClient {
@@ -2382,8 +2472,17 @@ export async function runInventoryInvariantReport(options: {
         warehouseId: options.warehouseId,
       })
       : []
-  const findings = kitFindings.length > 0
-    ? [...collection.findings, ...kitFindings]
+  // A warning-severity census over every pinned sales line; like the kit census it is a pass of its
+  // own rather than a branch of either collector, and is skipped when the caller narrows to a
+  // product (the pin is per line) to a warehouse (a pin has none), or to critical-only.
+  const pinFindings = options.severity != null && options.severity !== 'warning'
+    ? []
+    : options.productId == null && options.warehouseId == null && isFulfillmentPinInvariantClient(kitGraphClient)
+      ? await collectUnreadableFulfillmentPinFindings(kitGraphClient)
+      : []
+  const extraFindings = [...kitFindings, ...pinFindings]
+  const findings = extraFindings.length > 0
+    ? [...collection.findings, ...extraFindings]
     : collection.findings
 
   return {

@@ -2455,3 +2455,58 @@ test('o3d-aqke: the census still reports a component genuinely missing from the 
   assert.equal(findings[0].code, 'allocation_committed_kit_disproportionate')
   assert.equal(findings[0].productId, 'comp-b')
 })
+
+// A sales line's pinned fulfilment-requirement snapshot is fail-closed on decision paths; this census
+// makes an unreadable or product-mismatched pin observable, independent of shipments.
+function pinClient(rows: Array<{ id: string; productId: string | null; fulfillmentRequirements: unknown }>) {
+  return {
+    salesOrderLine: {
+      findMany: async ({ where, take }: { where: { id?: { gt: string } }; take: number }) =>
+        rows
+          .filter((row) => row.fulfillmentRequirements != null)
+          .filter((row) => where.id == null || row.id > where.id.gt)
+          .sort((a, b) => (a.id < b.id ? -1 : 1))
+          .slice(0, take)
+          .map((row) => ({ ...row, orderId: 'order-1', sku: `SKU-${row.id}` })),
+    },
+  }
+}
+
+const validPin = (productId: string) => ({
+  version: 1,
+  productId,
+  graphVersion: 1,
+  capturedAt: '2026-08-01T00:00:00.000Z',
+  requirements: [{ productId: 'comp-1', factor: '2' }],
+})
+
+test('pin census flags an unparseable pin and a productId mismatch, passes valid and absent pins', async () => {
+  const { collectUnreadableFulfillmentPinFindings } = await import('@/lib/domain/inventory/invariants')
+  const findings = await collectUnreadableFulfillmentPinFindings(pinClient([
+    { id: 'l-ok', productId: 'p1', fulfillmentRequirements: validPin('p1') },
+    { id: 'l-absent', productId: 'p1', fulfillmentRequirements: null },
+    { id: 'l-bad', productId: 'p1', fulfillmentRequirements: { version: 1, productId: 'p1', requirements: [] } },
+    { id: 'l-garbage', productId: 'p1', fulfillmentRequirements: 'nonsense' },
+    { id: 'l-mismatch', productId: 'p2', fulfillmentRequirements: validPin('p1') },
+  ]))
+
+  const byLine = new Map(findings.map((f) => [(f.details as { lineId: string }).lineId, f]))
+  assert.equal(findings.length, 3)
+  assert.equal(byLine.get('l-bad')?.code, 'sales_line_fulfillment_pin_unreadable')
+  assert.equal(byLine.get('l-garbage')?.code, 'sales_line_fulfillment_pin_unreadable')
+  assert.equal(byLine.get('l-mismatch')?.code, 'sales_line_fulfillment_pin_product_mismatch')
+  assert.equal(byLine.has('l-ok'), false)
+  assert.equal(byLine.has('l-absent'), false)
+})
+
+test('pin census pages through more rows than one page', async () => {
+  const { collectUnreadableFulfillmentPinFindings } = await import('@/lib/domain/inventory/invariants')
+  const rows = Array.from({ length: 2500 }, (_, i) => ({
+    id: `l-${String(i).padStart(5, '0')}`,
+    productId: 'p1',
+    fulfillmentRequirements: i === 2400 ? 'bad' : validPin('p1'),
+  }))
+  const findings = await collectUnreadableFulfillmentPinFindings(pinClient(rows))
+  assert.equal(findings.length, 1)
+  assert.equal((findings[0].details as { lineId: string }).lineId, 'l-02400')
+})

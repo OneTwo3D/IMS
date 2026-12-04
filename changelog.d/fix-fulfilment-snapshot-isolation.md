@@ -1,0 +1,3 @@
+### Unreadable fulfilment-requirement pins are now detected, and no longer cost a whole sweep page (inventory)
+- The inventory invariant report gains two warning findings over every pinned sales line, independent of shipment state: `sales_line_fulfillment_pin_unreadable` (the pin cannot be parsed) and `sales_line_fulfillment_pin_product_mismatch` (the pin was captured for a different product than the line now has). An absent pin is healthy and not reported.
+- The 15-minute reallocation sweep isolates an unreadable pin per order: that order is skipped (never answered from the live graph), counted in `errors` and logged as `reallocation_sweep_failed`, and the other orders on the page are still allocated. Every decision path still fails closed.

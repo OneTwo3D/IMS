@@ -415,3 +415,23 @@ test('a failed storefront stock enqueue is counted in the result (the store keep
   const ok = await sweepUnallocatedProcessingOrders({ deps: baseDeps().deps })
   assert.equal(ok.stockEnqueueFailures, undefined)
 })
+
+test('a page with one unreadable-pin order still allocates the others and reports the bad one', async () => {
+  const { deps, calls } = baseDeps({
+    loadCandidatesPage: async () => [order('SO-1'), order('SO-2'), order('SO-3')],
+    selectNeedingAllocation: async (c, onUnreadablePin) => {
+      const bad = c.find((o) => o.id === 'SO-2')!
+      onUnreadablePin?.(bad, new Error('The stored fulfilment-requirement snapshot could not be read'))
+      return c.filter((o) => o.id !== 'SO-2')
+    },
+  })
+  const result = await sweepUnallocatedProcessingOrders({ deps })
+  assert.deepEqual(calls.alloc, ['SO-1', 'SO-3'])
+  assert.equal(result.allocated, 2)
+  assert.equal(result.errors, 1)
+  assert.deepEqual(
+    calls.logs.filter((l) => l.action === 'reallocation_sweep_failed'),
+    [{ action: 'reallocation_sweep_failed', level: 'ERROR' }],
+  )
+  assert.equal(result.cursorPersisted, true)
+})

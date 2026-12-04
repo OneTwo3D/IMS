@@ -107,7 +107,14 @@ export interface ReallocationSweepDeps {
   snapshotWatermark: () => Promise<string>
   /** Up to `limit + 1` eligible, shipment-free orders with cursor < id <= watermark, id ascending. */
   loadCandidatesPage: (cursor: string, watermark: string, limit: number) => Promise<SweepCandidate[]>
-  selectNeedingAllocation: (candidates: SweepCandidate[]) => Promise<SweepCandidate[]>
+  /**
+   * `onUnreadablePin` is called once per order whose pinned fulfilment recipe cannot be read; that
+   * order is left out of the result (never answered from the live graph) and the rest are judged.
+   */
+  selectNeedingAllocation: (
+    candidates: SweepCandidate[],
+    onUnreadablePin?: (order: SweepCandidate, error: Error) => void,
+  ) => Promise<SweepCandidate[]>
   autoAllocateOrder: (
     orderId: string,
     opts: {
@@ -286,7 +293,8 @@ export async function sweepUnallocatedProcessingOrders(
     writeState: defaultWriteState,
     snapshotWatermark: defaultSnapshotWatermark,
     loadCandidatesPage: defaultLoadCandidatesPage,
-    selectNeedingAllocation: (candidates) => selectOrdersNeedingAllocation(candidates),
+    selectNeedingAllocation: (candidates, onUnreadablePin) =>
+      selectOrdersNeedingAllocation(candidates, undefined, undefined, { onUnreadablePin }),
     autoAllocateOrder: async (orderId, o) =>
       (await import('@/app/actions/allocation')).autoAllocateOrder(orderId, o),
     enqueueStockSync,
@@ -345,8 +353,27 @@ export async function sweepUnallocatedProcessingOrders(
     return result
   }
 
-  const needing = await deps.selectNeedingAllocation(batch)
+  // One unreadable pin must cost the sweep THAT ORDER, not the page: the order is skipped (it cannot
+  // be judged, and is deliberately not answered from the live graph), counted and logged so it is
+  // visible, and the cursor still advances over it.
+  const unreadablePins: Array<{ order: SweepCandidate; error: Error }> = []
+  const needing = await deps.selectNeedingAllocation(batch, (badOrder, error) => {
+    unreadablePins.push({ order: badOrder, error })
+  })
   result.needing = needing.length
+  for (const { order: badOrder, error } of unreadablePins) {
+    result.errors += 1
+    const orderRef = badOrder.orderNumber ?? badOrder.externalOrderNumber ?? badOrder.id.slice(0, 8)
+    await deps.logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: badOrder.id,
+      action: 'reallocation_sweep_failed',
+      tag: 'sales',
+      level: 'ERROR',
+      description: `Reallocation sweep skipped ${orderRef}: ${error.message}`,
+      resolveUser: false,
+    })
+  }
 
   const syncProductIds = new Set<string>()
   for (const order of needing) {
