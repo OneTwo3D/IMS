@@ -267,7 +267,7 @@ test('LOCK: REFUNDED and PARTIALLY_REFUNDED never map to a WooCommerce status (n
   const { IMS_TO_WC } = await import('@/lib/connectors/woocommerce/sync/order-status')
   for (const status of ['REFUNDED', 'PARTIALLY_REFUNDED', 'FULL', 'PARTIAL']) assert.equal(Object.hasOwn(IMS_TO_WC, status), false, `${status} must not be pushed to WooCommerce`)
   assert.equal(Object.values(IMS_TO_WC).some((wc) => /refund/i.test(String(wc))), false, 'no IMS status maps to the WooCommerce refunded status')
-  assert.deepEqual(Object.keys(IMS_TO_WC).sort(), ['CANCELLED', 'ON_HOLD', 'SHIPPED'], 'the mapping is exactly the three it was: a new entry must be a deliberate, reviewed change')
+  assert.deepEqual(Object.keys(IMS_TO_WC).sort(), ['CANCELLED', 'ON_HOLD', 'PROCESSING', 'SHIPPED'], 'the mapping is exactly these four (PROCESSING is the hold release, pushed only by the order.release-hold job): a new entry must be a deliberate, reviewed change')
 })
 
 test('the setting-free default: raising a refund task and linking one make no WooCommerce call (the write path does not exist)', () => {
