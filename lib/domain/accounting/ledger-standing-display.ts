@@ -4,7 +4,7 @@ import {
   type LedgerStandingOptions,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
-import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
+import { VERIFIED_ABSENT_SETTLEMENT_BASIS, VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 
 // ---------------------------------------------------------------------------
 // o3d-1e7sl (slice 1c of o3d-f709) - WHAT THE OPERATOR IS TOLD ABOUT A SYNC ROW'S STANDING.
@@ -31,10 +31,12 @@ export type StandingTone = 'confirmed' | 'asserted' | 'unproven' | 'proven' | 'w
  *                         (orphan sweep, BILL_PAYMENT supersession, never-claimed sale-cancel sweep): never sent.
  *   VERIFIED_REVERSAL     IMS asked the ledger and it reported the document gone: it may well have been posted
  *                         earlier, the id is kept for the audit trail.
+ *   VERIFIED_ABSENT       IMS asked the accounting system (read-only, by the row's own document number) and it said no such
+ *                         document exists. As of the lookup instant; it does not say a request was never made.
  *   REJECTED_BEFORE_POSTING  a FAILED row whose own stored body proves the connector rejected it before any request
  *                         (truth-table row 10, the caller's proof).
  */
-export type ProvenCause = 'RECORDED_PRE_CALL' | 'VERIFIED_REVERSAL' | 'REJECTED_BEFORE_POSTING'
+export type ProvenCause = 'RECORDED_PRE_CALL' | 'VERIFIED_REVERSAL' | 'VERIFIED_ABSENT' | 'REJECTED_BEFORE_POSTING'
 
 export type StandingDisplay = {
   standing: LedgerStanding
@@ -122,6 +124,16 @@ const PROVEN_DISPLAYS: Record<ProvenCause, StandingDisplay> = {
       'Verified reversed in the ledger; no longer present there. It may have been posted earlier: any document id '
       + 'on this row is kept for the audit trail, and this does NOT say a request was never made.',
   },
+  VERIFIED_ABSENT: {
+    standing: 'PROVEN_NOT_POSTED',
+    cause: 'VERIFIED_ABSENT',
+    tone: 'proven',
+    label: 'verified absent',
+    detail:
+      'Verified absent: IMS asked the accounting system for this document (a read-only lookup by its number) and was told no such '
+      + 'document exists. That is the accounting system\'s answer at the time of the check, recorded in the activity log; it does not say '
+      + 'when, or whether, a request was ever made.',
+  },
   REJECTED_BEFORE_POSTING: {
     standing: 'PROVEN_NOT_POSTED',
     cause: 'REJECTED_BEFORE_POSTING',
@@ -136,6 +148,7 @@ const PROVEN_DISPLAYS: Record<ProvenCause, StandingDisplay> = {
 /** WHY a PROVEN_NOT_POSTED row is proven, from the evidence on the row itself. */
 export function provenCauseOf(row: LedgerStandingRow): ProvenCause {
   if (row.settlementBasis === VERIFIED_REVERSAL_SETTLEMENT_BASIS) return 'VERIFIED_REVERSAL'
+  if (row.settlementBasis === VERIFIED_ABSENT_SETTLEMENT_BASIS) return 'VERIFIED_ABSENT'
   if (row.status === 'FAILED') return 'REJECTED_BEFORE_POSTING'
   return 'RECORDED_PRE_CALL'
 }

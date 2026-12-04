@@ -1,3 +1,4 @@
+import { handPostedSalesInvoiceRefusalWhere, HAND_POST_RECORDED_REFUSAL } from '@/lib/domain/accounting/verify-absent'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -480,6 +481,15 @@ export async function findSalesOrderDeleteBlocker(
             + 'it to a PENDING draft, and a PENDING draft is deliberately not a blocker here.'),
     })
   }
+  // A SALES INVOICE AN OPERATOR HAND-POSTED (posting refusal handled_manually / suppressed / claimed): it may stand in the ledger under a number IMS never
+  // asked about, so no sync-row standing - a VERIFIED_ABSENT stamp included - can license the delete. (A model a test double lacks is skipped.)
+  const refusalModel = tx.accountingPostingRefusal as typeof tx.accountingPostingRefusal | undefined
+  const handPostedInvoice = refusalModel
+    ? await refusalModel.findFirst({ where: handPostedSalesInvoiceRefusalWhere(orderId) as Prisma.AccountingPostingRefusalWhereInput, select: { id: true } })
+    : null
+  if (handPostedInvoice) {
+    blockers.push({ code: 'accounting_sync_live', message: HAND_POST_RECORDED_REFUSAL })
+  }
   const orderKeyed: Prisma.AccountingSyncLogWhereInput[] = [
     { referenceType: SALES_ORDER_REFERENCE_TYPE, referenceId: orderId },
   ]
@@ -595,7 +605,8 @@ export async function findSalesOrderDeleteBlocker(
               + 'settled as NOT POSTED. That is an assertion, not proof: IMS did not verify the settlement against the accounting system, and a lost '
               + 'response or a late webhook leaves the same row behind, so whether the document reached the ledger is '
               + 'UNPROVEN. Check the accounting system for it. If it exists there, it needs an explicit reversal or credit note. '
-              + 'If it does not exist, this order still cannot be hard-deleted from here (nothing records that check yet): cancel '
+              + 'If it does not exist and this is a sales invoice, an Admin or Manager can use "Verify absent in the accounting system" on the order page: IMS asks the '
+              + 'accounting system read-only and, only if it answers that no such document exists, the order can then be hard-deleted. Otherwise cancel '
               + 'the order instead, which keeps the record.'
             : documentStanding === 'SHADOW_NOT_SENT_BY_IMS'
               // A shadow: IMS did not send it, but the owner of the operation may have. Unproven, and it blocks.
@@ -636,7 +647,8 @@ export async function findSalesOrderDeleteBlocker(
                     + 'retired or settled without a recorded pre-call proof, and a cancellation may have retired a request '
                     + 'that was already on the wire. Whether the document exists is UNPROVEN - check the accounting system '
                     + `for it. If it exists there, it needs an explicit reversal or credit note${named ? ` (${named})` : ''}. `
-                    + 'If it does not exist, cancel the order instead: this one cannot be hard-deleted from here.',
+                    + 'If it does not exist and this is a CANCELLED sales invoice, an Admin or Manager can use "Verify absent in the accounting system" on the order page '
+                    + '(IMS asks the accounting system read-only; only a definite "no such document" lets the order be hard-deleted). Otherwise cancel the order instead.',
     })
   }
 

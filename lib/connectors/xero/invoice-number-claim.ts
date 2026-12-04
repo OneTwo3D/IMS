@@ -140,6 +140,9 @@ type XeroInvoiceNumberLookupResponse = {
  */
 const LIST_SEPARATOR = ','
 
+/** Every status an invoice can hold, for a read that must not depend on the ledger's default filter (DELETED and VOIDED are the ones a default may omit). */
+export const ALL_INVOICE_STATUSES = 'DRAFT,SUBMITTED,AUTHORISED,PAID,VOIDED,DELETED'
+
 type LookupDeps = {
   get: <T>(path: string) => Promise<{ ok: boolean; status: number; data?: T; error?: string; tenantId?: string; connectionGeneration?: string | null }>
 }
@@ -165,6 +168,8 @@ function asString(value: unknown): string | undefined {
 export async function lookupXeroInvoiceNumberClaim(
   invoiceNumber: string,
   deps: LookupDeps = { get: (path) => xeroGet(path) },
+  /** `allStatuses`: name every status explicitly, DELETED and VOIDED included, so the answer does not depend on the ledger's default status filter. */
+  options: { allStatuses?: boolean } = {},
 ): Promise<InvoiceNumberLookup> {
   const wanted = invoiceNumber.trim()
   if (!wanted) return { ok: false, error: 'no invoice number to look up' }
@@ -186,7 +191,7 @@ export async function lookupXeroInvoiceNumberClaim(
   let res: { ok: boolean; status: number; data?: XeroInvoiceNumberLookupResponse; error?: string; tenantId?: string; connectionGeneration?: string | null }
   try {
     res = await deps.get<XeroInvoiceNumberLookupResponse>(
-      `Invoices?InvoiceNumbers=${encodeURIComponent(wanted)}&page=1&pageSize=${PAGE_SIZE}`,
+      `Invoices?InvoiceNumbers=${encodeURIComponent(wanted)}${options.allStatuses ? `&Statuses=${ALL_INVOICE_STATUSES}` : ''}&page=1&pageSize=${PAGE_SIZE}`,
     )
   } catch (error) {
     // A throw here is a lookup failure like any other. Letting it propagate would abort the entry

@@ -254,8 +254,8 @@ function SettleSyncRowDialog({
                   The row is CANCELLED with no external id and recorded as YOUR assertion: IMS does not take it
                   as proof that nothing posted (a lost response or a late webhook leaves the same row), and it
                   shows as &quot;asserted: not posted&quot; wherever the row appears. It does NOT free the order for
-                  deletion (cancel the order instead), and IMS will not queue the same posting again behind it -
-                  check the accounting system, and ONLY if the document is not there hand-post it and mark the posting handled (for an invoice or bill update, check for the CURRENT version, not an earlier one). If a document turns up
+                  deletion by itself (cancel the order instead, or for a sales invoice an Admin or Manager can use &quot;Verify absent&quot; on the order), and IMS will not queue the same posting again behind it -
+                  check the accounting system, and ONLY if the document is not there hand-post it and mark the posting handled (a hand-posted sales invoice must use IMS&apos;s invoice number and the order number as its Reference, so that &quot;Verify absent&quot; can see it; for an invoice or bill update, check for the CURRENT version, not an earlier one). If a document turns up
                   after all, the connector records its id on this row anyway and the order stays blocked —
                   evidence outranks an assertion.
                 </p>

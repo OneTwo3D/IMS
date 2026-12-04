@@ -2719,7 +2719,7 @@ stranded-rows banner. It records what *you* found in Xero:
 - **It DID post** — you supply the Xero document id. The row becomes **Synced** and records that id.
 - **It did NOT post** — the row becomes **Cancelled** and no id is written, and it is shown everywhere as
   **asserted: not posted**. **It does NOT make the order deletable again, and it does NOT free the posting to
-  be sent again.** (The order's Delete stays refused — cancel the order instead, which keeps the record.) Your statement is your word about
+  be sent again.** (The order's Delete stays refused — cancel the order instead, which keeps the record, or, for a sales invoice, an Admin or Manager can use **Verify absent in the accounting system** on the order page: IMS asks Xero read-only and, only if Xero says no such invoice exists, records the row as verified absent and the order can then be deleted.) Your statement is your word about
   a ledger IMS did not check — a lost response, a late webhook or a payment made by hand all leave the
   same row — so IMS treats the row as *possibly posted*: it will not queue a replacement, it will not
   clear a held "paid" flag, it will refuse deletion of the receipt it registered, and it keeps the row
@@ -2768,6 +2768,7 @@ page say which of these a row is:
 | **asserted: not posted** | An operator settled the row "did not post". A claim, not proof | that nothing reached Xero — a lost response or a late webhook leaves the same row |
 | **unproven** | A failed row, or one retired by something that could not tell whether a request had already been sent | that nothing was sent |
 | **never sent** | The row was retired before any request was made, and that was recorded at the time (orphan sweep, supersession) | — |
+| **verified absent** | IMS asked Xero, read-only, for the row's invoice number and Xero answered that no such document exists (an Admin or Manager ran *Verify absent*; logged with who, when and the answer). As of the check; a voided or deleted invoice that Xero still lists counts as found, never as absent | that it was never sent, or that nothing can land later |
 | **verified reversed** | IMS asked Xero and it reported the payment gone. It may have been posted earlier; the id on the row is kept for the audit trail | that it was never sent |
 | **rejected before posting** | The row's own stored request is missing something the connector requires, so it was refused before any request could be accepted | — |
 
@@ -2776,8 +2777,8 @@ Xero. The same rule shapes the rest of the product:
 
 - **Deleting an order** is refused while any of its accounting rows may have reached Xero — that now includes a
   cancelled row nobody proved was unsent, and a row settled "did not post". The message says the document is
-  *unproven*, to check Xero, and to **cancel the order instead**. The orphan sweep's own cancellations (stamped
-  before any request) and a payment IMS verified gone from Xero still let the order go.
+  *unproven*, to check Xero, and to **cancel the order instead** (or, for a cancelled sales invoice, to use *Verify absent* on the order page). The orphan sweep's own cancellations (stamped
+  before any request), a payment IMS verified gone from Xero and an invoice Xero itself confirmed does not exist still let the order go. *Verify absent* looks the invoice up by its number (`GET Invoices?InvoiceNumbers=`, ACCREC, one explicitly paged request, all six statuses named) and then by the order number as Reference (`where=Type=="ACCREC"&&Reference=="<order number>"`, same rules; any match under any number is found; a reference with a quote, backslash or control character is refused); a hand-posted invoice must use IMS's number and the order number as Reference; it refuses on any error or timeout, a page that cannot prove it is complete, a response that does not say which organisation answered, an organisation different from the one the row was raised against, a document found in any status (VOIDED and DELETED included) or a number containing a comma. Daily batch journals, invoice updates and failed or in-flight rows cannot be verified this way.
 - **Taking a refused posting for hand posting** is not blocked by a cancelled row (a cancelled row can never post
   again, and hand-posting is the remedy for it) but the inbox, and the log entry written when you take the posting,
   now list every earlier attempt retired without proof — "settled by an operator as NOT posted (an assertion, not
