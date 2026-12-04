@@ -3032,7 +3032,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                             <ProductLink productId={rl.productId} sku={rl.sku} name={rl.productName} />
                           </TableCell>
                           <TableCell className="py-1 pr-4 text-right tabular-nums">{rl.qtyReturned}</TableCell>
-                          <TableCell className="py-1 text-muted-foreground">{rl.warehouseId ?? '—'}</TableCell>
+                          <TableCell className="py-1 text-muted-foreground">{rl.warehouseName ?? rl.warehouseId ?? '—'}</TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
