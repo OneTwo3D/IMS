@@ -47,6 +47,7 @@ import {
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
 import { STORE_CREDIT_INVOICE_WITHHELD_ACTION, STORE_CREDIT_REVIEW_ACTION, storeCreditInvoiceQueuedNotice } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { countSalesInvoiceRowsThatMayHavePosted, decideStoredInvoiceNumberUpdate, resolveWcAccountingInvoiceNumber } from './invoice-number'
@@ -2136,8 +2137,17 @@ function buildWcInvoiceCore(p: {
   documentTotalsToTheOrder: boolean
   hasStoreCredit: boolean
   unreconciledReason: string | null
+  /** The coupon-discount switch is ON and its effective date reached, read by the CALLER (this function is pure). Absent = the netted shape. Never set for the fresh build a held invoice is compared with: the shape is not compared (see held-invoice-verification.ts). */
+  couponDiscountToAccount?: boolean
 }): Record<string, unknown> {
   const { wcOrder, mappedLines, ratesNow, invoiceTaxTypes, settings, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason } = p
+  // THE DISCOUNT SHAPE OF THIS INVOICE (lib/domain/accounting/coupon-discount-shape.ts): stamped only when the switch is effective, a discount account is mapped, every coupon on the order is a genuine
+  // one (no store credit, no unknown type, no warranty/giveaway code), no store credit paid part of it, and at least one line is actually discounted (a line discounted to nothing is a free item, not a discount).
+  const couponShape = p.couponDiscountToAccount === true
+    && !!settings.discountAccount
+    && !hasStoreCredit
+    && couponsAllowDiscountShape(classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines)
+    && mappedLines.some((l) => couponLineTakesDiscountShape({ quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount }))
   const { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount } = p.amounts
   const lineRateNow = (idx: number) => (p.lineRateIds[idx] ? ratesNow.get(p.lineRateIds[idx]!) : undefined)
   const shippingRateNow = p.shippingRateId ? ratesNow.get(p.shippingRateId) : undefined
@@ -2213,6 +2223,8 @@ function buildWcInvoiceCore(p: {
     ...(unreconciledReason
       ? { [UNRECONCILED_TAX_PAYLOAD_KEY]: buildUnreconciledTaxMarker(unreconciledReason) }
       : {}),
+    // The shape this invoice is built in, recorded on it: the connector, a held release and every refund read THIS, never the switch as it stands later.
+    ...(couponShape ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true } : {}),
   }
 }
 
@@ -4264,6 +4276,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       const invoiceCore = buildWcInvoiceCore({
             wcOrder, mappedLines, lineRateIds: lineData.map((l) => l.taxRateId), ratesNow, invoiceTaxTypes, shippingRateId: shippingTax.taxRateId, orderDefaultTaxRateId, settings,
             amounts: { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount }, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason,
+            couponDiscountToAccount: await readCouponDiscountShapeEffective(db),
       })
       // The key order the importer has always built (the core's payment legs and stamp sit AFTER the posting mode, method and date, around the receipt's own keys).
       const { _registerPayment, _paymentAmount, [UNRECONCILED_TAX_PAYLOAD_KEY]: unreconciledStamp, ...invoiceCoreBody } = invoiceCore
