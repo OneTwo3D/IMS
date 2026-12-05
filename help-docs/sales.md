@@ -298,6 +298,8 @@ release a refund of unshipped units uses (one shared routine, so the stock and t
 Inventory** reversal for the released units (the nightly run then finds nothing left to wait on and does
 not reverse them a second time); do not post it by hand.
 
+Kit and bill-of-materials lines are released as a whole (every component row). If the kit's component recipe was edited after the order was allocated, the release still goes ahead on a completed order: the "re-allocate this order" refusal that applies to open orders is not applied here, because a completed order cannot be re-allocated and nothing will be built from its rows again.
+
 It **refuses as a whole, changing nothing (neither drafts nor allocation)**, when the warehouse could
 still pick goods for the order. A warehouse order counts as finished when it was cancelled there, when a
 push provably created nothing, or when it is synced (or merged) and everything that was sent has been

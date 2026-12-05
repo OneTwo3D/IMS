@@ -2596,6 +2596,12 @@ export async function trimUnshippedAllocationsForRefundTx(
     reverseAccounting?: boolean
     /** Default true. The release action passes false: the warehouse order is proven finished, so what it frees was never part of what was sent. */
     markWmsDirty?: boolean
+    /**
+     * The completed-order release only: the order is COMPLETED, so nothing will ever be built from these rows again. When the product's component graph
+     * changed after they were written, the post-trim integrity check is skipped for the lines it would refuse ("re-allocate", which an operator cannot do on
+     * a completed order). Every other check (shipped rows kept, reservations, accounting records) is unchanged, and a current-graph order is still checked.
+     */
+    completedOrder?: boolean
     /** The completed-order release: plan each row to its own committed floor (see planUnshippedTrim `perRowFloor`). Refund and close callers leave it off. */
     perRowFloor?: boolean
   },
@@ -2642,8 +2648,12 @@ export async function trimUnshippedAllocationsForRefundTx(
     for (const scope of scopes) {
       await refileAccountedRecordsForScope(tx, params.orderId, scope, lockedScopeRecords.get(`${scope.lineId}|${scope.productId}`) ?? [])
     }
-    const integrityError = await validateAllocationIntegrity(tx, params.orderId, [...new Set(scopes.map((scope) => scope.lineId))])
-    if (integrityError) throw new Error(integrityError)
+    const integrityLineIds = [...new Set(scopes.map((scope) => scope.lineId))]
+    const staleOnCompleted = params.completedOrder === true && await hasStaleFulfillmentGraphAllocation(tx, params.orderId, integrityLineIds)
+    if (!staleOnCompleted) {
+      const integrityError = await validateAllocationIntegrity(tx, params.orderId, integrityLineIds)
+      if (integrityError) throw new Error(integrityError)
+    }
   }
   return {
     trimmed: steps.length,
@@ -3685,6 +3695,13 @@ export async function validateCommittedShipmentCoverage(
     rows.allocations,
     committedScopeRows(rows.activeShipmentLines),
   )
+}
+
+/** True when any of the lines' allocation rows was written against an older component graph than the one the line is judged by today. */
+export async function hasStaleFulfillmentGraphAllocation(client: AllocationServiceClient, orderId: string, lineIds?: string[]): Promise<boolean> {
+  const rows = await loadAllocationIntegrityRows(client, orderId, lineIds)
+  if (!rows) return false
+  return findStaleFulfillmentGraphAllocation(rows.versionedLines, rows.allocations) !== null
 }
 
 /**
