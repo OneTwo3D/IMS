@@ -145,8 +145,8 @@ async function hasNewerStockGeneration(job: { idempotencyKey?: string | null }):
  */
 async function stockLeaseNow(override?: Date): Promise<Date> {
   if (override) return override
-  const [row] = await db.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS now`
-  return row.now
+  const rows = await db.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS now`
+  return rows?.[0]?.now ?? new Date()
 }
 
 /** A PROCESSING row is past its lease when its lock is older than the lease; with NO lock stamp the last touch (updatedAt) stands in, so a null lockedAt cannot hold a row for ever. */
