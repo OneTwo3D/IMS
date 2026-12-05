@@ -903,6 +903,10 @@ export async function updateManufacturingOrderStatus(
           })
         } else {
           // DISASSEMBLY: deduct output product (and release reservation), add components
+          // Shared stock lock order: take the output row and every component row in ("productId","warehouseId") order up front, so this cannot
+          // cycle against an assembly (which locks its components in that order) when the output is itself a component. A component row that
+          // does not exist yet is created by the later upsert, as before.
+          await lockStockLevels(tx, [order.outputProductId, ...components.map((comp) => comp.componentId)], [order.warehouseId])
           await assertStockAvailable(tx, order.outputProductId, order.warehouseId, qtyPlanned, {
             includeReserved: wasInProgress,
             requireReserved: wasInProgress,
