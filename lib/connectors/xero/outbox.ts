@@ -10,6 +10,7 @@ import {
   parseIntegrationOutboxPayload,
   type XeroAccountingOutboxPayload,
 } from '@/lib/domain/integrations/outbox-registry'
+import { accountingCutoffInForce, xeroBeforeCutoffRefusal } from '@/lib/domain/accounting/xero-producer-seam'
 
 export const XERO_OUTBOX_CONNECTOR = 'xero'
 export const XERO_ACCOUNTING_POST_OPERATION = INTEGRATION_OUTBOX_OPERATIONS.xero.postAccountingEvent
@@ -35,15 +36,35 @@ export function parseXeroAccountingOutboxPayload(row: { id: string; payloadJson:
   })
 }
 
+/** The client the scheduler needs: the outbox, and the sync log so the writer-side cut-off can be asked about the row itself. */
+export type XeroOutboxScheduleClient = IntegrationOutboxClient & {
+  accountingSyncLog: { findUnique(args: { where: { id: string }; select: { createdAt: true; type: true } }): Promise<{ createdAt: Date; type: string } | null> }
+}
+
+/**
+ * Queues (or re-arms) the delivery job of one Xero sync row. THE WRITER-SIDE CUT-OFF applies here exactly as it does at the claim: a row queued
+ * before the live-from instant (a retired writer's row excepted, see xeroBeforeCutoffRefusal) is never given a job and a settled job of it is never
+ * re-armed. Nothing is written then and the existing job, if any, is returned as it is; null when there is none. The row's age is read here, in the
+ * caller's own transaction, so the answer cannot be older than the write it guards.
+ */
 export async function scheduleXeroAccountingOutbox(
-  client: IntegrationOutboxClient,
+  client: XeroOutboxScheduleClient,
   options: {
     accountingSyncLogId: string
     nextAttemptAt?: Date | null
     attempts?: number
     resetAttempts?: boolean
+    /** Test seam: the environment and clock the cut-off floor is read from. */
+    cutoffContext?: { env?: Record<string, string | undefined>; now?: Date }
   },
-): Promise<IntegrationOutboxRow> {
+): Promise<IntegrationOutboxRow | null> {
+  if (accountingCutoffInForce(options.cutoffContext)) {
+    const born = await client.accountingSyncLog.findUnique({ where: { id: options.accountingSyncLogId }, select: { createdAt: true, type: true } })
+    // A row that cannot be read is not judged here: nothing is created for a row that does not exist either way, and the claim path refuses it.
+    if (born && xeroBeforeCutoffRefusal({ createdAt: born.createdAt, type: born.type }, options.cutoffContext) !== null) {
+      return await client.integrationOutbox.findUnique({ where: { idempotencyKey: buildXeroAccountingOutboxIdempotencyKey(options.accountingSyncLogId) } })
+    }
+  }
   const payload = parseXeroAccountingOutboxPayload({
     id: buildXeroAccountingOutboxIdempotencyKey(options.accountingSyncLogId),
     payloadJson: buildXeroAccountingOutboxPayload(options.accountingSyncLogId),
