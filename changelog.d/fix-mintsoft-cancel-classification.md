@@ -1,0 +1,4 @@
+### Mintsoft cancel classification (WMS order push)
+
+- Mintsoft cancel of a withdrawn order: only a business refusal is definite (a direct 409/422, or a 200 with `Success:false` and a message): it is `NOT_CANCELLABLE` and settled at once with an operator notice. Every other 4xx (400, 403, 405, 413...) stays transient, with text saying the cancel request was rejected and to check the configuration and API key. 5xx, timeouts, transport errors, held writes and 401/408/429 stay transient. "Already cancelled" wording is trusted only after a fresh status read.
+- A not-found answer to the verified-then-withdrawn cancel or hold is no longer recorded as a cancellation or hold. It goes through the merge check; the link is kept live and an operator is told (an inconclusive check is reported at once, not left silent). A direct 404 on `/Cancel` is NOT_FOUND only if a re-read agrees.

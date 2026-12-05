@@ -2111,7 +2111,7 @@ export async function runWmsOrderPushSweepCore(
    * re-points the link at it (MERGED, compare-and-set on the link as read) and raises the MERGED notice; anything else is the plain
    * not-found notice. Returns whether the link was handled as a merge.
    */
-  const handleNotFound = async (link: WmsPushLinkRef, intent: 'HOLD' | 'CANCEL', notFoundReason: string, notFoundSummary: string, ts: Date) => {
+  const handleNotFound = async (link: WmsPushLinkRef, intent: 'HOLD' | 'CANCEL', notFoundReason: string, notFoundSummary: string, ts: Date, options: { inconclusiveIsFinal?: boolean } = {}) => {
     let survivor: { externalOrderId: string; externalOrderNumber: string } | null = null
     if (connector.findMergedSurvivor && link.externalOrderNumber && link.externalOrderId) {
       let lookup: Awaited<ReturnType<NonNullable<PushConnector['findMergedSurvivor']>>>
@@ -2141,6 +2141,15 @@ export async function runWmsOrderPushSweepCore(
         // it. Retried a bounded number of sweeps (counted on the link), then a person is told the check could not settle it.
         const tries = (link.attempts ?? 0) + 1
         console.warn(`[wms-order-push] merge lookup inconclusive for link ${link.id} (try ${tries}): ${lookup.reason}`)
+        if (options.inconclusiveIsFinal) {
+          // The verify pass promotes the link to SYNCED first, and nothing guarantees a later pass picks it up again (the hold and cancel
+          // passes have their own predicates), so an inconclusive lookup here is never left silent: the operator is told at once.
+          await raiseWmsRefusalNotice(link, intent,
+            `${intent === 'HOLD' ? 'Held' : 'Cancelled'} in IMS, but WMS order ${link.externalOrderId} was not found and the check for a merge was inconclusive (${lookup.reason}). `
+            + 'IMS has NOT recorded it as ' + (intent === 'HOLD' ? 'held' : 'cancelled in the WMS') + ' — find the order in the WMS and decide.',
+            { wmsStatus: 'NOT_FOUND', summary: 'IMS ' + (intent === 'HOLD' ? 'hold' : 'cancel') + ' could not be confirmed: the WMS order was not found and the merge check was inconclusive — left for an operator', query: investigateText(link, intent), investigate: true }, ts)
+          return
+        }
         if (tries < MERGE_CHECK_RETRY_BUDGET) {
           await port.updateLink(link.id, {
             attempts: tries,
@@ -3290,7 +3299,9 @@ export async function runWmsOrderPushSweepCore(
             })
             if (!pullBack.proceed) shadowedCount += 1
             const cancel = pullBack.proceed ? await connector.cancelOrder?.(push.externalOrderId, { orderNumber: push.externalOrderNumber ?? input.orderNumber }, pullBack.clearance) : undefined
-            const pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'NOT_FOUND' || cancel.status === 'ALREADY_CANCELLED'))
+            const // NOT_FOUND is NOT a cancellation here: ownership was proved moments ago, so a miss now is most likely the order merged away (the
+            // absorbed order 404s) and the survivor still holds its goods. It is routed through handleNotFound below, like the cancel pass.
+            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'ALREADY_CANCELLED'))
             if (pulled) {
               // CANCELLED for an approved withdrawal — there is nothing to
               // release later. HELD only for a submitted one, which an
@@ -3638,7 +3649,9 @@ export async function runWmsOrderPushSweepCore(
             }
             const cancel = await connector.cancelOrder?.(link.externalOrderId, { orderNumber: link.externalOrderNumber ?? link.orderNumber ?? null }, verifiedPullBack.clearance)
             cancelAnswer = cancel ?? null
-            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'NOT_FOUND' || cancel.status === 'ALREADY_CANCELLED'))
+            // NOT_FOUND is NOT a cancellation here: ownership was proved moments ago, so a miss now is most likely the order merged away (the
+            // absorbed order 404s) and the survivor still holds its goods. It is routed through handleNotFound below, like the cancel pass.
+            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'ALREADY_CANCELLED'))
             cancelConfirmed = cancel?.cancelled === true
           } catch (e) {
             cancelThrew = true
@@ -3664,12 +3677,20 @@ export async function runWmsOrderPushSweepCore(
               // cancel passes. The link is promoted to SYNCED (so those passes still see it) and the refusal is raised as the same operator notice
               // the cancel and hold passes raise, saying why.
               const refusalTs = now()
-              await port.updateLink(link.id, { state: 'SYNCED', lastError: null, ...courierDueOnPromotion(link) })
+              // attempts restarts: the verify attempts already spent are not hold/cancel or merge-check attempts.
+              await port.updateLink(link.id, { state: 'SYNCED', lastError: null, attempts: 0, ...courierDueOnPromotion(link) })
               const refusedStatus = cancelAnswer?.status ?? 'UNSUPPORTED'
               if (refusedStatus === 'IDENTITY_MISMATCH' || refusedStatus === 'IDENTITY_UNVERIFIABLE') {
                 await raiseIdentityNotice(link, intent, refusedStatus, cancelAnswer?.mergedSurvivorNumber, refusalTs)
               } else if (refusedStatus === 'MERGED_SURVIVOR') {
                 await handleMergedSurvivorFound(link, intent, cancelAnswer?.mergedSurvivorNumber, refusalTs)
+              } else if (refusedStatus === 'NOT_FOUND') {
+                // Never recorded as cancelled/held: a merge is looked for (and re-pointed), otherwise an operator is told. The link was
+                // promoted just above, so the compare-and-set reads it as SYNCED.
+                await handleNotFound({ ...link, state: 'SYNCED', attempts: 0 }, intent,
+                  `${approved ? 'Cancelled' : 'Held'} in IMS (the customer withdrew it), but WMS order ${verifyExternalId} was not found (it may have been merged into another order or removed)${evidence}. `
+                  + `IMS has NOT recorded it as ${approved ? 'cancelled' : 'held'} in the WMS — find the order in the WMS and make sure it does not ship.`,
+                  `IMS ${approved ? 'cancel' : 'hold'} of a withdrawn order could not be confirmed: the WMS order was not found — left for an operator`, refusalTs, { inconclusiveIsFinal: true })
               } else {
                 await raiseWmsRefusalNotice(link, intent,
                   `${approved ? 'Cancelled' : 'Held'} in IMS (the customer withdrew it), but the WMS refused to ${approved ? 'cancel' : 'hold'} order ${verifyExternalId} (${refusedStatus}): it is probably already picked or despatched${evidence}. `

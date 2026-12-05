@@ -1200,14 +1200,43 @@ export async function cancelMintsoftOrder(
   }
 
   const result = await mintsoftRequest<unknown>(`/api/Order/${encodeURIComponent(externalOrderId)}/Cancel`)
-  if (result.error) throw new Error(result.error)
+  // CLASSIFICATION OF AN ANSWER. The status read above, in this same call, found the order ours and NEW, so a 4xx a moment later is far more
+  // likely a configuration or request fault (a key without cancel permission, a WAF rule, an IMS-side malformed request) than a warehouse
+  // refusal, and the client never reads the body of an error response. Only an answer that says the warehouse refused is definite:
+  // 409 / 422, or a 200 with Success:false and a message, each direct (zero redirect hops, no held write). Every other 4xx throws, so it is
+  // retried and counted by the breaker like any unknown outcome, with text that names the real cause. 5xx, timeouts, transport errors,
+  // held writes, 401/408/429 and any answer after a followed redirect throw too.
+  if (result.error) {
+    const direct = result.held !== true && result.redirectsFollowed === 0
+    if (direct && (result.status === 409 || result.status === 422)) return { cancelled: false, status: 'NOT_CANCELLABLE' }
+    if (direct && result.status === 404) {
+      // The order was read as found moments ago: a 404 from the cancel route is more likely routing than a merge. It settles as NOT_FOUND
+      // only if a fresh read agrees; otherwise it is an unknown outcome and is retried.
+      const reread = await fetchMintsoftOrderStatusId(externalOrderId, clientId, options.expectedOrderNumber)
+      if (!reread.found) return { cancelled: false, status: 'NOT_FOUND' }
+      throw new Error(`Mintsoft answered the cancel request with HTTP 404 although the order is there — Mintsoft rejected the cancel request; check the Mintsoft configuration and API key. The order is NOT cancelled.`)
+    }
+    if (direct && result.status >= 400 && result.status < 500 && result.status !== 401 && result.status !== 408 && result.status !== 429) {
+      throw new Error(`Mintsoft rejected the cancel request (HTTP ${result.status}) — check the Mintsoft configuration, API key and permissions. The order was NEW when last read and is NOT cancelled.`)
+    }
+    throw new Error(result.error)
+  }
   const data = extractMintsoftObjectPayload(result.data) as RawOrder | null
   if (data?.Success === true) {
     // A race: it was cancelled between the status read and this call. Not a cancellation IMS made.
     if (/already cancelled/i.test(toStr(data.Message) ?? '')) return { cancelled: false, status: 'ALREADY_CANCELLED' }
     return { cancelled: true, status: 'CANCELLED' }
   }
-  throw new Error(toStr(data?.Message) ?? 'Mintsoft order cancel failed')
+  const refusal = toStr(data?.Message)
+  if (data?.Success === false && refusal && result.redirectsFollowed === 0) {
+    // The wording is a substring match and proves nothing alone: ALREADY_CANCELLED is returned only when a fresh status read says CANCELLED.
+    if (/already cancelled/i.test(refusal)) {
+      const reread = await fetchMintsoftOrderStatusId(externalOrderId, clientId, options.expectedOrderNumber)
+      if (reread.found && reread.statusId === MINTSOFT_STATUS_CANCELLED) return { cancelled: false, status: 'ALREADY_CANCELLED' }
+    }
+    return { cancelled: false, status: 'NOT_CANCELLABLE' }
+  }
+  throw new Error(refusal ?? 'Mintsoft order cancel failed')
 }
 
 /**
