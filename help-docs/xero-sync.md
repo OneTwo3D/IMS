@@ -3338,3 +3338,5 @@ Each staged row also records the exact journal reference it went into, alongside
 This matters because the batch date is fixed when the run starts, while the marker dates are written as each row is processed. A long or late-evening run that crosses UTC midnight therefore stamps rows with the *next* day while the journal is keyed on the previous one. Reading the batch back from the marker date alone finds nothing in that case — which previously let an order be deleted while its value sat in a posted journal.
 
 Rows staged before this was introduced have no reference recorded, and are still matched on their marker date. Nothing needs to be backfilled; both paths are supported indefinitely.
+
+**Writer-side cut-off and re-queueing.** While a live-from instant is in force for Xero, a sync row queued before it is never given a delivery job, and a job of such a row that already finished (succeeded or failed for good) is never made pending again, whichever path asks to re-queue it: the same refusal the claim applies. Nothing is sent to Xero for it. A retired writer's row is the one exception, so that it still reaches the processor that retires it.
