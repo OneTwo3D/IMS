@@ -31,8 +31,8 @@ const hooks: { onOrdersFetch: null | (() => Promise<void>) } = { onOrdersFetch: 
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
     wcFetch: async (path: string, params: Record<string, string> = {}) => {
-      // The order sweep sends GMT without a zone suffix (dates_are_gmt=true): read it back as the ISO instant it denotes.
-      asked.push({ path, modifiedAfter: path === '/orders' && params.modified_after ? new Date(`${params.modified_after}Z`).toISOString() : params.modified_after })
+      // The order and product sweeps send GMT without a zone suffix (dates_are_gmt=true): read it back as the ISO instant it denotes.
+      asked.push({ path, modifiedAfter: (path === '/orders' || path === '/products') && params.modified_after ? new Date(`${params.modified_after}Z`).toISOString() : params.modified_after })
       if (path === '/orders') await hooks.onOrdersFetch?.()
       return { data: [], totalPages: 1, totalItems: 0 }
     },

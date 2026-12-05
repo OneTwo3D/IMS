@@ -2798,7 +2798,7 @@ export async function syncAllWcProducts(
   // THE CEILING, NOT THE HEADER. `totalPages` is progress text from here on: a store that sends an
   // empty or absent `x-wp-totalpages` used to end this walk after page one with NO error, and the
   // cursor below advanced past every product it never asked for (o3d-xnwu). The walk ends on an EMPTY PAGE.
-  let pageVersion: Awaited<ReturnType<typeof snapshotProductSyncContext>>['syncVersion'] | undefined
+  let latestPageVersion: Awaited<ReturnType<typeof snapshotProductSyncContext>>['syncVersion'] | undefined
   const startPositionMs = modifiedAfter ? Date.parse(modifiedAfter) : NaN
   const walked = await walkWcModifiedKeyset<WcFullProduct>({
     baseParams: { status: 'any' },
@@ -2812,9 +2812,9 @@ export async function syncAllWcProducts(
       // Snapshot BEFORE the page fetch, so the version travels with the payload it describes
       // (o3d-mlc7). Fetching first and snapshotting per-product cannot see a rebind that
       // landed between the two.
-      const snap = await snapshotProductSyncContext()
-      pageVersion = snap.syncVersion
-      const { data, totalPages: tp, totalItems, error } = await wcFetch('/products', params, snap.creds)
+      const { creds: pageCreds, syncVersion: pageVersion } = await snapshotProductSyncContext()
+      latestPageVersion = pageVersion
+      const { data, totalPages: tp, totalItems, error } = await wcFetch('/products', params, pageCreds)
       if (error) return { rows: null, error }
       totalPages = tp
       if (totalItems > 0) totalProducts = totalItems
@@ -2841,6 +2841,8 @@ export async function syncAllWcProducts(
         )
         return
       }
+      // Rows are handled right after the page they came with, so this is the version that page was fetched at (o3d-mlc7).
+      const pageVersion = latestPageVersion
       const r = await syncWcProductToIms(product, pageVersion)
       processedProducts++
       if (r.success) {
