@@ -2,4 +2,6 @@
 - `wms_order_push_links` gains `dispatched_call_floor` (additive, default 0). It is a floor on create calls that may have been dispatched and whose outcome IMS never learned; the hard-delete guard, the replay/re-queue rules, the no-refund close and the erasure summary read it instead of `attempts`. `attempts` is now only the retry ladder.
 - Parking an expired create claim as ambiguous, and converting it to a validation hold, no longer spend a retry: an order that in fact made no call used to dead-letter one attempt early (after four real attempts instead of five).
 - Migration `20261205120000_wms_push_link_dispatched_call_floor` backfills the floor from `attempts` where `attempts > 0`, so every link the old rule treated as "a call may have been sent" still refuses a hard delete. The delete refusal now reads "N create call(s) to the warehouse may already have been dispatched".
-- Docs: docs/sync-exceptions.md and help-docs/sales.md updated.
+- **Roll-forward-only migration.** Rolling back to a build without the column needs `scripts/rollback-wms-dispatched-call-floor.sql` first (it folds the floor back into `attempts`); see the rollback section of docs/installation.md.
+- A re-queued parked link (attempts 0, floor raised) is no longer shown as a pre-cutover queue entry and is no longer adopted by the legacy-bridge import as an untouched placeholder.
+- Docs: docs/sync-exceptions.md, help-docs/sales.md and docs/installation.md updated.
