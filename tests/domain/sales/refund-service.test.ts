@@ -802,6 +802,19 @@ function createClient(state: State): RefundServiceClient {
         settlementBasis: log.settlementBasis ?? null,
         abandonedBeforeRemoteCall: log.abandonedBeforeRemoteCall ?? null,
       })),
+      // The coupon-discount shape guard: is there a SALES_INVOICE row of the order whose payload carries the stamp (payload path equals true).
+      findFirst: async ({ where }: { where: { type?: string; referenceId?: string; payload?: { path: string[]; equals: unknown } } }) => {
+        const hit = (state.accountingSyncLogs ?? []).find((log) => {
+          if (where.type != null && log.type !== where.type) return false
+          if (where.referenceId != null && log.referenceId !== where.referenceId) return false
+          if (where.payload) {
+            const value = (log.payload as Record<string, unknown> | null)?.[where.payload.path[0]!]
+            if (value !== where.payload.equals) return false
+          }
+          return true
+        })
+        return hit ? { id: hit.id ?? 'row' } : null
+      },
       // o3d-o97 r3: the A2 journal probed BY ITS OWN DB-MINTED ID. A missing row is not "no
       // journal" — retention deletes terminal rows — which is why the caller refuses on it.
       //
@@ -2264,6 +2277,29 @@ test('an ITEMISED SALE refund whose credit note would restate VAT is refused (o3
   assert.doesNotMatch(error, /stated no VAT/)
   assert.equal(state.refunds.length, 0, 'nothing was created')
   assert.equal(state.refundLines.length, 0)
+})
+
+test('COUPON DISCOUNT SHAPE: a refund of an order whose stamped invoice row exists is refused and parked, even when no posted record can be read (fails closed); an order without one proceeds past the guard', async () => {
+  const stamped = fallsBackToOrderDefaultState(0)
+  // Not yet posted and no accountingInvoiceId: the posted record reads as null, the stamped create row still decides.
+  stamped.accountingSyncLogs = [{ id: 'inv-row', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', status: 'PENDING', payload: { lines: [], _couponDiscountToAccount: true } }]
+  const input = {
+    orderId: 'order-1',
+    lines: [{ ...ITEMISED_SALE_REFUND, chargedTaxForeign: 0 }],
+    reason: 'Customer return',
+    externalRefundId: 8811,
+    creditNotePrefix: 'CN-',
+    activeAccountingConnector: 'xero' as const,
+    creditNotePostingEnabled: true,
+  }
+  const refused = await createSalesOrderRefund(createClient(stamped), input)
+  assert.equal(refused.success, false)
+  assert.equal(refused.success === false && refused.quarantine, true)
+  assert.match(refused.success === false ? refused.error : '', /Credit notes for coupon-discount invoices are not supported yet/)
+  assert.equal(stamped.refunds.length, 0, 'nothing was created')
+  const netted = fallsBackToOrderDefaultState(0)
+  const passed = await createSalesOrderRefund(createClient(netted), { ...input, externalRefundId: 8812 })
+  assert.doesNotMatch(passed.success === false ? passed.error : '', /coupon-discount invoices/)
 })
 
 test('a line whose OWN rate is 20% that the source states 0 VAT on is refused naming the missing stated VAT, not a tax-code mapping', async () => {
