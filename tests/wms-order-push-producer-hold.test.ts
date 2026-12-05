@@ -155,7 +155,7 @@ function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'for
     cancelOrder: async (id: string, clearance: unknown): Promise<WmsOrderCancelResult> => {
       calls.push(`cancelOrder:${id}`); clearances.push(clearance)
       if (options.cancelThrows) throw new Error('Mintsoft down')
-      return options.cancelStatus === 'NOT_CANCELLABLE' ? { cancelled: false, status: 'NOT_CANCELLABLE' } : { cancelled: true, status: 'CANCELLED' }
+      return options.cancelStatus ? { cancelled: false, status: options.cancelStatus, ...(options.cancelStatus === 'MERGED_SURVIVOR' || options.cancelStatus.startsWith('IDENTITY_') ? { mergedSurvivorNumber: 'WN-9' } : {}) } : { cancelled: true, status: 'CANCELLED' }
     },
     verifyPushedOrder: async (id: string) => { calls.push(`verifyPushedOrder:${id}`); return options.verdict ?? 'ours' },
     probeOrderPresence: async (reference: string) => { calls.push(`probeOrderPresence:${reference}`); return 'MISSING' as const },
@@ -334,9 +334,9 @@ test('ON: a PENDING_VERIFY link is still PROVED (a read) but is never converted:
 })
 
 type Captured = { id: string; data: Record<string, unknown> }
-async function withdrawnSweep(links: WmsPushVerifyLink[], connectorOptions: Parameters<typeof makeConnector>[0], extra: { breaker?: unknown } = {}) {
+async function withdrawnSweep(links: WmsPushVerifyLink[], connectorOptions: Parameters<typeof makeConnector>[0], extra: { breaker?: unknown; approved?: boolean } = {}) {
   const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
-  const harness = makePort({ verifiable: links, withdrawn: true, approved: true })
+  const harness = makePort({ verifiable: links, withdrawn: true, approved: extra.approved ?? true })
   const double = makeConnector(connectorOptions)
   const links_: Captured[] = []
   const states: Captured[] = []
@@ -349,6 +349,58 @@ async function withdrawnSweep(links: WmsPushVerifyLink[], connectorOptions: Para
   return { ...harness, ...double, result, linkWrites: links_, quarantines: states }
 }
 const CANCEL_MARK = 'Withdrawn order not cancelled:'
+
+test('M1 interleave: ownership-read failures between cancel failures keep the marker and the SAME budget, and end with the manual-cancel text, never "could not be verified"', async () => {
+  await withEnv(OFF, async () => {
+    // C (cancel fails) -> R (read fails) -> C -> R -> C, across five sweeps, each starting from what the previous one wrote.
+    let link = verifyLink({ verifyAttempts: 0, lastError: null })
+    const script: Array<'C' | 'R'> = ['C', 'R', 'C', 'R', 'C']
+    let last: Captured | undefined
+    for (const [i, step] of script.entries()) {
+      const run = await withdrawnSweep([link], step === 'C' ? { verdict: 'ours', cancelThrows: true } : { verdict: 'unknown' })
+      last = run.linkWrites.at(-1)
+      assert.ok(last, `sweep ${i + 1} wrote the link`)
+      const text = String(last!.data.lastError)
+      assert.ok(text.startsWith(CANCEL_MARK) || i === 0 ? true : false, `sweep ${i + 1}: ${text}`)
+      if (i < 4) {
+        assert.equal(last!.data.state, undefined, `sweep ${i + 1} is still a retry`)
+        assert.equal(last!.data.attempts, i + 1, `one budget: attempt ${i + 1}`)
+        assert.ok(text.startsWith(CANCEL_MARK), `sweep ${i + 1} keeps the marker: ${text}`)
+        link = verifyLink({ verifyAttempts: Number(last!.data.attempts), lastError: text })
+      }
+    }
+    assert.equal(last!.data.state, 'DEAD_LETTER')
+    assert.match(String(last!.data.lastError), /may still be live in the warehouse/)
+    assert.doesNotMatch(String(last!.data.lastError), /could not be verified/)
+  })
+  // A read failure as the FINAL step on a proven-ours withdrawn link also gets the manual-cancel text.
+  await withEnv(OFF, async () => {
+    const run = await withdrawnSweep([verifyLink({ verifyAttempts: 4, lastError: `${CANCEL_MARK} x — IMS will retry` })], { verdict: 'unknown' })
+    const w = run.linkWrites.at(-1)!
+    assert.equal(w.data.state, 'DEAD_LETTER')
+    assert.match(String(w.data.lastError), /may still be live in the warehouse/)
+    assert.doesNotMatch(String(w.data.lastError), /could not be verified/)
+  })
+})
+
+test('M1 refusal branches: IDENTITY_MISMATCH and MERGED_SURVIVOR settle at once (no retry, no dead-letter) and the HOLD intent raises a hold notice', async () => {
+  await withEnv(OFF, async () => {
+    for (const status of ['IDENTITY_MISMATCH', 'IDENTITY_UNVERIFIABLE', 'MERGED_SURVIVOR']) {
+      const run = await withdrawnSweep([verifyLink({ verifyAttempts: 4 })], { verdict: 'ours', cancelStatus: status })
+      assert.equal(run.linkWrites[0]!.data.state, 'SYNCED', status)
+      assert.equal(run.quarantines.length, 0, status)
+      assert.equal(run.result.deadLettered, 0, status)
+      assert.equal(run.calls.filter((c) => c.startsWith('cancelOrder')).length, 1, `${status}: one cancel, no retry loop`)
+      assert.ok(run.linkWrites.length >= 2, `${status}: a notice/re-point was written after the promotion`)
+    }
+    const hold = await withdrawnSweep([verifyLink({ verifyAttempts: 4 })], { verdict: 'ours', cancelStatus: 'NOT_CANCELLABLE' }, { approved: false })
+    assert.equal(hold.linkWrites[0]!.data.state, 'SYNCED')
+    const notice = hold.linkWrites.find((w) => 'holdNoticeAt' in w.data)
+    assert.ok(notice, 'a HOLD notice (not a cancel notice) is written')
+    assert.equal(hold.linkWrites.some((w) => 'cancelNoticeAt' in w.data), false)
+    assert.match(String(notice!.data.lastError), /refused to hold/)
+  })
+})
 
 test('M1 transient: a THROWN cancel stays PENDING_VERIFY with the cancel marker (never SYNCED), counted as failed only', async () => {
   await withEnv(OFF, async () => {
@@ -420,7 +472,23 @@ test('M2: write-side cancel failures feed the systemic-failure breaker, so a wri
     assert.equal(run.result.deadLettered, 0)
     assert.ok((run.result.systemicSuppressed ?? 0) >= 5, JSON.stringify(run.result))
     assert.ok(raised.length >= 1, 'one incident raised')
-    // Control: a single failing link among healthy ones is parked as before.
+  })
+  // CONTROL: ONE failing link among healthy ones is not a systemic fault, so it IS parked as before.
+  await withEnv(OFF, async () => {
+    const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
+    const mark = `${CANCEL_MARK} earlier failure`
+    const links = [1, 2, 3, 4].map((i) => verifyLink({ id: `link-${i}`, orderId: `so-${i}`, externalOrderId: `wms-${i}`, verifyAttempts: i === 1 ? 4 : 0, lastError: i === 1 ? mark : null }))
+    const harness = makePort({ verifiable: links, withdrawn: true, approved: true })
+    const parked: string[] = []
+    const wrappedIf = harness.port.updateLinkIfState
+    harness.port.updateLinkIfState = async (id, from, data) => { parked.push(`${id}:${String((data as Record<string, unknown>).state)}`); return wrappedIf(id, from, data) }
+    ;(harness.port as unknown as { systemicBreaker: unknown }).systemicBreaker = store
+    const double = makeConnector({ verdict: 'ours' })
+    const original = double.connector.cancelOrder
+    double.connector.cancelOrder = async (id, clearance) => { if (id === 'wms-1') throw new Error('boom'); return original(id, clearance) }
+    const result = await runWmsOrderPushSweepCore(double.connector, 'mintsoft', harness.port, { now: NOW })
+    assert.deepEqual(parked, ['link-1:DEAD_LETTER'], 'the lone failing link is parked')
+    assert.equal(result.deadLettered, 1)
   })
 })
 

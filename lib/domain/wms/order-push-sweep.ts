@@ -1,4 +1,4 @@
-import { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX } from './withdrawn-cancel-text'
+import { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX, isWithdrawnCancelUnconfirmed } from './withdrawn-cancel-text'
 import { mergeHoldMaintenanceNote, runMergeHoldMaintenanceSafe, type MergeHoldMaintenanceNote } from '@/lib/domain/wms/merge-hold-port'
 import { mergeCandidateNote, runMergeCandidateDetectionSafe, type MergeCandidateNote } from '@/lib/domain/wms/merge-candidates'
 import { randomUUID } from 'node:crypto'
@@ -3449,7 +3449,14 @@ export async function runWmsOrderPushSweepCore(
       let verdict: 'ours' | 'foreign' | 'unknown' = 'unknown'
       // The unresolved-attempt disposition, shared by an unanswered ownership read and a verified-then-withdrawn cancel that failed: the link stays
       // PENDING_VERIFY (retried by the next sweep, never SYNCED), the attempt is counted, and past the bound an operator is told (DEAD_LETTER).
-      const recordUnresolvedVerify = async (verifyError: string | null, cancelIntent?: 'order_cancel' | 'order_hold'): Promise<void> => {
+      const recordUnresolvedVerify = async (verifyError: string | null, cancelIntentArg?: 'order_cancel' | 'order_hold'): Promise<void> => {
+        // A link already known to be a proven-ours WITHDRAWN link (its last error carries the cancel marker) stays one: an ownership read that
+        // fails in between is one more unresolved attempt on the SAME budget, keeps the marker and the manual-cancel wording, and can never end
+        // as "could not be verified". The marker is what every writer on this path preserves.
+        const carriedIntent: 'order_cancel' | 'order_hold' | undefined = isWithdrawnCancelUnconfirmed(link.lastError)
+          ? (/warehouse hold/.test(link.lastError ?? '') ? 'order_hold' : 'order_cancel')
+          : undefined
+        const cancelIntent = cancelIntentArg ?? carriedIntent
         // 'unknown' → still PENDING_VERIFY on purpose: guessing either way
         // duplicates a real order or orphans one. But it is COUNTED, and the
         // attempt is stamped — otherwise the batch is re-selected from the same
@@ -3457,12 +3464,12 @@ export async function runWmsOrderPushSweepCore(
         //
         // A withdrawn-order CANCEL failure has its own budget: once ownership is proved, the attempts spent on earlier ownership reads are not
         // cancel failures, so the count restarts at the first one and continues only while the last error is still a cancel failure.
-        const priorAttempts = cancelIntent && !(link.lastError ?? '').startsWith(WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX) ? 0 : link.verifyAttempts
+        const priorAttempts = cancelIntent && !carriedIntent ? 0 : link.verifyAttempts
         const attempts = priorAttempts + 1
         const exhausted = attempts >= MAX_ATTEMPTS
         const verb = cancelIntent === 'order_hold' ? 'held' : 'cancelled'
         const exhaustedMessage = cancelIntent
-          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order and WMS order ${verifyExternalId} is verified as ours, but it could not be confirmed ${verb} after ${attempts} attempts`
+          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order and WMS order ${verifyExternalId} is verified as ours, but it could not be confirmed ${verb} (via the warehouse ${cancelIntent === 'order_hold' ? 'hold' : 'cancel'}) after ${attempts} attempts`
             + `${verifyError ? ` (${verifyError})` : ''} — it may still be live in the warehouse: cancel it there by hand. NOT re-pushed`
           : `WMS order ${verifyExternalId} could not be verified after ${attempts} attempts`
             + `${verifyError ? ` (${verifyError})` : ''} — quarantined for manual check, NOT re-pushed`

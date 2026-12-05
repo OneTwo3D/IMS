@@ -421,12 +421,7 @@ export async function getMintsoftAccessToken(options?: { forceRefresh?: boolean;
   // Never a login from a scheduled poll (see withMintsoftNoLogin). Checked before the single-flight login below.
   if (isMintsoftLoginForbidden()) throw new Error(MINTSOFT_POLL_NEEDS_KEY_TEXT)
 
-  // The refused key is marked stale (expiry cleared; the key stays) so concurrent callers see "not fresh" and join the single login.
-  if (refusedKey !== null && storedToken === refusedKey) {
-    await db.wmsConnection.updateMany({ where: { connector: 'mintsoft' }, data: { tokenExpiresAt: null } })
-  }
-
-  if (!mintsoftAuthRefreshInFlight) {
+  const startRefresh = (): Promise<string> => {
     const tracked = withMintsoftAuthLock('credentials-refresh', async ({ assertHeld }) => {
       // Re-read the mode INSIDE the lock, before the request. A transition to
       // fixed-key mode holds this same lease while it tests and commits, so by
@@ -449,10 +444,19 @@ export async function getMintsoftAccessToken(options?: { forceRefresh?: boolean;
       // enough: if the lease lapsed, a mode transition may already be running,
       // and this request would rotate the key out from under it.
       await assertHeld()
-      // Inside the lease: a login that finished while this one waited for it already replaced the refused key; use that one.
-      if (refusedKey !== null) {
-        const current = await getSettingValue(MINTSOFT_AUTH_TOKEN_KEY)
-        if (current && current !== refusedKey) return current
+      // Inside the lease, for EVERY caller (also another process, where the in-memory single-flight does not apply): a login that finished while
+      // this one waited has already replaced the key. Use it instead of logging in again, which would mint a second tenant key and invalidate
+      // the one just handed out.
+      const [currentKey, currentConnection] = await Promise.all([getSettingValue(MINTSOFT_AUTH_TOKEN_KEY), getMintsoftConnectionRecord()])
+      if (currentKey) {
+        if (refusedKey !== null) {
+          if (currentKey !== refusedKey) return currentKey
+        } else if (currentKey !== storedToken || (!forceRefresh && isMintsoftAuthTokenFresh(currentKey, currentConnection?.tokenExpiresAt ?? null))) {
+          return currentKey
+        }
+        // The refused key is still the stored key: mark it stale (expiry cleared; the key itself stays), under the same lease the login's persist
+        // takes, so this can never land after another caller's new key and clear ITS expiry. A held or failed login leaves the key as stored.
+        if (refusedKey !== null) await db.wmsConnection.updateMany({ where: { connector: 'mintsoft' }, data: { tokenExpiresAt: null } })
       }
       const session = await requestMintsoftAuthSession(modeNow.baseUrl, modeNow.username, modeNow.password, modeNow.clientId ?? '')
       await persistMintsoftAuthSession(session.token, session.expiresAt)
@@ -470,9 +474,16 @@ export async function getMintsoftAccessToken(options?: { forceRefresh?: boolean;
       }
     }
     void tracked.then(clearSlot, clearSlot)
+    return tracked
   }
 
-  return mintsoftAuthRefreshInFlight
+  let result = await (mintsoftAuthRefreshInFlight ?? startRefresh())
+  // A forced refresh that was told which key was refused must not settle for a refresh that handed that same key back (an earlier caller's
+  // compare-and-swap against an older refused key): it runs one login of its own.
+  if (refusedKey !== null && result === refusedKey) {
+    result = await (mintsoftAuthRefreshInFlight ?? startRefresh())
+  }
+  return result
 }
 
 /**

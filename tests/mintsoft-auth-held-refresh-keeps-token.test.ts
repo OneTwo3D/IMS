@@ -21,6 +21,11 @@ const mutations: string[] = []
 let logins = 0
 let loginGate: Promise<void> | null = null
 let failLogin = false
+// A caller's ENTRY read (before it takes the lease) that is already out of date: the key and expiry it saw, while the store has moved on.
+let armedStale: { key: string } | null = null
+let settingReads = 0
+let connReads = 0
+let lockGate: Promise<void> | null = null
 
 mock.module('@/lib/security/connector-fetch', {
   namedExports: {
@@ -36,7 +41,10 @@ mock.module('@/lib/security/connector-fetch', {
 mock.module('@/lib/settings-store', {
   namedExports: {
     getSettingValues: async () => settings,
-    getSettingValue: async (key: string) => settings.get(key) ?? null,
+    getSettingValue: async (key: string) => {
+      if (armedStale && key === 'mintsoft_api_key') { settingReads += 1; if (settingReads === 1) return armedStale.key }
+      return settings.get(key) ?? null
+    },
     serializeSettingValue: (_k: string, v: unknown) => String(v),
   },
 })
@@ -54,7 +62,7 @@ let lockTail: Promise<unknown> = Promise.resolve()
 mock.module('@/lib/connectors/mintsoft/api/auth-lock', {
   namedExports: {
     withMintsoftAuthLock: (_name: string, fn: (ctx: { assertHeld: () => Promise<void> }) => Promise<unknown>) => {
-      const run = lockTail.then(() => fn({ assertHeld: async () => undefined }))
+      const run = lockTail.then(async () => { if (lockGate) await lockGate; return fn({ assertHeld: async () => undefined }) })
       lockTail = run.catch(() => undefined)
       return run
     },
@@ -64,7 +72,8 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       wmsConnection: {
-        findFirst: async () => connection,
+        // A SNAPSHOT, as Prisma returns: later in-place changes to the stored row must not alter what a caller already read.
+        findFirst: async () => { connReads += 1; return armedStale && connReads === 1 ? { ...connection, tokenExpiresAt: null } : { ...connection } },
         updateMany: async (args: { data: { tokenExpiresAt?: Date | null } }) => { mutations.push('wmsConnection.updateMany'); if ('tokenExpiresAt' in args.data) connection.tokenExpiresAt = args.data.tokenExpiresAt ?? null },
       },
       setting: { deleteMany: async () => { mutations.push('setting.deleteMany'); settings.delete('mintsoft_api_key') } },
@@ -90,6 +99,10 @@ beforeEach(() => {
   logins = 0
   loginGate = null
   failLogin = false
+  armedStale = null
+  settingReads = 0
+  connReads = 0
+  lockGate = null
 })
 
 test('a forced refresh under the producer hold throws held; the key is kept and only marked stale', async () => {
@@ -129,6 +142,7 @@ test('overlapping 401s on the same refused key make exactly ONE login and all ge
   const { getMintsoftAccessToken } = await import('../lib/connectors/mintsoft/api/auth')
   const calls = [1, 2, 3].map(() => getMintsoftAccessToken({ forceRefresh: true, refusedKey: 'stored-key' }))
   // A request that started during the refresh finds the key stale and joins, rather than sending the dead key or logging in again.
+  await new Promise((resolve) => setTimeout(resolve, 20))
   const late = getMintsoftAccessToken()
   await new Promise((resolve) => setTimeout(resolve, 20))
   release()
@@ -144,4 +158,39 @@ test('no credentials to renew with: the refused key is dropped and the call thro
   await assert.rejects(getMintsoftAccessToken({ forceRefresh: true, refusedKey: 'stored-key' }), /not configured/)
   assert.equal(settings.has('mintsoft_api_key'), false)
   assert.equal(logins, 0)
+})
+
+test('race (a): a stale mark never lands on another caller\'s new key: the caller read K1, the store already holds K2 with a fresh expiry', async () => {
+  settings.set('mintsoft_api_key', 'K2')
+  armedStale = { key: 'K1' }
+  const expiry = connection.tokenExpiresAt
+  const { getMintsoftAccessToken } = await import('../lib/connectors/mintsoft/api/auth')
+  assert.equal(await getMintsoftAccessToken({ forceRefresh: true, refusedKey: 'K1' }), 'K2')
+  assert.equal(logins, 0)
+  assert.equal(connection.tokenExpiresAt, expiry, 'K2 keeps its fresh expiry')
+  assert.equal(mutations.includes('wmsConnection.updateMany'), false)
+})
+
+test('race (b): a NON-forced caller that read a stale expiry and enters the lease after a completed login uses the new key, no second login', async () => {
+  settings.set('mintsoft_api_key', 'K2')
+  armedStale = { key: 'K1' } // its entry read: key K1 with no usable expiry
+  const { getMintsoftAccessToken } = await import('../lib/connectors/mintsoft/api/auth')
+  assert.equal(await getMintsoftAccessToken(), 'K2')
+  assert.equal(logins, 0, 'no login: the lease re-check found the key already replaced')
+})
+
+test('L1: a forced refresh joins an in-flight refresh that hands back the REFUSED key, then runs one login of its own', async () => {
+  const { getMintsoftAccessToken } = await import('../lib/connectors/mintsoft/api/auth')
+  let release!: () => void
+  lockGate = new Promise<void>((resolve) => { release = resolve })
+  armedStale = { key: 'stored-key' }
+  // A: a non-forced caller whose entry read looked stale; inside the lease the key is fresh, so it returns the stored key (the one B was refused).
+  const a = getMintsoftAccessToken()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const b = getMintsoftAccessToken({ forceRefresh: true, refusedKey: 'stored-key' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  release()
+  assert.equal(await a, 'stored-key')
+  assert.equal(await b, 'minted-1', 'B never settles for the refused key')
+  assert.equal(logins, 1)
 })
