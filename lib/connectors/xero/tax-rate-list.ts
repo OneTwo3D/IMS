@@ -47,6 +47,17 @@ const BODY_KEYS = new Set(['Id', 'Status', 'ProviderName', 'DateTimeUTC', 'TaxRa
 const MAX_RATE = 1000
 const MAX_IGNORED_NAMES = 50
 
+const XERO_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** Xero's two date spellings: the legacy `/Date(ms[+hhmm])/` and ISO 8601 (with or without a zone). */
+const XERO_LEGACY_DATE_RE = /^\/Date\((-?\d{1,15})(?:[+-]\d{4})?\)\/$/
+const XERO_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})?$/
+const isXeroDateTime = (value: unknown): boolean => {
+  if (typeof value !== 'string') return false
+  const legacy = XERO_LEGACY_DATE_RE.exec(value)
+  if (legacy) return Number.isFinite(new Date(Number(legacy[1])).getTime())
+  return XERO_ISO_DATE_RE.test(value) && Number.isFinite(new Date(value).getTime())
+}
+
 const squash = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '')
 const KNOWN_SQUASHED = {
   body: new Map([...BODY_KEYS].map((key) => [squash(key), key] as const)),
@@ -140,7 +151,12 @@ export function parseXeroTaxRateList(body: unknown): ParsedTaxRateList {
     if (!isPlainObject(body)) return { ok: false, reason: 'the body is not an object' }
     const collector: Collector = { body: new Set(), row: new Set(), component: new Set() }
     screenKeys(body, BODY_KEYS, 'body', collector, 'the body')
+    // The envelope's own metadata is validated when present (each is optional, as before): a malformed one means this is not the
+    // response we think it is, so the whole body is refused and the caller keeps the previous good list. Reasons name the field only.
     if ('Status' in body && body.Status !== 'OK') return { ok: false, reason: 'the body status is not OK' }
+    if ('Id' in body && (typeof body.Id !== 'string' || !XERO_ID_RE.test(body.Id))) return { ok: false, reason: 'the body Id is not a UUID' }
+    if ('ProviderName' in body && !cleanText(body.ProviderName, 128)) return { ok: false, reason: 'the body ProviderName is not a name' }
+    if ('DateTimeUTC' in body && !isXeroDateTime(body.DateTimeUTC)) return { ok: false, reason: 'the body DateTimeUTC is not a date-time' }
     if (!Array.isArray(body.TaxRates)) return { ok: false, reason: 'the body has no TaxRates list' }
     if (body.TaxRates.length === 0) return { ok: false, reason: 'the TaxRates list is empty' }
     if (body.TaxRates.length > XERO_TAX_RATE_LIST_MAX_ROWS) return { ok: false, reason: 'the TaxRates list is longer than any real list' }
