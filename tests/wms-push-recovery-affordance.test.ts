@@ -221,3 +221,25 @@ test('o3d-2k5r r6 wiring: the inbox feeds the row the DATABASE\'s eligibility ve
   assert.match(body, /await wmsCreateEligibleOrderIds\(/)
   assert.match(body, /createEligible: eligible\.has\(row\.orderId\)/)
 })
+
+test('INBOX ROW: a withdrawn order whose cancel could not be confirmed says the order IS ours and to cancel it in the warehouse (PENDING_VERIFY at the budget, and DEAD_LETTER)', async () => {
+  const { buildBlockedWmsPushRow } = await import('../lib/domain/wms/push-recovery-affordance.ts')
+  const { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX } = await import('../lib/domain/wms/withdrawn-cancel-text.ts')
+  for (const state of ['PENDING_VERIFY', 'DEAD_LETTER']) {
+    const row = buildBlockedWmsPushRow({
+      orderId: 'so-9', connector: 'mintsoft', state, attempts: 5, externalOrderId: 'M-7', pushedAt: new Date(),
+      lastError: `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order but the warehouse cancel could not be confirmed (timeout) — IMS will retry`,
+      lastAttemptAt: new Date(), order: { id: 'so-9', orderNumber: 'SO-9', externalOrderNumber: null },
+    })
+    assert.equal(row.why, 'Withdrawn order: cancel not confirmed', state)
+    assert.equal(row.replayable, false)
+    assert.match(String(row.replayRefusal), /M-7 IS this order's own[^]*withdrew the order[^]*Cancel it in the warehouse/, state)
+    assert.doesNotMatch(String(row.replayRefusal), /could not prove|not proved/, state)
+  }
+  // Control: the same state without the marker keeps the ownership wording.
+  const plain = buildBlockedWmsPushRow({
+    orderId: 'so-9', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: 5, externalOrderId: 'M-7', pushedAt: new Date(),
+    lastError: 'unverified', lastAttemptAt: new Date(), order: { id: 'so-9', orderNumber: 'SO-9', externalOrderNumber: null },
+  })
+  assert.equal(plain.why, 'Warehouse order not proved to be ours')
+})

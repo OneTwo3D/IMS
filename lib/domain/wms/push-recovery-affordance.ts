@@ -1,3 +1,4 @@
+import { isWithdrawnCancelUnconfirmed, withdrawnCancelIntentOf } from './withdrawn-cancel-text'
 import {
   wmsAmbiguousCreateMayBeReplayed,
   wmsAmbiguousCreateRefusal,
@@ -155,6 +156,7 @@ export function describeBlockedWmsPush(link: WmsPushReplayEvidence & WmsPushNoti
   if (link.amendNoticeAt && link.state === 'SYNCED') return 'Change not sent to the warehouse (order number mismatch)'
   if (link.amendNoticeAt && link.state === 'MERGED') return 'Change not sent to the warehouse (merged order)'
   if (link.state === 'VALIDATION_FAILED') return 'Payload invalid'
+  if ((link.state === 'PENDING_VERIFY' || link.state === 'DEAD_LETTER') && isWithdrawnCancelUnconfirmed(link.lastError)) return 'Withdrawn order: cancel not confirmed'
   if (link.state === 'PENDING_VERIFY') return 'Warehouse order not proved to be ours'
   if (link.externalOrderId) return 'Linked, unverified'
   if (link.state === 'AMBIGUOUS_CREATE') return 'Create outcome unknown'
@@ -230,7 +232,7 @@ export function decideWmsMissingRepush(input: {
  * place. Built here, "the row says what the action would do" is one assertion.
  */
 /** A live link the warehouse could not hold / cancel for: see WMS_PUSH_NOTICE_WHERE in the exception inbox. */
-export type WmsPushNoticeEvidence = { holdNoticeAt?: Date | null; cancelNoticeAt?: Date | null; amendNoticeAt?: Date | null }
+export type WmsPushNoticeEvidence = { holdNoticeAt?: Date | null; cancelNoticeAt?: Date | null; amendNoticeAt?: Date | null; lastError?: string | null }
 
 export type BlockedWmsPushRowInput = WmsPushReplayEvidence & WmsPushNoticeEvidence & {
   orderId: string
@@ -246,6 +248,14 @@ export type BlockedWmsPushRowInput = WmsPushReplayEvidence & WmsPushNoticeEviden
  * stays polled for despatch), so the refusal slot carries the instruction instead of the "only dead letters" boilerplate.
  */
 function noticeGuidance(link: WmsPushReplayEvidence & WmsPushNoticeEvidence): string | null {
+  if ((link.state === 'PENDING_VERIFY' || link.state === 'DEAD_LETTER') && isWithdrawnCancelUnconfirmed(link.lastError)) {
+    if (withdrawnCancelIntentOf(link.lastError) === 'hold') {
+      return `Warehouse order ${link.externalOrderId ?? '(id unknown)'} IS this order's own. IMS asked the warehouse to HOLD it because the customer's withdrawal is not yet established, but could not confirm the hold. `
+        + 'The order may still be live: check it in the warehouse system and hold it there if it must not ship. Do not cancel it unless the withdrawal is confirmed, and do not create it again.'
+    }
+    return `Warehouse order ${link.externalOrderId ?? '(id unknown)'} IS this order's own, and the customer withdrew the order in IMS, but IMS could not confirm the cancel in the warehouse. `
+      + 'The order may still be live. Cancel it in the warehouse system (or confirm it is already cancelled). Do not create it again.'
+  }
   if (link.state === 'PENDING_VERIFY') {
     return `The warehouse holds order ${link.externalOrderId ?? '(id unknown)'} for this order, but IMS could not prove it is this order's own, so it will not amend, cancel or mark it despatched. `
       + 'Open the order in the warehouse and confirm it is this one. Do not create it again: that would duplicate a real warehouse order.'
