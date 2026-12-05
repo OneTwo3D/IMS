@@ -173,3 +173,68 @@ test('[db] a pending draft that the shrunken rows no longer back is retired by t
     assert.equal((await tx.shipment.findUnique({ where: { id: fx.shipmentId } })).status, 'SHIPPED')
   })
 })
+
+/** A COMPLETED order of 2 kits (K = 2 x A + 1 x B): 1 kit shipped, the other still allocated (A 2, B 1) and reserved. */
+async function seedKitCompleted(tx: Tx, orderGraphVersion = 0, productGraphVersion = 0) {
+  const suffix = randomUUID().slice(0, 8)
+  const a = await tx.product.create({ data: { sku: `KA-${suffix}`, name: 'a', type: 'SIMPLE' }, select: { id: true } })
+  const b = await tx.product.create({ data: { sku: `KB-${suffix}`, name: 'b', type: 'SIMPLE' }, select: { id: true } })
+  const kit = await tx.product.create({
+    data: { sku: `KK-${suffix}`, name: 'kit', type: 'KIT', fulfillmentGraphVersion: productGraphVersion, productComponents: { create: [{ componentId: a.id, qty: D('2') }, { componentId: b.id, qty: D('1') }] } },
+    select: { id: true },
+  })
+  const wh = await tx.warehouse.create({ data: { code: `K${suffix}`, name: `k ${suffix}` }, select: { id: true } })
+  const order = await tx.salesOrder.create({
+    data: {
+      orderNumber: `K-${suffix}`, status: 'COMPLETED', currency: 'GBP', fxRateToBase: D('1'),
+      subtotalForeign: D('20'), totalForeign: D('20'), subtotalBase: D('20'), taxBase: D('0'), totalBase: D('20'),
+      lines: { create: [{ productId: kit.id, description: 'kit', qty: D('2'), unitPriceForeign: D('10'), unitPriceBase: D('10'), taxForeign: D('0'), taxBase: D('0'), totalForeign: D('20'), totalBase: D('20') }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  const lineId = order.lines[0].id
+  await tx.orderAllocation.create({ data: { orderId: order.id, lineId, productId: a.id, warehouseId: wh.id, qty: D('4'), fulfillmentGraphVersion: orderGraphVersion } })
+  await tx.orderAllocation.create({ data: { orderId: order.id, lineId, productId: b.id, warehouseId: wh.id, qty: D('2'), fulfillmentGraphVersion: orderGraphVersion } })
+  await tx.stockLevel.create({ data: { productId: a.id, warehouseId: wh.id, quantity: D('9'), reservedQty: D('2') } })
+  await tx.stockLevel.create({ data: { productId: b.id, warehouseId: wh.id, quantity: D('9'), reservedQty: D('1') } })
+  await tx.shipment.create({
+    data: { orderId: order.id, warehouseId: wh.id, status: 'SHIPPED', lines: { create: [{ lineId, productId: a.id, qty: D('2') }, { lineId, productId: b.id, qty: D('1') }] } },
+  })
+  return { orderId: order.id, a: a.id, b: b.id, wh: wh.id, lineId }
+}
+
+const release = (tx: Tx, orderId: string) => trimUnshippedAllocationsForRefundTx(tx, { orderId, noDemand: true, userId: null, reverseAccounting: true, markWmsDirty: false, perRowFloor: true, completedOrder: true })
+const qtyOf = async (tx: Tx, orderId: string, productId: string) => (await tx.orderAllocation.findFirst({ where: { orderId, productId } }))?.qty.toFixed(4) ?? null
+
+test('[db] completed-order release of a KIT order frees the unshipped kit as a whole (every component row), never the shipped kit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx)
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.trimmed, 2, 'both component rows')
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '2.0000', 'one shipped kit of A stays')
+    assert.equal(await qtyOf(tx, fx.orderId, fx.b), '1.0000', 'one shipped kit of B stays')
+    assert.equal(await reserved(tx, fx.a, fx.wh), '0.0000')
+    assert.equal(await reserved(tx, fx.b, fx.wh), '0.0000')
+    assert.equal((await release(tx, fx.orderId)).trimmed, 0, 'a replay frees nothing')
+  })
+})
+
+test('[db] a stale component-graph stamp on a kit line does not block the release on a COMPLETED order (re-allocation is impossible there)', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx, 0, 3)
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.trimmed, 2)
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '2.0000')
+    assert.equal(await reserved(tx, fx.a, fx.wh), '0.0000')
+  })
+})
+
+test('[db] the same stale stamp still refuses the trim when the caller is not the completed-order release', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx, 0, 3)
+    await assert.rejects(
+      trimUnshippedAllocationsForRefundTx(tx, { orderId: fx.orderId, noDemand: true, userId: null, reverseAccounting: true, markWmsDirty: false, perRowFloor: true }),
+      /older version of that product's component graph/,
+    )
+  })
+})
