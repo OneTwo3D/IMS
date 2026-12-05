@@ -98,13 +98,12 @@ export async function dischargeRefundAccountingObligation(
       }
       zero = counted.length === 0
     }
-    // THE TRIM HELD BACK WHAT THIS RELIEF WAS GOING TO CREDIT. While this refund owed its accounting, a re-allocation trim netted the relief
-    // recorded here (allocation-service `recordedAllocatedRelief`) and so credited LESS than the units it removed carried, expecting this refund's
-    // retry to post the rest. The journal will now never exist, so nothing credits that part. Writing the relief down makes every later
-    // whole-open-debit reversal (cancel, close without refund, nightly unwind/retry, full-refund residue) recompute it as open, so none of those
-    // can miss it and none can double-credit it; but an order that simply ships and completes has no such event. The shortfall is therefore filed
-    // as an outstanding Allocated reversal row on the order (an INVOICE-basis order's nightly retry then raises it once nothing is left to ship;
-    // any other order shows it in the exception inbox), and an Activity entry says why. Only when a trim actually capped after this refund.
+    // A WRITTEN-DOWN RELIEF IS DEBIT THE LEDGER STILL HOLDS. While this refund owed its accounting, a re-allocation trim may have netted the relief
+    // recorded here (allocation-service `recordedAllocatedRelief`) and credited less than its units carried, and the refund's own units' debit is
+    // relieved by nothing once the journal will never exist. Writing the relief down makes every later whole-open-debit reversal recompute it as
+    // open, but an order that simply ships and completes has no such event. So whenever a non-zero relief is written down (no trim has to be
+    // detected) the shortfall is filed as an outstanding Allocated reversal row on the order (site-named, no hand-post), which the nightly retry
+    // reverses, on any revenue basis, once the order is completed, delivered or cancelled and nothing is left to ship (see fileRefundReliefShortfall).
     if (zero) {
       const filed = await fileRefundReliefShortfall(tx, refundId, settlement)
       if (!filed.ok) return { discharged: false as const, reason: filed.reason }
@@ -142,7 +141,7 @@ async function fileRefundReliefShortfall(
   if (!refund || refund.allocatedReliefAmount == null || Number(refund.allocatedReliefAmount) <= 0) return { ok: true }
   const relief = Number(refund.allocatedReliefAmount).toFixed(2)
   const remedy = 'No hand posting is needed: the order\'s open Allocated Inventory debit is recomputed from its records, which no longer count the written-down relief. '
-    + 'The nightly run reverses it once the order is completed and nothing is left to ship (capped at what is open, so it is credited once); a cancel, close without refund or full refund of the order does the same. '
+    + 'The nightly run reverses it once the order is completed, delivered or cancelled and nothing is left to ship (capped at what is open, so it is credited once); a close without refund or full refund of the order does the same. '
     + 'A partial refund does not. A hand-posted journal would be credited a second time.'
   const outcome = await recordRefundReliefShortfallRefusal(
     tx as unknown as PostingRefusalClient,

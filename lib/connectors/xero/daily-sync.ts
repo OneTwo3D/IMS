@@ -3193,8 +3193,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               inventoryAllocatedDate: { not: null },
               OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
             },
-            // Any revenue basis: a written-down refund relief files its row on whatever order it belongs to (it waits below while anything is left to ship).
-            ...(trimOrderIds.length > 0 ? [{ status: 'COMPLETED' as const, id: { in: trimOrderIds } }] : []),
+            // Any revenue basis, and COMPLETED, DELIVERED (a terminal state a completed order moves to) or CANCELLED (never ships, so no wait below): a written-down refund relief files its row on whatever order it belongs to. One query, one row per order, so an INVOICE order matching both branches is reversed once; the reversal is capped at what is open.
+            ...(trimOrderIds.length > 0 ? [{ status: { in: ['COMPLETED', 'DELIVERED', 'CANCELLED'] as Array<'COMPLETED' | 'DELIVERED' | 'CANCELLED'> }, id: { in: trimOrderIds } }] : []),
           ],
         },
         select: {
@@ -3266,7 +3266,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // and Group B credits Allocated Inventory for every dispatched unit with no cap. Reversing the whole open debit while units are still
             // allocated or a shipment is not yet dispatched would have that dispatch credit them a second time. Fail safe: nothing is reversed until
             // nothing is left to ship (every allocated unit is on a dispatched shipment and no shipment is still in progress).
-            if (order.status === 'COMPLETED' && order.noRefundClosedAt === null) {
+            if ((order.status === 'COMPLETED' || order.status === 'DELIVERED') && order.noRefundClosedAt === null) {
               const [allocations, shipments] = await Promise.all([
                 tx.orderAllocation.findMany({ where: { orderId: order.id }, select: { lineId: true, productId: true, warehouseId: true, qty: true } }),
                 tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true, warehouseId: true, lines: { select: { lineId: true, productId: true, qty: true } } } }),

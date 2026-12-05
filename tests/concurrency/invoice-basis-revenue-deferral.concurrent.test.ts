@@ -2001,6 +2001,45 @@ test('completed-order trim retry: the nightly run reverses the refused trim of a
   }
 })
 
+for (const status of ['DELIVERED', 'CANCELLED'] as const) {
+  test(`trim-row retry: a ${status} order of ANY revenue basis with an open trim-kind row is reversed once by the nightly run (capped), the row clears, a second night adds nothing`, { skip }, async () => {
+    const rig = await openRig()
+    const fixtures: Fixture[] = []
+    try {
+      const fx = await completedWithOpenTrim(rig, fixtures, { row: true })
+      // Not an invoice-basis order any more, and no longer COMPLETED: only the trim-row branch can select it.
+      await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status, revenueDeferralBasis: null, revenueDeferralUnwoundAmount: null } })
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      assert.equal(Number((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).allocationReversalAmount), 20, 'capped at what is open')
+      assert.equal(await reversalJournals(rig, fx.orderId), 1)
+      const all = await journals(rig)
+      assertBalanced(all, `${status} trim-row retry`)
+      assert.equal(net(all, '1210'), 0, 'Allocated Inventory nets to zero')
+      assert.equal((await reversalRefusals(rig, fx.orderId)).filter((r) => r.resolvedAt === null).length, 0, 'the row is cleared')
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      assert.equal(await reversalJournals(rig, fx.orderId), 1, 'idempotent: no second credit')
+    } finally {
+      await clean(rig, fixtures)
+      await close(rig)
+    }
+  })
+}
+
+test('trim-row retry: a DELIVERED order that still holds undispatched units WAITS (nothing reversed), like a COMPLETED one', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const fx = await completedWithOpenTrim(rig, fixtures, { row: true, undispatched: true })
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'DELIVERED', revenueDeferralBasis: null } })
+    const errors = (await rig.runDailyBatchSync()).errors
+    assert.equal(errors.filter((e) => /still holds allocated units/.test(e)).length, 1, 'reported as waiting')
+    assert.equal(await reversalJournals(rig, fx.orderId), 0, 'nothing reversed while units are left to ship')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 test('completed-order trim retry: a COMPLETED INVOICE-basis order WITHOUT an open trim row is left alone, and one whose row is claimed for a hand-post is never retried', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
