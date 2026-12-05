@@ -115,9 +115,9 @@ export const WMS_PRE_CUTOVER_NOTICE = 'Paid before the live-from instant: this o
  * operator needs to see as it is. No floor (switch off, or not live): never.
  */
 export function wmsPushIsPreCutover(
-  link: { state: string; attempts: number; externalOrderId: string | null },
+  link: { state: string; attempts: number; dispatchedCallFloor: number; externalOrderId: string | null },
   order: { paidAt: Date | null | undefined },
   paidNotBefore: Date | null | undefined,
 ): boolean {
-  return link.state === 'PENDING_CREATE' && link.attempts === 0 && link.externalOrderId === null && wmsPaidBeforeCreateFloor(order.paidAt, paidNotBefore)
+  return link.state === 'PENDING_CREATE' && link.attempts === 0 && link.dispatchedCallFloor === 0 && link.externalOrderId === null && wmsPaidBeforeCreateFloor(order.paidAt, paidNotBefore)
 }

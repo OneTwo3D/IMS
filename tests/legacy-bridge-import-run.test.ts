@@ -39,7 +39,7 @@ function makePorts(opts: { prefix?: string; orders?: WcOrderLite[]; preLinks?: R
     imsOrders.set(String(id), { orderId: `ims-${id}`, orderNumber: `${opts.prefix ?? ''}${1000 + id}`, shipFromWarehouseId: 'wh1', link: null, number: String(1000 + id), status: opts.imsState?.[id]?.status ?? 'PROCESSING', refundStatus: opts.imsState?.[id]?.refundStatus ?? 'NONE' })
   }
   for (const [wcId, over] of Object.entries(opts.preLinks ?? {})) {
-    store.links.set(`ims-${wcId}`, { id: `pl-${wcId}`, connector: 'mintsoft', state: 'SYNCED', externalOrderId: '1', externalOrderNumber: null, attempts: 0, lastAttemptAt: null, pushedAt: null, orderId: `ims-${wcId}`, shipFrom: 'wh1', ...over })
+    store.links.set(`ims-${wcId}`, { id: `pl-${wcId}`, connector: 'mintsoft', state: 'SYNCED', externalOrderId: '1', externalOrderNumber: null, attempts: 0, dispatchedCallFloor: 0, lastAttemptAt: null, pushedAt: null, orderId: `ims-${wcId}`, shipFrom: 'wh1', ...over })
   }
   const ports: LegacyImportPorts = {
     async readWcOrders(_statuses, window, readOptions) { store.sequence.push('in-window'); store.wcReads += 1; store.windows.push(window); store.driftChecks.push(readOptions?.driftCheck); return { orders, pagesRead: 1, complete: opts.complete ?? true, ...(opts.readNote ? { note: opts.readNote } : {}) } },
@@ -65,7 +65,7 @@ function makePorts(opts: { prefix?: string; orders?: WcOrderLite[]; preLinks?: R
       store.links.set(input.orderId, {
         id: existing?.id ?? `new-${input.orderId}`, connector: input.connector,
         state: d.kind === 'link' ? d.state : 'DEAD_LETTER', externalOrderId: d.kind === 'link' || d.kind === 'dead-letter' ? d.externalOrderId : null, externalOrderNumber: d.kind === 'link' ? d.externalOrderNumber : null,
-        attempts: 0, lastAttemptAt: input.now, pushedAt: input.now, orderId: input.orderId, shipFrom: input.shipFromWarehouseId,
+        attempts: 0, dispatchedCallFloor: 0, lastAttemptAt: input.now, pushedAt: input.now, orderId: input.orderId, shipFrom: input.shipFromWarehouseId,
       })
       return decision.action === 'create' ? 'created' : 'adopted'
     },

@@ -207,22 +207,23 @@ export function mayDisposeCreateClaim(
  *
  * The single exception is a VALIDATION_FAILED disposition that `recordValidationFailure`
  * CREATED — buildPushInput threw on purely local data before anything was claimed, so
- * pushOrder was demonstrably never invoked. That is recorded as attempts 0 / pushedAt null /
+ * pushOrder was demonstrably never invoked. That is recorded as floor 0 / pushedAt null /
  * externalOrderId null, and the writer is what makes those columns mean it:
  *
  *   - It refuses outright while a PENDING_CREATE claim's lease is still fresh, so it can
  *     never stamp itself over a worker that is mid-push.
- *   - When it converts an EXPIRED PENDING_CREATE claim it raises `attempts` to at least
- *     AMBIGUOUS_ATTEMPTS. A claim exists only because a worker was about to call the WMS,
+ *   - When it converts an EXPIRED PENDING_CREATE claim it raises `dispatchedCallFloor` to at least
+ *     AMBIGUOUS_DISPATCHED_CALL_FLOOR. A claim exists only because a worker was about to call the WMS,
  *     and `attempts` is incremented on the remote-failure path by a write that is itself
  *     `.catch(() => {})`-swallowed and does not run at all if the process is killed — so a
  *     pre-existing claim at attempts 0 means "a call was dispatched and the outcome is
  *     unknown", NOT "nothing happened".
  *
- * `attempts` therefore counts REMOTE CALLS THAT MAY HAVE BEEN DISPATCHED, not remote calls
- * known to have failed. That is the reading the hard-delete guard needs, and it is the only
- * reading that is safe when the answer is used to erase the last local record of a
- * warehouse order.
+ * `dispatchedCallFloor` therefore is a FLOOR ON REMOTE CALLS THAT MAY HAVE BEEN DISPATCHED, not a
+ * count of calls known to have failed. That is the reading the hard-delete guard needs, and it is
+ * the only reading that is safe when the answer is used to erase the last local record of a
+ * warehouse order. It is its own column: `attempts` is the retry ladder (retries spent against
+ * MAX_ATTEMPTS) and nothing about "may a call have left" is read from it any more.
  *
  * WRITER AND READER SHARE THE COLUMNS THEMSELVES (o3d-2k5r r2). The constants below are what
  * `recordValidationFailure`'s create branch WRITES and what the predicates READ, so a change to
@@ -234,21 +235,19 @@ export function mayDisposeCreateClaim(
 export const NO_WMS_ORDER_COLUMNS = { pushedAt: null, externalOrderId: null } as const
 
 /** ...and, with attempts, that no remote call was ever DISPATCHED for it. */
-export const NO_REMOTE_WMS_CALL_COLUMNS = { attempts: 0, ...NO_WMS_ORDER_COLUMNS } as const
+export const NO_REMOTE_WMS_CALL_COLUMNS = { dispatchedCallFloor: 0, ...NO_WMS_ORDER_COLUMNS } as const
 
 /**
- * The number `recordValidationFailure` raises a CONVERTED claim to, so the columns stop reading
- * as proof.
+ * The value `dispatchedCallFloor` is raised to by a park or a conversion of a claim, so the columns
+ * stop reading as proof that no call was dispatched.
  *
- * KNOWN COST, accepted deliberately: `attempts` is also the create pass's retry ladder, so a
- * converted claim that in fact made no call dead-letters after MAX_ATTEMPTS - AMBIGUOUS_ATTEMPTS
- * further real attempts rather than MAX_ATTEMPTS. Separating "calls that may have been
- * dispatched" from "retries spent" needs a second column and therefore a migration; until then
- * one spent retry is the price of not hard-deleting an order the warehouse may be picking, and
- * the delete guard's message says "may have been dispatched" rather than reporting the count as
- * a record of attempts made.
+ * It no longer costs a retry: `attempts` (the create pass's retry ladder against MAX_ATTEMPTS) is
+ * left exactly as it was, so a claim that in fact made no call still gets all MAX_ATTEMPTS real
+ * attempts. (Before the column existed one counter carried both readings and a converted claim
+ * dead-lettered one attempt early.)
  */
-export const AMBIGUOUS_ATTEMPTS = 1
+export const AMBIGUOUS_DISPATCHED_CALL_FLOOR = 1
+
 
 /**
  * Does this link carry positive evidence that a WMS ORDER EXISTS for its order?
@@ -268,9 +267,9 @@ export function wmsOrderMayExist(
 /**
  * o3d-2k5r r3 — the middle answer, and the one the branch previously did not have.
  *
- * NO record of a warehouse order, but spent attempts: a create MAY have been dispatched and its
+ * NO record of a warehouse order, but a raised dispatchedCallFloor: a create MAY have been dispatched and its
  * outcome was never written back. This is exactly the shape `recordValidationFailure` mints when
- * it CONVERTS an expired PENDING_CREATE claim (attempts raised to AMBIGUOUS_ATTEMPTS, id and
+ * it CONVERTS an expired PENDING_CREATE claim (dispatchedCallFloor raised to AMBIGUOUS_DISPATCHED_CALL_FLOOR, id and
  * stamp still null), and it is also every failed create on the retry ladder — a throw from
  * pushOrder can be a timeout on a request the WMS went on to honour.
  *
@@ -281,12 +280,12 @@ export function wmsOrderMayExist(
  * 'MISSING'), or leave it to an operator.
  */
 export function wmsCreateOutcomeIsAmbiguous(
-  link: { attempts: number; pushedAt: Date | null; externalOrderId: string | null },
+  link: { dispatchedCallFloor: number; pushedAt: Date | null; externalOrderId: string | null },
 ): boolean {
   // An order that positively may EXIST is not merely ambiguous — a stronger refusal already
   // covers it, and reporting it as ambiguous would invite a probe whose answer changes nothing.
   if (wmsOrderMayExist(link)) return false
-  return link.attempts !== NO_REMOTE_WMS_CALL_COLUMNS.attempts
+  return link.dispatchedCallFloor !== NO_REMOTE_WMS_CALL_COLUMNS.dispatchedCallFloor
 }
 
 /**
@@ -297,16 +296,16 @@ export function wmsCreateOutcomeIsAmbiguous(
  * only unconditional yes.
  *
  * On the pushedAt / externalOrderId conjuncts: NO writer in this file can currently produce a
- * VALIDATION_FAILED link that carries either one AT attempts 0 — every conversion of a
- * pre-existing link raises attempts to AMBIGUOUS_ATTEMPTS, and the create branch mints all three
+ * VALIDATION_FAILED link that carries either one AT floor 0 — every conversion of a
+ * pre-existing link raises the floor to AMBIGUOUS_DISPATCHED_CALL_FLOOR, and the create branch mints all three
  * columns together from NO_REMOTE_WMS_CALL_COLUMNS. So for THIS reader they are unreachable
  * belt-and-braces, and the earlier comment claiming they catch a real shape ("it pushed, then its
  * payload stopped building") was wrong. They are not decoration: they are reachable and load-
- * bearing for `wmsOrderMayExist`, whose caller reads links at attempts >= 1 — a HELD link that is
+ * bearing for `wmsOrderMayExist`, whose caller reads links at a floor >= 1 — a HELD link that is
  * released keeps its pushedAt, and can then be converted to VALIDATION_FAILED.
  */
 export function provesNoRemoteWmsCall(
-  link: { state: string; attempts: number; pushedAt: Date | null; externalOrderId: string | null } | null,
+  link: { state: string; dispatchedCallFloor: number; pushedAt: Date | null; externalOrderId: string | null } | null,
 ): boolean {
   if (!link) return true
   if (link.state !== 'VALIDATION_FAILED') return false
@@ -955,6 +954,8 @@ type LinkWrite = {
   externalOrderNumber?: string | null
   state?: PushState
   attempts?: number
+  /** A floor on create calls that may have been dispatched (see WmsOrderPushLink.dispatchedCallFloor). Never a retry count. */
+  dispatchedCallFloor?: number
   lastError?: string | null
   pushedAt?: Date | null
   lastAttemptAt?: Date | null
@@ -1038,7 +1039,7 @@ export const HELD_CREATE_CURSOR_KEY = 'wms_order_push_held_create_cursor'
 
 const toRemovalNoteItem = (item: Pick<WmsOrderItemRef, 'externalItemId' | 'sku' | 'quantity'>): RemovalNoteItem => ({ externalItemId: item.externalItemId, sku: item.sku, quantity: item.quantity })
 
-export type WmsPushCandidate = OrderForPush & { shipFromWarehouseId: string | null; pushAttempts: number }
+export type WmsPushCandidate = OrderForPush & { shipFromWarehouseId: string | null; pushAttempts: number; /** dispatchedCallFloor of the order's existing link (0 when none). Optional so a test double need not set it. */ pushDispatchedCallFloor?: number }
 export type WmsPushUpdateLink = { id: string; externalOrderId: string | null; pushWarehouseId?: string | null; scopeMode?: 'FULL' | 'MIXED' | null; scopeHash?: string | null; scopeDirtyAt?: Date | null; scopeFrozenAt?: Date | null; scopeFrozenReason?: string | null; courierTaskService?: string | null; courierTaskEpisode?: Date | null; pushedAt?: Date | null; courierForm?: string | null; courierFormName?: string | null; amendNoticeAt?: Date | null; order: OrderForPush & { shipFromWarehouseId: string | null; status?: string } }
 /**
  * o3d-92fu: a VALIDATION_FAILED link plus the order data the payload is rebuilt from.
@@ -1051,6 +1052,8 @@ export type WmsPushRevalidateLink = {
   orderId: string
   lastError: string | null
   attempts: number
+  /** A floor on create calls that may have been dispatched (what `wmsCreateOutcomeIsAmbiguous` reads). */
+  dispatchedCallFloor: number
   /** o3d-2k5r r2: the columns `wmsOrderMayExist` reads. Carried so the RE-QUEUE decision is made
    *  by the shared rule rather than by trusting the port's where-clause to have filtered. */
   pushedAt: Date | null
@@ -1210,7 +1213,7 @@ export interface WmsOrderPushPort {
    *
    * o3d-2k5r — and it refuses while a PENDING_CREATE claim's LEASE IS STILL FRESH, because a
    * fresh claim is a worker that is inside pushOrder right now. Only an EXPIRED claim is
-   * converted, and converting one marks the disposition AMBIGUOUS (attempts >= AMBIGUOUS_ATTEMPTS):
+   * converted, and converting one marks the disposition AMBIGUOUS (dispatchedCallFloor >= AMBIGUOUS_DISPATCHED_CALL_FLOOR):
    * a claim exists only because a remote call was about to be made, and nothing durable records
    * whether it was. Only a disposition this method CREATED — no link existed at all — proves no
    * call was made. See provesNoRemoteWmsCall, which is what the hard-delete guard reads.
@@ -1555,7 +1558,7 @@ export async function runWmsOrderPushSweepCore(
   // broken connector can be told apart. Without a breaker on the port, exhaustion parks inline exactly as it always did.
   const breaker = port.systemicBreaker
   const createPass = { attempted: 0, failed: 0, lastError: null as string | null }
-  const exhaustedCreates: Array<{ orderId: string; orderNumber: string | null; attempts: number; message: string; stamp: Date; definite: boolean }> = []
+  const exhaustedCreates: Array<{ orderId: string; orderNumber: string | null; attempts: number; dispatchedCallFloor: number; message: string; stamp: Date; definite: boolean }> = []
   const verifyPass = { attempted: 0, failed: 0, lastError: null as string | null }
   let systemicSuppressed = 0
   const exhaustedVerifies: Array<{ linkId: string; orderId: string; externalOrderId: string; attempts: number; message: string; stamp: Date; cancelIntent?: 'order_cancel' | 'order_hold' }> = []
@@ -2316,7 +2319,7 @@ export async function runWmsOrderPushSweepCore(
       // cancellation, or a connector whose create refuses a duplicate plus a warehouse that says it
       // holds no such order. A cleared stamp is this pass's positive statement that both keys
       // turned — `decideCreateClaim` grants a claim on it.
-      released = await port.updateLinkIfState(link.id, 'HELD', { state: 'PENDING_CREATE', externalOrderId: null, externalOrderNumber: null, attempts: 0, lastError: null, lastAttemptAt: null, cancelledAt: null, sentLineSkus: null, ...RESET_DISPATCH_FAILURES })
+      released = await port.updateLinkIfState(link.id, 'HELD', { state: 'PENDING_CREATE', externalOrderId: null, externalOrderNumber: null, attempts: 0, dispatchedCallFloor: NO_REMOTE_WMS_CALL_COLUMNS.dispatchedCallFloor, lastError: null, lastAttemptAt: null, cancelledAt: null, sentLineSkus: null, ...RESET_DISPATCH_FAILURES })
     } catch (error) {
       console.error('[wms-order-push] release link update failed', link.id, error)
       result.linkWriteErrors += 1
@@ -3004,7 +3007,7 @@ export async function runWmsOrderPushSweepCore(
           summary: `A WMS create was dispatched for order ${order.orderNumber ?? order.id} and its outcome was never `
             + 'recorded — parked rather than re-pushed, so the warehouse is not asked to fulfil it twice',
           before: { state: 'PENDING_CREATE', attempts: order.pushAttempts },
-          after: { state: 'AMBIGUOUS_CREATE', attempts: Math.max(order.pushAttempts, AMBIGUOUS_ATTEMPTS), remoteOutcomeAmbiguous: true },
+          after: { state: 'AMBIGUOUS_CREATE', attempts: order.pushAttempts, dispatchedCallFloor: Math.max(order.pushDispatchedCallFloor ?? 0, AMBIGUOUS_DISPATCHED_CALL_FLOOR), remoteOutcomeAmbiguous: true },
           error: wmsAmbiguousCreateRefusal(connectorId, reference, registry),
         })
         continue
@@ -3085,8 +3088,8 @@ export async function runWmsOrderPushSweepCore(
           if (current.shippingService !== undefined) pushService = current.shippingService
         } catch (buildError) {
           // This worker owns the claim and has NOT called the warehouse, so the refusal is a VALIDATION HOLD with the claim's own attempts (o3d-k6x6m),
-          // exactly what the candidate build records. Writing PENDING_CREATE back made the next pass convert it, and a conversion raises attempts to
-          // AMBIGUOUS_ATTEMPTS (a presence probe before any release). The revalidation pass re-queues it once it builds, like any other hold.
+          // exactly what the candidate build records. Writing PENDING_CREATE back made the next pass convert it, and a conversion raises dispatchedCallFloor to
+          // AMBIGUOUS_DISPATCHED_CALL_FLOOR (a presence probe before any release). The revalidation pass re-queues it once it builds, like any other hold.
           const message = scrubWmsError(buildError, 'WMS order payload could not be built')
           try {
             const parked = await port.updateLinkIfCreateClaimOwned?.(order.id, ts, {
@@ -3379,6 +3382,8 @@ export async function runWmsOrderPushSweepCore(
         // not fail to push, this installation has not been granted the WMS.
         const heldByOutboundHold = push === null && isOutboundWriteHeldText(error instanceof Error ? error.message : String(error))
         const attempts = heldByOutboundHold ? order.pushAttempts : order.pushAttempts + 1
+        // A failed create that was not a proven pre-send hold MAY have been honoured: the floor rises with the retry, but is its own column.
+        const dispatchedCallFloor = heldByOutboundHold ? (order.pushDispatchedCallFloor ?? 0) : Math.max(order.pushDispatchedCallFloor ?? 0, AMBIGUOUS_DISPATCHED_CALL_FLOOR)
         const dead = !heldByOutboundHold && attempts >= MAX_ATTEMPTS
         const message = scrubWmsError(error, 'WMS order push failed')
         // The park of a create that failed with NO order minted waits for the end of the pass (see `breaker`). The link is written as the
@@ -3395,7 +3400,7 @@ export async function runWmsOrderPushSweepCore(
           createPass.failed += 1
           createPass.lastError = message
         }
-        if (deferPark) exhaustedCreates.push({ orderId: order.id, orderNumber: order.orderNumber ?? null, attempts, message, stamp: ts, definite: isDefiniteCreateRefusal(error) })
+        if (deferPark) exhaustedCreates.push({ orderId: order.id, orderNumber: order.orderNumber ?? null, attempts, dispatchedCallFloor, message, stamp: ts, definite: isDefiniteCreateRefusal(error) })
         const state: PushState = dead && !deferPark ? 'DEAD_LETTER' : 'PENDING_CREATE'
         // `lastAttemptAt` IS the create dispatch stamp (decideCreateClaim): a stamped PENDING_CREATE link is
         // skipped until its lease expires and then parked AMBIGUOUS_CREATE ("a create may have left"). A
@@ -3408,7 +3413,7 @@ export async function runWmsOrderPushSweepCore(
           // claim lapsed and another worker has since re-claimed the order, this late finisher must not erase
           // that worker's stamp (a lost update that would let a second create go out). If it no longer owns
           // the claim, or the port cannot compare, NOTHING is written and the stamp stands.
-          await port.updateLinkIfCreateClaimOwned?.(order.id, ts, { state, attempts, lastError: message, lastAttemptAt: null }).catch(() => false)
+          await port.updateLinkIfCreateClaimOwned?.(order.id, ts, { state, attempts, dispatchedCallFloor, lastError: message, lastAttemptAt: null }).catch(() => false)
         } else {
           if (push) {
             // THE CREATE LANDED AND ONLY THE RECORDING FAILED. The id the warehouse just minted must not be thrown away: writing
@@ -3427,7 +3432,7 @@ export async function runWmsOrderPushSweepCore(
             // lapsing into AMBIGUOUS_CREATE); a parked or about-to-be-decided one keeps it for the compare-and-set.
             const stamp = isDefiniteCreateRefusal(error) && !dead ? null : ts
             await port
-              .upsertByOrder(order.id, { connector: connectorId, state, attempts, lastError: message, lastAttemptAt: stamp }, { state, attempts, lastError: message, lastAttemptAt: stamp })
+              .upsertByOrder(order.id, { connector: connectorId, state, attempts, dispatchedCallFloor, lastError: message, lastAttemptAt: stamp }, { state, attempts, dispatchedCallFloor, lastError: message, lastAttemptAt: stamp })
               .catch(() => {})
           }
         }
@@ -3439,7 +3444,7 @@ export async function runWmsOrderPushSweepCore(
           before: beforeCreate,
           after: push
             ? { state: 'SYNCED', externalOrderId: push.externalOrderId, externalOrderNumber: push.externalOrderNumber, linkPersistFailed: true, intent: pushIntentSummary(input) }
-            : { state, attempts },
+            : { state, attempts, dispatchedCallFloor },
           error: message,
         })
       }
@@ -4515,7 +4520,7 @@ export async function runWmsOrderPushSweepCore(
       for (const exhaustedCreate of exhaustedCreates) {
         if (!exhaustedCreate.definite) continue
         try {
-          await port.updateLinkIfCreateClaimOwned?.(exhaustedCreate.orderId, exhaustedCreate.stamp, { state: 'PENDING_CREATE', attempts: exhaustedCreate.attempts, lastError: exhaustedCreate.message, lastAttemptAt: null })
+          await port.updateLinkIfCreateClaimOwned?.(exhaustedCreate.orderId, exhaustedCreate.stamp, { state: 'PENDING_CREATE', attempts: exhaustedCreate.attempts, dispatchedCallFloor: exhaustedCreate.dispatchedCallFloor, lastError: exhaustedCreate.message, lastAttemptAt: null })
         } catch (error) {
           console.error('[wms-order-push] failed to release the create claim of a suppressed order', exhaustedCreate.orderId, error)
           result.linkWriteErrors += 1
@@ -4523,7 +4528,7 @@ export async function runWmsOrderPushSweepCore(
       }
     } else {
       for (const exhaustedCreate of exhaustedCreates) {
-        const parkData = { state: 'DEAD_LETTER' as const, attempts: exhaustedCreate.attempts, lastError: exhaustedCreate.message, lastAttemptAt: exhaustedCreate.stamp }
+        const parkData = { state: 'DEAD_LETTER' as const, attempts: exhaustedCreate.attempts, dispatchedCallFloor: exhaustedCreate.dispatchedCallFloor, lastError: exhaustedCreate.message, lastAttemptAt: exhaustedCreate.stamp }
         let parked = false
         try {
           // Compare-and-set on the stamp this pass wrote, so an operator's replay or another worker's claim in between is never overwritten.
@@ -4749,9 +4754,9 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         ...wmsCreateEligibleOrderWhere(boundWarehouseIds, paidNotBefore),
         OR: [{ wmsOrderPush: { is: null } }, { wmsOrderPush: { state: 'PENDING_CREATE' as const } }],
       }
-      const select = { ...ORDER_PUSH_SELECT, shipFromWarehouseId: true, wmsOrderPush: { select: { attempts: true } } }
-      const shape = (rows: Array<{ wmsOrderPush: { attempts: number } | null } & Record<string, unknown>>) => (
-        rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0 }))
+      const select = { ...ORDER_PUSH_SELECT, shipFromWarehouseId: true, wmsOrderPush: { select: { attempts: true, dispatchedCallFloor: true } } }
+      const shape = (rows: Array<{ wmsOrderPush: { attempts: number; dispatchedCallFloor: number } | null } & Record<string, unknown>>) => (
+        rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0, pushDispatchedCallFloor: wmsOrderPush?.dispatchedCallFloor ?? 0 }))
       )
       if (rotation) {
         // Held walk: id order from the cursor. A short page ends the walk and the sweep clears the cursor, so the next tick starts at the head.
@@ -4759,7 +4764,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         return await withPreShipped(db, await withSkuRenameHolds(db, shape(tail as never) as unknown as Array<{ id: string; lines: CandidateLine[] }>, undefined, await remapOptions(connector))) as never
       }
       const rows = await db.salesOrder.findMany({ where, select, take: limit, orderBy: { updatedAt: 'asc' } })
-      return await withPreShipped(db, await withSkuRenameHolds(db, rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0 })), undefined, await remapOptions(connector))) as never
+      return await withPreShipped(db, await withSkuRenameHolds(db, rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0, pushDispatchedCallFloor: wmsOrderPush?.dispatchedCallFloor ?? 0 })), undefined, await remapOptions(connector))) as never
     },
     async claimForCreate(orderId, connector, attemptedAt, paidNotBefore) {
       // o3d-1izw — THE WRITE-SITE GUARD. This transaction is the one that mints AMBIGUOUS_CREATE,
@@ -4844,7 +4849,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
 
         const existing = await tx.wmsOrderPushLink.findUnique({
           where: { orderId },
-          select: { state: true, attempts: true, lastAttemptAt: true, firstClaimedAt: true },
+          select: { state: true, dispatchedCallFloor: true, lastAttemptAt: true, firstClaimedAt: true },
         })
         // o3d-38gl: refuses while another worker's claim is still fresh. Without the lease,
         // PENDING_CREATE is merely a state that every waiting worker passes, and they all push.
@@ -4865,11 +4870,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
               state: 'AMBIGUOUS_CREATE',
               // The same floor recordValidationFailure raises a converted claim to, and for exactly
               // the same reason: a claim exists only because a worker was about to call the WMS, so
-              // attempts 0 must stop reading as "no call was ever dispatched" the moment we accept
-              // that we will never learn the outcome. `increment` is deliberately not used —
-              // attempts is a floor on calls that MAY have been made, not a retry count, and
-              // re-parking the same link must not inflate it toward MAX_ATTEMPTS.
-              attempts: Math.max(existing?.attempts ?? 0, AMBIGUOUS_ATTEMPTS),
+              // floor 0 must stop reading as "no call was ever dispatched" the moment we accept
+              // that we will never learn the outcome. `attempts` is deliberately NOT touched: it is
+              // the retry ladder, and a park that proves nothing was called must not spend a retry.
+              dispatchedCallFloor: Math.max(existing?.dispatchedCallFloor ?? 0, AMBIGUOUS_DISPATCHED_CALL_FLOOR),
               lastError: wmsAmbiguousCreateRefusal(connector, wmsPushOrderReference({ id: orderId, orderNumber: fresh?.orderNumber ?? null, externalOrderNumber: fresh?.externalOrderNumber ?? null })),
               lastAttemptAt: attemptedAt,
             },
@@ -4895,7 +4899,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         if (locked.length === 0) return false
         const existing = await tx.wmsOrderPushLink.findUnique({
           where: { orderId },
-          select: { state: true, attempts: true, lastAttemptAt: true },
+          select: { state: true, dispatchedCallFloor: true, lastAttemptAt: true },
         })
         // o3d-2k5r: ONE predicate, and deliberately THE CLAIM'S OWN. It answers both questions
         // this write has to get right, and an earlier version asked them separately — a state
@@ -4923,20 +4927,20 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         await tx.wmsOrderPushLink.upsert({
           where: { orderId },
           // CREATED here = provably pre-call: no link existed, so no worker had claimed the order
-          // and pushOrder cannot have been invoked. attempts 0 is the hard-delete guard's proof,
+          // and pushOrder cannot have been invoked. floor 0 is the hard-delete guard's proof,
           // and this branch is the ONLY writer entitled to mint it (see provesNoRemoteWmsCall).
-          create: { orderId, connector, state: 'VALIDATION_FAILED', attempts: 0, lastError: error, lastAttemptAt: attemptedAt, claimHistoryTracked: true },
+          create: { orderId, connector, state: 'VALIDATION_FAILED', attempts: 0, dispatchedCallFloor: NO_REMOTE_WMS_CALL_COLUMNS.dispatchedCallFloor, lastError: error, lastAttemptAt: attemptedAt, claimHistoryTracked: true },
           // CONVERTED from an EXPIRED claim = AMBIGUOUS. The claim was written immediately before
           // a pushOrder call; the increment that would have recorded that call lives in a catch
           // whose own write is `.catch(() => {})` and which does not run at all if the worker was
-          // killed. So a pre-existing claim still sitting at attempts 0 means "a call was
-          // dispatched and we never learned the outcome". Raising it to AMBIGUOUS_ATTEMPTS is what
-          // stops the guard reading that silence as proof and hard-deleting an order the warehouse
-          // may be picking. `increment` is deliberately not used: attempts is a floor on calls that
-          // may have been made, and re-parking the same link must not inflate it toward MAX_ATTEMPTS.
+          // killed. So a pre-existing claim still sitting at floor 0 means "a call was
+          // dispatched and we never learned the outcome". Raising the floor to
+          // AMBIGUOUS_DISPATCHED_CALL_FLOOR is what stops the guard reading that silence as proof
+          // and hard-deleting an order the warehouse may be picking. `attempts` is left alone: it
+          // is the retry ladder, and this conversion must not spend one.
           update: {
             state: 'VALIDATION_FAILED',
-            attempts: Math.max(existing?.attempts ?? 0, AMBIGUOUS_ATTEMPTS),
+            dispatchedCallFloor: Math.max(existing?.dispatchedCallFloor ?? 0, AMBIGUOUS_DISPATCHED_CALL_FLOOR),
             lastError: error,
             lastAttemptAt: attemptedAt,
           },
@@ -5048,7 +5052,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         db.wmsOrderPushLink.findMany({
           where,
           select: {
-            id: true, orderId: true, lastError: true, attempts: true,
+            id: true, orderId: true, lastError: true, attempts: true, dispatchedCallFloor: true,
             // Carried even though the where-clause already filters on them, so the core decides
             // with the shared predicate instead of trusting THIS port to have filtered.
             pushedAt: true, externalOrderId: true,
@@ -5086,7 +5090,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         db.wmsOrderPushLink.findMany({
           where,
           select: {
-            id: true, orderId: true, lastError: true, attempts: true,
+            id: true, orderId: true, lastError: true, attempts: true, dispatchedCallFloor: true,
             pushedAt: true, externalOrderId: true,
             order: { select: { ...ORDER_PUSH_SELECT, shipFromWarehouseId: true } },
           },

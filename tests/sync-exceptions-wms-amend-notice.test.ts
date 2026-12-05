@@ -145,7 +145,7 @@ async function actions() {
 test('INBOX ROW: a live MERGED link with an amendment notice is listed as what it is, with Acknowledge (not Replay) and the instruction', async () => {
   const { buildBlockedWmsPushRow, WMS_PUSH_INBOX_WHERE } = await import('../lib/domain/wms/push-recovery-affordance.ts')
   const row = buildBlockedWmsPushRow({
-    orderId: 'so-1', connector: 'mintsoft', state: 'MERGED', attempts: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: 'not sent',
+    orderId: 'so-1', connector: 'mintsoft', state: 'MERGED', attempts: 0, dispatchedCallFloor: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: 'not sent',
     lastAttemptAt: new Date(), amendNoticeAt: new Date(), order: { id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null },
   })
   assert.equal(row.why, 'Change not sent to the warehouse (merged order)')
@@ -153,7 +153,7 @@ test('INBOX ROW: a live MERGED link with an amendment notice is listed as what i
   assert.match(String(row.replayRefusal), /Apply the change in the warehouse by hand, then acknowledge/)
   // Without the notice the same link is not acknowledgeable.
   assert.equal(buildBlockedWmsPushRow({
-    orderId: 'so-1', connector: 'mintsoft', state: 'MERGED', attempts: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: null,
+    orderId: 'so-1', connector: 'mintsoft', state: 'MERGED', attempts: 0, dispatchedCallFloor: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: null,
     lastAttemptAt: new Date(), order: { id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null },
   }).acknowledgeable, false)
   // The inbox selection carries the amendment-notice clause.
@@ -167,7 +167,7 @@ test('INBOX ROW: a PENDING_VERIFY link parked past its verification budget, and 
   assert.equal(WMS_PUSH_UNVERIFIED_PARKED_WHERE.attempts.gte, WMS_VERIFY_EXHAUSTED_ATTEMPTS)
   assert.ok(JSON.stringify(WMS_PUSH_INBOX_WHERE).includes('PENDING_VERIFY'))
   const pv = buildBlockedWmsPushRow({
-    orderId: 'so-2', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: WMS_VERIFY_EXHAUSTED_ATTEMPTS, externalOrderId: 'M-9', pushedAt: new Date(),
+    orderId: 'so-2', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: WMS_VERIFY_EXHAUSTED_ATTEMPTS, dispatchedCallFloor: 0, externalOrderId: 'M-9', pushedAt: new Date(),
     lastError: 'The WMS created this order as M-9 but reported the id UNVERIFIED', lastAttemptAt: new Date(), order: { id: 'so-2', orderNumber: 'SO-2', externalOrderNumber: null },
   })
   assert.equal(pv.why, 'Warehouse order not proved to be ours')
@@ -177,7 +177,7 @@ test('INBOX ROW: a PENDING_VERIFY link parked past its verification budget, and 
   // The ambiguous create the reconcile pass left UNRESOLVED stays AMBIGUOUS_CREATE with the message on the link: already a blocked state, shown as-is.
   const message = "A WMS create was dispatched for this order and its outcome was never recorded. The WMS holds something under this order's number but it is not provably this order: x. Nothing was linked or re-created — check it in the WMS and resolve it by hand."
   const unresolved = buildBlockedWmsPushRow({
-    orderId: 'so-3', connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, externalOrderId: null, pushedAt: null,
+    orderId: 'so-3', connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, dispatchedCallFloor: 1, externalOrderId: null, pushedAt: null,
     lastError: message, lastAttemptAt: new Date(), order: { id: 'so-3', orderNumber: 'SO-3', externalOrderNumber: null },
   })
   assert.equal(unresolved.why, 'Create outcome unknown')
@@ -207,7 +207,7 @@ test('ACKNOWLEDGE: an order with no link is refused and nothing is written', asy
 test('INBOX ROW: a SYNCED link with an amendment notice is the order-number-mismatch row, acknowledgeable, with its own guidance', async () => {
   const { buildBlockedWmsPushRow } = await import('../lib/domain/wms/push-recovery-affordance.ts')
   const row = buildBlockedWmsPushRow({
-    orderId: 'so-1', connector: 'mintsoft', state: 'SYNCED', attempts: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: 'now X',
+    orderId: 'so-1', connector: 'mintsoft', state: 'SYNCED', attempts: 0, dispatchedCallFloor: 0, externalOrderId: 'M-1', pushedAt: new Date(), lastError: 'now X',
     lastAttemptAt: new Date(), amendNoticeAt: new Date(), order: { id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null },
   })
   assert.equal(row.why, 'Change not sent to the warehouse (order number mismatch)')

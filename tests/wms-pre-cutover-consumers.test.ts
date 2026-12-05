@@ -35,10 +35,12 @@ test('the single decision on a loaded order agrees with the query: before the fl
 })
 
 test('"Queued" display: only a never-attempted queue entry for a pre-cutover order is shown as pre-cutover; history is shown as it is; no floor never changes the display', () => {
-  const queued = { state: 'PENDING_CREATE', attempts: 0, externalOrderId: null }
+  const queued = { state: 'PENDING_CREATE', attempts: 0, dispatchedCallFloor: 0, externalOrderId: null }
   assert.equal(wmsPushIsPreCutover(queued, { paidAt: BEFORE }, FLOOR), true)
   assert.equal(wmsPushIsPreCutover(queued, { paidAt: AFTER }, FLOOR), false)
   assert.equal(wmsPushIsPreCutover(queued, { paidAt: BEFORE }, null), false)
+  // A re-queued parked claim keeps attempts 0 but a raised floor: a create may have left, so it is not a never-attempted entry.
+  assert.equal(wmsPushIsPreCutover({ ...queued, dispatchedCallFloor: 1 }, { paidAt: BEFORE }, FLOOR), false)
   assert.equal(wmsPushIsPreCutover({ ...queued, attempts: 2 }, { paidAt: BEFORE }, FLOOR), false)
   assert.equal(wmsPushIsPreCutover({ ...queued, externalOrderId: 'x' }, { paidAt: BEFORE }, FLOOR), false)
   assert.equal(wmsPushIsPreCutover({ ...queued, state: 'SYNCED' }, { paidAt: BEFORE }, FLOOR), false)

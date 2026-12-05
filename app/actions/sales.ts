@@ -655,7 +655,7 @@ const SO_SELECT = {
       carrier: true,
     },
   },
-  wmsOrderPush: { select: { state: true, lastError: true, connector: true, attempts: true, externalOrderId: true } },
+  wmsOrderPush: { select: { state: true, lastError: true, connector: true, attempts: true, dispatchedCallFloor: true, externalOrderId: true } },
   // Fulfilment summary (status badge): statuses only, no new state.
   shipments: { select: { status: true }, orderBy: { createdAt: 'asc' } },
   _count: { select: { lines: true } },
@@ -726,7 +726,7 @@ function mapSoRow(so: {
     trackingNumber: string | null
     carrier: string | null
   } | null
-  wmsOrderPush: { state: string; lastError: string | null; connector?: string; attempts?: number; externalOrderId?: string | null } | null
+  wmsOrderPush: { state: string; lastError: string | null; connector?: string; attempts?: number; dispatchedCallFloor?: number; externalOrderId?: string | null } | null
   shipments?: { status: string }[]
 }): SoRow {
   const totalBase = Number(so.totalBase)
@@ -745,7 +745,7 @@ function mapSoRow(so: {
     shipmentOutstandingQty: null,
     wmsPush: so.wmsOrderPush
       ? (so.wmsOrderPush.connector !== undefined && wmsPushIsPreCutover(
-        { state: so.wmsOrderPush.state, attempts: so.wmsOrderPush.attempts ?? 0, externalOrderId: so.wmsOrderPush.externalOrderId ?? null },
+        { state: so.wmsOrderPush.state, attempts: so.wmsOrderPush.attempts ?? 0, dispatchedCallFloor: so.wmsOrderPush.dispatchedCallFloor ?? 0, externalOrderId: so.wmsOrderPush.externalOrderId ?? null },
         { paidAt: so.paidAt },
         wmsCreateObligationFloor(so.wmsOrderPush.connector),
       )

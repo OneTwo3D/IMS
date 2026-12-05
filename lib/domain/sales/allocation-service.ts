@@ -3058,7 +3058,7 @@ export const NO_REFUND_CLOSE_ORDER_SELECT = {
   status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
   wmsOrderPush: {
     select: {
-      id: true, state: true, externalOrderId: true, attempts: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
+      id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
     },
@@ -3173,7 +3173,7 @@ export function noRefundCloseFacts(order: {
   revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
   wmsOrderPush: {
-    state: string; externalOrderId: string | null; attempts: number; pushedAt: Date | null; despatchSettledAt: Date | null
+    state: string; externalOrderId: string | null; dispatchedCallFloor: number; pushedAt: Date | null; despatchSettledAt: Date | null
     scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
   } | null
 }, sentScopeDespatched: boolean): NoRefundCloseFacts {
@@ -3188,7 +3188,7 @@ export function noRefundCloseFacts(order: {
       ? {
         state: link.state,
         externalOrderId: link.externalOrderId,
-        attempts: link.attempts,
+        dispatchedCallFloor: link.dispatchedCallFloor,
         pushedAt: link.pushedAt,
         despatchSettledAt: link.despatchSettledAt,
         scopeOpen: link.scopeDirtyAt !== null || link.scopeFrozenAt !== null,

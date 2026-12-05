@@ -94,13 +94,15 @@ test('OrderNumber: empty prefix equals the bridge number; a prefix breaks it; a 
   assert.deepEqual(checkOrderNumber(plain, '', 'X1001'), { ok: false, imsReference: 'X1001', bridgeReference: '1001', reason: 'differs' })
 })
 
-const existing = (over: Partial<ExistingLink> = {}): ExistingLink => ({ id: 'l1', connector: 'mintsoft', state: 'SYNCED', externalOrderId: '9001', externalOrderNumber: '1001', attempts: 0, lastAttemptAt: new Date(), pushedAt: new Date(), ...over })
+const existing = (over: Partial<ExistingLink> = {}): ExistingLink => ({ id: 'l1', connector: 'mintsoft', state: 'SYNCED', externalOrderId: '9001', externalOrderNumber: '1001', attempts: 0, dispatchedCallFloor: 0, lastAttemptAt: new Date(), pushedAt: new Date(), ...over })
 
 test('decideLink: create, unchanged, adopt a bare placeholder, conflict otherwise', () => {
   const desired = desiredLinkFor(state({ _mintsoft_order_id: '9001' }))
   assert.equal(decideLink(desired, null, 'mintsoft').action, 'create')
   assert.equal(decideLink(desired, existing(), 'mintsoft').action, 'unchanged')
   assert.equal(decideLink(desired, existing({ state: 'PENDING_CREATE', externalOrderId: null, lastAttemptAt: null, pushedAt: null }), 'mintsoft').action, 'adopt')
+  // A link IMS claimed and parked, then re-queued, has attempts 0 but a raised floor: not an untouched placeholder.
+  assert.equal(decideLink(desired, existing({ state: 'PENDING_CREATE', externalOrderId: null, lastAttemptAt: null, pushedAt: null, dispatchedCallFloor: 1 }), 'mintsoft').action, 'conflict')
   const differs = decideLink(desired, existing({ externalOrderId: '8888' }), 'mintsoft')
   assert.equal(differs.action, 'conflict')
   // A claimed create (dispatch stamp) is in flight, not a placeholder.

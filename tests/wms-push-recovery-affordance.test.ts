@@ -19,8 +19,8 @@ import {
  * columns is decided HERE, once.
  */
 
-const AMBIGUOUS = { attempts: 3, externalOrderId: null, pushedAt: null }
-const NOTHING_SENT = { attempts: 0, externalOrderId: null, pushedAt: null }
+const AMBIGUOUS = { attempts: 3, dispatchedCallFloor: 3, externalOrderId: null, pushedAt: null }
+const NOTHING_SENT = { attempts: 0, dispatchedCallFloor: 0, externalOrderId: null, pushedAt: null }
 
 /**
  * PR #680 (WMS connector removal): `acme-wms` stands in for the connector whose create cannot be repeated. It is
@@ -50,7 +50,7 @@ test('o3d-2k5r r5 affordance: a dead letter carrying a warehouse id is refused â
   // action on the case it was written for. This is the case it did not know about: the link names a
   // warehouse order, so a re-queue is a SECOND one.
   const decision = decideWmsPushReplay(
-    { connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, externalOrderId: 'wms-9', pushedAt: null },
+    { connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, dispatchedCallFloor: 5, externalOrderId: 'wms-9', pushedAt: null },
     'SO-1',
   )
   assert.equal(decision.replayable, false)
@@ -82,7 +82,7 @@ test('o3d-2k5r r5 affordance: the Why column is derived from the evidence, not t
   assert.equal(describeBlockedWmsPush({ connector: 'mintsoft', state: 'VALIDATION_FAILED', ...NOTHING_SENT }), 'Payload invalid')
   assert.equal(describeBlockedWmsPush({ connector: 'mintsoft', state: 'DEAD_LETTER', ...AMBIGUOUS }), 'Push failed')
   assert.equal(
-    describeBlockedWmsPush({ connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, externalOrderId: 'wms-9', pushedAt: null }),
+    describeBlockedWmsPush({ connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, dispatchedCallFloor: 5, externalOrderId: 'wms-9', pushedAt: null }),
     'Linked, unverified',
   )
 })
@@ -110,6 +110,7 @@ test('o3d-2k5r r5 row: an unsafe-create park reaches the inbox with NO replay af
     connector: 'acme-wms',
     state: 'AMBIGUOUS_CREATE',
     attempts: 1,
+    dispatchedCallFloor: 1,
     externalOrderId: null,
     pushedAt: null,
     lastError: null,
@@ -128,6 +129,7 @@ test('o3d-2k5r r5 row: the same park on Mintsoft keeps its button', async () => 
     connector: 'mintsoft',
     state: 'AMBIGUOUS_CREATE',
     attempts: 1,
+    dispatchedCallFloor: 1,
     externalOrderId: null,
     pushedAt: null,
     lastError: null,
@@ -227,7 +229,7 @@ test('INBOX ROW: a withdrawn order whose cancel could not be confirmed says the 
   const { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX } = await import('../lib/domain/wms/withdrawn-cancel-text.ts')
   for (const state of ['PENDING_VERIFY', 'DEAD_LETTER']) {
     const row = buildBlockedWmsPushRow({
-      orderId: 'so-9', connector: 'mintsoft', state, attempts: 5, externalOrderId: 'M-7', pushedAt: new Date(),
+      orderId: 'so-9', connector: 'mintsoft', state, attempts: 5, dispatchedCallFloor: 5, externalOrderId: 'M-7', pushedAt: new Date(),
       lastError: `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order but the warehouse cancel could not be confirmed (timeout) â€” IMS will retry`,
       lastAttemptAt: new Date(), order: { id: 'so-9', orderNumber: 'SO-9', externalOrderNumber: null },
     })
@@ -238,7 +240,7 @@ test('INBOX ROW: a withdrawn order whose cancel could not be confirmed says the 
   }
   // Control: the same state without the marker keeps the ownership wording.
   const plain = buildBlockedWmsPushRow({
-    orderId: 'so-9', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: 5, externalOrderId: 'M-7', pushedAt: new Date(),
+    orderId: 'so-9', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: 5, dispatchedCallFloor: 5, externalOrderId: 'M-7', pushedAt: new Date(),
     lastError: 'unverified', lastAttemptAt: new Date(), order: { id: 'so-9', orderNumber: 'SO-9', externalOrderNumber: null },
   })
   assert.equal(plain.why, 'Warehouse order not proved to be ours')

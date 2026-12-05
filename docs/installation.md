@@ -2700,6 +2700,8 @@ build -> validate -> STOP AND DRAIN EVERY WRITER -> migrate -> verify -> start -
 `scripts/update.sh`, `scripts/deploy.sh` **and `scripts/install.sh`'s upgrade cutover** implement
 exactly that, and `tests/scripts/deploy-order.test.ts` fails if the steps are reordered.
 
+**Migration `20261205120000_wms_push_link_dispatched_call_floor` is roll-forward-only.** It adds `wms_order_push_links.dispatched_call_floor`, which now carries "a create call may have been dispatched" while `attempts` stays the retry count. A predecessor build reads only `attempts`, so before starting one (service stopped, after the cutover rollback steps above) run `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/rollback-wms-dispatched-call-floor.sql`. It sets `attempts = GREATEST(attempts, dispatched_call_floor)` on links with no warehouse order id and no push stamp, so the predecessor's hard-delete guard, erasure summary and no-refund close keep refusing orders whose create may have reached the warehouse. Skipping it lets the predecessor read such links as "no call was ever made". There is no automatic predecessor-build guard in `deploy.sh`; this step is documented only.
+
 ### One cutover namespace
 
 All three entrypoints read and write the same four paths, so a fence left standing by any one

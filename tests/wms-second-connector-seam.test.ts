@@ -240,6 +240,7 @@ test('seam/affordance: the exception inbox offers NO replay control for the unsa
     state: 'AMBIGUOUS_CREATE',
     externalOrderId: null,
     attempts: 3,
+    dispatchedCallFloor: 3,
     pushedAt: null,
   }
   const decision = decideWmsPushReplay(link, 'SO-1', registry)
