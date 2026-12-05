@@ -1,0 +1,3 @@
+### WooCommerce product sync keyset walk (woocommerce)
+
+- The WooCommerce product poll and reconcile now read products like the order sweep: keyset paging on modified time (always page 1 of a moving "modified after" position, oldest first) instead of offset pages. A product edited while the sweep runs can no longer shift the pages and be skipped, and products sharing one modified second are read in full. A run that hits the page ceiling now carries its cursor to the newest point it fully read and warns, instead of stalling for ever. A store that ignores the requested order is raised as an ERROR and the cursor is held.

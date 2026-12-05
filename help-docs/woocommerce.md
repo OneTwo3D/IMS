@@ -503,19 +503,22 @@ already refuse to advance on. The initial import goes further: an incomplete rea
 outright**, because that pass is what unlocks ongoing live order sync, and a backfill cut short at its
 first page has still "imported at least one order".
 
-**When the order sweep runs out of ceiling, it carries on from where it got to.** The order sweep reads orders
-oldest-modified first, one keyset window at a time. If the window holds more orders than the page ceiling covers, the
-run moves the cursor to the newest point it fully read (less a safety margin of about an hour, so orders sharing the
-same modified second are read again) and records a WARNING in the activity log; the next run continues from there, and
-the backlog clears over a few runs. It does this only when the orders came back in ascending modified order; if they
-did not, or if no progress is possible (more orders within that margin of one modified time than the ceiling covers),
-it is raised as an ERROR naming the stuck cursor, because retrying then rebuilds the identical window: narrow the
-window so the cursor can advance, or raise the ceiling for that store.
+**When the order or product sweep runs out of ceiling, it carries on from where it got to.** Both sweeps read
+oldest-modified first, one keyset window at a time (every request is page 1 of "modified after this point", so an item
+edited while the sweep runs cannot shift the pages and hide another item). Items sharing one modified second are read
+by a bounded window read until the store's own count for the window has been seen. If the window holds more items than
+the page ceiling covers, the run moves the cursor to the newest point it fully read (less a safety margin of about an
+hour, so items sharing the same modified second are read again) and records a WARNING in the activity log; the next run
+continues from there, and the backlog clears over a few runs. It does this only when the items came back in ascending
+modified order; if no progress is possible (more items within that margin of one modified time than the ceiling
+covers), it is raised as an ERROR naming the stuck cursor, because retrying then rebuilds the identical window: narrow
+the window so the cursor can advance, or raise the ceiling for that store. Re-reading the margin is harmless: product
+and order imports are idempotent (they update the item IMS already holds).
 
-**The product sync is unchanged: when it runs out of ceiling, retrying cannot clear it.** It reads a window defined by
-its own cursor and the incomplete read holds that cursor, so the next run rebuilds the same window and stops in the
-same place. It is raised as an ERROR in the activity log naming the stuck cursor, and the remedy is a human one: narrow
-the window so the cursor can advance, or raise the ceiling for that store.
+**A store that ignores the requested order is an error, not a guess.** If the product sync receives items that are not
+in ascending modified order (for example a plugin that forces its own product sort), the run is raised as an ERROR
+(`wc_product_sync_unordered_read`) and the cursor is held, because a position taken from an unordered read could pass
+products that were never read. Check for a plugin that overrides the product sort order.
 
 **A historical import that did not read its whole window says so.** That job has no cursor to hold, so
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you

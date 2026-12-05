@@ -31,7 +31,7 @@ export function wcPullCursorCandidate(readStartedAtMs: number): string {
 /**
  * The cursor a walk that ran out of page ceiling may carry itself to, or null when it must not move.
  *
- * `provenMs` is the point up to which the order sweep (keyset-paged, rows observed ascending by `modified`) is known to have read everything. The cursor moves only to a
+ * `provenMs` is the point up to which the sweep (keyset-paged, rows observed ascending by `modified`; orders and products) is known to have read everything. The cursor moves only to a
  * time STRICTLY LATER than the stored one: no progress means the caller keeps its ERROR (the window holds more than the ceiling can cover).
  */
 export function wcPartialAdvanceCursor(provenMs: number | null | undefined, storedCursor: string | null | undefined): string | null {
@@ -44,7 +44,7 @@ export function wcPartialAdvanceCursor(provenMs: number | null | undefined, stor
 /** What a walk reports when it ran out of ceiling but moved its cursor to the boundary it had proven (the next run continues from there). */
 export function describeWcPageWalkCeilingPartialAdvance(collection: string, cursorKey: string, advancedTo: string): string {
   return `The WooCommerce ${collection} walk reached its page ceiling before the window was exhausted, so this run is INCOMPLETE. `
-    + `Orders are read oldest-modified first with keyset paging, so the cursor "${cursorKey}" was advanced to ${advancedTo} (the newest point fully read, `
+    + `Rows are read oldest-modified first with keyset paging, so the cursor "${cursorKey}" was advanced to ${advancedTo} (the newest point fully read, `
     + 'less a safety margin) and the next run continues from there. The backlog is still being worked through.'
 }
 
