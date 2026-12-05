@@ -2994,7 +2994,7 @@ export async function postMoneyUnderLedgerFence(
      * and a caller should make its sizing refusals BEFORE the stamp (the credit-note settlement does so
      * under its order lock) so this one refuses only when something really moved in between.
      */
-    recheckUnderLock?: () => Promise<{ ok: true } | { ok: false; error: string }>
+    recheckUnderLock?: () => Promise<{ ok: true } | { ok: false; error: string; /** The caller's own refusal result (e.g. a wait), returned as it is instead of a plain failure. */ outcome?: MoneyPostOutcome }>
   },
   /**
    * The remote call. o3d-llyw: receives the connection it MUST be sent under when the authorisation
@@ -3023,7 +3023,7 @@ export async function postMoneyUnderLedgerFence(
     if (!authorised.proceed) return { success: false, error: authorised.error }
     if (params.recheckUnderLock) {
       const rechecked = await params.recheckUnderLock()
-      if (!rechecked.ok) return { success: false, error: rechecked.error }
+      if (!rechecked.ok) return rechecked.outcome ?? { success: false, error: rechecked.error }
     }
     // THE LAST THING CHECKED BEFORE THE CALL. PostgreSQL frees a session advisory lock the instant
     // its connection dies, so a pinned connection that failed during the ledger read means the

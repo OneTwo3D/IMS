@@ -4,7 +4,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { judgeBillPaymentAgainstLedger, type BillLedgerReading } from '@/lib/domain/accounting/bill-payment-ledger-guard'
 import { readBillLedgerStanding } from '@/lib/connectors/xero/bill-ledger-reading'
 import { claimHeldFrom } from '@/lib/domain/accounting/sync-claim-fence'
-import { billPaymentAttemptedRowGuard, billPaymentLedgerRefusal, type BillPaymentGuardDeps } from '@/lib/connectors/xero/sync-processor'
+import { billApprovalWaitDelayMs, billPaymentAttemptedRowGuard, billPaymentLedgerRefusal, type BillPaymentGuardDeps } from '@/lib/connectors/xero/sync-processor'
 
 /**
  * A queued bill payment must never be posted onto a bill the ledger already shows as settled (an operator recorded the payment by hand and then marked
@@ -220,4 +220,20 @@ test('attempted-row guard: a bill that can take the payment goes ahead; settled,
   }
   assert.equal((await run(harness({ due: 100, status: 503 })))?.success, false)
   assert.equal((await run(harness({ due: 100, statusText: 'DRAFT' })))?.notPosted?.reason, 'awaiting-bill-approval')
+})
+
+test('approval wait backoff: 30 min, doubling with the episode age, capped at 6 h, never below the first delay', () => {
+  const MIN = 60_000
+  assert.equal(billApprovalWaitDelayMs(0), 30 * MIN)
+  assert.equal(billApprovalWaitDelayMs(29 * MIN), 30 * MIN)
+  assert.equal(billApprovalWaitDelayMs(31 * MIN), 60 * MIN)
+  assert.equal(billApprovalWaitDelayMs(2 * 60 * MIN), 120 * MIN)
+  assert.equal(billApprovalWaitDelayMs(4 * 60 * MIN), 240 * MIN)
+  assert.equal(billApprovalWaitDelayMs(10 * 60 * MIN), 360 * MIN)
+  assert.equal(billApprovalWaitDelayMs(29 * 86_400_000), 360 * MIN)
+})
+
+test('approval wait: a later wait of the episode carries the backed-off delay', async () => {
+  const h = harness({ due: 100, statusText: 'DRAFT', firstWaitAt: async () => new Date(Date.now() - 24 * 3_600_000) })
+  assert.equal((await h.run(100))?.notPosted?.retryDelayMs, 6 * 3_600_000)
 })

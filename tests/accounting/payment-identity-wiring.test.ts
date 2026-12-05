@@ -19,3 +19,11 @@ test('the INVOICE_PAYMENT fence call carries the under-lock capacity recheck, co
   assert.ok(run > fence.indexOf('const authorised = await authoriseMoneyPost(params)'), 'the fence runs it after authorising')
   assert.ok(run < fence.indexOf("held.assertHeld('posting money to the accounting connector')"), 'and before the lock is asserted held for the post')
 })
+
+test('the BILL_PAYMENT attempted-row guard runs as the fence recheck, which is before the lock\'s last liveness check', async () => {
+  const source = await readFile(new URL('../../lib/connectors/xero/sync-processor.ts', import.meta.url), 'utf8')
+  const branch = source.slice(source.indexOf("case 'BILL_PAYMENT': {"), source.indexOf("case 'CREDIT_NOTE': {"))
+  const recheck = branch.indexOf('recheckUnderLock')
+  assert.ok(recheck > 0 && branch.indexOf('billPaymentAttemptedRowGuard', recheck) > recheck, 'the guard is the recheck')
+  assert.ok(!branch.slice(branch.indexOf('}, async () => {')).includes('billPaymentAttemptedRowGuard'), 'and is not called inside the post callback')
+})

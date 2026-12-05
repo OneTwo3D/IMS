@@ -60,6 +60,10 @@ const state = {
   ledgerAmountDue: null as number | null,
   /** A payment an operator recorded by hand on the bill (no IMS settlement marker): the bill then states it, and lists it. */
   ledgerHandPayment: null as number | null,
+  /** The money-post lock is lost once this many bill reads have been made (null = never); the pinned connection dying DURING a read. */
+  loseLockAfterInvoiceReads: null as number | null,
+  invoiceReads: 0,
+  lockLost: false,
   ledgerStatus: 'AUTHORISED',
   /** o3d-n2ci4: exception-inbox rows recorded (recordAccountingPostingRefusal, captured below). */
   refusals: [] as Array<{ key: Record<string, unknown>; record: Record<string, unknown> }>,
@@ -194,8 +198,8 @@ mock.module('@/lib/domain/accounting/posting-refusal-inbox', {
 mock.module('@/lib/db/pinned-advisory-lock', {
   namedExports: {
     acquirePinnedAdvisoryLockOrNull: async () => ({
-      assertHeld: () => undefined,
-      lost: false,
+      assertHeld: () => { if (state.lockLost) throw new Error('the money-post lock was lost') },
+      get lost() { return state.lockLost },
       release: async () => undefined,
     }),
   },
@@ -258,6 +262,8 @@ mock.module('@/lib/security/connector-fetch', {
       // `AmountDue` EQUAL, at the amount the payload is for, and that is what makes the fence pass on
       // evidence, which is what the paragraph above always claimed this stub did.
       if (/^Invoices\//.test(path) && (init?.method ?? 'GET') === 'GET') {
+        state.invoiceReads++
+        if (state.loseLockAfterInvoiceReads !== null && state.invoiceReads >= state.loseLockAfterInvoiceReads) state.lockLost = true
         return {
           ok: true,
           status: 200,
@@ -302,6 +308,9 @@ function reset(payload: Record<string, unknown>, activeTenantId: string | null =
   state.answerDatabaseClock = false
   state.ledgerAmountDue = null
   state.ledgerHandPayment = null
+  state.loseLockAfterInvoiceReads = null
+  state.invoiceReads = 0
+  state.lockLost = false
   state.ledgerStatus = 'AUTHORISED'
 }
 
@@ -560,11 +569,12 @@ for (const type of ['BILL_PAYMENT', 'INVOICE_PAYMENT'] as const) {
 
 // BILL PAYMENT LEDGER GUARD, WIRED INTO THE CASE (whole processor, mock wire): a refusal sends nothing, never marks the row posted, and raises the inbox item.
 const GUARD_BILL = { ...BILL, amount: 100, currency: 'GBP' }
-async function guardedBillPost(ledger: { due?: number; status?: string; currency?: string; attempted?: boolean; handPayment?: number }) {
+async function guardedBillPost(ledger: { loseLockAfterReads?: number; due?: number; status?: string; currency?: string; attempted?: boolean; handPayment?: number }) {
   const result = await post(GUARD_BILL, 'BILL_PAYMENT', ledger.currency ?? 'GBP', () => {
     state.ledgerAmountDue = ledger.due ?? 250
     state.ledgerStatus = ledger.status ?? 'AUTHORISED'
     if (ledger.handPayment !== undefined) state.ledgerHandPayment = ledger.handPayment
+    if (ledger.loseLockAfterReads !== undefined) state.loseLockAfterInvoiceReads = ledger.loseLockAfterReads
     state.rows[0]!.referenceType = 'PurchaseInvoice'
     state.rows[0]!.referenceId = 'bill-1'
     if (ledger.attempted) state.rows[0]!.remoteAttemptedAt = new Date('2026-01-01T00:00:00Z')
@@ -621,6 +631,12 @@ for (const [label, handPayment] of [['fully paid by hand', 250], ['overpaid by i
     assert.ok(state.activities.some((a) => a.action === 'bill_payment_refused_ledger_settled_after_attempt'))
   })
 }
+// The guard's Xero read comes BEFORE the lock's last liveness check: a lock lost while it reads (read 1 is the fence's, read 2 the guard's) sends nothing.
+test('bill payment guard: the money-post lock lost during the attempted-row guard read sends NOTHING', async () => {
+  const { payments, row } = await guardedBillPost({ due: 250, attempted: true, loseLockAfterReads: 2 })
+  assert.equal(payments.length, 0, 'no POST reached the wire')
+  assert.notEqual(row.status, 'SYNCED')
+})
 test('bill payment guard: an ATTEMPTED row whose bill still has the amount due posts exactly once, as before', async () => {
   const { payments, result } = await guardedBillPost({ due: 250, attempted: true })
   assert.equal(result.succeeded, 1, state.rows[0]!.errorMessage ?? '')

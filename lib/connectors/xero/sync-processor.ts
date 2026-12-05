@@ -6397,7 +6397,7 @@ async function recordBillPaymentLedgerRefusal(
   client: PostingRefusalClient,
   params: { entryId: string; referenceType: string; referenceId: string; payload?: SyncPayload },
   detail: BillPaymentRefusalDetail,
-  options?: { withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> },
+  options?: { withSavepoint: <T>(fn: () => Promise<T>) => Promise<T>; failureConsequence?: string },
 ): Promise<RefusalRecordOutcome> {
   const posting = accountingPostingKeyForRow({ type: 'BILL_PAYMENT', referenceType: params.referenceType, referenceId: params.referenceId, payload: params.payload ?? {} })
   return recordAccountingPostingRefusal(client, posting, {
@@ -6431,7 +6431,8 @@ async function retireBillPaymentAndRaiseItem(
       const retired = await retireOverSettlingInvoicePayment(tx, { entryId: params.entryId, claim: params.lease, reason: detail.message })
       if (!retired) return false
       const outcome = await recordBillPaymentLedgerRefusal(
-        tx as unknown as PostingRefusalClient, params, detail, { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
+        tx as unknown as PostingRefusalClient, params, detail,
+        { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn), failureConsequence: 'The bill payment\'s retirement was ROLLED BACK with it: the sync row is NOT cancelled, nothing was sent, and the row will be retried (the guard runs again).' },
       )
       if (!outcome.recorded && outcome.because === 'failed') throw new BillPaymentItemNotRecordedError('the exception-inbox item could not be written')
       return true
@@ -6452,15 +6453,24 @@ async function billPaymentActivityScope(entryId: string, referenceType: string, 
   return { entityType: 'SYSTEM', entityId: entryId }
 }
 
-/** How long a bill payment waits for its bill to be approved before it is offered again. */
+/** How long a bill payment waits for its bill to be approved before it is offered again: the first delay, which doubles up to the ceiling below. */
 export const AWAITING_BILL_APPROVAL_RETRY_DELAY_MS = 30 * 60_000
+/** The ceiling of that backoff (each re-offer costs Xero API calls, shared with the live sync). */
+export const AWAITING_BILL_APPROVAL_MAX_DELAY_MS = 6 * 3_600_000
+/** The delay before the next offer, from the age of the episode (its first recorded wait): 30 min doubling each time the age doubles, capped at 6 h. Derived from the stored first-wait time, so it survives restarts. */
+export function billApprovalWaitDelayMs(ageMs: number): number {
+  let delay = AWAITING_BILL_APPROVAL_RETRY_DELAY_MS
+  let covered = AWAITING_BILL_APPROVAL_RETRY_DELAY_MS
+  while (ageMs >= covered && delay < AWAITING_BILL_APPROVAL_MAX_DELAY_MS) { delay *= 2; covered += delay }
+  return Math.min(delay, AWAITING_BILL_APPROVAL_MAX_DELAY_MS)
+}
 /** How long, from its first wait, a bill payment waits for the bill's approval before it becomes an ordinary failure (spends retries, ends FAILED for a person). */
 export const AWAITING_BILL_APPROVAL_MAX_MS = 30 * 86_400_000
 export const AWAITING_BILL_APPROVAL_EVIDENCE_ACTION = 'xero_sync_awaiting_bill_approval_before_post'
 
 /**
  * A bill that is DRAFT or SUBMITTED (awaiting approval) cannot take the payment yet, and approving it can take days. The payment is therefore a WAIT, not a failure: the claim is
- * released through the one fenced hand-back (nothing was sent, so no retry is spent and the row stays PENDING with the reason on it), offered again every 30 minutes, with one
+ * released through the one fenced hand-back (nothing was sent, so no retry is spent and the row stays PENDING with the reason on it), offered again after 30 minutes, then with doubling delays up to 6 hours (from the first wait's age), with one
  * evidence row for the episode. It is CAPPED (30 days from the first wait): past that it fails like any other, so a bill nobody ever approves still ends in front of a person.
  */
 async function billApprovalWait(entryId: string, message: string, firstWaitAt?: (entryId: string) => Promise<Date | null | undefined>): Promise<EntryResult> {
@@ -6478,7 +6488,7 @@ async function billApprovalWait(entryId: string, message: string, firstWaitAt?: 
       error: `${message} This payment has waited for the approval since ${firstWait.toISOString()}, over ${AWAITING_BILL_APPROVAL_MAX_MS / 86_400_000} days, so IMS stopped waiting. Approve the bill in the accounting system, then retry this entry.`,
     }
   }
-  return { success: false, error: message, notPosted: { reason: 'awaiting-bill-approval', operation: 'bill-payment', message, retryDelayMs: AWAITING_BILL_APPROVAL_RETRY_DELAY_MS, recordEvidence: firstWait === null } }
+  return { success: false, error: message, notPosted: { reason: 'awaiting-bill-approval', operation: 'bill-payment', message, retryDelayMs: firstWait === null ? AWAITING_BILL_APPROVAL_RETRY_DELAY_MS : billApprovalWaitDelayMs(Date.now() - firstWait.getTime()), recordEvidence: firstWait === null } }
 }
 
 /** Test seam for the bill payment ledger guard: every collaborator, defaulting to the real one. */
@@ -8103,14 +8113,17 @@ export async function processClaimedEntry(
         // the fence must authorise against the very day the call below creates, and a second
         // wall-clock read here is a second day whenever the two straddle a UTC midnight.
         postingDate: paymentDate,
+        // A row an earlier attempt may have sent was not judged by the guard above. The fence has just found no settlement of its own on the ledger, so a bill that is
+        // settled or overpaid now is somebody else's payment: see billPaymentAttemptedRowGuard. It is a recheck UNDER the lock because its Xero read must come BEFORE the
+        // fence's last liveness check of that lock (a read after it could outlive the lock); a refusal or wait is returned as the row's result, nothing sent.
+        ...(billAttemptedBefore ? {
+          recheckUnderLock: async () => {
+            const refused = await billPaymentAttemptedRowGuard({ entryId, referenceType, referenceId, accountingInvoiceId, amount, payload })
+            return refused ? { ok: false as const, error: refused.error ?? 'Not sent', outcome: refused } : { ok: true as const }
+          },
+        } : {}),
       }, async () => {
         try {
-          // A row an earlier attempt may have sent was not judged by the guard above. The fence has just found no settlement of its own on the ledger, so a bill that is
-          // settled or overpaid now is somebody else's payment: see billPaymentAttemptedRowGuard. Before the claim fence, which stays the last statement before the wire call.
-          if (billAttemptedBefore) {
-            const attemptedRefusal = await billPaymentAttemptedRowGuard({ entryId, referenceType, referenceId, accountingInvoiceId, amount, payload })
-            if (attemptedRefusal) return attemptedRefusal
-          }
           // BOTH FENCES, AND THE CLAIM FENCE IS LAST (o3d-0m56 + o3d-550x/o3d-xl63).
           //
           // The enclosing `postMoneyUnderLedgerFence` answers "has this settlement already reached the
