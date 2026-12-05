@@ -3,6 +3,7 @@ import { mergeHoldMaintenanceNote, runMergeHoldMaintenanceSafe, type MergeHoldMa
 import { mergeCandidateNote, runMergeCandidateDetectionSafe, type MergeCandidateNote } from '@/lib/domain/wms/merge-candidates'
 import { randomUUID } from 'node:crypto'
 import { lineExpandsBeyondItself } from '@/lib/fulfillment/despatch-quantity-check'
+import { parseFulfillmentRequirementSnapshot } from '@/lib/products/fulfillment-requirement-snapshot'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
 import { isOutboundWriteHeldError } from '@/lib/security/outbound-write-grant'
 import { STORE_CREDIT_PUSH_WITHHELD_REASON, storeCreditPushMustBeWithheld } from '@/lib/domain/wms/store-credit-push-guard'
@@ -947,31 +948,54 @@ export type AdoptedLinesMap = {
  *  - A fee line is never an item.
  * Pure.
  */
-export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: ReadonlyArray<WmsOrderItemRef>): AdoptedLinesMap {
+/** The component PRODUCT ids a kit line's pinned recipe names (to look up their SKUs for mapWarehouseItemsToOrderLines). An unreadable pin names none. */
+export function kitComponentProductIds(lines: ReadonlyArray<CandidateLine>): string[] {
+  const ids = new Set<string>()
+  for (const line of lines) {
+    try {
+      if (!lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })) continue
+      const snapshot = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id ?? null)
+      for (const requirement of snapshot?.requirements ?? []) ids.add(requirement.productId)
+    } catch { /* an unreadable pin names no components; the mapper then cannot say which items are the kit's */ }
+  }
+  return [...ids]
+}
+
+export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: ReadonlyArray<WmsOrderItemRef>, options: { componentSkuByProduct?: ReadonlyMap<string, string> } = {}): AdoptedLinesMap {
   const keyOf = (sku: string | null | undefined): string => normaliseSkuForHold(sku ?? '').toLowerCase()
   const refunded = refundedQtyByLine(order)
   const shipped = preShippedByLine(order.preShipped)
-  type Candidate = { id: string; own: string; sent: string; keys: Set<string>; kit: boolean; expected: number }
+  type Candidate = { id: string; own: string; sent: string; keys: Set<string>; exact: Set<string>; kit: boolean; absorbAll: boolean; expected: number }
   const candidates: Candidate[] = []
   for (const line of order.lines) {
     if (!line.id || !line.sku || isMirroredFeeLine(line)) continue
     const sent = sentSkuForLine(line, order.skuRemap)
     const keys = new Set<string>()
+    const exact = new Set<string>([keyOf(line.sku), keyOf(sent)])
     const remap = line.productId ? order.skuRemap?.[line.productId] : undefined
     for (const sku of [line.sku, sent, line.product?.sku, remap?.sku, ...(remap?.earlier ?? [])]) {
       const key = keyOf(sku)
       if (key) keys.add(key)
     }
     let kit = false
+    let absorbAll = false
     try {
       kit = lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
+      if (kit) {
+        // The kit's own SKU and the SKUs of the components its pinned recipe names. A recipe that cannot be resolved is "cannot say": every unclaimed item is taken to be the kit's.
+        const snapshot = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id)
+        const componentSkus = (snapshot?.requirements ?? []).map((requirement) => options.componentSkuByProduct?.get(requirement.productId))
+        if (!snapshot || componentSkus.length === 0 || componentSkus.some((sku) => !sku)) absorbAll = true
+        for (const sku of componentSkus) { const key = keyOf(sku); if (key) keys.add(key) }
+      }
     } catch {
-      kit = true // a pin that cannot be read is "cannot say": not compared
+      kit = true
+      absorbAll = true // a pin that cannot be read is "cannot say": not compared
     }
     const expected = Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0) - (shipped.get(line.id) ?? 0))
-    candidates.push({ id: line.id, own: line.sku, sent, keys, kit, expected })
+    candidates.push({ id: line.id, own: line.sku, sent, keys, exact, kit, absorbAll, expected })
   }
-  const hasKit = candidates.some((candidate) => candidate.kit)
+  const kits = candidates.filter((candidate) => candidate.kit)
 
   const groups = new Map<string, { label: string; qty: number; items: WmsOrderItemRef[] }>()
   const unmapped: WmsOrderItemRef[] = []
@@ -987,10 +1011,13 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
 
   const record: Record<string, { own: string; sent: string; qty?: number }> = {}
   for (const [key, group] of groups) {
-    const lines = candidates.filter((candidate) => !candidate.kit && candidate.keys.has(key))
+    // A line already holding another SKU's items is not given a second SKU: the line's own/sent SKU matches first, its aliases (product SKU, remap history) only as a fallback.
+    const free = candidates.filter((candidate) => !candidate.kit && !record[candidate.id])
+    const exact = free.filter((candidate) => candidate.exact.has(key))
+    const lines = exact.length > 0 ? exact : free.filter((candidate) => candidate.keys.has(key))
     if (lines.length === 0) {
-      // Accounted for by a kit line (the kit or its components) when the order has one; otherwise nothing in IMS explains the item.
-      if (!hasKit) unmapped.push(...group.items)
+      // Accounted for only by a kit line: its own SKU, or a component its pinned recipe names (or any item, when the recipe cannot be resolved).
+      if (!kits.some((kit) => kit.keys.has(key) || kit.absorbAll)) unmapped.push(...group.items)
       continue
     }
     let remaining = group.qty
@@ -1002,9 +1029,10 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
   }
   for (const candidate of candidates) if (candidate.kit && candidate.expected > 0) record[candidate.id] = { own: candidate.own, sent: candidate.sent, qty: candidate.expected }
 
-  // Does the warehouse hold what IMS would send now? Per line: the same SKU (case-insensitive) and quantity.
+  // Does the warehouse hold what IMS would send now? Per line: the same SKU (case-insensitive) and quantity. (A kit line is never compared, so any order with a kit is
+  // treated by the caller as due for an amendment whatever this says.)
   const wanted = new Map(candidates.filter((candidate) => candidate.expected > 0).map((candidate) => [candidate.id, candidate]))
-  let differs = unmapped.length > 0 || Object.keys(record).length !== wanted.size
+  let differs = unmapped.length > 0 || kits.length > 0 || Object.keys(record).length !== wanted.size
   if (!differs) {
     for (const [id, entry] of Object.entries(record)) {
       const want = wanted.get(id)
@@ -1024,8 +1052,8 @@ export function unmappedAdoptedItemsRefusal(orderId: string, orderNumber: string
     permanence: 'PERMANENT',
     severity: 'HIGH',
     intent: { orderNumber, items: unmapped.map((item) => ({ sku: item.sku, quantity: item.quantity })) } as unknown as Prisma.InputJsonValue,
-    detail: 'IMS linked this order to the warehouse order that already held it after an unrecorded create, but the warehouse order holds items IMS cannot match to a line of the order '
-      + `(${unmapped.map((item) => `${item.quantity} x ${item.sku}`).join(', ')}). The link is in place and IMS will correct the lines it can; check those items in the warehouse and remove them there if they do not belong.`,
+    detail: 'IMS linked this order to the warehouse order that already held it after an unrecorded create. That warehouse order holds items IMS cannot match to a line of the order '
+      + `(${unmapped.map((item) => `${item.quantity} x ${item.sku}`).join(', ')}). IMS removes them from the warehouse order with the order's next amendment (while it is still New) and closes this row once that is done; if the order has already left New they stay, so check them in the warehouse.`,
     now,
   }
 }
@@ -1612,7 +1640,7 @@ type PushConnector = Pick<
   // revalidation pass needs before it may re-open a create whose outcome is unknown. Tri-state on
   // purpose: only MISSING means "verifiably no such order", and a merged/ambiguous match must
   // never be reported as MISSING.
-  'pushOrder' | 'resolvePushInput' | 'updateOrder' | 'cancelOrder' | 'verifyPushedOrder' | 'probeOrderPresence' | 'reconcileAmbiguousCreate' | 'findMergedSurvivor' | 'removeOrderItems' | 'cancelMergedOrder' | 'fetchOrderItemRefs'
+  'pushOrder' | 'resolvePushInput' | 'updateOrder' | 'cancelOrder' | 'verifyPushedOrder' | 'probeOrderPresence' | 'reconcileAmbiguousCreate' | 'findMergedSurvivor' | 'removeOrderItems' | 'cancelMergedOrder' | 'fetchOrderItemRefs' | 'fetchOwnOrderItemRefs'
 >
 
 /**
@@ -2751,9 +2779,10 @@ export async function runWmsOrderPushSweepCore(
           // THE LINK IS ALWAYS BOUND (the reference proved the identity); WHAT THE WAREHOUSE HOLDS IS THEN RECORDED from its own lines (read only), so the amend pass
           // corrects any difference from the order as IMS has it now. Lines that cannot be read: bound with no record, as before.
           let heldItems: WmsOrderItemRef[] | null = null
-          if (typeof connector.fetchOrderItemRefs === 'function') {
+          if (typeof connector.fetchOwnOrderItemRefs === 'function' || typeof connector.fetchOrderItemRefs === 'function') {
             try {
-              heldItems = await connector.fetchOrderItemRefs(resolution.externalOrderId)
+              // A read that reports the order flagged merged answers null: its lines are other orders' too, so they are not recorded.
+              heldItems = connector.fetchOwnOrderItemRefs ? await connector.fetchOwnOrderItemRefs(resolution.externalOrderId) : await connector.fetchOrderItemRefs!(resolution.externalOrderId)
             } catch (error) {
               console.warn(`[wms-order-push] link ${link.id}: the lines of the adopted warehouse order could not be read: ${scrubWmsError(error, 'read failed')}`)
             }
@@ -4240,6 +4269,8 @@ export async function runWmsOrderPushSweepCore(
         // is visible on Sync > Exceptions and ages into an alert. If it cannot be written this throws and the link stays due. NO warehouse comment is written.
         if (update.updated) {
           await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
+          // The line set went through, so the items an adopted order held that no line explained are gone: close that row too.
+          if (!lineGateError) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_ADOPT')
           // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
           if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
         }
@@ -4874,11 +4905,21 @@ export async function bindAdoptedCreateWithLines(client: typeof db, args: AdoptB
     if (!fresh) return null
     const [heldRead] = await withSkuRenameHolds(tx, [fresh], undefined, remap)
     const [held] = await withPreShipped(tx, [heldRead!])
-    const mapped = args.items && args.items.length > 0 ? mapWarehouseItemsToOrderLines(held as unknown as OrderForPush, args.items) : null
+    const componentIds = kitComponentProductIds(held.lines)
+    const componentSkuByProduct = new Map<string, string>()
+    if (componentIds.length > 0) {
+      for (const product of await tx.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })) if (product.sku) componentSkuByProduct.set(product.id, product.sku)
+    }
+    const mapped = args.items && args.items.length > 0 ? mapWarehouseItemsToOrderLines(held as unknown as OrderForPush, args.items, { componentSkuByProduct }) : null
     const record = mapped && Object.keys(mapped.record).length > 0 ? mapped.record : null
-    const changedAfter = fresh.updatedAt ? new Date(fresh.updatedAt.getTime() - 1) : readAt
-    const pushedAt = mapped?.differs && changedAfter < readAt ? changedAfter : readAt
-    const itemsTrusted = !!args.items && args.items.length > 0
+    // THE AMEND PASS ALWAYS RUNS ONCE for an adopted order: the push stamp is set just before the order's last change. The amendment is built from IMS's current
+    // lines and diffed against the warehouse order's live items, so it corrects whatever the mapping cannot see (a refunded or part-refunded kit, a foreign item,
+    // lines that could not be read) and does nothing when the two already agree.
+    const changedBefore = fresh.updatedAt ? new Date(fresh.updatedAt.getTime() - 1) : readAt
+    const pushedAt = changedBefore < readAt ? changedBefore : readAt
+    // The item snapshot is trusted only when the lines were read from a non-merged order and every item was matched to a line of this order; otherwise it is left
+    // untrusted (the amendment that follows rewrites it from a read-back).
+    const itemsTrusted = !!args.items && args.items.length > 0 && (mapped?.unmapped.length ?? 0) === 0
     const bound = await tx.wmsOrderPushLink.updateMany({
       where: { id: args.linkId, ...args.where },
       data: {
@@ -4899,15 +4940,12 @@ export async function bindAdoptedCreateWithLines(client: typeof db, args: AdoptB
         skipDuplicates: true,
       })
     }
-    return { orderId: link.orderId, orderNumber: fresh.orderNumber ?? null, mapped, recorded: record !== null }
+    // The standing row is written in THIS transaction: a failure to write it rolls the bind back (the link stays parked and is bound again by the next sweep).
+    if ((mapped?.unmapped.length ?? 0) > 0) await recordRefusedAction(tx, unmappedAdoptedItemsRefusal(link.orderId, fresh.orderNumber ?? null, mapped!.unmapped, args.at))
+    return { mapped, recorded: record !== null }
   })
   if (!result) return { bound: false, recorded: false, differs: false, unmapped: [] }
-  const unmapped = result.mapped?.unmapped ?? []
-  if (unmapped.length > 0) {
-    await recordRefusedAction(client, unmappedAdoptedItemsRefusal(result.orderId, result.orderNumber, unmapped, args.at))
-      .catch((error) => console.error('[wms-order-push] could not record the unmatched items of an adopted warehouse order', error))
-  }
-  return { bound: true, recorded: result.recorded, differs: result.mapped?.differs ?? false, unmapped }
+  return { bound: true, recorded: result.recorded, differs: result.mapped?.differs ?? false, unmapped: result.mapped?.unmapped ?? [] }
 }
 
 export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {

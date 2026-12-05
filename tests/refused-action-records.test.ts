@@ -232,7 +232,8 @@ test('RESOLUTION: when the amendment later succeeds the standing refusal is clos
   assert.deepEqual(run.resolved, [
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_UNBUILDABLE' },
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND' },
-  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success')
+    { orderId: 'so-u', action: 'WMS_ORDER_ADOPT' },
+  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success, and so does the adopted-order items row (the line set went through)')
 })
 
 test('o3d-hqvrp.113: an amendment IMS cannot even build is RECORDED (standing row, retryable), nothing is sent, and the link stays due', async () => {

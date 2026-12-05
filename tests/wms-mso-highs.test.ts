@@ -8,6 +8,7 @@ import {
   type WmsPushCandidate,
   type WmsPushLinkRef,
 } from '../lib/domain/wms/order-push-sweep.ts'
+import { FULFILLMENT_REQUIREMENT_SNAPSHOT_VERSION } from '../lib/products/fulfillment-requirement-snapshot.ts'
 import { runWmsDispatchSweepCore, type WmsDispatchSweepDeps } from '../lib/domain/wms/dispatch-sweep.ts'
 import type { WmsOrderPart, WmsOrderStatus } from '../lib/connectors/wms/types.ts'
 import type { WmsMergedSurvivorLookup, WmsAmbiguousCreateResolution, WmsOrderCancelResult, WmsOrderPushInput, WmsOrderPushResult } from '../lib/connectors/wms/types.ts'
@@ -172,7 +173,7 @@ const adoptable = (lines: Array<ReturnType<typeof line>>, order: Record<string, 
   ambiguousLink({ order: { ...candidate({ lines, ...order }), shipFromWarehouseId: 'wh-1' } })
 const ADOPT = async () => ({ kind: 'ADOPT' as const, externalOrderId: '555', externalOrderNumber: 'SO-1' })
 const held = (...rows: Array<[string, number]>) => async () => rows.map(([sku, quantity], i) => ({ externalItemId: String(i + 1), sku, quantity }))
-const KIT_PIN = (kitId: string, componentId: string) => ({ productId: kitId, requirements: [{ productId: componentId, factor: 2 }] })
+const KIT_PIN = (kitId: string, componentId: string) => ({ version: FULFILLMENT_REQUIREMENT_SNAPSHOT_VERSION, productId: kitId, graphVersion: 1, capturedAt: '2026-06-01T00:00:00.000Z', requirements: [{ productId: componentId, factor: '2' }] })
 
 async function adopt(link: WmsPushAmbiguousCreateLink, itemRefs: () => Promise<Array<{ externalItemId: string; sku: string; quantity: number }>>) {
   const made = makePort({ ambiguous: [link] })
@@ -256,6 +257,45 @@ test('adopt: lines that cannot be read (throws) or a connector that cannot read 
   const wms = connector({ reconcile: ADOPT })
   delete (wms.connector as { fetchOrderItemRefs?: unknown }).fetchOrderItemRefs
   const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector as never, 'mintsoft', made.port, { now: NOW }))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(made.updates[0].data.sentLineSkus, null)
+})
+
+const kitOrder = (extra: Record<string, unknown> = {}, orderExtra: Record<string, unknown> = {}) => adoptable([
+  line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: KIT_PIN('kit', 'c1'), product: { type: 'KIT', sku: 'KIT-1' }, ...extra }),
+  line('ol-1', 'A', 1),
+], orderExtra).order
+const ITEM = (sku: string, quantity: number, id = '1') => ({ externalItemId: id, sku, quantity })
+
+test('adopt: on a kit order only the kit\'s own SKU or a component of its pinned recipe is the kit\'s; a foreign item is unmapped', () => {
+  const order = kitOrder()
+  const components = new Map([['c1', 'C1']])
+  const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2), ITEM('A', 1, '2'), ITEM('Z', 3, '3')], { componentSkuByProduct: components })
+  assert.deepEqual(mapped.unmapped.map((i) => i.sku), ['Z'])
+  assert.equal(mapped.differs, true)
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('KIT-1', 1), ITEM('A', 1, '2')], { componentSkuByProduct: components }).unmapped.length, 0)
+})
+
+test('adopt: a REFUNDED kit line (its items still in the warehouse order) is absorbed by the mapping but the order is flagged as differing', () => {
+  const order = kitOrder({}, { refunds: [{ lines: [{ salesOrderLineId: 'ol-k', qty: 1 }] }] })
+  const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]) })
+  assert.equal(mapped.unmapped.length, 0)
+  assert.equal(mapped.differs, true, 'a kit is never compared, so the caller forces the amendment')
+  assert.equal(mapped.record['ol-k'], undefined, 'nothing is recorded for a fully refunded kit')
+})
+
+test('adopt: a line renamed since the create is not given two SKUs; each warehouse SKU group keeps its own line', () => {
+  const order = adoptable([line('ol-1', 'OLD', 1, { productId: 'p-1' }), line('ol-2', 'NEW', 1)], { skuRemap: { 'p-1': { sku: 'NEW', earlier: ['OLD'] } } }).order
+  const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('OLD', 1), ITEM('NEW', 1, '2')])
+  assert.deepEqual(mapped.record, { 'ol-1': { own: 'OLD', sent: 'OLD', qty: 1 }, 'ol-2': { own: 'NEW', sent: 'NEW', qty: 1 } })
+  assert.equal(mapped.unmapped.length, 0)
+})
+
+test('adopt: a warehouse order the connector reports as merged is bound with no record (its lines are other orders\' too)', async () => {
+  const made = makePort({ ambiguous: [adoptable([line('ol-1', 'A', 1)])] })
+  const wms = connector({ reconcile: ADOPT })
+  ;(wms.connector as Record<string, unknown>).fetchOwnOrderItemRefs = async () => null
+  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', made.port, { now: NOW }))
   assert.equal(r.ambiguousCreateAdopted, 1)
   assert.equal(made.updates[0].data.sentLineSkus, null)
 })

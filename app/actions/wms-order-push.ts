@@ -214,9 +214,9 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
           // The same bind the sweep makes: the link is bound (the reference proved the identity) and what the warehouse order holds is recorded from its own
           // lines (read only), in one transaction with the order re-read, so the amend pass corrects any difference from the order as IMS has it now.
           let heldItems: Awaited<ReturnType<NonNullable<typeof connector.fetchOrderItemRefs>>> | null = null
-          if (typeof connector.fetchOrderItemRefs === 'function') {
-            try { heldItems = await connector.fetchOrderItemRefs(reconciled.externalOrderId) } catch { heldItems = null }
-          }
+          try {
+            heldItems = connector.fetchOwnOrderItemRefs ? await connector.fetchOwnOrderItemRefs(reconciled.externalOrderId) : connector.fetchOrderItemRefs ? await connector.fetchOrderItemRefs(reconciled.externalOrderId) : null
+          } catch { heldItems = null }
           const linked = await bindAdoptedCreateWithLines(db, {
             linkId: link.id,
             connector: link.connector,

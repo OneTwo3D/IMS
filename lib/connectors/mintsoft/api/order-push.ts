@@ -877,6 +877,18 @@ export async function readMintsoftOrderItemRefs(externalOrderId: string): Promis
 }
 
 /**
+ * READ-ONLY. The lines of an order, only when it is provably ours and NOT flagged merged (MergedOrder is not True): a merged order answers null, because its lines
+ * are other orders' too. Throws when the order is not found or its lines are unreadable.
+ */
+export async function readMintsoftOwnOrderItemRefs(externalOrderId: string): Promise<WmsOrderItemRef[] | null> {
+  const clientId = await getPushClientId('Mintsoft order lines read')
+  const gate = await fetchMintsoftOrderStatusId(externalOrderId, clientId, null)
+  if (!gate.found) throw new Error(`Mintsoft order ${externalOrderId} not found`)
+  if (gate.merged) return null
+  return fetchMintsoftOrderItemsStrict(externalOrderId, clientId)
+}
+
+/**
  * The lines of an order IMS has just created or amended, as the warehouse numbers them. BEST EFFORT and never throws: the order exists
  * already, so a failed read must not fail the push (a retry would duplicate it). The create response carries no lines (live), so this is
  * a read-back of the order just created.
