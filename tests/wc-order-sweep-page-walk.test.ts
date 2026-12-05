@@ -3,6 +3,7 @@ import { cursorRaw } from './helpers/cursor-raw'
 import { serveWcOrders, type StoreOrder } from './helpers/wc-order-store'
 import test, { mock } from 'node:test'
 
+import { WC_ORDER_SWEEP_LAST_SUCCESS_SETTING } from '@/lib/ops/read-sync-liveness-constants'
 import { MAX_WC_PAGE_WALK_PAGES, describeWcPageWalkCeilingStall } from '@/lib/connectors/woocommerce/api'
 
 /**
@@ -25,6 +26,9 @@ import { MAX_WC_PAGE_WALK_PAGES, describeWcPageWalkCeilingStall } from '@/lib/co
  *     the cursor" and "running out of ceiling is escalated as a STALL".
  *   * deleting the `orders.length === 0` break fails the same two, from the other direction.
  */
+
+/** Pass to `runSweep` to keep the settings the previous run left (a second run continuing from the cursor it wrote). */
+const KEEP = '__keep__'
 
 type SettingRow = { key: string; value: string }
 
@@ -112,9 +116,10 @@ function wcOrder(id: number): StoreOrder {
   return { id, number: String(id), status: 'processing', line_items: [], date_modified_gmt: '2026-08-01T10:00:00' }
 }
 
-async function runSweep() {
-  settings.clear()
+async function runSweep(presetCursor?: string) {
+  if (presetCursor === undefined || presetCursor !== KEEP) settings.clear()
   nextFresh = 1
+  if (presetCursor !== undefined && presetCursor !== KEEP) settings.set('last_wc_order_sync_at', presetCursor)
   settings.set('wc_initial_import_completed', 'true')
   settings.set('wc_sync_order_statuses', '["processing"]')
   fetchedPages.length = 0
@@ -139,10 +144,11 @@ test('[round 3] the control: a sweep that reaches an empty page advances the cur
 
 test('[round 3] an unended sweep does NOT advance the cursor', async () => {
   // A store that ignores `page`: every page comes back full, so the walk runs to the ceiling
-  // without ever being told the collection ended.
+  // without ever being told the collection ended. The stored cursor is already at the position this store can prove (every order is stamped
+  // 10:00 and the position steps back 65 minutes), so there is no progress to carry and the stall is an ERROR.
   neverEnds = true
 
-  const result = await runSweep()
+  const result = await runSweep('2026-08-01T08:55:00.000Z')
 
   assert.equal(
     settingUpserts.includes('last_wc_order_sync_at'),
@@ -163,7 +169,7 @@ test('[round 3] running out of ceiling is escalated as a STALL, not left as one 
   // "It will be retried" was the wrong sentence: the retry IS the failure.
   neverEnds = true
 
-  const result = await runSweep()
+  const result = await runSweep('2026-08-01T08:55:00.000Z')
 
   const stall = activity.filter((entry) => entry.action === 'wc_order_sync_ceiling_stall')
   assert.equal(stall.length, 1)
@@ -182,4 +188,31 @@ test('[round 3] the walk is bounded — a store that never ends does not run for
 
   // Keyset reads are page 1; once the position cannot advance, the window is read by offset. Either way: exactly the ceiling's worth of requests.
   assert.equal(fetchedPages.length, MAX_WC_PAGE_WALK_PAGES)
+})
+
+// ---------------------------------------------------------------------------
+// a ceiling stall carries the cursor to the proven position; it never skips.
+// ---------------------------------------------------------------------------
+
+test('a stall with progress advances the cursor (not to now), warns, and does not stamp last-success', async () => {
+  neverEnds = true // every order is stamped 10:00, so the first page proves position 08:55
+  const result = await runSweep()
+
+  assert.deepEqual(result.errors, [], 'progress was possible, so it is not an error')
+  assert.equal(result.warnings?.filter((w) => /INCOMPLETE/.test(w)).length, 1)
+  assert.equal(settings.get('last_wc_order_sync_at'), '2026-08-01T08:55:00.000Z', 'the proven position (newest read less the 65 minute overlap), strictly older than the newest second')
+  assert.equal(settingUpserts.includes(WC_ORDER_SWEEP_LAST_SUCCESS_SETTING), false, 'a partial advance is not a finished sweep')
+  assert.equal(activity.filter((entry) => entry.action === 'wc_order_sync_ceiling_partial_advance').length, 1)
+  assert.equal(activity.filter((entry) => entry.action === 'wc_order_sync_ceiling_stall').length, 0)
+})
+
+test('the same burst on the NEXT run cannot advance: ERROR, cursor held', async () => {
+  neverEnds = true
+  await runSweep()
+  const after = settings.get('last_wc_order_sync_at')
+  const second = await runSweep(KEEP)
+
+  assert.equal(second.errors.length, 1)
+  assert.match(second.errors[0], /RETRYING CANNOT CLEAR IT/)
+  assert.equal(settings.get('last_wc_order_sync_at'), after)
 })

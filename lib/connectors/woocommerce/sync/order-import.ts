@@ -8,7 +8,7 @@ import { salesInvoiceDocumentDay } from '@/lib/domain/accounting/document-date'
 import { readWcLineCustomsUnitValue } from './duty-tax-mirror'
 import { mirrorIossFromRegime } from './duty-tax-regime-mirror'
 import { heldOrderInvoiceObligation } from './held-order-invoice-obligation'
-import { advancePullCursor, laterCursor, statusListCovers, wcPullCursorCandidate } from './read-cursor'
+import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, laterCursor, statusListCovers, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
 import { describeWcRateMoneyRefusal, findWcRateMoneyProblems } from '@/lib/domain/accounting/wc-rate-money-refusal'
 import { orderIsErasedInTx, scrubContactInAccountingPayload } from '@/lib/domain/erasure/erase-personal-data'
 import { WC_RECEIPT_NOTE_IMPORTED_PAID, WC_RECEIPT_NOTE_PAID_LATER, WC_RECEIPT_NOTE_PAID_LATER_PARTIAL } from '@/lib/domain/erasure/order-state'
@@ -5243,12 +5243,17 @@ export async function syncNewWcOrders(
   // A page whose span is within the overlap cannot advance the position (a dense hour, or one modified second shared by a full page): that
   // window is then read by offset INSIDE (position, position + overlap), twice through, exhaustive by filter and independent of the sort.
   // THE ONLY PROOF OF AN ENDING stays an empty page (o3d-xnwu): a short page is never taken as the end by itself.
-  const walkOrders = async (statusList: string[], modifiedAfter: string | null): Promise<{ endedOnEmptyPage: boolean; page: number }> => {
+  const walkOrders = async (statusList: string[], modifiedAfter: string | null): Promise<{ endedOnEmptyPage: boolean; page: number; position: number | null }> => {
     const seenModified = new Map<number, number>()
     let position: number | null = modifiedAfter && Number.isFinite(Date.parse(modifiedAfter)) ? Date.parse(modifiedAfter) : null
     let win = null as { start: number; end: number; pass: 1 | 2; page: number; proof?: boolean } | null
     let pages = 0
     let endedOnEmptyPage = false
+    // MONOTONICITY GUARD for a ceiling-stall advance: the proven position is only meaningful if the store really returned the rows ascending by
+    // modified time. A store or plugin that overrides the order would make `position` run ahead of unread rows. Any row older than the running
+    // maximum by more than the skew allowance (or with no readable modified time) marks the walk unordered, and the stall then stays an ERROR.
+    let runningMax: number | null = null
+    let observedAscending = true
 
     const handleOrder = async (order: WcFullOrder): Promise<void> => {
       // Normalised on both sides (o3d-tj6v r4). `getWithdrawalStatuses` already returns normalised
@@ -5385,6 +5390,9 @@ export async function syncNewWcOrders(
       let lastModified: number | null = null
       for (const order of orders) {
         const modified = wcModifiedGmtMs(order)
+        if (modified === null) observedAscending = false
+        else if (runningMax !== null && modified < runningMax - WC_ORDER_SWEEP_KEYSET_OVERLAP_MS) observedAscending = false
+        if (modified !== null && (runningMax === null || modified > runningMax)) runningMax = modified
         if (modified !== null && (lastModified === null || modified > lastModified)) lastModified = modified
         const before = seenModified.get(order.id)
         if (before !== undefined && modified !== null && modified <= before) continue
@@ -5416,7 +5424,9 @@ export async function syncNewWcOrders(
         win = { start: position, end: position + WC_ORDER_SWEEP_KEYSET_OVERLAP_MS, pass: 1, page: 1 }
       }
     }
-    return { endedOnEmptyPage, page: pages + 1 }
+    // `position` is returned only when the rows were observed non-decreasing by modified (else null: no partial advance). It is the sweep's proven boundary: every order modified at or before it was read (the overlap already keeps it clear of the unread
+    // tail, and of any run of orders sharing the last modified second). It is what a ceiling stall may carry the cursor to.
+    return { endedOnEmptyPage, page: pages + 1, position: observedAscending ? position : null }
   }
 
   // The recovery read runs first. If it fails, the sweep below does not run (the run is held either way).
@@ -5431,7 +5441,7 @@ export async function syncNewWcOrders(
   }
   const walked = result.errors.length === 0
     ? await walkOrders(statuses, lastSync)
-    : { endedOnEmptyPage: false, page: 1 }
+    : { endedOnEmptyPage: false, page: 1, position: null as number | null }
   const { endedOnEmptyPage, page } = walked
   // A truncated read is a fetch error by another name, so it goes in `errors` and the cursor below
   // is held (o3d-xnwu). The `break` on a fetch error above pushed its own, so this only fires on a
@@ -5441,25 +5451,46 @@ export async function syncNewWcOrders(
   // `cursorKey`, so the next sweep rebuilds the identical `modified_after` window and stops in the
   // identical place. Retrying is the failure, not the recovery, so the message says that and the
   // run escalates instead of leaving one line that reads as transient.
+  //
+  // RECOVERY. The walk is ordered by `modified` ascending, so when the ceiling is hit the proven boundary (`position`) is a sound place to
+  // resume from: everything at or before it was read. The cursor is carried there (only if that is later than the stored cursor) and the run reports a
+  // WARNING that the backlog is not finished; the next run continues from it. The position is only trusted when the rows were observed ascending by modified time. With no progress possible (a block of orders sharing one modified hour that
+  // is wider than the ceiling, so the position never moved) nothing is advanced and the ERROR below stands.
   const ranOutOfCeiling = !endedOnEmptyPage && result.errors.length === 0
+  let partialCursor: string | null = null
   if (ranOutOfCeiling) {
-    result.errors.push(describeWcPageWalkCeilingStall('order', cursorKey))
-    await logActivity({
-      entityType: 'SYNC',
-      action: 'wc_order_sync_ceiling_stall',
-      tag: 'sync',
-      level: 'ERROR',
-      description: result.errors[result.errors.length - 1],
-      metadata: { mode, cursorKey, modifiedAfter: lastSync, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
-      resolveUser: false,
-    })
+    partialCursor = wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value)
+    if (partialCursor) {
+      const message = describeWcPageWalkCeilingPartialAdvance('order', cursorKey, partialCursor)
+      result.warnings = [...(result.warnings ?? []), message]
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_order_sync_ceiling_partial_advance',
+        tag: 'sync',
+        level: 'WARNING',
+        description: message,
+        metadata: { mode, cursorKey, modifiedAfter: lastSync, advancedTo: partialCursor, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
+        resolveUser: false,
+      })
+    } else {
+      result.errors.push(describeWcPageWalkCeilingStall('order', cursorKey))
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_order_sync_ceiling_stall',
+        tag: 'sync',
+        level: 'ERROR',
+        description: result.errors[result.errors.length - 1],
+        metadata: { mode, cursorKey, modifiedAfter: lastSync, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
+        resolveUser: false,
+      })
+    }
   }
 
   // Only advance the cursor after a fully clean run. Advancing after a fetch
   // or import error can permanently skip remote changes older than now.
   if (result.errors.length === 0) {
     const now = new Date().toISOString()
-    const cursorCandidate = wcPullCursorCandidate(readStartedAtMs)
+    const cursorCandidate = partialCursor ?? wcPullCursorCandidate(readStartedAtMs)
     const fingerprint = JSON.stringify([...statuses].sort())
     // THE COMMIT IS CONDITIONAL ON THE STATE THIS RUN STARTED FROM. Two sweeps can overlap on one
     // cursor (a manual reconcile and the scheduled one). A slow run that read the full fingerprint
@@ -5491,7 +5522,8 @@ export async function syncNewWcOrders(
       // READ-START cursor, never commit time, and never behind what is stored (only sweeps write it).
       // A rewind (selection widening, refusal watermark) lowers only where THIS run read from.
       await advancePullCursor(tx, cursorKey, cursorCandidate)
-      if (pollCarry) {
+      // A PARTIAL advance (ceiling recovery) never carries: it proves only the position it reached, not a whole read.
+      if (pollCarry && !partialCursor) {
         // Fixed lock order (reconcile key, then poll key) so two carries/polls cannot deadlock. SKIPPED, never
         // half-applied, if a concurrent poll commit changed the poll's fingerprint or marker since this run began.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${pollCursorKey}))`
@@ -5543,11 +5575,14 @@ export async function syncNewWcOrders(
       // so a sweep that failed, or ran out of ceiling, or fetched nothing because of an error, can
       // never advance it. It is a separate stamp from the cursor so liveness is an explicit fact, not
       // inferred from a value that rewinds and is held on errors. A clean sweep that found no new orders reaches here and counts.
-      await tx.setting.upsert({
-        where: { key: WC_ORDER_SWEEP_LAST_SUCCESS_SETTING },
-        create: { key: WC_ORDER_SWEEP_LAST_SUCCESS_SETTING, value: now },
-        update: { value: now },
-      })
+      // A partial advance (ceiling recovery) is NOT a finished sweep, so it does not stamp liveness.
+      if (!partialCursor) {
+        await tx.setting.upsert({
+          where: { key: WC_ORDER_SWEEP_LAST_SUCCESS_SETTING },
+          create: { key: WC_ORDER_SWEEP_LAST_SUCCESS_SETTING, value: now },
+          update: { value: now },
+        })
+      }
       return true
     })
     if (!committed) {
