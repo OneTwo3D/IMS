@@ -12,6 +12,7 @@ import ts from 'typescript'
  * that a property of the code base instead of a habit: it finds every write through the Prisma client (orderAllocation / shipmentLine / shipment, any write
  * method) and every raw SQL write to their tables, and requires a `markWmsScopeDirtyInTx` call in the same function (or an enclosing one).
  *
+ * A mark may sit behind the caller's opt-out argument (`markWmsDirty !== false`) only; a second census below pins every caller that passes the opt-out.
  * A writer that cannot change what is sent is listed below WITH ITS REASON. The list is exact: an entry no writer matches fails, so it cannot outlive the
  * code it excused. Adding a writer means calling the marker, or (rarely) adding an entry that says why not.
  */
@@ -25,8 +26,6 @@ const RAW_WRITE = /\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b/i
 const EXEMPT: Record<string, string> = {
   'app/actions/reset.ts::clearTransactionScope': 'wipes every table in a factory reset (the push links go with it), so no warehouse order is left to go stale',
   'app/actions/allocation.ts::updateShipmentTracking': 'writes the tracking number and service of a SHIPPED shipment only; no quantity, warehouse or status moves',
-  'lib/domain/sales/shipment-service.ts::deleteNonDispatchedShipmentsInTx': 'marks the scope dirty unless the caller opts out (markWmsDirty false): only the completed-order release does, after proving no warehouse order can still pick goods for the order',
-  'lib/domain/sales/allocation-service.ts::trimUnshippedAllocationsForRefundTx': 'marks the scope dirty unless the caller opts out (markWmsDirty false): only the completed-order release does, after proving no warehouse order can still pick goods for the order, so the units it frees were never part of what the warehouse was sent',
   'lib/connectors/xero/daily-sync.ts::runGroupB': 'stamps accounting journal references and cost amounts on shipments and shipment lines; no quantity, warehouse or status moves',
   'lib/connectors/xero/daily-sync.ts::runDailyBatchSync': 'stamps the accounting batch amount on allocation rows; no quantity or warehouse moves',
   'lib/cost-layers.ts::refreshShipmentCogsForCostLayerChange': 'rewrites the COGS amount of a shipment after a landed-cost revaluation; no quantity, warehouse or status moves',
@@ -49,11 +48,21 @@ function functionName(node: ts.Node): string {
   return '<module>'
 }
 
-function isMarkerStatement(statement: ts.Statement): boolean {
+/** The one condition a marker may sit behind: the caller's explicit opt-out argument (`opts.markWmsDirty !== false`), so the mark is the default. */
+const OPT_OUT_CONDITION = /^[A-Za-z_.]+\.markWmsDirty\s*!==\s*false$/
+
+function isMarkerCall(statement: ts.Statement): boolean {
   if (!ts.isExpressionStatement(statement)) return false
   let expression: ts.Expression = statement.expression
   if (ts.isAwaitExpression(expression)) expression = expression.expression
   return ts.isCallExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'markWmsScopeDirtyInTx'
+}
+
+function isMarkerStatement(statement: ts.Statement): boolean {
+  if (isMarkerCall(statement)) return true
+  // `if (params.markWmsDirty !== false) await markWmsScopeDirtyInTx(...)`: marked unless the caller passes the opt-out, which a second census pins to its callers.
+  return ts.isIfStatement(statement) && !statement.elseStatement && OPT_OUT_CONDITION.test(statement.expression.getText())
+    && (isMarkerCall(statement.thenStatement) || (ts.isBlock(statement.thenStatement) && statement.thenStatement.statements.length === 1 && isMarkerCall(statement.thenStatement.statements[0])))
 }
 
 /**
@@ -114,6 +123,41 @@ test('every writer of an order allocation, a shipment line or a shipment marks t
   assert.ok(sites.length >= 20, `the scan found ${sites.length} writer sites: the scanner is broken, not the code base`)
   const unmarked = sites.filter((site) => !site.marked && !(site.key in EXEMPT))
   assert.deepEqual(unmarked.map((site) => `${site.key} (${site.file}:${site.line})`), [], 'these writers do not call markWmsScopeDirtyInTx: a mixed-warehouse order would keep a stale part at the warehouse')
+})
+
+/** `file::function` -> how many call sites may pass `markWmsDirty: false`, and why that is safe there. */
+const OPT_OUT_CALLERS: Record<string, { count: number; why: string }> = {
+  'app/actions/allocation.ts::releaseCompletedOrderLeftovers': { count: 2, why: 'the completed-order release refuses first unless no warehouse order can still pick goods for the order, so what it frees was never part of what was sent' },
+}
+
+test('only the listed callers opt out of the scope-dirty mark (markWmsDirty: false), and each one is exact', () => {
+  const found = new Map<string, number>()
+  const files = execFileSync('git', ['ls-files', '--', 'app', 'lib', ':!app/generated', ':!*.test.ts'], { encoding: 'utf8', cwd }).split('\n').filter((f) => /\.(ts|tsx)$/.test(f))
+  for (const file of files) {
+    const text = readFileSync(`${cwd}${file}`, 'utf8')
+    if (!/markWmsDirty/.test(text)) continue
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const visit = (node: ts.Node): void => {
+      if (ts.isPropertyAssignment(node) && node.name.getText() === 'markWmsDirty' && node.initializer.kind !== ts.SyntaxKind.TrueKeyword) {
+        const key = `${file}::${functionName(node)}`
+        found.set(key, (found.get(key) ?? 0) + 1)
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+  }
+  assert.deepEqual(Object.fromEntries(found), Object.fromEntries(Object.entries(OPT_OUT_CALLERS).map(([key, entry]) => [key, entry.count])), 'a new caller opts out of the warehouse scope mark: prove why it is safe and list it, or remove the opt-out')
+})
+
+test('a marker behind any other condition does not count', () => {
+  const source = ts.createSourceFile('x.ts', 'async function w(tx, o){ if (o.other) await markWmsScopeDirtyInTx(tx, 1); await tx.shipment.deleteMany({ where: {} }) }', ts.ScriptTarget.Latest, true)
+  let marked: boolean | null = null
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'deleteMany') marked = markedAbove(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.equal(marked, false)
 })
 
 test('every exemption still excuses a live unmarked writer', () => {

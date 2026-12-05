@@ -1525,6 +1525,7 @@ export async function releaseCompletedOrderLeftovers(
           reverseAccounting: true,
           markWmsDirty: false,
           perRowFloor: true,
+          completedOrder: true,
         })
         // Fail closed: the plan was recomputed under the same order lock, so any difference is a bug, not a race.
         const planned = new Map(plan.releases.map((row) => [`${row.lineId}|${row.productId}|${row.warehouseId}`, toDecimal(row.releaseQty)]))
