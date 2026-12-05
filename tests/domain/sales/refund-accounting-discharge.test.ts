@@ -24,13 +24,24 @@ const never = (refundId: string): RefundAccountingSettlement => ({ decidedNeverT
 
 type Row = { id: string; connector: string; status: string; externalTransactionId: string | null; abandonedBeforeRemoteCall: boolean | null; settlementBasis: string | null }
 
-function recorder(rows: Row[] = []) {
+type Shortfall = { relief?: number | null; capped?: boolean; basis?: string | null }
+function recorder(rows: Row[] = [], shortfall: Shortfall = {}) {
+  const activity: Array<Record<string, unknown>> = []
+  const refusals: Array<Record<string, unknown>> = []
   const updates: Array<{ where: unknown; data: Record<string, unknown> }> = []
   const locks: unknown[][] = []
   const tx = {
     $executeRaw: async (...args: unknown[]) => { locks.push(args); return 0 },
     accountingSyncLog: { findMany: async () => rows },
-    salesOrderRefund: { update: async (args: { where: unknown; data: Record<string, unknown> }) => { updates.push(args); return {} } },
+    activityLog: {
+      findFirst: async () => (shortfall.capped ? { id: 'a1' } : null),
+      create: async (args: { data: Record<string, unknown> }) => { activity.push(args.data); return {} },
+    },
+    salesOrder: { findUnique: async () => ({ revenueDeferralBasis: shortfall.basis ?? null }) },
+    accountingPostingRefusal: { upsert: async (a: unknown) => { refusals.push(a as Record<string, unknown>); return {} }, findFirst: async () => null, findMany: async () => [], create: async (a: unknown) => { refusals.push(a as Record<string, unknown>); return {} } },
+    salesOrderRefund: {
+      findUnique: async () => ({ orderId: 'o1', createdAt: new Date(0), allocatedReliefAmount: shortfall.relief ?? null }),
+      update: async (args: { where: unknown; data: Record<string, unknown> }) => { updates.push(args); return {} } },
   }
   const client = { $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx) }
   return { client: client as unknown as Parameters<typeof dischargeRefundAccountingObligation>[0], updates, locks }

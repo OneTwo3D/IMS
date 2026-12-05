@@ -1028,8 +1028,10 @@ async function recordStandingAllocationDebitOnCancel(
  * deleted refund records no positive relief and contributes 0 on both sides). `unreadable` names a journaled shipment with no
  * recorded relief (a row from before the column), a dispatched shipment the daily batch has not journaled yet (`wait`), or a
  * refund that still owes its accounting or whose staging is not proved NOT_STAGED. The totals count every figure that IS
- * recorded, INCLUDING a retry-owing refund's: counting only lowers the cap (the least money moves), and it matches
- * refund-service's own treatment of an assumed relief. `unreadable` only makes the WHOLE-open-debit path refuse.
+ * recorded, INCLUDING a retry-owing refund's: counting only lowers the cap (the least money moves). (refund-service does
+ * NOT count it: it refuses while a prior refund still owes its accounting, so this is a deliberate difference, not parity.) The retry posts the
+ * recorded figure; if it is instead written down to 0 because the posting type was switched off, the discharge files the held-back part for a
+ * later whole-open-debit reversal (refund-accounting-discharge.ts). `unreadable` only makes the WHOLE-open-debit path refuse.
  */
 export async function recordedAllocatedRelief(
   tx: Prisma.TransactionClient,
@@ -1456,8 +1458,9 @@ async function reverseOrphanedAllocationPostingInner(
           `Re-allocation orphaned units carrying £${snapshotText} of recorded Group A2 basis on `
           + `order ${orderRef}, but only £${openAllocatedContra.toFixed(2)} of the £`
           + `${proof.recordedDebit.toFixed(2)} A2 debited is still open after earlier reversals, dispatched shipments and refunds. The `
-          + `reversal was capped at the open balance; the difference was never in Allocated Inventory to `
-          + `credit back.`,
+          + `reversal was capped at the open balance; the difference is either already relieved or is relieved by a refund whose accounting is still `
+          + `to be retried: when that retry posts it credits its own share, so post NOTHING by hand for the difference (a hand post would be credited twice). `
+          + `If that refund's journal is switched off instead, the discharge records the held-back part on this order and a later whole-open reversal credits it.`,
       },
     })
   }

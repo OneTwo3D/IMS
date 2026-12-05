@@ -4,6 +4,8 @@ import type { db } from '@/lib/db'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { ledgerStanding, rowsThatMayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
 import { PRIOR_ATTEMPT_SELECT } from '@/lib/domain/accounting/prior-posting-evidence'
+import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { withSavepoint } from '@/lib/db/savepoint'
 
 /**
  * THE ONE WRITE THAT DISCHARGES A REFUND'S ACCOUNTING OBLIGATION (o3d-fj4m).
@@ -91,6 +93,14 @@ export async function dischargeRefundAccountingObligation(
       }
       zero = counted.length === 0
     }
+    // THE TRIM HELD BACK WHAT THIS RELIEF WAS GOING TO CREDIT. While this refund owed its accounting, a re-allocation trim netted the relief
+    // recorded here (allocation-service `recordedAllocatedRelief`) and so credited LESS than the units it removed carried, expecting this refund's
+    // retry to post the rest. The journal will now never exist, so nothing credits that part. Writing the relief down makes every later
+    // whole-open-debit reversal (cancel, close without refund, nightly unwind/retry, full-refund residue) recompute it as open, so none of those
+    // can miss it and none can double-credit it; but an order that simply ships and completes has no such event. The shortfall is therefore filed
+    // as an outstanding Allocated reversal row on the order (an INVOICE-basis order's nightly retry then raises it once nothing is left to ship;
+    // any other order shows it in the exception inbox), and an Activity entry says why. Only when a trim actually capped after this refund.
+    if (zero) await reportTrimHeldBackRelief(tx, refundId, settlement)
     // Clears flags only (never raises work), so it is harmless on a soft-deleted refund and is not filtered.
     await tx.salesOrderRefund.update({
       where: { id: refundId },
@@ -103,4 +113,51 @@ export async function dischargeRefundAccountingObligation(
     })
     return { discharged: true as const, reliefWrittenDown: zero }
   })
+}
+
+/** The scope of the outstanding-reversal row filed for a refund's written-down relief: one per refund, distinct from every trim's `reversal:<token>`. */
+export const REFUND_RELIEF_SHORTFALL_SCOPE = (refundId: string): string => `refund-relief:${refundId}`
+
+async function reportTrimHeldBackRelief(
+  tx: Prisma.TransactionClient,
+  refundId: string,
+  settlement: RefundAccountingSettlement,
+): Promise<void> {
+  const refund = await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { orderId: true, createdAt: true, allocatedReliefAmount: true } })
+  if (!refund || refund.allocatedReliefAmount == null || Number(refund.allocatedReliefAmount) <= 0) return
+  const capped = await tx.activityLog.findFirst({
+    where: { entityType: 'SALES_ORDER', entityId: refund.orderId, action: 'allocation_reversal_capped', createdAt: { gte: refund.createdAt } },
+    select: { id: true },
+  })
+  if (!capped) return
+  const order = await tx.salesOrder.findUnique({ where: { id: refund.orderId }, select: { revenueDeferralBasis: true } })
+  const invoiceBasis = order?.revenueDeferralBasis === 'INVOICE'
+  const relief = Number(refund.allocatedReliefAmount).toFixed(2)
+  const remedy = 'Do NOT post anything by hand: the order\'s open Allocated Inventory debit is recomputed from its records, which no longer count the written-down relief, so the next whole-open-debit reversal '
+    + '(cancel, close without refund, refund, or for an invoice-based order the nightly run once the order is completed and nothing is left to ship) credits it exactly once. A hand post would be credited a second time.'
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER',
+      entityId: refund.orderId,
+      action: 'refund_relief_written_down_after_trim',
+      tag: 'accounting',
+      level: 'WARNING',
+      description: `Refund ${refundId} recorded £${relief} of Allocated Inventory relief and a re-allocation trim of this order was capped partly because of it, but the refund's reversal journal will never exist (the posting type is switched off), `
+        + `so the relief was written down to 0 and the part the trim held back (up to £${relief}) is still in Allocated Inventory. ${remedy}`,
+    },
+  })
+  await recordAccountingPostingRefusal(
+    tx as unknown as PostingRefusalClient,
+    { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: refund.orderId, scope: REFUND_RELIEF_SHORTFALL_SCOPE(refundId) },
+    {
+      kind: invoiceBasis ? 'allocation_reversal_trim' : 'allocation_reversal',
+      chartConnector: settlement.pinnedConnector ?? null,
+      activeConnector: null,
+      reason: 'refund_relief_written_down_after_trim',
+      committed: `A re-allocation trim credited less than its units carried because refund ${refundId}'s relief (£${relief}) was counted; that journal will never exist, so up to £${relief} of Allocated Inventory debit is still open.`,
+      remedy,
+      detail: { refundId, relief },
+    },
+    { withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
+  )
 }
