@@ -31,6 +31,8 @@ type StoreOptions = {
   shuffleTies?: boolean
   /** Serve in descending id order whatever `orderby` says. */
   ignoreOrder?: boolean
+  /** Under `orderby=modified` these ids are never served (a store that drops a tied row the same way on EVERY request); under `orderby=id` they are. */
+  dropUnderModifiedOrder?: number[]
 }
 
 function makeStore(rows: Row[], options: StoreOptions = {}) {
@@ -45,6 +47,8 @@ function makeStore(rows: Row[], options: StoreOptions = {}) {
     let ordered: Row[]
     if (options.ignoreOrder) {
       ordered = [...matching].sort((a, b) => b.id - a.id)
+    } else if (params.orderby === 'id') {
+      ordered = [...matching].sort((a, b) => a.id - b.id)
     } else {
       // A different tiebreak for every request: a pseudo-random key derived from (id, request number).
       const tie = (row: Row) => (options.shuffleTies ? mix(row.id, requests) : row.id)
@@ -52,6 +56,7 @@ function makeStore(rows: Row[], options: StoreOptions = {}) {
     }
     const perPage = Number(params.per_page)
     const page = Number(params.page)
+    if (params.orderby !== 'id' && options.dropUnderModifiedOrder) ordered = ordered.filter((row) => !options.dropUnderModifiedOrder!.includes(row.id))
     const served = ordered.slice((page - 1) * perPage, page * perPage).map((row) => ({ ...row }))
     options.afterRequest?.(requests, rows)
     return { rows: served, error: null, total: matching.length }
@@ -173,7 +178,7 @@ test('a row with no modified time cannot be placed: the walk errors rather than 
     fetchPage: async () => ({ rows: [{ id: 1, modified: null }], error: null }),
     getId: (row) => row.id, getModified: (row) => row.modified, handle: async () => {},
   })
-  assert.match(String(walked.error), /no modified time/)
+  assert.match(String(walked.error), /no row carries a readable modified time/)
   assert.equal(walked.position, null)
 })
 
@@ -195,20 +200,78 @@ test('the overlap is 65 minutes and a clean walk from a stored position starts t
   assert.equal(store.log[0].page, '1')
 })
 
-test('a window the store counts more rows in than the passes could read is an ERROR, never a silent skip', async () => {
-  const rows: Row[] = Array.from({ length: 150 }, (_, i) => ({ id: 1 + i, modified: T0 + 5 * HOUR }))
+test('a tied row the store drops the same way on EVERY request under modified order is still read, through the id-ordered window', async () => {
+  const rows: Row[] = [
+    ...distinctRows(10),
+    ...Array.from({ length: 230 }, (_, i) => ({ id: 1000 + i, modified: T0 + 50 * HOUR })),
+  ]
+  const { walked, handled, store } = await run(rows, { dropUnderModifiedOrder: [1007, 1150] })
+  assert.equal(walked.error, null)
+  assert.equal(walked.endedOnEmptyPage, true)
+  assert.ok(handled.has(1007) && handled.has(1150), 'dropped under modified order, read under id order')
+  assert.ok(store.log.some((params) => params.orderby === 'id' && params.modified_before !== undefined), 'window reads sort by the unique id')
+  assert.ok(store.log.filter((params) => params.modified_before === undefined).every((params) => params.orderby === 'modified'))
+  for (const row of rows) assert.ok(handled.has(row.id), `product ${row.id} was skipped`)
+})
+
+test('the same drop with NO count from the store (x-wp-total absent) is still read: the id window does not depend on it', async () => {
+  const rows: Row[] = Array.from({ length: 230 }, (_, i) => ({ id: 1000 + i, modified: T0 + 50 * HOUR }))
+  const store = makeStore(rows, { dropUnderModifiedOrder: [1100] })
+  const handled = new Set<number>()
   const walked = await walkWcModifiedKeyset<Row>({
     baseParams: {}, startPosition: null, maxPages: 1000,
-    // The store counts 150 rows but never serves id 7 (a store that cannot page its ties).
-    fetchPage: async (params) => {
-      const after = params.modified_after ? parseGmt(params.modified_after) : Number.NEGATIVE_INFINITY
-      const before = params.modified_before ? parseGmt(params.modified_before) : Number.POSITIVE_INFINITY
-      const matching = rows.filter((row) => row.modified > after && row.modified < before)
-      const served = matching.filter((row) => row.id !== 7).slice((Number(params.page) - 1) * 100, Number(params.page) * 100)
-      return { rows: served, error: null, total: matching.length }
-    },
-    getId: (row) => row.id, getModified: (row) => row.modified, handle: async () => {},
+    fetchPage: async (params) => { const { total: _total, ...rest } = await store.fetchPage(params); return rest },
+    getId: (row) => row.id, getModified: (row) => row.modified, handle: async (row) => { handled.add(row.id) },
   })
-  assert.match(String(walked.error), /exhaustively/)
-  assert.equal(walked.endedOnEmptyPage, false)
+  assert.equal(walked.endedOnEmptyPage, true)
+  assert.equal(handled.size, 230)
+})
+
+test('rows with no readable modified time are imported, kept out of the ordering evidence, and reported', async () => {
+  const rows: Row[] = [...distinctRows(30), { id: 900, modified: Number.NaN }, { id: 901, modified: Number.NaN }]
+  const store = makeStore(rows.map((r) => ({ ...r })), {})
+  const handled = new Set<number>()
+  const walked = await walkWcModifiedKeyset<Row>({
+    baseParams: {}, startPosition: null, maxPages: 100,
+    fetchPage: async (params) => { const served = await store.fetchPage(params); return { ...served, rows: [...served.rows, ...(params.page === '1' ? [{ id: 900, modified: Number.NaN }] : [])] } },
+    getId: (row) => row.id, getModified: (row) => (Number.isNaN(row.modified) ? null : row.modified), handle: async (row) => { handled.add(row.id) },
+  })
+  assert.equal(walked.error, null)
+  assert.equal(walked.ordered, true, 'an unreadable date is not evidence of a broken sort')
+  assert.deepEqual(walked.unplaceable, [900])
+  assert.ok(handled.has(900))
+  assert.equal(walked.endedOnEmptyPage, true)
+})
+
+test('a burst far larger than one run can read is paged through in small id windows and completes ACROSS runs', async () => {
+  // 3000 products inside ten minutes, 40 requests per run. Each run resumes from the position the previous one proved.
+  const rows: Row[] = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, modified: T0 + 10 * HOUR + (i % 600) * 1000 }))
+  const handled = new Set<number>()
+  let startPosition: number | null = T0
+  let runs = 0
+  let done = false
+  while (!done && runs < 60) {
+    runs++
+    const store = makeStore(rows, {})
+    const walked: Awaited<ReturnType<typeof walkWcModifiedKeyset<Row>>> = await walkWcModifiedKeyset<Row>({
+      baseParams: {}, startPosition, maxPages: 40, fetchPage: store.fetchPage,
+      getId: (row) => row.id, getModified: (row) => row.modified, handle: async (row) => { handled.add(row.id) },
+    })
+    assert.equal(walked.error, null)
+    if (walked.endedOnEmptyPage) { done = true; break }
+    assert.notEqual(walked.position, null, `run ${runs}: a ceiling stop must offer a proven position`)
+    assert.ok(walked.position! > (startPosition ?? 0), `run ${runs}: and it must be progress`)
+    // Everything at or before the proven position was read by now.
+    for (const row of rows) if (row.modified <= walked.position!) assert.ok(handled.has(row.id), `run ${runs}: product ${row.id} is behind the position but unread`)
+    startPosition = walked.position
+  }
+  assert.ok(done, 'the burst completed')
+  assert.ok(runs > 1, 'it really needed more than one run')
+  assert.equal(handled.size, 3000)
+})
+
+test('rows served in id order inside a window are not mistaken for an unordered store', async () => {
+  const rows: Row[] = Array.from({ length: 260 }, (_, i) => ({ id: 1000 + i, modified: T0 + 50 * HOUR + (i % 3) * 1000 }))
+  const { walked } = await run(rows, {})
+  assert.equal(walked.ordered, true)
 })

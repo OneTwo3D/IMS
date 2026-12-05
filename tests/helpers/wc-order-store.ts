@@ -17,8 +17,9 @@ export function serveWcOrders(orders: readonly StoreOrder[], params: Record<stri
   const perPage = Number(params.per_page ?? '10')
   const page = Number(params.page ?? '1')
   const matching = orders
-    .filter((order) => gmtMs(order.date_modified_gmt) > after && gmtMs(order.date_modified_gmt) < before)
+    // A row with no readable modified time matches no date bound (WooCommerce filters on the GMT column), so only an unbounded read returns it.
+    .filter((order) => (Number.isNaN(gmtMs(order.date_modified_gmt)) ? !params.modified_after && !params.modified_before : gmtMs(order.date_modified_gmt) > after && gmtMs(order.date_modified_gmt) < before))
     // `orderby=date` is creation order, which the fixtures model as id order (an edit never moves an order in it).
-    .sort((a, b) => (params.orderby === 'modified' ? gmtMs(a.date_modified_gmt) - gmtMs(b.date_modified_gmt) : 0) || a.id - b.id)
+    .sort((a, b) => (params.orderby === 'modified' ? (gmtMs(a.date_modified_gmt) || 0) - (gmtMs(b.date_modified_gmt) || 0) : 0) || a.id - b.id)
   return matching.slice((page - 1) * perPage, page * perPage)
 }
