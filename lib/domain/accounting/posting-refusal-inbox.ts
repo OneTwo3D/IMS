@@ -5,7 +5,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { withSavepoint } from '@/lib/db/savepoint'
 import type { PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
-import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
+import { accountingPostingKey, accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { accountingSyncRowCanPostOrHasPosted } from '@/lib/domain/accounting/postable-sync-statuses'
 import { recordHandPostDeferral, runUnderPostingKeyLock, type PostingKeyLockClient, type PostingSuppressionClient } from '@/lib/domain/accounting/posting-suppression'
 import { enqueueProvisionalPostingRefusal } from '@/lib/domain/accounting/posting-refusal-provisional'
@@ -1287,4 +1287,24 @@ export async function clearOrderAllocatedReversalRefusals(
       await (options?.withSavepoint ? options.withSavepoint(write) : write()).catch(() => { /* an audit line that cannot be written must not fail the clear */ })
     }
   }
+}
+
+/**
+ * The outstanding-reversal row for the part of an order's Allocated debit a re-allocation trim held back because a refund's relief was counted,
+ * when that refund's reversal journal turns out never to exist (refund-accounting-discharge.ts). ONE row per refund: the key is derived here from
+ * `accountingPostingKey` over a payload token naming the refund, so it can never collide with a trim's own `reversal:<uuid>` row. Cleared with the
+ * order's other Allocated reversal rows (`clearOrderAllocatedReversalRefusals`) when a whole-open-debit reversal queues or finds nothing open.
+ */
+export const refundReliefShortfallToken = (refundId: string): string => `refund-relief:${refundId}`
+export function recordRefundReliefShortfallRefusal(
+  client: PostingRefusalClient,
+  ids: { orderId: string; refundId: string },
+  record: AccountingPostingRefusalRecord,
+  options?: RecordRefusalOptions,
+): Promise<RefusalRecordOutcome> {
+  const key = accountingPostingKey({
+    type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: ids.orderId,
+    payload: { _reversalToken: refundReliefShortfallToken(ids.refundId) },
+  })
+  return recordAccountingPostingRefusal(client, key, record, options)
 }
