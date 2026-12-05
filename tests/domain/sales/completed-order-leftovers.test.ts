@@ -77,14 +77,14 @@ test('draft discard: only PENDING shipments are listed, and the warehouse refusa
 })
 
 const link = (over: Partial<NoRefundCloseWmsLink>): NoRefundCloseWmsLink => ({
-  state: 'SYNCED', externalOrderId: 'X1', attempts: 1, pushedAt: new Date(), despatchSettledAt: null, scopeOpen: false, sentScopeDespatched: false, ...over,
+  state: 'SYNCED', externalOrderId: 'X1', dispatchedCallFloor: 1, pushedAt: new Date(), despatchSettledAt: null, scopeOpen: false, sentScopeDespatched: false, ...over,
 })
 
 test('warehouse predicate: a despatched SYNCED / MERGED order, a cancelled one and one that never sent anything are finished', () => {
   assert.equal(assessWarehouseOrderFinished(link({ sentScopeDespatched: true, despatchSettledAt: new Date() })).eligible, true)
   assert.equal(assessWarehouseOrderFinished(link({ state: 'MERGED', sentScopeDespatched: true })).eligible, true)
   assert.equal(assessWarehouseOrderFinished(link({ state: 'CANCELLED' })).eligible, true)
-  assert.equal(assessWarehouseOrderFinished(link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, attempts: 0 })).eligible, true)
+  assert.equal(assessWarehouseOrderFinished(link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 0 })).eligible, true)
 })
 
 test('warehouse predicate: every state that may still pick goods refuses', () => {
@@ -94,7 +94,7 @@ test('warehouse predicate: every state that may still pick goods refuses', () =>
   assert.equal(assessWarehouseOrderFinished(link({ state: 'SYNCED' })).eligible, false, 'synced and undespatched')
   assert.equal(assessWarehouseOrderFinished(link({ sentScopeDespatched: true, scopeOpen: true })).eligible, false, 'scope changed after the despatch')
   assert.equal(assessWarehouseOrderFinished(link({ state: 'DEAD_LETTER' })).eligible, false, 'dead-lettered with an order that may exist')
-  assert.equal(assessWarehouseOrderFinished(link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, attempts: 2 })).eligible, false, 'a create may have been dispatched')
+  assert.equal(assessWarehouseOrderFinished(link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 2 })).eligible, false, 'a create may have been dispatched')
   const refused = assessWarehouseOrderFinished(link({}), 'try again here')
   assert.ok(!refused.eligible && /try again here/.test(refused.reason))
 })

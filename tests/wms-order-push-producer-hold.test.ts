@@ -659,12 +659,12 @@ const recoveryCases = [
   },
   {
     name: 'VALIDATION_FAILED revalidation',
-    seed: (id: string, paidAt: Date): Seed => ({ revalidatable: { total: 1, links: [{ id: `link-${id}`, orderId: id, lastError: 'old error', attempts: 0, pushedAt: null, externalOrderId: null, order: recoveryOrder(id, paidAt) }] } }),
+    seed: (id: string, paidAt: Date): Seed => ({ revalidatable: { total: 1, links: [{ id: `link-${id}`, orderId: id, lastError: 'old error', attempts: 0, dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null, order: recoveryOrder(id, paidAt) }] } }),
     counter: 'revalidated' as const,
   },
   {
     name: 'AMBIGUOUS_CREATE re-queue',
-    seed: (id: string, paidAt: Date): Seed => ({ ambiguous: { total: 1, links: [{ id: `link-${id}`, orderId: id, lastError: 'old error', attempts: 1, pushedAt: null, externalOrderId: null, order: recoveryOrder(id, paidAt) }] } }),
+    seed: (id: string, paidAt: Date): Seed => ({ ambiguous: { total: 1, links: [{ id: `link-${id}`, orderId: id, lastError: 'old error', attempts: 1, dispatchedCallFloor: 1, pushedAt: null, externalOrderId: null, order: recoveryOrder(id, paidAt) }] } }),
     counter: 'ambiguousCreateRequeued' as const,
   },
 ]
@@ -820,7 +820,7 @@ test('HOLD intent: the dead-letter text says the order is ours, IMS asked for a 
     assert.match(text, /check it there and hold it if it must not ship/)
     assert.doesNotMatch(text, /cancel it there by hand/)
     const row = buildBlockedWmsPushRow({
-      orderId: 'so-h', connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, externalOrderId: 'M-3', pushedAt: new Date(), lastError: text,
+      orderId: 'so-h', connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, dispatchedCallFloor: 5, externalOrderId: 'M-3', pushedAt: new Date(), lastError: text,
       lastAttemptAt: new Date(), order: { id: 'so-h', orderNumber: 'SO-H', externalOrderNumber: null },
     })
     assert.match(String(row.replayRefusal), /IS this order's own[^]*HOLD it[^]*hold it there if it must not ship/)

@@ -147,7 +147,7 @@ test('FLAG ON: the revalidation path re-queues a parked order and the create pas
     revalidatableLinks: async () => {
       if (state.link !== 'VALIDATION_FAILED') return { links: [], total: 0 }
       const [order] = await withSkuRenameHolds(db, [candidate([line()])], undefined, ON)
-      const link: WmsPushRevalidateLink = { id: 'link-1', orderId: 'so-1', lastError: 'x', attempts: 0, pushedAt: null, externalOrderId: null, order: order! as never }
+      const link: WmsPushRevalidateLink = { id: 'link-1', orderId: 'so-1', lastError: 'x', attempts: 0, dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null, order: order! as never }
       return { links: [link], total: 1 }
     },
     updateLinkIfState: async (_id, _from, data) => { if (data.state === 'PENDING_CREATE') state.link = 'PENDING_CREATE'; return true },

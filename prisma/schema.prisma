@@ -4704,7 +4704,13 @@ model WmsOrderPushLink {
   externalOrderId     String?
   externalOrderNumber String?
   state               WmsOrderPushState @default(PENDING_CREATE)
+  /// Retries SPENT by the create (and verify) ladder against MAX_ATTEMPTS. Not a statement about whether a call left: see dispatchedCallFloor.
   attempts            Int               @default(0)
+  /// A FLOOR on remote create calls that MAY have been dispatched for this order and whose outcome IMS never learned (0 = none, and only
+  /// 0 on a link that records no warehouse order is the hard-delete guard's proof that nothing was sent). Raised when a create fails or a
+  /// claim is parked or converted as ambiguous; never spent as a retry. Cleared only by the writers that obtain the warehouse's own word
+  /// that no order exists (a confirmed-missing re-queue), exactly where they clear attempts.
+  dispatchedCallFloor Int               @default(0) @map("dispatched_call_floor")
   lastError           String?
   lastAttemptAt       DateTime?
   pushedAt            DateTime?

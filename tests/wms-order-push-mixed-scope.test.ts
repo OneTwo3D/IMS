@@ -313,7 +313,7 @@ test('create: the scope is read AGAIN after the claim and the send uses that rea
 })
 
 // ---- revalidation -----------------------------------------------------------------------------------------------------------------------------------
-const parked = (): WmsPushRevalidateLink => ({ id: 'link-1', orderId: 'so-1', lastError: 'old', attempts: 0, pushedAt: null, externalOrderId: null, order: { ...candidate(), shipFromWarehouseId: 'wh-1' } })
+const parked = (): WmsPushRevalidateLink => ({ id: 'link-1', orderId: 'so-1', lastError: 'old', attempts: 0, dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null, order: { ...candidate(), shipFromWarehouseId: 'wh-1' } })
 
 test('revalidation: a parked order whose scope is still unsendable stays parked with the new reason (no re-queue, no remote call)', async () => {
   const { port, updates } = makePort({ revalidatable: { links: [parked()], total: 1 }, loadMixedScope: async () => ({ mode: 'HOLD', reason: 'units unallocated', unallocated: [] }) })
@@ -469,7 +469,7 @@ test('o3d-k6x6m: a MIXED amendment is held against the warehouse it is actually 
   assert.deepEqual(seen, ['wh-1', 'wh-2'], 'unmapped: ship-from (where it goes); mapped: the push warehouse')
 })
 
-test('o3d-k6x6m: a post-claim reload that no longer builds is a VALIDATION hold at the claim\'s own attempts, not PENDING_CREATE (which the next pass would convert to AMBIGUOUS_ATTEMPTS)', async () => {
+test('o3d-k6x6m: a post-claim reload that no longer builds is a VALIDATION hold at the claim\'s own attempts, not PENDING_CREATE (which the next pass would convert to the ambiguous dispatched-call floor)', async () => {
   const writes: Array<Record<string, unknown>> = []
   let pushed = 0
   const { port } = makePort({ createCandidates: [candidate()] })

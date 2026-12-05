@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  AMBIGUOUS_ATTEMPTS,
+  AMBIGUOUS_DISPATCHED_CALL_FLOOR,
   decideCreateClaim,
   runWmsOrderPushSweepCore,
   shouldGrantCreateClaim,
@@ -78,6 +78,7 @@ type LinkRow = {
   connector: string
   state: string
   attempts: number
+  dispatchedCallFloor: number
   lastError: string | null
   lastAttemptAt: Date | null
   pushedAt: Date | null
@@ -146,7 +147,7 @@ function makeLinkStore(options: { connectorId: string; failLinkWrites?: boolean;
       if (decision === 'PARK_AMBIGUOUS') {
         write(orderId, {
           state: 'AMBIGUOUS_CREATE',
-          attempts: Math.max(existing?.attempts ?? 0, AMBIGUOUS_ATTEMPTS),
+          dispatchedCallFloor: Math.max(existing?.dispatchedCallFloor ?? 0, AMBIGUOUS_DISPATCHED_CALL_FLOOR),
           lastError: wmsAmbiguousCreateRefusal(connector, 'SO-1'),
           lastAttemptAt: attemptedAt,
         })
@@ -161,6 +162,7 @@ function makeLinkStore(options: { connectorId: string; failLinkWrites?: boolean;
           connector,
           state: 'PENDING_CREATE',
           attempts: 0,
+          dispatchedCallFloor: 0,
           lastError: null,
           lastAttemptAt: attemptedAt,
           pushedAt: null,
@@ -178,6 +180,7 @@ function makeLinkStore(options: { connectorId: string; failLinkWrites?: boolean;
         orderId: link.orderId,
         lastError: link.lastError,
         attempts: link.attempts,
+        dispatchedCallFloor: link.dispatchedCallFloor,
         pushedAt: link.pushedAt,
         externalOrderId: link.externalOrderId,
         order: { ...candidate({ pushAttempts: link.attempts }), shipFromWarehouseId: 'wh-1' },
@@ -196,7 +199,7 @@ function makeLinkStore(options: { connectorId: string; failLinkWrites?: boolean;
       else {
         seq += 1
         links.set(orderId, {
-          id: `link-${seq}`, orderId, connector: options.connectorId, state: 'PENDING_CREATE', attempts: 0,
+          id: `link-${seq}`, orderId, connector: options.connectorId, state: 'PENDING_CREATE', attempts: 0, dispatchedCallFloor: 0,
           lastError: null, lastAttemptAt: null, pushedAt: null, externalOrderId: null, externalOrderNumber: null,
           ...(create as object),
         } as LinkRow)
@@ -340,7 +343,8 @@ test('o3d-2k5r r4 create: a crashed create is NOT re-dispatched when the lease e
   // sweep offers up all over again.
   const parked = second.links.get('so-1')!
   assert.equal(parked.state, 'AMBIGUOUS_CREATE')
-  assert.ok(parked.attempts >= AMBIGUOUS_ATTEMPTS, 'and it no longer reads as "no call was dispatched"')
+  assert.ok(parked.dispatchedCallFloor >= AMBIGUOUS_DISPATCHED_CALL_FLOOR, 'and it no longer reads as "no call was dispatched"')
+  assert.equal(parked.attempts, 0, 'the park spends no retry: attempts stays the retry ladder')
   assert.match(String(parked.lastError), /outcome/i)
 })
 
@@ -450,7 +454,7 @@ test('o3d-2k5r r4 release: a HELD order re-opened for create is CLAIMED, not par
   const wms = mintsoftWarehouse()
   const store = makeLinkStore({ connectorId: 'mintsoft', releasable: true })
   store.links.set('so-1', {
-    id: 'link-1', orderId: 'so-1', connector: 'mintsoft', state: 'HELD', attempts: 0,
+    id: 'link-1', orderId: 'so-1', connector: 'mintsoft', state: 'HELD', attempts: 0, dispatchedCallFloor: 0,
     lastError: null, lastAttemptAt: T0, pushedAt: null, externalOrderId: null, externalOrderNumber: null,
   })
   const r = await quiet(() => runWmsOrderPushSweepCore(connectorFor(wms), 'mintsoft', store.port, { now: () => T1, registry: SEAM_REGISTRY }))
@@ -467,7 +471,7 @@ test('o3d-2k5r r4: a claim that is still LIVE is left alone — the park is for 
   const wms = mintsoftWarehouse()
   const store = makeLinkStore({ connectorId: 'mintsoft' })
   store.links.set('so-1', {
-    id: 'link-1', orderId: 'so-1', connector: 'mintsoft', state: 'PENDING_CREATE', attempts: 0,
+    id: 'link-1', orderId: 'so-1', connector: 'mintsoft', state: 'PENDING_CREATE', attempts: 0, dispatchedCallFloor: 0,
     lastError: null, lastAttemptAt: new Date(T0.getTime() + 30_000), pushedAt: null,
     externalOrderId: null, externalOrderNumber: null,
   })

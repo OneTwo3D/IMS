@@ -177,6 +177,8 @@ async function writeLink(input: { orderId: string; connector: string; shipFromWa
           externalOrderNumber: null,
           state: 'DEAD_LETTER' as const,
           attempts: desired.attempts,
+          // A dead-lettered legacy sync made real calls that IMS never saw the outcome of: the floor keeps the hard delete refusing (it was the attempts reading before).
+          dispatchedCallFloor: desired.attempts,
           lastError: desired.lastError,
           pushedAt: null,
           lastAttemptAt: now,
