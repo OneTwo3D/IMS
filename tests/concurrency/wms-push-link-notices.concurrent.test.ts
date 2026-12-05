@@ -63,7 +63,7 @@ async function cleanup(d: Deps, s: Seed) {
   await d.db.warehouse.deleteMany({ where: { id: s.warehouseId } })
 }
 
-function connector(options: { cancel?: () => Promise<{ cancelled: boolean; status: string }>; onReconcile?: () => Promise<unknown>; heldSku?: string } = {}) {
+function connector(options: { cancel?: () => Promise<{ cancelled: boolean; status: string }>; onReconcile?: () => Promise<unknown> } = {}) {
   const calls = { push: 0, cancel: 0, comment: 0, reconcile: 0 }
   return {
     calls,
@@ -75,7 +75,6 @@ function connector(options: { cancel?: () => Promise<{ cancelled: boolean; statu
       verifyPushedOrder: async () => 'unknown' as const,
       probeOrderPresence: async () => 'FOUND' as const,
       reconcileAmbiguousCreate: async () => { calls.reconcile += 1; return { kind: 'ADOPT' as const, externalOrderId: '555', externalOrderNumber: 'WN-555' } },
-      fetchOrderItemRefs: async () => [{ externalItemId: '1', sku: options.heldSku ?? 'SKU', quantity: 1 }],
     },
   }
 }
@@ -99,8 +98,8 @@ test('CONCURRENT adoption of one parked create: bound exactly once, nothing crea
   t.after(() => cleanup(d, s))
   await d.db.wmsOrderPushLink.create({ data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, lastError: 'parked' } })
 
-  const a = connector({ heldSku: `SKU-${tag}` })
-  const b = connector({ heldSku: `SKU-${tag}` })
+  const a = connector()
+  const b = connector()
   const [ra, rb] = await Promise.all([
     d.sweep.runWmsOrderPushSweepCore(a.connector as never, 'mintsoft', d.sweep.createPrismaWmsOrderPushPort(), { batchSize: 50 }),
     d.sweep.runWmsOrderPushSweepCore(b.connector as never, 'mintsoft', d.sweep.createPrismaWmsOrderPushPort(), { batchSize: 50 }),

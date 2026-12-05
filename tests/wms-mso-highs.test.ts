@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  describeAdoptedLinesMismatch,
+  mapWarehouseItemsToOrderLines,
   runWmsOrderPushSweepCore,
   type WmsOrderPushPort,
   type WmsPushAmbiguousCreateLink,
@@ -150,7 +150,7 @@ const quiet = async <T>(run: () => Promise<T>): Promise<T> => {
 
 test('H1: a parked create the warehouse already holds under THIS order\'s reference is bound (PENDING_VERIFY), not left parked and not re-created', async () => {
   const { port, updates, events } = makePort({ ambiguous: [ambiguousLink()] })
-  const wms = connector({ reconcile: async () => ({ kind: 'ADOPT', externalOrderId: '555', externalOrderNumber: 'SO-1' }), itemRefs: async () => ORIGINAL_LINES })
+  const wms = connector({ reconcile: async () => ({ kind: 'ADOPT', externalOrderId: '555', externalOrderNumber: 'SO-1' }) })
   const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', port, { now: NOW }))
   assert.equal(r.ambiguousCreateAdopted, 1)
   assert.equal(r.created, 0)
@@ -167,64 +167,104 @@ test('H1: a parked create the warehouse already holds under THIS order\'s refere
 })
 
 /** An adoptable link whose order lines carry ids, so the record the adoption writes has entries. */
-const adoptable = () => ambiguousLink({ order: { ...candidate({ lines: [{ id: 'ol-1', sku: 'A', qty: 2, taxForeign: 0, totalForeign: 20, description: 'Widget' }] }), shipFromWarehouseId: 'wh-1' } })
+const line = (id: string, sku: string, qty: number, extra: Record<string, unknown> = {}) => ({ id, sku, qty, taxForeign: 0, totalForeign: 10 * qty, description: sku, ...extra })
+const adoptable = (lines: Array<ReturnType<typeof line>>, order: Record<string, unknown> = {}) =>
+  ambiguousLink({ order: { ...candidate({ lines, ...order }), shipFromWarehouseId: 'wh-1' } })
 const ADOPT = async () => ({ kind: 'ADOPT' as const, externalOrderId: '555', externalOrderNumber: 'SO-1' })
+const held = (...rows: Array<[string, number]>) => async () => rows.map(([sku, quantity], i) => ({ externalItemId: String(i + 1), sku, quantity }))
+const KIT_PIN = (kitId: string, componentId: string) => ({ productId: kitId, requirements: [{ productId: componentId, factor: 2 }] })
 
-test('adopt: the warehouse order\'s lines are read and, when they are what IMS would send, recorded as the link\'s sentLineSkus', async () => {
-  const { port, updates } = makePort({ ambiguous: [adoptable()] })
-  const reads: string[] = []
-  const wms = connector({ reconcile: ADOPT, itemRefs: async () => { reads.push('read'); return [{ externalItemId: '1', sku: 'A', quantity: 2 }] } })
-  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', port, { now: NOW }))
+async function adopt(link: WmsPushAmbiguousCreateLink, itemRefs: () => Promise<Array<{ externalItemId: string; sku: string; quantity: number }>>) {
+  const made = makePort({ ambiguous: [link] })
+  const refusals: Array<Record<string, unknown>> = []
+  ;(made.port as { recordRefusedAction?: unknown }).recordRefusedAction = async (input: Record<string, unknown>) => { refusals.push(input) }
+  const wms = connector({ reconcile: ADOPT, itemRefs })
+  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', made.port, { now: NOW }))
+  return { ...made, wms, r, refusals, write: made.updates[0]?.data }
+}
+
+test('adopt: the link is bound and the record is the lines the WAREHOUSE holds (read only, nothing created)', async () => {
+  const { r, write, wms } = await adopt(adoptable([line('ol-1', 'A', 2)]), held(['A', 2]))
   assert.equal(r.ambiguousCreateAdopted, 1)
-  assert.equal(reads.length, 1)
-  assert.equal(wms.calls.push, 0, 'reads only: nothing created')
-  assert.equal(updates[0].data.state, 'PENDING_VERIFY')
-  assert.deepEqual(updates[0].data.sentLineSkus, { 'ol-1': { own: 'A', sent: 'A', qty: 2 } })
+  assert.equal(wms.calls.push, 0)
+  assert.equal(write?.state, 'PENDING_VERIFY')
+  assert.deepEqual(write?.sentLineSkus, { 'ol-1': { own: 'A', sent: 'A', qty: 2 } })
 })
 
-test('adopt: a warehouse order holding other lines is NOT bound; the link stays parked with the mismatch for an operator', async () => {
-  const { port, updates, events } = makePort({ ambiguous: [adoptable()] })
-  const wms = connector({ reconcile: ADOPT, itemRefs: async () => [{ externalItemId: '1', sku: 'A', quantity: 1 }, { externalItemId: '2', sku: 'OTHER', quantity: 1 }] })
-  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', port, { now: NOW }))
-  assert.equal(r.ambiguousCreateAdopted, undefined)
-  assert.equal(updates.length, 1)
-  assert.equal(updates[0].ifState, 'AMBIGUOUS_CREATE')
-  assert.equal(updates[0].data.state, undefined, 'still AMBIGUOUS_CREATE: never SYNCED')
-  assert.equal(updates[0].data.externalOrderId, undefined)
-  assert.match(String(updates[0].data.lastError), /lines are not the lines IMS expects[\s\S]*A: IMS expects 2, the warehouse holds 1[\s\S]*OTHER: IMS expects 0, the warehouse holds 1/)
-  assert.equal(events.filter((e) => e.action === 'order_create' && e.outcome === 'FAILED').length, 1, 'operator-visible, audited once')
+test('adopt: a refund after the lost create still binds; the record keeps what the warehouse holds (3), not what IMS would send (2)', async () => {
+  const link = adoptable([line('ol-1', 'A', 3)], { refunds: [{ lines: [{ salesOrderLineId: 'ol-1', qty: 1 }] }] })
+  const { r, write, refusals } = await adopt(link, held(['A', 3]))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(write?.state, 'PENDING_VERIFY')
+  assert.deepEqual(write?.sentLineSkus, { 'ol-1': { own: 'A', sent: 'A', qty: 3 } })
+  assert.equal(refusals.length, 0, 'every warehouse item is accounted for: no notice')
+  assert.equal(mapWarehouseItemsToOrderLines(link.order, [{ externalItemId: '1', sku: 'A', quantity: 3 }]).differs, true, 'the amend pass has the refund to apply')
 })
 
-test('adopt: lines that cannot be read (throws) leave the link parked to retry, and nothing is bound', async () => {
-  const { port, updates } = makePort({ ambiguous: [adoptable()] })
-  const wms = connector({ reconcile: ADOPT, itemRefs: async () => { throw new Error('Mintsoft order lines unreadable') } })
-  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', port, { now: NOW }))
-  assert.equal(r.ambiguousCreateAdopted, undefined)
-  assert.equal(updates.length, 1)
-  assert.equal(updates[0].data.state, undefined)
-  assert.match(String(updates[0].data.lastError), /could not be read to prove they match/)
+test('adopt: a SKU remapped or renamed since the create (and a case variant) maps onto the line under the warehouse\'s own SKU', async () => {
+  const link = adoptable([line('ol-1', 'Old-Sku', 1, { productId: 'p-1' })], { skuRemap: { 'p-1': { sku: 'NEW-SKU', earlier: ['Old-Sku'] } } })
+  const remapped = await adopt(link, held(['old-sku', 1]))
+  assert.deepEqual(remapped.write?.sentLineSkus, { 'ol-1': { own: 'Old-Sku', sent: 'old-sku', qty: 1 } }, 'case-insensitive, recorded as the warehouse holds it')
+  assert.equal(remapped.refusals.length, 0)
+  const renamed = await adopt(link, held(['new-sku', 1]))
+  assert.deepEqual(renamed.write?.sentLineSkus, { 'ol-1': { own: 'Old-Sku', sent: 'new-sku', qty: 1 } })
+  assert.equal(renamed.refusals.length, 0)
 })
 
-test('adopt: a warehouse order with NO lines does not match and is not bound', async () => {
-  const { port, updates } = makePort({ ambiguous: [adoptable()] })
-  const wms = connector({ reconcile: ADOPT, itemRefs: async () => [] })
-  await quiet(() => runWmsOrderPushSweepCore(wms.connector, 'mintsoft', port, { now: NOW }))
-  assert.equal(updates[0].data.state, undefined)
-  assert.match(String(updates[0].data.lastError), /A: IMS expects 2, the warehouse holds 0/)
+test('adopt: a kit order whose warehouse order lists the COMPONENTS binds, records the kit line as IMS sends it, and raises no notice', async () => {
+  const link = adoptable([line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: KIT_PIN('kit', 'c1'), product: { type: 'KIT', sku: 'KIT-1' } }), line('ol-1', 'A', 1)])
+  const { r, write, refusals } = await adopt(link, held(['C1', 2], ['A', 1]))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(write?.state, 'PENDING_VERIFY')
+  assert.deepEqual(write?.sentLineSkus, { 'ol-k': { own: 'KIT-1', sent: 'KIT-1', qty: 1 }, 'ol-1': { own: 'A', sent: 'A', qty: 1 } })
+  assert.equal(refusals.length, 0)
 })
 
-test('adopt: a connector that cannot read order lines never adopts', async () => {
-  const { port, updates } = makePort({ ambiguous: [adoptable()] })
+test('adopt: mixed-warehouse scope: the warehouse holds only the part sent to it; the other line is not recorded and nothing is unbound', async () => {
+  const link = adoptable([line('ol-1', 'A', 1), line('ol-2', 'B', 4)])
+  const { r, write, refusals } = await adopt(link, held(['B', 4]))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.deepEqual(write?.sentLineSkus, { 'ol-2': { own: 'B', sent: 'B', qty: 4 } })
+  assert.equal(refusals.length, 0)
+})
+
+test('adopt: an order the payload builder now refuses (erased, store credit, all shipped ...) is still bound, with the warehouse\'s lines recorded', async () => {
+  const { r, write } = await adopt(adoptable([line('ol-1', 'A', 1)], { erasedAt: new Date('2026-06-01T00:00:00Z') }), held(['A', 1]))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(write?.state, 'PENDING_VERIFY')
+  assert.deepEqual(write?.sentLineSkus, { 'ol-1': { own: 'A', sent: 'A', qty: 1 } })
+})
+
+test('adopt: a warehouse item no line can account for is STILL bound, and a standing Exceptions row names it', async () => {
+  const { r, write, refusals } = await adopt(adoptable([line('ol-1', 'A', 1)]), held(['A', 1], ['STRANGER', 2]))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(write?.state, 'PENDING_VERIFY')
+  assert.ok(write?.externalOrderId === '555')
+  assert.deepEqual(write?.sentLineSkus, { 'ol-1': { own: 'A', sent: 'A', qty: 1 } })
+  assert.equal(refusals.length, 1)
+  assert.equal(refusals[0].gate, 'WMS_ADOPTED_ITEM_UNMAPPED')
+  assert.equal(refusals[0].severity, 'HIGH')
+  assert.match(String(refusals[0].detail), /2 x STRANGER/)
+})
+
+test('adopt: lines that cannot be read (throws) or a connector that cannot read them: still bound, with no record', async () => {
+  const thrown = await adopt(adoptable([line('ol-1', 'A', 1)]), async () => { throw new Error('unreadable') })
+  assert.equal(thrown.r.ambiguousCreateAdopted, 1)
+  assert.equal(thrown.write?.state, 'PENDING_VERIFY')
+  assert.equal(thrown.write?.sentLineSkus, null)
+  const made = makePort({ ambiguous: [adoptable([line('ol-1', 'A', 1)])] })
   const wms = connector({ reconcile: ADOPT })
   delete (wms.connector as { fetchOrderItemRefs?: unknown }).fetchOrderItemRefs
-  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector as never, 'mintsoft', port, { now: NOW }))
-  assert.equal(r.ambiguousCreateAdopted, undefined)
-  assert.ok(updates.every((u) => u.data.state === undefined))
+  const r = await quiet(() => runWmsOrderPushSweepCore(wms.connector as never, 'mintsoft', made.port, { now: NOW }))
+  assert.equal(r.ambiguousCreateAdopted, 1)
+  assert.equal(made.updates[0].data.sentLineSkus, null)
 })
 
-test('adopt: the comparison is per SKU, so the warehouse merging duplicate lines still matches', () => {
-  assert.equal(describeAdoptedLinesMismatch([{ sku: 'A', quantity: 1 }, { sku: 'A ', quantity: 2 }], [{ sku: 'A', quantity: 3 }]), null)
-  assert.match(String(describeAdoptedLinesMismatch([{ sku: 'A', quantity: 1 }], [{ sku: 'a', quantity: 1 }])), /A: IMS expects 1, the warehouse holds 0; a: IMS expects 0/)
+test('adopt: duplicate order lines of one SKU share what the warehouse holds, up to what IMS expects for each', () => {
+  const link = adoptable([line('ol-1', 'A', 1), line('ol-2', 'A', 2)])
+  const mapped = mapWarehouseItemsToOrderLines(link.order, [{ externalItemId: '1', sku: 'A', quantity: 3 }])
+  assert.deepEqual(mapped.record, { 'ol-1': { own: 'A', sent: 'A', qty: 1 }, 'ol-2': { own: 'A', sent: 'A', qty: 2 } })
+  assert.equal(mapped.differs, false)
 })
 
 test('H1: a match that is NOT provably this order stays parked with the reason, and nothing is bound or created', async () => {
