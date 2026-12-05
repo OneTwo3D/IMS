@@ -6,7 +6,7 @@ import {
 } from './create-replay-policy'
 import { wmsCreateIneligibleRefusal, wmsPaidBeforeCreateFloor, WMS_PRE_CUTOVER_NOTICE } from './create-eligibility'
 import { wmsCreateObligationFloor, wmsProducerHold } from '@/lib/connectors/wms/producer-seam'
-import { wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference, WMS_CANCELLABLE_ORDER_WHERE } from './order-push-sweep'
+import { wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference, WMS_CANCELLABLE_ORDER_WHERE, WMS_VERIFY_EXHAUSTED_ATTEMPTS } from './order-push-sweep'
 
 /**
  * ONE READER FOR "MAY THIS PUSH BE RE-OPENED?", SHARED BY THE CONTROL AND THE ACTION (o3d-2k5r r5).
@@ -155,6 +155,7 @@ export function describeBlockedWmsPush(link: WmsPushReplayEvidence & WmsPushNoti
   if (link.amendNoticeAt && link.state === 'SYNCED') return 'Change not sent to the warehouse (order number mismatch)'
   if (link.amendNoticeAt && link.state === 'MERGED') return 'Change not sent to the warehouse (merged order)'
   if (link.state === 'VALIDATION_FAILED') return 'Payload invalid'
+  if (link.state === 'PENDING_VERIFY') return 'Warehouse order not proved to be ours'
   if (link.externalOrderId) return 'Linked, unverified'
   if (link.state === 'AMBIGUOUS_CREATE') return 'Create outcome unknown'
   return 'Push failed'
@@ -245,6 +246,10 @@ export type BlockedWmsPushRowInput = WmsPushReplayEvidence & WmsPushNoticeEviden
  * stays polled for despatch), so the refusal slot carries the instruction instead of the "only dead letters" boilerplate.
  */
 function noticeGuidance(link: WmsPushReplayEvidence & WmsPushNoticeEvidence): string | null {
+  if (link.state === 'PENDING_VERIFY') {
+    return `The warehouse holds order ${link.externalOrderId ?? '(id unknown)'} for this order, but IMS could not prove it is this order's own, so it will not amend, cancel or mark it despatched. `
+      + 'Open the order in the warehouse and confirm it is this one. Do not create it again: that would duplicate a real warehouse order.'
+  }
   if (link.state !== 'SYNCED' && link.state !== 'MERGED') return null
   if (link.holdNoticeAt) return 'IMS could not hold this order in the warehouse. The link is still live, so a despatch is still recorded. Ask the warehouse to pause it, or leave it to ship.'
   if (link.cancelNoticeAt) return 'IMS could not cancel this order in the warehouse. The link is still live; a despatch that follows is raised here for you, never applied to the cancelled order. Raise a cancellation query in the warehouse.'
@@ -331,4 +336,16 @@ export const WMS_PUSH_NOTICE_WHERE = {
     { amendNoticeAt: { not: null } },
   ],
 }
-export const WMS_PUSH_INBOX_WHERE = { OR: [{ state: { in: [...BLOCKED_WMS_PUSH_STATES] } }, WMS_PUSH_NOTICE_WHERE] }
+/**
+ * A link bound to a warehouse order IMS cannot prove is its own, that the verify pass has stopped working on. Two ways in: the
+ * systemic-failure breaker held the quarantine back after the retry budget ran out, or the connector reported an UNVERIFIED id but
+ * offers no way to verify it (the sweep writes such a link already at the budget). Either way nothing amends, cancels or despatches the
+ * order until a person has looked, so it is listed. A link still inside its budget is the verify pass's own business and is NOT listed
+ * (it would flood the inbox on every transient read failure).
+ */
+export const WMS_PUSH_UNVERIFIED_PARKED_WHERE = {
+  state: 'PENDING_VERIFY' as const,
+  externalOrderId: { not: null },
+  attempts: { gte: WMS_VERIFY_EXHAUSTED_ATTEMPTS },
+}
+export const WMS_PUSH_INBOX_WHERE = { OR: [{ state: { in: [...BLOCKED_WMS_PUSH_STATES] } }, WMS_PUSH_NOTICE_WHERE, WMS_PUSH_UNVERIFIED_PARKED_WHERE] }

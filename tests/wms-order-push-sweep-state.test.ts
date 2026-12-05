@@ -10,6 +10,7 @@ import {
   MAX_ADVISORY_PENCE,
   payloadTotalMismatchPence,
   runWmsOrderPushSweepCore,
+  WMS_VERIFY_EXHAUSTED_ATTEMPTS,
   shouldGrantCreateClaim,
   type WmsOrderPushPort,
   type WmsPushCandidate,
@@ -1551,6 +1552,7 @@ test('[o3d-bjc.8] a minted-but-unverified id lands PENDING_VERIFY, not SYNCED', 
   assert.equal(r.created, 1)
   assert.equal(upserts[0].create.state, 'PENDING_VERIFY')
   assert.equal(upserts[0].create.externalOrderId, 'wms-1', 'the minted id is KEPT — the order exists')
+  assert.equal(upserts[0].create.attempts, 0, 'a verifiable id starts with its whole verification budget — it is not an inbox row')
 })
 
 test('[o3d-bjc.8 / PR #680 (WMS connector removal) r2] a connector that CANNOT verify does not get SYNCED', async () => {
@@ -1577,6 +1579,9 @@ test('[o3d-bjc.8 / PR #680 (WMS connector removal) r2] a connector that CANNOT v
   assert.equal(upserts[0].create.externalOrderId, 'wms-1', 'the minted id is KEPT — the order exists and must never be re-pushed')
   // Nothing will ever promote it (there is no verifier), so the reason has to be ON the link.
   assert.match(String(upserts[0].update.lastError), /UNVERIFIED/)
+  // Parked for a person: written already at the verification budget so the exception inbox lists it (WMS_PUSH_UNVERIFIED_PARKED_WHERE).
+  assert.equal(upserts[0].create.attempts, WMS_VERIFY_EXHAUSTED_ATTEMPTS)
+  assert.equal(upserts[0].update.attempts, WMS_VERIFY_EXHAUSTED_ATTEMPTS)
 })
 
 test('[o3d-bjc.8] verification promotes to SYNCED and never re-pushes', async () => {
