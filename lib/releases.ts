@@ -24,7 +24,7 @@ export const RELEASES: AppRelease[] = [
       'Sales: the refund dialog asks whether returned stock is sellable or unsellable (built, switched off), and a customer timeline can list the emails IMS sent (built, switched off).',
       'Customers: customer identity and duplicate review, with the WooCommerce customer id kept on each order.',
       'Inventory: stock adjustments can require a reason and a cost (built, switched off), and a slow stock report is available.',
-      'Accounting: VAT on an order discount per rate, settling credit notes in Xero, and the refund payment date (all built, switched off).',
+      'Accounting: VAT on an order discount per rate, credit note settlement and the refund payment date (all built, switched off).',
       'Purchasing: per-event exchange rates for foreign purchases (built, switched off).',
     ],
     technicalHighlights: [
