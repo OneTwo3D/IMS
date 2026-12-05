@@ -136,7 +136,7 @@ function harness(sku: string) {
     revalidatableLinks: async () => {
       if (state.link !== 'VALIDATION_FAILED') return { links: [], total: 0 }
       const [order] = await withSkuRenameHolds(client, [baseOrder(sku)])
-      const link: WmsPushRevalidateLink = { id: 'link-1', orderId: 'so-1', lastError: state.lastError, attempts: 0, pushedAt: null, externalOrderId: null, order: order! as never }
+      const link: WmsPushRevalidateLink = { id: 'link-1', orderId: 'so-1', lastError: state.lastError, attempts: 0, dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null, order: order! as never }
       return { links: [link], total: 1 }
     },
     reloadOrderForPush: async () => (await withSkuRenameHolds(client, [baseOrder(sku)]))[0] as never,

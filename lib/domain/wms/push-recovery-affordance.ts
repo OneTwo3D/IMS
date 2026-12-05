@@ -65,7 +65,9 @@ export type WmsPushReplayDecision =
 export type WmsPushReplayEvidence = {
   connector: string
   state: string
+  /** The retry ladder; no refusal is derived from it (the ambiguity reading is dispatchedCallFloor). */
   attempts: number
+  dispatchedCallFloor: number
   externalOrderId: string | null
   pushedAt: Date | null
 }

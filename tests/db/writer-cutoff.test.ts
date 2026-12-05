@@ -487,7 +487,7 @@ test('RETIREMENT of Mintsoft links queued before go-live: a bare PENDING_CREATE 
   const d = await deps()
   const tag = tagOf()
   const bare = await seedLinkedOrder(d, `${tag}a`, BEFORE, {})
-  const attempted = await seedLinkedOrder(d, `${tag}b`, BEFORE, { attempts: 1, lastAttemptAt: new Date(Date.now() - 1000), lastError: 'timeout' })
+  const attempted = await seedLinkedOrder(d, `${tag}b`, BEFORE, { attempts: 1, dispatchedCallFloor: 1, lastAttemptAt: new Date(Date.now() - 1000), lastError: 'timeout' })
   const later = await seedLinkedOrder(d, `${tag}c`, AFTER, {})
   t.after(async () => { for (const s of [bare, attempted, later]) await cleanupLinked(d, s) })
   const scope = { destinations: ['mintsoft' as const], cutoffs: { mintsoft: CUTOFF }, allQueued: false, limit: 5000 }
@@ -496,7 +496,7 @@ test('RETIREMENT of Mintsoft links queued before go-live: a bare PENDING_CREATE 
   const mine = plan.items.filter((item: { id: string }) => ids.has(item.id))
   console.log(`# links in plan: ${mine.map((i: { id: string; classification: { disposition: string } }) => `${i.id.slice(-4)}:${i.classification.disposition}`).join(' ')}`)
   assert.deepEqual(mine.map((item: { id: string }) => item.id).sort(), [bare.linkId, attempted.linkId].sort(), 'an order paid after the cut-off is IMS\'s own and is not touched')
-  const linkOf = (id: string) => d.db.wmsOrderPushLink.findUnique({ where: { id }, select: { state: true, attempts: true, pushedAt: true, externalOrderId: true } })
+  const linkOf = (id: string) => d.db.wmsOrderPushLink.findUnique({ where: { id }, select: { state: true, dispatchedCallFloor: true, pushedAt: true, externalOrderId: true } })
   assert.equal(d.sweep.provesNoRemoteWmsCall(await linkOf(bare.linkId)), false, 'BEFORE: the hard-delete guard treats a bare queued link as possibly sent, so the order cannot be deleted')
   const applied = await d.retire.applyHeldBacklogRetirement({ ...plan, items: mine }, scope)
   assert.deepEqual([applied.counts.shadowed, applied.counts.parked], [1, 1])

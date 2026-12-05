@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { cronOutcome } from '../lib/ops/cron-outcomes.ts'
 import {
-  AMBIGUOUS_ATTEMPTS,
+  AMBIGUOUS_DISPATCHED_CALL_FLOOR,
   decideCreateClaim,
   mayDisposeCreateClaim,
   orderTotalDriftPence,
@@ -65,6 +65,7 @@ function revalidateLink(overrides: Partial<WmsPushRevalidateLink> = {}): WmsPush
     orderId: 'so-1',
     lastError: null,
     attempts: 0,
+    dispatchedCallFloor: 0,
     pushedAt: null,
     externalOrderId: null,
     order: { ...candidate(), shipFromWarehouseId: 'wh-1' },
@@ -772,7 +773,7 @@ test('o3d-92fu create: a whole batch of malformed orders does NOT starve the val
 test('o3d-92fu revalidate: a link whose payload builds again is re-queued for create, attempts intact', async () => {
   // o3d-2k5r r3: attempts 2 makes this an AMBIGUOUS claim, so the re-queue now rests on the
   // warehouse's own word rather than on IMS's. MISSING is the only answer that grants it.
-  const link = revalidateLink({ lastError: 'Sales order has a line with no SKU; cannot push to WMS', attempts: 2 })
+  const link = revalidateLink({ lastError: 'Sales order has a line with no SKU; cannot push to WMS', attempts: 2, dispatchedCallFloor: 2 })
   const { port, updates, events } = makePort({ revalidatable: { links: [link], total: 1 } })
   const r = await runWmsOrderPushSweepCore(
     connector({ probeOrderPresence: async () => 'MISSING' }), 'mintsoft', port, { now: NOW },
@@ -930,7 +931,7 @@ test('o3d-2k5r r2 revalidate: a link carrying a WMS ORDER ID is NOT re-queued �
   // straight back into createCandidates — which selects on state alone — and re-pushed with no
   // verification. The comment on the guard says such a link can carry a REAL external id, so
   // that re-push mints a second warehouse order and overwrites the first id.
-  const link = revalidateLink({ attempts: 1, externalOrderId: 'wms-77' })
+  const link = revalidateLink({ attempts: 1, dispatchedCallFloor: 1, externalOrderId: 'wms-77' })
   const warnings: string[] = []
   const originalWarn = console.warn
   console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')) }
@@ -953,7 +954,7 @@ test('o3d-2k5r r2 revalidate: a PUSH STAMP with no id blocks the re-queue as wel
   // The other half of the same rule. A released HELD link keeps its pushedAt, and can then be
   // converted to VALIDATION_FAILED — so this shape is reachable, unlike the attempts-0 variant
   // the old predicate comment claimed to catch.
-  const link = revalidateLink({ attempts: 1, pushedAt: new Date('2026-06-01T00:00:00.000Z') })
+  const link = revalidateLink({ attempts: 1, dispatchedCallFloor: 1, pushedAt: new Date('2026-06-01T00:00:00.000Z') })
   const originalWarn = console.warn
   console.warn = () => {}
   let r
@@ -1004,11 +1005,11 @@ test('o3d-2k5r r3 revalidate: a create that LANDED before the worker died is NOT
   assert.equal(first.created, 0, 'and IMS recorded nothing about it')
 
   // The lease then expires and the order stops building a payload (someone clears a SKU), so
-  // recordValidationFailure CONVERTS the expired claim: attempts raised to AMBIGUOUS_ATTEMPTS,
+  // recordValidationFailure CONVERTS the expired claim: attempts raised to AMBIGUOUS_DISPATCHED_CALL_FLOOR,
   // externalOrderId and pushedAt still null. That the real port writes exactly this shape is
   // proved in tests/wms-order-push-validation-disposition-port.test.ts.
   const converted = revalidateLink({
-    attempts: AMBIGUOUS_ATTEMPTS,
+    dispatchedCallFloor: AMBIGUOUS_DISPATCHED_CALL_FLOOR,
     lastError: 'Sales order has a line with no SKU; cannot push to WMS',
   })
 
@@ -1057,7 +1058,7 @@ test('o3d-2k5r r3 revalidate: the same ambiguous link IS re-queued once the ware
   // warehouse was never told to create it, so its own probe answers MISSING.
   const wms = fakeWarehouse()
   const conn = connector({ pushOrder: wms.pushOrder, probeOrderPresence: wms.probeOrderPresence })
-  const converted = revalidateLink({ attempts: AMBIGUOUS_ATTEMPTS, lastError: 'Sales order has a line with no SKU; cannot push to WMS' })
+  const converted = revalidateLink({ dispatchedCallFloor: AMBIGUOUS_DISPATCHED_CALL_FLOOR, lastError: 'Sales order has a line with no SKU; cannot push to WMS' })
   let harness: ReturnType<typeof makePort>
   // eslint-disable-next-line prefer-const
   harness = makePort({
@@ -1076,7 +1077,7 @@ test('o3d-2k5r r3 revalidate: a connector that CANNOT prove absence never gets t
   // No probe is not "no order". A connector without probeOrderPresence must leave the link parked
   // for a human, not fall back to the r2 behaviour of promoting on spent attempts alone.
   const wms = fakeWarehouse()
-  const converted = revalidateLink({ attempts: AMBIGUOUS_ATTEMPTS })
+  const converted = revalidateLink({ dispatchedCallFloor: AMBIGUOUS_DISPATCHED_CALL_FLOOR })
   let harness: ReturnType<typeof makePort>
   // eslint-disable-next-line prefer-const
   harness = makePort({
@@ -1098,7 +1099,7 @@ test('o3d-2k5r r3 revalidate: a connector that CANNOT prove absence never gets t
 })
 
 test('o3d-2k5r r3 revalidate: a THROWN presence probe is not absence either, and does not fail the sweep', async () => {
-  const converted = revalidateLink({ attempts: AMBIGUOUS_ATTEMPTS })
+  const converted = revalidateLink({ dispatchedCallFloor: AMBIGUOUS_DISPATCHED_CALL_FLOOR })
   const { port, updates } = makePort({ revalidatable: { links: [converted], total: 1 } })
   const originalWarn = console.warn
   console.warn = () => {}
@@ -1125,7 +1126,7 @@ test('o3d-2k5r r3 revalidate: the probe budget DELAYS a decision, it never makes
   const links = Array.from({ length: 6 }, (_, i) => revalidateLink({
     id: `link-${i}`,
     orderId: `so-${i}`,
-    attempts: AMBIGUOUS_ATTEMPTS,
+    dispatchedCallFloor: AMBIGUOUS_DISPATCHED_CALL_FLOOR,
     order: { ...candidate({ id: `so-${i}`, orderNumber: `SO-${i}` }), shipFromWarehouseId: 'wh-1' },
   }))
   const { port, updates } = makePort({ revalidatable: { links, total: 6 } })
@@ -1351,7 +1352,7 @@ test('audit: a failed create records a FAILED order_create event with the attemp
   assert.ok(event)
   assert.equal(event.outcome, 'FAILED')
   assert.equal(event.error, 'boom')
-  assert.deepEqual(event.after, { state: 'DEAD_LETTER', attempts: 5 })
+  assert.deepEqual(event.after, { state: 'DEAD_LETTER', attempts: 5, dispatchedCallFloor: 1 })
 })
 
 test('audit: release / hold / cancel each record their state transition', async () => {

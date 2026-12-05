@@ -45,6 +45,7 @@ function makeTx(seed: {
     externalOrderNumber: string | null
     /** o3d-92fu: REMOTE attempts. Defaults to 0/null so every pre-existing case is unchanged. */
     attempts?: number
+    dispatchedCallFloor?: number
     pushedAt?: Date | null
   } | null
   /**
@@ -96,7 +97,7 @@ function makeTx(seed: {
       }),
     },
     wmsOrderPushLink: {
-      findUnique: async () => (seed.pushLink ? { attempts: 0, pushedAt: null, ...seed.pushLink } : null),
+      findUnique: async () => (seed.pushLink ? { attempts: 0, dispatchedCallFloor: 0, pushedAt: null, ...seed.pushLink } : null),
     },
     shipment: {
       // `status` is served because the guard now SELECTS it (o3d-2y1c). It defaults to PENDING —
@@ -207,7 +208,7 @@ test('o3d-92fu: a VALIDATION_FAILED link with NO remote attempts does NOT block 
   // remote side effect is possible. Blocking on it made a purely local data error (a line with
   // no SKU) an unrecoverable, permanently undeletable order.
   const blocker = await findSalesOrderDeleteBlocker(
-    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, attempts: 0, pushedAt: null } }),
+    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, dispatchedCallFloor: 0, pushedAt: null } }),
     'order-1',
     STAMPS,
   )
@@ -219,12 +220,12 @@ test('o3d-92fu: a VALIDATION_FAILED link that ALREADY spent remote attempts stil
   // failed remotely first and only later stopped building; those calls are exactly as ambiguous
   // as any other dead letter, and the refusal must say so rather than citing the state.
   const blocker = await findSalesOrderDeleteBlocker(
-    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, attempts: 3, pushedAt: null } }),
+    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, dispatchedCallFloor: 3, pushedAt: null } }),
     'order-1',
     STAMPS,
   )
   assert.equal(blocker?.code, 'wms_order_push_link')
-  assert.match(blocker!.message, /3 push attempt\(s\) may already have been dispatched/)
+  assert.match(blocker!.message, /3 create call\(s\) to the warehouse may already have been dispatched/)
 })
 
 test('o3d-2k5r: a VALIDATION_FAILED link with a pushedAt STAMP blocks, even at attempts 0', async () => {
@@ -248,13 +249,13 @@ test('o3d-2k5r: a VALIDATION_FAILED link with a pushedAt STAMP blocks, even at a
   assert.doesNotMatch(blocker!.message, /0 push attempt/)
 })
 
-test('o3d-2k5r: a VALIDATION_FAILED link converted from a CLAIM (attempts 1) blocks', async () => {
+test('o3d-2k5r: a VALIDATION_FAILED link converted from a CLAIM (floor 1) blocks', async () => {
   // The critical case. claimForCreate writes PENDING_CREATE at the schema default of attempts 0
   // BEFORE the remote call; the increment lives in a catch that a process kill never reaches. The
   // disposition write is what marks such a converted claim ambiguous, and this is the guard reading
   // that mark rather than the silence it replaced.
   const blocker = await findSalesOrderDeleteBlocker(
-    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, attempts: 1, pushedAt: null } }),
+    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: null, externalOrderNumber: null, dispatchedCallFloor: 1, pushedAt: null } }),
     'order-1',
     STAMPS,
   )
@@ -264,7 +265,7 @@ test('o3d-2k5r: a VALIDATION_FAILED link converted from a CLAIM (attempts 1) blo
 
 test('o3d-2k5r: provesNoRemoteWmsCall — an ABSENT link is the ONLY unconditional proof', async () => {
   const { provesNoRemoteWmsCall } = await import('@/lib/domain/wms/order-push-sweep')
-  const clean = { state: 'VALIDATION_FAILED', attempts: 0, pushedAt: null, externalOrderId: null }
+  const clean = { state: 'VALIDATION_FAILED', dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null }
 
   // No link at all: nothing was ever claimed, so nothing was ever called.
   assert.equal(provesNoRemoteWmsCall(null), true)
@@ -275,15 +276,15 @@ test('o3d-2k5r: provesNoRemoteWmsCall — an ABSENT link is the ONLY uncondition
   // Nor is a dead letter, which has exactly the same three columns as the clean case.
   assert.equal(provesNoRemoteWmsCall({ ...clean, state: 'DEAD_LETTER' }), false)
   // ATTEMPTS is the conjunct that decides real rows: every conversion of a pre-existing link
-  // raises it to at least AMBIGUOUS_ATTEMPTS, which is the whole mechanism by which "a claim was
+  // raises it to at least AMBIGUOUS_DISPATCHED_CALL_FLOOR, which is the whole mechanism by which "a claim was
   // taken and we never learned the outcome" stops reading as proof.
-  assert.equal(provesNoRemoteWmsCall({ ...clean, attempts: 1 }), false)
+  assert.equal(provesNoRemoteWmsCall({ ...clean, dispatchedCallFloor: 1 }), false)
 
   // o3d-2k5r r2. The other two are NOT "load-bearing on their own" for THIS reader, and the
   // comment that said so was wrong. No writer in order-push-sweep.ts can produce a
   // VALIDATION_FAILED link carrying a pushedAt or an externalOrderId AT ATTEMPTS 0: the create
   // branch of recordValidationFailure mints all three columns together from
-  // NO_REMOTE_WMS_CALL_COLUMNS, and every conversion path raises attempts first. So these two
+  // NO_REMOTE_WMS_CALL_COLUMNS, and every conversion path raises dispatchedCallFloor first. So these two
   // assertions pin FAIL-CLOSED behaviour against a shape this file cannot currently produce —
   // a row written by a future path, a migration, or a hand-edit — and they are kept for exactly
   // that. They are not the justification for the conjuncts existing.
@@ -292,14 +293,14 @@ test('o3d-2k5r: provesNoRemoteWmsCall — an ABSENT link is the ONLY uncondition
 })
 
 test('o3d-2k5r r3: the three predicates are ONE LADDER — an order exists, may exist, or provably never did', async () => {
-  // The r2 version of this test asserted the opposite of the middle rung: that spent attempts
+  // The r2 version of this test asserted the opposite of the middle rung: that spent dispatchedCallFloor
   // alone do NOT block a re-queue, because a re-queue is "bounded and reversible". It is bounded;
   // a second physical fulfilment is not reversible. That is the finding, and this is the rule
   // that replaced it.
   const { wmsOrderMayExist, wmsCreateOutcomeIsAmbiguous, provesNoRemoteWmsCall } = await import('@/lib/domain/wms/order-push-sweep')
 
-  const spent = { state: 'VALIDATION_FAILED', attempts: 1, pushedAt: null, externalOrderId: null }
-  const clean = { ...spent, attempts: 0 }
+  const spent = { state: 'VALIDATION_FAILED', dispatchedCallFloor: 1, pushedAt: null, externalOrderId: null }
+  const clean = { ...spent, dispatchedCallFloor: 0 }
   const withId = { ...spent, externalOrderId: 'wms-1' }
   const withStamp = { ...spent, pushedAt: new Date() }
 
@@ -336,7 +337,7 @@ test('o3d-92fu: a VALIDATION_FAILED link carrying an external id blocks, and the
   // of the id printed "0 push attempt(s) may already have been dispatched" for a link carrying
   // a real warehouse order, a refusal whose own stated reason argued for the delete.
   const blocker = await findSalesOrderDeleteBlocker(
-    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: 'wms-77', externalOrderNumber: 'WN-77', attempts: 1, pushedAt: null } }),
+    makeTx({ pushLink: { state: 'VALIDATION_FAILED', externalOrderId: 'wms-77', externalOrderNumber: 'WN-77', dispatchedCallFloor: 1, pushedAt: null } }),
     'order-1',
     STAMPS,
   )
@@ -1488,18 +1489,18 @@ test('o3d-2k5r r4: an AMBIGUOUS_CREATE park blocks the delete, and does not pres
   // cancel the order "so the WMS order is withdrawn", because there is no id to withdraw.
   const { provesNoRemoteWmsCall } = await import('@/lib/domain/wms/order-push-sweep')
   assert.equal(
-    provesNoRemoteWmsCall({ state: 'AMBIGUOUS_CREATE', attempts: 1, pushedAt: null, externalOrderId: null }),
+    provesNoRemoteWmsCall({ state: 'AMBIGUOUS_CREATE', dispatchedCallFloor: 1, pushedAt: null, externalOrderId: null }),
     false,
   )
-  // ...and at attempts 0 as well: the state alone is disqualifying, so a park written by a future
-  // writer that forgot the attempts floor still cannot be read as proof.
+  // ...and at dispatchedCallFloor 0 as well: the state alone is disqualifying, so a park written by a future
+  // writer that forgot the dispatchedCallFloor floor still cannot be read as proof.
   assert.equal(
-    provesNoRemoteWmsCall({ state: 'AMBIGUOUS_CREATE', attempts: 0, pushedAt: null, externalOrderId: null }),
+    provesNoRemoteWmsCall({ state: 'AMBIGUOUS_CREATE', dispatchedCallFloor: 0, pushedAt: null, externalOrderId: null }),
     false,
   )
 
   const blocker = await findSalesOrderDeleteBlocker(
-    makeTx({ pushLink: { state: 'AMBIGUOUS_CREATE', externalOrderId: null, externalOrderNumber: null, attempts: 1, pushedAt: null } }),
+    makeTx({ pushLink: { state: 'AMBIGUOUS_CREATE', externalOrderId: null, externalOrderNumber: null, dispatchedCallFloor: 1, pushedAt: null } }),
     'order-1',
     STAMPS,
   )

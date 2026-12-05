@@ -110,9 +110,10 @@ test('o3d-2k5r port: with NO existing link the disposition is CREATED at attempt
   const created = state.upserts[0].create
   assert.equal(created.state, 'VALIDATION_FAILED')
   assert.equal(created.attempts, 0)
+  assert.equal(created.dispatchedCallFloor, 0)
   // And that row is exactly what the hard-delete guard is allowed to let go.
   assert.equal(
-    provesNoRemoteWmsCall({ state: 'VALIDATION_FAILED', attempts: created.attempts as number, pushedAt: null, externalOrderId: null }),
+    provesNoRemoteWmsCall({ state: 'VALIDATION_FAILED', dispatchedCallFloor: created.dispatchedCallFloor as number, pushedAt: null, externalOrderId: null }),
     true,
   )
 })
@@ -129,8 +130,8 @@ test('o3d-2k5r port: a FRESH claim is REFUSED — the disposition never overwrit
 
 test('o3d-2k5r port: an EXPIRED claim is converted, and marked AMBIGUOUS so the delete guard refuses', async () => {
   reset()
-  state.link = { state: 'PENDING_CREATE', attempts: 0, lastAttemptAt: EXPIRED_CLAIM }
-  const { provesNoRemoteWmsCall, AMBIGUOUS_ATTEMPTS } = await import('../lib/domain/wms/order-push-sweep.ts')
+  state.link = { state: 'PENDING_CREATE', attempts: 0, dispatchedCallFloor: 0, lastAttemptAt: EXPIRED_CLAIM }
+  const { provesNoRemoteWmsCall, AMBIGUOUS_DISPATCHED_CALL_FLOOR } = await import('../lib/domain/wms/order-push-sweep.ts')
 
   assert.equal(await (await port()).recordValidationFailure('so-1', 'mintsoft', 'no SKU', AT), true)
   assert.equal(state.upserts.length, 1)
@@ -139,20 +140,23 @@ test('o3d-2k5r port: an EXPIRED claim is converted, and marked AMBIGUOUS so the 
   // THE CRITICAL ASSERTION. The claim was written immediately before a remote call and the
   // increment that would have recorded it does not survive a process kill, so attempts 0 must NOT
   // be carried through — it would read as "provably nothing was sent".
-  assert.equal(updated.attempts, AMBIGUOUS_ATTEMPTS)
+  assert.equal(updated.dispatchedCallFloor, AMBIGUOUS_DISPATCHED_CALL_FLOOR)
+  // ...and the conversion spends NO retry: attempts is not written at all.
+  assert.equal('attempts' in updated, false)
   assert.equal(
-    provesNoRemoteWmsCall({ state: 'VALIDATION_FAILED', attempts: updated.attempts as number, pushedAt: null, externalOrderId: null }),
+    provesNoRemoteWmsCall({ state: 'VALIDATION_FAILED', dispatchedCallFloor: updated.dispatchedCallFloor as number, pushedAt: null, externalOrderId: null }),
     false,
   )
 })
 
-test('o3d-2k5r port: converting an expired claim never LOWERS a real attempt count', async () => {
+test('o3d-2k5r port: converting an expired claim never LOWERS a real dispatched-call floor', async () => {
   reset()
-  state.link = { state: 'PENDING_CREATE', attempts: 4, lastAttemptAt: EXPIRED_CLAIM }
+  state.link = { state: 'PENDING_CREATE', attempts: 4, dispatchedCallFloor: 4, lastAttemptAt: EXPIRED_CLAIM }
 
   assert.equal(await (await port()).recordValidationFailure('so-1', 'mintsoft', 'no SKU', AT), true)
-  // Four remote failures already spent; the floor must not reset the retry ladder to 1.
-  assert.equal(state.upserts[0].update.attempts, 4)
+  // Four calls may already have been dispatched; the floor must not drop to 1, and the retry ladder is untouched.
+  assert.equal(state.upserts[0].update.dispatchedCallFloor, 4)
+  assert.equal('attempts' in state.upserts[0].update, false)
 })
 
 test('o3d-2k5r port: a link that has MOVED ON is refused whatever its lease looks like', async () => {

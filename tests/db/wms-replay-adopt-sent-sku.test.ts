@@ -128,7 +128,7 @@ test('flag ON create {A:B}, re-push, flag OFF, ambiguous create, Replay ADOPT, v
   await setFlag(d, false)
   await d.db.wmsOrderPushLink.update({
     where: { orderId: s.orderId },
-    data: { state: 'DEAD_LETTER', externalOrderId: null, externalOrderNumber: null, pushedAt: null, attempts: 5, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'create timed out', sentLineSkus: record as never },
+    data: { state: 'DEAD_LETTER', externalOrderId: null, externalOrderNumber: null, pushedAt: null, attempts: 5, dispatchedCallFloor: 1, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'create timed out', sentLineSkus: record as never },
   })
   const { replayWmsOrderPush } = await import('../../app/actions/wms-order-push.ts')
   const outcome = await replayWmsOrderPush(s.orderId)

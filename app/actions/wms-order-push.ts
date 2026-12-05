@@ -56,6 +56,7 @@ export async function getWmsOrderPushStateForSalesOrder(salesOrderId: string): P
       externalOrderId: true,
       externalOrderNumber: true,
       attempts: true,
+      dispatchedCallFloor: true,
       lastError: true,
       pushedAt: true,
       order: { select: { id: true, orderNumber: true, externalOrderNumber: true, paidAt: true } },
@@ -111,6 +112,7 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
       connector: true,
       state: true,
       attempts: true,
+      dispatchedCallFloor: true,
       externalOrderId: true,
       pushedAt: true,
       order: { select: { id: true, orderNumber: true, externalOrderNumber: true } },
@@ -213,7 +215,7 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
         }
         if (reconciled.kind === 'ADOPT') {
           const linked = await db.wmsOrderPushLink.updateMany({
-            where: { id: link.id, state: link.state, attempts: link.attempts, externalOrderId: null, pushedAt: link.pushedAt },
+            where: { id: link.id, state: link.state, attempts: link.attempts, dispatchedCallFloor: link.dispatchedCallFloor, externalOrderId: null, pushedAt: link.pushedAt },
             data: {
               state: 'PENDING_VERIFY',
               // The adopted warehouse order's lines are not known to IMS: any earlier record described a different order.
@@ -296,6 +298,7 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
       // nothing rather than convert a park it never looked at.
       state: link.state,
       attempts: link.attempts,
+      dispatchedCallFloor: link.dispatchedCallFloor,
       externalOrderId: null,
       pushedAt: link.pushedAt,
     },
@@ -304,6 +307,8 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
     data: {
       state: 'PENDING_CREATE',
       attempts: 0,
+      // The two keys have turned (see above): the floor is cleared exactly where attempts is.
+      dispatchedCallFloor: 0,
       lastError: null,
       // o3d-2k5r r4: the dispatch stamp is what the claim rule reads as "a create left and we never
       // learned the outcome", so a re-queue that left it in place would be parked straight back by

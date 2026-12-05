@@ -36,7 +36,7 @@ export async function summariseWarehouseOrdersInTx(
   if (orderIds.length === 0) return out
   const links = await tx.wmsOrderPushLink.findMany({
     where: { orderId: { in: orderIds } },
-    select: { orderId: true, state: true, externalOrderId: true, externalOrderNumber: true, attempts: true, pushedAt: true },
+    select: { orderId: true, state: true, externalOrderId: true, externalOrderNumber: true, dispatchedCallFloor: true, pushedAt: true },
     orderBy: { orderId: 'asc' },
   })
   if (links.length === 0) return out
@@ -60,7 +60,7 @@ export async function summariseWarehouseOrdersInTx(
       // No warehouse order id is recorded. That is NOT proof nothing is held there: a create is claimed immediately before the remote call, and a call that succeeded
       // but whose answer was lost leaves a warehouse order with no id here; a replay clears the attempt columns and old links have no claim history. The ONLY proof
       // IMS accepts is the push code's own no-remote-call predicate (the one its hard-delete guard uses); every other link without an id is ambiguous.
-      if (provesNoRemoteWmsCall({ state: link.state, attempts: link.attempts, pushedAt: link.pushedAt, externalOrderId: link.externalOrderId })) out.notPushed += 1
+      if (provesNoRemoteWmsCall({ state: link.state, dispatchedCallFloor: link.dispatchedCallFloor, pushedAt: link.pushedAt, externalOrderId: link.externalOrderId })) out.notPushed += 1
       else { out.ambiguous += 1; out.ambiguousOrders.push(listed(link.orderId, null)) }
       continue
     }

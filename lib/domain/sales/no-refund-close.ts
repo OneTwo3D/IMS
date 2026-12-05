@@ -27,14 +27,14 @@ export type NoRefundCloseFacts = {
 }
 
 /**
- * What the close needs to know about the order's warehouse push link. `attempts` / `pushedAt` / `externalOrderId` are the three columns of
+ * What the close needs to know about the order's warehouse push link. `dispatchedCallFloor` / `pushedAt` / `externalOrderId` are the three columns of
  * `wmsOrderMayExist` / `wmsCreateOutcomeIsAmbiguous` (lib/domain/wms/order-push-sweep.ts, which this pure module cannot import without a cycle; a test pins
  * `createNeverDispatched` to those two functions). `sentScopeDespatched` says whether the warehouse still holds anything for this order.
  */
 export type NoRefundCloseWmsLink = {
   state: string
   externalOrderId: string | null
-  attempts: number
+  dispatchedCallFloor: number
   pushedAt: Date | string | null
   despatchSettledAt: Date | string | null
   /** The link's scope changed locally and the change has not been sent, or it is frozen because it could not be: the warehouse's picture of this order is not IMS's. */
@@ -47,8 +47,8 @@ export type NoRefundCloseWmsLink = {
 }
 
 /** No warehouse order exists AND no create was ever dispatched (same answer as `!wmsOrderMayExist && !wmsCreateOutcomeIsAmbiguous`). */
-export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'externalOrderId' | 'attempts' | 'pushedAt'>): boolean {
-  return link.externalOrderId === null && link.pushedAt === null && link.attempts === 0
+export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'externalOrderId' | 'dispatchedCallFloor' | 'pushedAt'>): boolean {
+  return link.externalOrderId === null && link.pushedAt === null && link.dispatchedCallFloor === 0
 }
 
 export type NoRefundCloseAssessment = { eligible: true } | { eligible: false; reason: string }
