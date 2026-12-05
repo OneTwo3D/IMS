@@ -49,7 +49,7 @@ async function seed(db: Db, opts: { accounting: boolean }) {
   // A legacy or replayed link: no id, every attempt column cleared, in the plain create-queue state. IMS cannot prove nothing was sent.
   await link(legacyNoId.id, 'PENDING_CREATE', null, null)
   // A VALIDATION_FAILED link that already spent remote attempts is NOT the proven shape; a cancel audit that is a HOLD, and a cancel audit that FAILED, are not confirmations.
-  await db.wmsOrderPushLink.create({ data: { orderId: validationAttempted.id, connector: 'mintsoft', state: 'VALIDATION_FAILED', attempts: 2 } as never })
+  await db.wmsOrderPushLink.create({ data: { orderId: validationAttempted.id, connector: 'mintsoft', state: 'VALIDATION_FAILED', attempts: 2, dispatchedCallFloor: 2 } as never })
   await link(holdEvent.id, 'CANCELLED', 'm-12', 'MS-12'); await link(failedCancel.id, 'CANCELLED', 'm-13', 'MS-13')
   await db.wmsMutationEvent.create({ data: { connector: 'mintsoft', direction: 'OUTBOUND', action: 'order_hold', outcome: 'SUCCEEDED', entityType: 'SALES_ORDER', entityId: holdEvent.id, summary: 'hold', after: { wmsCancelStatus: 'CANCELLED' } } as never })
   await db.wmsMutationEvent.create({ data: { connector: 'mintsoft', direction: 'OUTBOUND', action: 'order_cancel', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: failedCancel.id, summary: 'cancel failed', after: { wmsCancelStatus: 'CANCELLED' } } as never })

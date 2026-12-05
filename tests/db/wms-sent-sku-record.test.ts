@@ -215,7 +215,7 @@ test('o3d-jtfy7: an ADOPTED warehouse order carries no stale record: with the fl
   await setWarehouseSku(d, s, s.a)
   // A link parked AMBIGUOUS_CREATE that still carries the record of an earlier (flag ON) warehouse order for this order.
   await d.db.wmsOrderPushLink.create({
-    data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 5, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'parked', claimHistoryTracked: true, sentLineSkus: { [(await d.db.salesOrderLine.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })).id]: { own: s.a, sent: s.b } } },
+    data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 5, dispatchedCallFloor: 1, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'parked', claimHistoryTracked: true, sentLineSkus: { [(await d.db.salesOrderLine.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })).id]: { own: s.a, sent: s.b } } },
   })
   const double = connectorDouble()
   double.sent.adopt = true

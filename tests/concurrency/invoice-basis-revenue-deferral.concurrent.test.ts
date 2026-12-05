@@ -1540,10 +1540,10 @@ test('no-refund close M-A/M-B (mixed scope): only the despatch application\'s sh
     // DEAD_LETTER with an id recorded, or with a create dispatched: refused.
     await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { state: 'DEAD_LETTER' } })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
-    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 2 } })
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 2, dispatchedCallFloor: 2 } })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
     // Never dispatched: allowed.
-    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { attempts: 0 } })
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { attempts: 0, dispatchedCallFloor: 0 } })
     assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
   } finally {
     await clean(rig, fixtures)
@@ -2341,7 +2341,7 @@ test('completed-order release action: a warehouse order that may still pick good
     const link = (state: string, extra: Record<string, unknown> = {}) => rig.db.wmsOrderPushLink.upsert({
       where: { orderId: fx.orderId },
       create: { orderId: fx.orderId, connector: 'mintsoft', state: state as never, ...extra },
-      update: { state: state as never, externalOrderId: null, pushedAt: null, cancelledAt: null, attempts: 0, scopeDirtyAt: null, ...extra },
+      update: { state: state as never, externalOrderId: null, pushedAt: null, cancelledAt: null, attempts: 0, dispatchedCallFloor: 0, scopeDirtyAt: null, ...extra },
     })
     const untouched = async () => {
       assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'the draft stays')
@@ -2355,11 +2355,11 @@ test('completed-order release action: a warehouse order that may still pick good
       assert.match(refused.error ?? '', /could still pick goods/)
       await untouched()
       // A create in flight, and one of unknown outcome.
-      await link('PENDING_CREATE', { attempts: 1 })
+      await link('PENDING_CREATE', { attempts: 1, dispatchedCallFloor: 1 })
       refused = await releaseWithFreshPlan(actions, fx.orderId, 'in flight')
       assert.equal(refused.success, false)
       await untouched()
-      await link('AMBIGUOUS_CREATE', { attempts: 1 })
+      await link('AMBIGUOUS_CREATE', { attempts: 1, dispatchedCallFloor: 1 })
       assert.equal((await releaseWithFreshPlan(actions, fx.orderId, 'ambiguous')).success, false)
       await untouched()
       const preview = await actions.getCompletedOrderLeftovers(fx.orderId)

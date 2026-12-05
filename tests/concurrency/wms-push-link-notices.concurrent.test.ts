@@ -96,7 +96,7 @@ test('CONCURRENT adoption of one parked create: bound exactly once, nothing crea
   const tag = `ada${randomUUID().slice(0, 8)}`
   const s = await seed(d, tag)
   t.after(() => cleanup(d, s))
-  await d.db.wmsOrderPushLink.create({ data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, lastError: 'parked' } })
+  await d.db.wmsOrderPushLink.create({ data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, dispatchedCallFloor: 1, lastError: 'parked' } })
 
   const a = connector()
   const b = connector()
