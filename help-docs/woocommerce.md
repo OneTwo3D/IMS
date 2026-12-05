@@ -519,9 +519,11 @@ and order imports are idempotent (they update the item IMS already holds).
 (one cheap count request, not a full page), and widens it again once it is sparse. A bulk edit or import is therefore
 paged through over one or several runs, each run moving the cursor forward with a WARNING. The limit is about 50,000
 products stamped in one single second, which cannot be read inside the page ceiling: raise the ceiling for that store.
-A window read once is checked with one count request; if the count changed (a product was edited or trashed during the
-read) the window is read a second time. Two aligned edits on a very busy store could still hide one product in a window
-until it is next edited; the next full reconcile after such an edit reads it.
+A window that fits in a single page is checked with one count request; a window of several pages is always read a
+second time, because a product trashed or edited out of the window between two pages shifts the later pages. The one
+case that can still hide a product is a balanced one: during a crowded-window read, one product leaves the window and
+another is created or edited into it at the same moment, so every count still agrees. That product is read by the
+next full reconcile after it is next edited; re-saving it in WooCommerce stamps a new modified date.
 
 **WARNING `wc_product_sync_window_count_mismatch`.** A crowded window held fewer distinct products than the store counted
 for it. It is informational (products edited or trashed while the window was being read explain it); nothing was held

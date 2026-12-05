@@ -83,13 +83,13 @@ export type KeysetWalkOptions<T> = {
   onPage?: (rows: T[]) => Promise<void> | void
 }
 
-/** Passes through one window: one verified pass, else two (a row edited out of the window mid-pass shifts offsets); a third only while the store's count (`x-wp-total`) says rows were missed. A sanity check, never an error. */
+/** Passes through one window: one verified single-page pass, else two (a row edited out of the window mid-pass shifts offsets); a third only while the store's count (`x-wp-total`) says rows were missed. A sanity check, never an error. */
 export const WC_KEYSET_MAX_WINDOW_PASSES = 3
 /** A window the store counts more rows in than this is halved (down to WC_KEYSET_MIN_WINDOW_MS) before it is read. */
 export const WC_KEYSET_WINDOW_MAX_ROWS = 1000
 export const WC_KEYSET_MIN_WINDOW_MS = 2000
 
-type Window = { start: number; end: number; pass: number; page: number; proof?: boolean; seen: Set<number | string>; total: number | null }
+type Window = { start: number; end: number; pass: number; page: number; proof?: boolean; seen: Set<number | string>; total: number | null; changed?: boolean }
 
 export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promise<KeysetWalkResult> {
   const seenModified = new Map<number | string, number>()
@@ -160,7 +160,10 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
           // CHEAP VERIFICATION INSTEAD OF A BLIND SECOND PASS: a row edited out of the window mid-pass shifts later offsets and drops one row. If the
           // store's count for the window is unchanged since it was probed and the pass saw exactly that many distinct rows, nothing left the window
           // and the pass was whole; one count request replaces a second full read. Any disagreement (or no count) takes the second pass.
-          if (win.total !== null && win.seen.size === win.total) {
+          // ONLY A SINGLE-PAGE PASS QUALIFIES (`win.page === 2`: one non-empty page, one query, so no offset can have shifted between pages), and only
+          // while no page reported a count different from the window's first probed one. A multi-page pass always takes the second pass: a row
+          // trashed or edited out after page 1 shifts every later offset and drops one row, while leaving the counts and the seen ids looking whole.
+          if (win.page === 2 && !win.changed && win.total !== null && win.seen.size === win.total) {
             const verify = await probe(win.start, win.end)
             if (verify === null) { if (error) break; win = { ...win, pass: 2, page: 1 }; continue }
             if (verify.total === win.total) {
@@ -190,7 +193,11 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
     }
 
     if (win && !win.proof) {
-      if (typeof fetched.total === 'number' && fetched.total > 0) win.total = fetched.total
+      // The window's count is the FIRST one probed (or first page's); a later page that reports a different count marks the window as changed.
+      if (typeof fetched.total === 'number' && fetched.total > 0) {
+        if (win.total === null) win.total = fetched.total
+        else if (fetched.total !== win.total) win.changed = true
+      }
       for (const row of rows) win.seen.add(opts.getId(row))
     }
     const inWindowRead = win !== null && !win.proof

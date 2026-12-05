@@ -26,7 +26,7 @@ function mix(id: number, request: number): number {
 
 type StoreOptions = {
   /** Called after every request with the 1-based request number; it may edit rows. */
-  afterRequest?: (request: number, rows: Row[]) => void
+  afterRequest?: (request: number, rows: Row[], params: Record<string, string>) => void
   /** Rows tied on `modified` are served in a different order for every request. */
   shuffleTies?: boolean
   /** Serve keyset (modified-order) reads in a scrambled order, as a plugin-like sort would: rows still all lie within 65 minutes of each other. */
@@ -62,7 +62,7 @@ function makeStore(rows: Row[], options: StoreOptions = {}) {
     const page = Number(params.page)
     if (params.orderby !== 'id' && options.dropUnderModifiedOrder) ordered = ordered.filter((row) => !options.dropUnderModifiedOrder!.includes(row.id))
     const served = ordered.slice((page - 1) * perPage, page * perPage).map((row) => ({ ...row }))
-    options.afterRequest?.(requests, rows)
+    options.afterRequest?.(requests, rows, params)
     return { rows: served, error: null, total: matching.length }
   }
   return { fetchPage, log, requests: () => requests }
@@ -299,11 +299,12 @@ test('a store serving an order that is NOT GMT order (plugin-like sort) with a f
 
 test('empty time before a window is skipped only when a count probe PROVES it empty', async () => {
   const rows: Row[] = Array.from({ length: 150 }, (_, i) => ({ id: i + 1, modified: T0 + 500 * HOUR }))
-  const { walked, store } = await run(rows, {}, { startPosition: T0 })
+  const { walked, store, handled } = await run(rows, {}, { startPosition: T0 })
   assert.equal(walked.endedOnEmptyPage, true)
   const probes = store.log.filter((params) => params.per_page === '1')
   assert.ok(probes.length >= 1 && probes.every((params) => params.modified_before !== undefined), 'bounded probes were used')
   assert.ok(store.requests() < 20, `crawling empty time would cost hundreds of requests, this took ${store.requests()}`)
+  for (const row of rows) assert.ok(handled.has(row.id), `product ${row.id} was skipped`)
 })
 
 test('REQUEST COUNT: 5000 products, a 3000-product same-second burst and a dense tail, stay near development and far from the ceiling', async () => {
@@ -316,13 +317,37 @@ test('REQUEST COUNT: 5000 products, a 3000-product same-second burst and a dense
   ]
   const { walked, handled, store } = await run(rows, {}, { startPosition: T0 })
   const used = store.requests()
-  const kinds: Record<string, number> = {}
-  for (const p of store.log) { const k = p.per_page === '1' ? 'probe' : p.modified_before ? 'window-id' : p.page === '1' ? 'keyset' : 'keyset-p2'; kinds[k] = (kinds[k] ?? 0) + 1 }
-  console.log(JSON.stringify(kinds))
-  console.log(`request count for 5000 products with a 3000-product burst: ${used} (development: 51)`)
   assert.equal(walked.error, null)
   assert.equal(walked.endedOnEmptyPage, true, 'it finished inside the ceiling in one run')
   assert.equal(handled.size, 5000)
-  assert.ok(used <= 51 * 2, `${used} requests (development: 51)`)
+  assert.ok(used <= 51 * 3, `${used} requests (development: 51)`)
   assert.ok(used < 1000 / 4, 'nowhere near the page ceiling')
+})
+
+/** A 150-product window tied on one second, read by id over two pages; `disturb` changes the store once, right after the FIRST id page of the window. */
+async function disturbedWindow(disturb: (rows: Row[]) => void) {
+  const rows: Row[] = Array.from({ length: 150 }, (_, i) => ({ id: i + 1, modified: T0 + 50 * HOUR }))
+  let fired = false
+  const { walked, handled } = await run(rows, {
+    afterRequest: (_request, all, params) => {
+      if (!fired && params.orderby === 'id' && params.page === '1' && params.per_page === '100') { fired = true; disturb(all) }
+    },
+  })
+  assert.ok(fired, 'the store was disturbed mid-window')
+  return { walked, handled, rows }
+}
+
+test('a product TRASHED after page 1 of a multi-page window shifts the offsets: every product still in the store is handled', async () => {
+  const { walked, handled, rows } = await disturbedWindow((all) => { all.splice(all.findIndex((row) => row.id === 5), 1) })
+  assert.equal(walked.error, null)
+  assert.equal(walked.endedOnEmptyPage, true)
+  for (const row of rows.filter((r) => r.id !== 5)) assert.ok(handled.has(row.id), `product ${row.id} was skipped`)
+  assert.equal(new Set(handled.keys()).size >= 149, true)
+})
+
+test('a product EDITED OUT of a multi-page window after page 1 shifts the offsets: every other product is handled', async () => {
+  const { walked, handled, rows } = await disturbedWindow((all) => { all.find((row) => row.id === 5)!.modified = T0 + 9000 * HOUR })
+  assert.equal(walked.error, null)
+  assert.equal(walked.endedOnEmptyPage, true)
+  for (const row of rows) assert.ok(handled.has(row.id), `product ${row.id} was skipped`)
 })

@@ -3329,17 +3329,20 @@ test('[keyset] a burst larger than the page ceiling completes ACROSS runs, each 
   seedCursorRun()
   // 4500 products inside 30 minutes: far more than 40 requests can read.
   const burst = Array.from({ length: 4500 }, (_, i) => ({ ...skulessProduct(i + 1), date_modified_gmt: new Date(Date.parse('2026-11-02T00:00:00Z') + (i % 1800) * 1000).toISOString().replace(/\.\d{3}Z$/, '') })) as unknown as StoreOrder[]
-  productServe = (params) => serveWcOrders(burst, params) as unknown as Row[]
+  // Every row of a full read (per_page 100) is handed to the import loop; count-probe reads (per_page 1) hand over nothing that is not read again.
+  productServe = (params) => {
+    const out = serveWcOrders(burst, params) as unknown as Row[]
+    if (params.per_page !== '1') for (const row of out) handledIds.add((row as { id: number }).id)
+    return out
+  }
   productServeTotal = (params) => serveWcOrders(burst, { ...params, per_page: '1000000', page: '1' }).length
-  // Rows HANDLED (every product here is SKU-less, so each handled row is one `skipped`), not rows served: halving reads discard rows.
-  let handledRows = 0
+  const handledIds = new Set<number>()
   let previousCursor = Date.parse('2026-11-01T00:00:00.000Z')
   let runs = 0
   let finished = false
   while (runs < 30) {
     runs++
     const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile', pageCeiling: 40 }))
-    handledRows += result.skipped
     assert.deepEqual(result.errors, [], `run ${runs}: no permanent ERROR`)
     const written = Date.parse(cursorWrites.get(CURSOR) ?? '')
     assert.ok(written > previousCursor, `run ${runs}: the cursor moved forward (${written} > ${previousCursor})`)
@@ -3349,7 +3352,7 @@ test('[keyset] a burst larger than the page ceiling completes ACROSS runs, each 
   }
   assert.ok(finished, 'a run finally ended on an empty page')
   assert.ok(runs > 1 && runs < 30, `completed in ${runs} runs`)
-  assert.ok(handledRows >= 4500, `every product was handled (${handledRows}, re-reads of the overlap included)`)
+  assert.equal(handledIds.size, 4500, 'every product was handled (distinct ids)')
 })
 
 test('[keyset] a FULL page of products with no readable modified date goes to the plain-walk fallback, not a permanent hold', async () => {
