@@ -1,4 +1,4 @@
-import { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX, isWithdrawnCancelUnconfirmed } from './withdrawn-cancel-text'
+import { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX, withdrawnCancelIntentOf } from './withdrawn-cancel-text'
 import { mergeHoldMaintenanceNote, runMergeHoldMaintenanceSafe, type MergeHoldMaintenanceNote } from '@/lib/domain/wms/merge-hold-port'
 import { mergeCandidateNote, runMergeCandidateDetectionSafe, type MergeCandidateNote } from '@/lib/domain/wms/merge-candidates'
 import { randomUUID } from 'node:crypto'
@@ -3453,9 +3453,9 @@ export async function runWmsOrderPushSweepCore(
         // A link already known to be a proven-ours WITHDRAWN link (its last error carries the cancel marker) stays one: an ownership read that
         // fails in between is one more unresolved attempt on the SAME budget, keeps the marker and the manual-cancel wording, and can never end
         // as "could not be verified". The marker is what every writer on this path preserves.
-        const carriedIntent: 'order_cancel' | 'order_hold' | undefined = isWithdrawnCancelUnconfirmed(link.lastError)
-          ? (/warehouse hold/.test(link.lastError ?? '') ? 'order_hold' : 'order_cancel')
-          : undefined
+        const carriedIntent: 'order_cancel' | 'order_hold' | undefined = withdrawnCancelIntentOf(link.lastError) === null
+          ? undefined
+          : (withdrawnCancelIntentOf(link.lastError) === 'hold' ? 'order_hold' : 'order_cancel')
         const cancelIntent = cancelIntentArg ?? carriedIntent
         // 'unknown' → still PENDING_VERIFY on purpose: guessing either way
         // duplicates a real order or orphans one. But it is COUNTED, and the
@@ -3467,14 +3467,14 @@ export async function runWmsOrderPushSweepCore(
         const priorAttempts = cancelIntent && !carriedIntent ? 0 : link.verifyAttempts
         const attempts = priorAttempts + 1
         const exhausted = attempts >= MAX_ATTEMPTS
-        const verb = cancelIntent === 'order_hold' ? 'held' : 'cancelled'
+        const intentWord = cancelIntent === 'order_hold' ? 'hold' : 'cancel'
         const exhaustedMessage = cancelIntent
-          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order and WMS order ${verifyExternalId} is verified as ours, but it could not be confirmed ${verb} (via the warehouse ${cancelIntent === 'order_hold' ? 'hold' : 'cancel'}) after ${attempts} attempts`
-            + `${verifyError ? ` (${verifyError})` : ''} — it may still be live in the warehouse: cancel it there by hand. NOT re-pushed`
+          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} (${intentWord}) WMS order ${verifyExternalId} is verified as ours, and IMS ${cancelIntent === 'order_hold' ? 'asked the warehouse to HOLD it because the customer\'s withdrawal is not yet established' : 'asked the warehouse to cancel it because the customer withdrew it'}, but the ${intentWord} could not be confirmed after ${attempts} attempts`
+            + `${verifyError ? ` (${verifyError})` : ''} — the order may still be live in the warehouse: ${cancelIntent === 'order_hold' ? 'check it there and hold it if it must not ship' : 'cancel it there by hand'}. NOT re-pushed`
           : `WMS order ${verifyExternalId} could not be verified after ${attempts} attempts`
             + `${verifyError ? ` (${verifyError})` : ''} — quarantined for manual check, NOT re-pushed`
         const retryError = cancelIntent
-          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order but the warehouse ${cancelIntent === 'order_hold' ? 'hold' : 'cancel'} could not be confirmed${verifyError ? ` (${verifyError})` : ''} — IMS will retry`
+          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} (${intentWord}) the customer withdrew this order but the warehouse ${intentWord} could not be confirmed${verifyError ? ` (${verifyError})` : ''} — IMS will retry`
           : (verifyError ?? `WMS order ${verifyExternalId} not yet verified as ours`)
         if (exhausted && breaker) {
           // Out of retries, but whether to quarantine is decided at the end of the pass (see `breaker`). Until then the link is

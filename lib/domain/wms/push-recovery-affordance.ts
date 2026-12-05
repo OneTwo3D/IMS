@@ -1,4 +1,4 @@
-import { isWithdrawnCancelUnconfirmed } from './withdrawn-cancel-text'
+import { isWithdrawnCancelUnconfirmed, withdrawnCancelIntentOf } from './withdrawn-cancel-text'
 import {
   wmsAmbiguousCreateMayBeReplayed,
   wmsAmbiguousCreateRefusal,
@@ -249,6 +249,10 @@ export type BlockedWmsPushRowInput = WmsPushReplayEvidence & WmsPushNoticeEviden
  */
 function noticeGuidance(link: WmsPushReplayEvidence & WmsPushNoticeEvidence): string | null {
   if ((link.state === 'PENDING_VERIFY' || link.state === 'DEAD_LETTER') && isWithdrawnCancelUnconfirmed(link.lastError)) {
+    if (withdrawnCancelIntentOf(link.lastError) === 'hold') {
+      return `Warehouse order ${link.externalOrderId ?? '(id unknown)'} IS this order's own. IMS asked the warehouse to HOLD it because the customer's withdrawal is not yet established, but could not confirm the hold. `
+        + 'The order may still be live: check it in the warehouse system and hold it there if it must not ship. Do not cancel it unless the withdrawal is confirmed, and do not create it again.'
+    }
     return `Warehouse order ${link.externalOrderId ?? '(id unknown)'} IS this order's own, and the customer withdrew the order in IMS, but IMS could not confirm the cancel in the warehouse. `
       + 'The order may still be live. Cancel it in the warehouse system (or confirm it is already cancelled). Do not create it again.'
   }

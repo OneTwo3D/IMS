@@ -758,3 +758,29 @@ test('HELD create whose shadow write FAILS: not a clean held outcome (counted ap
     assert.deepEqual(run.calls, ['pushOrder:SO-1'])
   })
 })
+
+test('HOLD intent: the dead-letter text says the order is ours, IMS asked for a HOLD, check it and hold it there; never "cancel it there"; error text embedded after the marker cannot flip the intent', async () => {
+  await withEnv(OFF, async () => {
+    const { withdrawnCancelIntentOf } = await import('../lib/domain/wms/withdrawn-cancel-text.ts')
+    const { buildBlockedWmsPushRow } = await import('../lib/domain/wms/push-recovery-affordance.ts')
+    // A prior hold failure whose EMBEDDED error text mentions "(cancel)" and "warehouse cancel": only IMS's own segment is read.
+    const prior = `${CANCEL_MARK} (hold) the customer withdrew this order but the warehouse hold could not be confirmed (upstream said: (cancel) warehouse cancel failed) — IMS will retry`
+    assert.equal(withdrawnCancelIntentOf(prior), 'hold')
+    const run = await withdrawnSweep([verifyLink({ verifyAttempts: 4, lastError: prior })], { verdict: 'ours', cancelThrows: true }, { approved: false })
+    const w = run.linkWrites.at(-1)!
+    assert.equal(w.data.state, 'DEAD_LETTER')
+    const text = String(w.data.lastError)
+    assert.match(text, /is verified as ours[^]*asked the warehouse to HOLD it[^]*not yet established[^]*hold could not be confirmed/)
+    assert.match(text, /check it there and hold it if it must not ship/)
+    assert.doesNotMatch(text, /cancel it there by hand/)
+    const row = buildBlockedWmsPushRow({
+      orderId: 'so-h', connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 5, externalOrderId: 'M-3', pushedAt: new Date(), lastError: text,
+      lastAttemptAt: new Date(), order: { id: 'so-h', orderNumber: 'SO-H', externalOrderNumber: null },
+    })
+    assert.match(String(row.replayRefusal), /IS this order's own[^]*HOLD it[^]*hold it there if it must not ship/)
+    assert.doesNotMatch(String(row.replayRefusal), /Cancel it in the warehouse system/)
+    // Cancel intent keeps the cancel wording.
+    const cancel = await withdrawnSweep([verifyLink({ verifyAttempts: 4, lastError: `${CANCEL_MARK} (cancel) x — IMS will retry` })], { verdict: 'ours', cancelThrows: true })
+    assert.match(String(cancel.linkWrites.at(-1)!.data.lastError), /cancel it there by hand/)
+  })
+})
