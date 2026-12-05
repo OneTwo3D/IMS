@@ -5,10 +5,11 @@
  *   npm run check:producer-census            report; non-zero on any failure
  *   tsx scripts/check-producer-census.ts --list   print every site found (to write declarations from)
  */
-import { DECLARATIONS, EXCLUDED_OPERATIONS, NO_PRODUCER } from './producer-census-declarations'
+import { DECLARATIONS, EXCLUDED_OPERATIONS, NO_PRODUCER, SHADOW_RECORD_DECLARATIONS } from './producer-census-declarations'
 import { formatCounts, reconcile, scanTree } from './producer-census'
 import { formatWooCounts, runWooCensus } from './producer-census-woocommerce'
 import { formatMintsoftCounts, runMintsoftCensus } from './producer-census-mintsoft'
+import { formatShadowRecordCounts, runShadowRecordCensus } from './producer-census-shadow'
 
 function main(): number {
   let scan
@@ -36,7 +37,10 @@ function main(): number {
   // The Mintsoft half: what each Mintsoft writer does about the producer-side hold, the transport barrier, and the clearance every write carries.
   const mint = runMintsoftCensus(process.cwd(), DECLARATIONS, new Set(scan.sites.map((site) => site.key)))
   console.log(formatMintsoftCounts(mint.counts))
-  const failures = [...report.failures, ...woo.failures, ...mint.failures]
+  // The shadow half: every shadow write reports its failure to outbound:status, or is declared with a reason.
+  const shadow = runShadowRecordCensus(process.cwd(), SHADOW_RECORD_DECLARATIONS)
+  console.log(formatShadowRecordCounts(shadow.counts))
+  const failures = [...report.failures, ...woo.failures, ...mint.failures, ...shadow.failures]
   if (scan.filesScanned >= 800 && (woo.counts.seamFunctions === 0 || woo.counts.transportWrites === 0 || woo.counts.outboxEnqueueSites === 0)) {
     failures.push(`SUBJECT NOT REACHED: the WooCommerce census saw ${woo.counts.seamFunctions} seam function(s), ${woo.counts.transportWrites} transport write(s) and ${woo.counts.outboxEnqueueSites} outbox enqueue site(s); each must be above zero on this tree.`)
   }

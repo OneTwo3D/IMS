@@ -649,3 +649,15 @@ export const DECLARATIONS: readonly Declaration[] = [
   d('components/sales/wms-order-push-chip.tsx::WmsOrderPushChip::replayWmsOrderPush#1', 'mintsoft', 'order.create', 'operator-action', 'required',
     'Order-page button that re-arms the create of a Mintsoft order.'),
 ]
+
+/**
+ * Shadow-write sites (recordOutboundShadow / attachShadowSyncLog) that do NOT call reportUnrecordedShadow from a catch clause, each with the
+ * reason a failed write there cannot be silently lost evidence. Checked by scripts/producer-census-shadow.ts; shrink-only (a stale entry fails).
+ * A producer seam that keeps a held write must NOT be listed here: it reports a failed shadow so `npm run outbound:status` counts it.
+ */
+export const SHADOW_RECORD_DECLARATIONS: ReadonlyArray<{ file: string; decl: string; primitive: string; reason: string }> = [
+  { file: 'lib/domain/outbound-shadow/retire-held-backlog.ts', decl: 'retireXeroSyncLog', primitive: 'recordOutboundShadow', reason: 'Operator retirement of a held backlog row: the shadow write runs in the same transaction as the retirement, and a failure is rethrown by applyHeldBacklogRetirement, rolling the row back to held. Nothing is retired without its evidence, so no evidence is lost.' },
+  { file: 'lib/domain/outbound-shadow/retire-held-backlog.ts', decl: 'retireXeroSyncLog', primitive: 'attachShadowSyncLog', reason: 'Operator retirement of a held backlog row: the shadow write runs in the same transaction as the retirement, and a failure is rethrown by applyHeldBacklogRetirement, rolling the row back to held. Nothing is retired without its evidence, so no evidence is lost.' },
+  { file: 'lib/domain/outbound-shadow/retire-held-backlog.ts', decl: 'retireOutboxJob', primitive: 'recordOutboundShadow', reason: 'Operator retirement of a held backlog row: the shadow write runs in the same transaction as the retirement, and a failure is rethrown by applyHeldBacklogRetirement, rolling the row back to held. Nothing is retired without its evidence, so no evidence is lost.' },
+  { file: 'lib/domain/outbound-shadow/retire-held-backlog.ts', decl: 'retireWmsPushLink', primitive: 'recordOutboundShadow', reason: 'Operator retirement of a held backlog row: the shadow write runs in the same transaction as the retirement, and a failure is rethrown by applyHeldBacklogRetirement, rolling the row back to held. Nothing is retired without its evidence, so no evidence is lost.' },
+]
