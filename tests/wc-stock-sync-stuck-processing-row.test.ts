@@ -17,7 +17,7 @@ let seq = 0
 const activity: Array<Record<string, unknown>> = []
 let activityFails = false
 
-type Where = { lockedBy?: string; lockedAt?: Date | { lt: Date } | null; lastError?: string | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string }; id?: string | { in: string[] }; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<Record<string, unknown>> }
+type Where = { lockedBy?: string; lockedAt?: Date | { lt: Date } | null; lastError?: string | null; createdAt?: Date; updatedAt?: Date; idempotencyKey?: { startsWith: string } | { in: string[] }; id?: string | { in: string[] }; connector?: string; operation?: string; status?: string | { not: string }; OR?: Array<Record<string, unknown>> }
 
 function matches(row: Row, where: Where): boolean {
   if (where.id !== undefined && (typeof where.id === 'string' ? row.id !== where.id : !where.id.in.includes(row.id))) return false
@@ -34,7 +34,10 @@ function matches(row: Row, where: Where): boolean {
   if (where.lastError !== undefined && row.lastError !== where.lastError) return false
   if (where.createdAt !== undefined && row.createdAt.getTime() !== where.createdAt.getTime()) return false
   if (where.updatedAt !== undefined && row.updatedAt.getTime() !== where.updatedAt.getTime()) return false
-  if (where.idempotencyKey && !row.idempotencyKey.startsWith(where.idempotencyKey.startsWith)) return false
+  if (where.idempotencyKey) {
+    const k = where.idempotencyKey
+    if ('in' in k ? !k.in.includes(row.idempotencyKey) : !row.idempotencyKey.startsWith(k.startsWith)) return false
+  }
   if (where.OR) {
     return where.OR.some((c) => {
       if ('lastError' in c) return row.lastError === c.lastError // { lastError: null }
@@ -54,16 +57,20 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       // The sweep's candidate query. Mirrors its SQL: PROCESSING past the cutoff, and NO row at the exact next-generation key.
-      $queryRaw: async (_strings: TemplateStringsArray, connector: string, operation: string, status: string, cutoff: Date, limit: number) => rows
-        .filter((r) => r.connector === connector && r.operation === operation && r.status === status && r.lockedAt !== null && r.lockedAt.getTime() < cutoff.getTime())
+      $queryRaw: async (strings: TemplateStringsArray, connector?: string, operation?: string, status?: string, cutoff?: Date, limit?: number) => {
+        // The lease clock: the DATABASE's now (here, this process's, since the store is in memory).
+        if (strings.join('').includes('clock_timestamp')) return [{ now: new Date() }]
+        return rows
+        .filter((r) => r.connector === connector && r.operation === operation && r.status === status && (r.lockedAt ?? r.updatedAt).getTime() < cutoff!.getTime())
         .filter((r) => {
           const m = /^(.*):g([0-9]+)$/.exec(r.idempotencyKey)
           const next = `${m ? m[1] : r.idempotencyKey}:g${(m ? Number(m[2]) : 0) + 1}`
           return !rows.some((n) => n.idempotencyKey === next)
         })
-        .sort((x, y) => x.lockedAt!.getTime() - y.lockedAt!.getTime())
+        .sort((x, y) => (x.lockedAt ?? x.updatedAt).getTime() - (y.lockedAt ?? y.updatedAt).getTime())
         .slice(0, limit)
-        .map((r) => ({ id: r.id })),
+        .map((r) => ({ id: r.id }))
+      },
       integrationOutbox: {
         findMany: async ({ where }: { where: Where }) => rows.filter((r) => matches(r, where)).map((r) => ({ ...r })),
         findUnique: async ({ where }: { where: { id: string } }) => rows.find((r) => r.id === where.id) ?? null,
@@ -350,4 +357,21 @@ test('drain: a held drain enqueues nothing and writes no marker', async () => {
   assert.equal(rows[0].lastError, parked.lastError)
   assert.equal(activity.length, 0)
   assert.equal(claimSnapshots.length, 0)
+})
+
+test('a PROCESSING row with NO lockedAt is parked once its last touch is past the lease; inside the lease it still absorbs the change', async () => {
+  rows = []; activity.length = 0
+  const stale = seedProcessing(BASE, LEASE_MS + 60_000)
+  Object.assign(stale, { lockedAt: null, lockedBy: null, updatedAt: new Date(Date.now() - LEASE_MS - 60_000) })
+  const { enqueueWcStockSyncJobs, sweepParkedWcStockPushRows } = await import('../lib/connectors/woocommerce/sync/stock-sync-jobs.ts')
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.deepEqual(rows.map((r) => r.idempotencyKey), [BASE, `${BASE}:g1`], 'the null-lock row past the lease was stepped past')
+
+  rows = []; activity.length = 0
+  const fresh = seedProcessing(BASE, 30_000)
+  Object.assign(fresh, { lockedAt: null, lockedBy: null, updatedAt: new Date(Date.now() - 30_000) })
+  await enqueueWcStockSyncJobs([PRODUCT], 'IMS_CHANGE')
+  assert.equal(rows.length, 1, 'a null-lock row inside the lease is folded into')
+  const swept = await sweepParkedWcStockPushRows()
+  assert.equal(swept.examined, 0)
 })

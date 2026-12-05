@@ -1,0 +1,4 @@
+### WooCommerce stock push: cheaper generation lookup, safer lease expiry (fix)
+- Finding a product's newest stock-push generation now probes exact keys (`<base>`, `:g1`, `:g2`, ...) on the unique idempotency-key index instead of a `startsWith` prefix filter that scanned every stock-push row on each enqueue (slow on bulk stock changes). What is pushed to WooCommerce does not change.
+- A stock-push job left PROCESSING with no lock timestamp is now treated as parked once its last update is older than the lease, instead of never expiring. The lease is judged against the database clock, so clock skew between the worker that locked the row and the process enqueueing a change can no longer expire a live job or keep a dead one.
+Docs: none — internal lookup and lease-clock change; no setting, screen or operator-visible behaviour changes.

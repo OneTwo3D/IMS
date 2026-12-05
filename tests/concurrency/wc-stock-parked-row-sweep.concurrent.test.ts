@@ -160,3 +160,62 @@ test(
     assert.equal(await db.activityLog.count({ where: { entityId: fresh.id, action: 'stock_sync_parked_row' } }), 1)
   },
 )
+
+test(
+  'a PROCESSING row with no lockedAt is parked once its last touch is past the lease, and not before; the lease is judged on the database clock',
+  { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' },
+  async (t) => {
+    const deps = await loadDeps()
+    const { db } = deps
+    const lease = deps.INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default
+    const fresh = await seedProduct(db)
+    const stale = await seedProduct(db)
+    const freshBase = deps.buildOutboxIdempotencyKey('woocommerce', 'stock.push', fresh.id)
+    const staleBase = deps.buildOutboxIdempotencyKey('woocommerce', 'stock.push', stale.id)
+    t.after(cleanup(deps, fresh.id, freshBase))
+    t.after(cleanup(deps, stale.id, staleBase))
+    // Stamped by the DATABASE clock (not this process's), 5 s either side of the lease edge.
+    for (const [product, base, offsetMs] of [[fresh, freshBase, -5_000], [stale, staleBase, 5_000]] as const) {
+      await db.$executeRaw`
+        INSERT INTO integration_outbox (id, connector, operation, "idempotencyKey", "payloadJson", status, attempts, "lockedAt", "lockedBy", "createdAt", "updatedAt")
+        VALUES (${randomUUID()}, 'woocommerce', 'stock.push', ${base},
+          ${JSON.stringify({ productId: product.id, reason: 'IMS_CHANGE', force: false, webhookQty: null })}::jsonb,
+          'PROCESSING', 1, NULL, NULL, now(), now() - (${lease + offsetMs} * interval '1 millisecond'))`
+    }
+    const swept = await deps.sweepParkedWcStockPushRows()
+    assert.deepEqual(swept.errors, [])
+    assert.equal(await db.integrationOutbox.count({ where: { idempotencyKey: `${staleBase}:g1` } }), 1, 'null lockedAt past the lease is parked and gets g1')
+    assert.equal(await db.integrationOutbox.count({ where: { idempotencyKey: `${freshBase}:g1` } }), 0, 'null lockedAt inside the lease is left alone')
+  },
+)
+
+test(
+  'enqueue resolves the newest generation by exact-key probes: folds into a live newest row, opens the next one behind an expired newest row, across a pruned gap',
+  { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' },
+  async (t) => {
+    const deps = await loadDeps()
+    const { db } = deps
+    const lease = deps.INTEGRATION_OUTBOX_DRAIN_LEASES_MS.default
+    const product = await seedProduct(db)
+    const base = deps.buildOutboxIdempotencyKey('woocommerce', 'stock.push', product.id)
+    t.after(cleanup(deps, product.id, base))
+    const payloadJson = { productId: product.id, reason: 'IMS_CHANGE', force: false, webhookQty: null }
+    const row = (key: string, status: string, lockedMsAgo: number | null) => db.integrationOutbox.create({
+      data: {
+        connector: 'woocommerce', operation: 'stock.push', idempotencyKey: key, payloadJson, status, attempts: 1,
+        lockedAt: lockedMsAgo === null ? null : new Date(Date.now() - lockedMsAgo), lockedBy: lockedMsAgo === null ? null : 'woocommerce-stock-sync',
+      },
+    })
+    await row(base, 'PROCESSING', lease * 3)           // parked
+    await row(`${base}:g1`, 'SUCCEEDED', null)
+    await row(`${base}:g3`, 'PROCESSING', lease * 3)   // g2 pruned: a gap, newest is g3 and parked
+    await deps.enqueueWcStockSyncJobs([product.id], 'IMS_CHANGE')
+    const keys = (await db.integrationOutbox.findMany({ where: { OR: [{ idempotencyKey: base }, { idempotencyKey: { startsWith: `${base}:g` } }] }, select: { idempotencyKey: true } })).map((r) => r.idempotencyKey).sort()
+    assert.deepEqual(keys, [base, `${base}:g1`, `${base}:g3`, `${base}:g4`], 'the change went into g4 behind the expired newest g3')
+
+    // A live newest row is folded into, not stepped past.
+    await db.integrationOutbox.update({ where: { idempotencyKey: `${base}:g4` }, data: { status: 'PROCESSING', lockedAt: new Date(), lockedBy: 'woocommerce-stock-sync' } })
+    await deps.enqueueWcStockSyncJobs([product.id], 'IMS_CHANGE')
+    assert.equal(await db.integrationOutbox.count({ where: { idempotencyKey: `${base}:g5` } }), 0)
+  },
+)

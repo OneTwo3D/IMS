@@ -94,28 +94,66 @@ function wcStockSyncGenerationPrefix(productId: string): string {
   return `${wcStockSyncIdempotencyKey(productId)}:g`
 }
 
-function generationOfKey(productId: string, key: string): number | null {
-  if (key === wcStockSyncIdempotencyKey(productId)) return 0
-  const prefix = wcStockSyncGenerationPrefix(productId)
-  if (!key.startsWith(prefix)) return null
-  const suffix = key.slice(prefix.length)
-  return /^[0-9]+$/.test(suffix) ? Number(suffix) : null
-}
-
 function splitStockKey(key: string): { base: string; generation: number } {
   const m = /^(.*):g([0-9]+)$/.exec(key)
   return m ? { base: m[1], generation: Number(m[2]) } : { base: key, generation: 0 }
+}
+
+/**
+ * Generations are looked up by EXACT key (`<base>`, `<base>:g1`, `<base>:g2`, ...), which the unique index on idempotencyKey serves, in
+ * small fixed-size batches. A `startsWith` prefix filter is NOT index-backed (C.UTF-8 collation, no text_pattern_ops) and scanned every
+ * stock.push row on every enqueue. Generations are only ever opened one past the newest, so they are contiguous; a pruned gap of up to a
+ * batch is tolerated, and the walk continues into the next batch while the batch's last key is present.
+ */
+const STOCK_GENERATION_PROBE_BATCH = 8
+
+type StockGenerationProbeRow = { id: string; idempotencyKey: string; status: string; lockedAt: Date | null; updatedAt: Date }
+
+async function probeStockGenerations(base: string, fromGeneration: number): Promise<Array<StockGenerationProbeRow & { generation: number }>> {
+  const found: Array<StockGenerationProbeRow & { generation: number }> = []
+  for (let start = fromGeneration; ; start += STOCK_GENERATION_PROBE_BATCH) {
+    const generations = Array.from({ length: STOCK_GENERATION_PROBE_BATCH }, (_, i) => start + i)
+    const keyOf = (g: number) => (g <= 0 ? base : `${base}:g${g}`)
+    const rows = await db.integrationOutbox.findMany({
+      where: {
+        connector: WC_STOCK_SYNC_CONNECTOR,
+        operation: WC_STOCK_SYNC_OPERATION,
+        idempotencyKey: { in: generations.map(keyOf) },
+      },
+      select: { id: true, idempotencyKey: true, status: true, lockedAt: true, updatedAt: true },
+    })
+    const byKey = new Map(rows.map((row) => [row.idempotencyKey, row]))
+    for (const g of generations) {
+      const row = byKey.get(keyOf(g))
+      if (row) found.push({ ...row, generation: g })
+    }
+    if (!byKey.has(keyOf(generations[generations.length - 1]))) return found
+  }
 }
 
 /** True when a NEWER generation row than this job's own exists for the same product: this row's quantity is already stale. */
 async function hasNewerStockGeneration(job: { idempotencyKey?: string | null }): Promise<boolean> {
   if (!job.idempotencyKey) return false
   const { base, generation } = splitStockKey(job.idempotencyKey)
-  const rows = await db.integrationOutbox.findMany({
-    where: { connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: { startsWith: `${base}:g` } },
-    select: { idempotencyKey: true },
-  })
-  return rows.some((row) => splitStockKey(row.idempotencyKey).generation > generation)
+  return (await probeStockGenerations(base, generation + 1)).length > 0
+}
+
+/**
+ * The instant the lease is judged against. The DATABASE clock unless a caller injects one (tests, the drain's own clock): `lockedAt`
+ * is stamped by whichever process claimed the row, so judging it against this process's clock lets skew between the two expire a live
+ * lease or keep a dead one for ever.
+ */
+async function stockLeaseNow(override?: Date): Promise<Date> {
+  if (override) return override
+  const rows = await db.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS now`
+  return rows?.[0]?.now ?? new Date()
+}
+
+/** A PROCESSING row is past its lease when its lock is older than the lease; with NO lock stamp the last touch (updatedAt) stands in, so a null lockedAt cannot hold a row for ever. */
+function stockRowLeaseExpired(row: { status: string; lockedAt: Date | null; updatedAt: Date }, now: Date): boolean {
+  if (row.status !== INTEGRATION_OUTBOX_STATUS.PROCESSING) return false
+  const stamp = row.lockedAt ?? row.updatedAt
+  return stamp.getTime() < now.getTime() - WC_STOCK_SYNC_LEASE_MS
 }
 
 /**
@@ -153,30 +191,13 @@ async function closeIfSuperseded(job: IntegrationOutboxRow): Promise<boolean> {
  * exactly as it is: still PROCESSING, still unsafe to replay, still visible in the outbox admin, and the warning logged here names it.
  * A live (unexpired) PROCESSING row, or any other status, is folded into as before.
  */
-async function resolveStockOutboxKey(productId: string, now: Date): Promise<string> {
+async function resolveStockOutboxKey(productId: string, nowOverride?: Date): Promise<string> {
   // Reached ONLY after the producer-side verdict let the enqueue through (see enqueueStockOutboxRow): under the hold nothing here runs.
   const base = wcStockSyncIdempotencyKey(productId)
-  const rows = await db.integrationOutbox.findMany({
-    where: {
-      connector: WC_STOCK_SYNC_CONNECTOR,
-      operation: WC_STOCK_SYNC_OPERATION,
-      OR: [{ idempotencyKey: base }, { idempotencyKey: { startsWith: wcStockSyncGenerationPrefix(productId) } }],
-    },
-    select: { id: true, idempotencyKey: true, status: true, lockedAt: true },
-  })
-  let newest: { id: string; key: string; generation: number; status: string; lockedAt: Date | null } | null = null
-  for (const row of rows) {
-    const generation = generationOfKey(productId, row.idempotencyKey)
-    if (generation === null) continue
-    if (!newest || generation > newest.generation) {
-      newest = { id: row.id, key: row.idempotencyKey, generation, status: row.status, lockedAt: row.lockedAt }
-    }
-  }
+  const rows = await probeStockGenerations(base, 0)
+  const newest = rows.length === 0 ? null : rows[rows.length - 1]
   if (!newest) return base
-  const expired = newest.status === INTEGRATION_OUTBOX_STATUS.PROCESSING
-    && newest.lockedAt !== null
-    && newest.lockedAt.getTime() < now.getTime() - WC_STOCK_SYNC_LEASE_MS
-  if (!expired) return newest.key
+  if (newest.status !== INTEGRATION_OUTBOX_STATUS.PROCESSING || !stockRowLeaseExpired(newest, await stockLeaseNow(nowOverride))) return newest.idempotencyKey
   const nextKey = wcStockSyncGenerationKey(productId, newest.generation + 1)
   await warnParkedStockRow({ productId, parkedOutboxId: newest.id, lockedAt: newest.lockedAt, nextKey })
   return nextKey
@@ -236,7 +257,7 @@ async function warnParkedStockRow(input: { productId: string; parkedOutboxId: st
  * exists the parked row no longer qualifies, so a second pass does nothing. Held writes are shadowed by the enqueue, so nothing is queued.
  */
 export async function sweepParkedWcStockPushRows(options?: { now?: Date; limit?: number }): Promise<{ examined: number; opened: number; errors: string[] }> {
-  const now = options?.now ?? new Date()
+  const now = await stockLeaseNow(options?.now)
   const out: { examined: number; opened: number; errors: string[] } = { examined: 0, opened: 0, errors: [] }
   // PARKED ROWS WITH NO NEWER GENERATION, IN THE QUERY. A parked row stays PROCESSING until an operator dead-letters it, so rows that already
   // have their next generation would otherwise fill the page for ever and hide a newly parked row behind them. "Newer exists" is asked as an
@@ -248,17 +269,17 @@ export async function sweepParkedWcStockPushRows(options?: { now?: Date; limit?:
     SELECT o.id FROM integration_outbox o
     WHERE o.connector = ${WC_STOCK_SYNC_CONNECTOR} AND o.operation = ${WC_STOCK_SYNC_OPERATION}
       AND o.status = ${INTEGRATION_OUTBOX_STATUS.PROCESSING}
-      AND o."lockedAt" < ${cutoff}
+      AND COALESCE(o."lockedAt", o."updatedAt") < ${cutoff}
       AND NOT EXISTS (
         SELECT 1 FROM integration_outbox n
         WHERE n."idempotencyKey" = regexp_replace(o."idempotencyKey", ':g[0-9]+$', '')
           || ':g' || ((COALESCE(substring(o."idempotencyKey" from ':g([0-9]+)$')::bigint, 0) + 1)::text)
       )
-    ORDER BY o."lockedAt" ASC
+    ORDER BY COALESCE(o."lockedAt", o."updatedAt") ASC
     LIMIT ${options?.limit ?? 100}`
   const parked = candidates.length === 0
     ? []
-    : await db.integrationOutbox.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, orderBy: { lockedAt: 'asc' } })
+    : await db.integrationOutbox.findMany({ where: { id: { in: candidates.map((row) => row.id) } }, orderBy: [{ lockedAt: { sort: 'asc', nulls: 'first' } }, { updatedAt: 'asc' }] })
   const handled = new Set<string>()
   for (const row of parked) {
     out.examined++
@@ -282,7 +303,7 @@ type StockOutboxEnqueue = Omit<Parameters<typeof enqueueIntegrationOutbox>[0], '
  * Enqueue under the ORIGINAL key first, so the producer-side verdict (the hold) is asked exactly as before and a shadowed write reads and
  * creates nothing. Only a write that passed is then resolved to the right generation: when that is a later one, the enqueue is repeated under it.
  */
-async function enqueueStockOutboxRow(productId: string, now: Date, input: StockOutboxEnqueue) {
+async function enqueueStockOutboxRow(productId: string, now: Date | undefined, input: StockOutboxEnqueue) {
   const baseKey = wcStockSyncIdempotencyKey(productId)
   const row = await enqueueIntegrationOutbox({ connector: WC_STOCK_SYNC_CONNECTOR, operation: WC_STOCK_SYNC_OPERATION, idempotencyKey: baseKey, ...input })
   if (isOutboxEnqueueShadowed(row)) return row
@@ -467,7 +488,7 @@ async function migrateLegacyWcStockSyncJobs(productIds?: string[], limit = 100):
   })
 
   for (const job of jobs) {
-    const row = await enqueueStockOutboxRow(job.productId, new Date(), {
+    const row = await enqueueStockOutboxRow(job.productId, undefined, {
       payloadJson: buildWcStockSyncOutboxPayload(
         job.productId,
         job.reason,
@@ -528,7 +549,7 @@ export async function enqueueWcStockSyncJobs(
 
   const queuedScope: string[] = []
   for (const productId of scope) {
-    const row = await enqueueStockOutboxRow(productId, now, {
+    const row = await enqueueStockOutboxRow(productId, undefined, {
       payloadJson: buildWcStockSyncOutboxPayload(productId, reason, options),
       nextAttemptAt: now,
       producer: { subjectType: 'Product', subjectId: productId, summary: { reason, force: options?.force === true } },
@@ -599,7 +620,7 @@ export async function processQueuedWcStockSyncJobs(options?: {
   // The cron drain (no product scope) also opens the next generation behind any stock job a dead worker left PROCESSING past its lease, so the
   // folded changes in it are pushed now instead of waiting for the next change to that product or the daily reconcile.
   if (productIds === undefined) {
-    const swept = await sweepParkedWcStockPushRows({ now: clock() })
+    const swept = await sweepParkedWcStockPushRows({ now: options?.clock ? clock() : undefined })
     summary.errors.push(...swept.errors)
   }
 
