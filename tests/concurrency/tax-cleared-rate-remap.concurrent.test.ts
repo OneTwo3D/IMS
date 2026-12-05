@@ -168,7 +168,7 @@ async function waitUntilTwoParked(deps: Deps, holderPid: number, describe: strin
   }
 }
 
-const xeroList = (...codes: Array<{ code: string; name: string }>) => ({ TaxRates: codes.map((c) => ({ TaxType: c.code, Name: c.name, EffectiveRate: 20, Status: 'ACTIVE' })) })
+const xeroList = (...codes: Array<{ code: string; name: string }>) => ({ Status: 'OK', TaxRates: codes.map((c) => ({ TaxType: c.code, Name: c.name, EffectiveRate: 20, Status: 'ACTIVE' })) })
 
 // [mutation: the guard refuses a cleared rate whatever it carries now -> the "admitted" arms fail; mutation: the marker is deleted on a remap -> the marker-kept arms fail]
 test('CLEAR -> remap through the TAX-RATE EDITOR -> a rebuilt payload is enqueued; the marker STAYS', { skip: !RUN }, async () => {

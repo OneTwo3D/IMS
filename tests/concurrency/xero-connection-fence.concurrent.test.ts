@@ -125,7 +125,7 @@ function parkedFetch(payload: unknown) {
   return { entered: enteredPromise, release }
 }
 /** A well-formed GET /TaxRates body (the master store refuses anything else, an empty list included). */
-const taxRatesBody = (run: string) => ({ TaxRates: [{ TaxType: `OUT-${run}`, Name: `Rate ${run}`, Status: 'ACTIVE', TaxComponents: [{ Name: 'VAT', Rate: 20 }] }] })
+const taxRatesBody = (run: string) => ({ Status: 'OK', TaxRates: [{ TaxType: `OUT-${run}`, Name: `Rate ${run}`, Status: 'ACTIVE', TaxComponents: [{ Name: 'VAT', Rate: 20 }] }] })
 const immediateFetch = (payload: unknown) => { fetchHook = async () => payload }
 
 const chartRows = async (db: Deps['db']) => db.accountingAccount.count({ where: { connector: 'xero' } })
@@ -245,7 +245,7 @@ test('[o3d-6thk1] TAX-TYPE AUTO-LINK: a link whose Xero read straddles a rebind 
   const deps = await loadDeps()
   const run = randomUUID().slice(0, 8)
   const [A, B] = [`tenant-A-${run}`, `tenant-B-${run}`]
-  const xeroRates = { TaxRates: [{ TaxType: `OUT-A-${run}`, Name: `fence-${run}`, EffectiveRate: 20, Status: 'ACTIVE' }] }
+  const xeroRates = { Status: 'OK', TaxRates: [{ TaxType: `OUT-A-${run}`, Name: `fence-${run}`, EffectiveRate: 20, Status: 'ACTIVE' }] }
 
   await seedBoundTo(deps.db, A, run)
   const controlId = await seedUnmappedRate(deps, run)
@@ -273,7 +273,7 @@ test('[o3d-6thk1] TAX-TYPE SINGLE WRITE (updateTaxRate): validated against organ
   const deps = await loadDeps()
   const run = randomUUID().slice(0, 8)
   const [A, B] = [`tenant-A-${run}`, `tenant-B-${run}`]
-  const xeroRates = { TaxRates: [{ TaxType: `OUT-A-${run}`, Name: 'x', EffectiveRate: 20, Status: 'ACTIVE' }] }
+  const xeroRates = { Status: 'OK', TaxRates: [{ TaxType: `OUT-A-${run}`, Name: 'x', EffectiveRate: 20, Status: 'ACTIVE' }] }
   await seedBoundTo(deps.db, A, run)
   const id = await seedUnmappedRate(deps, run)
 

@@ -29,7 +29,19 @@ test('a well-formed body is read exactly: every field kept, decimals as six-plac
     taxType: 'NONE', name: 'Zero', status: 'ACTIVE', reportTaxType: null, effectiveRate: null, displayTaxRate: null,
     components: [{ name: 'Zero', rate: '0.000000', compound: false, nonRecoverable: false }], canApply: { assets: null, equity: null, expenses: null, liabilities: null, revenue: null },
   })
-  assert.equal(parseXeroTaxRateList({ TaxRates: [row()] }).ok, true, 'the envelope fields are optional')
+  assert.equal(parseXeroTaxRateList({ Status: 'OK', TaxRates: [row()] }).ok, true, 'Id, ProviderName and DateTimeUTC are optional; Status is not')
+})
+
+// [mutation: the Status-required refusal removed (a missing Status accepted again)]
+test('the envelope Status is REQUIRED: a missing Status refuses the whole body, and only OK is accepted', () => {
+  assert.equal(refused({ TaxRates: [row()] }), 'the body has no Status')
+  assert.equal(refused({ Id: '5f1c9a2e-3b4d-4e6f-8a7b-0c1d2e3f4a5b', ProviderName: 'p', DateTimeUTC: '/Date(1)/', TaxRates: [row()] }), 'the body has no Status', 'the other metadata present does not stand in for it')
+  assert.equal(refused({ Status: undefined, TaxRates: [row()] }), 'the body status is not OK', 'an explicitly undefined Status is a present key that is not OK')
+  for (const status of ['ERROR', 'ok', '', null, 1, true, {}]) {
+    assert.equal(refused({ Status: status, TaxRates: [row()] }), 'the body status is not OK', `Status ${JSON.stringify(status)}`)
+  }
+  assert.equal(parseXeroTaxRateList({ Status: 'OK', TaxRates: [row()] }).ok, true, 'CONTROL: Status OK alone is enough')
+  assert.equal(parseXeroTaxRateList(body(row())).ok, true, 'CONTROL: the full envelope is read')
 })
 
 // [mutation: the empty-list refusal removed]
@@ -157,17 +169,20 @@ test('the drift comparison sees the list as it always did: no DELETED or ARCHIVE
   assert.deepEqual(view[2]!.TaxComponents, [{ Name: 'a', Rate: 5, IsCompound: false, IsNonRecoverable: false }, { Name: 'b', Rate: 7.5, IsCompound: true, IsNonRecoverable: false }])
 })
 
-test('the envelope metadata (Id, ProviderName, DateTimeUTC, Status) is validated when present; a malformed one refuses the whole body', () => {
+test('the envelope metadata (Id, ProviderName, DateTimeUTC optional; Status required) is validated; a malformed one refuses the whole body', () => {
   const ok = (over: Record<string, unknown>) => assert.equal(parseXeroTaxRateList({ ...body(row()), ...over }).ok, true, JSON.stringify(over))
   ok({ DateTimeUTC: '/Date(1733400000000+0000)/' })
   ok({ DateTimeUTC: '2026-12-05T10:11:12.123' })
   ok({ DateTimeUTC: '2026-12-05T10:11:12Z' })
   ok({ Id: '5F1C9A2E-3B4D-4E6F-8A7B-0C1D2E3F4A5B' })
-  for (const key of ['Id', 'ProviderName', 'DateTimeUTC', 'Status']) {
+  for (const key of ['Id', 'ProviderName', 'DateTimeUTC']) {
     const rest = { ...body(row()) } as Record<string, unknown>
     delete rest[key]
     assert.equal(parseXeroTaxRateList(rest).ok, true, `missing ${key} is allowed`)
   }
+  const noStatus = { ...body(row()) } as Record<string, unknown>
+  delete noStatus.Status
+  assert.equal(refused(noStatus), 'the body has no Status', 'missing Status is refused')
   const cases: Array<[string, unknown[], RegExp]> = [
     ['Id', ['x', '', 5, null, '5f1c9a2e-3b4d-4e6f-8a7b-0c1d2e3f4a5', {}], /Id is not a UUID/],
     ['ProviderName', ['', '  ', 5, null, 'a\nb', 'x'.repeat(129)], /ProviderName/],

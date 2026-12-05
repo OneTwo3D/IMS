@@ -1762,9 +1762,9 @@ export async function reopenShipmentForRepackAction(
         error: `This recovery cannot be completed: ${message}. Nothing on this order changed — reopening `
           + 'this shipment would only turn it into a draft that stock can never be re-allocated to, because '
           + 'the re-allocation is refused while any shipment on the order is not a draft and a dispatched '
-          + 'one can never go back to being one. Reconcile the outstanding refund reservation against the '
-          + 'dispatched shipment instead; it stays visible as a failed refund.reservation-release row on the '
-          + 'Sync Exceptions page.',
+          + 'one can never go back to being one. The refund itself is not stuck: a refund on an order with a '
+          + 'dispatched shipment releases the refunded units\' unshipped reservation automatically, so only '
+          + 'the repack reopen is a dead end.',
       }
     }
     if (e instanceof RepackRecoveryAborted) {

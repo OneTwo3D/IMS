@@ -1176,19 +1176,60 @@ async function getMintsoftWebhookQueueHealth(now: Date = new Date()): Promise<He
   }
 }
 
+const ACCOUNTING_EVENT_CUTOFF_KEYS_MAX_ROWS = 10_000
+
+/**
+ * THE WRITER-SIDE CUT-OFF FOR MIRRORED ACCOUNTING EVENTS. A queued accounting sync row created before its destination's live-from instant is never
+ * delivered by IMS (the same cut-off the integration-outbox check uses), so the PENDING event mirrored from it is not work falling behind. This
+ * returns the mirror idempotency keys of those still-queued pre-cut-off sync rows, so the check can leave their events out. Empty when no floor is in
+ * force (the switch is off, or the destination is not live), which leaves the check exactly as it was.
+ */
+export async function pendingAccountingEventKeysBeforeCutoff(
+  client: {
+    accountingSyncLog: {
+      findMany(args: { where: unknown; select: Record<string, true>; take: number }): Promise<Array<{
+        id: string; connector: string; type: string; referenceType: string; referenceId: string; payload: unknown
+      }>>
+    }
+  },
+  now: Date = new Date(),
+): Promise<string[]> {
+  const { xeroCutoffFloor, xeroNotBeforeCutoffWhere } = await import('@/lib/domain/accounting/xero-producer-seam')
+  const { mirroredAccountingEventIdempotencyKeys } = await import('@/lib/domain/accounting/accounting-event-mirror')
+  const beforeCutoff = xeroNotBeforeCutoffWhere(xeroCutoffFloor({ now })).NOT
+  if (!beforeCutoff) return []
+  const rows = await client.accountingSyncLog.findMany({
+    where: { AND: [beforeCutoff, { status: { in: ['PENDING', 'PROCESSING'] } }] },
+    select: { id: true, connector: true, type: true, referenceType: true, referenceId: true, payload: true },
+    take: ACCOUNTING_EVENT_CUTOFF_KEYS_MAX_ROWS,
+  })
+  const keys = new Set<string>()
+  for (const row of rows) {
+    try {
+      for (const key of mirroredAccountingEventIdempotencyKeys({ syncLogId: row.id, ...row })) keys.add(key)
+    } catch {
+      // A row whose key cannot be built owns no event.
+    }
+  }
+  return [...keys]
+}
+
 async function getAccountingEventsHealth(now: Date = new Date()): Promise<HealthCheck> {
   try {
     const { db } = await import('@/lib/db')
+    const preCutoffKeys = await pendingAccountingEventKeysBeforeCutoff(db as never, now)
+    const pendingFilter = preCutoffKeys.length > 0 ? { idempotencyKey: { notIn: preCutoffKeys } } : {}
     const [statusCounts, oldestPending] = await Promise.all([
       db.accountingEvent.groupBy({
         by: ['status'],
-        where: {
-          status: { in: ['PENDING', 'FAILED'] },
-        },
+        // A FAILED event stays counted whatever its age; only QUEUED events mirrored from a pre-cut-off sync row leave the pending count.
+        where: preCutoffKeys.length > 0
+          ? { OR: [{ status: 'FAILED' }, { status: 'PENDING', ...pendingFilter }] }
+          : { status: { in: ['PENDING', 'FAILED'] } },
         _count: { _all: true },
       }),
       db.accountingEvent.findFirst({
-        where: { status: 'PENDING' },
+        where: { status: 'PENDING', ...pendingFilter },
         orderBy: { createdAt: 'asc' },
         select: { createdAt: true },
       }),

@@ -21,8 +21,8 @@
 //
 // The order lock inside allocateSalesOrder makes re-running safe regardless of how
 // the order has moved on by drain time (CANCELLED / fully-refunded → zero-demand
-// release; existing shipment → a conservative refuse; the residual shipment-vs-refund
-// reservation reconciliation is tracked separately, o3d-339).
+// release; existing shipment → the drain's allocation passes trimUnshippedWhenShipmentsExist, so the refunded
+// units' unshipped reservation is trimmed and the row resolves; a plain refuse is only a fallback).
 // ---------------------------------------------------------------------------
 
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -468,7 +468,8 @@ export type ReleaseAllocationResult = {
   error?: string
   // Set ONLY when the allocation transaction threw and rolled back (reservations NOT mutated).
   failed?: boolean
-  // Set when refuseIfShipmentsExist declined — a deliberate, consistent no-op (deferred to o3d-339).
+  // Set when refuseIfShipmentsExist declined without a trim. The drain passes trimUnshippedWhenShipmentsExist, so
+  // a shipment normally yields a committed trim instead; this is only a fallback.
   refused?: boolean
   // Set true ONLY when the allocation transaction committed (reservedQty reconciled). A pre-transaction bail
   // (no eligible warehouse) leaves it false — that is NOT a completed release and must retry (Codex review r3).
@@ -627,9 +628,10 @@ export type ProcessRefundReservationReleaseResult = { claimed: number; succeeded
  * the refunded order — idempotent, so a job whose reservation was already released
  * by the immediate attempt is a harmless no-op, and a job left behind by a bypass /
  * crash recovers. A job completes ONLY when allocation COMMITTED (a full release or a
- * committed backorder); a rollback, a pre-transaction bail, or a shipment refuse (which
- * does not touch the stale reservation) retries with backoff and dead-letters visibly
- * for shipment reconciliation (o3d-339) rather than being silently marked succeeded.
+ * committed backorder, or a committed trim of the unshipped reservation when a shipment
+ * exists); a rollback, a pre-transaction bail, or a plain refuse (which does not touch the
+ * reservation) retries with backoff and dead-letters visibly rather than being silently
+ * marked succeeded.
  */
 export async function processRefundReservationReleaseOutbox(
   deps: RefundReservationReleaseDrainDeps = defaultDrainDeps(),
@@ -669,8 +671,9 @@ async function processOneRefundReservationReleaseJob(
     })
     // The job is done ONLY when allocation COMMITTED (a full release or a committed backorder) — the only
     // outcome that reconciles reservedQty, and the only one where the in-tx hook marked the row SUCCEEDED. A
-    // rollback (failed), a pre-transaction bail (no eligible warehouse), or a shipment REFUSE (which leaves the
-    // stale reservation for o3d-339) must retry and dead-letter visibly (Codex review r3/r4).
+    // rollback (failed), a pre-transaction bail (no eligible warehouse), or a plain REFUSE (which leaves the
+    // reservation untouched; the drain passes a trim, so a shipment normally commits instead) must retry and
+    // dead-letter visibly (Codex review r3/r4).
     if (allocation.committed === true) {
       result.succeeded++
       return
@@ -688,7 +691,7 @@ async function processOneRefundReservationReleaseJob(
       lockedAt,
       error: new Error(
         allocation.refused === true
-          ? 'reservation release refused: a shipment holds the units — needs shipment reconciliation (o3d-339)'
+          ? 'reservation release refused: a shipment exists and the allocation declined to trim the unshipped reservation'
           : allocation.error ?? 'reservation release did not commit (no eligible warehouse or rolled back)',
       ),
       attemptsBeforeFailure: job.attempts,
