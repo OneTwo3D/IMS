@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { enqueueStockSync } from '@/lib/shopping'
+import { lockStockLevels } from '@/lib/domain/sales/allocation-service'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { releaseOverallocations } from '@/lib/fulfillment/overallocation-rebalancer'
 import { isOperationalProductStatus } from '@/lib/products/lifecycle'
@@ -125,6 +126,10 @@ async function validateTransferAvailability(
       sku: existing?.sku ?? line.sku,
     })
   }
+
+  // One bulk lock in the shared ("productId","warehouseId") order BEFORE the per-row checks, so a transfer whose lines were entered B-then-A cannot
+  // deadlock with an allocation/dispatch locking A-then-B. The per-row locks below then re-take rows already held.
+  await lockStockLevels(tx, [...requestedByProduct.keys()], [fromWarehouseId])
 
   for (const [productId, requested] of requestedByProduct) {
     await tx.$queryRaw`

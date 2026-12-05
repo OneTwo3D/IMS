@@ -9,6 +9,7 @@ import { productionOrderFxActivityMetadata, productionOrderFxCreateData, resolve
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync } from '@/lib/shopping'
+import { lockStockLevels } from '@/lib/domain/sales/allocation-service'
 import { queueAccountingSyncTx, getAccountingSettings, accountingPostingVerdictForChart, type AccountingSettings } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import {
@@ -797,6 +798,8 @@ export async function updateManufacturingOrderStatus(
             unitCostBase: Prisma.Decimal
             totalCostBase: number
           }> = []
+          // Shared stock lock order: take every component row in ("productId","warehouseId") order up front; the per-component locks below re-take held rows.
+          await lockStockLevels(tx, components.map((comp) => comp.componentId), [order.warehouseId])
           for (const comp of components) {
             const totalQty = manufacturingQtyBoundaryNumber(calculateRequiredComponentQty(comp, qtyPlanned))
             // 8fo0: two COMPLEMENTARY gates, not redundant — keep both. This one
@@ -1311,6 +1314,8 @@ export async function updateManufacturingOrderStatus(
         startedComponents = componentSnapshot
 
         if (isAssembly) {
+          // Shared stock lock order: all component rows in ("productId","warehouseId") order up front, whatever the BOM order.
+          await lockStockLevels(tx, componentSnapshot.map((comp) => comp.componentId), [orderPreview.warehouseId])
           for (const comp of componentSnapshot) {
             const totalQty = manufacturingQtyBoundaryNumber(calculateRequiredComponentQty(comp, qtyPlanned))
             await reserveAvailableStock(tx, comp.componentId, orderPreview.warehouseId, totalQty)
