@@ -47,7 +47,7 @@ import {
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
 import { STORE_CREDIT_INVOICE_WITHHELD_ACTION, STORE_CREDIT_REVIEW_ACTION, storeCreditInvoiceQueuedNotice } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { countSalesInvoiceRowsThatMayHavePosted, decideStoredInvoiceNumberUpdate, resolveWcAccountingInvoiceNumber } from './invoice-number'
@@ -2147,7 +2147,7 @@ function buildWcInvoiceCore(p: {
     && !!settings.discountAccount
     && !hasStoreCredit
     && couponsAllowDiscountShape(classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines)
-    && mappedLines.some((l) => l.discountAmount > 0 && toDecimal(l.qty).mul(toDecimal(l.unitPriceForeign)).gt(toDecimal(l.discountAmount)))
+    && mappedLines.some((l) => couponLineTakesDiscountShape({ quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount }))
   const { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount } = p.amounts
   const lineRateNow = (idx: number) => (p.lineRateIds[idx] ? ratesNow.get(p.lineRateIds[idx]!) : undefined)
   const shippingRateNow = p.shippingRateId ? ratesNow.get(p.shippingRateId) : undefined

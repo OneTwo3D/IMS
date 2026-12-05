@@ -15,6 +15,8 @@
  * EXCLUDED_COUPON_CODES, store credit or a coupon of unknown type stays wholly on the old shape; an order with no coupon behind its line reductions (a hand-edited price) too.
  */
 
+import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
+
 export const COUPON_DISCOUNT_SWITCH_KEY = 'xero_coupon_discount_account_enabled'
 /** Stamped with the ISO instant when the switch is turned ON (system-switches `stampOnKey`): the effective date. An invoice is built in the new shape only at or after it. */
 export const COUPON_DISCOUNT_ENABLED_AT_KEY = 'xero_coupon_discount_account_enabled_at'
@@ -68,6 +70,47 @@ export function couponsAllowDiscountShape(coupons: ReadonlyArray<{ code: string;
     if (EXCLUDED_COUPON_CODES.includes(c.code.trim().toLowerCase())) return false
   }
   return true
+}
+
+/**
+ * THE ONE RULE for whether a goods line takes the shape, shared by the importer's stamp and the connector's split so they can never disagree: a positive discount (whole pennies, as sent)
+ * that leaves something to sell after the line is priced at the 4dp unit Xero keeps (a line discounted to nothing is a free item, not a discount).
+ */
+export function couponLineTakesDiscountShape(line: { quantity: number; unitAmount: number; discountAmount?: number | null }): boolean {
+  if (!line.discountAmount || line.discountAmount <= 0) return false
+  const discount = toDecimal(Math.round(line.discountAmount * 100) / 100)
+  if (discount.lte(0)) return false
+  const unit = roundQuantity(toDecimal(line.unitAmount), 4)
+  const gross = roundQuantity(toDecimal(line.quantity).mul(unit), 2)
+  return gross.sub(discount).gt(0)
+}
+
+type StampedRowReader = {
+  accountingSyncLog: { findFirst(args: { where: Record<string, unknown>; select: { id: true } }): Promise<{ id: string } | null> }
+}
+
+/**
+ * Does ANY invoice document of this order carry the new shape? Read from the order's own stamped SALES_INVOICE rows (queued, in flight or posted; never the row being processed
+ * for an update, which is unstamped), not from "the current posted record", so an unreadable or in-flight record cannot make a new-shape order look netted. Fails closed: ANY stamped row counts, whatever its status
+ * (the ledger standing of a row is not asked here; a refused or cancelled create that was never rebuilt unstamped keeps the order refused).
+ */
+export async function orderHasCouponDiscountShapeInvoice(client: StampedRowReader, orderId: string): Promise<boolean> {
+  const row = await client.accountingSyncLog.findFirst({
+    where: {
+      connector: 'xero',
+      type: 'SALES_INVOICE',
+      referenceType: 'SalesOrder',
+      referenceId: orderId,
+      payload: { path: [COUPON_DISCOUNT_PAYLOAD_KEY], equals: true },
+    },
+    select: { id: true },
+  })
+  return row !== null
+}
+
+/** The update guard: null to proceed, else the refusal. An update payload never carries the stamp, so the shape comes from the order's stamped create row. */
+export async function couponShapeUpdateGuard(client: StampedRowReader, orderId: string, invoiceNumber: string): Promise<string | null> {
+  return (await orderHasCouponDiscountShapeInvoice(client, orderId)) ? couponShapeUpdateRefusal(invoiceNumber) : null
 }
 
 /** The refusal a refund or credit note raises against an invoice posted in the new shape, until PR 2 returns the discount on the discount account. Nothing is posted. */

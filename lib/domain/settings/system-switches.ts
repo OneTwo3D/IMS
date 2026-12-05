@@ -54,7 +54,7 @@ export type SwitchDefinition = {
    * true), however well the settings are mapped. For a switch whose later steps are not built yet, so that turning it on cannot leave the books half-way
    * through a policy (purchase FX step 3).
    */
-  readonly turnOnBlockedUntil?: { installed: boolean; why: string }
+  readonly turnOnBlockedUntil?: { installed: boolean; why: string; /** The sentence that names what flips `installed`; defaults to the purchase FX one. */ hint?: string }
 }
 
 const BOOLEAN_VALUES = ['true', 'false'] as const
@@ -103,6 +103,8 @@ export const PURCHASE_EVENT_FX_SWITCH_KEY = 'purchase_event_fx_rates_enabled'
  * off until an admin turns it on with `npm run settings:set`.
  */
 export const PURCHASE_EVENT_FX_STEPS_COMPLETE = false
+/** Refund and credit-note support for the discount-account shape. FALSE until PR 2 of that work lands (which removes this block): with it false the coupon-discount switch cannot be turned on, so nothing is posted in that shape. */
+export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = false
 export const PURCHASE_PRICE_VARIANCE_ACCOUNT_KEY = 'xero_purchase_price_variance_account'
 export const REALISED_FX_ACCOUNT_KEY = 'xero_realised_fx_gain_loss_account'
 
@@ -202,6 +204,11 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
       why: 'the coupon-discount reclass journals (200 to 220) must be posted and approved in the ledger first, or the discounts they move would be counted twice; record that with settings:set once they are',
     }], true),
     stampOnKey: COUPON_DISCOUNT_ENABLED_AT_KEY,
+    turnOnBlockedUntil: {
+      installed: COUPON_DISCOUNT_REFUND_SUPPORT_BUILT,
+      why: 'refund and credit-note support for the discount-account shape is not built yet, and a refund of such an invoice is refused',
+      hint: 'It stays off until that support is installed (COUPON_DISCOUNT_REFUND_SUPPORT_BUILT in lib/domain/settings/system-switches.ts).',
+    },
     requiresMappedSettings: {
       whenKey: 'xero_sync_enabled',
       whenValue: 'true',
@@ -322,7 +329,7 @@ type ReadClient = { setting: { findUnique(args: { where: { key: string } }): Pro
 export async function crossKeyRefusal(client: ReadClient, def: SwitchDefinition, proposed: string): Promise<string | null> {
   if (isOn(def, proposed)) {
     if (def.turnOnBlockedUntil && !def.turnOnBlockedUntil.installed) {
-      return `${def.key} cannot be turned on yet: ${def.turnOnBlockedUntil.why}. It stays off until that step is installed (PURCHASE_EVENT_FX_STEPS_COMPLETE in lib/domain/settings/system-switches.ts).`
+      return `${def.key} cannot be turned on yet: ${def.turnOnBlockedUntil.why}. ${def.turnOnBlockedUntil.hint ?? 'It stays off until that step is installed (PURCHASE_EVENT_FX_STEPS_COMPLETE in lib/domain/settings/system-switches.ts).'}`
     }
     const mapped = def.requiresMappedSettings
     if (mapped) {

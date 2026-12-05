@@ -1,5 +1,6 @@
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import type { InvoiceLine } from '../types'
+import { couponLineTakesDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { xeroUnitDpFields, type XeroTaxRateOf } from './write-path'
 
 /**
@@ -9,7 +10,7 @@ import { xeroUnitDpFields, type XeroTaxRateOf } from './write-path'
  *
  * TAX MUST NOT CHANGE. The document sent in the old shape has, per line, tax(round2(Q x U - D)); the split has tax(round2(Q x U)) on the goods line and -tax(D) on the discount line.
  * Xero rounds tax PER LINE, so the two can differ by a penny (for example 20% on 0.10 gross, 0.05 discount: 0.02 - 0.01 = 0.01 against tax(0.05) = 0.01, but 33.33 / 10.01 pairs
- * do not always agree). Where they differ, the discount line carries an explicit `TaxAmount` that makes the pair add up to exactly the old line's tax. The rate of every
+ * do not always agree). The discount line therefore always carries an explicit `TaxAmount` (netted tax less goods tax), so the pair adds up to exactly the old line's tax. The rate of every
  * non-NONE tax type of a split line must be known (the stored Xero tax-rate list); a type whose rate is not known REFUSES the document, never posts a guess.
  * The tax model is the one `predictXeroDocumentTotal` uses (write-path.ts): per line, 2dp; Exclusive adds round2(amount x rate); Inclusive carves round2(amount - amount / (1 + rate)) out.
  */
@@ -39,12 +40,9 @@ export type CouponDiscountSplit = {
   discountLine: Record<string, unknown>
 }
 
-/** True when the line is a discount the shape moves: a positive discount that leaves something to sell (a line discounted to nothing is a free item, not a discount). */
+/** True when the line is a discount the shape moves (the rule shared with the importer's stamp). */
 export function lineTakesDiscountShape(line: InvoiceLine): boolean {
-  const discount = sentDiscountOf(line)
-  if (discount.lte(0)) return false
-  const gross = money(toDecimal(line.quantity).mul(toDecimal(xeroUnitDpFields(line.quantity, line.unitAmount).UnitAmount)))
-  return gross.sub(discount).gt(0)
+  return couponLineTakesDiscountShape(line)
 }
 
 function taxOf(amount: Decimal, rate: number, inclusive: boolean): Decimal {
@@ -73,16 +71,15 @@ export function planCouponDiscountLines(input: {
     const gross = money(toDecimal(line.quantity).mul(unit))
     const taxNetted = taxOf(gross.sub(discount), rate, input.inclusive)
     const taxGoods = taxOf(gross, rate, input.inclusive)
-    const taxDiscountNatural = taxOf(discount, rate, input.inclusive).negated()
     const discountLine: Record<string, unknown> = {
       Description: `Coupon discount: ${line.description}`,
       Quantity: 1,
       UnitAmount: discount.negated().toNumber(),
       AccountCode: input.discountAccountCode,
       TaxType: line.taxType,
+      // ALWAYS explicit: the pair carries exactly the netted line's tax whatever way Xero rounds a negative amount.
+      TaxAmount: taxNetted.sub(taxGoods).toNumber(),
     }
-    // Only when the per-line rounding would move the tax by a penny: the pair then carries exactly the netted line's tax.
-    if (!taxGoods.add(taxDiscountNatural).eq(taxNetted)) discountLine.TaxAmount = taxNetted.sub(taxGoods).toNumber()
     out.push({ lineIndex, discountLine })
   })
   return out

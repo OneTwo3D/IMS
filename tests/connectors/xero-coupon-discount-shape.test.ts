@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { buildSalesInvoicePayload } from '@/lib/connectors/xero/invoices'
+import { couponLineTakesDiscountShape, couponShapeUpdateGuard, orderHasCouponDiscountShapeInvoice } from '@/lib/domain/accounting/coupon-discount-shape'
 import { lineTakesDiscountShape, planCouponDiscountLines } from '@/lib/connectors/xero/coupon-discount-lines'
 import type { XeroTaxRateOf } from '@/lib/connectors/xero/write-path'
 import {
@@ -158,16 +159,15 @@ test('ROUNDING PENNIES: a deterministic sweep of quantities, 4dp prices, discoun
     overrides += (split.LineItems as Line[]).filter((l) => l.TaxAmount !== undefined).length
   }
   assert.ok(cases > 3500)
-  assert.ok(overrides > 0, 'the sweep reaches the penny cases the explicit TaxAmount exists for')
+  assert.ok(overrides > 0)
 })
 
-test('a penny case: 33.33 gross, 10.01 discount at 20% pins the discount line tax so the pair equals the netted line', () => {
-  // netted: tax(23.32) = 4.66 ; split natural: tax(33.33) = 6.67 and -tax(10.01) = -2.00 -> 4.67, one penny off
-  const lines: L[] = [{ quantity: 1, unitAmount: 33.33, taxType: 'OUTPUT2', discountAmount: 10.01 }]
-  const split = build(invoice(lines, {}, true)).LineItems as Line[]
+test('a penny case: 33.33 gross, 10.01 discount at 20% pins the discount line tax; the TaxAmount is ALWAYS explicit (netted tax less goods tax)', () => {
+  // netted: tax(23.32) = 4.66 ; goods tax(33.33) = 6.67 -> discount line -2.01 (natural -2.00 would be a penny off)
+  const split = build(invoice([{ quantity: 1, unitAmount: 33.33, taxType: 'OUTPUT2', discountAmount: 10.01 }], {}, true)).LineItems as Line[]
   assert.equal(split[1]!.TaxAmount, -2.01)
   const clean = build(invoice([{ quantity: 1, unitAmount: 100, taxType: 'OUTPUT2', discountAmount: 20 }], {}, true)).LineItems as Line[]
-  assert.equal(clean[1]!.TaxAmount, undefined, 'no override where rounding agrees')
+  assert.equal(clean[1]!.TaxAmount, -20 * 0.2 + 0, 'sent even where rounding agrees')
 })
 
 test('refuses, never guesses: a tax type whose rate is not known, and a missing discount account', () => {
@@ -210,4 +210,44 @@ test('the shape is recorded per invoice: the payload stamp is read by the refund
   assert.equal(postedTaxCodesFromPayload({ lines: payload.lines })?.couponDiscountToAccount, undefined)
   const compacted = postedInvoicePayloadProjection(payload)
   assert.equal(postedTaxCodesFromPayload(compacted)?.couponDiscountToAccount, true, 'a compacted row still says which shape it was posted in')
+})
+
+test('one arithmetic: the importer\'s stamp and the connector\'s split agree on a line discounted to within a fraction of a penny of its price', () => {
+  for (const [q, u, d] of [[1, 10, 9.999], [1, 10, 9.996], [3, 3.3333, 9.9999], [1, 10, 10], [2, 0.004, 0.004], [1, 5, 4.99]] as const) {
+    const line = { description: 'x', accountCode: '200', quantity: q, unitAmount: u, discountAmount: d, taxType: 'OUTPUT2' }
+    assert.equal(couponLineTakesDiscountShape(line), lineTakesDiscountShape(line), `${q} x ${u} - ${d}`)
+  }
+  assert.equal(couponLineTakesDiscountShape({ quantity: 1, unitAmount: 10, discountAmount: 9.999 }), false, 'rounds to a free line')
+})
+
+function stampedClient(rows: Array<{ id: string; type: string; status: string; referenceId: string; stamped: boolean }>) {
+  return {
+    accountingSyncLog: {
+      findFirst: async ({ where }: { where: Record<string, unknown> }) => {
+        return rows.find((r) => r.type === where.type && r.referenceId === where.referenceId && r.stamped) ?? null
+      },
+    },
+  }
+}
+
+test('UPDATE GUARD: an update of a new-shape invoice is refused, whatever state the update row itself is in; netted and other orders proceed', async () => {
+  const rows = [
+    { id: 'c1', type: 'SALES_INVOICE', status: 'SYNCED', referenceId: 'so-1', stamped: true },
+    { id: 'u1', type: 'SALES_INVOICE_UPDATE', status: 'PROCESSING', referenceId: 'so-1', stamped: false },
+    { id: 'c2', type: 'SALES_INVOICE', status: 'SYNCED', referenceId: 'so-2', stamped: false },
+  ]
+  const client = stampedClient(rows)
+  assert.match((await couponShapeUpdateGuard(client, 'so-1', 'INV-1')) ?? '', /posted with its coupon discount on the discount account/)
+  assert.equal(await couponShapeUpdateGuard(client, 'so-2', 'INV-2'), null)
+  assert.equal(await couponShapeUpdateGuard(client, 'so-3', 'INV-3'), null)
+  // FAIL CLOSED: a stamped create still queued (nothing posted yet) also blocks; whatever its status.
+  assert.equal(await orderHasCouponDiscountShapeInvoice(stampedClient([{ id: 'c', type: 'SALES_INVOICE', status: 'PENDING', referenceId: 'so-9', stamped: true }]), 'so-9'), true)
+  assert.equal(await orderHasCouponDiscountShapeInvoice(stampedClient([{ id: 'c', type: 'SALES_INVOICE', status: 'CANCELLED', referenceId: 'so-9', stamped: true }]), 'so-9'), true)
+})
+
+test('REFUND GUARD fails closed: the stamped invoice row decides, so a posted record that reads as null cannot hide a new-shape order (source pin: the refund service asks the stamped rows at creation and on retry)', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('lib/domain/sales/refund-service.ts', 'utf8')
+  assert.equal((src.match(/orderHasCouponDiscountShapeInvoice\(tx,/g) ?? []).length, 2)
+  assert.match(src, /quarantine: true as const \}/)
 })
