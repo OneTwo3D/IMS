@@ -213,29 +213,42 @@ test('BOUNDARY: a job the producer decided LIVE is never stamped before the inst
     })
     if (!('shadowed' in warm)) keys.push(warmKey)
   })
-  const instant = new Date(Date.now() + 400)
-  const live = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'woocommerce', WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example.test', WC_WRITES_LIVE_FROM: instant.toISOString(), MINTSOFT_WRITES_LIVE_FROM: instant.toISOString() }
+  // The crossing is a property of the HARNESS, not of the product: the loop below has to straddle a wall-clock instant, and a stall (GC, a busy
+  // CI runner, a slow connection) can make it start after the instant (no shadow decision) or step over it (no live decision). The product
+  // assertions run on every row of every attempt; only the "did this attempt straddle the instant" check retries, on a fresh instant and fresh
+  // keys. The loop is bounded by what it must observe (a few live-decided rows), not by a wall-clock end, so a stall after the instant cannot
+  // end it before a live decision was made.
+  const LEAD_MS = 400
+  const LIVE_ROWS_WANTED = 5
   let queued = 0
   let shadowed = 0
-  await withEnv(live, async () => {
-    // Enqueue continuously across the instant. Before it every decision is a shadow; from it every decision is live. A live-decided row
-    // must carry a creation time at or after the instant: the decision clock and the stamping clock are both this process's.
-    for (let i = 0; Date.now() < instant.getTime() + 120 && i < 100_000; i++) {
-      const key = `${tag}-${i}`
-      const answer = await d.outbox.enqueueIntegrationOutbox({
-        connector: 'woocommerce', operation: 'order.cancel', idempotencyKey: key, payloadJson: { orderId: key },
-        producer: { subjectType: 'SalesOrder', subjectId: key, obligationAt: new Date() },
-      })
-      if ('shadowed' in answer) { shadowed += 1; continue }
-      keys.push(key)
-      queued += 1
-      assert.ok(answer.createdAt.getTime() >= instant.getTime(), `row ${key} decided LIVE was stamped ${answer.createdAt.toISOString()}, before the instant ${instant.toISOString()}`)
-      assert.equal(d.outbox.outboxRowBeforeCutoff(answer, { now: new Date() }), null, 'and the floor does not refuse it')
-    }
-  })
-  await d.db.outboundShadowWrite.deleteMany({ where: { subjectId: { startsWith: tag } } })
-  console.log(`# boundary: shadowed=${shadowed} queued=${queued}`)
-  assert.ok(shadowed > 0 && queued > 0, 'PRECONDITION: the loop crossed the instant (both kinds of decision were made)')
+  let attempts = 0
+  while (attempts < 10 && !(shadowed > 0 && queued > 0)) {
+    attempts += 1
+    shadowed = 0
+    queued = 0
+    const instant = new Date(Date.now() + LEAD_MS)
+    const live = { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'woocommerce', WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example.test', WC_WRITES_LIVE_FROM: instant.toISOString(), MINTSOFT_WRITES_LIVE_FROM: instant.toISOString() }
+    await withEnv(live, async () => {
+      // Enqueue continuously across the instant. Before it every decision is a shadow; from it every decision is live. A live-decided row
+      // must carry a creation time at or after the instant: the decision clock and the stamping clock are both this process's.
+      for (let i = 0; queued < LIVE_ROWS_WANTED && Date.now() < instant.getTime() + 30_000 && i < 100_000; i++) {
+        const key = `${tag}-${attempts}-${i}`
+        const answer = await d.outbox.enqueueIntegrationOutbox({
+          connector: 'woocommerce', operation: 'order.cancel', idempotencyKey: key, payloadJson: { orderId: key },
+          producer: { subjectType: 'SalesOrder', subjectId: key, obligationAt: new Date() },
+        })
+        if ('shadowed' in answer) { shadowed += 1; continue }
+        keys.push(key)
+        queued += 1
+        assert.ok(answer.createdAt.getTime() >= instant.getTime(), `row ${key} decided LIVE was stamped ${answer.createdAt.toISOString()}, before the instant ${instant.toISOString()}`)
+        assert.equal(d.outbox.outboxRowBeforeCutoff(answer, { now: new Date() }), null, 'and the floor does not refuse it')
+      }
+    })
+    await d.db.outboundShadowWrite.deleteMany({ where: { subjectId: { startsWith: tag } } })
+  }
+  console.log(`# boundary: attempts=${attempts} shadowed=${shadowed} queued=${queued}`)
+  assert.ok(shadowed > 0 && queued > 0, `PRECONDITION: the loop crossed the instant (both kinds of decision were made) within ${attempts} attempts`)
 })
 
 // ---- The delivery half (the `xero/accounting.post` outbox job) and the retirement follow the row's destination, in both cut-off orders -------
