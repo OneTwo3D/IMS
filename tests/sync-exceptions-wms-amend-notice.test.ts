@@ -160,6 +160,30 @@ test('INBOX ROW: a live MERGED link with an amendment notice is listed as what i
   assert.ok(JSON.stringify(WMS_PUSH_INBOX_WHERE).includes('amendNoticeAt'))
 })
 
+test('INBOX ROW: a PENDING_VERIFY link parked past its verification budget, and an AMBIGUOUS_CREATE the warehouse could not prove, carry the operator message and what to do', async () => {
+  const { buildBlockedWmsPushRow, WMS_PUSH_INBOX_WHERE, WMS_PUSH_UNVERIFIED_PARKED_WHERE } = await import('../lib/domain/wms/push-recovery-affordance.ts')
+  const { WMS_VERIFY_EXHAUSTED_ATTEMPTS } = await import('../lib/domain/wms/order-push-sweep.ts')
+  assert.equal(WMS_PUSH_UNVERIFIED_PARKED_WHERE.state, 'PENDING_VERIFY')
+  assert.equal(WMS_PUSH_UNVERIFIED_PARKED_WHERE.attempts.gte, WMS_VERIFY_EXHAUSTED_ATTEMPTS)
+  assert.ok(JSON.stringify(WMS_PUSH_INBOX_WHERE).includes('PENDING_VERIFY'))
+  const pv = buildBlockedWmsPushRow({
+    orderId: 'so-2', connector: 'mintsoft', state: 'PENDING_VERIFY', attempts: WMS_VERIFY_EXHAUSTED_ATTEMPTS, externalOrderId: 'M-9', pushedAt: new Date(),
+    lastError: 'The WMS created this order as M-9 but reported the id UNVERIFIED', lastAttemptAt: new Date(), order: { id: 'so-2', orderNumber: 'SO-2', externalOrderNumber: null },
+  })
+  assert.equal(pv.why, 'Warehouse order not proved to be ours')
+  assert.equal(pv.replayable, false, 're-creating would duplicate a real warehouse order')
+  assert.match(String(pv.replayRefusal), /M-9[^]*could not prove it is this order's own[^]*Do not create it again/)
+  assert.match(String(pv.lastError), /UNVERIFIED/)
+  // The ambiguous create the reconcile pass left UNRESOLVED stays AMBIGUOUS_CREATE with the message on the link: already a blocked state, shown as-is.
+  const message = "A WMS create was dispatched for this order and its outcome was never recorded. The WMS holds something under this order's number but it is not provably this order: x. Nothing was linked or re-created — check it in the WMS and resolve it by hand."
+  const unresolved = buildBlockedWmsPushRow({
+    orderId: 'so-3', connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 1, externalOrderId: null, pushedAt: null,
+    lastError: message, lastAttemptAt: new Date(), order: { id: 'so-3', orderNumber: 'SO-3', externalOrderNumber: null },
+  })
+  assert.equal(unresolved.why, 'Create outcome unknown')
+  assert.equal(unresolved.lastError, message)
+})
+
 test('ACKNOWLEDGE: clears the notice, records who did it, and says it clears only the row', async () => {
   reset()
   state.link = { id: 'link-1', externalOrderNumber: 'E+D', amendNoticeAt: new Date(), order: { orderNumber: 'SO-1' } }

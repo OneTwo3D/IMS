@@ -470,6 +470,27 @@ test('REAL INBOX SELECTION: a live link with an amendment notice is listed, and 
   assert.deepEqual(await listed(), [])
 })
 
+test('REAL INBOX SELECTION: parked PENDING_VERIFY and AMBIGUOUS_CREATE links are listed; a PENDING_VERIFY still inside its budget is not', { skip }, async (t) => {
+  const d = await deps()
+  const { WMS_PUSH_INBOX_WHERE } = await import('@/lib/domain/wms/push-recovery-affordance')
+  const { WMS_VERIFY_EXHAUSTED_ATTEMPTS } = await import('@/lib/domain/wms/order-push-sweep')
+  const tag = `pvp${randomUUID().slice(0, 8)}`
+  const parked = await seed(d, `${tag}a`)
+  const retrying = await seed(d, `${tag}b`)
+  const ambiguous = await seed(d, `${tag}c`)
+  t.after(async () => { for (const s of [parked, retrying, ambiguous]) await cleanup(d, s) })
+  await d.db.wmsOrderPushLink.create({ data: { connector: 'mintsoft', state: 'PENDING_VERIFY', externalOrderId: 'pv-1', orderId: parked.orderId, attempts: WMS_VERIFY_EXHAUSTED_ATTEMPTS, lastError: 'could not be verified' } })
+  await d.db.wmsOrderPushLink.create({ data: { connector: 'mintsoft', state: 'PENDING_VERIFY', externalOrderId: 'pv-2', orderId: retrying.orderId, attempts: WMS_VERIFY_EXHAUSTED_ATTEMPTS - 1, lastError: 'not yet verified as ours' } })
+  await d.db.wmsOrderPushLink.create({ data: { connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', orderId: ambiguous.orderId, lastError: 'not provably this order' } })
+  const ids = [parked.orderId, retrying.orderId, ambiguous.orderId]
+  const listed = (await d.db.wmsOrderPushLink.findMany({ where: { AND: [WMS_PUSH_INBOX_WHERE, { orderId: { in: ids } }] } })).map((l) => l.orderId).sort()
+  assert.deepEqual(listed, [parked.orderId, ambiguous.orderId].sort())
+  // Once the verify pass promotes the parked link it leaves the inbox.
+  await d.db.wmsOrderPushLink.updateMany({ where: { orderId: parked.orderId }, data: { state: 'SYNCED' } })
+  const after = (await d.db.wmsOrderPushLink.findMany({ where: { AND: [WMS_PUSH_INBOX_WHERE, { orderId: { in: ids } }] } })).map((l) => l.orderId)
+  assert.deepEqual(after, [ambiguous.orderId])
+})
+
 test('REAL PORT, TWO AMENDMENTS OVERLAP: the older one finishing late cannot store its snapshot or clear the mark; the merged removal still refuses', { skip }, async (t) => {
   const d = await deps()
   for (const bCleansUp of [false, true]) {
