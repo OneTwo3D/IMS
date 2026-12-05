@@ -2684,6 +2684,8 @@ export async function syncAllWcProducts(
   opts: {
     mode?: 'poll' | 'reconcile' | 'manual_reconcile'
     onProgress?: (progress: ProductSyncProgressSnapshot) => Promise<void> | void
+    /** Requests one run may make (default MAX_WC_PAGE_WALK_PAGES); lowered by tests to exercise the ceiling. */
+    pageCeiling?: number
   } = {},
 ): Promise<WcProductBulkSyncResult> {
   const result: WcProductBulkSyncResult = { synced: 0, skipped: 0, errors: [], permanentErrors: [] }
@@ -2691,6 +2693,7 @@ export async function syncAllWcProducts(
   const permanentConflictSkus: string[] = []
   const mode = opts.mode ?? 'poll'
   const onProgress = opts.onProgress
+  const pageCeiling = opts.pageCeiling ?? MAX_WC_PAGE_WALK_PAGES
   const cursorKey = mode === 'poll' ? 'last_wc_product_sync_at' : 'last_wc_product_reconcile_at'
   // The cursor this run may commit is fixed before its first WooCommerce read (see read-cursor.ts).
   const readStartedAtMs = Date.now()
@@ -2861,7 +2864,7 @@ export async function syncAllWcProducts(
   const walked = await walkWcModifiedKeyset<WcFullProduct>({
     baseParams: { status: 'any' },
     startPosition: Number.isFinite(startPositionMs) ? startPositionMs : null,
-    maxPages: MAX_WC_PAGE_WALK_PAGES,
+    maxPages: pageCeiling,
     onRequest: async (request) => {
       page = request
       await reportProgress(`Fetching WooCommerce products... page ${page}${totalPages > 1 ? ` / ${totalPages}` : ''}`)
@@ -2900,9 +2903,12 @@ export async function syncAllWcProducts(
   // pages in the store's own creation-date order, from the stored cursor, no partial advance): the same behaviour as before the keyset walk, so
   // product sync keeps working. The cursor advances only if that walk ends on an empty page.
   let fallbackWalk = false
-  if (!walked.ordered && !walked.error) {
+  if ((!walked.ordered || walked.unplaceablePage) && !walked.error) {
     fallbackWalk = true
-    const message = 'The WooCommerce product walk received rows that were not in ascending modified order, so the store is not honouring `orderby=modified` '
+    const message = walked.unplaceablePage && walked.ordered
+      ? 'A whole page of WooCommerce products carried no readable modified date, so the sync position cannot be placed from it. This run fell back to the plain full walk with no partial advance. '
+        + 'The remedy is in the WooCommerce help page, under the products-with-no-modified-date section.'
+      : 'The WooCommerce product walk received rows that were not in ascending modified order, so the store is not honouring `orderby=modified` '
       + '(a plugin that overrides the product sort order, or a site timezone / import that left the local and GMT modified dates more than an hour apart). '
       + `This run fell back to the plain full walk from the cursor "${cursorKey}" with no partial advance. The remedy is in the WooCommerce help page, under the unordered-store section.`
     await logActivity({
@@ -2913,9 +2919,10 @@ export async function syncAllWcProducts(
     })
     endedOnEmptyPage = false
     let fallbackPage = 1
-    while (fallbackPage <= MAX_WC_PAGE_WALK_PAGES) {
+    while (fallbackPage <= pageCeiling) {
       page = fallbackPage
-      const params: Record<string, string> = { per_page: '100', page: String(fallbackPage), status: 'any' }
+      // orderby=id explicitly: a plugin that only fills in a missing orderby cannot change this read, and new products append at the end.
+      const params: Record<string, string> = { per_page: '100', page: String(fallbackPage), status: 'any', orderby: 'id', order: 'asc' }
       if (modifiedAfter) params.modified_after = modifiedAfter
       const fetched = await fetchProductsPage(params)
       if (fetched.error) { result.errors.push(fetched.error); break }
@@ -2989,7 +2996,7 @@ export async function syncAllWcProducts(
   const ranOutOfCeiling = !endedOnEmptyPage && result.errors.length === 0
   let partialCursor: string | null = null
   if (ranOutOfCeiling) {
-    partialCursor = fallbackWalk ? null : wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value)
+    partialCursor = fallbackWalk ? null : wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value, Date.parse(wcPullCursorCandidate(readStartedAtMs)))
     if (partialCursor) {
       const message = describeWcPageWalkCeilingPartialAdvance('product', cursorKey, partialCursor)
       result.warnings = [...(result.warnings ?? []), message]
@@ -2999,7 +3006,7 @@ export async function syncAllWcProducts(
         tag: 'sync',
         level: 'WARNING',
         description: message,
-        metadata: { mode, cursorKey, modifiedAfter, advancedTo: partialCursor, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
+        metadata: { mode, cursorKey, modifiedAfter, advancedTo: partialCursor, pagesRead: page - 1, ceiling: pageCeiling },
         resolveUser: false,
       })
     } else {
@@ -3010,7 +3017,7 @@ export async function syncAllWcProducts(
         tag: 'sync',
         level: 'ERROR',
         description: result.errors[result.errors.length - 1],
-        metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
+        metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: pageCeiling },
         resolveUser: false,
       })
     }

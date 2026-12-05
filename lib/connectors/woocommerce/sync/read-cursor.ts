@@ -34,8 +34,14 @@ export function wcPullCursorCandidate(readStartedAtMs: number): string {
  * `provenMs` is the point up to which the sweep (keyset-paged, rows observed ascending by `modified`; orders and products) is known to have read everything. The cursor moves only to a
  * time STRICTLY LATER than the stored one: no progress means the caller keeps its ERROR (the window holds more than the ceiling can cover).
  */
-export function wcPartialAdvanceCursor(provenMs: number | null | undefined, storedCursor: string | null | undefined): string | null {
+export function wcPartialAdvanceCursor(
+  provenMs: number | null | undefined,
+  storedCursor: string | null | undefined,
+  /** The latest the cursor may ever be committed (the run's read start less the overlap): a window read near "now" can end in the future, and a cursor ahead of the clock would hide products edited in that gap. */
+  notLaterThanMs?: number,
+): string | null {
   if (provenMs === null || provenMs === undefined || !Number.isFinite(provenMs)) return null
+  if (notLaterThanMs !== undefined && Number.isFinite(notLaterThanMs)) provenMs = Math.min(provenMs, notLaterThanMs)
   const storedMs = storedCursor ? Date.parse(storedCursor) : NaN
   if (Number.isFinite(storedMs) && provenMs <= storedMs) return null
   return new Date(provenMs).toISOString()

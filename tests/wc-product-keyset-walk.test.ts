@@ -29,6 +29,8 @@ type StoreOptions = {
   afterRequest?: (request: number, rows: Row[]) => void
   /** Rows tied on `modified` are served in a different order for every request. */
   shuffleTies?: boolean
+  /** Serve keyset (modified-order) reads in a scrambled order, as a plugin-like sort would: rows still all lie within 65 minutes of each other. */
+  scramble?: boolean
   /** Serve in descending id order whatever `orderby` says. */
   ignoreOrder?: boolean
   /** Under `orderby=modified` these ids are never served (a store that drops a tied row the same way on EVERY request); under `orderby=id` they are. */
@@ -47,6 +49,8 @@ function makeStore(rows: Row[], options: StoreOptions = {}) {
     let ordered: Row[]
     if (options.ignoreOrder) {
       ordered = [...matching].sort((a, b) => b.id - a.id)
+    } else if (options.scramble && params.orderby !== 'id') {
+      ordered = [...matching].sort((a, b) => mix(a.id, 7) - mix(b.id, 7))
     } else if (params.orderby === 'id') {
       ordered = [...matching].sort((a, b) => a.id - b.id)
     } else {
@@ -172,14 +176,14 @@ test('(c) a store that ignores orderby and is stopped by the ceiling: never a po
   assert.ok(handled.size < rows.length)
 })
 
-test('a row with no modified time cannot be placed: the walk errors rather than guessing', async () => {
+test('a page in which NO row has a readable modified time stops the walk without an error, flagged for the plain-walk fallback', async () => {
   const walked = await walkWcModifiedKeyset<{ id: number; modified: number | null }>({
     baseParams: {}, startPosition: null, maxPages: 10,
     fetchPage: async () => ({ rows: [{ id: 1, modified: null }], error: null }),
     getId: (row) => row.id, getModified: (row) => row.modified, handle: async () => {},
   })
-  assert.match(String(walked.error), /no row carries a readable modified time/)
-  assert.equal(walked.position, null)
+  assert.equal(walked.error, null)
+  assert.equal(walked.unplaceablePage, true)
 })
 
 test('a fetch error stops the walk and is returned, with no position claimed beyond what was read', async () => {
@@ -274,4 +278,51 @@ test('rows served in id order inside a window are not mistaken for an unordered 
   const rows: Row[] = Array.from({ length: 260 }, (_, i) => ({ id: 1000 + i, modified: T0 + 50 * HOUR + (i % 3) * 1000 }))
   const { walked } = await run(rows, {})
   assert.equal(walked.ordered, true)
+})
+
+test('a partial-advance cursor is never later than the clamp (read start less the overlap)', async () => {
+  const { wcPartialAdvanceCursor } = await import('@/lib/connectors/woocommerce/sync/read-cursor')
+  const now = Date.parse('2026-11-05T12:00:00Z')
+  assert.equal(wcPartialAdvanceCursor(now + HOUR, '2026-11-01T00:00:00.000Z', now - 120_000), new Date(now - 120_000).toISOString(), 'a future window end is clamped')
+  assert.equal(wcPartialAdvanceCursor(now - HOUR, '2026-11-01T00:00:00.000Z', now - 120_000), new Date(now - HOUR).toISOString(), 'an earlier position is untouched')
+  assert.equal(wcPartialAdvanceCursor(now + HOUR, new Date(now - 60_000).toISOString(), now - 120_000), null, 'a clamp that makes no progress advances nothing')
+})
+
+test('a store serving an order that is NOT GMT order (plugin-like sort) with a full page: nothing is skipped', async () => {
+  // 180 products inside 30 minutes, served in a scrambled order, so the 100 rows of page 1 are an arbitrary subset, not the oldest.
+  const rows: Row[] = Array.from({ length: 180 }, (_, i) => ({ id: i + 1, modified: T0 + 10 * HOUR + i * 10_000 }))
+  const { walked, handled } = await run(rows, { scramble: true }, { startPosition: T0 })
+  assert.equal(walked.error, null)
+  assert.equal(walked.endedOnEmptyPage, true)
+  for (const row of rows) assert.ok(handled.has(row.id), `product ${row.id} was skipped by a window that trusted the served order`)
+})
+
+test('empty time before a window is skipped only when a count probe PROVES it empty', async () => {
+  const rows: Row[] = Array.from({ length: 150 }, (_, i) => ({ id: i + 1, modified: T0 + 500 * HOUR }))
+  const { walked, store } = await run(rows, {}, { startPosition: T0 })
+  assert.equal(walked.endedOnEmptyPage, true)
+  const probes = store.log.filter((params) => params.per_page === '1')
+  assert.ok(probes.length >= 1 && probes.every((params) => params.modified_before !== undefined), 'bounded probes were used')
+  assert.ok(store.requests() < 20, `crawling empty time would cost hundreds of requests, this took ${store.requests()}`)
+})
+
+test('REQUEST COUNT: 5000 products, a 3000-product same-second burst and a dense tail, stay near development and far from the ceiling', async () => {
+  // Development's offset walk reads 5000 rows in 51 requests (50 pages + the empty one).
+  const burstAt = T0 + 300 * HOUR
+  const rows: Row[] = [
+    ...Array.from({ length: 500 }, (_, i) => ({ id: i + 1, modified: T0 + 100 * HOUR + i * 600_000 })),
+    ...Array.from({ length: 3000 }, (_, i) => ({ id: 1000 + i, modified: burstAt })),
+    ...Array.from({ length: 1500 }, (_, i) => ({ id: 5000 + i, modified: burstAt + 1000 + i * 3600 })),
+  ]
+  const { walked, handled, store } = await run(rows, {}, { startPosition: T0 })
+  const used = store.requests()
+  const kinds: Record<string, number> = {}
+  for (const p of store.log) { const k = p.per_page === '1' ? 'probe' : p.modified_before ? 'window-id' : p.page === '1' ? 'keyset' : 'keyset-p2'; kinds[k] = (kinds[k] ?? 0) + 1 }
+  console.log(JSON.stringify(kinds))
+  console.log(`request count for 5000 products with a 3000-product burst: ${used} (development: 51)`)
+  assert.equal(walked.error, null)
+  assert.equal(walked.endedOnEmptyPage, true, 'it finished inside the ceiling in one run')
+  assert.equal(handled.size, 5000)
+  assert.ok(used <= 51 * 2, `${used} requests (development: 51)`)
+  assert.ok(used < 1000 / 4, 'nowhere near the page ceiling')
 })

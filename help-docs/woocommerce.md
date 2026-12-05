@@ -515,22 +515,34 @@ the window so the cursor can advance, or raise the ceiling for that store. Re-re
 and order imports are idempotent (they update the item IMS already holds).
 
 **Products that share a modified second, and bursts.** The product sweep reads a crowded window in the unique id order
-(so no product sharing a modified second with others can be dropped), and halves a window that the store counts more than
-about a thousand products in, so a bulk edit or import of any size is paged through over one or several runs, each run
-moving the cursor forward with a WARNING. The order sweep still reads a crowded window twice in modified order.
+(so no product sharing a modified second with others can be dropped), sizes the window from the store's own count for it
+(one cheap count request, not a full page), and widens it again once it is sparse. A bulk edit or import is therefore
+paged through over one or several runs, each run moving the cursor forward with a WARNING. The limit is about 50,000
+products stamped in one single second, which cannot be read inside the page ceiling: raise the ceiling for that store.
+A window read once is checked with one count request; if the count changed (a product was edited or trashed during the
+read) the window is read a second time. Two aligned edits on a very busy store could still hide one product in a window
+until it is next edited; the next full reconcile after such an edit reads it.
+
+**WARNING `wc_product_sync_window_count_mismatch`.** A crowded window held fewer distinct products than the store counted
+for it. It is informational (products edited or trashed while the window was being read explain it); nothing was held
+back. If it appears on every run, run a manual product reconcile.
 
 **A product with no readable modified date is still imported.** WooCommerce can hold products whose modified date was
 never set (drafts created by script or migration). The sync imports them, does not hold the cursor for them, and writes
 one WARNING (`wc_product_sync_unplaceable_modified`) naming their ids. They are read again by every full walk. To
-stop the warning, open each named product in WooCommerce and save it, which stamps a modified date.
+stop the warning, open each named product in WooCommerce and save it, which stamps a modified date. If a whole page of
+products has no readable date, the run raises the ERROR `wc_product_sync_unordered_read` and falls back to the plain full
+read for that run (see below); the same re-save clears it.
 
 **A store that ignores the requested order is reported, and the run still completes.** If the product sync receives
 products that are not in ascending modified order (a plugin that forces its own product sort, or a site whose local and
 GMT modified dates disagree by more than an hour), it raises an ERROR (`wc_product_sync_unordered_read`) and falls back
-for that run to the plain full read from the cursor, with no partial advance, so product sync keeps working. To clear
-the ERROR: disable the plugin that overrides the product sort order, or re-save the affected products so their modified
-dates agree. If the plain full read itself runs out of ceiling, the stall ERROR above applies (narrow the window or raise
-the ceiling).
+for that run to the plain full read from the cursor (offset pages in id order, no partial advance), so product sync keeps
+working. This read is the one product sync used before the keyset walk, so it has the same limit: a product trashed while
+it runs can be missed until it is next edited, and a plugin that rewrites every product query changes this read too. To
+clear the ERROR: disable the plugin that overrides the product sort order, or re-save the affected products so their
+modified dates agree. If the plain full read itself runs out of ceiling, the stall ERROR above applies (narrow the window
+or raise the ceiling).
 
 **A historical import that did not read its whole window says so.** That job has no cursor to hold, so
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you

@@ -56,6 +56,8 @@ export type KeysetWalkResult = {
   ordered: boolean
   /** Ids of rows whose modified time was absent or unreadable: handled, but kept out of the ordering evidence and the position arithmetic. */
   unplaceable: Array<number | string>
+  /** True when a whole keyset page carried no readable modified time: the walk stopped without an error and the caller should fall back to the plain full walk. */
+  unplaceablePage: boolean
   /** Windows whose distinct rows seen stayed fewer than the store's count after the extra pass (rows edited out of a window explain it): informational only. */
   windowShortfalls: number
   /** Set when the walk stopped on a fetch error or an unreadable page; the caller records it (and holds the cursor). */
@@ -81,7 +83,7 @@ export type KeysetWalkOptions<T> = {
   onPage?: (rows: T[]) => Promise<void> | void
 }
 
-/** Passes through one window: two are the floor (a row edited out of the window mid-pass shifts offsets); a third only while the store's count (`x-wp-total`) says rows were missed. A sanity check, never an error. */
+/** Passes through one window: one verified pass, else two (a row edited out of the window mid-pass shifts offsets); a third only while the store's count (`x-wp-total`) says rows were missed. A sanity check, never an error. */
 export const WC_KEYSET_MAX_WINDOW_PASSES = 3
 /** A window the store counts more rows in than this is halved (down to WC_KEYSET_MIN_WINDOW_MS) before it is read. */
 export const WC_KEYSET_WINDOW_MAX_ROWS = 1000
@@ -102,6 +104,27 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
   let observedAscending = true
   const unplaceable = new Set<number | string>()
   let windowShortfalls = 0
+  let unplaceablePage = false
+  /** After a window that came back sparse, widen the next one toward the full overlap in proportion to how sparse it was (a burst is dense for a while, not for ever). */
+  const widenAfter = (total: number | null) => {
+    if (total !== null && total >= WC_KEYSET_WINDOW_MAX_ROWS / 4) return
+    const factor = total === null ? 2 : Math.max(2, Math.min(64, Math.floor((WC_KEYSET_WINDOW_MAX_ROWS / 2) / Math.max(total, 1))))
+    windowMs = Math.min(WC_KEYSET_OVERLAP_MS, windowMs * factor)
+  }
+  /** One bounded count request (per_page=1) over (start, end) in id order: what the store says the window holds, without fetching full pages. Null total = the store did not say. */
+  const probe = async (start: number, end: number): Promise<{ total: number | null } | null> => {
+    if (pages >= opts.maxPages) return null
+    await opts.onRequest?.(pages + 1)
+    const fetchedProbe = await opts.fetchPage({
+      ...opts.baseParams, per_page: '1', page: '1', orderby: 'id', order: 'asc', dates_are_gmt: 'true',
+      modified_after: wcGmtParam(start), modified_before: wcGmtParam(end),
+    })
+    pages++
+    if (fetchedProbe.error) { error = fetchedProbe.error; return null }
+    const total = typeof fetchedProbe.total === 'number' ? fetchedProbe.total : null
+    // An empty answer with no count proves nothing (the header may be absent).
+    return { total: total !== null && total > 0 ? total : (fetchedProbe.rows ?? []).length === 0 && total === 0 ? 0 : null }
+  }
   // The width new windows start at: halved when a window proves too dense and kept for the rest of the run (a dense burst is dense for a while).
   let windowMs = WC_KEYSET_OVERLAP_MS
 
@@ -133,7 +156,23 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
     if (rows.length === 0) {
       if (win) {
         if (win.proof) { endedOnEmptyPage = true; break }
-        if (win.pass < 2) { win = { ...win, pass: win.pass + 1, page: 1 }; continue }
+        if (win.pass < 2) {
+          // CHEAP VERIFICATION INSTEAD OF A BLIND SECOND PASS: a row edited out of the window mid-pass shifts later offsets and drops one row. If the
+          // store's count for the window is unchanged since it was probed and the pass saw exactly that many distinct rows, nothing left the window
+          // and the pass was whole; one count request replaces a second full read. Any disagreement (or no count) takes the second pass.
+          if (win.total !== null && win.seen.size === win.total) {
+            const verify = await probe(win.start, win.end)
+            if (verify === null) { if (error) break; win = { ...win, pass: 2, page: 1 }; continue }
+            if (verify.total === win.total) {
+              position = win.end - 1000
+              widenAfter(win.total)
+              win = null
+              continue
+            }
+          }
+          win = { ...win, pass: win.pass + 1, page: 1 }
+          continue
+        }
         // SANITY CHECK ONLY (the id order inside the window is what makes it exhaustive): the store's count says rows were missed, so read once more.
         if (win.total !== null && win.seen.size < win.total) {
           if (win.pass < WC_KEYSET_MAX_WINDOW_PASSES) { win = { ...win, pass: win.pass + 1, page: 1 }; continue }
@@ -141,6 +180,8 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
         }
         // The passes read the whole window: resume just inside its upper edge (a row stamped exactly at `end` was excluded by the bound).
         position = win.end - 1000
+        // A window that came back sparse: widen the next one back toward the full overlap (a burst is dense for a while, not for ever).
+        widenAfter(win.total)
         win = null
         continue
       }
@@ -150,12 +191,6 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
 
     if (win && !win.proof) {
       if (typeof fetched.total === 'number' && fetched.total > 0) win.total = fetched.total
-      // A window the store counts too many rows in is halved before it is read (nothing is handled from this oversized read).
-      if (win.pass === 1 && win.page === 1 && win.total !== null && win.total > WC_KEYSET_WINDOW_MAX_ROWS && win.end - win.start > WC_KEYSET_MIN_WINDOW_MS) {
-        windowMs = Math.max(WC_KEYSET_MIN_WINDOW_MS, Math.floor((win.end - win.start) / 2))
-        win = { ...win, end: win.start + windowMs, seen: new Set(), total: null }
-        continue
-      }
       for (const row of rows) win.seen.add(opts.getId(row))
     }
     const inWindowRead = win !== null && !win.proof
@@ -188,7 +223,8 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
       continue
     }
     if (lastModified === null) {
-      error = 'The WooCommerce read returned a page in which no row carries a readable modified time, so the walk cannot advance safely'
+      // No row of a whole page can place the position: the caller falls back to the plain full walk (handled, not an error).
+      unplaceablePage = true
       break
     }
     const candidate: number = lastModified - WC_KEYSET_OVERLAP_MS
@@ -198,11 +234,40 @@ export async function walkWcModifiedKeyset<T>(opts: KeysetWalkOptions<T>): Promi
       // The tail: a short page that cannot move the position. It is NOT taken as the end by itself: page 2 of the same query must come back empty.
       win = { start: position, end: position + windowMs, pass: 1, page: 2, proof: true, seen: new Set(), total: null }
     } else {
-      // No progress by timestamp on a FULL page: read the window by id offsets. Nothing lies between the position and the oldest row this page
-      // returned (the page is the oldest rows after the position), so the window starts just before that row rather than walking empty time.
-      const windowStart: number = Math.max(position, (firstModified ?? position) - 1000)
-      win = { start: windowStart, end: windowStart + windowMs, pass: 1, page: 1, seen: new Set(), total: null }
+      // No progress by timestamp on a FULL page: read the window by id offsets, which is exhaustive by FILTER whatever order the store served.
+      // Empty time is skipped only when PROVEN empty (one bounded per_page=1 request over (position, oldest row served) that the store answers
+      // with a count of 0): the served order is not trusted to be GMT order, so "the oldest row on this page" proves nothing by itself.
+      let windowStart: number = position
+      if (firstModified !== null && firstModified - 1000 > position) {
+        const gap = await probe(position, firstModified)
+        if (gap === null) break
+        if (gap.total === 0) windowStart = firstModified - 1000
+      }
+      // The window is sized by a count probe (not by fetching and discarding full pages): halve while the store counts too many rows in it.
+      let windowEnd = windowStart + windowMs
+      let windowTotal: number | null = null
+      let probeFailed = false
+      for (;;) {
+        const counted = await probe(windowStart, windowEnd)
+        if (counted === null) { probeFailed = true; break }
+        windowTotal = counted.total
+        if (counted.total !== null && counted.total > WC_KEYSET_WINDOW_MAX_ROWS && windowEnd - windowStart > WC_KEYSET_MIN_WINDOW_MS) {
+          // Sized from the density the count shows (aiming at half the row cap), not by blind halving: a few probes reach the right width.
+          windowMs = Math.max(WC_KEYSET_MIN_WINDOW_MS, Math.min(Math.floor((windowEnd - windowStart) / 2), Math.floor((windowEnd - windowStart) * (WC_KEYSET_WINDOW_MAX_ROWS / 2) / counted.total)))
+          windowEnd = windowStart + windowMs
+          continue
+        }
+        break
+      }
+      if (probeFailed) break
+      if (windowTotal === 0) {
+        // Proven empty: nothing to read, resume just inside its upper edge.
+        position = windowEnd - 1000
+        widenAfter(0)
+      } else {
+        win = { start: windowStart, end: windowEnd, pass: 1, page: 1, seen: new Set(), total: windowTotal }
+      }
     }
   }
-  return { endedOnEmptyPage, pages, position: observedAscending ? position : null, ordered: observedAscending, unplaceable: [...unplaceable], windowShortfalls, error }
+  return { endedOnEmptyPage, pages, position: observedAscending ? position : null, ordered: observedAscending, unplaceable: [...unplaceable], unplaceablePage, windowShortfalls, error }
 }
