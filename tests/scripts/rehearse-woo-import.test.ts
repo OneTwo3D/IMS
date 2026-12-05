@@ -110,8 +110,10 @@ test('GREEN: every step passes; counts are exact; the stamp appears only on the 
   assert.match(seen.storeUrl ?? '', /^http:\/\/127\.0\.0\.1:\d+$/, 'the store the connector was pointed at is on loopback')
 
   assert.deepEqual(redSteps(report), [])
-  assert.equal(report.verdict, 'GREEN')
-  assert.equal(outcome.exitCode, WOO_IMPORT_EXIT.OK)
+  // When this arm goes RED with every step passed, the verdict came from outside the steps (teardown, interruption or the report write): say which.
+  const why = JSON.stringify({ exitCode: outcome.exitCode, interrupted: report.interrupted, teardown: report.teardown, reportWriteError: outcome.reportWriteError, notes: report.notes })
+  assert.equal(report.verdict, 'GREEN', `verdict RED with every required step passed: ${why}`)
+  assert.equal(outcome.exitCode, WOO_IMPORT_EXIT.OK, why)
   assert.deepEqual(report.steps.map((s) => s.id), WOO_STEP_CATALOGUE.map((s) => s.id), 'every catalogued step is in the report, in order')
 
   // R9 count and value, with the numbers the fixtures dictate.

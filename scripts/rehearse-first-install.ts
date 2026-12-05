@@ -547,7 +547,8 @@ export function teardownRun(state: RunState): TeardownResult {
       } catch (error) {
         errors.push(`pg_ctl stop failed: ${error instanceof Error ? error.message : String(error)}`)
       }
-      if (postmasterIsStillOurs(identity)) errors.push(`postmaster ${identity.pid} is still running after pg_ctl stop; it is left alone and reported as an orphan`)
+      // pg_ctl -w returns when the postmaster's pid file is gone; give the process itself (and a slow, loaded host) a bounded moment to finish exiting before calling it an orphan.
+      if (!settleProcesses(() => postmasterIsStillOurs(identity)) && postmasterIsStillOurs(identity)) errors.push(`postmaster ${identity.pid} is still running after pg_ctl stop; it is left alone and reported as an orphan`)
     } else {
       errors.push('the data directory was taken over between the identity check and the stop; nothing was stopped')
     }
@@ -569,7 +570,8 @@ export function teardownRun(state: RunState): TeardownResult {
     errors.push(`not removing ${state.root}: process(es) ${stillRunningHere.join(', ')} still run from it`)
   } else if (base.startsWith(RUN_DIR_PREFIX) && path.isAbsolute(state.root)) {
     try {
-      rmSync(state.root, { recursive: true, force: true })
+      // maxRetries: a just-exited child's last file can land while the tree is being removed (ENOTEMPTY/EBUSY); a persistent failure is still reported below.
+      rmSync(state.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     } catch (error) {
       errors.push(`removing ${state.root} failed: ${error instanceof Error ? error.message : String(error)}`)
     }
