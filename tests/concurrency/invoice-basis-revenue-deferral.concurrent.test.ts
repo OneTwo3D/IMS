@@ -1751,6 +1751,22 @@ test('a shrink after a dispatch AND a refund nets both reliefs (40 - 20 - 5 = 15
   }
 })
 
+test('a shrink counts a RETRY-OWING refund\'s recorded relief (40 - 20 - 15 = 5), never more than without it', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'invoice-stands')
+    await rig.db.salesOrderRefund.create({
+      data: { orderId: fx.orderId, totalForeign: 15, totalBase: 15, allocatedReliefAmount: 15, accountingRetryRequired: true, reversalStagingState: 'NOT_STAGED' },
+    })
+    assert.equal(await trimOrphaning(rig, fx.orderId, fx.layerId), 'reversed')
+    assert.deepEqual(await trimReversalCredits(rig, fx.orderId), [5], 'the recorded 15 is netted although the refund still owes its accounting')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The Allocated reversal's exception-inbox rows on an INVOICE-basis order: the nightly unwind is the ONLY path, so no row it owns can
 // be marked handled or claimed for a hand-post, and every row clears itself once the debit is reversed or is found not open.

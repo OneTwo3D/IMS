@@ -1021,17 +1021,19 @@ async function recordStandingAllocationDebitOnCancel(
 /**
  * THE RECORDED GROUP B / REFUND RELIEF AGAINST AN ORDER'S GROUP A2 DEBIT, and the first relief that cannot be read, if any.
  * Every journaled (or dispatched) shipment's `allocatedReliefAmount` and every refund's (soft-deleted refunds included:
- * their journals stay in the ledger). `unreadable` names a journaled shipment with no recorded relief (a row from before
- * the column), a dispatched shipment the daily batch has not journaled yet (`wait`), or a refund that still owes its
- * accounting or whose staging is not proved NOT_STAGED. The totals count only what IS recorded.
+ * refund-service excludes them, but refund-delete-service refuses to delete any refund with `allocatedReliefAmount > 0`, so a
+ * deleted refund records no positive relief and contributes 0 on both sides). `unreadable` names a journaled shipment with no
+ * recorded relief (a row from before the column), a dispatched shipment the daily batch has not journaled yet (`wait`), or a
+ * refund that still owes its accounting or whose staging is not proved NOT_STAGED. The totals count every figure that IS
+ * recorded, INCLUDING a retry-owing refund's: counting only lowers the cap (the least money moves), and it matches
+ * refund-service's own treatment of an assumed relief. `unreadable` only makes the WHOLE-open-debit path refuse.
  */
-async function recordedAllocatedRelief(
+export async function recordedAllocatedRelief(
   tx: Prisma.TransactionClient,
   orderId: string,
 ): Promise<{ groupB: Prisma.Decimal; refunds: Prisma.Decimal; unreadable: { reason: string; /** Journaling will change the answer: wait for the daily batch rather than post by hand. */ wait?: true } | null }> {
   const [shipments, refunds] = await Promise.all([
     tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
-    // soft-delete exception (ledger cascade): a deleted refund's relief journal is still in the ledger.
     tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } }),
   ])
   let groupB = toDecimal(0)
@@ -1045,10 +1047,11 @@ async function recordedAllocatedRelief(
     groupB = addMoney(groupB, shipment.allocatedReliefAmount)
   }
   for (const refund of refunds) {
+    // A recorded figure is COUNTED even when the refund still owes its accounting: its retry will credit it, so leaving it out
+    // would let a trim credit pounds the refund is about to relieve.
+    if (refund.allocatedReliefAmount != null) refundTotal = addMoney(refundTotal, refund.allocatedReliefAmount)
     if (refund.accountingRetryRequired) { unreadable ??= { reason: `refund ${refund.id} still owes its accounting` }; continue }
-    if (refund.allocatedReliefAmount != null) {
-      refundTotal = addMoney(refundTotal, refund.allocatedReliefAmount)
-    } else if (refund.reversalStagingState !== 'NOT_STAGED') {
+    if (refund.allocatedReliefAmount == null && refund.reversalStagingState !== 'NOT_STAGED') {
       unreadable ??= { reason: `refund ${refund.id} records no Allocated Inventory relief` }
     }
   }
