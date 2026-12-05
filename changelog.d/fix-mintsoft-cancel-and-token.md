@@ -1,0 +1,3 @@
+### Mintsoft: a failed withdrawn-order cancel no longer parks SYNCED, and a 401 no longer deletes the stored key first
+- An order the customer withdrew while its warehouse ownership was being proved used to be parked `SYNCED` with a note when the warehouse cancel failed, and was never retried. It now stays `PENDING_VERIFY`, the cancel is retried on each sweep, and after the verification bound it becomes `DEAD_LETTER` (Sync > Exceptions). The outbound hold still shadows the cancel.
+- A 401 in username & password mode no longer deletes the stored API key before refreshing it. A refresh the outbound hold refuses (or that fails) leaves the stored key intact, so reads continue; docs/mintsoft.md updated.

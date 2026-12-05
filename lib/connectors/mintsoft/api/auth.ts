@@ -399,9 +399,14 @@ export async function getMintsoftAccessToken(options?: { forceRefresh?: boolean 
     return storedToken as string
   }
 
+  // A forced refresh must not join a login that was already airborne with the key being replaced (what the delete-first invalidation
+  // used to guarantee by clearing the slot). The stored key itself is left in place until a login succeeds and overwrites it.
+  if (forceRefresh) mintsoftAuthRefreshInFlight = null
+
   const hasRenewableCredentials = Boolean(config.username && config.password)
   if (!hasRenewableCredentials) {
-    if (storedToken) return storedToken
+    // A forced refresh with nothing to renew with must not hand back the very key that was just refused.
+    if (storedToken && !forceRefresh) return storedToken
     throw new Error('Mintsoft username and password are not configured')
   }
 

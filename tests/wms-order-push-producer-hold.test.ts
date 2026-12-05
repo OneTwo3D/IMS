@@ -144,7 +144,7 @@ function makePort(seed: Seed) {
   return { port, reads, writes, events, tasks }
 }
 
-function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'foreign' | 'unknown' } = {}) {
+function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'foreign' | 'unknown'; cancelThrows?: boolean } = {}) {
   const calls: string[] = []
   const clearances: unknown[] = []
   const connector = {
@@ -152,6 +152,7 @@ function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'for
     updateOrder: async (id: string, _input: WmsOrderPushInput, clearance: unknown): Promise<WmsOrderUpdateResult> => { calls.push(`updateOrder:${id}`); clearances.push(clearance); return { updated: true, status: 'NEW' } },
     cancelOrder: async (id: string, clearance: unknown): Promise<WmsOrderCancelResult> => {
       calls.push(`cancelOrder:${id}`); clearances.push(clearance)
+      if (options.cancelThrows) throw new Error('Mintsoft down')
       return options.cancelStatus === 'NOT_CANCELLABLE' ? { cancelled: false, status: 'NOT_CANCELLABLE' } : { cancelled: true, status: 'CANCELLED' }
     },
     verifyPushedOrder: async (id: string) => { calls.push(`verifyPushedOrder:${id}`); return options.verdict ?? 'ours' },
@@ -328,6 +329,22 @@ test('ON: a PENDING_VERIFY link is still PROVED (a read) but is never converted:
     assert.deepEqual(run.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'], 'CONTROL: the legacy path cancels the withdrawn order')
     assert.equal(run.result.held, 1)
   })
+})
+
+test('a verified-then-withdrawn cancel that FAILS (refused or thrown) never parks the link SYNCED: it stays PENDING_VERIFY, counted, and is retried; past the bound it is dead-lettered', async () => {
+  for (const connectorOptions of [{ cancelStatus: 'NOT_CANCELLABLE' }, { cancelThrows: true }] as const) {
+    await withEnv(OFF, async () => {
+      const first = await sweep({ verifiable: [verifyLink()], withdrawn: true }, { verdict: 'ours', ...connectorOptions })
+      assert.deepEqual(first.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'])
+      assert.deepEqual(first.writes, ['updateLink:link-v:-'], 'no state change: the link stays PENDING_VERIFY')
+      assert.equal(first.result.failed, 1)
+      assert.equal(first.result.held, 0)
+      assert.equal(first.result.verifyUnresolved, 1)
+      const last = await sweep({ verifiable: [verifyLink({ verifyAttempts: 9 })], withdrawn: true }, { verdict: 'ours', ...connectorOptions })
+      assert.deepEqual(last.writes, ['updateLink:link-v:DEAD_LETTER'], 'an exhausted retry is escalated to an operator, never SYNCED')
+      assert.equal(last.result.deadLettered, 1)
+    })
+  }
 })
 
 test('ON: a verified link that is not withdrawn is promoted to SYNCED as before (a local write), and its courier task is raised (a local write, nothing sent: not a shadow)', async () => {
