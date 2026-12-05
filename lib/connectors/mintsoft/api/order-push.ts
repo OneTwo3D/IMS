@@ -1200,14 +1200,32 @@ export async function cancelMintsoftOrder(
   }
 
   const result = await mintsoftRequest<unknown>(`/api/Order/${encodeURIComponent(externalOrderId)}/Cancel`)
-  if (result.error) throw new Error(result.error)
+  // CLASSIFICATION OF AN ANSWERED REFUSAL. Mintsoft ANSWERED, directly (zero redirect hops, so no earlier hop can have taken the request),
+  // and said no: that is a definite refusal, which the caller settles (a notice, the link kept live) instead of retrying it as an unknown
+  // outcome. A 4xx other than 401 (credentials: refreshed or surfaced by the client), 408 (timeout) and 429 (rate limit) is one; so is a
+  // 200 with Success:false and a message. A 404 is the order being gone (deleted, or merged away) and has its own status. Everything else
+  // (5xx, a timeout, a transport error, a held write, an answer after a followed redirect, Success:false with no message) stays an
+  // unknown outcome and throws.
+  if (result.error) {
+    if (result.held !== true && result.redirectsFollowed === 0) {
+      if (result.status === 404) return { cancelled: false, status: 'NOT_FOUND' }
+      if (result.status >= 400 && result.status < 500 && result.status !== 401 && result.status !== 408 && result.status !== 429) {
+        return { cancelled: false, status: /already cancelled/i.test(result.error) ? 'ALREADY_CANCELLED' : 'NOT_CANCELLABLE' }
+      }
+    }
+    throw new Error(result.error)
+  }
   const data = extractMintsoftObjectPayload(result.data) as RawOrder | null
   if (data?.Success === true) {
     // A race: it was cancelled between the status read and this call. Not a cancellation IMS made.
     if (/already cancelled/i.test(toStr(data.Message) ?? '')) return { cancelled: false, status: 'ALREADY_CANCELLED' }
     return { cancelled: true, status: 'CANCELLED' }
   }
-  throw new Error(toStr(data?.Message) ?? 'Mintsoft order cancel failed')
+  const refusal = toStr(data?.Message)
+  if (data?.Success === false && refusal && result.redirectsFollowed === 0) {
+    return { cancelled: false, status: /already cancelled/i.test(refusal) ? 'ALREADY_CANCELLED' : 'NOT_CANCELLABLE' }
+  }
+  throw new Error(refusal ?? 'Mintsoft order cancel failed')
 }
 
 /**

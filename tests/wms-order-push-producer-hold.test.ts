@@ -454,6 +454,25 @@ test('M1 definitive: a REFUSED cancel (NOT_CANCELLABLE) is settled at once: SYNC
   })
 })
 
+test('a NOT_FOUND on the verified-then-withdrawn cancel is NOT recorded as a cancellation or a hold: the link is promoted SYNCED and an operator-visible not-found notice is raised', async () => {
+  await withEnv(OFF, async () => {
+    for (const approved of [true, false]) {
+      const run = await withdrawnSweep([verifyLink({ verifyAttempts: 2 })], { verdict: 'ours', cancelStatus: 'NOT_FOUND' }, { approved })
+      const states = run.linkWrites.map((w) => w.data.state).filter(Boolean)
+      assert.deepEqual(states, ['SYNCED'], `approved=${approved}: promoted, never CANCELLED/HELD`)
+      assert.equal(run.linkWrites.some((w) => 'cancelledAt' in w.data && w.data.cancelledAt), false, 'no cancelledAt evidence is stamped')
+      const notice = run.linkWrites.find((w) => 'cancelNoticeAt' in w.data || 'holdNoticeAt' in w.data)
+      assert.ok(notice, 'an operator-visible notice is written')
+      assert.match(String(notice!.data.lastError), /was not found/)
+      assert.match(String(notice!.data.lastError), /NOT recorded it as/)
+      assert.equal(run.result.cancelled, 0)
+      assert.equal(run.result.held, 0)
+      assert.equal(run.result.deadLettered, 0)
+      assert.deepEqual(run.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'], 'no retry loop')
+    }
+  })
+})
+
 test('M2: write-side cancel failures feed the systemic-failure breaker, so a write-only outage does NOT dead-letter the withdrawn links', async () => {
   const rows = new Map<string, unknown>()
   const raised: unknown[] = []

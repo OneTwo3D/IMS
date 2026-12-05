@@ -3290,7 +3290,9 @@ export async function runWmsOrderPushSweepCore(
             })
             if (!pullBack.proceed) shadowedCount += 1
             const cancel = pullBack.proceed ? await connector.cancelOrder?.(push.externalOrderId, { orderNumber: push.externalOrderNumber ?? input.orderNumber }, pullBack.clearance) : undefined
-            const pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'NOT_FOUND' || cancel.status === 'ALREADY_CANCELLED'))
+            const // NOT_FOUND is NOT a cancellation here: ownership was proved moments ago, so a miss now is most likely the order merged away (the
+            // absorbed order 404s) and the survivor still holds its goods. It is routed through handleNotFound below, like the cancel pass.
+            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'ALREADY_CANCELLED'))
             if (pulled) {
               // CANCELLED for an approved withdrawal — there is nothing to
               // release later. HELD only for a submitted one, which an
@@ -3638,7 +3640,9 @@ export async function runWmsOrderPushSweepCore(
             }
             const cancel = await connector.cancelOrder?.(link.externalOrderId, { orderNumber: link.externalOrderNumber ?? link.orderNumber ?? null }, verifiedPullBack.clearance)
             cancelAnswer = cancel ?? null
-            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'NOT_FOUND' || cancel.status === 'ALREADY_CANCELLED'))
+            // NOT_FOUND is NOT a cancellation here: ownership was proved moments ago, so a miss now is most likely the order merged away (the
+            // absorbed order 404s) and the survivor still holds its goods. It is routed through handleNotFound below, like the cancel pass.
+            pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'ALREADY_CANCELLED'))
             cancelConfirmed = cancel?.cancelled === true
           } catch (e) {
             cancelThrew = true
@@ -3670,6 +3674,13 @@ export async function runWmsOrderPushSweepCore(
                 await raiseIdentityNotice(link, intent, refusedStatus, cancelAnswer?.mergedSurvivorNumber, refusalTs)
               } else if (refusedStatus === 'MERGED_SURVIVOR') {
                 await handleMergedSurvivorFound(link, intent, cancelAnswer?.mergedSurvivorNumber, refusalTs)
+              } else if (refusedStatus === 'NOT_FOUND') {
+                // Never recorded as cancelled/held: a merge is looked for (and re-pointed), otherwise an operator is told. The link was
+                // promoted just above, so the compare-and-set reads it as SYNCED.
+                await handleNotFound({ ...link, state: 'SYNCED' }, intent,
+                  `${approved ? 'Cancelled' : 'Held'} in IMS (the customer withdrew it), but WMS order ${verifyExternalId} was not found (it may have been merged into another order or removed)${evidence}. `
+                  + `IMS has NOT recorded it as ${approved ? 'cancelled' : 'held'} in the WMS — find the order in the WMS and make sure it does not ship.`,
+                  `IMS ${approved ? 'cancel' : 'hold'} of a withdrawn order could not be confirmed: the WMS order was not found — left for an operator`, refusalTs)
               } else {
                 await raiseWmsRefusalNotice(link, intent,
                   `${approved ? 'Cancelled' : 'Held'} in IMS (the customer withdrew it), but the WMS refused to ${approved ? 'cancel' : 'hold'} order ${verifyExternalId} (${refusedStatus}): it is probably already picked or despatched${evidence}. `
