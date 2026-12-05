@@ -950,8 +950,7 @@ export type AdoptedLinesMap = {
 export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: ReadonlyArray<WmsOrderItemRef>): AdoptedLinesMap {
   const keyOf = (sku: string | null | undefined): string => normaliseSkuForHold(sku ?? '').toLowerCase()
   const refunded = refundedQtyByLine(order)
-  let shipped = new Map<string, number>()
-  try { shipped = preShippedByLine(order.preShipped) } catch { /* an unreadable count only weakens the share-out */ }
+  const shipped = preShippedByLine(order.preShipped)
   type Candidate = { id: string; own: string; sent: string; keys: Set<string>; kit: boolean; expected: number }
   const candidates: Candidate[] = []
   for (const line of order.lines) {
