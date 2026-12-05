@@ -41,6 +41,17 @@ export type XeroOutboxScheduleClient = IntegrationOutboxClient & {
   accountingSyncLog: { findUnique(args: { where: { id: string }; select: { createdAt: true; type: true } }): Promise<{ createdAt: Date; type: string } | null> }
 }
 
+/** Whether the sync row predates the cut-off (retired writers exempt). A row that cannot be read is not judged here: nothing is created for a row that does not exist either way, and the claim path refuses it. */
+async function refusedByWriterSideCutoff(
+  client: XeroOutboxScheduleClient,
+  syncLogId: string,
+  context?: { env?: Record<string, string | undefined>; now?: Date },
+): Promise<boolean> {
+  if (!accountingCutoffInForce(context)) return false
+  const born = await client.accountingSyncLog.findUnique({ where: { id: syncLogId }, select: { createdAt: true, type: true } })
+  return born !== null && xeroBeforeCutoffRefusal({ createdAt: born.createdAt, type: born.type }, context) !== null
+}
+
 /**
  * Queues (or re-arms) the delivery job of one Xero sync row. THE WRITER-SIDE CUT-OFF applies here exactly as it does at the claim: a row queued
  * before the live-from instant (a retired writer's row excepted, see xeroBeforeCutoffRefusal) is never given a job and a settled job of it is never
@@ -58,12 +69,8 @@ export async function scheduleXeroAccountingOutbox(
     cutoffContext?: { env?: Record<string, string | undefined>; now?: Date }
   },
 ): Promise<IntegrationOutboxRow | null> {
-  if (accountingCutoffInForce(options.cutoffContext)) {
-    const born = await client.accountingSyncLog.findUnique({ where: { id: options.accountingSyncLogId }, select: { createdAt: true, type: true } })
-    // A row that cannot be read is not judged here: nothing is created for a row that does not exist either way, and the claim path refuses it.
-    if (born && xeroBeforeCutoffRefusal({ createdAt: born.createdAt, type: born.type }, options.cutoffContext) !== null) {
-      return await client.integrationOutbox.findUnique({ where: { idempotencyKey: buildXeroAccountingOutboxIdempotencyKey(options.accountingSyncLogId) } })
-    }
+  if (await refusedByWriterSideCutoff(client, options.accountingSyncLogId, options.cutoffContext)) {
+    return await client.integrationOutbox.findUnique({ where: { idempotencyKey: buildXeroAccountingOutboxIdempotencyKey(options.accountingSyncLogId) } })
   }
   const payload = parseXeroAccountingOutboxPayload({
     id: buildXeroAccountingOutboxIdempotencyKey(options.accountingSyncLogId),
