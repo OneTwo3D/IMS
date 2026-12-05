@@ -3023,7 +3023,7 @@ export async function postMoneyUnderLedgerFence(
     if (!authorised.proceed) return { success: false, error: authorised.error }
     if (params.recheckUnderLock) {
       const rechecked = await params.recheckUnderLock()
-      if (!rechecked.ok) return rechecked.outcome ?? { success: false, error: rechecked.error }
+      if (!rechecked.ok) return rechecked.outcome ? { ...rechecked.outcome, success: false, error: rechecked.outcome.error ?? rechecked.error } : { success: false, error: rechecked.error }
     }
     // THE LAST THING CHECKED BEFORE THE CALL. PostgreSQL frees a session advisory lock the instant
     // its connection dies, so a pinned connection that failed during the ledger read means the

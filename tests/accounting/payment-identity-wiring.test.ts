@@ -27,3 +27,8 @@ test('the BILL_PAYMENT attempted-row guard runs as the fence recheck, which is b
   assert.ok(recheck > 0 && branch.indexOf('billPaymentAttemptedRowGuard', recheck) > recheck, 'the guard is the recheck')
   assert.ok(!branch.slice(branch.indexOf('}, async () => {')).includes('billPaymentAttemptedRowGuard'), 'and is not called inside the post callback')
 })
+
+test('a recheck refusal outcome can never be returned as a success by the fence', async () => {
+  const fence = await readFile(new URL('../../lib/connectors/accounting-settlement-probe.ts', import.meta.url), 'utf8')
+  assert.match(fence, /\{ \.\.\.rechecked\.outcome, success: false/)
+})
