@@ -4,7 +4,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { judgeBillPaymentAgainstLedger, type BillLedgerReading } from '@/lib/domain/accounting/bill-payment-ledger-guard'
 import { readBillLedgerStanding } from '@/lib/connectors/xero/bill-ledger-reading'
 import { claimHeldFrom } from '@/lib/domain/accounting/sync-claim-fence'
-import { billPaymentLedgerRefusal, type BillPaymentGuardDeps } from '@/lib/connectors/xero/sync-processor'
+import { billPaymentAttemptedRowGuard, billPaymentLedgerRefusal, type BillPaymentGuardDeps } from '@/lib/connectors/xero/sync-processor'
 
 /**
  * A queued bill payment must never be posted onto a bill the ledger already shows as settled (an operator recorded the payment by hand and then marked
@@ -56,22 +56,25 @@ test('reading: binds to the requested bill, reads AmountDue, and a wrong or abse
   assert.equal(threw.ok, false)
 })
 
-function harness(over: Partial<BillPaymentGuardDeps> & { due?: unknown; status?: number }) {
-  const calls = { get: [] as string[], retire: [] as string[], log: [] as Array<Record<string, unknown>> }
+function harness(over: Partial<BillPaymentGuardDeps> & { due?: unknown; status?: number; statusText?: string }) {
+  const calls = { get: [] as string[], retire: [] as string[], log: [] as Array<Record<string, unknown>>, raised: [] as Array<Record<string, string>> }
   const deps: BillPaymentGuardDeps = {
     get: async (path) => {
       calls.get.push(path)
       return over.status && over.status !== 200
         ? { ok: false, status: over.status, error: 'boom' }
-        : { ok: true, status: 200, data: { Invoices: [{ InvoiceID: BILL, InvoiceNumber: 'BILL-77', CurrencyCode: 'GBP', AmountDue: over.due }] } as never }
+        : { ok: true, status: 200, data: { Invoices: [{ InvoiceID: BILL, InvoiceNumber: 'BILL-77', CurrencyCode: 'GBP', AmountDue: over.due, Status: over.statusText ?? 'AUTHORISED' }] } as never }
     },
     attemptedBefore: async () => false,
-    retire: async (_id, _lease, reason) => { calls.retire.push(reason); return true },
+    // The default retires the row and raises the inbox item in ONE transaction; this stand-in records both halves of it.
+    retireWithItem: async (detail) => { calls.retire.push(detail.message); calls.raised.push(detail); return true },
+    firstWaitAt: async () => null,
+    scope: async () => ({ entityType: 'PURCHASE_ORDER', entityId: 'po1' }),
     log: (async (entry: Record<string, unknown>) => { calls.log.push(entry) }) as never,
     ...over,
   }
   const run = (amount: number) => billPaymentLedgerRefusal({ entryId: 'e1', lease: claimHeldFrom(new Date()), referenceType: 'PurchaseInvoice', referenceId: 'inv1', accountingInvoiceId: BILL, amount }, deps)
-  return { run, calls }
+  return { run, calls, deps }
 }
 
 test('processor guard: already paid bill -> row retired with the reason, an ERROR logged, success+skipped (nothing sent, not posted)', async () => {
@@ -128,11 +131,11 @@ test('judge: a VOIDED / DELETED bill is its own refusal, not "already fully paid
   }
 })
 
-test('judge: a DRAFT / SUBMITTED bill is NOT refused: not sent, retried, with the approve-it wording', () => {
+test('judge: a DRAFT / SUBMITTED bill is NOT refused: not sent, a WAIT (no retry spent), with the approve-it wording', () => {
   for (const status of ['DRAFT', 'SUBMITTED']) {
     const verdict = judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 100, reading: { ...(ok('100.00') as Extract<BillLedgerReading, { ok: true }>), status } })
-    assert.equal(verdict.outcome, 'unreadable', status)
-    assert.ok(verdict.outcome === 'unreadable' && /Approve the bill in the accounting system; IMS retries/.test(verdict.message))
+    assert.equal(verdict.outcome, 'wait', status)
+    assert.ok(verdict.outcome === 'wait' && /Approve the bill in the accounting system; IMS offers this payment again later/.test(verdict.message))
   }
 })
 
@@ -150,15 +153,71 @@ test('judge: the overpayment tolerance is half a minor unit of the bill currency
   assert.equal(judgeBillPaymentAgainstLedger({ accountingInvoiceId: BILL, amount: 5.0004, currency: 'KWD', reading: read('5.000', 'KWD') }).outcome, 'post')
 })
 
-test('processor guard: a refusal raises the exception-inbox item (bill, payment, amount due) only when this attempt retired the row', async () => {
-  const raised: Array<Record<string, string>> = []
-  const h = harness({ due: 0, recordRefusal: async (d) => { raised.push(d) } })
+test('processor guard: a refusal raises the exception-inbox item (bill, payment, amount due) together with the retirement, only when this attempt retired the row', async () => {
+  const h = harness({ due: 0 })
   await h.run(100)
-  assert.equal(raised.length, 1)
-  assert.equal(raised[0].accountingInvoiceId, BILL)
-  assert.equal(raised[0].amount, '100')
-  assert.equal(raised[0].amountDue, '0')
-  const lost = harness({ due: 0, retire: async () => false, recordRefusal: async (d) => { raised.push(d) } })
-  await lost.run(100)
-  assert.equal(raised.length, 1, 'a lost claim raises nothing')
+  assert.equal(h.calls.raised.length, 1)
+  assert.equal(h.calls.raised[0].accountingInvoiceId, BILL)
+  assert.equal(h.calls.raised[0].amount, '100')
+  assert.equal(h.calls.raised[0].amountDue, '0')
+  const lost = harness({ due: 0, retireWithItem: async () => false })
+  const result = await lost.run(100)
+  assert.deepEqual(result, { success: true, skipped: true }, 'a lost claim is handled, not failed')
+  assert.equal(lost.calls.log.length, 1)
+})
+
+test('processor guard: an inbox item that cannot be written rolls the retirement back: a retryable failure, nothing retired, no "retired" line', async () => {
+  const h = harness({ due: 0, retireWithItem: async () => ({ itemNotRecorded: 'the exception-inbox item could not be written' }) })
+  const result = await h.run(100)
+  assert.equal(result?.success, false)
+  assert.match(result?.error ?? '', /not cancelled; it is retried/)
+  assert.equal(h.calls.log.length, 0)
+})
+
+test('processor guard: the refusal line is scoped to the bill\'s purchase order, not SYSTEM', async () => {
+  const h = harness({ due: 0 })
+  await h.run(100)
+  assert.equal(h.calls.log[0].entityType, 'PURCHASE_ORDER')
+  assert.equal(h.calls.log[0].entityId, 'po1')
+  assert.equal((h.calls.log[0].metadata as Record<string, unknown>).syncLogId, 'e1')
+})
+
+test('processor guard: a DRAFT / SUBMITTED bill is a WAIT (notPosted, no retry spent), evidence only on the first wait', async () => {
+  for (const status of ['DRAFT', 'SUBMITTED']) {
+    const h = harness({ due: 100, statusText: status })
+    const first = await h.run(100)
+    assert.equal(first?.success, false)
+    assert.equal(first?.notPosted?.reason, 'awaiting-bill-approval', status)
+    assert.equal(first?.notPosted?.recordEvidence, true)
+    assert.ok((first?.notPosted?.retryDelayMs ?? 0) > 0)
+    assert.equal(h.calls.retire.length, 0)
+    const later = harness({ due: 100, statusText: status, firstWaitAt: async () => new Date(Date.now() - 86_400_000) })
+    assert.equal((await later.run(100))?.notPosted?.recordEvidence, false)
+  }
+})
+
+test('processor guard: a wait past the cap, or one whose age cannot be read, is an ordinary failure (never an endless or unobservable wait)', async () => {
+  const old = harness({ due: 100, statusText: 'DRAFT', firstWaitAt: async () => new Date(Date.now() - 31 * 86_400_000) })
+  const capped = await old.run(100)
+  assert.equal(capped?.success, false)
+  assert.equal(capped?.notPosted, undefined)
+  assert.match(capped?.error ?? '', /stopped waiting/)
+  const unreadable = harness({ due: 100, statusText: 'DRAFT', firstWaitAt: async () => undefined })
+  const failed = await unreadable.run(100)
+  assert.equal(failed?.notPosted, undefined)
+})
+
+test('attempted-row guard: a bill that can take the payment goes ahead; settled, overpaid and unreadable are refused WITHOUT retiring the row', async () => {
+  const run = (h: ReturnType<typeof harness>, amount = 100) => billPaymentAttemptedRowGuard({ entryId: 'e1', referenceType: 'PurchaseInvoice', referenceId: 'inv1', accountingInvoiceId: BILL, amount }, h.deps)
+  assert.equal(await run(harness({ due: 100 })), null)
+  for (const due of [0, 40]) {
+    const h = harness({ due })
+    const result = await run(h)
+    assert.equal(result?.success, false, `due ${due}`)
+    assert.match(result?.error ?? '', /may have been sent, so it was not cancelled/)
+    assert.equal(h.calls.retire.length, 0)
+    assert.equal(h.calls.log[0].action, 'bill_payment_refused_ledger_settled_after_attempt')
+  }
+  assert.equal((await run(harness({ due: 100, status: 503 })))?.success, false)
+  assert.equal((await run(harness({ due: 100, statusText: 'DRAFT' })))?.notPosted?.reason, 'awaiting-bill-approval')
 })

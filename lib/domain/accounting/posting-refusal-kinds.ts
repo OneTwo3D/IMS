@@ -15,6 +15,10 @@
  *            by hand AND suppresses the posting key, so IMS's own retry of it is refused from then on
  *            (lib/domain/accounting/posting-suppression.ts) and it can never be posted twice. If IMS posts
  *            it first, the row clears itself as `queued`.
+ *   cancelled IMS decided NOT to send this posting and cancelled its queued row; IMS does not retry it, but
+ *            marking it handled cannot suppress the key (the key is reused by successive postings of one
+ *            document, so a suppression would block the next, legitimate one). A person checks the ledger
+ *            and records anything genuinely owed by hand; the button is offered, as for `manual`.
  *   manual   nothing in IMS raises that posting again — re-running the source action creates a DIFFERENT
  *            posting (a new receipt, a new return, a new bill) or cannot run twice. Post it by hand, then
  *            mark it handled (which suppresses the key too).
@@ -24,7 +28,7 @@
  * it. tests/accounting/posting-refusal-kinds.test.ts pins the classification, and help-docs/xero-sync.md's
  * tables are checked against it.
  */
-export type RefusalClearing = 'auto' | 'retried' | 'manual'
+export type RefusalClearing = 'auto' | 'retried' | 'manual' | 'cancelled'
 
 export type KindSpec = {
   type: string
@@ -74,8 +78,8 @@ export const POSTING_REFUSAL_KINDS = {
     how: 'The landed-cost journal outbox retries it, but gives up after a fixed number of attempts.',
   },
   bill_payment_ledger_settled: {
-    type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', clearing: 'retried',
-    how: 'Not in this case: the sync worker found the bill already settled, overpaid by this payment, or voided in the accounting system and sent nothing, and the cancelled payment is never retried by IMS. Only marking the bill paid again queues another (which clears this item), and that needs the bill to read unpaid in IMS again. Check the bill\'s payments there, then mark this item handled. (Not classed as nothing-posts-it-again because this posting\'s key is reused by successive payments of a bill, so marking it handled records no suppression.)',
+    type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', clearing: 'cancelled',
+    how: 'Not in this case: the sync worker found the bill already settled, overpaid by this payment, or voided in the accounting system and sent nothing, and the cancelled payment is never retried by IMS. Only marking the bill paid again queues another (which clears this item), and that needs the bill to read unpaid in IMS again. Check the bill\'s payments there, then mark this item handled. (Its own class, not nothing-posts-it-again, because this posting\'s key is reused by successive payments of a bill, so marking it handled records no suppression.)',
   },
   refund_credit_note: {
     type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', clearing: 'retried',
@@ -208,7 +212,7 @@ export function postingRefusalClearing(kind: string | null | undefined): Refusal
 /** Whether the inbox offers — and the server accepts — "Mark as handled" for a row of this kind. */
 export function postingRefusalMarkable(kind: string | null | undefined): boolean {
   const clearing = postingRefusalClearing(kind)
-  return clearing === 'retried' || clearing === 'manual'
+  return clearing === 'retried' || clearing === 'manual' || clearing === 'cancelled'
 }
 
 /** The longest note an operator may attach when marking a row handled (e.g. a ledger journal number). */

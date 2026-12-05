@@ -61,6 +61,7 @@ export const ACCOUNTING_POSTING_REFUSAL_CLEARING_LABEL = {
   auto: 'Clears itself. ',
   retried: 'IMS retries this, but the retry can get stuck. ',
   manual: 'IMS does not post this. ',
+  cancelled: 'IMS cancelled this and does not retry it. ',
 } as const
 
 /**

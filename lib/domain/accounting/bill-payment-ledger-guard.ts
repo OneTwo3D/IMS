@@ -13,6 +13,8 @@
  *                 one (only an operator can say so); settle the row for an operator.
  *   - `unreadable` the bill could not be read, or its AmountDue could not be read as a figure: do not
  *                 send, and retry later.
+ *   - `wait`      the bill is awaiting approval (DRAFT / SUBMITTED): do not send; the entry waits for the
+ *                 approval and is offered again later, which does not count against its retries.
  */
 
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -36,6 +38,8 @@ export type BillPaymentLedgerVerdict =
   | { outcome: 'post' }
   | { outcome: 'refuse'; kind: 'ALREADY_PAID' | 'OVERPAYMENT' | 'NOT_PAYABLE'; message: string; amountDue: Decimal; amount: Decimal }
   | { outcome: 'unreadable'; message: string }
+  /** The bill is DRAFT or SUBMITTED (awaiting approval): not sent, and the entry WAITS for the approval without spending a retry. */
+  | { outcome: 'wait'; message: string }
 
 /** Ledger statuses in which a bill is gone for good: the payment will never post. */
 const NOT_PAYABLE_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DELETED'])
@@ -83,9 +87,9 @@ export function judgeBillPaymentAgainstLedger(params: {
   const due = reading.amountDue
   if (reading.status !== null && NOT_YET_PAYABLE_STATUSES.has(reading.status)) {
     return {
-      outcome: 'unreadable',
+      outcome: 'wait',
       message: `Not sent yet: bill ${name} is ${reading.status} in the accounting connector (awaiting approval), which cannot take a payment yet. `
-        + 'Approve the bill in the accounting system; IMS retries this payment, which posts once the bill is approved.',
+        + 'Approve the bill in the accounting system; IMS offers this payment again later (the wait does not use up its retries), and it posts once the bill is approved.',
     }
   }
   if (reading.status !== null && NOT_PAYABLE_STATUSES.has(reading.status)) {

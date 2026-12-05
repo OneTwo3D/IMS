@@ -58,6 +58,8 @@ const state = {
   ledgerCurrency: 'GBP',
   /** The AmountDue / Status the ledger's copy of the bill states (bill payment ledger guard). Defaults: an unpaid, authorised bill. */
   ledgerAmountDue: null as number | null,
+  /** A payment an operator recorded by hand on the bill (no IMS settlement marker): the bill then states it, and lists it. */
+  ledgerHandPayment: null as number | null,
   ledgerStatus: 'AUTHORISED',
   /** o3d-n2ci4: exception-inbox rows recorded (recordAccountingPostingRefusal, captured below). */
   refusals: [] as Array<{ key: Record<string, unknown>; record: Record<string, unknown> }>,
@@ -110,6 +112,8 @@ const db = {
     },
     async create() { throw new Error('no follow-up should be enqueued for a refused row') },
   },
+  // A bill payment's wait for its bill's approval looks for the episode's first evidence row; none here, so it is the first wait.
+  activityLog: { async findFirst() { return null } },
   // The connection the processor is about to post to. This is the whole input to the guard.
   accountingToken: {
     async findUnique() {
@@ -264,9 +268,11 @@ mock.module('@/lib/security/connector-fetch', {
               CurrencyCode: state.ledgerCurrency,
               Total: 250,
               Status: state.ledgerStatus,
-              AmountDue: state.ledgerAmountDue ?? 250,
-              AmountPaid: 0,
-              Payments: [],
+              AmountDue: state.ledgerHandPayment !== null ? 250 - state.ledgerHandPayment : (state.ledgerAmountDue ?? 250),
+              AmountPaid: state.ledgerHandPayment ?? 0,
+              Payments: state.ledgerHandPayment !== null
+                ? [{ PaymentID: 'HAND-1', Amount: state.ledgerHandPayment, Date: '/Date(1767312000000+0000)/', Status: 'AUTHORISED', Reference: 'bank reconciliation', PaymentType: 'ACCPAYPAYMENT' }]
+                : [],
             }],
           }),
           text: async () => '',
@@ -295,6 +301,7 @@ function reset(payload: Record<string, unknown>, activeTenantId: string | null =
   state.loseClaimOnTerminalWrite = false
   state.answerDatabaseClock = false
   state.ledgerAmountDue = null
+  state.ledgerHandPayment = null
   state.ledgerStatus = 'AUTHORISED'
 }
 
@@ -553,12 +560,14 @@ for (const type of ['BILL_PAYMENT', 'INVOICE_PAYMENT'] as const) {
 
 // BILL PAYMENT LEDGER GUARD, WIRED INTO THE CASE (whole processor, mock wire): a refusal sends nothing, never marks the row posted, and raises the inbox item.
 const GUARD_BILL = { ...BILL, amount: 100, currency: 'GBP' }
-async function guardedBillPost(ledger: { due?: number; status?: string; currency?: string }) {
+async function guardedBillPost(ledger: { due?: number; status?: string; currency?: string; attempted?: boolean; handPayment?: number }) {
   const result = await post(GUARD_BILL, 'BILL_PAYMENT', ledger.currency ?? 'GBP', () => {
     state.ledgerAmountDue = ledger.due ?? 250
     state.ledgerStatus = ledger.status ?? 'AUTHORISED'
+    if (ledger.handPayment !== undefined) state.ledgerHandPayment = ledger.handPayment
     state.rows[0]!.referenceType = 'PurchaseInvoice'
     state.rows[0]!.referenceId = 'bill-1'
+    if (ledger.attempted) state.rows[0]!.remoteAttemptedAt = new Date('2026-01-01T00:00:00Z')
   })
   return result
 }
@@ -601,14 +610,32 @@ test('bill payment guard: a bill with more still due than the payment posts exac
   assert.equal(payments.length, 1)
   assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
 })
+// A row an earlier attempt may have sent skips the first guard; the fence has found no payment of its own on the bill, so a settled bill is somebody else's payment.
+for (const [label, handPayment] of [['fully paid by hand', 250], ['overpaid by it after a hand payment', 210]] as const) {
+  test(`bill payment guard: an ATTEMPTED row whose bill is ${label} is never POSTED, and is not cancelled (it may have been sent)`, async () => {
+    const { payments, row } = await guardedBillPost({ attempted: true, handPayment })
+    assert.equal(payments.length, 0, 'no POST reached the wire')
+    assert.notEqual(row.status, 'CANCELLED')
+    assert.notEqual(row.status, 'SYNCED')
+    assert.match(row.errorMessage ?? '', /may have been sent, so it was not cancelled/)
+    assert.ok(state.activities.some((a) => a.action === 'bill_payment_refused_ledger_settled_after_attempt'))
+  })
+}
+test('bill payment guard: an ATTEMPTED row whose bill still has the amount due posts exactly once, as before', async () => {
+  const { payments, result } = await guardedBillPost({ due: 250, attempted: true })
+  assert.equal(result.succeeded, 1, state.rows[0]!.errorMessage ?? '')
+  assert.equal(payments.length, 1)
+})
 for (const status of ['DRAFT', 'SUBMITTED']) {
-  test(`bill payment guard: a ${status} bill is not sent, NOT cancelled, no inbox item, and the row is left to retry`, async () => {
+  test(`bill payment guard: a ${status} bill is not sent, NOT cancelled, no inbox item, and the row WAITS without spending a retry`, async () => {
     const { payments, row } = await guardedBillPost({ due: 250, status })
     assert.equal(payments.length, 0)
     assert.notEqual(row.status, 'CANCELLED')
     assert.notEqual(row.status, 'SYNCED')
     assert.match(row.errorMessage ?? '', new RegExp(`${status} in the accounting connector`))
-    assert.match(row.errorMessage ?? '', /IMS retries/)
+    assert.match(row.errorMessage ?? '', /IMS offers this payment again later/)
+    assert.equal(row.retryCount, 0, 'a wait for the approval spends no retry')
+    assert.equal(row.status, 'PENDING')
     assert.equal(state.refusals.filter((r) => r.record.kind === 'bill_payment_ledger_settled').length, 0)
   })
 }
