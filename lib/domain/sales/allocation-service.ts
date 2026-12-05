@@ -1063,6 +1063,11 @@ export async function recordedAllocatedRelief(
   return { groupB, refunds: refundTotal, unreadable }
 }
 
+/** Whether an order's revenue was deferred from its invoice (its trim and whole-open reversal rows are then the nightly run's to retry). */
+export async function orderIsInvoiceBasis(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  return (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { revenueDeferralBasis: true } }))?.revenueDeferralBasis === 'INVOICE'
+}
+
 /**
  * What `reverseOrphanedAllocationPosting` did (o3d-04dyj MED-4): `reversed` - a reversal journal was queued;
  * `nothing_open` - nothing needed reversing (no posted amount, or every pound already relieved by reversals, shipments or
@@ -1459,7 +1464,7 @@ async function reverseOrphanedAllocationPostingInner(
           + `order ${orderRef}, but only £${openAllocatedContra.toFixed(2)} of the £`
           + `${proof.recordedDebit.toFixed(2)} A2 debited is still open after earlier reversals, dispatched shipments and refunds. The `
           + `reversal was capped at the open balance; the difference is either already relieved or is relieved by a refund whose accounting is still `
-          + `to be retried: when that retry posts it credits its own share, so post NOTHING by hand for the difference (a hand post would be credited twice). `
+          + `to be retried: when that retry posts it credits its own share, so no hand posting is needed for the difference (it would be credited twice). `
           + `If that refund's journal is switched off instead, the discharge records the held-back part on this order and a later whole-open reversal credits it.`,
       },
     })

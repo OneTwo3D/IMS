@@ -4,8 +4,9 @@ import type { db } from '@/lib/db'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { ledgerStanding, rowsThatMayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
 import { PRIOR_ATTEMPT_SELECT } from '@/lib/domain/accounting/prior-posting-evidence'
-import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { recordRefundReliefShortfallRefusal, refundReliefShortfallToken, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { withSavepoint } from '@/lib/db/savepoint'
+import { orderIsInvoiceBasis } from '@/lib/domain/sales/allocation-service'
 
 /**
  * THE ONE WRITE THAT DISCHARGES A REFUND'S ACCOUNTING OBLIGATION (o3d-fj4m).
@@ -116,7 +117,7 @@ export async function dischargeRefundAccountingObligation(
 }
 
 /** The scope of the outstanding-reversal row filed for a refund's written-down relief: one per refund, distinct from every trim's `reversal:<token>`. */
-export const REFUND_RELIEF_SHORTFALL_SCOPE = (refundId: string): string => `refund-relief:${refundId}`
+export const REFUND_RELIEF_SHORTFALL_SCOPE = (refundId: string): string => `reversal:${refundReliefShortfallToken(refundId)}`
 
 async function reportTrimHeldBackRelief(
   tx: Prisma.TransactionClient,
@@ -130,8 +131,7 @@ async function reportTrimHeldBackRelief(
     select: { id: true },
   })
   if (!capped) return
-  const order = await tx.salesOrder.findUnique({ where: { id: refund.orderId }, select: { revenueDeferralBasis: true } })
-  const invoiceBasis = order?.revenueDeferralBasis === 'INVOICE'
+  const invoiceBasis = await orderIsInvoiceBasis(tx, refund.orderId)
   const relief = Number(refund.allocatedReliefAmount).toFixed(2)
   const remedy = 'Do NOT post anything by hand: the order\'s open Allocated Inventory debit is recomputed from its records, which no longer count the written-down relief, so the next whole-open-debit reversal '
     + '(cancel, close without refund, refund, or for an invoice-based order the nightly run once the order is completed and nothing is left to ship) credits it exactly once. A hand post would be credited a second time.'
@@ -146,9 +146,9 @@ async function reportTrimHeldBackRelief(
         + `so the relief was written down to 0 and the part the trim held back (up to £${relief}) is still in Allocated Inventory. ${remedy}`,
     },
   })
-  await recordAccountingPostingRefusal(
+  await recordRefundReliefShortfallRefusal(
     tx as unknown as PostingRefusalClient,
-    { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: refund.orderId, scope: REFUND_RELIEF_SHORTFALL_SCOPE(refundId) },
+    { orderId: refund.orderId, refundId },
     {
       kind: invoiceBasis ? 'allocation_reversal_trim' : 'allocation_reversal',
       chartConnector: settlement.pinnedConnector ?? null,
