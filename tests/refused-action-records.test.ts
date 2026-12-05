@@ -232,8 +232,7 @@ test('RESOLUTION: when the amendment later succeeds the standing refusal is clos
   assert.deepEqual(run.resolved, [
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_UNBUILDABLE' },
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND' },
-    { orderId: 'so-u', action: 'WMS_ORDER_ADOPT' },
-  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success, and so does the adopted-order items row (the line set went through)')
+  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success (the adopted-order items row closes only when the connector reports the items reconciled)')
 })
 
 test('o3d-hqvrp.113: an amendment IMS cannot even build is RECORDED (standing row, retryable), nothing is sent, and the link stays due', async () => {
@@ -610,4 +609,15 @@ test('an unapplied serious amendment is resolved only when the warehouse lines r
   assert.deepEqual(await verify([{ externalItemId: 'x', sku: 'A', quantity: 2 }]), [], 'the old quantity: still unapplied')
   assert.deepEqual(await verify([]), [], 'no lines read: nothing proven')
   assert.deepEqual(await verify(new Error('down')), [], 'a failed read proves nothing')
+})
+
+test('classifyAmendmentLineChange is kit-aware: a kit order that agrees is UNCHANGED whether the warehouse lists the kit or its components; a refunded kit still listed is CHANGED', async () => {
+  const { classifyAmendmentLineChange } = await import('../lib/domain/refused-actions.ts')
+  const intent = [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }]
+  const kitSkus = ['KIT-1']
+  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 1 }], { kitSkus }), 'UNCHANGED')
+  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }], { kitSkus }), 'UNCHANGED')
+  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 2 }], { kitSkus }), 'CHANGED')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'A', quantity: 1 }], [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }], { kitSkus }), 'CHANGED')
+  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 1 }]), 'CHANGED', 'without kit knowledge the old strict comparison stands')
 })

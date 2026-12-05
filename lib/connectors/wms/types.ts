@@ -694,6 +694,8 @@ export type WmsOrderUpdateResult = {
   courierFallback?: boolean
   /** The warehouse order's lines as they stand after the amendment (a re-read), so the stored line ids stay current. Absent when unread. */
   items?: WmsOrderItemRef[]
+  /** True only when the warehouse order's item set was actually brought in line with the order (false or absent: the item reconcile was skipped, e.g. a non-whole quantity, or the amendment was header-only). */
+  itemsReconciled?: boolean
 }
 
 /**

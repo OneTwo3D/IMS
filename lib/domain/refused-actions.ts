@@ -92,10 +92,23 @@ function bySku(lines: ReadonlyArray<IntentLine>): Map<string, number> {
   return out
 }
 
-export function classifyAmendmentLineChange(intentLines: ReadonlyArray<IntentLine>, recorded: ReadonlyArray<IntentLine> | null | undefined): AmendmentLineChange {
+export function classifyAmendmentLineChange(intentLines: ReadonlyArray<IntentLine>, recorded: ReadonlyArray<IntentLine> | null | undefined, options: { kitSkus?: ReadonlySet<string> | ReadonlyArray<string> } = {}): AmendmentLineChange {
   if (!recorded || recorded.length === 0) return 'UNKNOWN'
-  const want = bySku(intentLines)
-  const have = bySku(recorded)
+  const kit = new Set([...(options.kitSkus ?? [])].map((sku) => sku.trim().toLowerCase()))
+  if (kit.size === 0) {
+    const want = bySku(intentLines)
+    const have = bySku(recorded)
+    if (want.size !== have.size) return 'CHANGED'
+    for (const [sku, quantity] of want) if (have.get(sku) !== quantity) return 'CHANGED'
+    return 'UNCHANGED'
+  }
+  // KIT-AWARE (as the despatch quantity check is): the warehouse may list a kit or its components, so the two are not in the same terms. Kit lines are not compared;
+  // when the intent carries a kit, items the other lines do not name are taken to be its components. A kit item the intent no longer carries (a refunded kit) is a change.
+  const isKit = (sku: string) => kit.has(sku.trim().toLowerCase())
+  const intentKit = intentLines.some((line) => isKit(line.sku))
+  if (!intentKit && recorded.some((line) => isKit(line.sku))) return 'CHANGED'
+  const want = bySku(intentLines.filter((line) => !isKit(line.sku)))
+  const have = bySku(recorded.filter((line) => !isKit(line.sku) && (!intentKit || want.has(line.sku))))
   if (want.size !== have.size) return 'CHANGED'
   for (const [sku, quantity] of want) if (have.get(sku) !== quantity) return 'CHANGED'
   return 'UNCHANGED'

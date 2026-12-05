@@ -75,12 +75,12 @@ const resolveRow = (d: Deps, s: Seeded) => d.db.wmsStockDiscrepancy.updateMany({
 const touchOrder = (d: Deps, s: Seeded) => d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() + interval '1 hour' WHERE id = '${s.orderId}'`)
 
 function connectorDouble() {
-  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false, held: null as Array<{ sku: string; quantity: number }> | null }
+  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false, held: null as Array<{ sku: string; quantity: number }> | null, reconciled: true }
   return {
     sent,
     connector: {
       pushOrder: async (input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.created = input.lines; return { externalOrderId: 'wms-db-sku', externalOrderNumber: 'WN-DB-SKU', status: 'NEW' } },
-      updateOrder: async (_id: string, input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.amended.push(input.lines); return { updated: true, status: 'NEW' } },
+      updateOrder: async (_id: string, input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.amended.push(input.lines); return { updated: true, status: 'NEW', itemsReconciled: sent.reconciled } },
       cancelOrder: async () => ({ cancelled: true, status: 'CANCELLED' }),
       addOrderComment: async () => {},
       verifyPushedOrder: async () => 'ours' as const,
@@ -317,7 +317,7 @@ test('an ADOPTED order holding an item no line accounts for is bound and raises 
   assert.equal(rows[0]!.severity, 'HIGH')
   assert.match(String(rows[0]!.detail), /2 x STRANGER/)
   const items = await d.db.wmsOrderPushItem.count({ where: { link: { orderId: s.orderId } } })
-  assert.ok(items <= 1, 'an unmatched item is never stored as a trusted line')
+  assert.equal(items, 0, 'an order with an unmatched item has no trusted item snapshot')
   // The forced amendment removes the unmatched item and the row closes with it.
   await run(d, double.connector)
   assert.ok(double.sent.amended.length >= 1, 'the amend pass ran')
@@ -325,13 +325,14 @@ test('an ADOPTED order holding an item no line accounts for is bound and raises 
   assert.equal(after.length, 0, 'closed once the amendment went through')
 })
 
-test('an ADOPTED order whose warehouse lines match, or could not be read, is still due for one amendment (the push stamp is before the order\'s last change)', { skip }, async (t) => {
+test('an ADOPTED order is due for an amendment only when the mapping shows a difference or the lines are unknown; when it agrees the stamp is not moved before the order\'s change', { skip }, async (t) => {
   for (const held of [true, false]) {
     const d = await deps()
     const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
     t.after(() => cleanup(d, s))
     await setFlag(d, false)
     await parkedLink(d, s)
+    await d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() - interval '1 minute' WHERE id = '${s.orderId}'`)
     const parked = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
     const bind = await d.sweep.bindAdoptedCreateWithLines(d.db, {
       linkId: parked.id, connector: 'mintsoft', where: { state: 'AMBIGUOUS_CREATE' }, externalOrderId: 'wms-adopted', externalOrderNumber: 'WN-ADOPTED',
@@ -340,8 +341,31 @@ test('an ADOPTED order whose warehouse lines match, or could not be read, is sti
     assert.equal(bind.bound, true)
     const link = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { pushedAt: true } })
     const order = await d.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { updatedAt: true } })
-    assert.ok(link.pushedAt! < order.updatedAt, `held=${held}: due for the amend pass`)
+    if (held) assert.ok(link.pushedAt! >= order.updatedAt, 'the warehouse agrees: no amendment is forced (as in development)')
+    else assert.ok(link.pushedAt! < order.updatedAt, 'lines unknown: due for the amend pass')
   }
+})
+
+test('the unmatched-items row stays open when the amendment skipped the item reconcile, and closes when the connector reports it reconciled', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await setWarehouseSku(d, s, s.a)
+  await parkedLink(d, s)
+  const double = connectorDouble()
+  double.sent.adopt = true
+  double.sent.reconciled = false as never
+  double.sent.held = [{ sku: s.a, quantity: 1 }, { sku: 'STRANGER', quantity: 2 }]
+  await run(d, double.connector)
+  await run(d, double.connector)
+  assert.ok(double.sent.amended.length >= 1, 'precondition: the amendment ran')
+  const open = () => d.db.refusedAction.count({ where: { entityId: s.orderId, gate: 'WMS_ADOPTED_ITEM_UNMAPPED', resolvedAt: null } })
+  assert.equal(await open(), 1, 'items not reconciled: the row stays')
+  double.sent.reconciled = true
+  await touchOrder(d, s)
+  await run(d, double.connector)
+  assert.equal(await open(), 0, 'reconciled: the row closes')
 })
 
 test('the forced amendment of an adopted kit order: a refunded kit item is deleted from the live items, a part-refunded kit is reduced', { skip }, async () => {

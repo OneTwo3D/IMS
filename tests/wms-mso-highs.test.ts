@@ -276,6 +276,19 @@ test('adopt: on a kit order only the kit\'s own SKU or a component of its pinned
   assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('KIT-1', 1), ITEM('A', 1, '2')], { componentSkuByProduct: components }).unmapped.length, 0)
 })
 
+test('adopt: an unchanged kit order whose warehouse lists the COMPONENTS (or the kit) agrees: no difference, so no amendment is forced', () => {
+  const order = kitOrder()
+  const components = new Map([['c1', 'C1']])
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, false)
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('KIT-1', 1), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, false)
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('KIT-1', 3), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, true, 'the kit listed under its own SKU with another quantity')
+})
+
+test('adopt: a component renamed since the create is still the kit\'s (rename history), not a foreign item', () => {
+  const mapped = mapWarehouseItemsToOrderLines(kitOrder(), [ITEM('C1-OLD', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]), componentAliasesByProduct: new Map([['c1', ['c1-old']]]) })
+  assert.equal(mapped.unmapped.length, 0)
+})
+
 test('adopt: a REFUNDED kit line (its items still in the warehouse order) is absorbed by the mapping but the order is flagged as differing', () => {
   const order = kitOrder({}, { refunds: [{ lines: [{ salesOrderLineId: 'ol-k', qty: 1 }] }] })
   const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]) })
