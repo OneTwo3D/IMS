@@ -1,3 +1,0 @@
-### Test harness: crontab reconcile serialization can no longer hang the unit suite (tests)
-- Every FIFO handoff in `tests/settings/crontab-reconcile-serialization.test.ts` is now bounded: shell-side reads and announcements run under `timeout`, the test side uses non-blocking opens (a blocking FIFO open pinned a thread nothing could free, which kept the process alive after a failed wait), and a per-test cleanup releases anything still parked.
-- The unit-policy test now accepts a `# cron-spool: not granted` marker comment in shipped non-root NoNewPrivileges systemd units instead of a tracker id; `ims-e2e-dev.service` and `ims-stage-dev.service` carry it.

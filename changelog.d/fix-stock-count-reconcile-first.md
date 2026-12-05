@@ -1,2 +1,0 @@
-### Stock counts: Authorise and post variances waits for Reconcile
-- The "Authorise and post variances" button is disabled until the count has been reconciled, with the hint "Reconcile first to compare against current stock", instead of asking for an irreversible-action confirmation and then refusing. When stock changed after reconciling, the refusal tells you to refresh the reconciliation and authorise again. Server-side posting rules are unchanged.
