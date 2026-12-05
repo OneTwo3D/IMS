@@ -99,7 +99,7 @@ test('A2 DEBIT REASON: a shadowed journal is described as a shadow (stamp still 
 })
 
 test('WAREHOUSE REPLAY AFFORDANCE: a dead letter is not replayable while the hold stands or when paid before the floor; with no producer facts it is the legacy decision', () => {
-  const link = { connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 3, externalOrderId: null, pushedAt: null }
+  const link = { connector: 'mintsoft', state: 'DEAD_LETTER', attempts: 3, dispatchedCallFloor: 3, externalOrderId: null, pushedAt: null }
   assert.deepEqual(decideWmsPushReplay(link, 'SO-1'), { replayable: true }, 'CONTROL: legacy')
   assert.deepEqual(decideWmsPushReplay(link, 'SO-1', undefined, { held: false, floor: null, paidAt: null }), { replayable: true }, 'CONTROL: facts that say nothing')
   const held = decideWmsPushReplay(link, 'SO-1', undefined, { held: true, floor: null, paidAt: null })

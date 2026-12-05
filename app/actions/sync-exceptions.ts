@@ -1535,6 +1535,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         connector: true,
         state: true,
         attempts: true,
+        dispatchedCallFloor: true,
         // o3d-2k5r r5: every column `decideWmsPushReplay` reads, so the row's affordance is the
         // action's own answer rather than a re-derivation from `state`.
         externalOrderId: true,
@@ -4608,6 +4609,7 @@ export async function repushMissingWmsOrder(orderId: string): Promise<MutationRe
         connector: true,
         state: true,
         attempts: true,
+        dispatchedCallFloor: true,
         externalOrderId: true,
         externalOrderNumber: true,
         pushedAt: true,
@@ -4720,6 +4722,7 @@ export async function repushMissingWmsOrder(orderId: string): Promise<MutationRe
           connector: link.connector,
           state: link.state,
           attempts: link.attempts,
+          dispatchedCallFloor: link.dispatchedCallFloor,
           externalOrderId: link.externalOrderId,
           externalOrderNumber: link.externalOrderNumber,
           pushedAt: link.pushedAt,
@@ -4732,6 +4735,7 @@ export async function repushMissingWmsOrder(orderId: string): Promise<MutationRe
           // No warehouse order any more, so no record of what one was sent.
           sentLineSkus: Prisma.DbNull,
           attempts: 0,
+          dispatchedCallFloor: 0, // cleared exactly where attempts is: the two keys have turned
           lastError: null,
           // THE DISPATCH STAMP, cleared — and reached only after both keys turned.
           //

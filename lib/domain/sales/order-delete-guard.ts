@@ -356,7 +356,7 @@ export async function findSalesOrderDeleteBlocker(
   // writer that has to uphold it, so this reader cannot re-derive a weaker one.
   const pushLink = await tx.wmsOrderPushLink.findUnique({
     where: { orderId },
-    select: { state: true, externalOrderNumber: true, externalOrderId: true, attempts: true, pushedAt: true },
+    select: { state: true, externalOrderNumber: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true },
   })
   if (pushLink && !provesNoRemoteWmsCall(pushLink)) {
     const ref = pushLink.externalOrderNumber ?? pushLink.externalOrderId
@@ -366,7 +366,7 @@ export async function findSalesOrderDeleteBlocker(
       ? `WMS order ${ref}`
       : pushLink.pushedAt
         ? 'a push to the warehouse is recorded against it'
-        : `${pushLink.attempts} push attempt(s) may already have been dispatched`
+        : `${pushLink.dispatchedCallFloor} create call(s) to the warehouse may already have been dispatched`
     blockers.push({
       code: 'wms_order_push_link',
       message: pushLink.state === 'AMBIGUOUS_CREATE'

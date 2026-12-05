@@ -29,7 +29,7 @@ export const HISTORIC_RESOLUTION_ACTION = 'legacy_bridge_import_resolved_histori
 export const APPLY_ACTION = 'legacy_bridge_import_applied'
 export const RESOLVE_APPLY_ACTION = 'legacy_bridge_import_resolve_applied'
 
-const LINK_SELECT = { id: true, connector: true, state: true, externalOrderId: true, externalOrderNumber: true, attempts: true, lastAttemptAt: true, pushedAt: true } as const
+const LINK_SELECT = { id: true, connector: true, state: true, externalOrderId: true, externalOrderNumber: true, attempts: true, dispatchedCallFloor: true, lastAttemptAt: true, pushedAt: true } as const
 
 /** The minimal field list the import asks for: no billing, shipping or customer data is returned to this tool. `_fields` only trims the RESPONSE: WooCommerce still loads each full order, and `meta_data` is every meta row, not only the `_mintsoft_*` ones. */
 const WC_FIELDS = 'id,number,status,meta_data,date_modified_gmt'
@@ -177,6 +177,8 @@ async function writeLink(input: { orderId: string; connector: string; shipFromWa
           externalOrderNumber: null,
           state: 'DEAD_LETTER' as const,
           attempts: desired.attempts,
+          // A dead-lettered legacy sync made real calls that IMS never saw the outcome of: the floor keeps the hard delete refusing (it was the attempts reading before).
+          dispatchedCallFloor: desired.attempts,
           lastError: desired.lastError,
           pushedAt: null,
           lastAttemptAt: now,
@@ -193,7 +195,7 @@ async function writeLink(input: { orderId: string; connector: string; shipFromWa
     }
     // Compare-and-set: still the same unclaimed placeholder.
     const won = await tx.wmsOrderPushLink.updateMany({
-      where: { id: decision.existing.id, state: 'PENDING_CREATE', externalOrderId: null, lastAttemptAt: null, pushedAt: null, attempts: 0 },
+      where: { id: decision.existing.id, state: 'PENDING_CREATE', externalOrderId: null, lastAttemptAt: null, pushedAt: null, attempts: 0, dispatchedCallFloor: 0 },
       data,
     })
     if (won.count !== 1) return 'conflict'

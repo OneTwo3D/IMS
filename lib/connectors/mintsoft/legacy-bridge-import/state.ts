@@ -431,6 +431,8 @@ export type ExistingLink = {
   externalOrderId: string | null
   externalOrderNumber: string | null
   attempts: number
+  /** A floor on create calls that may have been dispatched: a link IMS claimed and parked is not an untouched placeholder even at attempts 0. */
+  dispatchedCallFloor: number
   lastAttemptAt: Date | null
   pushedAt: Date | null
 }
@@ -483,7 +485,7 @@ const isAdvanced = (existing: ExistingLink, desired: DesiredLink, connector: str
 export function decideLink(desired: DesiredLink, existing: ExistingLink | null, connector: string): LinkDecision {
   if (existing === null) return { action: 'create', desired }
   if (sameLink(existing, desired, connector)) return { action: 'unchanged', existing }
-  if (existing.connector === connector && existing.state === 'PENDING_CREATE' && existing.externalOrderId === null && existing.lastAttemptAt === null && existing.pushedAt === null && existing.attempts === 0) {
+  if (existing.connector === connector && existing.state === 'PENDING_CREATE' && existing.externalOrderId === null && existing.lastAttemptAt === null && existing.pushedAt === null && existing.attempts === 0 && existing.dispatchedCallFloor === 0) {
     return { action: 'adopt', desired, existing }
   }
   if (isAdvanced(existing, desired, connector)) return { action: 'advanced', existing }

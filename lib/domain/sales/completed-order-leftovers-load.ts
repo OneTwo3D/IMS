@@ -34,7 +34,7 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
   const link = await client.wmsOrderPushLink.findUnique({
     where: { orderId },
     select: {
-      id: true, state: true, externalOrderId: true, attempts: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
+      id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
       amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
@@ -63,7 +63,7 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
   const verdict = assessWarehouseOrderFinished({
     state: link.state,
     externalOrderId: link.externalOrderId,
-    attempts: link.attempts,
+    dispatchedCallFloor: link.dispatchedCallFloor,
     pushedAt: link.pushedAt,
     despatchSettledAt: link.despatchSettledAt,
     scopeOpen: amendPending || (mixed && link.scopeDirtyAt !== null),

@@ -1,0 +1,2 @@
+### Tests: refund reservation release with a dispatched sibling shipment (inventory)
+- No behaviour change. A database test now proves that a refund's reservation release (immediate attempt and outbox drain) handles an order whose second shipment was reopened for repack and whose first shipment was dispatched: only the refunded, undispatched units are released, never below what a committed shipment covers, the failed backstop row resolves in the same transaction, and a replay releases nothing more.

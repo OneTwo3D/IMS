@@ -103,7 +103,7 @@ function makePort(seed: Seed) {
 
 function ambiguousLink(overrides: Partial<WmsPushAmbiguousCreateLink> = {}): WmsPushAmbiguousCreateLink {
   return {
-    id: 'link-1', orderId: 'so-1', lastError: 'parked', attempts: 1, pushedAt: null, externalOrderId: null,
+    id: 'link-1', orderId: 'so-1', lastError: 'parked', attempts: 1, dispatchedCallFloor: 1, pushedAt: null, externalOrderId: null,
     order: { ...candidate(), shipFromWarehouseId: 'wh-1' },
     ...overrides,
   }
@@ -459,7 +459,7 @@ test('H1/H2/H4: the happy paths are unchanged (a NEW order is still cancelled an
 test('H4/H2: a live link carrying a hold or cancel notice reaches the inbox as what it is, with the instruction instead of a Replay', async () => {
   const { buildBlockedWmsPushRow } = await import('../lib/domain/wms/push-recovery-affordance.ts')
   const base = {
-    orderId: 'so-1', connector: 'mintsoft', state: 'SYNCED', attempts: 0, externalOrderId: 'wms-1', pushedAt: new Date(),
+    orderId: 'so-1', connector: 'mintsoft', state: 'SYNCED', attempts: 0, dispatchedCallFloor: 0, externalOrderId: 'wms-1', pushedAt: new Date(),
     lastError: 'past NEW', lastAttemptAt: new Date(), order: { id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null },
   }
   const hold = buildBlockedWmsPushRow({ ...base, holdNoticeAt: new Date() })

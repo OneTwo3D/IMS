@@ -6,7 +6,7 @@ import { isInvoiceGoneDeferral, unwindReversesAllocatedDebit, unwindRefusalAlloc
 
 const journaled = new Date('2026-11-20T12:00:00Z')
 function link(over: Partial<NoRefundCloseWmsLink> = {}): NoRefundCloseWmsLink {
-  return { state: 'SYNCED', externalOrderId: 'M-1', attempts: 1, pushedAt: journaled, despatchSettledAt: null, scopeOpen: false, sentScopeDespatched: false, ...over }
+  return { state: 'SYNCED', externalOrderId: 'M-1', dispatchedCallFloor: 1, pushedAt: journaled, despatchSettledAt: null, scopeOpen: false, sentScopeDespatched: false, ...over }
 }
 function facts(over: Partial<NoRefundCloseFacts> = {}): NoRefundCloseFacts {
   return {
@@ -32,12 +32,12 @@ const REFUSALS: Array<[string, Partial<NoRefundCloseFacts>, RegExp]> = [
   ['a settled stamp alone proves nothing was left', { wmsLink: link({ despatchSettledAt: journaled }) }, /Check with the warehouse first/],
   ['a plain SYNCED link (not despatch-settled)', { wmsLink: link() }, /has not finished despatching/],
   ['a MERGED link not despatch-settled', { wmsLink: link({ state: 'MERGED' }) }, /has not finished despatching/],
-  ['a warehouse create still pending', { wmsLink: link({ state: 'PENDING_CREATE', externalOrderId: null, pushedAt: null, attempts: 0 }) }, /has not finished despatching/],
+  ['a warehouse create still pending', { wmsLink: link({ state: 'PENDING_CREATE', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 0 }) }, /has not finished despatching/],
   ['settled but part of the sent scope undespatched', { wmsLink: link({ despatchSettledAt: journaled, sentScopeDespatched: false }) }, /Check with the warehouse first/],
   ['settled but the sent scope changed afterwards', { wmsLink: link({ despatchSettledAt: journaled, sentScopeDespatched: true, scopeOpen: true }) }, /Check with the warehouse first/],
   ['DEAD_LETTER with a warehouse id recorded', { wmsLink: link({ state: 'DEAD_LETTER' }) }, /Check with the warehouse first/],
-  ['DEAD_LETTER after a create was dispatched (no id learned)', { wmsLink: link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 3 }) }, /Check with the warehouse first/],
-  ['VALIDATION_FAILED that may have reached the warehouse', { wmsLink: link({ state: 'VALIDATION_FAILED', attempts: 1, externalOrderId: null, pushedAt: null }) }, /Check with the warehouse first/],
+  ['DEAD_LETTER after a create was dispatched (no id learned)', { wmsLink: link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 3 }) }, /Check with the warehouse first/],
+  ['VALIDATION_FAILED that may have reached the warehouse', { wmsLink: link({ state: 'VALIDATION_FAILED', dispatchedCallFloor: 1, externalOrderId: null, pushedAt: null }) }, /Check with the warehouse first/],
   ['already refunded in full', { refundStatus: 'FULL' }, /refunded in full/],
   ['on hold', { status: 'ON_HOLD' }, /Release the hold/],
   ['already completed', { status: 'COMPLETED' }, /COMPLETED/],
@@ -58,8 +58,8 @@ test('a push link that leaves no live warehouse order does not block', () => {
   const shipped = [{ status: 'SHIPPED', shipmentJournalDate: journaled }]
   for (const wmsLink of [
     link({ state: 'CANCELLED' }),
-    link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, attempts: 0 }),
-    link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, attempts: 0 }),
+    link({ state: 'DEAD_LETTER', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 0 }),
+    link({ state: 'VALIDATION_FAILED', externalOrderId: null, pushedAt: null, dispatchedCallFloor: 0 }),
     link({ state: 'SYNCED', despatchSettledAt: journaled, sentScopeDespatched: true }),
     link({ state: 'MERGED', despatchSettledAt: journaled, sentScopeDespatched: true }),
     link({ state: 'SYNCED', despatchSettledAt: null, sentScopeDespatched: true }), // whole-order link: no settled stamp in the default mode
@@ -67,8 +67,8 @@ test('a push link that leaves no live warehouse order does not block', () => {
 })
 
 test('createNeverDispatched agrees with the push sweep\'s own answers (wmsOrderMayExist / wmsCreateOutcomeIsAmbiguous / provesNoRemoteWmsCall)', () => {
-  for (const externalOrderId of [null, 'M-1']) for (const pushedAt of [null, journaled]) for (const attempts of [0, 1, 3]) {
-    const row = { externalOrderId, pushedAt, attempts }
+  for (const externalOrderId of [null, 'M-1']) for (const pushedAt of [null, journaled]) for (const dispatchedCallFloor of [0, 1, 3]) {
+    const row = { externalOrderId, pushedAt, dispatchedCallFloor }
     assert.equal(createNeverDispatched(row), !wmsOrderMayExist(row) && !wmsCreateOutcomeIsAmbiguous(row), JSON.stringify(row))
     assert.equal(createNeverDispatched(row), provesNoRemoteWmsCall({ ...row, state: 'VALIDATION_FAILED' }), JSON.stringify(row))
   }

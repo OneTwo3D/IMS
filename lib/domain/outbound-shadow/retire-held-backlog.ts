@@ -654,9 +654,11 @@ async function retireWmsPushLink(tx: Prisma.TransactionClient, item: RetirementI
     return { item, result: 'shadowed', detail: verdict.reason }
   }
   const parked = await tx.wmsOrderPushLink.updateMany({
-    where: { id: link.id, state: 'PENDING_CREATE', attempts: link.attempts, lastAttemptAt: link.lastAttemptAt, firstClaimedAt: link.firstClaimedAt, externalOrderId: null, pushedAt: null, ...linkCutoffWhere },
+    where: { id: link.id, state: 'PENDING_CREATE', attempts: link.attempts, dispatchedCallFloor: link.dispatchedCallFloor, lastAttemptAt: link.lastAttemptAt, firstClaimedAt: link.firstClaimedAt, externalOrderId: null, pushedAt: null, ...linkCutoffWhere },
     data: {
       state: 'AMBIGUOUS_CREATE',
+      // Parked as "a create may have left": the floor says so too, without spending a retry.
+      dispatchedCallFloor: Math.max(link.dispatchedCallFloor, 1),
       lastError: producerUnknownOutcomeNotice({ connector: item.destination, why: `The record does not show it was never sent: ${verdict.reason}.` }),
     },
   })
