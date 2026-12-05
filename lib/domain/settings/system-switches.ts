@@ -1,5 +1,6 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
+import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -188,6 +189,26 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // (it imports the database client); tests hold them equal to its keys.
   { ...booleanSwitch(INVOICE_BASIS_DEFERRAL_SWITCH_KEY, undefined, true), stampOnKey: INVOICE_BASIS_DEFERRAL_ENABLED_AT_KEY },
   booleanSwitch(REFUND_DELETE_SWITCH_KEY, undefined, true),
+  // The operator's record that the coupon-discount reclass journals (May to October, 200 to 220: posted by a tool outside IMS, so IMS holds no state for them) are posted and approved in the ledger.
+  // It is the prerequisite of the coupon-discount switch below (the refusal hook): off, nothing can turn that switch on.
+  booleanSwitch(COUPON_RECLASS_JOURNALS_POSTED_KEY, undefined, true),
+  // Coupon discounts on the discount account (lib/domain/accounting/coupon-discount-shape.ts). ADMIN: it changes the lines IMS posts to the LIVE ledger. Turning it ON stamps the instant
+  // (`stampOnKey`, the effective date): only invoices built at or after it take the new shape, so invoices already posted keep theirs (their credit notes are unchanged). Refused until the
+  // reclass journals are recorded as posted, and with Xero sync on while the discount account is unmapped. Credit notes and refunds against a new-shape invoice REFUSE until they are taught the shape.
+  {
+    ...booleanSwitch(COUPON_DISCOUNT_SWITCH_KEY, [{
+      key: COUPON_RECLASS_JOURNALS_POSTED_KEY,
+      value: 'true',
+      why: 'the coupon-discount reclass journals (200 to 220) must be posted and approved in the ledger first, or the discounts they move would be counted twice; record that with settings:set once they are',
+    }], true),
+    stampOnKey: COUPON_DISCOUNT_ENABLED_AT_KEY,
+    requiresMappedSettings: {
+      whenKey: 'xero_sync_enabled',
+      whenValue: 'true',
+      settings: [{ key: 'xero_discount_account', label: 'Discounts Given' }],
+      why: 'the coupon discount is posted as a negative line on the discount account; with it unmapped an invoice would keep its discount netted into sales',
+    },
+  },
   {
     ...booleanSwitch(LANDED_FLOOR_COGS_SWITCH_KEY, undefined, true),
     requiresMappedSettings: {

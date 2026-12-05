@@ -465,6 +465,15 @@ test('A TAXABLE XERO LINE COUNTS ONLY WITH A PROVEN CLASSIFICATION: no account c
   assert.deepEqual([noSales.xero.calls.length, noSales.woo.calls.length], [0, 0])
 })
 
+// The coupon discount shape (lib/domain/accounting/coupon-discount-shape.ts): goods gross on the sales account and the coupon as a taxable negative line on the discount account. The VAT per
+// tax type is the same as the netted invoice's, so R12 reads the same figures from either shape, and a mixed month (old and new shape invoices) still passes.
+test('R12 READS A COUPON-DISCOUNT-SHAPE INVOICE LIKE A NETTED ONE: the same VAT per period and tax type, alone and mixed with netted invoices', async () => {
+  const netted = standard({ xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }]), invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]), invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }])] })
+  assert.deepEqual(reasons(await run(netted.ctx)), ['pass'])
+  const split = standard({ ims: { discountAccount: '270' }, xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 70 }, { type: 'OUTPUT2', tax: -10, account: '270' }]), invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]), invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 55 }, { type: 'OUTPUT2', tax: -5, account: '270' }])] })
+  assert.deepEqual(reasons(await run(split.ctx)), ['pass'])
+})
+
 // [mutation: the Xero or WooCommerce reconciliation of an order against its own total removed]
 test('A MISSING VAT AMOUNT CANNOT HIDE: a Xero invoice with TotalTax 20 and no lines, or a store order whose tax lines do not add up to its total_tax, makes the item unreadable, never a pass', async () => {
   const xero = standard({ xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }]), invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]), invoice(4, '2026-09-25', [], { TotalTax: 20, SubTotal: 0, Total: 20 }), invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }])] })

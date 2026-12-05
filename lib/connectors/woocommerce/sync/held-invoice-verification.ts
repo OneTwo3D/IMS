@@ -9,6 +9,7 @@
  * each is compared with what the order gives now. Also: the fee markers (a no-tax fee line stays a no-tax fee line), the shipping amount and the order-level discount; and, for a treated hold, that the lines beyond the order's own are exactly the VAT line and
  * the rounding line the treatment adds, and that the document still totals the order. A payload that does not carry what is needed to compare (a missing or unreadable figure) cannot be verified and does not match: fail closed.
  */
+import { COUPON_DISCOUNT_PAYLOAD_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { predictedUntaxedTotal, type TreatableLine, type TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
@@ -160,7 +161,8 @@ export type { TreatableLine }
 //  reference: the order number as the shop prefixes it, an identity label that decides no amount, account or date.
 //  invoiceNumber: given by WooCommerce when the hold is released; it is not in a parked payload until then.
 //  _euVatTreatment: the treatment marker; its facts are compared by the checks that read it and its effects are the lines compared here.
-const FRESH_COMPARE_EXCLUDED = new Set(['contactName', 'contactEmail', 'reference', 'invoiceNumber', '_euVatTreatment'])
+// `_couponDiscountToAccount` is the shape the parked invoice was BUILT in (recorded per invoice): a hold parked before the switch went on keeps its shape, and one parked after keeps it too.
+const FRESH_COMPARE_EXCLUDED = new Set(['contactName', 'contactEmail', 'reference', 'invoiceNumber', '_euVatTreatment', COUPON_DISCOUNT_PAYLOAD_KEY])
 // Stored to eight places: an exchange rate that has more places than the column holds is the same rate.
 const RATE_KEYS = ['currencyRateToBase', '_paymentSettlementRateToBase'] as const
 

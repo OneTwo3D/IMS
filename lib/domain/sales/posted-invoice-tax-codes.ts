@@ -18,6 +18,7 @@ import type { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-connection-provenance'
 import { ledgerStanding, NAMES_A_DOCUMENT_WHERE, PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, payloadHasCouponDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
@@ -49,7 +50,7 @@ const PROJECTED_SCALAR_KEYS = [
   'shippingAmount', 'shippingAccountCode', 'shippingTaxType', 'shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis',
   'discountAmount', 'discountAccountCode', 'discountTaxType', 'discountTaxRateId', 'discountTaxRateBasis', 'discountPostedFromRateId', 'discountPostedFromRateBasis',
   // The row's origin stamp (a compacted row's origin check reads it from the payload beside the column), the EU treatment record and the posting mode: none of them personal.
-  ACCOUNTING_PAYLOAD_CONNECTION_KEY, '_euVatTreatment', '_postingMode',
+  ACCOUNTING_PAYLOAD_CONNECTION_KEY, '_euVatTreatment', '_postingMode', COUPON_DISCOUNT_PAYLOAD_KEY,
 ] as const
 
 function pick(source: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -113,6 +114,8 @@ export type PostedInvoiceTaxCodes = {
   rateIdsByCode: ReadonlyMap<string, ReadonlyArray<{ rateId: string; basis: 'sales_line' | 'plain' }>>
   /** code -> the normalised percentages of those rates, filled by the reader (empty from the pure parse). */
   ratesByCode: ReadonlyMap<string, ReadonlySet<string>>
+  /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
+  couponDiscountToAccount?: boolean
   /** Rates the record gives two different codes (in its goods lines or its discount parts): never guessed, and a refund of such a rate is refused (`postedCodesAmbiguityRefusal`). */
   ambiguousRateIds: ReadonlySet<string>
 }
@@ -189,6 +192,7 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     rateIdsByCode,
     ratesByCode: new Map(),
     ambiguousRateIds,
+    ...(payloadHasCouponDiscountShape(record) ? { couponDiscountToAccount: true } : {}),
   }
 }
 

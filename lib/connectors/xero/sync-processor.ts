@@ -95,6 +95,8 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { postedInvoicedAt } from '@/lib/domain/accounting/posted-invoice-date'
 import { refuseUnreconciledDocument } from '@/lib/domain/accounting/document-tax-reconciliation'
 import { purchaseDocumentTaxTypeRefusal } from '@/lib/domain/accounting/purchase-document-tax-types'
+import { payloadHasCouponDiscountShape, couponShapeUpdateRefusal } from '@/lib/domain/accounting/coupon-discount-shape'
+import { readPostedInvoiceRecord } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
 import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import {
@@ -7527,6 +7529,7 @@ export async function processClaimedEntry(
         ...(Array.isArray(payload.discountParts) ? { discountParts: payload.discountParts as Array<{ amount: number; taxType?: string }> } : {}),
         lineAmountsIncludeTax: payload.lineAmountsIncludeTax as boolean | undefined,
         reference: payload.reference as string | undefined,
+        ...(payloadHasCouponDiscountShape(payload) ? { couponDiscountToAccount: true } : {}),
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
@@ -7548,6 +7551,11 @@ export async function processClaimedEntry(
       const accountingInvoiceId = payload.accountingInvoiceId as string | undefined
       if (!accountingInvoiceId) {
         return { success: false, error: 'Missing accountingInvoiceId for SALES_INVOICE_UPDATE' }
+      }
+      // An invoice posted with its coupon discount on the discount account is not rebuilt in the netted shape: refused until updates know the shape (the update payload never carries it).
+      if (referenceType === 'SalesOrder' && !payloadHasCouponDiscountShape(payload)) {
+        const posted = await readPostedInvoiceRecord(db, referenceId, accountingInvoiceId, { allowPendingUpdate: true })
+        if (posted.codes?.couponDiscountToAccount === true) return { success: false, error: couponShapeUpdateRefusal(String(payload.invoiceNumber ?? '(no number)')) }
       }
       const salesDeleting = await pendingDocumentDeletionRefusal(accountingInvoiceId, 'update')
       if (salesDeleting) return { success: false, error: salesDeleting }
@@ -7581,6 +7589,7 @@ export async function processClaimedEntry(
         ...(Array.isArray(payload.discountParts) ? { discountParts: payload.discountParts as Array<{ amount: number; taxType?: string }> } : {}),
         lineAmountsIncludeTax: payload.lineAmountsIncludeTax as boolean | undefined,
         reference: payload.reference as string | undefined,
+        ...(payloadHasCouponDiscountShape(payload) ? { couponDiscountToAccount: true } : {}),
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
       }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(null, payload as Record<string, unknown>, 'update'), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }
