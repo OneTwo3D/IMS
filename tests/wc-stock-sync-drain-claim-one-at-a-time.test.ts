@@ -20,7 +20,7 @@ let pushThrows = false
 const forcedEnqueues: Array<{ productId: string; force: unknown }> = []
 
 mock.module('@/lib/db', {
-  namedExports: { db: { $queryRaw: async () => [], integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null, findMany: async (a: { where: { OR?: unknown; status?: string } }) => (a.where.OR || a.where.status ? [] : newerGenerationRows) }, stockSyncJob: { findMany: async () => [] }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
+  namedExports: { db: { $queryRaw: async () => [], integrationOutbox: { updateMany: async () => ({ count: 1 }), findUnique: async () => null, findMany: async (a: { where: { status?: string; idempotencyKey?: { in?: string[] } } }) => (a.where.status || a.where.idempotencyKey?.in?.some((k) => !/:g[0-9]+$/.test(k)) ? [] : newerGenerationRows.filter((r) => a.where.idempotencyKey?.in?.includes(r.idempotencyKey))) }, stockSyncJob: { findMany: async () => [] }, stockSyncState: { upsert: async () => ({}) }, productComponent: { findMany: async () => [] } } },
 })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined, logActivityPersisted: async () => true } })
 mock.module('@/lib/connectors/woocommerce/producer-egress', { namedExports: { wooDrainHold: () => ({ held: false }) } })
