@@ -14,7 +14,7 @@ const row = (over: Record<string, unknown> = {}) => ({
   CanApplyToAssets: false, CanApplyToEquity: false, CanApplyToExpenses: false, CanApplyToLiabilities: false, CanApplyToRevenue: true,
   TaxComponents: [{ Name: 'VAT', Rate: 20, IsCompound: false, IsNonRecoverable: false }], ...over,
 })
-const body = (...rows: unknown[]) => ({ Id: 'x', Status: 'OK', ProviderName: 'p', DateTimeUTC: '/Date(1)/', TaxRates: rows })
+const body = (...rows: unknown[]) => ({ Id: '5f1c9a2e-3b4d-4e6f-8a7b-0c1d2e3f4a5b', Status: 'OK', ProviderName: 'p', DateTimeUTC: '/Date(1)/', TaxRates: rows })
 const refused = (b: unknown) => { const r = parseXeroTaxRateList(b); assert.equal(r.ok, false, String(JSON.stringify(b)).slice(0, 200)); return r.ok ? '' : r.reason }
 
 test('a well-formed body is read exactly: every field kept, decimals as six-place text, absent optional fields as null', () => {
@@ -155,4 +155,27 @@ test('the drift comparison sees the list as it always did: no DELETED or ARCHIVE
   const view = driftViewOfList(parsed(row(), row({ TaxType: 'D', Status: 'DELETED' }), row({ TaxType: 'A', Status: 'ARCHIVED' }), row({ TaxType: 'P', Name: 'Pending', Status: 'PENDING' }), row({ TaxType: 'C', Name: 'Compound', TaxComponents: [{ Name: 'a', Rate: 5 }, { Name: 'b', Rate: 7.5, IsCompound: true }] })))
   assert.deepEqual(view.map((rate) => rate.Name), ['Standard VAT', 'Pending', 'Compound'])
   assert.deepEqual(view[2]!.TaxComponents, [{ Name: 'a', Rate: 5, IsCompound: false, IsNonRecoverable: false }, { Name: 'b', Rate: 7.5, IsCompound: true, IsNonRecoverable: false }])
+})
+
+test('the envelope metadata (Id, ProviderName, DateTimeUTC, Status) is validated when present; a malformed one refuses the whole body', () => {
+  const ok = (over: Record<string, unknown>) => assert.equal(parseXeroTaxRateList({ ...body(row()), ...over }).ok, true, JSON.stringify(over))
+  ok({ DateTimeUTC: '/Date(1733400000000+0000)/' })
+  ok({ DateTimeUTC: '2026-12-05T10:11:12.123' })
+  ok({ DateTimeUTC: '2026-12-05T10:11:12Z' })
+  ok({ Id: '5F1C9A2E-3B4D-4E6F-8A7B-0C1D2E3F4A5B' })
+  for (const key of ['Id', 'ProviderName', 'DateTimeUTC', 'Status']) {
+    const rest = { ...body(row()) } as Record<string, unknown>
+    delete rest[key]
+    assert.equal(parseXeroTaxRateList(rest).ok, true, `missing ${key} is allowed`)
+  }
+  const cases: Array<[string, unknown[], RegExp]> = [
+    ['Id', ['x', '', 5, null, '5f1c9a2e-3b4d-4e6f-8a7b-0c1d2e3f4a5', {}], /Id is not a UUID/],
+    ['ProviderName', ['', '  ', 5, null, 'a\nb', 'x'.repeat(129)], /ProviderName/],
+    ['DateTimeUTC', ['', 'yesterday', 5, null, '/Date(abc)/', '/Date(1)', '2026-13-45T00:00:00Z', '2026-12-05', {}], /DateTimeUTC/],
+    ['Status', ['ERROR', 'ok', 5, null, ''], /status is not OK/],
+  ]
+  for (const [key, values, reason] of cases) {
+    for (const value of values) assert.match(refused({ ...body(row()), [key]: value }), reason, `${key}=${JSON.stringify(value)}`)
+  }
+  assert.ok(!refused({ ...body(row()), Id: 'secret-body-value' }).includes('secret'), 'a refusal names no body value')
 })
