@@ -178,6 +178,11 @@ export type RecordRefusalOptions = {
    */
   withSavepoint?: <T>(fn: () => Promise<T>) => Promise<T>
   /**
+   * For a caller that ROLLS ITS OWN TRANSACTION BACK when this write fails (the bill payment guard retires its row in the same transaction): the sentence
+   * that replaces "the refusal itself stands and the inbox will not list it", which would be false there. Said at the same ERROR level.
+   */
+  failureConsequence?: string
+  /**
    * o3d-j625 r9 — WHEN THE REFUSAL WAS DECIDED, not when it is being written. The enqueue funnels pass the
    * moment the enqueue began; every other site gets the moment this call began.
    *
@@ -282,7 +287,9 @@ async function guarded(
       tag: 'accounting',
       level: 'ERROR',
       description:
-        `IMS refused an accounting posting and could not record it as outstanding work (${what}). The `
+        options?.failureConsequence
+          ? `IMS refused an accounting posting and could not record it as outstanding work (${what}): ${key.type} for ${key.referenceType} ${key.referenceId}. ${options.failureConsequence} Cause: ${error instanceof Error ? error.message : String(error)}`
+          : `IMS refused an accounting posting and could not record it as outstanding work (${what}). The `
         + `refusal itself stands and is in the accounting activity log, but the exception inbox will NOT `
         + `list it: ${key.type} for ${key.referenceType} ${key.referenceId}. Cause: ${error instanceof Error ? error.message : String(error)}`,
       metadata: { ...key, error: error instanceof Error ? error.message : String(error) },

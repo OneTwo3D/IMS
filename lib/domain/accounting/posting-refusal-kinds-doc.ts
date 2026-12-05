@@ -16,12 +16,13 @@ const HEADINGS: Record<RefusalClearing, string> = {
   // what stops IMS queueing the posting while the operator is in the ledger, and it is the step the previous
   // wording left out entirely.
   retried: `**IMS retries it, but the retry can get stuck** — press *Take for hand posting* first (that cancels IMS\'s own queued attempt and stops it queueing another), then ${GENERIC_HAND_POST_STEP}, then *Mark as handled*.`,
+  cancelled: `**IMS cancelled it and does not retry it** — press *Take for hand posting* first, then ${GENERIC_HAND_POST_STEP}, then *Mark as handled* (which does not stop IMS queueing the next posting of that document, because the key is shared).`,
   manual: `**Nothing in IMS posts it again** — press *Take for hand posting* first, then ${GENERIC_HAND_POST_STEP}, then *Mark as handled* (which also stops IMS ever posting it).`,
 }
 
 export function renderPostingRefusalKindsDoc(): string {
   const lines: string[] = [POSTING_REFUSAL_KINDS_DOC_BEGIN]
-  for (const clearing of ['auto', 'retried', 'manual'] as const) {
+  for (const clearing of ['auto', 'retried', 'manual', 'cancelled'] as const) {
     lines.push('', HEADINGS[clearing], '', '| Refused posting | Why |', '| --- | --- |')
     for (const [kind, spec] of Object.entries(POSTING_REFUSAL_KINDS) as Array<[PostingRefusalKind, (typeof POSTING_REFUSAL_KINDS)[PostingRefusalKind]]>) {
       if (spec.clearing !== clearing) continue

@@ -1592,7 +1592,7 @@ export function ExceptionsClient({ data }: Props) {
                     {/* o3d-j625 r16: settling by hand is a two-step ACT. Until the posting is taken there is
                         no Mark-as-handled to press — the server refuses one without a claim, and offering a
                         button that always refuses is the "instruction that ends in a refusal" r14 banned. */}
-                    {(row.clearing === 'manual' || row.clearing === 'retried') && row.handPostClaim === null ? (
+                    {(row.clearing === 'manual' || row.clearing === 'retried' || row.clearing === 'cancelled') && row.handPostClaim === null ? (
                       <Button
                         type="button"
                         variant="outline"
