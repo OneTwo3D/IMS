@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { cursorRaw } from './helpers/cursor-raw'
 import test, { mock } from 'node:test'
+import { serveWcOrders, type StoreOrder } from './helpers/wc-order-store'
 import type { WcFullProduct } from '../lib/connectors/woocommerce/sync/types.ts'
 import { describeWcPageWalkCeilingStall } from '@/lib/connectors/woocommerce/api'
 import { createProductContentDelegate } from './helpers/product-content-delegate.ts'
@@ -165,10 +166,16 @@ let nextId = 1
 let variationPages: Record<string, Row[]> = {}
 /** Pages served for GET /products — only the bulk-cursor test needs a non-empty one. */
 let productPages: Record<string, Row[]> = {}
+/** When set, answers GET /products instead of the honest store built from `productPages`. */
+let productServe: ((params: Record<string, string>) => Row[]) | null = null
+/** The `x-wp-total` for a `productServe` query (the whole matching count, not the page); absent means the page length. */
+let productServeTotal: ((params: Record<string, string>) => number) | null = null
 /** GET /products/<id> answers, keyed by the full path; an `error` string makes the fetch fail. */
 let productById: Record<string, { data?: Row; error?: string }> = {}
 /** Every `Setting` row a test pre-seeds or the code under test writes (the cursor and the buried-products list). */
 const settingValues = new Map<string, string>()
+/** The last value the code under test wrote to each pull cursor (kept apart from `settingValues`, which a later run in the same test reads back). */
+const cursorWrites = new Map<string, string>()
 /** Every GET path the connector asked for, in order. */
 const fetchedPaths: string[] = []
 
@@ -202,8 +209,17 @@ mock.module('@/lib/connectors/woocommerce/api', {
         return { data: variationPages[page] ?? [], totalPages: 1, totalItems: 0, error: null }
       }
       if (path === '/products') {
-        const rows = productPages[page] ?? []
-        return { data: rows, totalPages: Object.keys(productPages).length || 1, totalItems: rows.length, error: null }
+        // The walk pages by keyset on modification time, so the store honours `modified_after` / `modified_before` / `page` / `orderby=modified`.
+        // `productPages` is the catalogue (pages are flattened); a row with no `date_modified_gmt` is stamped one fixed second.
+        if (productServe) {
+          const served = productServe(params)
+          return { data: served, totalPages: 1, totalItems: productServeTotal ? productServeTotal(params) : served.length, error: null }
+        }
+        const catalogue = Object.values(productPages).flat().map((row) => ({ date_modified_gmt: '2026-11-02T00:00:00', ...row })) as StoreOrder[]
+        const rows = serveWcOrders(catalogue, params) as unknown as Row[]
+        // x-wp-total is the count of the whole query, not of the page.
+        const total = serveWcOrders(catalogue, { ...params, per_page: '1000000', page: '1' }).length
+        return { data: rows, totalPages: 1, totalItems: total, error: null }
       }
       return { data: [], totalPages: 1, totalItems: 0, error: null }
     },
@@ -796,7 +812,7 @@ const txClient = {
     deleteMany: async ({ where }: { where: { key: string } }) => ({ count: settingValues.delete(where.key) ? 1 : 0 }),
     findUnique: async ({ where }: { where: { key: string } }) => (settingValues.has(where.key) ? { key: where.key, value: settingValues.get(where.key) } : null),
   },
-  $executeRaw: cursorRaw((key) => { state.settingUpserts.push(key) }, async () => 1),
+  $executeRaw: cursorRaw((key, value) => { state.settingUpserts.push(key); cursorWrites.set(key, value) }, async () => 1),
 }
 
 const dbMock = {
@@ -913,6 +929,8 @@ function resetState() {
   beforeConflictsRecorded = null
   nextId = 1
   productPages = {}
+  productServe = null
+  productServeTotal = null
   productById = {}
   settingValues.clear()
   fetchedPaths.length = 0
@@ -3177,16 +3195,20 @@ function skulessProduct(id: number): Row {
   return { id, sku: '', name: `No SKU ${id}`, type: 'simple' } as unknown as Row
 }
 
-/** A store that answers every page with one product — it never returns an empty page. */
-function neverEndingStore(): Record<string, Row[]> {
+/**
+ * A store that never answers with an empty page and whose rows never move the position: every request returns one new SKU-less product
+ * stamped inside the safety margin of the stored cursor. The walk can make no progress, so the ceiling stall is a true stall.
+ */
+function neverEndingStore(): (params: Record<string, string>) => Row[] {
   let id = 1
-  return new Proxy({}, { get: () => [skulessProduct(id++)] }) as Record<string, Row[]>
+  return () => [{ ...skulessProduct(id++), date_modified_gmt: '2026-11-01T00:00:30' } as unknown as Row]
 }
 
 test('[round 3] a walk that never reaches an empty page does NOT advance the cursor', async () => {
   const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   resetState()
-  productPages = neverEndingStore()
+  seedCursorRun()
+  productServe = neverEndingStore()
 
   const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
 
@@ -3206,7 +3228,8 @@ test('[round 3] running out of ceiling is escalated as a STALL, not left as one 
   // retried" and blamed an unreadable page-count header; both are the wrong diagnosis here.
   const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
   resetState()
-  productPages = neverEndingStore()
+  seedCursorRun()
+  productServe = neverEndingStore()
 
   const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
 
@@ -3216,6 +3239,134 @@ test('[round 3] running out of ceiling is escalated as a STALL, not left as one 
   assert.match(String(stall[0].description), /RETRYING CANNOT CLEAR IT/)
   assert.match(String(stall[0].description), /last_wc_product_reconcile_at/, 'and it names the cursor that is stuck')
   assert.equal(result.errors[0], stall[0].description, 'the sync error and the escalation are one sentence, not two')
+})
+
+test('[keyset] a ceiling stall WITH progress carries the cursor to the proven position and warns; the poll cursor does not follow', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  // One new SKU-less product per request, each an hour later than the last: the walk never ends, but its position moves.
+  let n = 0
+  productServe = () => { n++; return [{ ...skulessProduct(n), date_modified_gmt: new Date(Date.parse('2026-11-02T00:00:00Z') + n * 2 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, '') } as unknown as Row] }
+
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+
+  assert.deepEqual(result.errors, [], 'a partial advance is not a sync error')
+  assert.equal(state.settingUpserts.includes(CURSOR), true, 'the cursor moved to the proven boundary')
+  assert.equal(state.settingUpserts.includes('last_wc_product_sync_at'), false, 'an unfinished reconcile does not carry the poll cursor')
+  const advanced = Date.parse(cursorWrites.get(CURSOR) ?? '')
+  assert.ok(advanced > Date.parse('2026-11-01T00:00:00.000Z'), 'later than the stored cursor')
+  assert.ok(advanced <= Date.parse('2026-11-02T00:00:00Z') + n * 2 * 3_600_000 - 65 * 60_000, 'never past the newest row read less the margin')
+  assert.equal(state.activity.filter((e) => e.action === 'wc_product_sync_ceiling_partial_advance' && e.level === 'WARNING').length, 1)
+  assert.deepEqual(state.activity.filter((e) => e.action === 'wc_product_sync_ceiling_stall'), [])
+})
+
+test('[keyset] a store that ignores orderby=modified raises an ERROR but the run FALLS BACK to the plain full walk (all pages) and still advances', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  // 150 products served NEWEST FIRST whatever was asked, days apart; the plain walk pages them by `page`.
+  const all = Array.from({ length: 150 }, (_, i) => ({ ...skulessProduct(i + 1), date_modified_gmt: new Date(Date.parse('2026-12-01T00:00:00Z') - i * 86_400_000).toISOString().replace(/\.\d{3}Z$/, '') })) as unknown as Row[]
+  const asked: Array<Record<string, string>> = []
+  productServe = (params) => {
+    asked.push({ ...params })
+    const page = Number(params.page)
+    const isWindow = params.modified_before !== undefined
+    return isWindow ? [] : all.slice((page - 1) * 100, page * 100)
+  }
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+  assert.equal(state.activity.filter((e) => e.action === 'wc_product_sync_unordered_read' && e.level === 'ERROR').length, 1, 'visible')
+  assert.deepEqual(result.errors, [], 'the fallback walk ended cleanly, so the run is not held')
+  assert.equal(state.settingUpserts.includes(CURSOR), true, 'and the cursor advances, as before the keyset walk')
+  assert.ok(asked.some((p) => p.orderby === 'id' && p.page === '2' && p.modified_before === undefined), 'the fallback reads every page, in id order')
+  assert.ok(result.skipped >= 150, 'every product of both pages was handled')
+})
+
+test('[keyset] a product with NO readable date_modified_gmt is imported, never holds the run, and is named in one WARNING (cursorless walk too)', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  for (const bad of [undefined, '', '-0001-11-30T00:00:00']) {
+    resetState()
+    cursorWrites.clear()
+    productPages = {
+      '1': [
+        { ...skulessProduct(77), date_modified_gmt: '2026-11-02T00:00:00' } as unknown as Row,
+        { ...skulessProduct(78), date_modified_gmt: bad } as unknown as Row,
+      ],
+    }
+    const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+    assert.deepEqual(result.errors, [], `${String(bad)}: no hold`)
+    assert.equal(result.skipped, 2, `${String(bad)}: both read`)
+    assert.equal(state.settingUpserts.includes(CURSOR), true, `${String(bad)}: the cursor advances`)
+    const warn = state.activity.filter((e) => e.action === 'wc_product_sync_unplaceable_modified')
+    assert.equal(warn.length, 1)
+    assert.match(String(warn[0].description), /id 78/)
+    assert.deepEqual(state.activity.filter((e) => e.action === 'wc_product_sync_unordered_read'), [])
+  }
+})
+
+test('[keyset] a tied product the store drops under modified order every time is still imported through the id window', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  // 130 SKU-less products tied on one second; id 5 is never served under orderby=modified (the store's tie order drops it every time).
+  const tied = Array.from({ length: 130 }, (_, i) => ({ ...skulessProduct(i + 1), date_modified_gmt: '2026-11-02T00:00:00' })) as unknown as StoreOrder[]
+  productServe = (params) => {
+    const all = params.orderby === 'modified' ? tied.filter((row) => row.id !== 5) : tied
+    return serveWcOrders(all, params) as unknown as Row[]
+  }
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+  assert.deepEqual(result.errors, [])
+  assert.equal(result.skipped, 130, 'every product incl. the dropped one was read (SKU-less rows count as skipped)')
+})
+
+test('[keyset] a burst larger than the page ceiling completes ACROSS runs, each run advancing the cursor with a WARNING', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  // 4500 products inside 30 minutes: far more than 40 requests can read.
+  const burst = Array.from({ length: 4500 }, (_, i) => ({ ...skulessProduct(i + 1), date_modified_gmt: new Date(Date.parse('2026-11-02T00:00:00Z') + (i % 1800) * 1000).toISOString().replace(/\.\d{3}Z$/, '') })) as unknown as StoreOrder[]
+  // Every row of a full read (per_page 100) is handed to the import loop; count-probe reads (per_page 1) hand over nothing that is not read again.
+  productServe = (params) => {
+    const out = serveWcOrders(burst, params) as unknown as Row[]
+    if (params.per_page !== '1') for (const row of out) handledIds.add((row as { id: number }).id)
+    return out
+  }
+  productServeTotal = (params) => serveWcOrders(burst, { ...params, per_page: '1000000', page: '1' }).length
+  const handledIds = new Set<number>()
+  let previousCursor = Date.parse('2026-11-01T00:00:00.000Z')
+  let runs = 0
+  let finished = false
+  while (runs < 30) {
+    runs++
+    const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile', pageCeiling: 40 }))
+    assert.deepEqual(result.errors, [], `run ${runs}: no permanent ERROR`)
+    const written = Date.parse(cursorWrites.get(CURSOR) ?? '')
+    assert.ok(written > previousCursor, `run ${runs}: the cursor moved forward (${written} > ${previousCursor})`)
+    previousCursor = written
+    if (!result.warnings?.length) { finished = true; break }
+    settingValues.set(CURSOR, cursorWrites.get(CURSOR)!)
+  }
+  assert.ok(finished, 'a run finally ended on an empty page')
+  assert.ok(runs > 1 && runs < 30, `completed in ${runs} runs`)
+  assert.equal(handledIds.size, 4500, 'every product was handled (distinct ids)')
+})
+
+test('[keyset] a FULL page of products with no readable modified date goes to the plain-walk fallback, not a permanent hold', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  const undated = Array.from({ length: 130 }, (_, i) => ({ ...skulessProduct(i + 1), date_modified_gmt: '-0001-11-30T00:00:00' })) as unknown as StoreOrder[]
+  const asked: Array<Record<string, string>> = []
+  productServe = (params) => { asked.push({ ...params }); return serveWcOrders(undated, params) as unknown as Row[] }
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+  assert.deepEqual(result.errors, [], 'no hold')
+  assert.equal(state.settingUpserts.includes(CURSOR), true, 'the cursor advances')
+  assert.equal(state.activity.filter((e) => e.action === 'wc_product_sync_unordered_read').length, 1, 'visible')
+  assert.ok(asked.some((p) => p.orderby === 'id' && p.page === '2'), 'the fallback paged on (orderby=id, page 2)')
 })
 
 test('[round 3] a walk that DOES reach an empty page advances the cursor and escalates nothing', async () => {

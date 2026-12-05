@@ -3,7 +3,9 @@
  */
 
 import { readWcHsCodeMirror } from './hs-code-mirror'
-import { advancePullCursor, wcPullCursorCandidate } from './read-cursor'
+import { advancePullCursor, describeWcPageWalkCeilingPartialAdvance, wcPartialAdvanceCursor, wcPullCursorCandidate } from './read-cursor'
+import { walkWcModifiedKeyset } from './modified-keyset-walk'
+import { parseWcGmtInstant } from './receipt-settlement-rate'
 import { readWcProductPushDecision } from './product-push-gate'
 import { readProductIdentifierSplitEnabled } from '@/lib/domain/products/identifier-split-flag'
 import { planWcIdentifierWrite, wcIdentifierSnapshot, wcResponseConfirmsMpn } from './product-identifiers'
@@ -2682,6 +2684,8 @@ export async function syncAllWcProducts(
   opts: {
     mode?: 'poll' | 'reconcile' | 'manual_reconcile'
     onProgress?: (progress: ProductSyncProgressSnapshot) => Promise<void> | void
+    /** Requests one run may make (default MAX_WC_PAGE_WALK_PAGES); lowered by tests to exercise the ceiling. */
+    pageCeiling?: number
   } = {},
 ): Promise<WcProductBulkSyncResult> {
   const result: WcProductBulkSyncResult = { synced: 0, skipped: 0, errors: [], permanentErrors: [] }
@@ -2689,6 +2693,7 @@ export async function syncAllWcProducts(
   const permanentConflictSkus: string[] = []
   const mode = opts.mode ?? 'poll'
   const onProgress = opts.onProgress
+  const pageCeiling = opts.pageCeiling ?? MAX_WC_PAGE_WALK_PAGES
   const cursorKey = mode === 'poll' ? 'last_wc_product_sync_at' : 'last_wc_product_reconcile_at'
   // The cursor this run may commit is fixed before its first WooCommerce read (see read-cursor.ts).
   const readStartedAtMs = Date.now()
@@ -2789,84 +2794,142 @@ export async function syncAllWcProducts(
     }
   }
 
+  // KEYSET WALK ON MODIFICATION TIME, not offsets (see modified-keyset-walk.ts). Offset paging over `orderby=modified` skipped a product
+  // whenever an already-read product was edited mid-walk (it moves to the end and every later offset drops by one), and WP_Query gives
+  // `post_modified` no tiebreak, so rows sharing a second could be dropped between pages. Every request is page 1 of
+  // `modified_after = <position>`, oldest first; ties at a boundary are read exhaustively by window.
   // THE CEILING, NOT THE HEADER. `totalPages` is progress text from here on: a store that sends an
   // empty or absent `x-wp-totalpages` used to end this walk after page one with NO error, and the
-  // cursor below advanced past every product it never asked for (o3d-xnwu).
-  while (page <= MAX_WC_PAGE_WALK_PAGES) {
-    await reportProgress(
-      `Fetching WooCommerce products... page ${page}${totalPages > 1 ? ` / ${totalPages}` : ''}`,
-    )
-
-    const params: Record<string, string> = {
-      per_page: '100',
-      page: String(page),
-      status: 'any',
-    }
-    if (modifiedAfter) params.modified_after = modifiedAfter
-
+  // cursor below advanced past every product it never asked for (o3d-xnwu). The walk ends on an EMPTY PAGE.
+  let latestPageVersion: Awaited<ReturnType<typeof snapshotProductSyncContext>>['syncVersion'] | undefined
+  const startPositionMs = modifiedAfter ? Date.parse(modifiedAfter) : NaN
+  const fetchProductsPage = async (params: Record<string, string>) => {
     // Snapshot BEFORE the page fetch, so the version travels with the payload it describes
     // (o3d-mlc7). Fetching first and snapshotting per-product cannot see a rebind that
     // landed between the two.
     const { creds: pageCreds, syncVersion: pageVersion } = await snapshotProductSyncContext()
+    latestPageVersion = pageVersion
     const { data, totalPages: tp, totalItems, error } = await wcFetch('/products', params, pageCreds)
-    if (error) {
-      result.errors.push(error)
-      await reportProgress(`Failed to fetch WooCommerce products: ${error}`)
-      break
-    }
-
+    if (error) return { rows: null, error }
     totalPages = tp
     if (totalItems > 0) totalProducts = totalItems
-    const products = data as WcFullProduct[]
-
-    // THE ONLY PROOF OF AN ENDING (o3d-xnwu). Checked before any work, so the empty page costs one
-    // request and contributes nothing; and checked instead of `page > totalPages`, so a store that
-    // says nothing readable about how many pages it has cannot truncate this walk silently.
-    if (products.length === 0) {
-      endedOnEmptyPage = true
-      break
-    }
-
-    if (totalProducts === 0) totalProducts = products.length
-
-    await reportProgress('Importing WooCommerce products...')
-
-    for (const product of products) {
-      if (!product.sku) {
-        processedProducts++
-        result.skipped++
-        await reportProgress(
-          totalProducts > 0
-            ? `Importing WooCommerce products... ${Math.min(totalProducts, processedProducts)} / ${totalProducts} processed`
-            : 'Importing WooCommerce products...',
-        )
-        continue
-      }
-      const r = await syncWcProductToIms(product, pageVersion)
+    const rows = data as WcFullProduct[]
+    if (rows.length > 0 && totalProducts === 0) totalProducts = rows.length
+    if (rows.length > 0) await reportProgress('Importing WooCommerce products...')
+    return { rows, error: null, total: totalItems }
+  }
+  /** The product's GMT modified time, or null when absent or not a real date (WooCommerce serves `0000-00-00` as nothing or as a year before 1). Such a product is imported but never places the position. */
+  const wcProductModifiedMs = (product: WcFullProduct): number | null => {
+    const raw = product.date_modified_gmt
+    if (typeof raw !== 'string' || raw === '') return null
+    const ms = parseWcGmtInstant(raw).getTime()
+    return Number.isNaN(ms) || ms < Date.parse('2000-01-01T00:00:00Z') ? null : ms
+  }
+  const importProduct = async (product: WcFullProduct) => {
+    if (!product.sku) {
       processedProducts++
-      if (r.success) {
-        result.synced++
-        if (storedConflictIds.has(product.id)) conflictDelta.remove.push({ id: product.id, at: new Date().toISOString() })
-      } else if (r.permanent) {
-        // The SAME classification the webhook path acts on (o3d-gtk). Re-importing this payload
-        // reaches the identical conflict, so it must not hold the cursor — but it is not swallowed
-        // either: it is counted, named in the loud line below, and already has a
-        // `PERMANENT_CONFLICT:`-prefixed FAILED row in the sync log written by syncWcProductToIms.
-        result.permanentErrors.push(`SKU ${product.sku}: ${r.error}`)
-        permanentConflictSkus.push(product.sku)
-        conflictDelta.add.push({ id: product.id, sku: product.sku })
-      } else {
-        result.errors.push(`SKU ${product.sku}: ${r.error}`)
-      }
-
+      result.skipped++
       await reportProgress(
         totalProducts > 0
           ? `Importing WooCommerce products... ${Math.min(totalProducts, processedProducts)} / ${totalProducts} processed`
           : 'Importing WooCommerce products...',
       )
+      return
+    }
+    // Rows are handled right after the page they came with, so this is the version that page was fetched at (o3d-mlc7).
+    const pageVersion = latestPageVersion
+    const r = await syncWcProductToIms(product, pageVersion)
+    processedProducts++
+    if (r.success) {
+      result.synced++
+      if (storedConflictIds.has(product.id)) conflictDelta.remove.push({ id: product.id, at: new Date().toISOString() })
+    } else if (r.permanent) {
+      // The SAME classification the webhook path acts on (o3d-gtk). Re-importing this payload
+      // reaches the identical conflict, so it must not hold the cursor — but it is not swallowed
+      // either: it is counted, named in the loud line below, and already has a
+      // `PERMANENT_CONFLICT:`-prefixed FAILED row in the sync log written by syncWcProductToIms.
+      result.permanentErrors.push(`SKU ${product.sku}: ${r.error}`)
+      permanentConflictSkus.push(product.sku)
+      conflictDelta.add.push({ id: product.id, sku: product.sku })
+    } else {
+      result.errors.push(`SKU ${product.sku}: ${r.error}`)
     }
 
-    page++
+    await reportProgress(
+      totalProducts > 0
+        ? `Importing WooCommerce products... ${Math.min(totalProducts, processedProducts)} / ${totalProducts} processed`
+        : 'Importing WooCommerce products...',
+    )
+  }
+  const walked = await walkWcModifiedKeyset<WcFullProduct>({
+    baseParams: { status: 'any' },
+    startPosition: Number.isFinite(startPositionMs) ? startPositionMs : null,
+    maxPages: pageCeiling,
+    onRequest: async (request) => {
+      page = request
+      await reportProgress(`Fetching WooCommerce products... page ${page}${totalPages > 1 ? ` / ${totalPages}` : ''}`)
+    },
+    fetchPage: fetchProductsPage,
+    getId: (product) => product.id,
+    getModified: wcProductModifiedMs,
+    handle: importProduct,
+  })
+  endedOnEmptyPage = walked.endedOnEmptyPage
+  page = walked.pages + 1
+  if (walked.error) {
+    result.errors.push(walked.error)
+    await reportProgress(`Failed to fetch WooCommerce products: ${walked.error}`)
+  }
+  // Products with no real modified time are imported but cannot place the position: say so once, naming them.
+  if (walked.unplaceable.length > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_sync_unplaceable_modified', tag: 'sync', level: 'WARNING',
+      description: `${walked.unplaceable.length} WooCommerce product(s) have no readable modified date (id ${walked.unplaceable.slice(0, 20).join(', ')}${walked.unplaceable.length > 20 ? ', ...' : ''}). `
+        + 'They were imported, but they cannot move the sync position, so they are re-read by a full walk. Re-saving them in WooCommerce stamps a modified date.',
+      metadata: { mode, cursorKey, ids: walked.unplaceable.slice(0, 50) },
+      resolveUser: false,
+    })
+  }
+  if (walked.windowShortfalls > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_sync_window_count_mismatch', tag: 'sync', level: 'WARNING',
+      description: `${walked.windowShortfalls} WooCommerce product window(s) held fewer distinct products than the store counted (products edited during the read explain this). Nothing was held back; the window was read in id order.`,
+      metadata: { mode, cursorKey },
+      resolveUser: false,
+    })
+  }
+  // MONOTONICITY GUARD. A store (or a plugin) that ignores `orderby=modified` serves rows in some other order, and a keyset position derived
+  // from that order runs ahead of unread rows. The ERROR is raised so it is visible, and THIS RUN FALLS BACK to the previous full walk (offset
+  // pages in the store's own creation-date order, from the stored cursor, no partial advance): the same behaviour as before the keyset walk, so
+  // product sync keeps working. The cursor advances only if that walk ends on an empty page.
+  let fallbackWalk = false
+  if ((!walked.ordered || walked.unplaceablePage) && !walked.error) {
+    fallbackWalk = true
+    const message = walked.unplaceablePage && walked.ordered
+      ? 'A whole page of WooCommerce products carried no readable modified date, so the sync position cannot be placed from it. This run fell back to the plain full walk with no partial advance. '
+        + 'The remedy is in the WooCommerce help page, under the products-with-no-modified-date section.'
+      : 'The WooCommerce product walk received rows that were not in ascending modified order, so the store is not honouring `orderby=modified` '
+      + '(a plugin that overrides the product sort order, or a site timezone / import that left the local and GMT modified dates more than an hour apart). '
+      + `This run fell back to the plain full walk from the cursor "${cursorKey}" with no partial advance. The remedy is in the WooCommerce help page, under the unordered-store section.`
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_sync_unordered_read', tag: 'sync', level: 'ERROR',
+      description: message,
+      metadata: { mode, cursorKey, modifiedAfter, pagesRead: walked.pages },
+      resolveUser: false,
+    })
+    endedOnEmptyPage = false
+    let fallbackPage = 1
+    while (fallbackPage <= pageCeiling) {
+      page = fallbackPage
+      // orderby=id explicitly: a plugin that only fills in a missing orderby cannot change this read, and new products append at the end.
+      const params: Record<string, string> = { per_page: '100', page: String(fallbackPage), status: 'any', orderby: 'id', order: 'asc' }
+      if (modifiedAfter) params.modified_after = modifiedAfter
+      const fetched = await fetchProductsPage(params)
+      if (fetched.error) { result.errors.push(fetched.error); break }
+      if ((fetched.rows ?? []).length === 0) { endedOnEmptyPage = true; break }
+      for (const product of fetched.rows ?? []) await importProduct(product)
+      fallbackPage++
+    }
   }
 
   // ONE LOUD LINE, and it is emitted BEFORE the cursor moves past these products (o3d-xbt) — in
@@ -2925,18 +2988,39 @@ export async function syncAllWcProducts(
   // next run rebuilds the identical `modified_after` window, re-reads the identical 100,000
   // products and stops in the identical place — for ever, never reaching what is past it. So it
   // says so, and it escalates, rather than logging one line that reads as "wait and it will clear".
+  //
+  // RECOVERY (this walk is keyset-paged, oldest-modified first): when the ceiling is hit with progress, the proven position (everything at or before
+  // it was read, rows observed ascending) is a sound place to resume from. The cursor is carried there (only if later than the stored one) and the run
+  // reports a WARNING that the backlog is not finished; the next run continues from it. With no proven position (the position never moved: more
+  // products within the safety margin of one modified time than the ceiling covers, or the order was not trusted) the ERROR stands.
   const ranOutOfCeiling = !endedOnEmptyPage && result.errors.length === 0
+  let partialCursor: string | null = null
   if (ranOutOfCeiling) {
-    result.errors.push(describeWcPageWalkCeilingStall('product', cursorKey))
-    await logActivity({
-      entityType: 'SYNC',
-      action: 'wc_product_sync_ceiling_stall',
-      tag: 'sync',
-      level: 'ERROR',
-      description: result.errors[result.errors.length - 1],
-      metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: MAX_WC_PAGE_WALK_PAGES },
-      resolveUser: false,
-    })
+    partialCursor = fallbackWalk ? null : wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value, Date.parse(wcPullCursorCandidate(readStartedAtMs)))
+    if (partialCursor) {
+      const message = describeWcPageWalkCeilingPartialAdvance('product', cursorKey, partialCursor)
+      result.warnings = [...(result.warnings ?? []), message]
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_product_sync_ceiling_partial_advance',
+        tag: 'sync',
+        level: 'WARNING',
+        description: message,
+        metadata: { mode, cursorKey, modifiedAfter, advancedTo: partialCursor, pagesRead: page - 1, ceiling: pageCeiling },
+        resolveUser: false,
+      })
+    } else {
+      result.errors.push(describeWcPageWalkCeilingStall('product', cursorKey))
+      await logActivity({
+        entityType: 'SYNC',
+        action: 'wc_product_sync_ceiling_stall',
+        tag: 'sync',
+        level: 'ERROR',
+        description: result.errors[result.errors.length - 1],
+        metadata: { mode, cursorKey, modifiedAfter, pagesRead: page - 1, ceiling: pageCeiling },
+        resolveUser: false,
+      })
+    }
   }
 
   // Record the burials and the recoveries BEFORE the cursor moves past them, so a burial that is
@@ -2973,7 +3057,7 @@ export async function syncAllWcProducts(
   }
 
   if (result.errors.length === 0) {
-    const cursorAt = wcPullCursorCandidate(readStartedAtMs)
+    const cursorAt = partialCursor ?? wcPullCursorCandidate(readStartedAtMs)
     await db.$transaction(async (tx) => {
       // Inside, and FIRST, so a failure to record the burial aborts the burial. `userId` is passed
       // explicitly because the session lookup logActivity falls back on is a cache() read with no
@@ -2985,7 +3069,8 @@ export async function syncAllWcProducts(
       await advancePullCursor(tx, cursorKey, cursorAt)
       // A clean reconcile reads every product the poll would (status=any), so the poll cursor follows it:
       // webhooks no longer move that cursor, and in webhook-primary mode no poll runs to do it.
-      if (mode !== 'poll') await advancePullCursor(tx, 'last_wc_product_sync_at', cursorAt)
+      // A partial advance is not a finished reconcile, so the poll cursor does not follow it.
+      if (mode !== 'poll' && !partialCursor) await advancePullCursor(tx, 'last_wc_product_sync_at', cursorAt)
     })
   } else if (result.permanentErrors.length > 0) {
     // The cursor is HELD by a transient failure, so these SKUs are re-read and re-reported by the

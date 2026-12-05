@@ -5459,7 +5459,7 @@ export async function syncNewWcOrders(
   const ranOutOfCeiling = !endedOnEmptyPage && result.errors.length === 0
   let partialCursor: string | null = null
   if (ranOutOfCeiling) {
-    partialCursor = wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value)
+    partialCursor = wcPartialAdvanceCursor(walked.position, lastSyncSetting?.value, Date.parse(wcPullCursorCandidate(readStartedAtMs)))
     if (partialCursor) {
       const message = describeWcPageWalkCeilingPartialAdvance('order', cursorKey, partialCursor)
       result.warnings = [...(result.warnings ?? []), message]

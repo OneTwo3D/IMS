@@ -503,19 +503,48 @@ already refuse to advance on. The initial import goes further: an incomplete rea
 outright**, because that pass is what unlocks ongoing live order sync, and a backfill cut short at its
 first page has still "imported at least one order".
 
-**When the order sweep runs out of ceiling, it carries on from where it got to.** The order sweep reads orders
-oldest-modified first, one keyset window at a time. If the window holds more orders than the page ceiling covers, the
-run moves the cursor to the newest point it fully read (less a safety margin of about an hour, so orders sharing the
-same modified second are read again) and records a WARNING in the activity log; the next run continues from there, and
-the backlog clears over a few runs. It does this only when the orders came back in ascending modified order; if they
-did not, or if no progress is possible (more orders within that margin of one modified time than the ceiling covers),
-it is raised as an ERROR naming the stuck cursor, because retrying then rebuilds the identical window: narrow the
-window so the cursor can advance, or raise the ceiling for that store.
+**When the order or product sweep runs out of ceiling, it carries on from where it got to.** Both sweeps read
+oldest-modified first, one keyset window at a time (every request is page 1 of "modified after this point", so an item
+edited while the sweep runs cannot shift the pages and hide another item). If the window holds more items than the page
+ceiling covers, the run moves the cursor to the newest point it fully read (less a safety margin of about an hour, so
+items sharing the same modified second are read again) and records a WARNING in the activity log; the next run
+continues from there, and the backlog clears over a few runs. It does this only when the items came back in ascending
+modified order; if no progress is possible (more orders within that margin of one modified time than the ceiling
+covers), it is raised as an ERROR naming the stuck cursor, because retrying then rebuilds the identical window: narrow
+the window so the cursor can advance, or raise the ceiling for that store. Re-reading the margin is harmless: product
+and order imports are idempotent (they update the item IMS already holds).
 
-**The product sync is unchanged: when it runs out of ceiling, retrying cannot clear it.** It reads a window defined by
-its own cursor and the incomplete read holds that cursor, so the next run rebuilds the same window and stops in the
-same place. It is raised as an ERROR in the activity log naming the stuck cursor, and the remedy is a human one: narrow
-the window so the cursor can advance, or raise the ceiling for that store.
+**Products that share a modified second, and bursts.** The product sweep reads a crowded window in the unique id order
+(so no product sharing a modified second with others can be dropped), sizes the window from the store's own count for it
+(one cheap count request, not a full page), and widens it again once it is sparse. A bulk edit or import is therefore
+paged through over one or several runs, each run moving the cursor forward with a WARNING. The limit is about 50,000
+products stamped in one single second, which cannot be read inside the page ceiling: raise the ceiling for that store.
+A window that fits in a single page is checked with one count request; a window of several pages is always read a
+second time, because a product trashed or edited out of the window between two pages shifts the later pages. The one
+case that can still hide a product is a balanced one: during a crowded-window read, one product leaves the window and
+another is created or edited into it at the same moment, so every count still agrees. That product is read by the
+next full reconcile after it is next edited; re-saving it in WooCommerce stamps a new modified date.
+
+**WARNING `wc_product_sync_window_count_mismatch`.** A crowded window held fewer distinct products than the store counted
+for it. It is informational (products edited or trashed while the window was being read explain it); nothing was held
+back. If it appears on every run, run a manual product reconcile.
+
+**A product with no readable modified date is still imported.** WooCommerce can hold products whose modified date was
+never set (drafts created by script or migration). The sync imports them, does not hold the cursor for them, and writes
+one WARNING (`wc_product_sync_unplaceable_modified`) naming their ids. They are read again by every full walk. To
+stop the warning, open each named product in WooCommerce and save it, which stamps a modified date. If a whole page of
+products has no readable date, the run raises the ERROR `wc_product_sync_unordered_read` and falls back to the plain full
+read for that run (see below); the same re-save clears it.
+
+**A store that ignores the requested order is reported, and the run still completes.** If the product sync receives
+products that are not in ascending modified order (a plugin that forces its own product sort, or a site whose local and
+GMT modified dates disagree by more than an hour), it raises an ERROR (`wc_product_sync_unordered_read`) and falls back
+for that run to the plain full read from the cursor (offset pages in id order, no partial advance), so product sync keeps
+working. This read is the one product sync used before the keyset walk, so it has the same limit: a product trashed while
+it runs can be missed until it is next edited, and a plugin that rewrites every product query changes this read too. To
+clear the ERROR: disable the plugin that overrides the product sort order, or re-save the affected products so their
+modified dates agree. If the plain full read itself runs out of ceiling, the stall ERROR above applies (narrow the window
+or raise the ceiling).
 
 **A historical import that did not read its whole window says so.** That job has no cursor to hold, so
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you
