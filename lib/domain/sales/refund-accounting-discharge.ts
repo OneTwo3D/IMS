@@ -141,7 +141,8 @@ async function fileRefundReliefShortfall(
   if (!refund || refund.allocatedReliefAmount == null || Number(refund.allocatedReliefAmount) <= 0) return { ok: true }
   const relief = Number(refund.allocatedReliefAmount).toFixed(2)
   const remedy = 'No hand posting is needed: the order\'s open Allocated Inventory debit is recomputed from its records, which no longer count the written-down relief. '
-    + 'The nightly run reverses it once the order is completed, delivered or cancelled and nothing is left to ship (capped at what is open, so it is credited once); a close without refund or full refund of the order does the same. '
+    + 'The nightly run reverses it once the order is completed or delivered and nothing is left to ship (capped at what is open, so it is credited once); a close without refund or a full refund of the order does the same. '
+    + 'On an order that is cancelled and not deferred from its invoice the nightly run does not act: only a full refund of the order clears this row, or the hand-post the cancel entry describes (then the row stays until a full refund). '
     + 'A partial refund does not. A hand-posted journal would be credited a second time.'
   const outcome = await recordRefundReliefShortfallRefusal(
     tx as unknown as PostingRefusalClient,

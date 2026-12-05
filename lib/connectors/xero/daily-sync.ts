@@ -3193,8 +3193,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               inventoryAllocatedDate: { not: null },
               OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
             },
-            // Any revenue basis, and COMPLETED, DELIVERED (a terminal state a completed order moves to) or CANCELLED (never ships, so no wait below): a written-down refund relief files its row on whatever order it belongs to. One query, one row per order, so an INVOICE order matching both branches is reversed once; the reversal is capped at what is open.
-            ...(trimOrderIds.length > 0 ? [{ status: { in: ['COMPLETED', 'DELIVERED', 'CANCELLED'] as Array<'COMPLETED' | 'DELIVERED' | 'CANCELLED'> }, id: { in: trimOrderIds } }] : []),
+            // Any revenue basis, COMPLETED or DELIVERED (a terminal state a completed order moves to). A CANCELLED order is selected only by the INVOICE branch above: on any other basis a cancel's own entry advises a hand-post of the open debit, and an automatic reversal on top of it could credit twice. One query, one row per order; the reversal is capped at what is open.
+            ...(trimOrderIds.length > 0 ? [{ status: { in: ['COMPLETED', 'DELIVERED'] as Array<'COMPLETED' | 'DELIVERED'> }, id: { in: trimOrderIds } }] : []),
           ],
         },
         select: {
@@ -3277,7 +3277,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             }
             return reverseOrphanedAllocationPosting(tx, order.id, [], { why: ALLOCATED_REVERSAL_WHY, retriedByUnwind: true })
           })
-          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). An Admin or Manager should use "Release leftover allocation / discard drafts" on the completed order's page (or dispatch what is left). If that action refuses, because the warehouse could still pick goods for the order or because the stock level's reservation no longer covers other orders, resolve what it says first; the nightly run retries it once nothing is left to ship`)
+          if (reversal === 'waits') result.errors.push(`Group A1 Allocated reversal: order ${label}: needs a person: the order still holds allocated units or an undispatched shipment, so its trim's Allocated reversal waits (nothing reversed; dispatch credits Allocated for what ships). An Admin or Manager should use "Release leftover allocation / discard drafts" on the completed or delivered order's page (or dispatch what is left). If that action refuses, because the warehouse could still pick goods for the order or because the stock level's reservation no longer covers other orders, resolve what it says first; the nightly run retries it once nothing is left to ship`)
           else {
             attempts += 1
             if (reversal === 'not_reversed') result.errors.push(allocatedReversalRefusedError(label))
