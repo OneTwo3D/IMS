@@ -1,3 +1,0 @@
-### Amount-only refund concurrency test: tidier cleanup and no vacuous check (tests)
-- The mixed amount-only refund test now removes the COGS and in-transit subledger rows its refunds leave, registers the settings restore straight after the settings are changed (a failing seed no longer leaves them changed), draws WooCommerce ids from counters so two fixtures in a run cannot collide, matches the QUARANTINED park by its refund id, and asserts that no stock moves for either product in the in-transit case instead of checking only the Gadget.
-Docs: none — test-only change, no behaviour in the application changes.

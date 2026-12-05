@@ -1,5 +1,0 @@
-### Fixed: unpaid-invoice deferral, cancel while the unwind is still owed (accounting)
-- The refusal records a cancel writes while the order's revenue-deferral unwind is still owed (`allocation_reversal_unproved`, `_unpostable`, `_unevidenced`, `_unqueued`) no longer advise a hand-posted Allocated Inventory reversal: they say the nightly unwind retries the reversal and nothing should be posted by hand until it has run.
-- The stranded-Allocated check (`invoice_basis_allocation_stranded`) no longer stays quiet for ever behind an unwind that keeps refusing: it reports again once the unwind has been owed for more than three days (wording: unwind still owed, see the nightly unwind error, post by hand only once you have confirmed it will not run). Only an open debit is ever held back: an over-credit (critical) is always reported.
-- The nightly unwind's refusal errors for a cancelled order name the Allocated Inventory debit that stays standing until the unwind runs.
-- Wording and help-docs: only a refund (credit note) of a new live invoice relieves the debit (not a cancel); an unreleased part of a restored deferral stays in Unearned Revenue and no check reports it.
