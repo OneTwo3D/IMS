@@ -74,7 +74,7 @@ const resolveRow = (d: Deps, s: Seeded) => d.db.wmsStockDiscrepancy.updateMany({
 const touchOrder = (d: Deps, s: Seeded) => d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() + interval '1 hour' WHERE id = '${s.orderId}'`)
 
 function connectorDouble() {
-  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false }
+  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false, held: [] as Array<{ sku: string; quantity: number }>, readLines: 0 }
   return {
     sent,
     connector: {
@@ -85,6 +85,8 @@ function connectorDouble() {
       verifyPushedOrder: async () => 'ours' as const,
       probeOrderPresence: async () => 'MISSING' as const,
       // o3d-jtfy7: a connector that can be asked whether it holds the order under IMS's reference (set `adopt` to have it answer ADOPT).
+      // The lines the warehouse holds for an adopted order (read only; set `held`).
+      fetchOrderItemRefs: async () => { sent.readLines += 1; return sent.held.map((l, i) => ({ externalItemId: String(i + 1), sku: l.sku, quantity: l.quantity })) },
       reconcileAmbiguousCreate: async () => (sent.adopt ? { kind: 'ADOPT' as const, externalOrderId: 'wms-adopted', externalOrderNumber: 'WN-ADOPTED' } : { kind: 'NONE' as const }),
     },
   }
@@ -219,11 +221,12 @@ test('o3d-jtfy7: an ADOPTED warehouse order carries no stale record: with the fl
   })
   const double = connectorDouble()
   double.sent.adopt = true
+  double.sent.held = [{ sku: s.a, quantity: 1 }]
   await run(d, double.connector)
   // The same sweep adopts it (PENDING_VERIFY) and the verify pass proves it (SYNCED).
   const adopted = await recordOf(d, s)
   assert.equal(adopted?.state, 'SYNCED', 'precondition: the parked create was adopted and verified')
-  assert.equal(adopted?.sentLineSkus, null, 'the adopted order is not the one the record described')
+  assert.deepEqual(Object.values(adopted?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a, qty: 1 }], 'the record is the lines READ from the adopted order, not the stale one of an earlier warehouse order')
   await touchOrder(d, s)
   await run(d, double.connector)
   assert.deepEqual(double.sent.amended.at(-1)!.map((l) => l.sku), [s.a])
@@ -254,4 +257,35 @@ test('o3d-jtfy7: a create that landed but whose link write failed is recorded wi
   await run(d, double.connector)
   assert.deepEqual(double.sent.amended.at(-1)!.map((l) => l.sku), [s.b])
   assert.deepEqual(planFor(d, double.sent.created, double.sent.amended.at(-1)!), [])
+})
+
+test('an ADOPTED order whose warehouse lines match is recorded (qty included) and verified; one whose lines differ is never bound or SYNCED, and the warehouse is only read', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await setWarehouseSku(d, s, s.a)
+  await d.db.wmsOrderPushLink.create({
+    data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 5, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'parked', claimHistoryTracked: true },
+  })
+  const double = connectorDouble()
+  double.sent.adopt = true
+  // The warehouse holds a DIFFERENT quantity and an extra line: not this order's lines.
+  double.sent.held = [{ sku: s.a, quantity: 3 }, { sku: 'STRANGER', quantity: 1 }]
+  await run(d, double.connector)
+  const parked = await d.db.wmsOrderPushLink.findUnique({ where: { orderId: s.orderId }, select: { state: true, externalOrderId: true, sentLineSkus: true, lastError: true } })
+  assert.equal(double.sent.readLines, 1, 'the lines were read')
+  assert.equal(parked?.state, 'AMBIGUOUS_CREATE', 'not adopted, so never SYNCED')
+  assert.equal(parked?.externalOrderId, null)
+  assert.equal(parked?.sentLineSkus, null)
+  assert.match(String(parked?.lastError), /lines are not the lines IMS expects/)
+  assert.deepEqual(double.sent.created, [], 'nothing was created')
+  assert.deepEqual(double.sent.amended, [], 'nothing was amended')
+  // The warehouse order is corrected (or the operator fixes the order): the next sweep proves the lines, binds, records and verifies.
+  double.sent.held = [{ sku: s.a, quantity: 1 }]
+  await d.db.wmsOrderPushLink.update({ where: { orderId: s.orderId }, data: { lastAttemptAt: new Date(Date.now() - 3_600_000) } })
+  await run(d, double.connector)
+  const synced = await recordOf(d, s)
+  assert.equal(synced?.state, 'SYNCED')
+  assert.deepEqual(Object.values(synced?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a, qty: 1 }])
 })

@@ -922,6 +922,62 @@ export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefine
   return changed ? out : null
 }
 
+/**
+ * The lines a warehouse order holds against the lines IMS expects to have sent it, per SKU (trimmed, exact) and whole quantity. Null when they are the same set;
+ * otherwise the plain-words difference. The warehouse may carry one item per line or merge duplicate lines, so the comparison is per SKU.
+ */
+export function describeAdoptedLinesMismatch(expected: ReadonlyArray<Pick<WmsOrderPushLine, 'sku' | 'quantity'>>, held: ReadonlyArray<Pick<WmsOrderItemRef, 'sku' | 'quantity'>>): string | null {
+  const total = (rows: ReadonlyArray<{ sku: string; quantity: number }>) => {
+    const out = new Map<string, number>()
+    for (const row of rows) {
+      if (!(row.quantity > 0)) continue
+      const key = normaliseSkuForHold(row.sku)
+      out.set(key, (out.get(key) ?? 0) + row.quantity)
+    }
+    return out
+  }
+  const want = total(expected)
+  const have = total(held)
+  const differences: string[] = []
+  for (const sku of new Set([...want.keys(), ...have.keys()])) {
+    const w = want.get(sku) ?? 0
+    const h = have.get(sku) ?? 0
+    if (Math.abs(w - h) > 1e-6) differences.push(`${sku}: IMS expects ${w}, the warehouse holds ${h}`)
+  }
+  return differences.length === 0 ? null : differences.join('; ')
+}
+
+/**
+ * PROVE THE LINES OF A WAREHOUSE ORDER IMS ADOPTS (a create whose outcome was never recorded). Reads the warehouse order's lines (READ ONLY) and, only when they are
+ * exactly the lines IMS would send for the order now (SKU and quantity, from the one payload builder), returns the per-line record the link carries
+ * (`sentLineSkus`) so the amend, release and leftovers paths treat the link like one IMS created itself. Anything else is a refusal with the reason: the
+ * lines could not be read, or they differ (the order was changed since the create, or the warehouse holds something else under the reference).
+ */
+export async function proveAdoptedOrderLines(
+  connector: Pick<PushConnector, 'fetchOrderItemRefs'>,
+  order: OrderForPush,
+  externalWarehouseId: string,
+  scope: MixedScope | undefined,
+  externalOrderId: string,
+): Promise<{ ok: true; record: Record<string, { own: string; sent: string; qty?: number }> } | { ok: false; kind: 'UNREADABLE' | 'MISMATCH'; reason: string }> {
+  if (typeof connector.fetchOrderItemRefs !== 'function') return { ok: false, kind: 'UNREADABLE', reason: 'the connector cannot read the lines of a warehouse order' }
+  let expected: WmsOrderPushLine[]
+  try {
+    expected = buildPushInput(order, externalWarehouseId, scope).lines
+  } catch (error) {
+    return { ok: false, kind: 'MISMATCH', reason: scrubWmsError(error, 'WMS order payload could not be built') }
+  }
+  let held: WmsOrderItemRef[]
+  try {
+    held = await connector.fetchOrderItemRefs(externalOrderId)
+  } catch (error) {
+    return { ok: false, kind: 'UNREADABLE', reason: scrubWmsError(error, 'the warehouse order lines could not be read') }
+  }
+  const difference = describeAdoptedLinesMismatch(expected, held)
+  if (difference) return { ok: false, kind: 'MISMATCH', reason: difference }
+  return { ok: true, record: sentLineSkusOf(order, scope) }
+}
+
 /** A LinkWrite as Prisma takes it: a null `sentLineSkus` (clear the record) is the database NULL, which a Json column only accepts as Prisma.DbNull. */
 function toDbLinkWrite<T extends LinkWrite>(data: T): Omit<T, 'sentLineSkus'> & { sentLineSkus?: Prisma.InputJsonValue | typeof Prisma.DbNull } {
   const { sentLineSkus, ...rest } = data
@@ -2616,7 +2672,7 @@ export async function runWmsOrderPushSweepCore(
       // is fulfilled and never recorded. So the connector's own READ is asked first (it writes nothing), and an order the warehouse
       // holds under THIS order's own stable reference is bound, as an UNVERIFIED id: the verify pass proves it before anything is
       // amended, cancelled or dispatched. Anything not provably ours is left parked with the reason on the link.
-      if (connector.reconcileAmbiguousCreate && typeof connector.verifyPushedOrder === 'function' && presenceProbeBudget > 0) {
+      if (connector.reconcileAmbiguousCreate && typeof connector.verifyPushedOrder === 'function' && typeof connector.fetchOrderItemRefs === 'function' && presenceProbeBudget > 0) {
         presenceProbeBudget -= 1
         let resolution: Awaited<ReturnType<NonNullable<PushConnector['reconcileAmbiguousCreate']>>> | null = null
         try {
@@ -2625,14 +2681,54 @@ export async function runWmsOrderPushSweepCore(
           // No answer is not an answer: fall through to the ordinary parked-link handling below.
           console.warn(`[wms-order-push] link ${link.id}: the warehouse could not be asked whether it holds the order: ${scrubWmsError(error, 'reconcile read failed')}`)
         }
+        // THE ADOPTED ORDER'S LINES ARE READ (read only) AND PROVED BEFORE THE LINK IS BOUND. The id is only evidence of identity; without the lines IMS would carry
+        // a link with no record of what the warehouse holds (every close, leftovers and refund path then refuses it for ever) and amend a stranger's item set. A
+        // link whose lines are not proved is NOT bound: it stays parked with the reason, out of SYNCED, and the operator is told.
+        let adoptedRecord: Record<string, { own: string; sent: string; qty?: number }> | null = null
+        if (resolution?.kind === 'ADOPT') {
+          let adoptScope: MixedScope | undefined
+          let adoptScopeError: string | null = null
+          try {
+            adoptScope = await loadScope(link.order.id, link.order.shipFromWarehouseId)
+          } catch (scopeError) {
+            adoptScopeError = scrubWmsError(scopeError, 'read failed')
+          }
+          const proof = adoptScopeError
+            ? { ok: false as const, kind: 'UNREADABLE' as const, reason: `the mixed-warehouse scope of the order could not be read (${adoptScopeError})` }
+            : await proveAdoptedOrderLines(connector, link.order, externalWarehouseId, adoptScope, resolution.externalOrderId)
+          if (!proof.ok) {
+            const adoptRefusal = proof.kind === 'UNREADABLE'
+              ? `The WMS holds this order's create as ${resolution.externalOrderNumber}, but its lines could not be read to prove they match (${proof.reason}) — it will be asked again. Nothing was linked.`
+              : `The WMS holds an order under this order's own reference (${resolution.externalOrderNumber}) but its lines are not the lines IMS expects (${proof.reason}). `
+                + 'Nothing was linked or re-created — check it in the WMS and resolve it by hand.'
+            const restampedAdopt = await port
+              .updateLinkIfState(link.id, 'AMBIGUOUS_CREATE', { lastError: adoptRefusal, lastAttemptAt: ts })
+              .catch((e) => {
+                console.error('[wms-order-push] failed to re-stamp a parked create claim', link.id, e)
+                return false
+              })
+            if (restampedAdopt && adoptRefusal !== link.lastError) {
+              await audit({
+                action: 'order_create', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: link.orderId, externalId: resolution.externalOrderId,
+                summary: `Order ${link.order.orderNumber ?? link.orderId} has a WMS order under its reference whose lines IMS could not prove — `
+                  + (proof.kind === 'UNREADABLE' ? 'the lines could not be read, will retry' : 'the lines differ, needs a person'),
+                before: { state: 'AMBIGUOUS_CREATE', lastError: link.lastError },
+                after: { state: 'AMBIGUOUS_CREATE', attempts: link.attempts, remoteOutcomeAmbiguous: true, adoptionRefused: true, adoptionLinesProved: false },
+                error: adoptRefusal,
+              })
+            }
+            continue
+          }
+          adoptedRecord = proof.record
+        }
         if (resolution?.kind === 'ADOPT') {
           let adopted = false
           try {
             adopted = await port.updateLinkIfState(link.id, 'AMBIGUOUS_CREATE', {
               state: 'PENDING_VERIFY', externalOrderId: resolution.externalOrderId, externalOrderNumber: resolution.externalOrderNumber,
               pushWarehouseId: link.order.shipFromWarehouseId ?? null, attempts: 0, pushedAt: ts, lastError: null, lastAttemptAt: ts, cancelledAt: null,
-              // An adopted order's lines are not known to IMS (and an earlier record described a different warehouse order): no record, the flag decides.
-              sentLineSkus: null, ...RESET_DISPATCH_FAILURES,
+              // The lines of the adopted order were read and proved equal to what IMS would send (above): that is the record. An earlier record described a different warehouse order.
+              sentLineSkus: adoptedRecord, ...RESET_DISPATCH_FAILURES,
             })
           } catch (error) {
             console.error('[wms-order-push] failed to bind a parked create to the warehouse order', link.id, error)
@@ -2649,7 +2745,7 @@ export async function runWmsOrderPushSweepCore(
             summary: `Order ${link.order.orderNumber ?? link.orderId} had a WMS create with no recorded outcome — the WMS already holds it as `
               + `${resolution.externalOrderNumber} under this order's own reference, so the link was bound (pending verification) rather than re-created`,
             before: { state: 'AMBIGUOUS_CREATE', lastError: link.lastError },
-            after: { state: 'PENDING_VERIFY', externalOrderId: resolution.externalOrderId, externalOrderNumber: resolution.externalOrderNumber, adoptedFromAmbiguousCreate: true },
+            after: { state: 'PENDING_VERIFY', externalOrderId: resolution.externalOrderId, externalOrderNumber: resolution.externalOrderNumber, adoptedFromAmbiguousCreate: true, adoptionLinesProved: true },
           })
           continue
         }
