@@ -212,7 +212,7 @@ export async function mintsoftRequest<T>(
     // The stored key is NOT deleted before the refresh. The refresh is POST /api/Auth, which the outbound-write hold refuses (and which
     // can fail on its own): deleting first left a held or failed refresh with no key at all, so even reads stopped. A refresh that
     // succeeds persists the new key over the old one; one that is refused or fails throws and leaves the stored key as it was.
-    const refreshedApiKey = await getMintsoftAccessToken({ forceRefresh: true })
+    const refreshedApiKey = await getMintsoftAccessToken({ forceRefresh: true, refusedKey: apiKey })
     return sendMintsoftRequest<T>(path, config.baseUrl, refreshedApiKey, init, config.clientId ?? '')
   } catch (error) {
     if (isOutboundWriteHeldError(error) && error.nothingSent && earlierResponseUnproven) {

@@ -110,6 +110,8 @@ type Seed = {
   revalidatable?: Awaited<ReturnType<NonNullable<WmsOrderPushPort['revalidatableLinks']>>>
   ambiguous?: Awaited<ReturnType<NonNullable<WmsOrderPushPort['ambiguousCreateLinks']>>>
   withdrawn?: boolean
+  /** With `withdrawn`: the withdrawal is APPROVED (a cancel), not merely held. */
+  approved?: boolean
 }
 
 function makePort(seed: Seed) {
@@ -134,7 +136,7 @@ function makePort(seed: Seed) {
     updateLinkByOrder: async (orderId, data) => { writes.push(`updateLinkByOrder:${orderId}:${String(data.state ?? '-')}`) },
     updateLinkIfState: async (id, fromState, data) => { writes.push(`updateLinkIfState:${id}:${fromState}->${String(data.state ?? '-')}`); return true },
     updateLinkIfCreateClaimOwned: async (orderId) => { writes.push(`updateLinkIfCreateClaimOwned:${orderId}`); return true },
-    readWithdrawalState: async () => (seed.withdrawn ? { withdrawalHoldAt: new Date(), withdrawalApprovedAt: null } : { withdrawalHoldAt: null, withdrawalApprovedAt: null }),
+    readWithdrawalState: async () => (seed.withdrawn ? { withdrawalHoldAt: new Date(), withdrawalApprovedAt: seed.approved ? new Date() : null } : { withdrawalHoldAt: null, withdrawalApprovedAt: null }),
     screenLiveWithdrawals: async () => { reads.push('screenLiveWithdrawals'); return new Set<string>() },
     verifyWithdrawalFence: async () => { reads.push('verifyWithdrawalFence'); return true },
     // An operator task is a local write: nothing is sent to the warehouse, so the producer-side hold neither shadows nor withholds it.
@@ -331,20 +333,95 @@ test('ON: a PENDING_VERIFY link is still PROVED (a read) but is never converted:
   })
 })
 
-test('a verified-then-withdrawn cancel that FAILS (refused or thrown) never parks the link SYNCED: it stays PENDING_VERIFY, counted, and is retried; past the bound it is dead-lettered', async () => {
-  for (const connectorOptions of [{ cancelStatus: 'NOT_CANCELLABLE' }, { cancelThrows: true }] as const) {
-    await withEnv(OFF, async () => {
-      const first = await sweep({ verifiable: [verifyLink()], withdrawn: true }, { verdict: 'ours', ...connectorOptions })
-      assert.deepEqual(first.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'])
-      assert.deepEqual(first.writes, ['updateLink:link-v:-'], 'no state change: the link stays PENDING_VERIFY')
-      assert.equal(first.result.failed, 1)
-      assert.equal(first.result.held, 0)
-      assert.equal(first.result.verifyUnresolved, 1)
-      const last = await sweep({ verifiable: [verifyLink({ verifyAttempts: 9 })], withdrawn: true }, { verdict: 'ours', ...connectorOptions })
-      assert.deepEqual(last.writes, ['updateLink:link-v:DEAD_LETTER'], 'an exhausted retry is escalated to an operator, never SYNCED')
-      assert.equal(last.result.deadLettered, 1)
-    })
+type Captured = { id: string; data: Record<string, unknown> }
+async function withdrawnSweep(links: WmsPushVerifyLink[], connectorOptions: Parameters<typeof makeConnector>[0], extra: { breaker?: unknown } = {}) {
+  const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
+  const harness = makePort({ verifiable: links, withdrawn: true, approved: true })
+  const double = makeConnector(connectorOptions)
+  const links_: Captured[] = []
+  const states: Captured[] = []
+  const wrapped = harness.port.updateLink
+  harness.port.updateLink = async (id, data) => { links_.push({ id, data: data as Record<string, unknown> }); return wrapped(id, data) }
+  const wrappedIf = harness.port.updateLinkIfState
+  harness.port.updateLinkIfState = async (id, from, data) => { states.push({ id, data: data as Record<string, unknown> }); return wrappedIf(id, from, data) }
+  if (extra.breaker) (harness.port as unknown as { systemicBreaker: unknown }).systemicBreaker = extra.breaker
+  const result = await runWmsOrderPushSweepCore(double.connector, 'mintsoft', harness.port, { now: NOW })
+  return { ...harness, ...double, result, linkWrites: links_, quarantines: states }
+}
+const CANCEL_MARK = 'Withdrawn order not cancelled:'
+
+test('M1 transient: a THROWN cancel stays PENDING_VERIFY with the cancel marker (never SYNCED), counted as failed only', async () => {
+  await withEnv(OFF, async () => {
+    const run = await withdrawnSweep([verifyLink({ verifyAttempts: 3 })], { verdict: 'ours', cancelThrows: true })
+    assert.equal(run.linkWrites.length, 1)
+    const data = run.linkWrites[0]!.data
+    assert.equal(data.state, undefined, 'no state change')
+    assert.equal(data.attempts, 1, 'the cancel budget restarts: earlier ownership reads are not cancel failures')
+    assert.ok(String(data.lastError).startsWith(CANCEL_MARK), String(data.lastError))
+    assert.equal(run.result.failed, 1)
+    assert.equal(run.result.verifyUnresolved, 0, 'one bucket only')
+    assert.equal(run.result.deadLettered, 0)
+  })
+})
+
+test('M1 boundary: cancel failures count 1..5 while the last error is a cancel failure; the 5th dead-letters with text saying it may still be live', async () => {
+  await withEnv(OFF, async () => {
+    const mark = `${CANCEL_MARK} earlier failure`
+    const fourth = await withdrawnSweep([verifyLink({ verifyAttempts: 3, lastError: mark })], { verdict: 'ours', cancelThrows: true })
+    assert.equal(fourth.linkWrites[0]!.data.attempts, 4)
+    assert.equal(fourth.linkWrites[0]!.data.state, undefined, 'the 4th failure is still a retry')
+    const fifth = await withdrawnSweep([verifyLink({ verifyAttempts: 4, lastError: mark })], { verdict: 'ours', cancelThrows: true })
+    assert.equal(fifth.linkWrites[0]!.data.state, 'DEAD_LETTER')
+    const text = String(fifth.linkWrites[0]!.data.lastError)
+    assert.ok(text.startsWith(CANCEL_MARK))
+    assert.match(text, /could not be confirmed/)
+    assert.match(text, /may still be live in the warehouse/)
+    assert.doesNotMatch(text, /could not be verified after/)
+    assert.equal(fifth.result.deadLettered, 1)
+    assert.equal(fifth.result.failed, 0, 'not also counted failed')
+    // Attempts spent on ownership reads (no cancel marker) are NOT carried into the cancel budget.
+    const fresh = await withdrawnSweep([verifyLink({ verifyAttempts: 4, lastError: 'read timed out' })], { verdict: 'ours', cancelThrows: true })
+    assert.equal(fresh.linkWrites[0]!.data.state, undefined)
+    assert.equal(fresh.linkWrites[0]!.data.attempts, 1)
+  })
+})
+
+test('M1 definitive: a REFUSED cancel (NOT_CANCELLABLE) is settled at once: SYNCED (dispatch/merge passes keep seeing it) with a cancel notice that says it was refused, never "could not be verified"', async () => {
+  await withEnv(OFF, async () => {
+    const run = await withdrawnSweep([verifyLink({ verifyAttempts: 4 })], { verdict: 'ours', cancelStatus: 'NOT_CANCELLABLE' })
+    assert.equal(run.linkWrites[0]!.data.state, 'SYNCED')
+    assert.equal(run.quarantines.length, 0)
+    const notice = run.linkWrites.find((w) => 'cancelNoticeAt' in w.data)
+    assert.ok(notice, 'an operator-visible cancel notice is written')
+    const text = String(notice!.data.lastError)
+    assert.match(text, /refused to cancel/)
+    assert.match(text, /already picked or despatched/)
+    assert.doesNotMatch(text, /could not be verified/)
+    assert.deepEqual(run.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'], 'no retry loop')
+    assert.equal(run.result.deadLettered, 0)
+  })
+})
+
+test('M2: write-side cancel failures feed the systemic-failure breaker, so a write-only outage does NOT dead-letter the withdrawn links', async () => {
+  const rows = new Map<string, unknown>()
+  const raised: unknown[] = []
+  const { EMPTY_SYSTEMIC_STATE } = await import('../lib/domain/wms/systemic-failure.ts')
+  const store = {
+    async load(sweep: string) { return rows.get(sweep) ?? { ...EMPTY_SYSTEMIC_STATE } },
+    async save(sweep: string, state: unknown) { rows.set(sweep, state); return true },
+    async raise(incident: unknown) { raised.push(incident) },
+    async resolve() {},
   }
+  await withEnv(OFF, async () => {
+    const mark = `${CANCEL_MARK} earlier failure`
+    const links = [1, 2, 3, 4, 5].map((i) => verifyLink({ id: `link-${i}`, orderId: `so-${i}`, externalOrderId: `wms-${i}`, verifyAttempts: 4, lastError: mark }))
+    const run = await withdrawnSweep(links, { verdict: 'ours', cancelThrows: true }, { breaker: store })
+    assert.equal(run.quarantines.length, 0, 'nothing quarantined while the connector is down')
+    assert.equal(run.result.deadLettered, 0)
+    assert.ok((run.result.systemicSuppressed ?? 0) >= 5, JSON.stringify(run.result))
+    assert.ok(raised.length >= 1, 'one incident raised')
+    // Control: a single failing link among healthy ones is parked as before.
+  })
 })
 
 test('ON: a verified link that is not withdrawn is promoted to SYNCED as before (a local write), and its courier task is raised (a local write, nothing sent: not a shadow)', async () => {

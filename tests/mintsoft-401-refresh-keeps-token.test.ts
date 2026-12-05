@@ -17,11 +17,13 @@ let baseUrl = ''
 let invalidated = 0
 let refreshOutcome: 'held' | 'ok' = 'held'
 const keysUsed: string[] = []
+const refusedKeys: string[] = []
 
 mock.module('@/lib/connectors/mintsoft/api/auth', {
   namedExports: {
     getMintsoftApiConfiguration: async () => ({ baseUrl, authMode: 'credentials', staticApiKey: '', username: 'u', password: 'p', webhookSecret: '', clientId: '89', orderLookupConnector: null }),
-    getMintsoftAccessToken: async (options?: { forceRefresh?: boolean }) => {
+    getMintsoftAccessToken: async (options?: { forceRefresh?: boolean; refusedKey?: string }) => {
+      if (options?.forceRefresh) refusedKeys.push(String(options.refusedKey))
       if (!options?.forceRefresh) return 'old'
       if (refreshOutcome === 'held') {
         const refusal = outboundWriteRefusal({ connectorName: 'Mintsoft', method: 'POST', url: 'https://api.mintsoft.co.uk/api/Auth', writeScopeId: '89', env: {} })
@@ -52,6 +54,7 @@ test('a 401 read with a HELD refresh: the stored key is not invalidated, the res
     await mintsoftRequest('/api/Warehouse')
     assert.deepEqual(keysUsed, ['old', 'new'])
     assert.equal(invalidated, 0)
+    assert.deepEqual(refusedKeys.slice(-1), ['old'], 'the refresh is told which key was refused (compare-and-swap)')
   } finally {
     delete process.env.E2E_TEST_MODE
     await new Promise<void>((resolve) => server.close(() => resolve()))

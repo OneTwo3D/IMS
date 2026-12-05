@@ -1,3 +1,4 @@
+import { WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX } from './withdrawn-cancel-text'
 import { mergeHoldMaintenanceNote, runMergeHoldMaintenanceSafe, type MergeHoldMaintenanceNote } from '@/lib/domain/wms/merge-hold-port'
 import { mergeCandidateNote, runMergeCandidateDetectionSafe, type MergeCandidateNote } from '@/lib/domain/wms/merge-candidates'
 import { randomUUID } from 'node:crypto'
@@ -1144,6 +1145,8 @@ export type WmsPushVerifyLink = WmsPushLinkRef & {
   externalReference: string
   /** Verification attempts already spent — the bound on how long "unknown" may last. */
   verifyAttempts: number
+  /** The link's last error: a withdrawn-order cancel failure is recognised by its marker, so its retries are counted apart from ownership reads. */
+  lastError?: string | null
   /** A courier-fallback note held back until the id is proven ours. */
   courierPending: boolean
   shippingService: string | null
@@ -1555,7 +1558,7 @@ export async function runWmsOrderPushSweepCore(
   const exhaustedCreates: Array<{ orderId: string; orderNumber: string | null; attempts: number; message: string; stamp: Date; definite: boolean }> = []
   const verifyPass = { attempted: 0, failed: 0, lastError: null as string | null }
   let systemicSuppressed = 0
-  const exhaustedVerifies: Array<{ linkId: string; orderId: string; externalOrderId: string; attempts: number; message: string; stamp: Date }> = []
+  const exhaustedVerifies: Array<{ linkId: string; orderId: string; externalOrderId: string; attempts: number; message: string; stamp: Date; cancelIntent?: 'order_cancel' | 'order_hold' }> = []
   let recoveryRefusedCount = 0
   /** THE SINGLE FLOOR of this sweep: the create query and every re-queue into PENDING_CREATE read it, so they cannot disagree. Null: not enforced, or not live. */
   const createFloor = wmsCreateObligationFloor(connectorId, producerContext)
@@ -3446,51 +3449,52 @@ export async function runWmsOrderPushSweepCore(
       let verdict: 'ours' | 'foreign' | 'unknown' = 'unknown'
       // The unresolved-attempt disposition, shared by an unanswered ownership read and a verified-then-withdrawn cancel that failed: the link stays
       // PENDING_VERIFY (retried by the next sweep, never SYNCED), the attempt is counted, and past the bound an operator is told (DEAD_LETTER).
-      const recordUnresolvedVerify = async (verifyError: string | null): Promise<void> => {
+      const recordUnresolvedVerify = async (verifyError: string | null, cancelIntent?: 'order_cancel' | 'order_hold'): Promise<void> => {
         // 'unknown' → still PENDING_VERIFY on purpose: guessing either way
         // duplicates a real order or orphans one. But it is COUNTED, and the
         // attempt is stamped — otherwise the batch is re-selected from the same
         // permanently-unknown head every sweep and newer links never get a turn.
-        const attempts = link.verifyAttempts + 1
+        //
+        // A withdrawn-order CANCEL failure has its own budget: once ownership is proved, the attempts spent on earlier ownership reads are not
+        // cancel failures, so the count restarts at the first one and continues only while the last error is still a cancel failure.
+        const priorAttempts = cancelIntent && !(link.lastError ?? '').startsWith(WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX) ? 0 : link.verifyAttempts
+        const attempts = priorAttempts + 1
         const exhausted = attempts >= MAX_ATTEMPTS
+        const verb = cancelIntent === 'order_hold' ? 'held' : 'cancelled'
+        const exhaustedMessage = cancelIntent
+          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order and WMS order ${verifyExternalId} is verified as ours, but it could not be confirmed ${verb} after ${attempts} attempts`
+            + `${verifyError ? ` (${verifyError})` : ''} — it may still be live in the warehouse: cancel it there by hand. NOT re-pushed`
+          : `WMS order ${verifyExternalId} could not be verified after ${attempts} attempts`
+            + `${verifyError ? ` (${verifyError})` : ''} — quarantined for manual check, NOT re-pushed`
+        const retryError = cancelIntent
+          ? `${WITHDRAWN_CANCEL_UNCONFIRMED_PREFIX} the customer withdrew this order but the warehouse ${cancelIntent === 'order_hold' ? 'hold' : 'cancel'} could not be confirmed${verifyError ? ` (${verifyError})` : ''} — IMS will retry`
+          : (verifyError ?? `WMS order ${verifyExternalId} not yet verified as ours`)
         if (exhausted && breaker) {
           // Out of retries, but whether to quarantine is decided at the end of the pass (see `breaker`). Until then the link is
           // written exactly as an unresolved attempt is, so it stays PENDING_VERIFY and keeps being verified.
-          const message = `WMS order ${verifyExternalId} could not be verified after ${attempts} attempts`
-            + `${verifyError ? ` (${verifyError})` : ''} — quarantined for manual check, NOT re-pushed`
-          exhaustedVerifies.push({ linkId: link.id, orderId: link.orderId, externalOrderId: verifyExternalId, attempts, message, stamp: verifyTs })
-          await port.updateLink(link.id, {
-            attempts,
-            lastAttemptAt: verifyTs,
-            lastError: verifyError ?? `WMS order ${verifyExternalId} not yet verified as ours`,
-          })
-          result.verifyUnresolved += 1
+          exhaustedVerifies.push({ linkId: link.id, orderId: link.orderId, externalOrderId: verifyExternalId, attempts, message: exhaustedMessage, stamp: verifyTs, ...(cancelIntent ? { cancelIntent } : {}) })
+          await port.updateLink(link.id, { attempts, lastAttemptAt: verifyTs, lastError: cancelIntent ? exhaustedMessage : retryError })
+          if (cancelIntent) result.failed += 1; else result.verifyUnresolved += 1
         } else if (exhausted) {
           // Still no answer after the bound. An order nobody can resolve is an
           // operator's decision, not a reason to keep quietly retrying while its
           // WMS order sits outside every other pass. Escalated, never re-pushed.
-          const message = `WMS order ${verifyExternalId} could not be verified after ${attempts} attempts`
-            + `${verifyError ? ` (${verifyError})` : ''} — quarantined for manual check, NOT re-pushed`
           await port.updateLink(link.id, {
-            state: 'DEAD_LETTER', attempts, lastError: message, lastAttemptAt: verifyTs,
+            state: 'DEAD_LETTER', attempts, lastError: exhaustedMessage, lastAttemptAt: verifyTs,
           })
-          result.verifyQuarantined += 1
+          if (!cancelIntent) result.verifyQuarantined += 1
           result.deadLettered += 1
           await audit({
-            action: 'order_create', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: link.orderId,
+            action: cancelIntent ?? 'order_create', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: link.orderId,
             externalId: verifyExternalId,
-            summary: message,
+            summary: exhaustedMessage,
             before: { state: 'PENDING_VERIFY', externalOrderId: verifyExternalId, attempts: link.verifyAttempts },
             after: { state: 'DEAD_LETTER', attempts },
-            error: message,
+            error: exhaustedMessage,
           })
         } else {
-          await port.updateLink(link.id, {
-            attempts,
-            lastAttemptAt: verifyTs,
-            lastError: verifyError ?? `WMS order ${verifyExternalId} not yet verified as ours`,
-          })
-          result.verifyUnresolved += 1
+          await port.updateLink(link.id, { attempts, lastAttemptAt: verifyTs, lastError: retryError })
+          if (cancelIntent) result.failed += 1; else result.verifyUnresolved += 1
         }
       }
       let verifyError: string | null = null
@@ -3602,6 +3606,11 @@ export async function runWmsOrderPushSweepCore(
           // o3d-2k5r r6: hoisted out of the try because the DISPOSITION below turns on which of
           // the two answers `pulled` was made of — a confirmed cancellation, or a bare NOT_FOUND.
           let cancelConfirmed = false
+          // The cancel's own answer, and what it threw: a THROWN cancel (transport, timeout, 5xx, a refused write) is an unknown outcome and is
+          // retried; an ANSWER that is not a cancellation (past NEW, merged, identity) is final and is not.
+          let cancelAnswer: Awaited<ReturnType<NonNullable<PushConnector['cancelOrder']>>> | null = null
+          let cancelThrew = false
+          let cancelThrown: unknown = null
           try {
             const verifiedPullBack = await wmsProducerSeam(connectorId, {
               operation: approved ? 'order.cancel' : 'order.hold',
@@ -3621,9 +3630,12 @@ export async function runWmsOrderPushSweepCore(
               continue
             }
             const cancel = await connector.cancelOrder?.(link.externalOrderId, { orderNumber: link.externalOrderNumber ?? link.orderNumber ?? null }, verifiedPullBack.clearance)
+            cancelAnswer = cancel ?? null
             pulled = Boolean(cancel && (cancel.cancelled || cancel.status === 'NOT_FOUND' || cancel.status === 'ALREADY_CANCELLED'))
             cancelConfirmed = cancel?.cancelled === true
           } catch (e) {
+            cancelThrew = true
+            cancelThrown = e
             console.error(`[wms-order-push] verified-then-withdrawn cancel failed for ${link.orderId}: ${scrubWmsError(e, 'cancel failed')}`)
           }
           // Which evidence fenced it, so the timeline shows whether a human still has to establish
@@ -3637,16 +3649,44 @@ export async function runWmsOrderPushSweepCore(
           // it for a lookup miss would hand the release the very evidence it must not have. The
           // CANCELLED branch is terminal — nothing re-creates from it — so it keeps its stamp.
           if (!pulled) {
-            // A cancel that did not land is NOT a SYNCED link with a note: nothing would ever retry it, and under the outbound hold the withdrawn
-            // order would stay active in the warehouse unseen. The link stays PENDING_VERIFY (the cancel went through the producer seam above, so a
-            // hold already refused it before this point) and the next sweep verifies and cancels again; past the bound it is dead-lettered.
-            const failure = `Verified ours, but the customer has withdrawn this order and it could not be ${approved ? 'cancelled' : 'held'} in the WMS${evidence} — will retry; if it keeps failing, handle it in the WMS by hand`
-            await recordUnresolvedVerify(failure)
-            result.failed += 1
+            const intent: 'HOLD' | 'CANCEL' = approved ? 'CANCEL' : 'HOLD'
+            const auditAction = approved ? 'order_cancel' as const : 'order_hold' as const
+            if (!cancelThrew) {
+              // A DEFINITIVE refusal (the order is past NEW, merged, or cannot be proved to be this order, or the connector cannot cancel at all) is a
+              // final answer: retrying it changes nothing and dead-lettering would pull a possibly despatched order out of the dispatch, merge and
+              // cancel passes. The link is promoted to SYNCED (so those passes still see it) and the refusal is raised as the same operator notice
+              // the cancel and hold passes raise, saying why.
+              const refusalTs = now()
+              await port.updateLink(link.id, { state: 'SYNCED', lastError: null, ...courierDueOnPromotion(link) })
+              const refusedStatus = cancelAnswer?.status ?? 'UNSUPPORTED'
+              if (refusedStatus === 'IDENTITY_MISMATCH' || refusedStatus === 'IDENTITY_UNVERIFIABLE') {
+                await raiseIdentityNotice(link, intent, refusedStatus, cancelAnswer?.mergedSurvivorNumber, refusalTs)
+              } else if (refusedStatus === 'MERGED_SURVIVOR') {
+                await handleMergedSurvivorFound(link, intent, cancelAnswer?.mergedSurvivorNumber, refusalTs)
+              } else {
+                await raiseWmsRefusalNotice(link, intent,
+                  `${approved ? 'Cancelled' : 'Held'} in IMS (the customer withdrew it), but the WMS refused to ${approved ? 'cancel' : 'hold'} order ${verifyExternalId} (${refusedStatus}): it is probably already picked or despatched${evidence}. `
+                  + `Raise a ${approved ? 'cancellation' : 'hold'} query in the WMS. The link stays live; a despatch that follows is raised for a person, never applied to the withdrawn order.`,
+                  {
+                    wmsStatus: refusedStatus,
+                    summary: `IMS ${approved ? 'cancel' : 'hold'} of a withdrawn order was refused by the WMS (${refusedStatus}) — link kept live, operator notified`,
+                    query: noticeText(link, intent, false),
+                  }, refusalTs)
+              }
+              continue
+            }
+            // A cancel that THREW is an unknown outcome, not a SYNCED link with a note: nothing would ever retry it. The link stays PENDING_VERIFY
+            // (a hold already refused at the producer seam before this point; here the write layer or the connector failed), the next sweep
+            // re-proves the order (a read) and cancels again, and the failure counts toward the systemic-failure breaker so a write-only outage
+            // suppresses the quarantine instead of dead-lettering every withdrawn link. Past the bound it is an operator's.
+            const failure = scrubWmsError(cancelThrown, 'cancel failed')
+            verifyPass.failed += 1
+            verifyPass.lastError = failure
+            await recordUnresolvedVerify(`${failure}${evidence}`, auditAction)
             await audit({
-              action: approved ? 'order_cancel' : 'order_hold', outcome: 'FAILED',
+              action: auditAction, outcome: 'FAILED',
               entityType: 'SALES_ORDER', entityId: link.orderId, externalId: link.externalOrderId,
-              summary: `Ownership verified for an order the customer had withdrawn, but it could NOT be pulled back — left pending verification to retry${evidence}`,
+              summary: `Ownership verified for an order the customer had withdrawn, but the WMS ${approved ? 'cancel' : 'hold'} could not be confirmed — left pending to retry; the order may still be live in the warehouse${evidence}`,
               error: 'verified-then-withdrawn, remote cancel failed',
             })
             continue
@@ -4506,11 +4546,11 @@ export async function runWmsOrderPushSweepCore(
           continue
         }
         if (!quarantined) continue
-        result.verifyUnresolved -= 1
-        result.verifyQuarantined += 1
+        if (exhaustedVerify.cancelIntent) result.failed -= 1
+        else { result.verifyUnresolved -= 1; result.verifyQuarantined += 1 }
         result.deadLettered += 1
         await audit({
-          action: 'order_create', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: exhaustedVerify.orderId,
+          action: exhaustedVerify.cancelIntent ?? 'order_create', outcome: 'FAILED', entityType: 'SALES_ORDER', entityId: exhaustedVerify.orderId,
           externalId: exhaustedVerify.externalOrderId,
           summary: exhaustedVerify.message,
           before: { state: 'PENDING_VERIFY', externalOrderId: exhaustedVerify.externalOrderId, attempts: exhaustedVerify.attempts },
@@ -4880,7 +4920,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       const rows = await db.wmsOrderPushLink.findMany({
         where: { connector, state: 'PENDING_VERIFY', externalOrderId: { not: null } },
         select: {
-          id: true, orderId: true, externalOrderId: true, attempts: true, courierPending: true, courierTaskService: true, courierTaskEpisode: true, pushedAt: true,
+          id: true, orderId: true, externalOrderId: true, attempts: true, lastError: true, courierPending: true, courierTaskService: true, courierTaskEpisode: true, pushedAt: true,
           order: { select: { orderNumber: true, externalOrderNumber: true, shippingService: true } },
         },
         take: limit,
@@ -4900,6 +4940,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         // What buildPushInput sends as ExternalOrderReference.
         externalReference: row.orderId,
         verifyAttempts: row.attempts,
+        lastError: row.lastError,
         courierPending: row.courierPending,
         courierTaskService: row.courierTaskService,
         courierTaskEpisode: row.courierTaskEpisode,
