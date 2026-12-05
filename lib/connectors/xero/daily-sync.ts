@@ -3186,13 +3186,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       batchLock.assertHeld('Group A1 (Allocated reversal retry) pass')
       const page = await db.salesOrder.findMany({
         where: {
-          revenueDeferralBasis: 'INVOICE',
           OR: [
             {
+              revenueDeferralBasis: 'INVOICE',
               revenueDeferralUnwoundAmount: { not: null },
               inventoryAllocatedDate: { not: null },
               OR: [{ status: 'CANCELLED' }, { noRefundClosedAt: { not: null } }],
             },
+            // Any revenue basis: a written-down refund relief files its row on whatever order it belongs to (it waits below while anything is left to ship).
             ...(trimOrderIds.length > 0 ? [{ status: 'COMPLETED' as const, id: { in: trimOrderIds } }] : []),
           ],
         },

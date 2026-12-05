@@ -1,7 +1,8 @@
-### Refund relief written down after a re-allocation trim no longer strands Allocated Inventory (accounting)
+### Refund relief written down at discharge no longer strands Allocated Inventory (accounting)
 
-- When a refund's reversal journal turns out never to exist (the posting type was switched off before its accounting retry) and a re-allocation trim of the same order had already been capped partly by that refund's recorded relief, the discharge now files the held-back amount as an outstanding Allocated reversal on the order (plus an Activity entry). An invoice-based order's nightly run raises it once the order is completed and nothing is left to ship; any other order shows it in the exception inbox. It clears when a whole-open-debit reversal queues or finds nothing open, so it is credited once.
-- The capped-reversal Activity entry no longer says the difference "was never in Allocated Inventory": it says the rest is relieved by a refund's pending accounting retry and that nothing is to be posted by hand.
+- When a refund's reversal journal turns out never to exist (the posting type was switched off before its accounting retry), the discharge writes the refund's recorded relief down to 0. It now also files the written-down amount as an outstanding Allocated reversal row on the order (plus a WARNING Activity entry), whenever a non-zero relief is written down, whether or not a re-allocation trim had counted it. If the row cannot be recorded the discharge is refused and the refund keeps owing its accounting until the next attempt.
+- The nightly completed-order Allocated reversal retry now picks the row up on an order of any revenue basis; it waits while anything is left to ship, then reverses the open debit (capped at what is open, so it is credited once). The row has no hand-post step. A cancel, close without refund or full refund of the order clears it the same way.
+- The capped-reversal Activity entry no longer says the difference "was never in Allocated Inventory": it says the rest is relieved by a refund's pending accounting retry and that no hand posting is needed.
 - Tests: the trim-cap monotonicity test now compares with the pre-change rule; the loader-only test is renamed; a database test covers the discharge paths.
 
-Docs: none — internal accounting follow-up on a narrow configuration-change window; the Activity wording and exception row are self-describing and no operator procedure changes.
+Docs: help-docs/xero-sync.md (generated refusal-kinds table) now describes the row.

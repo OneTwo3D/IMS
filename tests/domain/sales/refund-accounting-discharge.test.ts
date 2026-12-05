@@ -32,6 +32,7 @@ function recorder(rows: Row[] = [], shortfall: Shortfall = {}) {
   const locks: unknown[][] = []
   const tx = {
     $executeRaw: async (...args: unknown[]) => { locks.push(args); return 0 },
+    $queryRaw: async () => [],
     accountingSyncLog: { findMany: async () => rows },
     activityLog: {
       findFirst: async () => (shortfall.capped ? { id: 'a1' } : null),
@@ -138,4 +139,12 @@ test('o3d-fj4m crash gap: the check applies only to a decided-never reversal (a 
   const result = await dischargeRefundAccountingObligation(client, 'r1', none)
   assert.deepEqual(result, { discharged: true, reliefWrittenDown: false })
   assert.equal('allocatedReliefAmount' in updates[0].data, false)
+})
+
+test('kiah: when the shortfall row cannot be recorded the discharge is REFUSED: flag kept, relief kept, no WARNING', async () => {
+  const { client, updates } = recorder([], { relief: 60 })
+  const result = await dischargeRefundAccountingObligation(client, 'r1', never('r1'))
+  console.log(`kiah refused: ${JSON.stringify(result).slice(0, 120)} updates=${updates.length}`)
+  assert.equal(result.discharged, false)
+  assert.equal(updates.length, 0, 'nothing is written: the flag stays so the retry runs again')
 })

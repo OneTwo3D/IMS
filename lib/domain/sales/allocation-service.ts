@@ -1063,11 +1063,6 @@ export async function recordedAllocatedRelief(
   return { groupB, refunds: refundTotal, unreadable }
 }
 
-/** Whether an order's revenue was deferred from its invoice (its trim and whole-open reversal rows are then the nightly run's to retry). */
-export async function orderIsInvoiceBasis(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
-  return (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { revenueDeferralBasis: true } }))?.revenueDeferralBasis === 'INVOICE'
-}
-
 /**
  * What `reverseOrphanedAllocationPosting` did (o3d-04dyj MED-4): `reversed` - a reversal journal was queued;
  * `nothing_open` - nothing needed reversing (no posted amount, or every pound already relieved by reversals, shipments or

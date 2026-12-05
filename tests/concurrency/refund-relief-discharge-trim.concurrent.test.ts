@@ -11,9 +11,9 @@ import { config } from 'dotenv'
  * If the reversal posting type is switched off before R's retry, the discharge writes the relief to 0 and no journal will ever exist. Nothing
  * credited what the trim held back, and an order that simply ships and completes has no later whole-open-debit reversal. The discharge files the
  * shortfall as an outstanding Allocated reversal row on the order (cleared when a whole-open reversal queues or finds nothing open) and an Activity
- * entry. Proved against the real discharge and the real inbox; the paths:
- *   1 a trim capped after R + relief written down            -> row + activity filed, relief 0
- *   2 no trim capped (control)                                 -> nothing filed
+ * entry (whenever a non-zero relief is written down, with or without a trim). Proved against the real discharge and the real inbox; the paths:
+ *   1 relief written down, trim capped / credited 0 / no trim   -> row + activity filed, relief 0
+ *   2 zero relief (control)                                    -> nothing filed
  *   3 the relief was NOT written down (journal queued)         -> nothing filed
  *   4 the later whole-open reversal clears the row (no stale row for the nightly retry / cancel to leave behind)
  * Gated behind RUN_DB_CONCURRENCY_TESTS=1 (`npm run test:concurrency`).
@@ -69,7 +69,7 @@ async function filed(d: Awaited<ReturnType<typeof deps>>, orderId: string) {
   return d.db.accountingPostingRefusal.findMany({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId, resolvedAt: null }, select: { scope: true, kind: true } })
 }
 async function activity(d: Awaited<ReturnType<typeof deps>>, orderId: string) {
-  return d.db.activityLog.count({ where: { entityId: orderId, action: 'refund_relief_written_down_after_trim' } })
+  return d.db.activityLog.count({ where: { entityId: orderId, action: 'refund_relief_written_down' } })
 }
 
 for (const basis of ['INVOICE', null] as const) {
@@ -86,7 +86,7 @@ for (const basis of ['INVOICE', null] as const) {
     console.log(`kiah ${basis}: rows=${JSON.stringify(rows)}`)
     assert.equal(rows.length, 1, 'the held-back shortfall is on the order as an outstanding Allocated reversal')
     assert.equal(rows[0].scope, d.discharge.REFUND_RELIEF_SHORTFALL_SCOPE(ids.refundId))
-    assert.equal(rows[0].kind, basis ? 'allocation_reversal_trim' : 'allocation_reversal')
+    assert.equal(rows[0].kind, 'allocation_reversal_trim', 'site-named, no hand-post kind on any revenue basis')
     assert.equal(await activity(d, ids.orderId), 1)
     // The whole-open reversal (nightly retry, cancel, close, refund) clears it: no stale row.
     await d.inbox.clearOrderAllocatedReversalRefusals(d.db as never, ids.orderId, { resolution: 'queued' })
@@ -94,14 +94,25 @@ for (const basis of ['INVOICE', null] as const) {
   })
 }
 
-test('kiah control: relief written down but NO trim capped after the refund files nothing', { skip: !RUN }, async (t) => {
+for (const [name, opts] of [['the trim credited 0 (no capped entry at all)', { capped: false, basis: 'INVOICE' as const }], ['no trim happened and the order simply completes', { capped: false, basis: null }]] as const) {
+  test(`kiah: ${name}: a written-down relief still files the row (detection does not depend on a trim)`, { skip: !RUN }, async (t) => {
+    const d = await deps()
+    const ids = await seed(d, opts)
+    t.after(() => cleanup(d, ids))
+    const result = await d.discharge.dischargeRefundAccountingObligation(d.db, ids.refundId, never(ids.refundId))
+    assert.deepEqual(result, { discharged: true, reliefWrittenDown: true })
+    assert.equal((await filed(d, ids.orderId)).length, 1)
+    assert.equal(await activity(d, ids.orderId), 1)
+  })
+}
+
+test('kiah: a zero recorded relief files nothing (nothing was written down)', { skip: !RUN }, async (t) => {
   const d = await deps()
   const ids = await seed(d, { capped: false, basis: 'INVOICE' })
   t.after(() => cleanup(d, ids))
-  const result = await d.discharge.dischargeRefundAccountingObligation(d.db, ids.refundId, never(ids.refundId))
-  assert.deepEqual(result, { discharged: true, reliefWrittenDown: true })
+  await d.db.salesOrderRefund.update({ where: { id: ids.refundId }, data: { allocatedReliefAmount: 0 } })
+  await d.discharge.dischargeRefundAccountingObligation(d.db, ids.refundId, never(ids.refundId))
   assert.equal((await filed(d, ids.orderId)).length, 0)
-  assert.equal(await activity(d, ids.orderId), 0)
 })
 
 test('kiah control: a QUEUED reversal (normal retry) keeps the relief and files nothing', { skip: !RUN }, async (t) => {
