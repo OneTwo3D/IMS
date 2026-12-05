@@ -14,6 +14,9 @@ const CLIENT = 5
 type CancelAnswer = { data: unknown; error?: string; status: number; redirectsFollowed?: number | null; held?: true }
 let cancelAnswer: CancelAnswer = { data: { Success: true }, status: 200, redirectsFollowed: 0 }
 let cancelCalls = 0
+let detailAnswer: { data: unknown; status: number } = { data: { ID: 900, OrderNumber: 'WC-1001', OrderStatusId: 1, ClientId: 5 }, status: 200 }
+const RESET_DETAIL = detailAnswer
+let detailSeq: Array<{ data: unknown; status: number }> = []
 
 mock.module('@/lib/connectors/mintsoft/settings/schema', {
   namedExports: {
@@ -41,7 +44,7 @@ mock.module('@/lib/connectors/mintsoft/api/client', {
         cancelCalls += 1
         return cancelAnswer
       }
-      if (pathname === '/api/Order/900') return { data: { ID: 900, OrderNumber: 'WC-1001', OrderStatusId: 1, ClientId: CLIENT }, status: 200 }
+      if (pathname === '/api/Order/900') return detailSeq.shift() ?? detailAnswer
       throw new Error(`Unexpected Mintsoft path: ${path}`)
     },
   },
@@ -54,54 +57,76 @@ async function cancel() {
 }
 
 const err = (status: number, extra: Partial<CancelAnswer> = {}): CancelAnswer => ({ data: null, error: `Mintsoft request failed with status ${status}`, status, redirectsFollowed: 0, ...extra })
+const reset = () => { detailAnswer = RESET_DETAIL; detailSeq = [] }
+const LIVE = { data: { ID: 900, OrderNumber: 'WC-1001', OrderStatusId: 1, ClientId: CLIENT }, status: 200 }
 
-test('a direct 4xx on /Cancel (400, 403, 409, 422) is a definite refusal: NOT_CANCELLABLE, not a throw', async () => {
-  for (const status of [400, 403, 409, 422]) {
+test('only a business refusal is definite: a direct 409 or 422 is NOT_CANCELLABLE', async () => {
+  reset()
+  for (const status of [409, 422]) {
     cancelAnswer = err(status)
     assert.deepEqual(await cancel(), { cancelled: false, status: 'NOT_CANCELLABLE' }, String(status))
     assert.equal(cancelCalls, 1)
   }
 })
 
-test('a 4xx whose text says the order is already cancelled is ALREADY_CANCELLED', async () => {
-  cancelAnswer = err(400, { error: 'Order is already cancelled' })
-  assert.deepEqual(await cancel(), { cancelled: false, status: 'ALREADY_CANCELLED' })
-})
-
-test('a 404 on /Cancel itself is NOT_FOUND (deleted or merged away), never a throw and never a cancellation', async () => {
-  cancelAnswer = err(404)
-  assert.deepEqual(await cancel(), { cancelled: false, status: 'NOT_FOUND' })
-})
-
-test('401, 408, 429 stay transient: they throw', async () => {
-  for (const status of [401, 408, 429]) {
+test('400, 403, 405, 413 and any other 4xx are transient (throw), with text naming a rejected cancel request, the HTTP status, and that the order is NOT cancelled', async () => {
+  reset()
+  for (const status of [400, 403, 405, 413, 418]) {
     cancelAnswer = err(status)
-    await assert.rejects(() => cancel(), /failed with status/, String(status))
+    await assert.rejects(() => cancel(), (e: Error) => {
+      assert.match(e.message, /rejected the cancel request/)
+      assert.match(e.message, new RegExp(`HTTP ${status}`))
+      assert.match(e.message, /API key/)
+      assert.match(e.message, /NOT cancelled/)
+      return true
+    }, String(status))
   }
 })
 
-test('5xx, a transport error (status 500, no hops known) and a held write stay transient: they throw', async () => {
-  for (const answer of [err(500), err(502), err(503), { data: null, error: 'fetch failed', status: 500 } as CancelAnswer, { data: null, error: 'write held', status: 500, held: true } as CancelAnswer]) {
+test('a 404 on /Cancel is NOT_FOUND only if a fresh read agrees; if the order is still there it throws (retried), never settles', async () => {
+  reset()
+  cancelAnswer = err(404)
+  await assert.rejects(() => cancel(), /rejected the cancel request/, 'the re-read finds the order')
+  detailSeq = [LIVE, { data: null, status: 404 }]
+  assert.deepEqual(await cancel(), { cancelled: false, status: 'NOT_FOUND' }, 'the gate read found it, the re-read did not')
+  reset()
+})
+
+test('401, 408, 429, 5xx, transport errors and held writes stay transient: they throw', async () => {
+  reset()
+  for (const answer of [err(401), err(408), err(429), err(500), err(502), err(503), { data: null, error: 'fetch failed', status: 500 } as CancelAnswer, { data: null, error: 'write held', status: 500, held: true } as CancelAnswer]) {
     cancelAnswer = answer
     await assert.rejects(() => cancel(), Error, JSON.stringify(answer))
   }
 })
 
-test('a 4xx that arrived after a followed redirect, or with unknown provenance, proves nothing and stays transient', async () => {
-  for (const redirectsFollowed of [1, 2, null, undefined]) {
-    cancelAnswer = err(400, { redirectsFollowed })
-    await assert.rejects(() => cancel(), /failed with status 400/, String(redirectsFollowed))
+test('a 4xx after a followed redirect, or with unknown provenance, proves nothing and stays transient (even 409/422)', async () => {
+  reset()
+  for (const status of [409, 422]) {
+    for (const redirectsFollowed of [1, 2, null, undefined]) {
+      cancelAnswer = err(status, { redirectsFollowed })
+      await assert.rejects(() => cancel(), /failed with status/, `${status}/${String(redirectsFollowed)}`)
+    }
   }
 })
 
-test('a 200 with Success:false and a refusal message is a definite refusal (NOT_CANCELLABLE); "already cancelled" is ALREADY_CANCELLED', async () => {
+test('a 200 with Success:false and a refusal message is NOT_CANCELLABLE', async () => {
+  reset()
   cancelAnswer = { data: { Success: false, Message: 'Order cannot be cancelled in its current status' }, status: 200, redirectsFollowed: 0 }
   assert.deepEqual(await cancel(), { cancelled: false, status: 'NOT_CANCELLABLE' })
-  cancelAnswer = { data: { Success: false, Message: 'Order is already cancelled' }, status: 200, redirectsFollowed: 0 }
-  assert.deepEqual(await cancel(), { cancelled: false, status: 'ALREADY_CANCELLED' })
 })
 
-test('a 200 with Success:false and NO message, or a Success:false after a followed redirect, stays transient: it throws', async () => {
+test('"already cancelled" wording is trusted only when a fresh status read says CANCELLED; a live order is NOT_CANCELLABLE', async () => {
+  reset()
+  cancelAnswer = { data: { Success: false, Message: 'Cannot cancel: 1 item already cancelled, order is being picked' }, status: 200, redirectsFollowed: 0 }
+  assert.deepEqual(await cancel(), { cancelled: false, status: 'NOT_CANCELLABLE' }, 'the re-read still says NEW')
+  detailSeq = [LIVE, { data: { ID: 900, OrderNumber: 'WC-1001', OrderStatusId: 3, ClientId: CLIENT }, status: 200 }]
+  assert.deepEqual(await cancel(), { cancelled: false, status: 'ALREADY_CANCELLED' }, 'the re-read says CANCELLED')
+  reset()
+})
+
+test('a 200 with Success:false and NO message, or after a followed redirect, stays transient: it throws', async () => {
+  reset()
   cancelAnswer = { data: { Success: false }, status: 200, redirectsFollowed: 0 }
   await assert.rejects(() => cancel(), /Mintsoft order cancel failed/)
   cancelAnswer = { data: { Success: false, Message: 'Order cannot be cancelled' }, status: 200, redirectsFollowed: 1 }
@@ -111,6 +136,7 @@ test('a 200 with Success:false and NO message, or a Success:false after a follow
 })
 
 test('control: Success:true is still a cancellation', async () => {
+  reset()
   cancelAnswer = { data: { Success: true }, status: 200, redirectsFollowed: 0 }
   assert.deepEqual(await cancel(), { cancelled: true, status: 'CANCELLED' })
 })

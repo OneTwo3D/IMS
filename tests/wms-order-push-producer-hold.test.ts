@@ -146,7 +146,7 @@ function makePort(seed: Seed) {
   return { port, reads, writes, events, tasks }
 }
 
-function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'foreign' | 'unknown'; cancelThrows?: boolean } = {}) {
+function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'foreign' | 'unknown'; cancelThrows?: boolean; survivor?: { kind: 'FOUND'; externalOrderId: string; externalOrderNumber: string } | { kind: 'ABSENT' } | { kind: 'INCONCLUSIVE'; reason: string } } = {}) {
   const calls: string[] = []
   const clearances: unknown[] = []
   const connector = {
@@ -158,6 +158,7 @@ function makeConnector(options: { cancelStatus?: string; verdict?: 'ours' | 'for
       return options.cancelStatus ? { cancelled: false, status: options.cancelStatus, ...(options.cancelStatus === 'MERGED_SURVIVOR' || options.cancelStatus.startsWith('IDENTITY_') ? { mergedSurvivorNumber: 'WN-9' } : {}) } : { cancelled: true, status: 'CANCELLED' }
     },
     verifyPushedOrder: async (id: string) => { calls.push(`verifyPushedOrder:${id}`); return options.verdict ?? 'ours' },
+    ...(options.survivor ? { findMergedSurvivor: async (number: string) => { calls.push(`findMergedSurvivor:${number}`); return options.survivor! } } : {}),
     probeOrderPresence: async (reference: string) => { calls.push(`probeOrderPresence:${reference}`); return 'MISSING' as const },
   }
   return { connector, calls, clearances }
@@ -470,6 +471,32 @@ test('a NOT_FOUND on the verified-then-withdrawn cancel is NOT recorded as a can
       assert.equal(run.result.deadLettered, 0)
       assert.deepEqual(run.calls, ['verifyPushedOrder:wms-v', 'cancelOrder:wms-v'], 'no retry loop')
     }
+  })
+})
+
+test('verify-pass NOT_FOUND with an INCONCLUSIVE merge lookup is never silent: a not-found notice is raised at once, even when the verify link had spent 4 attempts, and the promotion write restarts the attempts', async () => {
+  await withEnv(OFF, async () => {
+    for (const approved of [true, false]) {
+      const run = await withdrawnSweep([verifyLink({ verifyAttempts: 4, externalOrderNumber: 'WN-V' } as Partial<WmsPushVerifyLink>)], { verdict: 'ours', cancelStatus: 'NOT_FOUND', survivor: { kind: 'INCONCLUSIVE', reason: 'lookup timed out' } }, { approved })
+      assert.equal(run.linkWrites[0]!.data.state, 'SYNCED')
+      assert.equal(run.linkWrites[0]!.data.attempts, 0, 'the verify attempts are not carried into the merge check or the passes that follow')
+      assert.ok(run.calls.includes('findMergedSurvivor:WN-V'))
+      const notice = run.linkWrites.find((w) => 'cancelNoticeAt' in w.data || 'holdNoticeAt' in w.data)
+      assert.ok(notice, `approved=${approved}: the operator is told`)
+      assert.match(String(notice!.data.lastError), /merge was inconclusive \(lookup timed out\)/)
+      assert.doesNotMatch(String(notice!.data.lastError), /after \d+ sweeps/)
+      assert.equal(run.linkWrites.some((w) => w.data.state === 'CANCELLED' || w.data.state === 'HELD'), false)
+    }
+  })
+})
+
+test('verify-pass NOT_FOUND with the merge lookup ABSENT raises the plain not-found notice; a FOUND survivor whose lineage cannot be proven raises the could-not-be-proven notice and re-points nothing', async () => {
+  await withEnv(OFF, async () => {
+    const absent = await withdrawnSweep([verifyLink({ externalOrderNumber: 'WN-V' } as Partial<WmsPushVerifyLink>)], { verdict: 'ours', cancelStatus: 'NOT_FOUND', survivor: { kind: 'ABSENT' } })
+    assert.match(String(absent.linkWrites.find((w) => 'cancelNoticeAt' in w.data)?.data.lastError), /was not found/)
+    const found = await withdrawnSweep([verifyLink({ externalOrderNumber: 'WN-V' } as Partial<WmsPushVerifyLink>)], { verdict: 'ours', cancelStatus: 'NOT_FOUND', survivor: { kind: 'FOUND', externalOrderId: 'wms-s', externalOrderNumber: 'WN-V+X' } })
+    assert.equal(found.linkWrites.some((w) => w.data.state === 'MERGED'), false)
+    assert.ok(found.linkWrites.find((w) => 'cancelNoticeAt' in w.data), 'an operator notice, not silence')
   })
 })
 
