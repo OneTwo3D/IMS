@@ -385,11 +385,13 @@ already-netted quantity without releasing the stale reservation.
 
 **Do not dispatch the second shipment instead of reopening it.** A dispatched shipment still counts
 as committed for this check *and* can never be reopened afterwards, so dispatching it closes the only
-door: the order can then no longer complete the recovery by any click, and the outstanding refund
-reservation has to be reconciled by hand (it stays visible as a failed `refund.reservation-release`
-row in the integration outbox on the Sync Exceptions page). Neither button is shown in that state,
-rather than one being shown and doing nothing — and IMS will not let you reopen anything else on that
-order either, so an order that is already in that position cannot be made worse by a click.
+door: the order can then no longer be reopened for repack, and neither button is shown in that state,
+rather than one being shown and doing nothing — IMS will not let you reopen anything else on that
+order either, so an order that is already in that position cannot be made worse by a click. The
+refunded units' reservation is **not** left stranded by this: a refund on an order whose other shipment
+has been dispatched releases the refunded units' unshipped reservation automatically (the refund
+itself trims it, and the refund-reservation-release backstop resolves the row), without any action
+from you. Only the repack reopen itself is a dead end.
 
 If a release row has a status this version of IMS does not recognise (typically written by a newer
 version before a rollback), IMS cannot finish it and shows no button for it. Dispatch is refused and the
@@ -402,7 +404,8 @@ the shipment to what actually remains. If every unit was refunded there is nothi
 IMS says so rather than creating an empty shipment.
 
 A **dispatched** shipment cannot be reopened — the goods have gone, and the way back is a refund or a
-return. A **cancelled** order uses **Discard shipments** above instead.
+return. A refund on an order that has a dispatched shipment releases the refunded units' unshipped
+reservation automatically; no reopen is needed for that. A **cancelled** order uses **Discard shipments** above instead.
 
 ### Shipment Features
 
@@ -822,6 +825,7 @@ Delete is a **hard** delete: the order row and its lines are removed outright, s
 | Posted document (`SYNCED`, or any row carrying an external id) | **Finance-led reversal or credit note** in the accounting system. Cancelling the order does *not* reverse a posted invoice — it would leave a live receivable and recognised revenue against a cancelled order. |
 | Failed document (`FAILED`) | **Check the connector first.** A failed sync does not prove nothing was posted: the remote call happens before the result is written back, so the document may exist. Resolve the sync log once you know which it was. |
 | Retired document that is **not proven never-sent** (cancelled with no recorded proof, or settled by an operator as "did not post") | **Check the accounting system, and cancel the order instead of deleting it** — unless it is a cancelled **sales invoice** row and you are an Admin or Manager: then use **Verify absent in the accounting system** (below). A cancellation, and an operator's "did not post", are not proof that nothing was posted — the message says the document is *unproven*. Only a row retired before any request was made (recorded when it was retired), a payment IMS verified gone, or an invoice the accounting system itself said does not exist lets the order be deleted. |
+| Sales-invoice posting **refused** (no stored FX rate, an unmapped tax code, and so on) and the refusal still outstanding | **Cancel** the order instead of deleting it. An order whose sales-invoice posting was refused cannot be hard-deleted while that refusal is outstanding, and cancelling the order does not clear the refusal, so the order stays undeletable even once it is cancelled; the refusal is also not cleared by marking it handled or suppressing it. This is deliberate: a hand post may have been keyed in, so IMS fails closed. Cancelling is the remedy. |
 | Daily batch | It is keyed by batch date, not by order, so it cannot be un-posted from the order screen. **If the ledger confirmed the batch journal, finance reverses the batch entry.** If the batch row is queued, or its standing is unproven or only an operator's claim, **check the accounting system for that journal and reverse it only if it exists there** (if it does not exist there is nothing to reverse). |
 | WMS push link | **Cancel** the order, which withdraws the WMS order. |
 

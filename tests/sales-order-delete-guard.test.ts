@@ -1888,3 +1888,23 @@ test('[unrecorded held create] END TO END: the real seam with a shadow write tha
     assert.equal(blocker?.code, 'wms_create_unrecorded')
   })
 })
+
+// An outstanding SALES_INVOICE posting refusal (no stored FX rate, an unmapped tax code) blocks the hard delete for good, and a CANCELLED order is no exception:
+// the refusal has no resolution that clears it, so the order has no sync row and would otherwise be deletable. Cancel is the remedy and the message says so.
+test('a cancelled order whose sales-invoice posting refusal is still outstanding cannot be hard-deleted, and the message says to cancel', async () => {
+  const refusals: Array<Record<string, unknown>> = [
+    { id: 'ref-1', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', resolution: null, resolvedAt: null, suppressedAt: null, handPostClaimedAt: null },
+  ]
+  const withRefusals = (rows: Array<Record<string, unknown>>) => ({
+    ...makeTx({ order: {} }),
+    accountingPostingRefusal: {
+      findFirst: async (args: { where: WhereNode }) => rows.find((row) => matches(row, args.where)) ?? null,
+    },
+  }) as never
+  const blocker = await findSalesOrderDeleteBlocker(withRefusals(refusals), 'order-1', STAMPS)
+  assert.equal(blocker?.code, 'accounting_sync_live')
+  assert.match(blocker?.message ?? '', /still outstanding/)
+  assert.match(blocker?.message ?? '', /cancel the order instead/)
+  assert.equal(await findSalesOrderDeleteBlocker(withRefusals([{ ...refusals[0], referenceId: 'order-2' }]), 'order-1', STAMPS), null, 'CONTROL: another order\'s refusal does not block')
+  assert.equal(await findSalesOrderDeleteBlocker(withRefusals([{ ...refusals[0], resolution: 'queued', resolvedAt: new Date() }]), 'order-1', STAMPS), null, 'CONTROL: a refusal resolved by a successful enqueue does not block')
+})

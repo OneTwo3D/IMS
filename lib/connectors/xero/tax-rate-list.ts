@@ -151,9 +151,11 @@ export function parseXeroTaxRateList(body: unknown): ParsedTaxRateList {
     if (!isPlainObject(body)) return { ok: false, reason: 'the body is not an object' }
     const collector: Collector = { body: new Set(), row: new Set(), component: new Set() }
     screenKeys(body, BODY_KEYS, 'body', collector, 'the body')
-    // The envelope's own metadata is validated when present (each is optional, as before): a malformed one means this is not the
-    // response we think it is, so the whole body is refused and the caller keeps the previous good list. Reasons name the field only.
-    if ('Status' in body && body.Status !== 'OK') return { ok: false, reason: 'the body status is not OK' }
+    // The envelope's own metadata is validated: Status is REQUIRED and must be OK (a body without it is not a TaxRates response we can trust),
+    // while Id, ProviderName and DateTimeUTC are checked only when present. A malformed or missing one means this is not the response we think
+    // it is, so the whole body is refused and the caller keeps the previous good list. Reasons name the field only.
+    if (!('Status' in body)) return { ok: false, reason: 'the body has no Status' }
+    if (body.Status !== 'OK') return { ok: false, reason: 'the body status is not OK' }
     if ('Id' in body && (typeof body.Id !== 'string' || !XERO_ID_RE.test(body.Id))) return { ok: false, reason: 'the body Id is not a UUID' }
     if ('ProviderName' in body && !cleanText(body.ProviderName, 128)) return { ok: false, reason: 'the body ProviderName is not a name' }
     if ('DateTimeUTC' in body && !isXeroDateTime(body.DateTimeUTC)) return { ok: false, reason: 'the body DateTimeUTC is not a date-time' }

@@ -27,8 +27,9 @@ export type ReallocationResult = {
   error?: string
   // Set by autoAllocateOrder ONLY when its transaction threw and rolled back (reservations NOT mutated).
   failed?: boolean
-  // Set when refuseIfShipmentsExist declined because a shipment exists. The reservation was left untouched;
-  // whether the refunded units are truly stranded depends on shipment reconciliation (tracked in o3d-339).
+  // Set when refuseIfShipmentsExist declined because a shipment exists and no trim was asked for. The refund path
+  // passes trimUnshippedWhenShipmentsExist, so it gets a committed trim of the unshipped reservation instead and
+  // never sees this; it is a fallback for a caller that does not trim.
   refused?: boolean
   // Set true ONLY when the allocation transaction actually COMMITTED (reservedQty reconciled). A pre-transaction
   // bail (no eligible warehouse) leaves it false — that is NOT a completed release.
@@ -69,7 +70,7 @@ export type PostRefundReleaseOutcome = {
   released: boolean
   /** true when a WARNING was recorded because the release did not complete or was deferred. */
   warned: boolean
-  /** true when allocation refused because a shipment exists — deferred to shipment reconciliation (o3d-339). */
+  /** true when allocation refused because a shipment exists and no trim was asked for (the refund path trims, so it does not normally see this). */
   refused: boolean
   /**
    * true ONLY when the allocation transaction COMMITTED (incl. a committed backorder), so reservedQty is
@@ -117,12 +118,11 @@ export async function releaseReservationsAfterRefund(
     return { released: false, warned: true, refused: false, reconciled: false }
   }
 
-  // A refuse means an existing shipment holds the units, so the conservative release declines rather than
-  // re-pick stock. This does NOT reconcile reservedQty — it leaves the stale OrderAllocation rows untouched, so
-  // a partially-shipped order (alloc 5, ship 3, refund 2) keeps 2 units reserved. It is therefore NOT terminal:
-  // surface the deferral (not silent) AND return reconciled:false so the durable backstop stays PENDING and the
-  // drain keeps it as a visible dead-letter until shipment reconciliation (o3d-339) nets the refund. Eligibility
-  // is gated on residual OrderAllocation rows, so a fully-dispatched order never reaches here.
+  // A refuse is the fallback for a caller that asked for no trim: the refund path passes
+  // trimUnshippedWhenShipmentsExist, so a refund on an order with a shipment (dispatched included) commits a trim of
+  // the refunded units' unshipped reservation (committed:true, handled below) and does not refuse. If a refuse
+  // does arrive, it leaves reservedQty untouched, so it is NOT terminal: surface the deferral (not silent) AND
+  // return reconciled:false so the durable backstop stays PENDING and the drain retries it.
   if (refused) {
     await safeLog(deps, onError, {
       action: 'refund_reservation_release_deferred',
