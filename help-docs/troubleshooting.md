@@ -265,6 +265,9 @@ On the Xero connector's **Daily Batch** tab, an amber box above the preview figu
 - `CRON_SECRET` env var is missing or doesn't match the `Authorization: Bearer ...` header your cron daemon sends.
 - The system fails fast on startup if `CRON_SECRET` is unset in production — check the application logs.
 
+### A warehouse return is not in the returns inbox
+- The Mintsoft returns sync retries every return that failed: its position moves only up to the earliest failed return, however many failed in one run. A run with failures shows as Partial in the Sync Log, with one error line per failed return; fix the cause (for example an unreadable order or product) and the next hourly run imports them.
+- A return that fails on every run holds the position back, so the sync keeps re-reading later returns (harmless: re-reading only updates the inbox row and never books stock again).
 
 ## When all else fails
 

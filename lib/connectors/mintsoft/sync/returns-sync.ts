@@ -97,21 +97,36 @@ export function selectMintsoftReturnBinding(
   return bindings.length === 1 ? bindings[0] ?? null : null
 }
 
+export type MintsoftReturnFailureState = { earliestFailedReceivedAt: Date | null; replayFullWindow: boolean }
+
+/** Fold one failed return into the run's failure state: the earliest parseable failure is kept; an unplaceable one holds the cursor. */
+export function recordMintsoftReturnFailure(state: MintsoftReturnFailureState, receivedAt: string | null): MintsoftReturnFailureState {
+  const failedAt = parseReceivedAt(receivedAt)
+  if (!failedAt) return { ...state, replayFullWindow: true }
+  if (!state.earliestFailedReceivedAt || failedAt < state.earliestFailedReceivedAt) {
+    return { ...state, earliestFailedReceivedAt: failedAt }
+  }
+  return state
+}
+
 export function resolveMintsoftReturnsNextCursor(params: {
   since: Date
   startedAt: Date
   earliestFailedReceivedAt: Date | null
   replayFullWindow: boolean
 }): Date {
-  if (params.replayFullWindow) {
-    return params.startedAt
+  // A failed return with no parseable timestamp cannot be placed on the timeline: hold the cursor where it was (the previous cursor is
+  // since + overlap) so every return in the window is polled again. Never move it forward past anything that failed.
+  const previousCursor = new Date(params.since.getTime() + RETURNS_SYNC_OVERLAP_MS)
+  let next = params.startedAt
+  if (params.replayFullWindow && previousCursor < next) {
+    next = previousCursor
+  }
+  if (params.earliestFailedReceivedAt && params.earliestFailedReceivedAt < next) {
+    next = params.earliestFailedReceivedAt
   }
 
-  if (params.earliestFailedReceivedAt && params.earliestFailedReceivedAt < params.startedAt) {
-    return params.earliestFailedReceivedAt
-  }
-
-  return params.startedAt
+  return next
 }
 
 export async function resolveMintsoftReturnOrder(
@@ -521,12 +536,9 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
         }
       } catch (error) {
         counters.errors += 1
-        const failedReceivedAt = parseReceivedAt(record.receivedAt)
-        if (failedReceivedAt && (!earliestFailedReceivedAt || failedReceivedAt < earliestFailedReceivedAt)) {
-          earliestFailedReceivedAt = failedReceivedAt
-        } else {
-          replayFullWindow = true
-        }
+        const failures = recordMintsoftReturnFailure({ earliestFailedReceivedAt, replayFullWindow }, record.receivedAt)
+        earliestFailedReceivedAt = failures.earliestFailedReceivedAt
+        replayFullWindow = failures.replayFullWindow
         await writeReturnsErrorLog(job.id, record, error)
       }
     }

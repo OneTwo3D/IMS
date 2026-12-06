@@ -134,6 +134,7 @@ test('resolveMintsoftReturnsNextCursor replays the same overlap window when a fa
     new Date('2026-04-21T09:00:00.000Z'),
   )
 
+  // since is the previous cursor minus the 15 min overlap: an unplaceable failure holds the cursor at the previous cursor.
   assert.deepEqual(
     returnsSync.resolveMintsoftReturnsNextCursor({
       since,
@@ -141,6 +142,46 @@ test('resolveMintsoftReturnsNextCursor replays the same overlap window when a fa
       earliestFailedReceivedAt: null,
       replayFullWindow: true,
     }),
-    startedAt,
+    new Date('2026-04-20T10:15:00.000Z'),
   )
+})
+
+test('two failing returns in one run keep the cursor at the earliest failure, whatever their order', () => {
+  const since = new Date('2026-04-20T10:00:00.000Z')
+  const startedAt = new Date('2026-04-21T10:00:00.000Z')
+  for (const order of [
+    ['2026-04-21T08:00:00.000Z', '2026-04-21T09:00:00.000Z'],
+    ['2026-04-21T09:00:00.000Z', '2026-04-21T08:00:00.000Z'],
+  ]) {
+    let state: returnsSyncNs.MintsoftReturnFailureState = { earliestFailedReceivedAt: null, replayFullWindow: false }
+    for (const receivedAt of order) state = returnsSync.recordMintsoftReturnFailure(state, receivedAt)
+    assert.equal(state.replayFullWindow, false)
+    assert.deepEqual(
+      returnsSync.resolveMintsoftReturnsNextCursor({ since, startedAt, ...state }),
+      new Date('2026-04-21T08:00:00.000Z'),
+    )
+  }
+})
+
+test('a failing return with no parseable timestamp holds the cursor and never lets it pass a parseable failure', () => {
+  const since = new Date('2026-04-20T10:00:00.000Z')
+  const startedAt = new Date('2026-04-21T10:00:00.000Z')
+  let state: returnsSyncNs.MintsoftReturnFailureState = { earliestFailedReceivedAt: null, replayFullWindow: false }
+  state = returnsSync.recordMintsoftReturnFailure(state, '2026-04-21T08:00:00.000Z')
+  state = returnsSync.recordMintsoftReturnFailure(state, null)
+  assert.deepEqual(
+    returnsSync.resolveMintsoftReturnsNextCursor({ since, startedAt, ...state }),
+    new Date('2026-04-20T10:15:00.000Z'),
+  )
+})
+
+test('re-reading an imported return is an inbox upsert on the unique return key and books no stock', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../lib/connectors/mintsoft/sync/returns-sync.ts', import.meta.url), 'utf8')
+  assert.match(src, /connector_externalReturnId/)
+  assert.match(src, /wmsReturnsInbox\.upsert/)
+  assert.doesNotMatch(src, /stockMovement|stockLayer|inventoryLevel|restock\w*\(/i)
+  // The update branch never touches status, so an already-restocked return stays restocked when re-read.
+  const update = src.slice(src.indexOf('update: {', src.indexOf('wmsReturnsInbox.upsert')), src.indexOf('select: {', src.indexOf('update: {', src.indexOf('wmsReturnsInbox.upsert'))))
+  assert.doesNotMatch(update, /status:/)
 })
