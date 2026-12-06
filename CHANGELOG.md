@@ -10,6 +10,82 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.3.0 - 2026-12-06
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migrations, then start the new build.** No old (pre-5.3.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 2 migrations since 5.2.0.
+- **Migration `20261206120000_coupon_discount_line_amounts` is additive.** It adds two nullable columns with no default, no backfill and no table rewrite: `sales_order_lines.coupon_discount_amount` and `sales_order_refund_lines.coupon_discount_share`. An older build ignores them, so a rollback needs no script.
+- **Migration `20261206140000_coupon_discount_amount_default_zero` is roll-forward-only.** It sets the default of `sales_order_lines.coupon_discount_amount` to 0 for lines written from now on; existing rows stay NULL. No pre-5.3.0 build writes the column, so an old build that inserts lines after a rollback leaves it at the default 0, which that build never reads; it is safe to leave in place (`ALTER TABLE "sales_order_lines" ALTER COLUMN "coupon_discount_amount" DROP DEFAULT;` reverses it, but only run that with the service stopped, and it is not needed for a rollback).
+- **Every new switch ships OFF and stays off until the owner decides otherwise:** `xero_coupon_demo_checks_passed` (ADMIN, default false) is new; `xero_coupon_discount_account_enabled` stays off (it still needs `xero_coupon_reclass_journals_posted` and `xero_coupon_demo_checks_passed`). With each off, postings and refunds are unchanged.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md ("Before deploying the warehouse despatch-record stamp" and "Before deploying the shipped-units subtraction on the warehouse push") belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### Warehouse order adopted after an unrecorded create: IMS records what the warehouse actually holds and always amends it once (WMS)
+
+- When a warehouse create had no recorded outcome and the warehouse already holds the order under IMS's own reference, the link is bound as before (the reference proves the identity). IMS also reads that order's lines (read only) and records them as what the warehouse holds, as the link's sent-lines record and its item snapshot, in the same transaction as the bind, with the order re-read there. SKUs match case-insensitively, a renamed or remapped SKU is followed, and a line is never given two SKUs.
+- When the mapping shows a real difference (a line that does not match, a kit whose units changed by a refund or hand shipment, an item nothing explains) or the lines could not be read, the order is made due for ONE amendment (the push stamp is placed just before the order's last change). It is built from IMS's current lines and diffed against the warehouse order's live items, so the difference is corrected while the order is still New. When the warehouse already agrees, nothing is written to it, as before. Known limit: a forced amendment also re-posts the order header and re-selects the courier, so a courier or address corrected in the warehouse since the lost create is overwritten; and on a kit order whose warehouse lists components, the item plan swaps them for the kit SKU (not made kit-aware here).
+- A kit line is compared by quantity under its own SKU when the warehouse lists the kit that way, and by component totals (recipe x quantity) when it lists components; a kit with nothing on the warehouse order (added after the lost create) counts as a difference, and a component SKU that is also a non-kit line is not summed with it. The severity rule for an amendment the warehouse could not take is unchanged (the strict SKU and quantity comparison, as before): for a kit order the warehouse lists as components, a refusal past New may therefore raise a high-severity row that needs a person to check the order in the warehouse. Only the kit's own SKU or a component of its pinned recipe is taken to be the kit's when adopting; any other item counts as unmatched.
+- Unmatched items still bind the link and raise a standing high-severity Exceptions row (raised in the bind transaction) saying IMS removes them with the next amendment; the row closes once an amendment's item set is reconciled (the connector reports it). They are never stored as trusted lines. A warehouse order flagged as merged, or whose lines cannot be read, is bound with no line record.
+- The operator Replay action does exactly the same (it shares the bind with the sweep).
+
+Docs: help-docs/warehouse.md, "Create outcome unknown"; docs/mintsoft.md.
+
+### Coupon discounts on the Discounts Given account: refunds, credit notes, chargebacks and edits (Xero)
+
+- A refund, credit note or chargeback of an invoice posted in the new shape now mirrors it: each refunded goods line is credited at its full price on the sales account and the refunded items' share of the coupon discount comes back as its own negative line on the Discounts Given account at the line's tax type. The share is proportional to the net refunded, taken as a running total to the penny, so refunds that add up to the whole line return exactly its discount. The credit note's total, tax and tax per tax type equal the netted credit note's (every discount line carries an explicit VAT amount). Credit notes for invoices posted before the switch stay netted, unchanged.
+- An invoice held for a missing WooCommerce number (it lives in the storefront sync log) is covered: a refund that arrives during the hold takes the shape the invoice will post with. The credit-note poster and the invoice-update poster now check the document's shape against the order's invoice just before sending, so a mismatched credit note or update can never post.
+- An edit of a new-shape invoice (`SALES_INVOICE_UPDATE`) keeps its shape instead of being refused.
+- A stamped invoice that was cancelled, refused before any request, shadowed or settled as not posted no longer blocks the order's refunds for ever; only an order whose invoice rows disagree is refused and parked, with the rows named.
+- A second prerequisite flag, `xero_coupon_demo_checks_passed` (ADMIN, default false, cannot be withdrawn while the switch is on), attests the Xero demo-organisation checks; after a shaped document posts, Xero's returned total and VAT are compared with the prediction and a difference raises an ERROR and an operator inbox row (nothing is reversed). A credit note refused at the poster for a shape mismatch sends nothing and raises an operator inbox row with the hand-post remedy (check Xero, then settle or hand-post; nothing is retired or re-armed automatically); retention keeps the stamp; the EU-scheme refusal offers the hand-post route; a failed refund read fails closed.
+- The block on the switch is removed (`COUPON_DISCOUNT_REFUND_SUPPORT_BUILT` is true). `xero_coupon_discount_account_enabled` stays off by default and still needs `xero_coupon_reclass_journals_posted`. With it off nothing is posted differently.
+
+Docs: help-docs/xero-sync.md (Coupon discounts on the Discounts Given account).
+
+### Small follow-ups: adopted-order kit check, completed-order release guards, scope-dirty census
+
+- Warehouse order adoption: a kit whose recipe cannot be read, adopted from a warehouse order that lists its components, is now flagged as differing, so the amendment pass checks its quantity instead of treating it as matching. The refused-action note for adopted orders now says when its row closes.
+- Completed-order leftover release: the shared trim now checks the order is COMPLETED or DELIVERED itself, and skips the component-graph integrity check only for the lines whose allocation was written against an older recipe (the other lines are still checked). The warehouse scope-dirty census also catches shorthand, quoted, computed, assigned and destructured forms of the opt-out and ties the marker condition to the writer's own parameter. Help text for the release now describes the per-row trim accurately.
+
+### Coupon discounts on the Discounts Given account: EU-scheme credit notes, exact refund shares, hand discounts, runbook (Xero)
+
+- A credit note on an EU IOSS/VOEC/DDP order whose invoice carries its coupon discount on the discount account is now raised in that shape instead of refused: the refunded share comes back on the discount account at the scheme's zero-rated tax type with a VAT amount of 0, so the total, the VAT line and the tax per tax type equal the netted scheme credit note.
+- Each refund line's coupon-discount share is fixed the first time its credit note is built and stored on the refund line (new column `sales_order_refund_lines.coupon_discount_share`); later refunds take what was already handed back from those stored amounts, so deleting an earlier refund no longer moves a later share by a penny, and the refunds still sum to exactly the line's discount.
+- The importer records the coupon part of each line discount (new column `sales_order_lines.coupon_discount_amount`). An update of a new-shape invoice, and the refund shares, now move only that part: a line discount an operator added by hand after import stays netted. Orders imported before the column existed (nothing recorded) behave as before. With the switch off nothing is posted differently.
+- R12 test for a month mixing every coupon-discount shape. The VAT report reads stored VAT, not the posted shape.
+- Runbook: the exact Xero demo-organisation checks behind `xero_coupon_demo_checks_passed` and the order of switching the shape on.
+
+Docs: help-docs/xero-sync.md (Coupon discounts on the Discounts Given account).
+
+### Coupon discount shape: hardening before the switch is turned on (Xero)
+
+Coupon discount shape, hardening before the switch is turned on: lines written outside the storefront import and the unpaid rewrite (manual, CSV and cloned orders, lines an operator adds to an order, exchange replacement lines) now record a coupon part of 0 instead of NULL, so a hand discount stays netted into sales; an order edit clamps a line's recorded coupon part to its current discount; and a credit note takes each line's coupon share from the stored value after the conditional write, not from the in-memory one. Postings with the switch off are unchanged.
+
+Docs: help-docs/xero-sync.md (coupon discount section).
+
+### Coupon discount account: refund shares stored consistently (Xero)
+
+- Coupon discount on the discount account (switch still off): a refund's coupon shares are now planned and stored together under a per-order lock, and the shares of earlier, never-built refunds that a refund relies on are stored with it, so concurrent builds and out-of-order refunds can no longer leave shares that do not add up to the line's coupon. The one-way edit clamp is documented in the Xero help page.
+
+### Tax-rate master: retirement follow-ups
+
+- A queued tax-rate push retired by the "tax rates are mastered in the accounting system" rule is now worded as outcome unknown, on the row and in the activity line, when the row shows an earlier attempt by either its attempt stamp or its retry count (it used to look only at the stamp). A row with no earlier attempt still says nothing was sent. No tax rate is ever written to the accounting system.
+- The accounting enqueue facades (pooled and in-transaction) refuse a tax-rate push outright and record nothing.
+- The producer census no longer exempts the settings actions or the connector registry from the Xero-egress boundary; the census and its tests are tightened (the Xero direct-write check names its declaration and has a green control, the retirement structure test pins the fenced retirement).
+- Known limit: the earlier data-only retirement of refused tax-rate pushes closed every open one by type, including any already claimed for hand posting, and left no activity line. Those rows are already closed (resolution "not_open") and the tax-rate write no longer exists, so there is nothing to reopen or post; no new migration was added.
+
+Docs: help-docs/xero-sync.md (retired tax-rate push wording).
+
+### Accounting invariants: paged deferral read (accounting)
+
+- Accounting invariants: the read of unpaid-invoice revenue deferrals that are stranded or hold an open Allocated Inventory debit is now taken in id-ordered pages of 500 instead of one unbounded query. The findings are unchanged; nothing posted or journaled changes.
+Docs: none — internal read is paged with identical results; no operator-visible behaviour changes.
+
+### Completed-order leftover release: partially shipped kit lines (sales)
+
+- Releasing leftover allocation on a COMPLETED or DELIVERED order no longer refuses when a kit line shipped only some of its components. Each row is still trimmed to what shipped from it; when the full bundle component-set check then fails on that line, the completed-order release falls back to "every row covers what its shipments commit" (nothing shipped is un-reserved). The fallback is written to the activity log entry. Open-order trims, refunds and closes keep the full check, and an uncovered shipment still refuses.
+
+Docs: help-docs/sales.md (releasing leftover allocation on a completed order).
+
 ## 5.2.0 - 2026-12-05
 
 ### Operator actions (breaking)
