@@ -183,44 +183,81 @@ test('the cursor never moves earlier than the previous cursor, and a failure sta
     returnsSync.resolveMintsoftReturnsNextCursor({ since, startedAt, earliestFailedReceivedAt: new Date('2026-01-01T00:00:00.000Z'), replayFullWindow: false }),
     previousCursor,
   )
+  // Floor on the replay path too: an unplaceable failure plus an old failure in the same run.
+  assert.deepEqual(
+    returnsSync.resolveMintsoftReturnsNextCursor({ since, startedAt, earliestFailedReceivedAt: new Date('2026-01-01T00:00:00.000Z'), replayFullWindow: true }),
+    previousCursor,
+  )
   const skewed = returnsSync.recordMintsoftReturnFailure({ earliestFailedReceivedAt: null, replayFullWindow: false }, '2026-04-21T10:30:00.000Z', startedAt)
   assert.equal(skewed.replayFullWindow, true)
 })
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-function fakeTx(existing: { id: string; productId: string | null; sku: string | null; erasedAt: Date | null } | null) {
+type FakeRow = { id: string; productId: string | null; sku: string | null; erasedAt: Date | null; orderId: string | null; qty: number | null; warehouseId: string | null }
+function fakeTx(existing: FakeRow | null) {
   const calls: Array<{ op: string; args: Record<string, any> }> = []
   return {
     calls,
     wmsReturnsInbox: {
       findUnique: async (args: Record<string, any>) => { calls.push({ op: 'findUnique', args }); return existing },
+      update: async (args: Record<string, any>) => { calls.push({ op: 'update', args }); return { ...existing, ...args.data } },
       upsert: async (args: Record<string, any>) => { calls.push({ op: 'upsert', args }); return { id: 'r1', productId: args.update.productId, sku: args.update.sku, erasedAt: null } },
     },
   }
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
-const polled = { connector: 'mintsoft', externalReturnId: '42', orderId: 'o1', productId: null, sku: 'RENAMED', qty: 9, reason: null, reference: 'x', warehouseId: 'w1', receivedAt: null, rawPayload: {}, status: 'NEW' }
+const polled = { connector: 'mintsoft', externalReturnId: '42', orderId: 'o1', productId: 'p-new', sku: 'RENAMED', qty: 9, reason: null, reference: 'x', warehouseId: 'w1', receivedAt: null, rawPayload: {}, status: 'NEW' }
+const handledRow: FakeRow = { id: 'r1', productId: 'p1', sku: 'OLD', erasedAt: null, orderId: 'o0', qty: 2, warehouseId: 'w2' }
+const write = (tx: ReturnType<typeof fakeTx>, status: string | null) => returnsSync.writeMintsoftReturnInboxRow(tx as never, {
+  inboxKey: { k: 1 } as never, locked: status ? { status, warehouseId: 'w2' } : null, create: polled as never, bindingWarehouseId: 'w1', now: new Date(),
+})
 
-test('re-reading an operator-handled return writes nothing to its inbox row', async () => {
-  for (const status of ['RESTOCKED', 'UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
-    const tx = fakeTx({ id: 'r1', productId: 'p1', sku: 'OLD', erasedAt: null })
-    const saved = await returnsSync.writeMintsoftReturnInboxRow(tx as never, {
-      inboxKey: { k: 1 } as never, locked: { status, warehouseId: 'w2' }, create: polled as never, bindingWarehouseId: 'w1', now: new Date(),
-    })
-    assert.equal(tx.calls.some((c) => c.op === 'upsert'), false, status)
-    assert.equal(saved.productId, 'p1')
-    assert.equal(saved.sku, 'OLD')
+test('a RESTOCKED return is frozen entirely on re-read, even with null links', async () => {
+  for (const row of [handledRow, { ...handledRow, productId: null, orderId: null }]) {
+    const tx = fakeTx(row)
+    const res = await write(tx, 'RESTOCKED')
+    assert.equal(res.outcome, 'unchanged')
+    assert.deepEqual(tx.calls.map((c) => c.op), ['findUnique'])
   }
+})
+
+test('every other handled status keeps its non-null fields on re-read', async () => {
+  for (const status of ['UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
+    const tx = fakeTx(handledRow)
+    const res = await write(tx, status)
+    assert.equal(res.outcome, 'unchanged', status)
+    assert.equal(res.productId, 'p1')
+    assert.deepEqual(tx.calls.map((c) => c.op), ['findUnique'], status)
+  }
+})
+
+test('a handled, not-yet-restocked return gets its null links filled and nothing else changed', async () => {
+  for (const status of ['UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
+    const tx = fakeTx({ ...handledRow, productId: null, orderId: null, sku: null, qty: null, warehouseId: null })
+    const res = await write(tx, status)
+    assert.equal(res.outcome, 'filled', status)
+    const up = tx.calls.find((c) => c.op === 'update')!
+    assert.deepEqual(Object.keys(up.args.data).sort(), ['orderId', 'productId', 'qty', 'sku', 'updatedAt', 'warehouseId'])
+    assert.equal('status' in up.args.data, false)
+  }
+  // Only the null field is filled; a non-null product is never replaced.
+  const tx = fakeTx({ ...handledRow, orderId: null })
+  const res = await write(tx, 'UNDER_REVIEW')
+  assert.deepEqual(res.filled, ['orderId'])
+  assert.equal(tx.calls.find((c) => c.op === 'update')!.args.data.productId, undefined)
+  // An erased row is never filled.
+  const tx2 = fakeTx({ ...handledRow, orderId: null, erasedAt: new Date() })
+  assert.equal((await write(tx2, 'UNDER_REVIEW')).outcome, 'unchanged')
 })
 
 test('a NEW (or absent) return row is still refreshed from the warehouse record', async () => {
   const tx = fakeTx(null)
-  await returnsSync.writeMintsoftReturnInboxRow(tx as never, { inboxKey: { k: 1 } as never, locked: { status: 'NEW', warehouseId: 'w0' }, create: polled as never, bindingWarehouseId: 'w1', now: new Date() })
+  await write(tx, 'NEW')
   const up = tx.calls.find((c) => c.op === 'upsert')!
   assert.equal(up.args.update.sku, 'RENAMED')
   assert.equal(up.args.update.warehouseId, 'w1')
   assert.equal('status' in up.args.update, false)
   const tx2 = fakeTx(null)
-  await returnsSync.writeMintsoftReturnInboxRow(tx2 as never, { inboxKey: { k: 1 } as never, locked: null, create: polled as never, bindingWarehouseId: 'w1', now: new Date() })
+  await write(tx2, null)
   assert.equal(tx2.calls.some((c) => c.op === 'upsert'), true)
 })
