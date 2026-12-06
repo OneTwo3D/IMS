@@ -19,7 +19,7 @@ import { isMirroredFeeLine } from './mirrored-fee-line'
 import { deriveShippingVat } from './push-shipping-vat'
 import { reconcilePushTotals, withheldGoodsGross, withheldLineCount } from './push-total-guard'
 import { resolveEnabledWmsConnector, wmsResolutionSkipReason } from '@/lib/connectors/wms/enabled-connector'
-import { WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
+import { WmsAmendmentNotSentError, WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
 import { getWmsConnector } from '@/lib/connectors/wms/registry'
 import { wmsCreateObligationFloor, wmsProducerHold, wmsProducerSeam } from '@/lib/connectors/wms/producer-seam'
 import type { ProducerDecisionContext } from '@/lib/security/producer-disposition'
@@ -924,6 +924,92 @@ export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefine
     changed = true
   }
   return changed ? out : null
+}
+
+/** Why an amendment of an order holding a kit is refused when the warehouse product id of the kit is unknown and its pinned recipe cannot be turned into component SKUs (fixed wording, SKUs only). */
+export function kitRecipeUnreadableReason(sku: string): string {
+  return `Not amended: kit ${sku} has no known warehouse product id and no readable pinned recipe (or its recipe names a component with no SKU, or a part-unit quantity), and the warehouse refuses a bare kit SKU on an existing order, so its lines cannot be worked out. Nothing was sent. Fix the kit's recipe or change the lines in the warehouse by hand.`
+}
+
+/** The warehouse's product ids and the component SKUs the amendment needs: `kitProductIds` are the kit products, `componentIds` their recipes' components. */
+export type KitLookup = (kitProductIds: string[], componentIds: string[]) => Promise<{ skuByProduct: Map<string, string>; externalIdByKitProduct: Map<string, string> }>
+
+/**
+ * Attach to every KIT line of an AMENDMENT's payload what the connector needs to add it to an existing order (see WmsOrderPushLine.kit): the kit's warehouse
+ * product id when IMS has one linked (the warehouse then explodes the kit with its own recipe, as on create), and the pinned recipe as component SKUs as the
+ * fallback. Lines are matched to order lines by the SKU sent. THROWS (the amendment is refused before any write, as every other unbuildable amendment) when a
+ * kit line being sent has neither a usable product id nor a usable recipe; a kit refunded to nothing is not in the payload and needs neither. Orders with no
+ * kit line are returned untouched without a query. `lookup` defaults to the database (the connector's product links, the components' current SKUs).
+ */
+export async function attachKitRecipesForAmendment(
+  order: OrderForPush,
+  input: WmsOrderPushInput,
+  connectorId: string,
+  lookup: KitLookup = async (kitIds, componentIds) => {
+    const skuByProduct = new Map<string, string>()
+    const externalIdByKitProduct = new Map<string, string>()
+    if (componentIds.length > 0) for (const product of await db.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })) if (product.sku) skuByProduct.set(product.id, product.sku)
+    if (kitIds.length > 0) for (const link of await db.wmsProductLink.findMany({ where: { connector: connectorId, productId: { in: kitIds } }, select: { productId: true, externalProductId: true } })) externalIdByKitProduct.set(link.productId, link.externalProductId)
+    return { skuByProduct, externalIdByKitProduct }
+  },
+): Promise<WmsOrderPushInput> {
+  type Recipe = { requirements: Array<{ productId: string; perUnit: number }> } | null
+  type Entry = { kit: boolean; productId: string | null; recipe: Recipe; recipeFailed: boolean }
+  const bySku = new Map<string, Entry[]>()
+  for (const line of order.lines) {
+    if (!line.sku || isMirroredFeeLine(line)) continue
+    let kit = false
+    let recipe: Recipe = null
+    let recipeFailed = false
+    try {
+      kit = lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
+      if (kit) {
+        const snapshot = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id ?? null)
+        if (snapshot && snapshot.requirements.length > 0) {
+          const perProduct = new Map<string, number>()
+          for (const requirement of snapshot.requirements) perProduct.set(requirement.productId, (perProduct.get(requirement.productId) ?? 0) + Number(requirement.factor.toString()))
+          recipe = { requirements: [...perProduct].map(([productId, perUnit]) => ({ productId, perUnit })) }
+        }
+      }
+    } catch {
+      // A pin that cannot be read: a kit with no recipe (the amendment below refuses unless the kit's warehouse product id is known).
+      kit = true
+      recipeFailed = true
+    }
+    const key = normaliseSkuForHold(sentSkuForLine(line, order.skuRemap, order.sentSkuByLine))
+    const list = bySku.get(key) ?? []
+    list.push({ kit, productId: line.productId ?? null, recipe, recipeFailed })
+    bySku.set(key, list)
+  }
+  const kitLines = input.lines.filter((line) => line.quantity > 0 && bySku.get(normaliseSkuForHold(line.sku))?.some((entry) => entry.kit))
+  if (kitLines.length === 0) return input
+  const componentIds = new Set<string>()
+  const kitIds = new Set<string>()
+  for (const line of kitLines) for (const entry of bySku.get(normaliseSkuForHold(line.sku)) ?? []) {
+    if (entry.productId) kitIds.add(entry.productId)
+    for (const requirement of entry.recipe?.requirements ?? []) componentIds.add(requirement.productId)
+  }
+  let found: Awaited<ReturnType<KitLookup>>
+  try {
+    found = await lookup([...kitIds], [...componentIds])
+  } catch {
+    throw new Error(kitRecipeUnreadableReason(kitLines[0].sku))
+  }
+  const lines = input.lines.map((line) => {
+    if (!(line.quantity > 0)) return line
+    const entries = bySku.get(normaliseSkuForHold(line.sku))
+    if (!entries?.some((entry) => entry.kit)) return line
+    // A SKU shared by a kit line and a plain line cannot be told apart: refuse rather than guess.
+    if (entries.length !== 1) throw new Error(kitRecipeUnreadableReason(line.sku))
+    const entry = entries[0]
+    const externalId = entry.productId ? found.externalIdByKitProduct.get(entry.productId)?.trim() : undefined
+    const externalProductId = externalId && /^\d+$/.test(externalId) && Number(externalId) > 0 ? externalId : undefined
+    const components = entry.recipe?.requirements.map((requirement) => ({ sku: found.skuByProduct.get(requirement.productId) ?? '', perUnit: requirement.perUnit })) ?? []
+    const usable = !entry.recipeFailed && components.length > 0 && components.every((component) => component.sku.trim() && component.perUnit > 0 && Number.isInteger(Math.round(component.perUnit * line.quantity * 1e6) / 1e6))
+    if (!externalProductId && !usable) throw new Error(kitRecipeUnreadableReason(line.sku))
+    return { ...line, kit: { ...(externalProductId ? { externalProductId } : {}), ...(usable ? { components } : {}) } }
+  })
+  return { ...input, lines }
 }
 
 /** The result of mapping the lines a warehouse order holds onto the IMS order's lines (see mapWarehouseItemsToOrderLines). */
@@ -4205,6 +4291,17 @@ export async function runWmsOrderPushSweepCore(
           await recordUnbuildableAmendment(link, amendOrder, buildError)
           throw buildError
         }
+        // A kit line is amended with its components (the warehouse refuses a kit SKU on an existing order): a recipe that cannot be read refuses the
+        // amendment here, before any write, like any other unbuildable amendment. Keyed on what the connector WILL do with the lines (`input.headerOnly`), not on
+        // the local flag: the scope HOLD/REFUSED path sets the local flag yet still sends the real line set to be reconciled.
+        if (!lineGateError && input.headerOnly !== true) {
+          try {
+            input = await attachKitRecipesForAmendment(amendOrder, input, connectorId)
+          } catch (kitError) {
+            await recordUnbuildableAmendment(link, amendOrder, kitError)
+            throw kitError
+          }
+        }
         // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
         if (!lineGateError) await closeUnbuildableAmendment(link.order.id)
         input = await resolveConnectorPushInput(connector, input)
@@ -4364,6 +4461,12 @@ export async function runWmsOrderPushSweepCore(
         if (error instanceof WmsOrderUpdatePartialError && lineToken) await port.replaceOrderItems?.(link.order.id, link.externalOrderId as string, [], lineToken).catch(() => {})
         // A refusal that provably sent nothing (the outbound-write hold) applied no fallback: the marker this attempt set is withdrawn. Any other failure
         // may have been accepted, so the marker stays and the courier pass records the task.
+        // An amendment the connector refused before sending ANYTHING (a recipe it needs could not be obtained) applied no fallback either: the marker is withdrawn, and
+        // a refusal a retry cannot change is a standing operator row (the same one as every other unbuildable amendment), not just lastError.
+        if (error instanceof WmsAmendmentNotSentError) {
+          if (courierMarkerSetHere) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
+          if (error.operatorVisible) await recordUnbuildableAmendment(link, amendedOrder ?? link.order, error)
+        }
         if (courierMarkerSetHere && !(error instanceof WmsOrderUpdatePartialError) && isOutboundWriteHeldError(error) && error.nothingSent) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
         const partial = error instanceof WmsOrderUpdatePartialError ? await settleAmendedCourier(link, error.applied, courierMarkerSetHere, earlierCourierTaskRecorded, amendService, amendEpisode).catch(() => null) : null
         // The lines the failed line reconcile had ALREADY added keep the SKU they were sent as, so the retry does not re-derive it from the flag as it is then

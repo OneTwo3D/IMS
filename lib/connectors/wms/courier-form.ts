@@ -22,6 +22,19 @@ export function legacyCourierFormInput(input: WmsOrderPushInput): WmsOrderPushIn
  * reconcile, failed. Carries what the accepted post did, so the caller can still record the courier form and raise the
  * default-courier warning instead of losing them with the thrown error.
  */
+/**
+ * An amendment the connector refused BEFORE sending anything (no header post, no item write): a recipe it needs could not be obtained. `operatorVisible` is true when
+ * a retry cannot change the answer (the warehouse definitively has no usable recipe), so the sweep records it like an unbuildable amendment; false for a transient
+ * read failure, which is a plain retry. Either way nothing was sent, so no courier marker is left behind.
+ */
+export class WmsAmendmentNotSentError extends Error {
+  readonly nothingSent = true
+  constructor(message: string, readonly operatorVisible: boolean) {
+    super(message)
+    this.name = 'WmsAmendmentNotSentError'
+  }
+}
+
 export class WmsOrderUpdatePartialError extends Error {
   constructor(
     message: string,

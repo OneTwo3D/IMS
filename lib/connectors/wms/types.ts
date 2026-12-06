@@ -504,6 +504,16 @@ export type WmsOrderPushLine = {
   unitPriceExVat: number
   unitPriceVat: number
   description: string | null
+  /**
+   * Set on an AMENDMENT's line that is a kit. A warehouse that explodes a kit into component rows when an order is created may refuse the kit SKU on an
+   * existing order, and a kit add is not idempotent (the kit never shows on a read), so a connector never sends the kit: it works at component level.
+   *   - `externalProductId`: the kit's product id at the warehouse, when IMS has one linked. The connector READS the warehouse's own recipe with it.
+   *   - `components`: IMS's pinned recipe as SKUs (units ONE kit needs), used ONLY when no product id is linked.
+   * Absent on a create (the kit SKU is sent as it always was) and on a plain line.
+   */
+  kit?: { components?: Array<{ sku: string; perUnit: number; externalProductId?: string }>; externalProductId?: string }
+  /** The warehouse's product id of THIS line's SKU, when known (a kit component read from the warehouse's own recipe): sent with the SKU on an item add. */
+  externalProductId?: string
 }
 
 /** A storefront/IMS order to create in the WMS for fulfilment (Phase 8 push). */
