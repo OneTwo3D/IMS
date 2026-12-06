@@ -188,7 +188,7 @@ export function buildSalesInvoicePayload(
         what: `Sales invoice ${data.invoiceNumber ?? '(no number)'}`,
       })
     : []
-  const splitIndexes = new Set(couponSplits.map((s) => s.lineIndex))
+  const splitByLine = new Map(couponSplits.map((s) => [s.lineIndex, s] as const))
   const lineItems = data.lines.map((line: InvoiceLine, lineIndex: number) => {
     const xeroLine: Record<string, unknown> = {
       Description: line.description,
@@ -197,7 +197,9 @@ export function buildSalesInvoicePayload(
       TaxType: line.taxType,
     }
     if (line.itemCode && !droppedItemCodes.has(line.itemCode)) xeroLine.ItemCode = line.itemCode
-    if (line.discountAmount && line.discountAmount > 0 && !splitIndexes.has(lineIndex)) {
+    // A split line is sent gross, with only the discount that is not the coupon's (one added by hand) netted on it.
+    const keptDiscount = splitByLine.has(lineIndex) ? splitByLine.get(lineIndex)!.keptDiscount : line.discountAmount
+    if (keptDiscount && keptDiscount > 0) {
       // DiscountAmount, NOT DiscountRate. Xero accepts either on an ACCREC line, and the rate is a
       // percentage it stores to 2dp — so converting an absolute discount into one is lossy in exactly
       // the direction that loses money: £0.01 off a £1,000.00 line is 0.001%, which rounds to 0.00 and
@@ -205,7 +207,7 @@ export function buildSalesInvoicePayload(
       // coupon was ALSO being sent as an order-level line (o3d-y14) — that duplicate happened to make
       // small discounts land, while double-counting every normal one. Sending the amount Woo actually
       // allocated removes the conversion, and with it the whole class of rounding drift.
-      xeroLine.DiscountAmount = Math.round(line.discountAmount * 100) / 100
+      xeroLine.DiscountAmount = Math.round(keptDiscount * 100) / 100
     }
     return xeroLine
   })

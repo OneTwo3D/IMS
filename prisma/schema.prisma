@@ -2597,6 +2597,8 @@ model SalesOrderLine {
   unitPriceBase    Decimal    @db.Decimal(18, 6)
   discountStr     String?    // e.g. "5%" or "2.50" — original user input
   discountAmount  Decimal    @db.Decimal(18, 4) @default(0) // computed line discount amount in foreign currency
+  /// The part of `discountAmount` that came from a storefront COUPON, recorded when the line is imported (the whole line discount of a WooCommerce line). NULL on every other line and on every row written before the column existed: the coupon-discount shape then treats the whole line discount as the coupon's. A discount an operator adds by hand afterwards raises `discountAmount` but never this, so it stays netted into sales.
+  couponDiscountAmount Decimal? @db.Decimal(18, 4) @map("coupon_discount_amount")
   taxRateId       String?
   taxForeign      Decimal    @db.Decimal(18, 4) @default(0)
   taxBase          Decimal    @db.Decimal(18, 4) @default(0)
@@ -3164,6 +3166,8 @@ model SalesOrderRefundLine {
   postedTaxRate Decimal? @db.Decimal(9, 6) @map("posted_tax_rate")
   /// On an order-level DISCOUNT reversal of an order whose discount tax was apportioned across its line rates (SalesOrder.discountTaxSplit): the tax rate whose share of the discount this line reverses. NULL on every other line.
   discountTaxRateId String? @map("discount_tax_rate_id")
+  /// The share of the order line's coupon discount this refund line handed back on the discount account, in the order's currency, fixed the first time the credit note is built (0 = decided, nothing handed back). NULL = not decided yet, and on every refund of an order whose invoice is not in the coupon-discount shape. Later refunds of the line take their share from these stored amounts, so a deleted refund cannot move them.
+  couponDiscountShare Decimal? @db.Decimal(18, 4) @map("coupon_discount_share")
 
   refund          SalesOrderRefund @relation(fields: [refundId], references: [id])
   salesOrderLine  SalesOrderLine?  @relation(fields: [salesOrderLineId], references: [id], onDelete: SetNull)

@@ -65,10 +65,10 @@ function xeroDocument(body: Record<string, unknown>) {
   return { net: r2(net), tax: r2(tax), total: r2(net + tax), byAccount, grossByAccount, taxByType }
 }
 
-type L = { description?: string; quantity: number; unitAmount: number; taxType: string; couponDiscountShare?: number }
+type L = { description?: string; quantity: number; unitAmount: number; taxType: string; couponDiscountShare?: number; accountCode?: string; noTaxKind?: string }
 const credit = (lines: L[], extra: Partial<CreditNoteData> = {}): CreditNoteData => ({
   creditNoteNumber: 'CN-1', contactName: 'C', date: '2026-12-06', currency: 'GBP',
-  lines: lines.map((l, i) => ({ description: l.description ?? `Item ${i + 1}`, accountCode: '200', ...l })),
+  lines: lines.map((l, i) => ({ description: l.description ?? `Item ${i + 1}`, accountCode: '200', ...l })) as CreditNoteData['lines'],
   ...extra,
 })
 const shaped = (lines: L[], extra: Partial<CreditNoteData> = {}) => credit(lines, { couponDiscountToAccount: true, discountAccountCode: '220', ...extra })
@@ -189,6 +189,22 @@ test('the order of the lines is kept: the first N items are the IMS lines with t
   assert.match(items[2]!.Description ?? '', /^Coupon discount: Item 1$/)
 })
 
+// An EU scheme (IOSS / VOEC / DDP) credit note: the treatment has retyped every goods line onto the scheme's zero-rated type and added its VAT line on NONE. The split is then at that zero-rated type with no tax, and the
+// document is the netted scheme credit note's: same total, same tax per tax type (nothing on the scheme type, the refund's VAT on the VAT line).
+test('SCHEME CREDIT NOTE (IOSS): goods and share on the zero-rated scheme type, the VAT line untouched; total, tax and tax per tax type equal the netted scheme credit note, foreign currency included', async () => {
+  for (const currency of ['GBP', 'EUR']) {
+    const { split, netted } = await assertIdentical([
+      { quantity: 2, unitAmount: 45, taxType: 'ZERORATEDOUTPUT', couponDiscountShare: 10 },
+      { quantity: 1, unitAmount: 12.5, taxType: 'ZERORATEDOUTPUT' },
+      { description: 'IOSS VAT refunded', quantity: 1, unitAmount: 19.5, taxType: 'NONE', accountCode: '820', noTaxKind: 'eu-vat-recovery' },
+    ], { currency, ...(currency === 'EUR' ? { currencyRateToBase: 0.85 } : {}) })
+    const items = split.LineItems as Wire[]
+    assert.equal(items.length, (netted.LineItems as Wire[]).length + 1)
+    assert.deepEqual([items.at(-1)!.TaxType, items.at(-1)!.AccountCode, items.at(-1)!.UnitAmount, items.at(-1)!.TaxAmount], ['ZERORATEDOUTPUT', '220', -10, 0])
+    assert.equal(xeroDocument(split).taxByType.get('NONE') ?? 0, 0)
+  }
+})
+
 test('SWITCH OFF / UNSTAMPED: byte-identical to the netted credit note, whatever a line carries (the share is ignored without the stamp)', async () => {
   const lines: L[] = [{ quantity: 2, unitAmount: 45, taxType: 'OUTPUT2' }, { quantity: 1, unitAmount: 12.34, taxType: 'OUTPUT' }]
   const base = await post(credit(lines))
@@ -240,6 +256,31 @@ test('an UPDATE of a new-shape invoice, built stamped, is rebuilt in the new sha
   assert.equal((nettedBody.LineItems as Wire[])[0]!.DiscountAmount, 10)
   assert.equal((shapedBody.LineItems as Wire[])[0]!.DiscountAmount, undefined)
   assert.equal(sent.at(-1)!.url, 'Invoices/inv-1')
+})
+
+test('an UPDATE keeps a discount an operator added by hand netted: only the coupon-attributed part of a line discount moves to the discount account; total and tax equal the netted update\'s', async () => {
+  const { updateSalesInvoice } = await import('@/lib/connectors/xero/invoices')
+  const data = (extra: Record<string, unknown>): InvoiceData => ({
+    invoiceNumber: 'INV-1', contactName: 'C', date: '2026-12-01', currency: 'GBP', discountAccountCode: '220', couponDiscountToAccount: true,
+    // 2 x 50 = 100 gross, 10 discount of which 6 is the coupon's (4 added by hand), plus a hand-discounted line the coupon never touched
+    lines: [{ description: 'Widget', accountCode: '200', quantity: 2, unitAmount: 50, taxType: 'OUTPUT2', discountAmount: 10, ...extra }, { description: 'Gadget', accountCode: '200', quantity: 1, unitAmount: 30, taxType: 'OUTPUT2', discountAmount: 3, ...(extra.couponDiscountAmount === undefined ? {} : { couponDiscountAmount: 0 }) }],
+  } as InvoiceData)
+  const netted = (await updateSalesInvoice('inv-1', { ...data({}), couponDiscountToAccount: false })).success && sent.at(-1)!.body
+  assert.ok(netted)
+  assert.equal((await updateSalesInvoice('inv-1', data({ couponDiscountAmount: 6 }))).success, true)
+  const body = sent.at(-1)!.body
+  const items = body.LineItems as Wire[]
+  assert.equal(items[0]!.DiscountAmount, 4, 'the hand discount stays netted on the goods line')
+  assert.equal(items[1]!.DiscountAmount, 3, 'a line with no coupon part keeps its whole discount netted')
+  assert.equal(items.length, 3, 'one discount line, for the coupon part of the first line only')
+  assert.deepEqual([items[2]!.UnitAmount, items[2]!.AccountCode], [-6, '220'])
+  const a = xeroDocument(netted as Record<string, unknown>), b = xeroDocument(body)
+  assert.equal(b.tax, a.tax)
+  assert.equal(b.total, a.total)
+  assert.deepEqual([...b.taxByType].sort(), [...a.taxByType].sort())
+  // A line recording no coupon part (the importer's own invoice, the whole discount the coupon's) splits all of it, as before.
+  assert.equal((await updateSalesInvoice('inv-1', data({}))).success, true)
+  assert.equal(((sent.at(-1)!.body.LineItems as Wire[])[0]!).DiscountAmount, undefined)
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
