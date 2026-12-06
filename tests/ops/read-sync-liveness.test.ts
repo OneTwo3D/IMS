@@ -514,10 +514,11 @@ test('[optional grace] a feed switched on within its limit is pending-first-run:
     { id: 'mintsoft-product-verify', slug: 'mintsoft-product-verify', type: 'PRODUCT_VERIFY', limit: 36 * HOUR },
   ]
   for (const { id, slug, type, limit } of cases) {
-    const build = (last: Date | null, since: Date | null | undefined) => assembleReadSyncReport({
+    const build = (last: Date | null, since: Date | null | undefined, ran = last !== null) => assembleReadSyncReport({
       ...base,
       lastScheduledJobSuccessAt: { ...base.lastScheduledJobSuccessAt, [type]: last },
       enabledSince: since === undefined ? undefined : { [slug]: since },
+      anyScheduledRunExists: { RETURNS_SYNC: ran, PRODUCT_VERIFY: ran },
     }, NOW)
     const entryOf = (report: ReturnType<typeof build>) => report.entries.find((e) => e.stream === id)!
     // Never run, just switched on: pending, exit 0.
@@ -539,6 +540,9 @@ test('[optional grace] a feed switched on within its limit is pending-first-run:
     // No switch-on time known: no grace (unchanged behaviour).
     assert.equal(entryOf(build(null, null)).state, 'never')
     assert.equal(entryOf(build(null, undefined)).state, 'never')
+    // A scheduled run that FAILED (so no success, but a run exists) ends the grace for good: a re-save cannot renew it.
+    assert.equal(entryOf(build(null, ago(HOUR), true)).state, 'never')
+    assert.equal(readSyncStatusExitCode(build(null, ago(HOUR), true)), 2)
     // A fresh success wins over the grace.
     assert.equal(entryOf(build(ago(HOUR / 2), ago(HOUR))).state, 'fresh')
   }

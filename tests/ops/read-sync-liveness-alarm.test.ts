@@ -385,13 +385,17 @@ test('[bounded reads] the alarm reads its inputs and breach stamps inside a boun
 
 test('[optional grace] a never-run feed is not alarmed until one limit after the switch-on, then alarmed once; a feed that has ever succeeded gets no grace', async () => {
   const switchedOn = new Date(NOW.getTime() - HOUR)
-  const harness = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': null }, at))
+  const harness = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn }, anyScheduledRunExists: { PRODUCT_VERIFY: false } }, { 'mintsoft-product-verify': null }, at))
   assert.deepEqual((await harness.run()).alerted, [], 'never run, just switched on: inside the grace')
   const limit = 36 * HOUR
   assert.deepEqual((await harness.run(new Date(switchedOn.getTime() + limit - 1))).alerted, [])
   assert.equal(harness.delivered.length, 0)
   // (the alarm's own first-evaluation anchor, written at NOW, also has to have aged one limit)
   assert.deepEqual((await harness.run(new Date(NOW.getTime() + limit))).alerted, ['mintsoft-product-verify'])
+  // A FAILED cron run exists (no success), then a settings re-save moved enabledSince to just now: still alarmed once the anchor allows.
+  const failed = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': new Date(at.getTime() - 60_000) }, anyScheduledRunExists: { PRODUCT_VERIFY: true } }, { 'mintsoft-product-verify': null }, at))
+  await failed.run()
+  assert.deepEqual((await failed.run(new Date(NOW.getTime() + limit))).alerted, ['mintsoft-product-verify'], 'a failed run ends the grace; a later re-save does not renew it')
   const old = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': ago(90 * 24 * HOUR) }, at))
   assert.deepEqual((await old.run()).alerted, ['mintsoft-product-verify'], 'stale stays stale, a scheduler re-save cannot hide it')
 })

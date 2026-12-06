@@ -350,3 +350,27 @@ test('pending-first-run on an optional stream: the read stays readable, items on
   const bad = recount({ ...base, entries: [...base.entries, { ...pending('mintsoft-product-verify'), lastSuccessAt: STAMP_A, ageMs: 1 } as never] })
   assert.equal(read(JSON.parse(JSON.stringify(bad))).ok, false)
 })
+
+test('pending-first-run is believed only for the optional streams, and the counts must carry the tally', () => {
+  const pending = (stream: ReadSyncStreamId) => ({ ...freshEntry(stream), state: 'pending-first-run', lastSuccessAt: null, ageMs: null, maxAgeMs: 36 * 3_600_000, detail: null } as never)
+  const base = goodReport()
+  const json = (report: unknown) => JSON.parse(JSON.stringify(report))
+  // A required stream reporting it: the whole read is unreadable.
+  const required = recount({ ...base, entries: base.entries.map((entry) => (entry.stream === 'xero-tax-rates' ? pending('xero-tax-rates') : entry)) })
+  assert.equal(read(json(required)).ok, false)
+  // An optional one is fine, and an old producer may omit the pending count when there is none.
+  const optional = recount({ ...base, entries: [...base.entries, pending('mintsoft-returns-sync')] })
+  assert.equal(read(json(optional)).ok, true)
+  const old = json(base) as { counts: Record<string, number> }
+  delete old.counts['pending-first-run']
+  assert.equal(read(old).ok, true)
+  // A missing or wrong other count is unreadable again; a wrong pending count too.
+  for (const key of ['fresh', 'stale', 'never', 'off']) {
+    const broken = json(base) as { counts: Record<string, unknown> }
+    delete broken.counts[key]
+    assert.equal(read(broken).ok, false, `missing ${key}`)
+  }
+  const wrong = json(optional) as { counts: Record<string, number> }
+  wrong.counts['pending-first-run'] = 0
+  assert.equal(read(wrong).ok, false)
+})

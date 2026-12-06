@@ -20,7 +20,7 @@
  * crontab (a child process) and nothing else. The report builder is injected, so the tests drive it directly.
  */
 
-import { READ_SYNC_ALARM_CRON_SLUG, READ_SYNC_ALL_STREAM_IDS, READ_SYNC_STREAMS, READ_SYNC_STATUS_SCHEMA_VERSION, type ReadSyncStreamId } from '@/lib/ops/read-sync-liveness-constants'
+import { READ_SYNC_ALARM_CRON_SLUG, READ_SYNC_ALL_STREAM_IDS, READ_SYNC_OPTIONAL_STREAM_IDS, READ_SYNC_STREAMS, READ_SYNC_STATUS_SCHEMA_VERSION, type ReadSyncStreamId } from '@/lib/ops/read-sync-liveness-constants'
 import type { ReadSyncReport } from '@/lib/ops/read-sync-status'
 import { READ_SYNC_FUTURE_TOLERANCE_MS } from '@/lib/ops/read-sync-liveness'
 import { isStreamStamp } from '@/lib/reconciliation-pack/compare'
@@ -116,6 +116,8 @@ export function reduceStatusReport(report: unknown): LivenessRead {
     const maxAgeMs = raw.maxAgeMs as number | null
     const ageMs = raw.ageMs as number | null
     const state = raw.state
+    // `pending-first-run` belongs to the optional streams only; a required stream reporting it is not believed.
+    if (state === 'pending-first-run' && !(READ_SYNC_OPTIONAL_STREAM_IDS as readonly string[]).includes(raw.stream)) return { ok: false }
     if (maxAgeMs !== null && maxAgeMs <= 0) return { ok: false }
     if (lastSuccessAt === null) {
       // Without a stamp there is no age and no future-dating, whatever the state: `never` and `off` only.
@@ -141,7 +143,9 @@ export function reduceStatusReport(report: unknown): LivenessRead {
     tally[state] = (tally[state] ?? 0) + 1
     entries.push({ stream, instance, state, lastSuccessAt, maxAgeMs, ageMs })
   }
-  for (const state of ['fresh', 'stale', 'never', 'off', 'pending-first-run']) if ((report.counts[state] ?? 0) !== tally[state]) return { ok: false }
+  for (const state of ['fresh', 'stale', 'never', 'off']) if (report.counts[state] !== tally[state]) return { ok: false }
+  // The pending count is new: a producer from before it may omit it, but one that carries it must carry the tally.
+  if ((report.counts['pending-first-run'] ?? 0) !== tally['pending-first-run']) return { ok: false }
   return {
     ok: true,
     entries,

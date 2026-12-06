@@ -62,6 +62,12 @@ export type ReadSyncInputs = {
    * no grace is given. Only optional streams read it.
    */
   enabledSince?: Readonly<Record<string, Date | null | undefined>>
+  /**
+   * Whether ANY cron-triggered job of the type exists, of any status (SUCCEEDED, PARTIAL, FAILED, RUNNING...). The grace needs
+   * this to be exactly `false`: once a scheduled run has happened, a non-success is a real breach and no re-save or new binding
+   * can renew the grace. Absent = unknown = no grace.
+   */
+  anyScheduledRunExists?: Partial<Record<'RETURNS_SYNC' | 'PRODUCT_VERIFY', boolean>>
   /** Active Mintsoft bindings on an active connection (what a product verification needs), and those that poll returns. */
   activeWarehouseBindingCount?: number
   returnsBindingCount?: number
@@ -246,7 +252,7 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
     // GRACE FOR AN OPTIONAL FEED JUST SWITCHED ON, ONLY WHILE IT HAS NEVER HAD A QUALIFYING SUCCESSFUL RUN: `never` is not yet
     // a breach until one limit has passed since the switch-on time. A feed that has ever succeeded is never in grace (stale
     // stays stale, so a scheduler re-save cannot hide a dead feed), and a required stream is never given this.
-    if (def.optional === true && entry.state === 'never' && def.cronSlug !== null) {
+    if (def.optional === true && entry.state === 'never' && def.cronSlug !== null && def.source.kind === 'sync-job' && def.source.jobType !== 'DISPATCH_SYNC' && inputs.anyScheduledRunExists?.[def.source.jobType] === false) {
       const since = inputs.enabledSince?.[def.cronSlug] ?? null
       const sinceAge = since ? now.getTime() - since.getTime() : null
       if (sinceAge !== null && sinceAge >= -READ_SYNC_FUTURE_TOLERANCE_MS && sinceAge < def.maxAge.ms) {
@@ -457,6 +463,10 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
   // WHEN WAS EACH OPTIONAL FEED SWITCHED ON: the newest of its enable setting's updatedAt (canonical or legacy row) and, for
   // the binding a stream needs, the newest binding creation time. Neither is perfect (a re-save of the scheduler can touch
   // the setting), so the most recent of those that exist is taken and the grace stays at most one limit long.
+  const anyScheduledRun = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
+    where: { connector: 'mintsoft', type, triggeredBy: 'cron' },
+    select: { id: true },
+  })) !== null
   const newestBindingCreatedAt = async (where: Record<string, unknown>) => (await db.externalWmsBinding.findFirst({
     where: { connector: 'mintsoft', active: true, connection: { active: true }, ...where },
     orderBy: { createdAt: 'desc' },
@@ -505,6 +515,7 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
     })),
     lastDispatchSuccessAt: lastDispatch?.finishedAt ?? null,
     enabledSince,
+    anyScheduledRunExists: { RETURNS_SYNC: await anyScheduledRun('RETURNS_SYNC'), PRODUCT_VERIFY: await anyScheduledRun('PRODUCT_VERIFY') },
     lastScheduledJobSuccessAt: { RETURNS_SYNC: await lastScheduledSuccess('RETURNS_SYNC'), PRODUCT_VERIFY: await lastScheduledSuccess('PRODUCT_VERIFY') },
     activeWarehouseBindingCount,
     returnsBindingCount,
