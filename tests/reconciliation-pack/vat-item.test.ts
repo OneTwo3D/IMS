@@ -474,6 +474,23 @@ test('R12 READS A COUPON-DISCOUNT-SHAPE INVOICE LIKE A NETTED ONE: the same VAT 
   assert.deepEqual(reasons(await run(split.ctx)), ['pass'])
 })
 
+// A month that carries every shape at once: a netted invoice, a split invoice, a split invoice whose line also kept a hand-added discount netted on the goods line (an updated invoice: the goods line's tax is
+// that of gross less the kept discount, the coupon part is the discount line), and an EU-scheme invoice whose discount line is on the zero-rated scheme type (no tax on it). Only the tax per period and tax type is read.
+test('R12 IN A MONTH THAT MIXES EVERY COUPON-DISCOUNT SHAPE: netted, split, split with a hand discount kept netted, and a zero-rated scheme split all read the same VAT per period and tax type', async () => {
+  const mixed = standard({
+    ims: { discountAccount: '270' },
+    xero: [
+      invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 70 }, { type: 'OUTPUT2', tax: -10, account: '270' }]),
+      invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 41 }, { type: 'OUTPUT2', tax: -1, account: '270' }, { type: 'NONE', tax: 0, account: '270' }]),
+      invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }]),
+    ],
+  })
+  assert.deepEqual(reasons(await run(mixed.ctx)), ['pass'])
+  // The control: a coupon line whose tax was moved to the wrong period or type is a difference, not a pass.
+  const wrong = standard({ ims: { discountAccount: '270' }, xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 70 }, { type: 'OUTPUT2', tax: -9, account: '270' }]), invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]), invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }])] })
+  assert.equal((await run(wrong.ctx)).outcome, 'fail')
+})
+
 // [mutation: the Xero or WooCommerce reconciliation of an order against its own total removed]
 test('A MISSING VAT AMOUNT CANNOT HIDE: a Xero invoice with TotalTax 20 and no lines, or a store order whose tax lines do not add up to its total_tax, makes the item unreadable, never a pass', async () => {
   const xero = standard({ xero: [invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }]), invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 40 }]), invoice(4, '2026-09-25', [], { TotalTax: 20, SubTotal: 0, Total: 20 }), invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }])] })

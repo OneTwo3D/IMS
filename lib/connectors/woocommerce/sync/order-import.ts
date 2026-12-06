@@ -3769,6 +3769,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         unitPriceBase,
         discountStr: l.discountStr,
         discountAmount: l.discountAmount,
+        // Recorded at import: what of the line discount is the coupon's (all of it, from WooCommerce), so a discount an operator adds by hand later is told apart from it.
+        couponDiscountAmount: l.discountAmount,
         taxRateId: resolved.taxRateId,
         taxForeign: taxLineForeign,
         taxBase: taxLineGbp,

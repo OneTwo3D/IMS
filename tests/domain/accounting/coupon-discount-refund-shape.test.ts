@@ -90,7 +90,8 @@ test('a refund beyond the line (a cap breach is refused elsewhere) never hands b
 
 function shareReader(refunds: Array<{ id: string; createdAt: Date; deletedAt?: Date | null; lines: Array<Record<string, unknown>> }>, orderLines: Array<Record<string, unknown>>) {
   return {
-    salesOrderLine: { findMany: async () => orderLines as never },
+    salesOrderLine: { findMany: async () => orderLines.map((l) => ({ couponDiscountAmount: null, ...l })) as never },
+    salesOrderRefundLine: { findMany: async ({ where }: { where: { refundId: string } }) => (refunds.find((r) => r.id === where.refundId)?.lines ?? []).map((l) => ({ id: String(l.id), couponDiscountShare: (l.couponDiscountShare as never) ?? null })) as never },
     salesOrderRefund: {
       findUnique: async ({ where }: { where: { id: string } }) => { const r = refunds.find((x) => x.id === where.id); return r ? { createdAt: r.createdAt } : null },
       findMany: async ({ where }: { where: { id: { not: string }; createdAt: { lte: Date }; deletedAt: null } }) =>
@@ -114,12 +115,12 @@ test('multiple refunds of one order line, raised one after another, sum to the w
     { id: 'rdel', createdAt: t(0), deletedAt: t(5), lines: [refundLine(80)] },
   ]
   const reader = shareReader(refunds, [orderLine])
-  const s1 = (await planRefundCouponShares(reader, input('r1', 20))).get('r1-l')!
-  const s2 = (await planRefundCouponShares(reader, input('r2', 20))).get('r2-l')!
-  const s3 = (await planRefundCouponShares(reader, input('r3', 40))).get('r3-l')!
+  const s1 = (await planRefundCouponShares(reader, input('r1', 20))).shares.get('r1-l')!
+  const s2 = (await planRefundCouponShares(reader, input('r2', 20))).shares.get('r2-l')!
+  const s3 = (await planRefundCouponShares(reader, input('r3', 40))).shares.get('r3-l')!
   assert.deepEqual([s1.toNumber(), s2.toNumber(), s3.toNumber()], [5, 5, 10])
   // a RETRY of r2 after r3 exists rebuilds exactly what it was built with.
-  assert.equal((await planRefundCouponShares(reader, input('r2', 20))).get('r2-l')!.toNumber(), 5)
+  assert.equal((await planRefundCouponShares(reader, input('r2', 20))).shares.get('r2-l')!.toNumber(), 5)
 })
 
 test('two lines of one refund against the same order line accumulate; shipping, discount-reversal and unlinked lines carry nothing', async () => {
@@ -135,7 +136,7 @@ test('two lines of one refund against the same order line accumulate; shipping, 
       { id: 'free', lineId: null, lineKind: 'sale', qty: 0, unitPriceBase: 0, unitPriceForeign: 0, totalBase: 7, totalForeign: 7 },
     ],
   })
-  assert.deepEqual([...shares].map(([id, v]) => [id, v.toNumber()]), [['a', 10], ['b', 10]])
+  assert.deepEqual([...shares.shares].map(([id, v]) => [id, v.toNumber()]), [['a', 10], ['b', 10]])
 })
 
 test('CHARGEBACK: the whole-order credit note returns every discounted line\'s whole discount, even when a base/foreign conversion leaves a line a fraction of a penny off its stored net', async () => {
@@ -149,7 +150,45 @@ test('CHARGEBACK: the whole-order credit note returns every discounted line\'s w
       { id: 'c3', lineId: 'ol-3', lineKind: 'sale', qty: 1, unitPriceBase: 8, unitPriceForeign: 10, totalBase: 8, totalForeign: 10 },
     ],
   })
-  assert.deepEqual([...shares].map(([id, v]) => [id, v.toNumber()]), [['c1', 20], ['c2', 10.01]])
+  assert.deepEqual([...shares.shares].map(([id, v]) => [id, v.toNumber()]), [['c1', 20], ['c2', 10.01]])
+})
+
+// What was returned is what was stored: a deleted earlier refund must not move a later share. A line of 3 units, gross 4.00, discount 1.00 (net 3.00): refunding one unit at a time
+// hands back 0.33, 0.34, 0.33. Recomputed from the refund nets, deleting the first refund would make the second unit's refund 0.34 and the third's 0.33 a refund too many.
+test('LATER SHARES ARE BASED ON THE STORED SHARES OF EARLIER REFUNDS: deleting the first refund of a line moves nothing, and the refunds still sum to the whole discount', async () => {
+  const t = (n: number) => new Date(2026, 11, 2, 10, n)
+  const line = { id: 'ol-1', qty: 3, unitPriceForeign: 1.3333, discountAmount: 1 }
+  const unit = 1
+  const refund = (id: string, n: number, stored: Record<string, number>) => ({ id, createdAt: t(n), lines: [{ ...refundLine(unit, `${id}-l`), couponDiscountShare: stored[id] }] })
+  const stored: Record<string, number> = {}
+  const all = ['a', 'b', 'c']
+  for (const [n, id] of all.entries()) {
+    const plan = await planRefundCouponShares(shareReader(all.slice(0, n + 1).map((x, k) => refund(x, k + 1, stored)), [line]), input(id, unit) as never)
+    stored[id] = plan.toStore.get(`${id}-l`)!.toNumber()
+  }
+  assert.deepEqual([stored.a, stored.b, stored.c], [0.33, 0.34, 0.33])
+  // The first refund is deleted (it is not in the reader any more): C's retry keeps its stored 0.33 and writes nothing new.
+  const afterDelete = [refund('b', 2, stored), refund('c', 3, stored)]
+  const retryC = await planRefundCouponShares(shareReader(afterDelete, [line]), input('c', unit) as never)
+  assert.equal(retryC.shares.get('c-l')!.toNumber(), 0.33)
+  assert.equal(retryC.toStore.size, 0, 'a stored share is never written again')
+  // A refund of the last unit after the deletion takes exactly what is left of the discount (1.00 less 0.34 and 0.33), so the line's discount comes back once.
+  const d = await planRefundCouponShares(shareReader([...afterDelete, refund('d', 4, {})], [line]), input('d', unit) as never)
+  assert.equal(d.toStore.get('d-l')!.toNumber(), 0.33)
+  assert.equal(r2(stored.b! + stored.c! + d.toStore.get('d-l')!.toNumber()), 1)
+})
+
+test('a discount an operator added by hand after import is not handed back: only the coupon part of a line discount is shared', async () => {
+  // 100 gross, 20 discount of which 12 is the coupon's (8 added by hand): a refund of the whole net 80 hands back exactly 12.
+  const reader = shareReader([{ id: 'r1', createdAt: new Date(2026, 11, 1), lines: [] }], [{ ...orderLine, couponDiscountAmount: 12 }])
+  const plan = await planRefundCouponShares(reader, input('r1', 80))
+  assert.equal(plan.shares.get('r1-l')!.toNumber(), 12)
+  const half = await planRefundCouponShares(shareReader([{ id: 'r1', createdAt: new Date(2026, 11, 1), lines: [] }], [{ ...orderLine, couponDiscountAmount: 12 }]), input('r1', 40))
+  assert.equal(half.shares.get('r1-l')!.toNumber(), 6)
+  // A line with no coupon part recorded at all (0) hands back nothing, though it carries a discount.
+  const none = await planRefundCouponShares(shareReader([{ id: 'r1', createdAt: new Date(2026, 11, 1), lines: [] }], [{ ...orderLine, couponDiscountAmount: 0 }]), input('r1', 80))
+  assert.equal(none.shares.size, 0)
+  assert.equal(none.toStore.get('r1-l')!.toNumber(), 0, 'decided: nothing handed back')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------

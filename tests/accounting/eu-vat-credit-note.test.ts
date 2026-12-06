@@ -56,6 +56,18 @@ test('[credit note] a scheme refund: goods and shipping on the snapshotted zero-
   assert.equal(result.applied.feesRecoded, 1)
 })
 
+test('[credit note] the coupon-discount shape survives the treatment: each line keeps its couponDiscountShare, the payload keeps its stamp and discount account, and the share changes neither the lines\' amounts nor the total', () => {
+  const stamped = payload({ lines: payload().lines.map((l, i) => (i === 0 ? { ...l, couponDiscountShare: 12.5 } : l)), couponDiscountToAccount: true as never, _couponDiscountToAccount: true, discountAccountCode: '220' } as never)
+  const plain = applyEuVatCreditNoteTreatment(payload(), plan())
+  const result = applyEuVatCreditNoteTreatment(stamped, plan())
+  assert.equal(result.ok && plain.ok, true)
+  if (!result.ok || !plain.ok) return
+  assert.equal((result.payload.lines[0] as { couponDiscountShare?: number }).couponDiscountShare, 12.5)
+  assert.equal((result.payload as Record<string, unknown>)._couponDiscountToAccount, true)
+  assert.equal((result.payload as Record<string, unknown>).discountAccountCode, '220')
+  assert.deepEqual(result.payload.lines.map((l) => [l.description, l.accountCode, l.taxType, l.quantity, l.unitAmount]), plain.payload.lines.map((l) => [l.description, l.accountCode, l.taxType, l.quantity, l.unitAmount]))
+})
+
 test('[credit note] a PARTIAL refund carries only the fees it touches: a refund of one of two fees has one fee line, and a refund of no fee has none', () => {
   const one = applyEuVatCreditNoteTreatment(
     { ...payload(), lines: [payload().lines[1]!] },

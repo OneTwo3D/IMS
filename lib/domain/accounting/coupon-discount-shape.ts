@@ -86,13 +86,28 @@ export function couponsAllowDiscountShape(coupons: ReadonlyArray<{ code: string;
  * THE ONE RULE for whether a goods line takes the shape, shared by the importer's stamp and the connector's split so they can never disagree: a positive discount (whole pennies, as sent)
  * that leaves something to sell after the line is priced at the 4dp unit Xero keeps (a line discounted to nothing is a free item, not a discount).
  */
-export function couponLineTakesDiscountShape(line: { quantity: number; unitAmount: number; discountAmount?: number | null }): boolean {
+export function couponLineTakesDiscountShape(line: { quantity: number; unitAmount: number; discountAmount?: number | null; couponDiscountAmount?: number | null }): boolean {
   if (!line.discountAmount || line.discountAmount <= 0) return false
   const discount = toDecimal(Math.round(line.discountAmount * 100) / 100)
   if (discount.lte(0)) return false
   const unit = roundQuantity(toDecimal(line.unitAmount), 4)
   const gross = roundQuantity(toDecimal(line.quantity).mul(unit), 2)
-  return gross.sub(discount).gt(0)
+  if (!gross.sub(discount).gt(0)) return false
+  // The coupon-attributed part, when the line records one (an update of an invoice whose line carries a discount added by hand): nothing to move when it is nothing.
+  if (line.couponDiscountAmount === undefined || line.couponDiscountAmount === null) return true
+  return Math.round(line.couponDiscountAmount * 100) > 0
+}
+
+/**
+ * The part of a line's discount the shape moves to the discount account, in whole pennies: the whole discount, or (a line that records the part that came from a coupon) that part,
+ * never more than the discount itself. Zero when the line does not take the shape. A discount an operator added by hand stays in the remainder, netted into the goods line.
+ */
+export function couponSplitAmount(line: { quantity: number; unitAmount: number; discountAmount?: number | null; couponDiscountAmount?: number | null }): Decimal {
+  if (!couponLineTakesDiscountShape(line)) return toDecimal(0)
+  const discount = toDecimal(Math.round((line.discountAmount ?? 0) * 100) / 100)
+  if (line.couponDiscountAmount === undefined || line.couponDiscountAmount === null) return discount
+  const coupon = toDecimal(Math.round(line.couponDiscountAmount * 100) / 100)
+  return coupon.lt(discount) ? coupon : discount
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -248,21 +263,32 @@ export function couponRefundShare(input: {
   quantity: number
   unitAmount: number
   discountAmount: number
+  /** The part of `discountAmount` that came from a coupon (a line recording it); absent = all of it. Only this part is handed back. */
+  couponDiscountAmount?: number | null
   /** The net of this order line already refunded by earlier credit notes (and earlier lines of this refund). */
   refundedBefore: DecimalInput
   /** The net this credit note line posts. */
   refunding: DecimalInput
+  /**
+   * The coupon discount the earlier credit notes of the line ACTUALLY handed back (their stored shares). When given, the share is the running total up to this refund less what was returned
+   * (never more than what is left), so a deleted earlier refund cannot move it and the shares still sum to exactly the line's coupon discount. Absent = the running total before this refund.
+   */
+  returnedBefore?: DecimalInput
 }): Decimal {
-  if (!couponLineTakesDiscountShape({ quantity: input.quantity, unitAmount: input.unitAmount, discountAmount: input.discountAmount })) return toDecimal(0)
+  const coupon = couponSplitAmount({ quantity: input.quantity, unitAmount: input.unitAmount, discountAmount: input.discountAmount, couponDiscountAmount: input.couponDiscountAmount })
+  if (coupon.lte(0)) return toDecimal(0)
   const discount = toDecimal(Math.round(input.discountAmount * 100) / 100)
   const gross = postedCreditNoteLineNet({ quantity: input.quantity, unitAmount: input.unitAmount })
   const lineNet = gross.sub(discount)
   const cumulative = (refunded: Decimal): Decimal => {
     if (refunded.lte(0)) return toDecimal(0)
-    if (refunded.gte(lineNet.sub('0.01'))) return discount
-    return money(discount.mul(refunded).div(lineNet))
+    if (refunded.gte(lineNet.sub('0.01'))) return coupon
+    return money(coupon.mul(refunded).div(lineNet))
   }
   const before = toDecimal(input.refundedBefore)
-  const share = cumulative(before.add(toDecimal(input.refunding))).sub(cumulative(before))
-  return share.lt(0) ? toDecimal(0) : share
+  const returned = input.returnedBefore === undefined ? cumulative(before) : toDecimal(input.returnedBefore)
+  const share = cumulative(before.add(toDecimal(input.refunding))).sub(returned)
+  const left = coupon.sub(returned)
+  const capped = share.gt(left) ? left : share
+  return capped.lt(0) ? toDecimal(0) : capped
 }

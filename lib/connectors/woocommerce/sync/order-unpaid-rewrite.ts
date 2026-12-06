@@ -51,6 +51,8 @@ export type RewriteLineData = {
   unitPriceBase: number
   discountStr: string | null
   discountAmount: number
+  /** The part of the discount that is the coupon's (the whole of a WooCommerce line's discount). */
+  couponDiscountAmount: number
   taxRateId: string | null
   taxForeign: number
   taxBase: number
@@ -180,6 +182,7 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
       unitPriceBase: num(toDecimal(m.unitPriceForeign).div(fx), 6),
       discountStr: m.discountStr,
       discountAmount: m.discountAmount,
+      couponDiscountAmount: m.discountAmount,
       // WooCommerce's own line total and tax, as stated (never qty x unit - discount).
       taxRateId: input.taxRateIds[index] ?? null,
       taxForeign: m.taxForeign,

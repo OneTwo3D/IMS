@@ -1,6 +1,6 @@
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import type { InvoiceLine } from '../types'
-import { couponLineTakesDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { couponLineTakesDiscountShape, couponSplitAmount } from '@/lib/domain/accounting/coupon-discount-shape'
 import { xeroUnitDpFields, type XeroTaxRateOf } from './write-path'
 
 /**
@@ -38,6 +38,8 @@ export type CouponDiscountSplit = {
   lineIndex: number
   /** The negative discount line, ready for the payload. */
   discountLine: Record<string, unknown>
+  /** What stays NETTED on the goods line as its `DiscountAmount`: the discount that did not come from a coupon (a discount added by hand). Zero = the goods line is sent gross, as for every coupon-only line. */
+  keptDiscount: number
 }
 
 /** True when the line is a discount the shape moves (the rule shared with the importer's stamp). */
@@ -67,20 +69,23 @@ export function planCouponDiscountLines(input: {
       throw new XeroCouponDiscountShapeError(`${input.what} cannot be posted with its coupon discount on the discount account: the rate of ${type === '' ? 'a line with no tax type' : `tax type ${type}`} is not known (it is not in the stored Xero tax-rate list, or it has several components), so the tax cannot be proved identical to the netted document. Nothing was sent.`)
     }
     const discount = sentDiscountOf(line)
+    // Only the coupon-attributed part moves; a discount an operator added by hand stays netted on the goods line (zero for a line that records no such part, the whole discount moving as ever).
+    const split = couponSplitAmount(line)
+    const kept = discount.sub(split)
     const unit = toDecimal(xeroUnitDpFields(line.quantity, line.unitAmount).UnitAmount)
     const gross = money(toDecimal(line.quantity).mul(unit))
     const taxNetted = taxOf(gross.sub(discount), rate, input.inclusive)
-    const taxGoods = taxOf(gross, rate, input.inclusive)
+    const taxGoods = taxOf(gross.sub(kept), rate, input.inclusive)
     const discountLine: Record<string, unknown> = {
       Description: `Coupon discount: ${line.description}`,
       Quantity: 1,
-      UnitAmount: discount.negated().toNumber(),
+      UnitAmount: split.negated().toNumber(),
       AccountCode: input.discountAccountCode,
       TaxType: line.taxType,
       // ALWAYS explicit: the pair carries exactly the netted line's tax whatever way Xero rounds a negative amount.
       TaxAmount: taxNetted.sub(taxGoods).toNumber(),
     }
-    out.push({ lineIndex, discountLine })
+    out.push({ lineIndex, discountLine, keptDiscount: kept.toNumber() })
   })
   return out
 }

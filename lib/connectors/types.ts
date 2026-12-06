@@ -198,6 +198,11 @@ export type InvoiceLine = {
    *   - Xero bills (ACCPAY) → applied by reducing `UnitAmount` (ACCPAY takes no line discount)
    */
   discountAmount?: number
+  /**
+   * Sales invoices in the coupon-discount shape only: the part of `discountAmount` that came from a storefront coupon. Only that part is moved to the discount account; the rest of the line
+   * discount (one an operator added by hand) stays netted on the line. Absent = the whole `discountAmount` is the coupon's.
+   */
+  couponDiscountAmount?: number
 }
 
 /**

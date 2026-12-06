@@ -2,10 +2,13 @@
  * THE COUPON DISCOUNT EACH LINE OF A REFUND HANDS BACK, for an order whose invoice carries its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts).
  *
  * Owner decision: a refund returns the refunded items' share of the coupon discount, proportionally, on the discount account at the line's own tax type. A refund line stores the NET the
- * customer got back (after the discount); its share is `couponRefundShare` of the order line's own discount, from the net already refunded for that order line by the EARLIER credit notes of
- * the order (excluding deleted refunds, ordered by creation then id, so a retry rebuilds exactly what the first attempt built) and by the earlier lines of this refund. Refunds that sum to
- * the whole line therefore hand back exactly the line's discount. Only a refund line tied to an order line (`lineId`) of kind sale can carry a share: a shipping, an order-level discount
- * reversal and an amount-only refund stay as they were.
+ * customer got back (after the discount); its share is `couponRefundShare` of the order line's COUPON discount (a discount an operator added by hand is never handed back), from the net already refunded for that
+ * order line by the EARLIER credit notes of the order (excluding deleted refunds, ordered by creation then id) and by the earlier lines of this refund.
+ *
+ * WHAT IS RETURNED IS WHAT WAS STORED. The share of a refund line is fixed the first time its credit note is built and kept on the refund line (`couponDiscountShare`). Every later refund takes the
+ * discount already handed back from those stored amounts (an earlier refund that was never built is worked out in order, as it would have been), not from a recomputation of the refund nets: deleting an
+ * earlier refund therefore removes its stored share and nothing else moves, and a retry rebuilds exactly what the first attempt built. Refunds that sum to the whole line hand back exactly the line's coupon
+ * discount. Only a refund line tied to an order line (`lineId`) of kind sale can carry a share: a shipping, an order-level discount reversal and an amount-only refund stay as they were.
  */
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { couponRefundShare, postedCreditNoteLineNet } from '@/lib/domain/accounting/coupon-discount-shape'
@@ -13,13 +16,14 @@ import { couponRefundShare, postedCreditNoteLineNet } from '@/lib/domain/account
 type Num = { toString(): string } | number | string
 
 type ShareReader = {
-  salesOrderLine: { findMany(args: { where: { orderId: string }; select: { id: true; qty: true; unitPriceForeign: true; discountAmount: true } }): Promise<Array<{ id: string; qty: Num; unitPriceForeign: Num; discountAmount: Num | null }>> }
+  salesOrderRefundLine: { findMany(args: { where: { refundId: string }; select: { id: true; couponDiscountShare: true } }): Promise<Array<{ id: string; couponDiscountShare: Num | null }>> }
+  salesOrderLine: { findMany(args: { where: { orderId: string }; select: { id: true; qty: true; unitPriceForeign: true; discountAmount: true; couponDiscountAmount: true } }): Promise<Array<{ id: string; qty: Num; unitPriceForeign: Num; discountAmount: Num | null; couponDiscountAmount: Num | null }>> }
   salesOrderRefund: {
     findUnique(args: { where: { id: string }; select: { createdAt: true } }): Promise<{ createdAt: Date } | null>
     findMany(args: {
       where: { orderId: string; deletedAt: null; id: { not: string }; createdAt: { lte: Date } }
-      select: { id: true; createdAt: true; lines: { select: { salesOrderLineId: true; qty: true; unitPriceBase: true; unitPriceForeign: true; totalBase: true; totalForeign: true; lineKind: true } } }
-    }): Promise<Array<{ id: string; createdAt: Date; lines: Array<{ salesOrderLineId: string | null; qty: Num; unitPriceBase: Num; unitPriceForeign: Num; totalBase: Num; totalForeign: Num; lineKind: string | null }> }>>
+      select: { id: true; createdAt: true; lines: { select: { id: true; salesOrderLineId: true; qty: true; unitPriceBase: true; unitPriceForeign: true; totalBase: true; totalForeign: true; lineKind: true; couponDiscountShare: true } } }
+    }): Promise<Array<{ id: string; createdAt: Date; lines: Array<{ id: string; salesOrderLineId: string | null; qty: Num; unitPriceBase: Num; unitPriceForeign: Num; totalBase: Num; totalForeign: Num; lineKind: string | null; couponDiscountShare: Num | null }> }>>
   }
 }
 
@@ -33,45 +37,75 @@ export function creditNoteLinePricing(line: { qty: number; unitPriceBase: number
   }
 }
 
-/** refund line id -> the discount it hands back (only lines that hand back something are in the map). */
+export type RefundCouponSharePlan = {
+  /** refund line id -> the discount it hands back (only lines that hand back something are in the map). */
+  shares: Map<string, Decimal>
+  /** refund line id -> the share to store on it: every line of THIS refund whose share was not stored yet (zero included: decided, nothing handed back). */
+  toStore: Map<string, Decimal>
+}
+
 export async function planRefundCouponShares(client: ShareReader, input: {
   orderId: string
   refundId: string
   /** This refund's lines, in the order the credit note posts them. */
-  lines: ReadonlyArray<{ id: string; lineId: string | null; lineKind: string; qty: number; unitPriceBase: number; unitPriceForeign: number; totalBase: number; totalForeign: number }>
+  lines: ReadonlyArray<{ id: string; lineId: string | null; lineKind: string; qty: number; unitPriceBase: number; unitPriceForeign: number; totalBase: number; totalForeign: number}>
   inBaseCurrency: boolean
-}): Promise<Map<string, Decimal>> {
+}): Promise<RefundCouponSharePlan> {
   const shares = new Map<string, Decimal>()
-  if (!input.lines.some((line) => line.lineKind === 'sale' && line.lineId)) return shares
-  const [orderLines, thisRefund] = await Promise.all([
-    client.salesOrderLine.findMany({ where: { orderId: input.orderId }, select: { id: true, qty: true, unitPriceForeign: true, discountAmount: true } }),
+  const toStore = new Map<string, Decimal>()
+  if (!input.lines.some((line) => line.lineKind === 'sale' && line.lineId)) return { shares, toStore }
+  const [orderLines, thisRefund, ownStored] = await Promise.all([
+    client.salesOrderLine.findMany({ where: { orderId: input.orderId }, select: { id: true, qty: true, unitPriceForeign: true, discountAmount: true, couponDiscountAmount: true } }),
     client.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { createdAt: true } }),
+    // What a first attempt already stored on this refund's own lines (a retry keeps it, never recomputes).
+    client.salesOrderRefundLine.findMany({ where: { refundId: input.refundId }, select: { id: true, couponDiscountShare: true } }),
   ])
+  const ownStoredById = new Map(ownStored.map((row) => [row.id, row.couponDiscountShare] as const))
   if (!thisRefund) throw new Error('Refund not found')
   const earlier = (await client.salesOrderRefund.findMany({
     where: { orderId: input.orderId, deletedAt: null, id: { not: input.refundId }, createdAt: { lte: thisRefund.createdAt } },
-    select: { id: true, createdAt: true, lines: { select: { salesOrderLineId: true, qty: true, unitPriceBase: true, unitPriceForeign: true, totalBase: true, totalForeign: true, lineKind: true } } },
+    select: { id: true, createdAt: true, lines: { select: { id: true, salesOrderLineId: true, qty: true, unitPriceBase: true, unitPriceForeign: true, totalBase: true, totalForeign: true, lineKind: true, couponDiscountShare: true } } },
   })).filter((r) => r.createdAt.getTime() < thisRefund.createdAt.getTime() || (r.createdAt.getTime() === thisRefund.createdAt.getTime() && r.id < input.refundId))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : 1))
+  const orderLineById = new Map(orderLines.map((line) => [line.id, line] as const))
   const refundedNet = new Map<string, Decimal>()
-  const add = (orderLineId: string, net: Decimal) => refundedNet.set(orderLineId, (refundedNet.get(orderLineId) ?? toDecimal(0)).add(net))
+  const returned = new Map<string, Decimal>()
+  const addTo = (map: Map<string, Decimal>, orderLineId: string, amount: Decimal) => map.set(orderLineId, (map.get(orderLineId) ?? toDecimal(0)).add(amount))
+  const shareOf = (orderLineId: string, net: Decimal, stored: Num | null | undefined): { share: Decimal; wasStored: boolean } | null => {
+    const orderLine = orderLineById.get(orderLineId)
+    if (!orderLine) return null
+    // What was stored is what was handed back. Only a line never decided is worked out, from the net and the discount already handed back.
+    if (stored !== null && stored !== undefined) return { share: toDecimal(stored.toString()), wasStored: true }
+    return {
+      share: couponRefundShare({
+        quantity: n(orderLine.qty), unitAmount: n(orderLine.unitPriceForeign), discountAmount: n(orderLine.discountAmount),
+        couponDiscountAmount: orderLine.couponDiscountAmount === null ? null : n(orderLine.couponDiscountAmount),
+        refundedBefore: refundedNet.get(orderLineId) ?? 0, refunding: net, returnedBefore: returned.get(orderLineId) ?? 0,
+      }),
+      wasStored: false,
+    }
+  }
+  const netOf = (line: { qty: Num; unitPriceBase: Num; unitPriceForeign: Num; totalBase: Num; totalForeign: Num }): Decimal =>
+    postedCreditNoteLineNet(creditNoteLinePricing({ qty: n(line.qty), unitPriceBase: n(line.unitPriceBase), unitPriceForeign: n(line.unitPriceForeign), totalBase: n(line.totalBase), totalForeign: n(line.totalForeign) }, input.inBaseCurrency))
   for (const refund of earlier) {
     for (const line of refund.lines) {
       if (!line.salesOrderLineId || (line.lineKind ?? 'sale') !== 'sale') continue
-      add(line.salesOrderLineId, postedCreditNoteLineNet(creditNoteLinePricing({ qty: n(line.qty), unitPriceBase: n(line.unitPriceBase), unitPriceForeign: n(line.unitPriceForeign), totalBase: n(line.totalBase), totalForeign: n(line.totalForeign) }, input.inBaseCurrency)))
+      const net = netOf(line)
+      const decided = shareOf(line.salesOrderLineId, net, line.couponDiscountShare)
+      if (decided) addTo(returned, line.salesOrderLineId, decided.share)
+      addTo(refundedNet, line.salesOrderLineId, net)
     }
   }
-  const orderLineById = new Map(orderLines.map((line) => [line.id, line] as const))
   for (const line of input.lines) {
     if (line.lineKind !== 'sale' || !line.lineId) continue
-    const orderLine = orderLineById.get(line.lineId)
-    if (!orderLine) continue
-    const net = postedCreditNoteLineNet(creditNoteLinePricing(line, input.inBaseCurrency))
-    const share = couponRefundShare({
-      quantity: n(orderLine.qty), unitAmount: n(orderLine.unitPriceForeign), discountAmount: n(orderLine.discountAmount),
-      refundedBefore: refundedNet.get(line.lineId) ?? 0, refunding: net,
-    })
-    if (share.gt(0)) shares.set(line.id, share)
-    add(line.lineId, net)
+    const net = netOf(line)
+    const decided = shareOf(line.lineId, net, ownStoredById.get(line.id))
+    if (decided) {
+      if (decided.share.gt(0)) shares.set(line.id, decided.share)
+      if (!decided.wasStored) toStore.set(line.id, decided.share)
+      addTo(returned, line.lineId, decided.share)
+    }
+    addTo(refundedNet, line.lineId, net)
   }
-  return shares
+  return { shares, toStore }
 }
