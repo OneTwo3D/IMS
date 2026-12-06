@@ -146,7 +146,16 @@ export async function storeAndReadRefundCouponShares(client: ShareStore, plan: R
 }
 
 type ShareTransactionClient = ShareReader & ShareStore & { $executeRaw(query: TemplateStringsArray, ...values: unknown[]): Promise<unknown> }
-type ShareTransactionRunner = { $transaction<T>(fn: (tx: ShareTransactionClient) => Promise<T>): Promise<T> }
+type ShareTransactionOptions = { maxWait: number; timeout: number }
+type ShareTransactionRunner = { $transaction<T>(fn: (tx: ShareTransactionClient) => Promise<T>, options?: ShareTransactionOptions): Promise<T> }
+
+/**
+ * The transaction bounds of the plan-and-store step. Prisma's defaults (2 s to start, 5 s for the body) are too short here: the body first WAITS on the per-order advisory lock behind another attempt for the same order, and
+ * the start waits on the connection pool (bounded at 10 s, `DB_POOL_ACQUISITION_TIMEOUT_MS` in lib/db). `maxWait` sits just above that pool bound, as `POST_REMOTE_PERSIST_TX_OPTIONS` does, so the pool decides how long a caller
+ * queues; `timeout` covers the lock wait plus a few small reads and writes. A transaction that still runs out throws and nothing is stored: the caller (queueRefundAccountingActions) fails, the refund is flagged for the
+ * accounting retry, and the credit note is not posted without its shares. (Kept here rather than imported from lib/db so this module stays free of the database client.)
+ */
+export const REFUND_COUPON_SHARE_TX_OPTIONS: ShareTransactionOptions = { maxWait: 11_000, timeout: 30_000 }
 
 /**
  * Plans and stores the shares of one refund as ONE unit under a per-order lock: two attempts for the same order (a retry racing the first build, or two refunds of one order line built together) take turns, the second
@@ -157,5 +166,5 @@ export async function planAndStoreRefundCouponShares(runner: ShareTransactionRun
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`refund-coupon-shares:${input.orderId}`}, 0))`
     const plan = await planRefundCouponShares(tx, input)
     return storeAndReadRefundCouponShares(tx, plan)
-  })
+  }, REFUND_COUPON_SHARE_TX_OPTIONS)
 }
