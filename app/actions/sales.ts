@@ -86,8 +86,8 @@ import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolveSalesLineTaxType, taxTypeForBasis } from '@/lib/accounting/reverse-charge'
 import { creditNoteLineTaxTypeResolver, priceSnapshottedTaxIdentity } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { refusedCreditNotePayload } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
-import { creditNoteLinePricing, planRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, clampCouponDiscountAmount, couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { creditNoteLinePricing, planRefundCouponShares, storeAndReadRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
 import { recordCreditNoteTreatmentRefusal, treatCreditNotePayload, type TreatedCreditNoteOutcome } from '@/lib/domain/sales/eu-vat-credit-note-treatment'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -1583,7 +1583,8 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
           customerId: input.customerId || null,
           taxRateName: input.taxRateName || null,
           ...salesOrderHeaderData(input, prepared),
-          lines: { create: lineData },
+          // A line written outside the storefront import records NO coupon part (0, never NULL: NULL reads as "the whole discount is the coupon's"), so its hand discount stays netted.
+          lines: { create: lineData.map((l) => ({ ...l, couponDiscountAmount: 0 })) },
         },
         select: SO_SELECT,
       }).then(async (written) => {
@@ -1870,13 +1871,19 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       }
       // THE LINES ARE EDITED IN PLACE where they continue. A continued line keeps its row, so the WooCommerce line item id (externalLineItemId) a later storefront refund names, its fee kind and its other links survive the edit;
       // only a line the operator removed is deleted and only a line added in IMS is created (it has no storefront id). Deleting and recreating every line (the first version) orphaned every later itemised refund.
-      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true }, orderBy: { id: 'asc' } })
+      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true }, orderBy: { id: 'asc' } })
       // A draft is held by nothing outside its own rows (no storefront id, no allocation, no document), so it is rewritten whole, as it always was.
       const continued = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(existingLines, input.lines)
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
-        if (lineId !== null) await tx.salesOrderLine.update({ where: { id: lineId }, data: lineData[index]! })
+        if (lineId !== null) {
+          const data = lineData[index]!
+          const previous = existingLines.find((l) => l.id === lineId)
+          // The recorded coupon part can only shrink with the line's discount: clamped to the discount the line now has (0 when the discount is gone). NULL (a row from before the column) stays NULL unless the discount is gone.
+          const couponDiscountAmount = clampCouponDiscountAmount(previous?.couponDiscountAmount ?? null, data.discountAmount)
+          await tx.salesOrderLine.update({ where: { id: lineId }, data: couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount } })
+        }
       }
       await tx.salesOrder.update({
         where: { id },
@@ -1894,7 +1901,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           ...(current._count.shoppingLinks > 0 && !isDraft && current.wcLineBaseline === null
             ? { wcLineBaseline: { totalForeign: Number(current.totalForeign), lines: existingLines.filter((l) => l.externalLineItemId !== null).map((l) => ({ externalLineItemId: l.externalLineItemId, qty: Number(l.qty), sku: l.sku })), wcLines: wcLinesAtEdit(current.wcSeenLines, existingLines) } as Prisma.InputJsonValue }
             : {}),
-          lines: { create: lineData.filter((_, index) => continued[index] === null) },
+          lines: { create: lineData.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 })) },
         },
       })
 
@@ -3269,11 +3276,9 @@ async function queueRefundAccountingActions(input: {
   const couponPlan = couponShape.shape === 'new'
     ? await planRefundCouponShares(db as unknown as Parameters<typeof planRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
     : { shares: new Map<string, import('@/lib/domain/math/decimal').Decimal>(), toStore: new Map<string, import('@/lib/domain/math/decimal').Decimal>() }
-  const couponShares = couponPlan.shares
-  // Fix each line's share the first time it is worked out: later refunds of the line, and a retry of this one, take it from the stored amount (lib/domain/sales/refund-coupon-shares.ts). Only a line never decided is written.
-  for (const [refundLineId, share] of couponPlan.toStore) {
-    await db.salesOrderRefundLine.updateMany({ where: { id: refundLineId, couponDiscountShare: null }, data: { couponDiscountShare: share.toFixed(4) } })
-  }
+  // Fix each line's share the first time it is worked out: later refunds of the line, and a retry of this one, take it from the stored amount (lib/domain/sales/refund-coupon-shares.ts). Only a line never decided is written,
+  // and the credit note is built from what is STORED afterwards (a concurrent attempt may have fixed another amount first), never from this attempt's in-memory share.
+  const couponShares = await storeAndReadRefundCouponShares(db as unknown as Parameters<typeof storeAndReadRefundCouponShares>[0], couponPlan)
 
   const builtCreditNotePayload: Record<string, unknown> = {
     creditNoteNumber: input.creditNoteNumber ?? undefined,
@@ -3750,7 +3755,7 @@ function buildReturnExchangeHook(args: {
         ? await tx.salesOrderLine.findMany({ where: { orderId }, select: { externalLineItemId: true, qty: true, sku: true } })
         : []
       for (const line of lineData) {
-        await tx.salesOrderLine.create({ data: { orderId, ...line, exchangeForRefundId: context.refundId } })
+        await tx.salesOrderLine.create({ data: { orderId, ...line, couponDiscountAmount: 0, exchangeForRefundId: context.refundId } })
       }
       // The totals move by exactly what the lines add (no shipping, fee or discount is in them), in both currencies.
       await tx.salesOrder.update({
@@ -4953,6 +4958,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
             unitPriceBase: divideRoundedNumber(l.unitPriceForeign, fxRate, 6),
             discountStr: l.discountStr,
             discountAmount: l.discountAmount,
+            couponDiscountAmount: 0,
             taxRateId: l.taxRateId ? (cloneRates.get(l.taxRateId) ?? l.taxRateId) : l.taxRateId,
             taxForeign: l.taxForeign,
             taxBase: divideRoundedNumber(l.taxForeign, fxRate, 4),
