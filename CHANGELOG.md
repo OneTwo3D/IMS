@@ -86,6 +86,10 @@ Docs: none — internal read is paged with identical results; no operator-visibl
 
 Docs: help-docs/sales.md (releasing leftover allocation on a completed order).
 
+### Close without refund no longer refused for a fully despatched whole-order warehouse push
+
+- A partly shipped order whose warehouse (whole-order) push had despatched everything it was sent could be refused "Close without refund" for good: every despatch marks the link's scope changed, and with split-warehouse pushing off (or once nothing re-checks the order) nothing ever cleared the mark. The mark is now ignored for a whole-order link, as the completed-order leftover release already did; the despatch records still have to prove everything sent was despatched. A frozen scope, an amendment in flight or of unknown outcome, and a changed split-warehouse part still refuse.
+
 ## 5.2.0 - 2026-12-05
 
 ### Operator actions (breaking)
