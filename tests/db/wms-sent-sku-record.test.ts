@@ -53,6 +53,7 @@ async function cleanup(d: Deps, s: Seeded) {
   await d.db.setting.deleteMany({ where: { key: FLAG } })
   await d.db.wmsStockDiscrepancy.deleteMany({ where: { productId: s.productId } })
   await d.db.wmsProductLink.deleteMany({ where: { productId: s.productId } })
+  await d.db.refusedAction.deleteMany({ where: { entityId: s.orderId } })
   await d.db.wmsOrderPushLink.deleteMany({ where: { orderId: s.orderId } })
   await d.db.salesOrderLine.deleteMany({ where: { orderId: s.orderId } })
   await d.db.salesOrder.deleteMany({ where: { id: s.orderId } })
@@ -74,17 +75,19 @@ const resolveRow = (d: Deps, s: Seeded) => d.db.wmsStockDiscrepancy.updateMany({
 const touchOrder = (d: Deps, s: Seeded) => d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() + interval '1 hour' WHERE id = '${s.orderId}'`)
 
 function connectorDouble() {
-  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false }
+  const sent = { created: [] as Array<{ sku: string; quantity: number }>, amended: [] as Array<Array<{ sku: string; quantity: number }>>, adopt: false, held: null as Array<{ sku: string; quantity: number }> | null, reconciled: true }
   return {
     sent,
     connector: {
       pushOrder: async (input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.created = input.lines; return { externalOrderId: 'wms-db-sku', externalOrderNumber: 'WN-DB-SKU', status: 'NEW' } },
-      updateOrder: async (_id: string, input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.amended.push(input.lines); return { updated: true, status: 'NEW' } },
+      updateOrder: async (_id: string, input: { lines: Array<{ sku: string; quantity: number }> }) => { sent.amended.push(input.lines); return { updated: true, status: 'NEW', itemsReconciled: sent.reconciled } },
       cancelOrder: async () => ({ cancelled: true, status: 'CANCELLED' }),
       addOrderComment: async () => {},
       verifyPushedOrder: async () => 'ours' as const,
       probeOrderPresence: async () => 'MISSING' as const,
       // o3d-jtfy7: a connector that can be asked whether it holds the order under IMS's reference (set `adopt` to have it answer ADOPT).
+      // The lines the adopted warehouse order holds (read only); null = unreadable.
+      fetchOrderItemRefs: async () => { if (!sent.held) throw new Error('unreadable'); return sent.held.map((l, i) => ({ externalItemId: String(i + 1), sku: l.sku, quantity: l.quantity })) },
       reconcileAmbiguousCreate: async () => (sent.adopt ? { kind: 'ADOPT' as const, externalOrderId: 'wms-adopted', externalOrderNumber: 'WN-ADOPTED' } : { kind: 'NONE' as const }),
     },
   }
@@ -223,7 +226,7 @@ test('o3d-jtfy7: an ADOPTED warehouse order carries no stale record: with the fl
   // The same sweep adopts it (PENDING_VERIFY) and the verify pass proves it (SYNCED).
   const adopted = await recordOf(d, s)
   assert.equal(adopted?.state, 'SYNCED', 'precondition: the parked create was adopted and verified')
-  assert.equal(adopted?.sentLineSkus, null, 'the adopted order is not the one the record described')
+  assert.deepEqual(Object.values(adopted?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a, qty: 1 }], 'the lines could not be read, so the forced amendment wrote the record from IMS\'s current lines: never the stale {A:B} of the earlier warehouse order')
   await touchOrder(d, s)
   await run(d, double.connector)
   assert.deepEqual(double.sent.amended.at(-1)!.map((l) => l.sku), [s.a])
@@ -254,4 +257,146 @@ test('o3d-jtfy7: a create that landed but whose link write failed is recorded wi
   await run(d, double.connector)
   assert.deepEqual(double.sent.amended.at(-1)!.map((l) => l.sku), [s.b])
   assert.deepEqual(planFor(d, double.sent.created, double.sent.amended.at(-1)!), [])
+})
+
+async function parkedLink(d: Deps, s: Seeded) {
+  await d.db.wmsOrderPushLink.create({
+    data: { orderId: s.orderId, connector: 'mintsoft', state: 'AMBIGUOUS_CREATE', attempts: 5, lastAttemptAt: new Date(Date.now() - 3_600_000), lastError: 'parked', claimHistoryTracked: true },
+  })
+}
+
+test('an ADOPTED order the warehouse holds DIFFERENTLY (the order changed after the lost create) is bound, the record and item snapshot are the WAREHOUSE\'s, and the amend pass corrects it', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await setWarehouseSku(d, s, s.a)
+  await parkedLink(d, s)
+  // IMS holds 1 x A; the create that landed had 3 (the order was reduced since). The bind itself, before any amendment:
+  const parked = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true, state: true, attempts: true, pushedAt: true } })
+  await d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() - interval '1 minute' WHERE id = '${s.orderId}'`)
+  const bind = await d.sweep.bindAdoptedCreateWithLines(d.db, {
+    linkId: parked.id, connector: 'mintsoft', where: { state: 'AMBIGUOUS_CREATE' }, externalOrderId: 'wms-adopted', externalOrderNumber: 'WN-ADOPTED',
+    items: [{ externalItemId: '1', sku: s.a, quantity: 3 }], at: new Date(),
+  })
+  assert.equal(bind.bound, true, 'bound, never left unbound')
+  assert.equal(bind.differs, true)
+  const link = await d.db.wmsOrderPushLink.findUnique({ where: { orderId: s.orderId }, select: { id: true, state: true, externalOrderId: true, sentLineSkus: true, lineSnapshotUnsafeAt: true, pushedAt: true } })
+  assert.equal(link?.state, 'PENDING_VERIFY')
+  assert.equal(link?.externalOrderId, 'wms-adopted')
+  assert.deepEqual(Object.values(link?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a, qty: 3 }], 'what the warehouse holds, not what IMS would send')
+  assert.equal(link?.lineSnapshotUnsafeAt, null, 'the item snapshot is trusted')
+  const order = await d.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { updatedAt: true } })
+  assert.ok(link!.pushedAt! < order.updatedAt, 'the push stamp is before the order\'s last change, so the amend pass is due')
+  const items = await d.db.wmsOrderPushItem.findMany({ where: { linkId: link!.id }, select: { sku: true, quantity: true } })
+  assert.deepEqual(items.map((i) => [i.sku, Number(i.quantity)]), [[s.a, 3]])
+  // The sweep then verifies and amends it to what IMS holds.
+  const double = connectorDouble()
+  await run(d, double.connector)
+  await run(d, double.connector)
+  assert.deepEqual(double.sent.amended.at(-1)?.map((l) => [l.sku, l.quantity]), [[s.a, 1]], 'the amend pass corrected the warehouse order to what IMS holds')
+  assert.deepEqual(double.sent.created, [], 'nothing was ever created')
+})
+
+test('an ADOPTED order holding an item no line accounts for is bound and raises a standing HIGH Exceptions row', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await setWarehouseSku(d, s, s.a)
+  await parkedLink(d, s)
+  const double = connectorDouble()
+  double.sent.adopt = true
+  double.sent.held = [{ sku: s.a, quantity: 1 }, { sku: 'STRANGER', quantity: 2 }]
+  await run(d, double.connector)
+  const link = await recordOf(d, s)
+  assert.notEqual(link?.state, 'AMBIGUOUS_CREATE')
+  assert.deepEqual(Object.values(link?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a, qty: 1 }])
+  const rows = await d.db.refusedAction.findMany({ where: { entityId: s.orderId, gate: 'WMS_ADOPTED_ITEM_UNMAPPED' }, select: { severity: true, detail: true, resolvedAt: true } })
+  assert.equal(rows.length, 1, 'raised in the bind transaction')
+  assert.equal(rows[0]!.severity, 'HIGH')
+  assert.match(String(rows[0]!.detail), /2 x STRANGER/)
+  const items = await d.db.wmsOrderPushItem.count({ where: { link: { orderId: s.orderId } } })
+  assert.equal(items, 0, 'an order with an unmatched item has no trusted item snapshot')
+  // The forced amendment removes the unmatched item and the row closes with it.
+  await run(d, double.connector)
+  assert.ok(double.sent.amended.length >= 1, 'the amend pass ran')
+  const after = await d.db.refusedAction.findMany({ where: { entityId: s.orderId, gate: 'WMS_ADOPTED_ITEM_UNMAPPED', resolvedAt: null } })
+  assert.equal(after.length, 0, 'closed once the amendment went through')
+})
+
+test('an ADOPTED order is due for an amendment only when the mapping shows a difference or the lines are unknown; when it agrees the stamp is not moved before the order\'s change', { skip }, async (t) => {
+  for (const held of [true, false]) {
+    const d = await deps()
+    const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+    t.after(() => cleanup(d, s))
+    await setFlag(d, false)
+    await parkedLink(d, s)
+    await d.db.$executeRawUnsafe(`UPDATE sales_orders SET "updatedAt" = now() - interval '1 minute' WHERE id = '${s.orderId}'`)
+    const parked = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+    const bind = await d.sweep.bindAdoptedCreateWithLines(d.db, {
+      linkId: parked.id, connector: 'mintsoft', where: { state: 'AMBIGUOUS_CREATE' }, externalOrderId: 'wms-adopted', externalOrderNumber: 'WN-ADOPTED',
+      items: held ? [{ externalItemId: '1', sku: s.a, quantity: 1 }] : null, at: new Date(),
+    })
+    assert.equal(bind.bound, true)
+    const link = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { pushedAt: true } })
+    const order = await d.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { updatedAt: true } })
+    if (held) assert.ok(link.pushedAt! >= order.updatedAt, 'the warehouse agrees: no amendment is forced (as in development)')
+    else assert.ok(link.pushedAt! < order.updatedAt, 'lines unknown: due for the amend pass')
+  }
+})
+
+test('the unmatched-items row stays open when the amendment skipped the item reconcile, and closes when the connector reports it reconciled', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await setWarehouseSku(d, s, s.a)
+  await parkedLink(d, s)
+  const double = connectorDouble()
+  double.sent.adopt = true
+  double.sent.reconciled = false as never
+  double.sent.held = [{ sku: s.a, quantity: 1 }, { sku: 'STRANGER', quantity: 2 }]
+  await run(d, double.connector)
+  await run(d, double.connector)
+  assert.ok(double.sent.amended.length >= 1, 'precondition: the amendment ran')
+  const open = () => d.db.refusedAction.count({ where: { entityId: s.orderId, gate: 'WMS_ADOPTED_ITEM_UNMAPPED', resolvedAt: null } })
+  assert.equal(await open(), 1, 'items not reconciled: the row stays')
+  double.sent.reconciled = true
+  await touchOrder(d, s)
+  await run(d, double.connector)
+  assert.equal(await open(), 0, 'reconciled: the row closes')
+})
+
+test('the forced amendment of an adopted kit order: a refunded kit item is deleted from the live items, a part-refunded kit is reduced', { skip }, async () => {
+  const d = await deps()
+  const live = [{ ID: 1, SKU: 'KIT-1', Quantity: 1 }, { ID: 2, SKU: 'A', Quantity: 1 }]
+  assert.deepEqual(d.planner.planMintsoftItemAmendments(live as never, [{ sku: 'A', quantity: 1 }] as never), [{ kind: 'delete', itemId: 1 }])
+  const two = [{ ID: 1, SKU: 'KIT-1', Quantity: 2 }]
+  const plan = d.planner.planMintsoftItemAmendments(two as never, [{ sku: 'KIT-1', quantity: 1 }] as never)
+  assert.deepEqual(plan.map((p) => [p.kind, (p as { quantity?: number }).quantity]), [['update', 1]])
+})
+
+test('Replay\'s adoption records the lines the same way (one shared bind)', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `skr${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  await setFlag(d, false)
+  await parkedLink(d, s)
+  const link = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true, state: true, attempts: true, pushedAt: true } })
+  const bound = await d.sweep.bindAdoptedCreateWithLines(d.db, {
+    linkId: link.id, connector: 'mintsoft', where: { state: link.state, attempts: link.attempts, externalOrderId: null, pushedAt: link.pushedAt },
+    externalOrderId: 'wms-replay', externalOrderNumber: 'WN-REPLAY', items: [{ externalItemId: '9', sku: s.a.toLowerCase(), quantity: 1 }], at: new Date(),
+  })
+  assert.equal(bound.bound, true)
+  assert.equal(bound.recorded, true)
+  const after = await recordOf(d, s)
+  assert.equal(after?.state, 'PENDING_VERIFY')
+  assert.deepEqual(Object.values(after?.sentLineSkus as Record<string, unknown>), [{ own: s.a, sent: s.a.toLowerCase(), qty: 1 }])
+  // A second bind with the same (now stale) evidence matches nothing.
+  const again = await d.sweep.bindAdoptedCreateWithLines(d.db, {
+    linkId: link.id, connector: 'mintsoft', where: { state: link.state, attempts: link.attempts, externalOrderId: null, pushedAt: link.pushedAt },
+    externalOrderId: 'wms-replay-2', externalOrderNumber: 'WN-2', items: null, at: new Date(),
+  })
+  assert.equal(again.bound, false)
 })

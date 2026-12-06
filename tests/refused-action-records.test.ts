@@ -232,7 +232,7 @@ test('RESOLUTION: when the amendment later succeeds the standing refusal is clos
   assert.deepEqual(run.resolved, [
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_UNBUILDABLE' },
     { orderId: 'so-u', action: 'WMS_ORDER_AMEND' },
-  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success')
+  ], 'the unbuildable gate closes as soon as the order builds, then the action closes on success (the adopted-order items row closes only when the connector reports the items reconciled)')
 })
 
 test('o3d-hqvrp.113: an amendment IMS cannot even build is RECORDED (standing row, retryable), nothing is sent, and the link stays due', async () => {
@@ -587,7 +587,7 @@ test('RESOLUTION: when the order later despatches, its standing split-order stal
 
 // --- an unapplied amendment is closed only by verified warehouse lines ----------------------------------------------------------------------
 
-async function verify(held: Array<{ externalItemId: string; sku: string; quantity: number }> | Error) {
+async function verify(held: Array<{ externalItemId: string; sku: string; quantity: number }> | Error, row: { lines: Array<{ sku: string; quantity: number }>; kits?: unknown[] } = { lines: [{ sku: 'A', quantity: 3 }] }) {
   const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
   const resolved: string[] = []
   const port = {
@@ -596,7 +596,7 @@ async function verify(held: Array<{ externalItemId: string; sku: string; quantit
     ambiguousCreateLinks: async () => ({ links: [], total: 0 }), verifiableLinks: async () => [], holdableLinks: async () => [], cancellableLinks: async () => [],
     updatableLinks: async () => [], updateLink: async () => undefined, updateLinkByOrder: async () => undefined, updateLinkIfState: async () => true, upsertByOrder: async () => undefined,
     screenLiveWithdrawals: async () => new Set<string>(), verifyWithdrawalFence: async () => true, recordEvent: async () => undefined,
-    openAmendmentRefusals: async () => [{ orderId: 'so-u', externalOrderId: 'wms-u', lines: [{ sku: 'A', quantity: 3 }] }],
+    openAmendmentRefusals: async () => [{ orderId: 'so-u', externalOrderId: 'wms-u', ...row }],
     resolveRefusedActions: async (orderId: string) => { resolved.push(orderId) },
   } as unknown as WmsOrderPushPort
   const connector = { pushOrder: async () => { throw new Error('no') }, updateOrder: async () => { throw new Error('no') }, fetchOrderItemRefs: async () => { if (held instanceof Error) throw held; return held } }
@@ -609,4 +609,17 @@ test('an unapplied serious amendment is resolved only when the warehouse lines r
   assert.deepEqual(await verify([{ externalItemId: 'x', sku: 'A', quantity: 2 }]), [], 'the old quantity: still unapplied')
   assert.deepEqual(await verify([]), [], 'no lines read: nothing proven')
   assert.deepEqual(await verify(new Error('down')), [], 'a failed read proves nothing')
+})
+
+test('classifyAmendmentLineChange is the strict SKU + quantity comparison on every order, kit orders included', async () => {
+  const { classifyAmendmentLineChange } = await import('../lib/domain/refused-actions.ts')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 1 }], [{ sku: 'K', quantity: 2 }]), 'CHANGED', 'a kit quantity differs')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 2 }], [{ sku: 'K', quantity: 2 }]), 'UNCHANGED')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 1 }], [{ sku: 'C1', quantity: 1 }, { sku: 'C2', quantity: 1 }, { sku: 'B', quantity: 1 }]), 'CHANGED', 'a refunded non-kit line')
+})
+
+test('the verify pass does not close a kit order row while the warehouse quantity differs', async () => {
+  const row = { lines: [{ sku: 'K', quantity: 1 }] }
+  assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 2 }], row), [])
+  assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 1 }], row), ['so-u'])
 })

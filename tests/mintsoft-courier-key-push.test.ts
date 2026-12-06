@@ -186,7 +186,7 @@ async function amend(input: WmsOrderPushInput, steps: typeof postSequence, map =
 
 test('an amendment sent with the key that Mintsoft refuses is retried ONCE with the combined form, and succeeds', async () => {
   const result = await amend(INPUT, [{ result: [REFUSED] }, { result: [{ Success: true, OrderId: 900 }] }])
-  assert.deepEqual(result, { updated: true, status: 'NEW', courierForm: 'LEGACY', courierFormName: KEY })
+  assert.deepEqual(result, { updated: true, status: 'NEW', courierForm: 'LEGACY', courierFormName: KEY, itemsReconciled: true })
   assert.deepEqual(posts.map((p) => p.CourierService), [KEY, LABEL])
 })
 

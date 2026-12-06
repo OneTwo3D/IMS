@@ -7,7 +7,7 @@ import {
 import { updateMintsoftProductContent } from './api/product-content'
 import { createMintsoftAsn, createMintsoftBundle, deleteMintsoftProduct, fetchMintsoftAsnById, fetchMintsoftBundle, fetchMintsoftProduct, fetchMintsoftProductBySku, fetchMintsoftReturns, fetchMintsoftStockLevels, fetchMintsoftWarehouses, upsertMintsoftProduct } from './api/client'
 import { fetchMintsoftOrderList, fetchMintsoftOrderStatus, fetchMintsoftOrderParts, fetchMintsoftPartItems, probeMintsoftOrderPresence } from './api/orders'
-import { addMintsoftOrderComment, readMintsoftOrderItemRefs, cancelMintsoftOrder, holdMintsoftOrderForMerge, findMintsoftMergedSurvivor, pushMintsoftOrder, resolveMintsoftPushInput, removeMintsoftOrderItems, reconcileMintsoftAmbiguousCreate, probeMintsoftOrderAmendable, updateMintsoftOrder, verifyMintsoftPushedOrder } from './api/order-push'
+import { addMintsoftOrderComment, readMintsoftOrderItemRefs, readMintsoftOwnOrderItemRefs, cancelMintsoftOrder, holdMintsoftOrderForMerge, findMintsoftMergedSurvivor, pushMintsoftOrder, resolveMintsoftPushInput, removeMintsoftOrderItems, reconcileMintsoftAmbiguousCreate, probeMintsoftOrderAmendable, updateMintsoftOrder, verifyMintsoftPushedOrder } from './api/order-push'
 import { createMintsoftSupplier, fetchMintsoftSuppliers } from './api/suppliers'
 import { parseMintsoftPositiveId } from './settings/schema'
 import { getSettingValue } from '@/lib/settings-store'
@@ -199,6 +199,10 @@ export class MintsoftConnector implements WmsConnector {
 
   async fetchOrderItemRefs(externalOrderId: string): Promise<WmsOrderItemRef[]> {
     return readMintsoftOrderItemRefs(externalOrderId)
+  }
+
+  async fetchOwnOrderItemRefs(externalOrderId: string): Promise<WmsOrderItemRef[] | null> {
+    return readMintsoftOwnOrderItemRefs(externalOrderId)
   }
 
   async cancelOrder(externalOrderId: string, expected: WmsExpectedOrder): Promise<WmsOrderCancelResult> {
