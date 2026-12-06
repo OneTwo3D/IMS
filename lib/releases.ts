@@ -14,6 +14,33 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.3.0',
+    date: '2026-12-06',
+    title: 'Coupon discounts on the Discounts Given account (refunds, credit notes, EU-scheme credit notes, exact refund shares), warehouse order adoption that records what the warehouse holds, and completed-order release fixes',
+    summary: 'Release with operator actions: stop the service, run the migrations, then start the new build (no old workers against the migrated database). Both migrations since 5.2.0 are small: 20261206120000_coupon_discount_line_amounts is additive (two nullable columns) and 20261206140000_coupon_discount_amount_default_zero is roll-forward-only (a column default, harmless to an older build). Every new switch ships off. No new pre-deploy query: the two in docs/installation.md belong to 5.2.0.',
+    userMessage: 'IMS 5.3 extends the coupon-discount handling for Xero (still switched off) to refunds and credit notes, makes a warehouse order that IMS adopts after a lost create record what the warehouse actually holds, and lets leftover allocation on completed orders release when a kit shipped only some components. Administrators: deploy by stopping the service, running the migrations and starting the new build.',
+    userHighlights: [
+      'Xero: refunds, credit notes, chargebacks and invoice edits for coupon discounts on the Discounts Given account, including EU-scheme credit notes (built, switched off).',
+      'Warehouse: an order adopted after an unrecorded create is read back and amended once if it differs.',
+      'Operations: the read-sync status and hourly alarm also watch the Mintsoft returns sync and product verification while their jobs are switched on.',
+      'Sales: leftover allocation on a completed order releases even when a kit line shipped only some of its components, and Close without refund is no longer refused for a fully despatched whole-order warehouse push.',
+    ],
+    technicalHighlights: [
+      'Migrations: 2 since 5.2.0. 20261206120000_coupon_discount_line_amounts (additive: sales_order_lines.coupon_discount_amount and sales_order_refund_lines.coupon_discount_share, both nullable, no backfill) and 20261206140000_coupon_discount_amount_default_zero (roll-forward-only: column default 0 for new lines).',
+      'Xero coupon discount: refund shares planned and stored together under a per-order lock, importer records the coupon part of each line discount, document shape checked just before posting, a failed shape check raises an operator inbox row; tax-rate push retirement wording and facade refusal.',
+      'Warehouse: adopted-order line record and one forced amendment; kit line comparison by kit SKU or component totals; scope-dirty census hardening.',
+      'Accounting invariants: the stranded-deferral read is paged in id-ordered pages of 500.',
+      'Built, switched off: xero_coupon_discount_account_enabled (needs xero_coupon_reclass_journals_posted and the new xero_coupon_demo_checks_passed).',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migrations, then start the new build. No old (pre-5.3.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 2 migrations since 5.2.0.',
+      'Migration 20261206120000_coupon_discount_line_amounts is additive: two nullable columns (sales_order_lines.coupon_discount_amount, sales_order_refund_lines.coupon_discount_share), no default, no backfill, no table rewrite. An older build ignores them; a rollback needs no script.',
+      'Migration 20261206140000_coupon_discount_amount_default_zero is roll-forward-only: it sets the default of sales_order_lines.coupon_discount_amount to 0 for lines written from now on (existing rows stay NULL). It is harmless to an older build and needs no rollback script.',
+      'Every new switch ships OFF and stays off until the owner decides otherwise: xero_coupon_demo_checks_passed (ADMIN, default false) is new; xero_coupon_discount_account_enabled stays off and still needs xero_coupon_reclass_journals_posted and xero_coupon_demo_checks_passed. With each off, postings and refunds are unchanged.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md ("Before deploying the warehouse despatch-record stamp" and "Before deploying the shipped-units subtraction on the warehouse push") belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.2.0',
     date: '2026-12-05',
     title: 'Warehouse push and despatch safeguards, per-event purchase FX rates, Xero credit note and refund fixes, WooCommerce order amendments, a customer relationship foundation, and first-load and switchover tooling',
