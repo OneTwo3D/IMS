@@ -1600,6 +1600,34 @@ test('no-refund close MED-1: a whole-order (FULL scope) link, partly sent, with 
   }
 })
 
+test('no-refund close: scope-dirty on a whole-order link (every despatch sets it) does not refuse a close the despatch records support; a frozen scope, a live amend lease or an unsafe snapshot still does; on a MIXED link dirty still refuses', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx, link, shipments } = await fullScopePartlySent(rig, fixtures)
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[0].id], `${link.id}:shipment:${shipments[0].id}`)
+    await recordWmsDespatch(rig, link.id, link.scopeVersion, [shipments[1].id], `${link.id}:shipment:${shipments[1].id}`)
+    const set = (data: Record<string, unknown>) => rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: data as never })
+    const dirty = new Date()
+    // Frozen scope (a change the warehouse refused): refused even with everything despatched.
+    await set({ scopeDirtyAt: dirty, scopeFrozenAt: dirty, scopeFrozenReason: 'NOT_NEW' })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    await set({ scopeFrozenAt: null, scopeFrozenReason: null, lineSnapshotUnsafeAt: dirty })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    await set({ lineSnapshotUnsafeAt: null, amendLeaseOwner: 'amend-pass', amendLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    // A MIXED link keeps the rule: the amend pass still examines it, so dirty means the part sent may be stale.
+    await set({ amendLeaseOwner: null, amendLeaseExpiresAt: null, scopeMode: 'MIXED' })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    // Whole-order link, only the dirty mark set (the despatch's own): closes.
+    await set({ scopeMode: null })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 test('no-refund close MED-1: a whole-order link with sent units undespatched, or only a hand shipment from the same warehouse, or no recorded despatch, is refused', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []

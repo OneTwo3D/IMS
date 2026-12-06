@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { findOrderWarehouseShadowRecords, warehouseCreateObligationUnrecorded } from '@/lib/connectors/wms/producer-seam'
 import { planUnshippedTrimForOrder, wmsSentScopeDespatched } from '@/lib/domain/sales/allocation-service'
-import { assessWarehouseOrderFinished } from '@/lib/domain/sales/no-refund-close'
+import { assessWarehouseOrderFinished, warehouseScopeOpen } from '@/lib/domain/sales/no-refund-close'
 import { planCompletedOrderLeftovers, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 
 const THEN_DO = 'try again here'
@@ -18,11 +18,11 @@ export type WarehouseMayStillPick = { refusal: string; acknowledgeable: boolean 
  * "Could the warehouse still pick goods for this order?" ONE predicate for the whole completed-order release (drafts AND allocation); the order is
  * COMPLETED. Null = no: there is no warehouse order and no create was ever dispatched, or the warehouse order is proven finished.
  *
- * FINISHED (this action's own rule; `assessWarehouseOrderFinished` is shared with the no-refund close, whose behaviour is unchanged): CANCELLED there,
+ * FINISHED (`assessWarehouseOrderFinished` and the `warehouseScopeOpen` rule below are shared with the no-refund close): CANCELLED there,
  * a push that provably created nothing, or SYNCED / MERGED with everything that was sent despatched and applied (`wmsSentScopeDespatched`) and nothing
- * pending for the link. `scopeDirtyAt` is IGNORED for a non-mixed link: every shipment writer (a despatch included) sets it, only the amend pass clears
- * it, and that pass never selects a non-mixed link once the order is out of PROCESSING / ALLOCATED, so on a completed order it is permanently set
- * and means nothing. It is NOT ignored for a MIXED link, which the amend pass still examines after the order has shipped. "Pending" is: an amend
+ * pending for the link. `warehouseScopeOpen` IGNORES `scopeDirtyAt` for a non-mixed link: every shipment writer (a despatch included) sets it, only the amend pass clears
+ * it (and only with the mixed-warehouse switch on, never for a non-mixed link once the order has left PROCESSING / ALLOCATED), so after a despatch it is permanently
+ * set and means nothing; the no-refund close applies the same rule. It is NOT ignored for a MIXED link, which the amend pass still examines after the order has shipped. "Pending" is: an amend
  * lease still live (an amend or push is in flight), a line snapshot marked unsafe (an amend whose outcome is not known), or a frozen scope (a change
  * the warehouse refused, escalated to a person).
  *
@@ -57,16 +57,13 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
   // that everything sent was despatched, so it can never pass the finished test and has no acknowledgement. Say so plainly instead of the generic refusal.
   const recordedLines = link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>).length : 0
   if (!mixed && (link.state === 'SYNCED' || link.state === 'MERGED') && link.externalOrderId && recordedLines === 0) return { acknowledgeable: false, refusal: NO_SENT_RECORD_REFUSAL }
-  const amendPending = (link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now)
-    || link.lineSnapshotUnsafeAt !== null
-    || link.scopeFrozenAt !== null
   const verdict = assessWarehouseOrderFinished({
     state: link.state,
     externalOrderId: link.externalOrderId,
     dispatchedCallFloor: link.dispatchedCallFloor,
     pushedAt: link.pushedAt,
     despatchSettledAt: link.despatchSettledAt,
-    scopeOpen: amendPending || (mixed && link.scopeDirtyAt !== null),
+    scopeOpen: warehouseScopeOpen(link, now),
     sentScopeDespatched,
   }, THEN_DO)
   return verdict.eligible ? null : { acknowledgeable: false, refusal: `The warehouse could still pick goods for this order, so nothing was changed. ${verdict.reason}` }
