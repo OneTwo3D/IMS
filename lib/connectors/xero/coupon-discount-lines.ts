@@ -84,3 +84,54 @@ export function planCouponDiscountLines(input: {
   })
   return out
 }
+
+export type CreditNoteCouponSplit = {
+  /** Index of the credit-note line (into `data.lines`) that is sent at its full price. */
+  lineIndex: number
+  /** The Quantity and 4dp UnitAmount that line is sent with: its netted amount plus the share, to the penny. */
+  goods: { Quantity: number; UnitAmount: number }
+  /** The discount line, on the discount account, same tax type, carrying the explicit tax that keeps the pair equal to the netted line. */
+  discountLine: Record<string, unknown>
+}
+
+/**
+ * THE COUPON DISCOUNT SHAPE OF A SALES CREDIT NOTE. A line of the credit note (`unitAmount` x `quantity`, the netted amount N the ledger would credit today) that hands back a share D of
+ * the coupon discount is sent as the goods at N + D on the line's own account, plus a line of -D on the discount account at the SAME tax type: a mirror of the invoice, which posted the goods
+ * gross and the discount as its own negative line. The pair carries exactly the tax the netted line carries, because the discount line has an explicit `TaxAmount` of (tax of N) less (tax of
+ * N + D), each as Xero rounds it (per line, to the penny), so the document's total and tax are those of the netted credit note whatever way Xero rounds a negative amount. The goods line's
+ * quantity is never altered: its unit price is (N + D) / quantity at four places, and a line whose price cannot reproduce N + D to the penny at that precision is refused.
+ */
+export function planCreditNoteCouponLines(input: {
+  lines: readonly InvoiceLine[]
+  inclusive: boolean
+  discountAccountCode: string
+  rateOf: XeroTaxRateOf | undefined
+  what: string
+}): CreditNoteCouponSplit[] {
+  const out: CreditNoteCouponSplit[] = []
+  input.lines.forEach((line, lineIndex) => {
+    const share = line.couponDiscountShare && line.couponDiscountShare > 0 ? toDecimal(Math.round(line.couponDiscountShare * 100) / 100) : toDecimal(0)
+    if (share.lte(0)) return
+    const type = (line.taxType ?? '').trim()
+    const rate = type === 'NONE' ? 0 : type === '' ? null : (input.rateOf?.(type) ?? null)
+    if (rate === null) {
+      throw new XeroCouponDiscountShapeError(`${input.what} cannot be posted with its coupon discount on the discount account: the rate of ${type === '' ? 'a line with no tax type' : `tax type ${type}`} is not known (it is not in the stored Xero tax-rate list, or it has several components), so the tax cannot be proved identical to the netted credit note. Nothing was sent.`)
+    }
+    const net = money(toDecimal(line.quantity).mul(toDecimal(xeroUnitDpFields(line.quantity, line.unitAmount).UnitAmount)))
+    const gross = net.add(share)
+    const unit = roundQuantity(gross.div(toDecimal(line.quantity)), 4)
+    if (!money(toDecimal(line.quantity).mul(unit)).eq(gross)) {
+      throw new XeroCouponDiscountShapeError(`${input.what} cannot be posted with its coupon discount on the discount account: line "${line.description}" (quantity ${line.quantity}) cannot be priced at ${gross.toFixed(2)} to four decimal places, so its goods and discount lines would not add up to the credit note's amount. Nothing was sent.`)
+    }
+    const discountLine: Record<string, unknown> = {
+      Description: `Coupon discount: ${line.description}`,
+      Quantity: 1,
+      UnitAmount: share.negated().toNumber(),
+      AccountCode: input.discountAccountCode,
+      TaxType: line.taxType,
+      TaxAmount: taxOf(net, rate, input.inclusive).sub(taxOf(gross, rate, input.inclusive)).toNumber(),
+    }
+    out.push({ lineIndex, goods: { Quantity: line.quantity, UnitAmount: unit.toNumber() }, discountLine })
+  })
+  return out
+}

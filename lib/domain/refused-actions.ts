@@ -46,6 +46,8 @@ export const REFUSED_ACTIONS = {
   WC_ORDER_REWRITE: { label: 'WooCommerce order edit not applied: IMS could not take it exactly', gates: ['WC_REWRITE_REFUSED', 'WC_REWRITE_AFTER_PICKING'] },
   /** An open allocated order with no IMS push link to the warehouse has kept stock align-down held for a long time (owner ruling 2026-12-03: the block stays, an operator is told). Closes when the order is linked, shipped, cancelled or no longer allocated. */
   WMS_ALIGN_DOWN_BLOCKED: { label: 'Order with no warehouse link is blocking stock align-down', gates: ['WMS_UNLINKED_ORDER_BLOCKS_ALIGN_DOWN'] },
+  /** A sales invoice or credit note posted with its coupon discount on the discount account whose returned Xero total or VAT differs from what IMS predicted for the document it sent. Nothing is reversed; it is raised so someone looks. */
+  XERO_COUPON_SHAPE: { label: 'Coupon-discount document needs an operator', gates: ['XERO_RESPONSE_TOTALS_DIFFER', 'CREDIT_NOTE_SHAPE_MISMATCH'] },
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 

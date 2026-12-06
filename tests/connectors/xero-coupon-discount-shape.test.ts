@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { buildSalesInvoicePayload } from '@/lib/connectors/xero/invoices'
-import { couponLineTakesDiscountShape, couponShapeUpdateGuard, orderHasCouponDiscountShapeInvoice } from '@/lib/domain/accounting/coupon-discount-shape'
+import { couponLineTakesDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { lineTakesDiscountShape, planCouponDiscountLines } from '@/lib/connectors/xero/coupon-discount-lines'
 import type { XeroTaxRateOf } from '@/lib/connectors/xero/write-path'
 import {
@@ -218,36 +218,4 @@ test('one arithmetic: the importer\'s stamp and the connector\'s split agree on 
     assert.equal(couponLineTakesDiscountShape(line), lineTakesDiscountShape(line), `${q} x ${u} - ${d}`)
   }
   assert.equal(couponLineTakesDiscountShape({ quantity: 1, unitAmount: 10, discountAmount: 9.999 }), false, 'rounds to a free line')
-})
-
-function stampedClient(rows: Array<{ id: string; type: string; status: string; referenceId: string; stamped: boolean }>) {
-  return {
-    accountingSyncLog: {
-      findFirst: async ({ where }: { where: Record<string, unknown> }) => {
-        return rows.find((r) => r.type === where.type && r.referenceId === where.referenceId && r.stamped) ?? null
-      },
-    },
-  }
-}
-
-test('UPDATE GUARD: an update of a new-shape invoice is refused, whatever state the update row itself is in; netted and other orders proceed', async () => {
-  const rows = [
-    { id: 'c1', type: 'SALES_INVOICE', status: 'SYNCED', referenceId: 'so-1', stamped: true },
-    { id: 'u1', type: 'SALES_INVOICE_UPDATE', status: 'PROCESSING', referenceId: 'so-1', stamped: false },
-    { id: 'c2', type: 'SALES_INVOICE', status: 'SYNCED', referenceId: 'so-2', stamped: false },
-  ]
-  const client = stampedClient(rows)
-  assert.match((await couponShapeUpdateGuard(client, 'so-1', 'INV-1')) ?? '', /posted with its coupon discount on the discount account/)
-  assert.equal(await couponShapeUpdateGuard(client, 'so-2', 'INV-2'), null)
-  assert.equal(await couponShapeUpdateGuard(client, 'so-3', 'INV-3'), null)
-  // FAIL CLOSED: a stamped create still queued (nothing posted yet) also blocks; whatever its status.
-  assert.equal(await orderHasCouponDiscountShapeInvoice(stampedClient([{ id: 'c', type: 'SALES_INVOICE', status: 'PENDING', referenceId: 'so-9', stamped: true }]), 'so-9'), true)
-  assert.equal(await orderHasCouponDiscountShapeInvoice(stampedClient([{ id: 'c', type: 'SALES_INVOICE', status: 'CANCELLED', referenceId: 'so-9', stamped: true }]), 'so-9'), true)
-})
-
-test('REFUND GUARD fails closed: the stamped invoice row decides, so a posted record that reads as null cannot hide a new-shape order (source pin: the refund service asks the stamped rows at creation and on retry)', async () => {
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync('lib/domain/sales/refund-service.ts', 'utf8')
-  assert.equal((src.match(/orderHasCouponDiscountShapeInvoice\(tx,/g) ?? []).length, 2)
-  assert.match(src, /quarantine: true as const \}/)
 })

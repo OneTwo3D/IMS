@@ -96,7 +96,9 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { postedInvoicedAt } from '@/lib/domain/accounting/posted-invoice-date'
 import { refuseUnreconciledDocument } from '@/lib/domain/accounting/document-tax-reconciliation'
 import { purchaseDocumentTaxTypeRefusal } from '@/lib/domain/accounting/purchase-document-tax-types'
-import { payloadHasCouponDiscountShape, couponShapeUpdateGuard } from '@/lib/domain/accounting/coupon-discount-shape'
+import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
+import type { CouponTotalsMismatchHook } from './invoices'
+import { payloadHasCouponDiscountShape, couponShapePostingRefusal, couponShapePostingCheck } from '@/lib/domain/accounting/coupon-discount-shape'
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
 import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import {
@@ -349,6 +351,17 @@ type ProcessResult = {
  * ALSO counted in `outboundHeld`, which the cron exit status subtracts from `failed`: a held write is not a fault of this run. Call it
  * beside every `result.failed++` whose cause is an error value.
  */
+/** After a coupon-discount-shaped document posted and Xero's returned total or VAT differed from the prediction: an ERROR on the order and an operator inbox row. Nothing is reversed. */
+function couponTotalsMismatchHook(orderId: string): CouponTotalsMismatchHook {
+  return async (detail) => {
+    await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'xero_coupon_shape_totals_mismatch', tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false }).catch(() => { /* the inbox row below is the durable record */ })
+    await recordRefusedAction(db, {
+      entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_COUPON_SHAPE', gate: 'XERO_RESPONSE_TOTALS_DIFFER',
+      permanence: 'PERMANENT', severity: 'HIGH', detail,
+    }).catch(() => { /* never fail a posted document */ })
+  }
+}
+
 export function noteHeldFailure(result: ProcessResult, error: unknown): void {
   const held = (isOutboundWriteHeldError(error) && error.nothingSent) || isOutboundWriteHeldText(error instanceof Error ? error.message : String(error))
   if (held) result.outboundHeld = (result.outboundHeld ?? 0) + 1
@@ -7661,7 +7674,7 @@ export async function processClaimedEntry(
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }
     }
 
@@ -7679,10 +7692,10 @@ export async function processClaimedEntry(
       if (!accountingInvoiceId) {
         return { success: false, error: 'Missing accountingInvoiceId for SALES_INVOICE_UPDATE' }
       }
-      // An invoice built with its coupon discount on the discount account is not rebuilt in the netted shape. The shape is read from the order's stamped SALES_INVOICE row (the update's own
-      // payload never carries the stamp, and the update row being processed is not a source of it).
+      // An invoice built with its coupon discount on the discount account keeps that shape through an edit: the update is built stamped (queueSalesInvoiceForOrder) and is checked here against the shape
+      // of the order's own invoice rows (the create, or a hold), never against the update row being processed. A mismatch, or an invoice shape that cannot be established, sends nothing.
       if (referenceType === 'SalesOrder') {
-        const shapeRefusal = await couponShapeUpdateGuard(db, referenceId, String(payload.invoiceNumber ?? '(no number)'))
+        const shapeRefusal = await couponShapePostingRefusal(db, { orderId: referenceId, payload, what: `The update of sales invoice ${String(payload.invoiceNumber ?? '(no number)')}` })
         if (shapeRefusal) return { success: false, error: shapeRefusal }
       }
       const salesDeleting = await pendingDocumentDeletionRefusal(accountingInvoiceId, 'update')
@@ -7719,7 +7732,7 @@ export async function processClaimedEntry(
         reference: payload.reference as string | undefined,
         ...(payloadHasCouponDiscountShape(payload) ? { couponDiscountToAccount: true } : {}),
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(null, payload as Record<string, unknown>, 'update'), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(null, payload as Record<string, unknown>, 'update'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }
     }
 
@@ -8181,13 +8194,40 @@ export async function processClaimedEntry(
       if (creditNoteSchemeRefusal) return { success: false, error: creditNoteSchemeRefusal }
       const storeCreditRefusal = await guardStoreCreditCreditNote(referenceType, referenceId)
       if (storeCreditRefusal) return storeCreditRefusal
-      const creditCustomerId = referenceType === 'SalesOrderRefund'
-        // soft-delete exception: credit-note builder read by id, kept for the credit-note void cascade of a deleted refund.
-        ? (await db.salesOrderRefund.findUnique({
+      // soft-delete exception: credit-note builder read by id, kept for the credit-note void cascade of a deleted refund.
+      // A read that FAILS is not a refund that is missing: the shape check cannot be skipped on it, so it fails closed and retryable (the row is left to retry, nothing is sent).
+      let creditRefund: { orderId: string; order: { customerId: string | null } } | null = null
+      if (referenceType === 'SalesOrderRefund') {
+        try {
+          creditRefund = await db.salesOrderRefund.findUnique({
             where: { id: referenceId },
-            select: { order: { select: { customerId: true } } },
-          }).catch(() => null))?.order.customerId ?? undefined
-        : undefined
+            select: { orderId: true, order: { select: { customerId: true } } },
+          })
+        } catch {
+          return { success: false, error: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')} was not sent: its refund could not be read to check the shape of the order's invoice. It will be retried.` }
+        }
+      }
+      const creditCustomerId = creditRefund?.order.customerId ?? undefined
+      // THE POSTER'S SHAPE CHECK: a credit note posts only in the shape of the order's invoice (stamped when the invoice carries its coupon discount on the discount account), whatever the refund
+      // knew when it was built (an invoice held or still queued then, a rebuild after). A mismatch, or a shape that cannot be established, sends nothing. A refund that does not exist passes as ever when
+      // the credit note carries no stamp (nothing is read for an order that never carried a stamped invoice).
+      const creditShapeStamped = payloadHasCouponDiscountShape(payload)
+      if (creditRefund) {
+        const creditShape = await couponShapePostingCheck(db, { orderId: creditRefund.orderId, payload, what: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')}` })
+        if (creditShape) {
+          // NOTHING IS RETIRED OR RE-ARMED AUTOMATICALLY: an earlier attempt of this row may have reached Xero (a lost response leaves no marker on a credit note), so the row stays FAILED and an operator
+          // decides, as for the other hand-post refusals. The inbox row names the remedy: check Xero, then hand-post or settle this entry.
+          const remedy = withLedgerCheck(`${creditShape.refusal} Check Xero for credit note ${String(payload.creditNoteNumber ?? '(no number)')}: if it is there, settle this entry as posted; if it is not, raise the credit note in Xero by hand in the invoice's shape and settle this entry.`)
+          await logActivity({ entityType: 'SALES_ORDER', entityId: creditRefund.orderId, action: 'refund_credit_note_shape_mismatch', tag: 'accounting', level: 'WARNING', description: remedy, metadata: { refundId: referenceId, syncLogId: entryId }, resolveUser: false }).catch(() => { /* the inbox row below is the durable record */ })
+          await recordRefusedAction(db, {
+            entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: creditRefund.orderId, action: 'XERO_COUPON_SHAPE', gate: 'CREDIT_NOTE_SHAPE_MISMATCH',
+            permanence: 'PERMANENT', severity: 'HIGH', detail: remedy,
+          }).catch(() => { /* the failed row still names the refusal */ })
+          return { success: false, error: remedy }
+        }
+      } else if (creditShapeStamped) {
+        return { success: false, error: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')} carries a coupon-discount shape but its order cannot be read, so nothing was sent.` }
+      }
       // o3d-pnc8p note 1 / o3d-0lpnb MED-3 (switch xero_credit_note_duplicate_check_enabled, default off): never create a second credit note for a refund Xero already
       // credits (162199 was duplicated on 2026-11-21 because the search was by order id alone). Read-only; unreadable is a refusal.
       const duplicateRefusal = await salesCreditNoteDuplicateRefusal(entryId, referenceType, referenceId, payload)
@@ -8205,11 +8245,12 @@ export async function processClaimedEntry(
         date: payload.date as string,
         currency: payload.currency as string,
         currencyRateToBase: payload.currencyRateToBase as number | undefined,
-        lines: payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind }>,
+        lines: payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind; couponDiscountShare?: number }>,
         reference: payload.reference as string | undefined,
         lineAmountsIncludeTax: payload.lineAmountsIncludeTax as boolean | undefined,
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: buildXeroIdempotencyKey(entryId, 'credit-note'), customerId: creditCustomerId, ...(creditNoteBeforePostHook ? { beforePost: creditNoteBeforePostHook } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) }).then(r => ({ success: r.success, externalId: r.creditNoteId, error: r.error }))
+        ...(creditShapeStamped ? { couponDiscountToAccount: true, discountAccountCode: typeof payload.discountAccountCode === 'string' ? payload.discountAccountCode : undefined } : {}),
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: buildXeroIdempotencyKey(entryId, 'credit-note'), customerId: creditCustomerId, ...(creditNoteBeforePostHook ? { beforePost: creditNoteBeforePostHook } : {}), ...(creditRefund ? { onCouponTotalsMismatch: couponTotalsMismatchHook(creditRefund.orderId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) }).then(r => ({ success: r.success, externalId: r.creditNoteId, error: r.error }))
     }
 
     case 'CREDIT_NOTE_VOID': {

@@ -2,13 +2,16 @@
  * Push credit notes to Xero.
  */
 
-import { withSalesInvoiceAuthorization, type BeforeRemoteWrite, type ContactGate } from './invoices'
+import { withSalesInvoiceAuthorization, type BeforeRemoteWrite, type ContactGate, type CouponTotalsMismatchHook } from './invoices'
+import { couponTotalsMismatch } from './coupon-totals-check'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createHash } from 'node:crypto'
 import { xeroGet, xeroPost, xeroPut, type RequiredXeroConnection, type XeroBoundedCall } from './api'
 import { assertXeroLineQuantitiesKept, planXeroRoundingLine, xeroUnitDpFields, type XeroTaxRateOf } from './write-path'
 import { resolveUnitDpRoundingAccount } from './unit-dp-rounding'
 import { findOrCreateContact } from './contacts'
+import { isXeroCouponDiscountShapeError, planCreditNoteCouponLines, type CreditNoteCouponSplit } from './coupon-discount-lines'
+import { loadStoredXeroRateOf } from './tax-rate-lookup'
 import { foreignCurrencyRateProblem, xeroCurrencyRateOrRefuse } from './fx'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { salesDocumentTaxTypeRefusal } from '@/lib/domain/accounting/sales-document-tax-types'
@@ -29,6 +32,8 @@ type XeroCreditNoteResponse = {
     CreditNoteID: string
     CreditNoteNumber: string
     Status: string
+    Total?: number
+    TotalTax?: number
   }>
 }
 
@@ -72,7 +77,7 @@ export const XERO_SALES_CREDIT_NOTE_TYPE = 'ACCRECCREDIT'
 export async function pushCreditNote(
   data: CreditNoteData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; contactGate?: ContactGate; beforePost?: BeforeRemoteWrite },
+  opts?: { idempotencyKey?: string; customerId?: string; contactGate?: ContactGate; beforePost?: BeforeRemoteWrite; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; creditNoteId?: string; error?: string }> {
   // Xero mandates a TaxType on every line, and there is NO default: a missing one is refused, an explicit NONE only
   // where the line names why it carries no tax (lib/domain/accounting/sales-document-tax-types.ts). BEFORE every round trip.
@@ -87,6 +92,23 @@ export async function pushCreditNote(
   if (rateProblem) return { success: false, error: rateProblem }
   const rounding = await resolveUnitDpRoundingAccount({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (!rounding.ok) return { success: false, error: rounding.error }
+
+  // THE COUPON DISCOUNT SHAPE (credit note recorded in it): a line that hands back a share of the coupon discount returns it on the discount account, the document's total and tax unchanged.
+  // Planned BEFORE the contact round trip, which creates something in Xero: a tax type whose rate is unknown, or a line that cannot be priced exactly, leaves no trace.
+  let couponSplits: CreditNoteCouponSplit[] = []
+  if (data.couponDiscountToAccount === true && data.lines.some((line) => (line.couponDiscountShare ?? 0) > 0)) {
+    if ((data.discountAccountCode ?? '').trim() === '') {
+      return { success: false, error: `Credit note ${data.creditNoteNumber ?? '(no number)'} was built to return its coupon discount to the discount account, but no discount account came with it. Nothing was sent.` }
+    }
+    const rates = await loadStoredXeroRateOf()
+    if (!rates.ok) return { success: false, error: `Credit note ${data.creditNoteNumber ?? '(no number)'} cannot be posted with its coupon discount on the discount account: ${rates.error} Nothing was sent.` }
+    try {
+      couponSplits = planCreditNoteCouponLines({ lines: data.lines, inclusive: Boolean(data.lineAmountsIncludeTax), discountAccountCode: (data.discountAccountCode as string).trim(), rateOf: rates.rateOf, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
+    } catch (error) {
+      if (isXeroCouponDiscountShapeError(error)) return { success: false, error: error.message }
+      throw error
+    }
+  }
 
   // Find or create the contact
   let contactName = data.contactName
@@ -114,16 +136,19 @@ export async function pushCreditNote(
   }
 
   // Build line items
-  const lineItems = data.lines.map((line: InvoiceLine) => {
+  const splitByIndex = new Map(couponSplits.map((split) => [split.lineIndex, split] as const))
+  const lineItems = data.lines.map((line: InvoiceLine, lineIndex: number) => {
     const xeroLine: Record<string, unknown> = {
       Description: line.description,
-        ...xeroUnitDpFields(line.quantity, line.unitAmount),
+        ...(splitByIndex.get(lineIndex)?.goods ?? xeroUnitDpFields(line.quantity, line.unitAmount)),
       AccountCode: line.accountCode,
       TaxType: line.taxType,
     }
     if (line.itemCode) xeroLine.ItemCode = line.itemCode
     return xeroLine
   })
+  // The coupon discount lines follow the goods lines (the first `data.lines.length` items stay the IMS lines, in order). The rounding plan below is of the NETTED lines: the pair's total is theirs.
+  for (const split of couponSplits) lineItems.push(split.discountLine)
   const roundingLine = planXeroRoundingLine({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, account: rounding.account, rateOf: rounding.rateOf, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (roundingLine) lineItems.push(roundingLine)
   assertXeroLineQuantitiesKept(data.lines, lineItems)
@@ -149,6 +174,14 @@ export async function pushCreditNote(
   const res = await withSalesInvoiceAuthorization(opts?.beforePost, () => xeroPost<XeroCreditNoteResponse>('CreditNotes', creditNote, opts))
   if (!res.ok || !res.data?.CreditNotes?.length) {
     return { success: false, error: res.error ?? 'Failed to create credit note' }
+  }
+
+  // A coupon-discount-shaped credit note: Xero's returned totals are compared with the model's prediction for what was sent; a difference is made visible, never reversed.
+  if (couponSplits.length > 0 && opts?.onCouponTotalsMismatch) {
+    try {
+      const detail = await couponTotalsMismatch(`Credit note ${data.creditNoteNumber ?? '(no number)'}`, creditNote, res.data.CreditNotes[0])
+      if (detail) await opts.onCouponTotalsMismatch(detail)
+    } catch { /* a visibility check must never fail a posted document */ }
   }
 
   return { success: true, creditNoteId: res.data.CreditNotes[0].CreditNoteID }

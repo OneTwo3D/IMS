@@ -312,6 +312,8 @@ type State = {
     // o3d-oyur: the per-account summary compaction keeps when it drops `payload`. OMITTED means NULL (a legacy compacted row has none).
     payloadAccountNets?: unknown
   }>
+  // HELD sales invoices (the importer parks the built invoice in shoppingSyncLog while WooCommerce has not numbered it); `stamped` is the coupon-discount shape stamp on the parked payload.
+  heldInvoices?: Array<{ entityId: string; stamped: boolean }>
   settings: Record<string, string>
   // `rate` and `usedFor` are how a tax code is PRICED (o3d-w00 Codex r4 #2). Optional only because the
   // many fixtures that never fence an identity never read them — the double below REFUSES to answer a
@@ -440,8 +442,11 @@ function createClient(state: State): RefundServiceClient {
     },
     shoppingSyncLog: {
       // o3d-ee9: the under-lock park queries in createSalesOrderRefund.
-      findFirst: async ({ where }: { where: { externalId?: string; entityId?: { not?: string }; status?: { in?: string[] } } }) => {
-        const notOrder = where.entityId?.not
+      // The coupon-discount shape reader's two HELD-invoice reads (a stamped hold parked for a missing invoice number): by recordKind, for one order.
+      findMany: async ({ where }: { where: { entityId?: string } }) => (state.heldInvoices ?? []).filter((hold) => hold.entityId === where.entityId).map((hold) => ({ id: 'hold', payload: { reason: 'missing_wc_invoice_number', accountingPayload: { lines: [], ...(hold.stamped ? { _couponDiscountToAccount: true } : {}), discountAccountCode: '220' } } })),
+      findFirst: async ({ where }: { where: { externalId?: string; entityId?: { not?: string } | string; status?: { in?: string[] }; payload?: { path?: string[] } } }) => {
+        if (where.payload?.path?.[0] === 'accountingPayload') return (state.heldInvoices ?? []).find((hold) => hold.entityId === where.entityId && hold.stamped) ? { id: 'hold' } : null
+        const notOrder = (where.entityId as { not?: string } | undefined)?.not
         const statuses = where.status?.in
         const match = (state.shoppingSyncLogs ?? []).find((log) =>
           log.connector === 'woocommerce' &&
@@ -777,13 +782,19 @@ function createClient(state: State): RefundServiceClient {
       findMany: async ({ where }: {
         where: {
           connector?: string
-          type?: { in?: string[] }
+          type?: string | { in?: string[] }
           status?: { in?: string[] }
+          referenceType?: string
+          referenceId?: string
           OR?: Array<{ referenceType: string; referenceId: string | { in?: string[] } }>
         }
       }) => (state.accountingSyncLogs ?? []).filter((log) => {
         if (where.connector != null && log.connector !== where.connector) return false
-        if (where.type?.in != null && !where.type.in.includes(log.type)) return false
+        // The coupon-discount shape reader asks for one order's SALES_INVOICE creates by plain fields.
+        if (typeof where.type === 'string' && log.type !== where.type) return false
+        if (where.referenceType != null && log.referenceType !== where.referenceType) return false
+        if (where.referenceId != null && log.referenceId !== where.referenceId) return false
+        if (typeof where.type === 'object' && where.type?.in != null && !where.type.in.includes(log.type)) return false
         if (where.status?.in != null && !where.status.in.includes(log.status)) return false
         if (where.OR == null) return true
         return where.OR.some((clause) => {
@@ -2279,10 +2290,7 @@ test('an ITEMISED SALE refund whose credit note would restate VAT is refused (o3
   assert.equal(state.refundLines.length, 0)
 })
 
-test('COUPON DISCOUNT SHAPE: a refund of an order whose stamped invoice row exists is refused and parked, even when no posted record can be read (fails closed); an order without one proceeds past the guard', async () => {
-  const stamped = fallsBackToOrderDefaultState(0)
-  // Not yet posted and no accountingInvoiceId: the posted record reads as null, the stamped create row still decides.
-  stamped.accountingSyncLogs = [{ id: 'inv-row', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', status: 'PENDING', payload: { lines: [], _couponDiscountToAccount: true } }]
+test('COUPON DISCOUNT SHAPE: a refund of an order whose invoice is in the new shape (queued, posted or HELD) is raised, not refused; only an order whose invoice rows disagree is refused and parked', async () => {
   const input = {
     orderId: 'order-1',
     lines: [{ ...ITEMISED_SALE_REFUND, chargedTaxForeign: 0 }],
@@ -2292,14 +2300,30 @@ test('COUPON DISCOUNT SHAPE: a refund of an order whose stamped invoice row exis
     activeAccountingConnector: 'xero' as const,
     creditNotePostingEnabled: true,
   }
-  const refused = await createSalesOrderRefund(createClient(stamped), input)
+  const stampedRow = { id: 'inv-row', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', status: 'PENDING', payload: { lines: [], _couponDiscountToAccount: true, discountAccountCode: '220' } }
+  // Not yet posted and no accountingInvoiceId: the stamped create row decides, and the refund PROCEEDS (it takes the new shape at hand-off).
+  const queued = fallsBackToOrderDefaultState(0)
+  queued.accountingSyncLogs = [stampedRow]
+  const proceeds = await createSalesOrderRefund(createClient(queued), input)
+  assert.doesNotMatch(proceeds.success === false ? proceeds.error : '', /coupon discount|not raised/)
+  // A HELD invoice (shoppingSyncLog, no accounting row yet) is the same: the refund is raised and takes the shape the hold will post with.
+  const held = fallsBackToOrderDefaultState(0)
+  held.heldInvoices = [{ entityId: 'order-1', stamped: true }]
+  const heldResult = await createSalesOrderRefund(createClient(held), { ...input, externalRefundId: 8813 })
+  assert.doesNotMatch(heldResult.success === false ? heldResult.error : '', /coupon discount|not raised/)
+  // A stamped invoice beside an UNSTAMPED one that also stands: nothing says which shape the refund takes. Refused, parked, nothing created.
+  const disagree = fallsBackToOrderDefaultState(0)
+  disagree.accountingSyncLogs = [stampedRow, { id: 'plain', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'order-1', status: 'PENDING', payload: { lines: [] } }]
+  const refused = await createSalesOrderRefund(createClient(disagree), { ...input, externalRefundId: 8814 })
   assert.equal(refused.success, false)
   assert.equal(refused.success === false && refused.quarantine, true)
-  assert.match(refused.success === false ? refused.error : '', /Credit notes for coupon-discount invoices are not supported yet/)
-  assert.equal(stamped.refunds.length, 0, 'nothing was created')
+  assert.match(refused.success === false ? refused.error : '', /The refund was not raised: .*Settle the one that did not post/)
+  assert.match(refused.success === false ? refused.error : '', /do NOT issue another storefront refund/)
+  assert.equal(disagree.refunds.length, 0, 'nothing was created')
+  // No stamp anywhere: the netted order proceeds exactly as before.
   const netted = fallsBackToOrderDefaultState(0)
   const passed = await createSalesOrderRefund(createClient(netted), { ...input, externalRefundId: 8812 })
-  assert.doesNotMatch(passed.success === false ? passed.error : '', /coupon-discount invoices/)
+  assert.doesNotMatch(passed.success === false ? passed.error : '', /coupon discount|not raised/)
 })
 
 test('a line whose OWN rate is 20% that the source states 0 VAT on is refused naming the missing stated VAT, not a tax-code mapping', async () => {

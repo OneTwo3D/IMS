@@ -7,15 +7,17 @@
  * not change (lib/connectors/xero/coupon-discount-lines.ts).
  *
  * THE SHAPE IS RECORDED PER INVOICE. The importer stamps `_couponDiscountToAccount: true` on the invoice payload it builds, and that stamp (not the switch as it stands later)
- * decides how the connector posts it, how a held invoice is released, and whether a refund or credit note may be raised against it (PR 2 teaches refunds the new shape; until then
- * they REFUSE). An invoice built before the switch has no stamp and keeps its posted (netted) shape for life, so a credit note against it is unchanged.
+ * decides how the connector posts it, how a held invoice is released, and whether a refund or credit note may be raised against it (refunds, credit notes, chargebacks and invoice updates all take the shape of the invoice they act on, see below). An invoice built before the switch has no stamp and keeps its posted (netted) shape for life, so a credit note against it is unchanged.
  *
  * SCOPE (owner decisions): coupons only (a manual or CSV line discount is never reclassified: only the storefront importer stamps the payload); the existing
  * `xero_discount_account` setting is reused; a line discounted to nothing (a free warranty replacement or giveaway) is not a discount and stays netted; an order using one of
  * EXCLUDED_COUPON_CODES, store credit or a coupon of unknown type stays wholly on the old shape; an order with no coupon behind its line reductions (a hand-edited price) too.
  */
 
-import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
+import type { db } from '@/lib/db'
+import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
+import { heldSalesInvoiceQueueWhere } from '@/lib/connectors/woocommerce/sync/held-sales-invoice'
+import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 export const COUPON_DISCOUNT_SWITCH_KEY = 'xero_coupon_discount_account_enabled'
 /** Stamped with the ISO instant when the switch is turned ON (system-switches `stampOnKey`): the effective date. An invoice is built in the new shape only at or after it. */
@@ -26,6 +28,14 @@ export const COUPON_DISCOUNT_ENABLED_AT_KEY = 'xero_coupon_discount_account_enab
  * (system-switches `requires`), so the new shape cannot double-count discounts the journals also move.
  */
 export const COUPON_RECLASS_JOURNALS_POSTED_KEY = 'xero_coupon_reclass_journals_posted'
+/**
+ * THE SECOND REFUSAL HOOK: the operator's attestation that the Xero DEMO-ORGANISATION CHECKS were run and passed, so the new shape is proven before it touches the live ledger. Turning the
+ * switch ON is refused while this is not `true` (system-switches `requires`), and it cannot be withdrawn while the switch is on. It attests that, on the demo organisation: (1) Xero honours
+ * an explicit TaxAmount on a sales-invoice line AND on a credit-note line, on one VAT-inclusive and one VAT-exclusive document, and the returned Total and TotalTax equal the netted
+ * document's (a partial and a full refund of a new-shape invoice included); (2) a foreign-currency invoice and credit note at 20% keep the base-currency VAT per tax type and the 200/220
+ * split to the penny (or the shape has been limited to base-currency documents); (3) the Discounts Given account in `xero_discount_account` is the intended one (220).
+ */
+export const COUPON_DEMO_CHECKS_PASSED_KEY = 'xero_coupon_demo_checks_passed'
 /** The payload key that records the shape of an invoice. */
 export const COUPON_DISCOUNT_PAYLOAD_KEY = '_couponDiscountToAccount'
 
@@ -85,42 +95,174 @@ export function couponLineTakesDiscountShape(line: { quantity: number; unitAmoun
   return gross.sub(discount).gt(0)
 }
 
-type StampedRowReader = {
-  accountingSyncLog: { findFirst(args: { where: Record<string, unknown>; select: { id: true } }): Promise<{ id: string } | null> }
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// THE SHAPE OF AN ORDER'S INVOICE, AS IT STANDS (refunds, credit notes, chargebacks and updates all act on it).
+//
+// Read from the order's own SALES_INVOICE create rows and from its HELD invoice (a hold lives in shoppingSyncLog, not accountingSyncLog, until it is released), never from the switch as it
+// stands later and never from "the current posted record" (which reads as null while an update is in flight or when nothing has posted yet).
+//
+// WHICH ROWS COUNT (the resolution of a cancelled, superseded or never-posted stamped create): a create row that PROVABLY never reached the ledger, a shadow IMS did not send, a row an
+// operator settled as NOT posted, and a CANCELLED row that names no ledger document are all abandoned work and are IGNORED; everything else (posted, in flight, failed-but-possibly-sent,
+// or a document an operator asserted) is the invoice, or will be. So a stamped create that was refused or cancelled and then rebuilt netted does not block the order for ever, and an
+// operator can always clear a stuck one by settling its row as not posted in the sync inbox. Rows that remain and DISAGREE (a stamped and an unstamped invoice may both stand) are NOT
+// guessed at: the order is `unresolved`, the refund, credit note or update is refused and parked, and the message names the rows.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+type ShapeRowReader = Pick<typeof db, 'accountingSyncLog' | 'shoppingSyncLog'>
+
+export type OrderCouponShape =
+  /** The order's invoice (posted, queued or held) is in the new shape; `discountAccountCode` is the account it posts its coupon discount on. */
+  | { shape: 'new'; discountAccountCode: string }
+  /** No stamped invoice stands: the order keeps the netted shape (a pre-switch invoice, or no invoice yet). */
+  | { shape: 'netted' }
+  /** The order's invoice rows disagree or cannot be read: nothing may be raised against it until a person settles the rows named in `reason`. */
+  | { shape: 'unresolved'; reason: string }
+
+const STAMPED_CREATE_WHERE = (orderId: string) => ({
+  connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: orderId,
+} as const)
+/** The order's HELD sales invoice(s): the family's own predicate (lib/connectors/woocommerce/sync/held-sales-invoice.ts), narrowed to the order. */
+const heldWhere = (orderId: string) => heldSalesInvoiceQueueWhere({ salesOrderId: orderId })
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
- * Does ANY invoice document of this order carry the new shape? Read from the order's own stamped SALES_INVOICE rows (queued, in flight or posted; never the row being processed
- * for an update, which is unstamped), not from "the current posted record", so an unreadable or in-flight record cannot make a new-shape order look netted. Fails closed: ANY stamped row counts, whatever its status
- * (the ledger standing of a row is not asked here; a refused or cancelled create that was never rebuilt unstamped keeps the order refused).
+ * The shape of an order's invoice. Two cheap reads decide an order that has never carried a stamp (the whole of today's traffic, and everything while the switch is off); only an order with a
+ * stamped invoice row or a stamped hold is walked.
  */
-export async function orderHasCouponDiscountShapeInvoice(client: StampedRowReader, orderId: string): Promise<boolean> {
-  const row = await client.accountingSyncLog.findFirst({
-    where: {
-      connector: 'xero',
-      type: 'SALES_INVOICE',
-      referenceType: 'SalesOrder',
-      referenceId: orderId,
-      payload: { path: [COUPON_DISCOUNT_PAYLOAD_KEY], equals: true },
-    },
+export async function resolveOrderCouponShape(client: ShapeRowReader, orderId: string): Promise<OrderCouponShape> {
+  const stampedRow = await client.accountingSyncLog.findFirst({
+    where: { ...STAMPED_CREATE_WHERE(orderId), payload: { path: [COUPON_DISCOUNT_PAYLOAD_KEY], equals: true } },
     select: { id: true },
   })
-  return row !== null
+  const stampedHold = await client.shoppingSyncLog.findFirst({
+    where: { ...heldWhere(orderId), payload: { path: ['accountingPayload', COUPON_DISCOUNT_PAYLOAD_KEY], equals: true } },
+    select: { id: true },
+  })
+  if (stampedRow === null && stampedHold === null) return { shape: 'netted' }
+
+  const rows = await client.accountingSyncLog.findMany({
+    where: STAMPED_CREATE_WHERE(orderId),
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, ...LEDGER_STANDING_SELECT, payload: true },
+    take: 50,
+  })
+  const holds = await client.shoppingSyncLog.findMany({ where: heldWhere(orderId), select: { id: true, payload: true }, take: 10 })
+
+  const standing: Array<{ id: string; stamped: boolean; account: string | null; where: string }> = []
+  for (const row of rows) {
+    const asLedger = { status: row.status, externalTransactionId: row.externalTransactionId, abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall, settlementBasis: row.settlementBasis }
+    const state = ledgerStanding(asLedger)
+    // Abandoned work: never stood in the ledger, or an operator settled it as not posted.
+    if (state === 'PROVEN_NOT_POSTED' || state === 'SHADOW_NOT_SENT_BY_IMS' || state === 'ASSERTED_NOT_POSTED') continue
+    // Cancelled, and it names no document: superseded or abandoned.
+    if (asLedger.status === 'CANCELLED' && (asLedger.externalTransactionId ?? '').trim() === '') continue
+    const payload = isRecord(row.payload) ? row.payload : {}
+    const account = typeof payload.discountAccountCode === 'string' && payload.discountAccountCode.trim() !== '' ? payload.discountAccountCode.trim() : null
+    standing.push({ id: row.id, stamped: payloadHasCouponDiscountShape(payload), account, where: `sync row ${row.id} (${asLedger.status})` })
+  }
+  for (const hold of holds) {
+    const payload = isRecord(hold.payload) && isRecord(hold.payload.accountingPayload) ? hold.payload.accountingPayload : {}
+    const account = typeof payload.discountAccountCode === 'string' && payload.discountAccountCode.trim() !== '' ? payload.discountAccountCode.trim() : null
+    standing.push({ id: hold.id, stamped: payloadHasCouponDiscountShape(payload), account, where: `held invoice ${hold.id}` })
+  }
+  const stamped = standing.filter((e) => e.stamped)
+  const unstamped = standing.filter((e) => !e.stamped)
+  if (stamped.length === 0) return { shape: 'netted' }
+  if (unstamped.length > 0) {
+    return {
+      shape: 'unresolved',
+      reason: `the order has an invoice built with its coupon discount on the discount account (${stamped.map((e) => e.where).join(', ')}) and another built with it netted (${unstamped.map((e) => e.where).join(', ')}), and IMS cannot tell which stands in the ledger. `
+        + 'Settle the one that did not post as not posted in the sync inbox (or cancel it), then retry.',
+    }
+  }
+  const accounts = new Set(stamped.map((e) => e.account))
+  const account = [...accounts][0]
+  if (accounts.size !== 1 || !account) {
+    return { shape: 'unresolved', reason: 'the order’s coupon-discount invoice does not state (one) discount account, so the account its discount returns to cannot be established.' }
+  }
+  return { shape: 'new', discountAccountCode: account }
 }
 
-/** The update guard: null to proceed, else the refusal. An update payload never carries the stamp, so the shape comes from the order's stamped create row. */
-export async function couponShapeUpdateGuard(client: StampedRowReader, orderId: string, invoiceNumber: string): Promise<string | null> {
-  return (await orderHasCouponDiscountShapeInvoice(client, orderId)) ? couponShapeUpdateRefusal(invoiceNumber) : null
+/** The sentence a refund, credit note or update is refused with while the order's invoice shape is unresolved. */
+export function couponShapeUnresolvedRefusal(what: string, reason: string): string {
+  return `${what} was not raised: ${reason} Nothing was posted.`
 }
 
-/** The refusal a refund or credit note raises against an invoice posted in the new shape, until PR 2 returns the discount on the discount account. Nothing is posted. */
-export function couponShapeCreditNoteRefusal(): string {
-  return 'This order\'s invoice was posted with its coupon discount on the discount account. IMS cannot yet raise a credit note against such an invoice (the refunded items\' discount would be returned '
-    + 'to the sales account instead), so nothing was posted. Credit notes for coupon-discount invoices are not supported yet.'
+/**
+ * THE POSTER'S CHECK (credit notes and invoice updates): the document in hand must be of the shape the order's invoice has, or it is refused and nothing is sent. A credit note or update built
+ * before the shape was known (an invoice held, or still queued when it was built) and one built unstamped against a stamped invoice both end here, so a mismatched document can never post.
+ * `payload` is the document's own payload: it carries the stamp when it was built in the new shape, and the discount account it returns the discount to.
+ */
+export async function couponShapePostingRefusal(
+  client: ShapeRowReader,
+  input: { orderId: string; payload: unknown; what: string },
+): Promise<string | null> {
+  return (await couponShapePostingCheck(client, input))?.refusal ?? null
 }
 
-/** The refusal for an update to an invoice posted in the new shape (the rebuilt document would change its shape in the ledger). Nothing is sent. */
-export function couponShapeUpdateRefusal(invoiceNumber: string): string {
-  return `Sales invoice ${invoiceNumber} was posted with its coupon discount on the discount account, and an update would rebuild it with the discount netted into sales. `
-    + 'Nothing was sent. Updates to coupon-discount invoices are not supported yet.'
+/** As `couponShapePostingRefusal`, with whether the refusal is a MISMATCH of shape or account (`rebuildable`: true) rather than an order whose invoice rows disagree. Nothing is rebuilt or retired automatically either way. */
+export async function couponShapePostingCheck(
+  client: ShapeRowReader,
+  input: { orderId: string; payload: unknown; what: string },
+): Promise<{ refusal: string; rebuildable: boolean } | null> {
+  const stampedPayload = payloadHasCouponDiscountShape(input.payload)
+  const resolved = await resolveOrderCouponShape(client, input.orderId)
+  if (resolved.shape === 'unresolved') return { refusal: couponShapeUnresolvedRefusal(input.what, resolved.reason), rebuildable: false }
+  if (resolved.shape === 'new' && !stampedPayload) {
+    return { refusal: `${input.what} was built with the coupon discount netted into sales, but the order\u2019s invoice carries it on the discount account (${resolved.discountAccountCode}). Nothing was sent.`, rebuildable: true }
+  }
+  if (resolved.shape === 'netted' && stampedPayload) {
+    return { refusal: `${input.what} was built for an invoice with its coupon discount on the discount account, but the order\u2019s invoice does not carry it. Nothing was sent.`, rebuildable: true }
+  }
+  if (resolved.shape === 'new' && stampedPayload) {
+    const account = isRecord(input.payload) && typeof input.payload.discountAccountCode === 'string' ? input.payload.discountAccountCode.trim() : ''
+    if (account !== resolved.discountAccountCode) {
+      return { refusal: `${input.what} would return the coupon discount to account ${account || '(none)'}, but the order\u2019s invoice posted it to ${resolved.discountAccountCode}. Nothing was sent.`, rebuildable: true }
+    }
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// THE REFUNDED ITEMS' SHARE OF THE COUPON DISCOUNT (owner decision: proportional, on the discount account, at the line's own tax type).
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+const money = (value: Decimal): Decimal => roundQuantity(value, 2)
+
+/** The net a credit-note line is posted at: quantity (1 for an amount-only line) x the unit price Xero keeps (4dp), to the penny. The one definition the share and the credit note's own lines both use. */
+export function postedCreditNoteLineNet(line: { quantity: number; unitAmount: number }): Decimal {
+  return money(toDecimal(line.quantity).mul(roundQuantity(toDecimal(line.unitAmount), 4)))
+}
+
+/**
+ * The coupon discount a refund of `refunding` (the net the credit note line posts, after the discount) hands back for one order line, given the net already refunded for the line before it.
+ *
+ * Proportional to the line's net: the share of the cumulative refunded net, taken as a running total rounded to the penny, so refunds that sum to the whole line hand back EXACTLY the line's
+ * discount (no penny is lost or invented) and the order of the refunds never matters to the total. A refund that brings the line to within a penny of fully refunded takes the rest of the
+ * discount (a base/foreign conversion can leave a line a penny short of its stored net). Zero for a line that took no discount shape on the invoice (a free item, no discount). Pure.
+ */
+export function couponRefundShare(input: {
+  quantity: number
+  unitAmount: number
+  discountAmount: number
+  /** The net of this order line already refunded by earlier credit notes (and earlier lines of this refund). */
+  refundedBefore: DecimalInput
+  /** The net this credit note line posts. */
+  refunding: DecimalInput
+}): Decimal {
+  if (!couponLineTakesDiscountShape({ quantity: input.quantity, unitAmount: input.unitAmount, discountAmount: input.discountAmount })) return toDecimal(0)
+  const discount = toDecimal(Math.round(input.discountAmount * 100) / 100)
+  const gross = postedCreditNoteLineNet({ quantity: input.quantity, unitAmount: input.unitAmount })
+  const lineNet = gross.sub(discount)
+  const cumulative = (refunded: Decimal): Decimal => {
+    if (refunded.lte(0)) return toDecimal(0)
+    if (refunded.gte(lineNet.sub('0.01'))) return discount
+    return money(discount.mul(refunded).div(lineNet))
+  }
+  const before = toDecimal(input.refundedBefore)
+  const share = cumulative(before.add(toDecimal(input.refunding))).sub(cumulative(before))
+  return share.lt(0) ? toDecimal(0) : share
 }
