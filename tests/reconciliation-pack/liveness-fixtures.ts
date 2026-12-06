@@ -20,7 +20,7 @@ export function cleanScheduler(): ReadSyncReport['scheduler'] {
 
 /** The counts are always the tally of the entries, as the status report computes them. */
 export function recount(report: ReadSyncReport): ReadSyncReport {
-  const counts = { fresh: 0, stale: 0, never: 0, off: 0 }
+  const counts: ReadSyncReport['counts'] = { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }
   for (const entry of report.entries) counts[entry.state] += 1
   return { ...report, counts }
 }
@@ -37,7 +37,7 @@ export function goodReport(overrides: { entries?: ReadSyncEntry[]; scheduler?: P
     freshEntry('xero-tax-rates'),
     freshEntry('xero-chart-of-accounts'),
   ]
-  return recount({ schemaVersion: 1, generatedAt: GENERATED_AT, entries, counts: { fresh: 0, stale: 0, never: 0, off: 0 }, scheduler: { ...cleanScheduler(), ...overrides.scheduler } })
+  return recount({ schemaVersion: 1, generatedAt: GENERATED_AT, entries, counts: { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }, scheduler: { ...cleanScheduler(), ...overrides.scheduler } })
 }
 
 function mapEntries(report: ReadSyncReport, stream: ReadSyncStreamId, instance: string | null | undefined, change: (entry: ReadSyncEntry) => ReadSyncEntry): ReadSyncReport {

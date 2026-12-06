@@ -1925,19 +1925,9 @@ export async function runMintsoftProductVerify(triggeredBy: string): Promise<Min
   const totalCandidates = await db.product.count({
     where: ELIGIBLE_PRODUCT_WHERE,
   })
-  if (totalCandidates === 0) {
-    return {
-      jobId: null,
-      status: 'SKIPPED',
-      totalChecked: 0,
-      matched: 0,
-      mismatched: 0,
-      corrected: 0,
-      skipped: 0,
-      errors: 0,
-      skippedReason: 'No eligible IMS products found for Mintsoft verify',
-    }
-  }
+  // No eligible product is NOT a skipped run: the verification ran and had nothing to check, so it records a SUCCEEDED job
+  // with zero items (which is what the read-sync liveness watch reads). With no active warehouse binding it still returns
+  // SKIPPED without a job, from runMintsoftProductSyncJob.
 
   const result = await runMintsoftProductSyncJob((async function* () {
     let cursorId: string | undefined
@@ -1960,7 +1950,7 @@ export async function runMintsoftProductVerify(triggeredBy: string): Promise<Min
   // PARENT SKU DELETION (o3d-zvec.20): behind its own setting (default off; the pass returns at once without reading anything else
   // when it is off). Only after a run that completed with no error, so it never acts on a partly-refreshed catalogue; the pass
   // itself still proves every variation from the stored links and refuses on any doubt.
-  if (result.status === 'SUCCEEDED' && result.jobId) {
+  if (result.status === 'SUCCEEDED' && result.jobId && totalCandidates > 0) {
     try {
       const deletion = await runMintsoftParentSkuDeletionPass({ runId: result.jobId, triggeredBy })
       if (deletion) {

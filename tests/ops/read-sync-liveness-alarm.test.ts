@@ -382,3 +382,19 @@ test('[bounded reads] the alarm reads its inputs and breach stamps inside a boun
   await healed.run()
   assert.equal(healed.unboundedReads, 0)
 })
+
+test('[optional grace] a feed switched back on after months is not alarmed until one limit after the switch-on, then alarmed once', async () => {
+  const switchedOn = new Date(NOW.getTime() - HOUR)
+  const harness = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': ago(90 * 24 * HOUR) }, at))
+  assert.deepEqual((await harness.run()).alerted, [], 'stale only because it was off: inside the grace')
+  const limit = 36 * HOUR
+  assert.deepEqual((await harness.run(new Date(switchedOn.getTime() + limit - 1))).alerted, [])
+  assert.equal(harness.delivered.length, 0)
+  assert.deepEqual((await harness.run(new Date(switchedOn.getTime() + limit))).alerted, ['mintsoft-product-verify'])
+  assert.equal(harness.delivered.length, 1)
+})
+
+test('[optional grace] a REQUIRED feed that is stale is alarmed at once even when enabledSince says it was just switched on', async () => {
+  const harness = new Harness(inputs({ enabledSince: { 'xero-tax-rate-drift': new Date(NOW.getTime() - HOUR) } }, { 'xero-tax-rates': ago(100 * HOUR) }))
+  assert.deepEqual((await harness.run()).alerted, ['xero-tax-rates'])
+})

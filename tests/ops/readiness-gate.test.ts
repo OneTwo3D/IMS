@@ -559,3 +559,23 @@ test('read-sync status: optional streams (returns sync, product verify) may be o
   assert.equal(run([...rsAll(), rsEntry('mintsoft-returns-sync', { state: 'stale' })]), 'fail', 'switched on and stale is not')
   assert.equal(run([...rsAll(), rsEntry('mintsoft-product-verify', { state: 'never', lastSuccessAt: null, ageMs: null })]), 'fail', 'switched on and never succeeded is not')
 })
+
+test('read-sync status: an optional feed awaiting its first run is not fresh but not failing; a required stream in that state fails', () => {
+  const pendingEntry = (stream: string) => rsEntry(stream, { state: 'pending-first-run', lastSuccessAt: null, ageMs: null, maxAgeMs: 6 * 3600_000 })
+  const out = (entries: unknown[], counts: Record<string, number>) => rsOut({ entries, counts })
+  const optionalPending = [...rsAll(), pendingEntry('mintsoft-returns-sync')]
+  const countsFor = (entries: Array<{ state: string }>) => {
+    const counts: Record<string, number> = { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }
+    for (const entry of entries) counts[entry.state] = (counts[entry.state] ?? 0) + 1
+    return counts
+  }
+  const result = assessReadSyncStatus({ exitCode: 0, stdout: out(optionalPending, countsFor(optionalPending)) }, RS_NOW)
+  assert.equal(result.kind, 'pass')
+  assert.match(JSON.stringify(result), /awaiting a first scheduled run/)
+  // A required stream reporting it is NOT accepted.
+  const requiredPending = [...rsAll().slice(1), pendingEntry(rsAll()[0]!.stream)]
+  assert.equal(assessReadSyncStatus({ exitCode: 0, stdout: out(requiredPending, countsFor(requiredPending)) }, RS_NOW).kind, 'fail')
+  // A report from a producer without the count key still reads (backwards compatible).
+  const old = out(rsAll(), { fresh: rsAll().length, stale: 0, never: 0, off: 0 })
+  assert.equal(assessReadSyncStatus({ exitCode: 0, stdout: old }, RS_NOW).kind, 'pass')
+})
