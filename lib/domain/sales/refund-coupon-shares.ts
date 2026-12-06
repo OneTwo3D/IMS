@@ -109,3 +109,31 @@ export async function planRefundCouponShares(client: ShareReader, input: {
   }
   return { shares, toStore }
 }
+
+type ShareStore = {
+  salesOrderRefundLine: {
+    updateMany(args: { where: { id: string; couponDiscountShare: null }; data: { couponDiscountShare: string } }): Promise<{ count: number }>
+    findMany(args: { where: { id: { in: string[] } }; select: { id: true; couponDiscountShare: true } }): Promise<Array<{ id: string; couponDiscountShare: Num | null }>>
+  }
+}
+
+/**
+ * Fixes the shares a plan worked out (written only where the line has none yet) and returns the shares the credit note must carry, READ BACK from what is stored. When the conditional write loses (a
+ * concurrent attempt for the same refund stored a different amount first), the stored amount wins: the credit note is built from it, never from this attempt's in-memory share, so what is posted is what later refunds
+ * take as returned. Lines of the plan that were already stored are re-read too. Only lines that hand back something are in the result.
+ */
+export async function storeAndReadRefundCouponShares(client: ShareStore, plan: RefundCouponSharePlan): Promise<Map<string, Decimal>> {
+  const shares = new Map(plan.shares)
+  if (plan.toStore.size === 0) return shares
+  for (const [refundLineId, share] of plan.toStore) {
+    await client.salesOrderRefundLine.updateMany({ where: { id: refundLineId, couponDiscountShare: null }, data: { couponDiscountShare: share.toFixed(4) } })
+  }
+  const stored = await client.salesOrderRefundLine.findMany({ where: { id: { in: [...plan.toStore.keys()] } }, select: { id: true, couponDiscountShare: true } })
+  for (const row of stored) {
+    if (row.couponDiscountShare === null || row.couponDiscountShare === undefined) continue
+    const value = toDecimal(row.couponDiscountShare.toString())
+    if (value.gt(0)) shares.set(row.id, value)
+    else shares.delete(row.id)
+  }
+  return shares
+}

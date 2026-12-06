@@ -1,0 +1,3 @@
+Coupon discount shape, hardening before the switch is turned on: lines written outside the storefront import and the unpaid rewrite (manual, CSV and cloned orders, lines an operator adds to an order, exchange replacement lines) now record a coupon part of 0 instead of NULL, so a hand discount stays netted into sales; an order edit clamps a line's recorded coupon part to its current discount; and a credit note takes each line's coupon share from the stored value after the conditional write, not from the in-memory one. Postings with the switch off are unchanged.
+
+Docs: help-docs/xero-sync.md (coupon discount section).

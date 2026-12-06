@@ -110,6 +110,17 @@ export function couponSplitAmount(line: { quantity: number; unitAmount: number; 
   return coupon.lt(discount) ? coupon : discount
 }
 
+/**
+ * The coupon part to store on a line whose discount an edit just set: it can only shrink with the discount, never outgrow it (a coupon that is gone leaves 0, so a later hand discount is not taken for it).
+ * Returns `undefined` for "leave the column as it is": a row written before the column existed (NULL, "all of it is the coupon's") whose discount is still there, or a coupon already within the discount.
+ */
+export function clampCouponDiscountAmount(stored: { toString(): string } | number | string | null | undefined, newDiscount: number | null | undefined): number | undefined {
+  const discount = Math.max(0, Number(newDiscount ?? 0))
+  if (stored === null || stored === undefined) return discount > 0 ? undefined : 0
+  const coupon = Number(stored)
+  return coupon > discount ? discount : undefined
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 // THE SHAPE OF AN ORDER'S INVOICE, AS IT STANDS (refunds, credit notes, chargebacks and updates all act on it).
 //
