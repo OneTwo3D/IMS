@@ -98,7 +98,6 @@ import { refuseUnreconciledDocument } from '@/lib/domain/accounting/document-tax
 import { purchaseDocumentTaxTypeRefusal } from '@/lib/domain/accounting/purchase-document-tax-types'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
 import type { CouponTotalsMismatchHook } from './invoices'
-import { retireShapeMismatchedCreditNote } from '@/lib/domain/accounting/credit-note-shape-retire'
 import { payloadHasCouponDiscountShape, couponShapePostingRefusal, couponShapePostingCheck } from '@/lib/domain/accounting/coupon-discount-shape'
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
 import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
@@ -8210,21 +8209,21 @@ export async function processClaimedEntry(
       }
       const creditCustomerId = creditRefund?.order.customerId ?? undefined
       // THE POSTER'S SHAPE CHECK: a credit note posts only in the shape of the order's invoice (stamped when the invoice carries its coupon discount on the discount account), whatever the refund
-      // knew when it was built (an invoice held or still queued then, a rebuild after). A mismatch, or a shape that cannot be established, sends nothing. A mismatch that a rebuild resolves RETIRES this row
-      // as never sent and marks the refund's accounting retry-required (retireShapeMismatchedCreditNote), so the ordinary retry rebuilds it in the invoice's shape. A refund that does not exist passes as ever when
+      // knew when it was built (an invoice held or still queued then, a rebuild after). A mismatch, or a shape that cannot be established, sends nothing. A refund that does not exist passes as ever when
       // the credit note carries no stamp (nothing is read for an order that never carried a stamped invoice).
       const creditShapeStamped = payloadHasCouponDiscountShape(payload)
       if (creditRefund) {
         const creditShape = await couponShapePostingCheck(db, { orderId: creditRefund.orderId, payload, what: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')}` })
         if (creditShape) {
-          if (creditShape.rebuildable) {
-            const retired = await retireShapeMismatchedCreditNote(db, { entryId, claim: lease, attemptRevision: attempt.attemptRevision, refundId: referenceId, reason: creditShape.refusal })
-            if (retired) {
-              await logActivity({ entityType: 'SALES_ORDER', entityId: creditRefund.orderId, action: 'refund_credit_note_shape_mismatch_retired', tag: 'accounting', level: 'WARNING', description: `${creditShape.refusal} The credit note row was retired as never sent and the refund's accounting is marked for retry, which rebuilds it.`, metadata: { refundId: referenceId, syncLogId: entryId }, resolveUser: false }).catch(() => { /* the retry flag is the durable record */ })
-              return { success: true, skipped: true }
-            }
-          }
-          return { success: false, error: creditShape.refusal }
+          // NOTHING IS RETIRED OR RE-ARMED AUTOMATICALLY: an earlier attempt of this row may have reached Xero (a lost response leaves no marker on a credit note), so the row stays FAILED and an operator
+          // decides, as for the other hand-post refusals. The inbox row names the remedy: check Xero, then hand-post or settle this entry.
+          const remedy = withLedgerCheck(`${creditShape.refusal} Check Xero for credit note ${String(payload.creditNoteNumber ?? '(no number)')}: if it is there, settle this entry as posted; if it is not, raise the credit note in Xero by hand in the invoice's shape and settle this entry.`)
+          await logActivity({ entityType: 'SALES_ORDER', entityId: creditRefund.orderId, action: 'refund_credit_note_shape_mismatch', tag: 'accounting', level: 'WARNING', description: remedy, metadata: { refundId: referenceId, syncLogId: entryId }, resolveUser: false }).catch(() => { /* the inbox row below is the durable record */ })
+          await recordRefusedAction(db, {
+            entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: creditRefund.orderId, action: 'XERO_COUPON_SHAPE', gate: 'CREDIT_NOTE_SHAPE_MISMATCH',
+            permanence: 'PERMANENT', severity: 'HIGH', detail: remedy,
+          }).catch(() => { /* the failed row still names the refusal */ })
+          return { success: false, error: remedy }
         }
       } else if (creditShapeStamped) {
         return { success: false, error: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')} carries a coupon-discount shape but its order cannot be read, so nothing was sent.` }

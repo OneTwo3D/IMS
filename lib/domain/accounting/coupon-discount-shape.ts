@@ -203,7 +203,7 @@ export async function couponShapePostingRefusal(
   return (await couponShapePostingCheck(client, input))?.refusal ?? null
 }
 
-/** As `couponShapePostingRefusal`, with whether REBUILDING the document would resolve it (a mismatch of shape or account does; an order whose invoice rows disagree does not). */
+/** As `couponShapePostingRefusal`, with whether the refusal is a MISMATCH of shape or account (`rebuildable`: true) rather than an order whose invoice rows disagree. Nothing is rebuilt or retired automatically either way. */
 export async function couponShapePostingCheck(
   client: ShapeRowReader,
   input: { orderId: string; payload: unknown; what: string },
@@ -212,15 +212,15 @@ export async function couponShapePostingCheck(
   const resolved = await resolveOrderCouponShape(client, input.orderId)
   if (resolved.shape === 'unresolved') return { refusal: couponShapeUnresolvedRefusal(input.what, resolved.reason), rebuildable: false }
   if (resolved.shape === 'new' && !stampedPayload) {
-    return { refusal: `${input.what} was built with the coupon discount netted into sales, but the order\u2019s invoice carries it on the discount account (${resolved.discountAccountCode}). Nothing was sent. Rebuild it (retry the refund's accounting, or re-queue the update) so it takes the invoice's shape.`, rebuildable: true }
+    return { refusal: `${input.what} was built with the coupon discount netted into sales, but the order\u2019s invoice carries it on the discount account (${resolved.discountAccountCode}). Nothing was sent.`, rebuildable: true }
   }
   if (resolved.shape === 'netted' && stampedPayload) {
-    return { refusal: `${input.what} was built for an invoice with its coupon discount on the discount account, but the order\u2019s invoice does not carry it. Nothing was sent. Rebuild it so it takes the invoice's shape.`, rebuildable: true }
+    return { refusal: `${input.what} was built for an invoice with its coupon discount on the discount account, but the order\u2019s invoice does not carry it. Nothing was sent.`, rebuildable: true }
   }
   if (resolved.shape === 'new' && stampedPayload) {
     const account = isRecord(input.payload) && typeof input.payload.discountAccountCode === 'string' ? input.payload.discountAccountCode.trim() : ''
     if (account !== resolved.discountAccountCode) {
-      return { refusal: `${input.what} would return the coupon discount to account ${account || '(none)'}, but the order\u2019s invoice posted it to ${resolved.discountAccountCode}. Nothing was sent. Restore the Discounts Given account mapping, then retry.`, rebuildable: true }
+      return { refusal: `${input.what} would return the coupon discount to account ${account || '(none)'}, but the order\u2019s invoice posted it to ${resolved.discountAccountCode}. Nothing was sent.`, rebuildable: true }
     }
   }
   return null
