@@ -238,3 +238,36 @@ test('[db] the same stale stamp still refuses the trim when the caller is not th
     )
   })
 })
+
+test('[db] the completed-order trim reads the order status itself: an open order is refused, a DELIVERED one is released', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx, 0, 3)
+    await tx.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'PACKING' } })
+    await tx.$executeRaw`SAVEPOINT refuse`
+    await assert.rejects(() => release(tx, fx.orderId), /only on a COMPLETED or DELIVERED order/)
+    await tx.$executeRaw`ROLLBACK TO SAVEPOINT refuse`
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '4.0000', 'nothing was trimmed')
+    await tx.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'DELIVERED' } })
+    assert.equal((await release(tx, fx.orderId)).trimmed, 2)
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '2.0000')
+  })
+})
+
+test('[db] a stale graph on one line skips the integrity check for that line only: another line of the order that is broken still refuses the release', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx, 0, 3)
+    const suffix = randomUUID().slice(0, 8)
+    const c = await tx.product.create({ data: { sku: `KC-${suffix}`, name: 'c', type: 'SIMPLE' }, select: { id: true } })
+    const wh2 = await tx.warehouse.create({ data: { code: `K2${suffix}`, name: `k2 ${suffix}` }, select: { id: true } })
+    const wh = (await tx.orderAllocation.findFirst({ where: { orderId: fx.orderId }, select: { warehouseId: true } })).warehouseId
+    const extra = await tx.salesOrderLine.create({
+      data: { orderId: fx.orderId, productId: c.id, description: 'plain', qty: D('2'), unitPriceForeign: D('10'), unitPriceBase: D('10'), taxForeign: D('0'), taxBase: D('0'), totalForeign: D('20'), totalBase: D('20') },
+      select: { id: true },
+    })
+    // The plain line holds a leftover row in one warehouse and a SHIPPED unit from another that no row backs: its own check must still refuse.
+    await tx.orderAllocation.create({ data: { orderId: fx.orderId, lineId: extra.id, productId: c.id, warehouseId: wh, qty: D('2') } })
+    await tx.stockLevel.create({ data: { productId: c.id, warehouseId: wh, quantity: D('9'), reservedQty: D('2') } })
+    await tx.shipment.create({ data: { orderId: fx.orderId, warehouseId: wh2.id, status: 'SHIPPED', lines: { create: [{ lineId: extra.id, productId: c.id, qty: D('1') }] } } })
+    await assert.rejects(() => release(tx, fx.orderId), /commit 1 unit\(s\) but only 0 are allocated/, 'the healthy-graph line is still validated')
+  })
+})

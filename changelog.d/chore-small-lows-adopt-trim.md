@@ -1,0 +1,4 @@
+### Small follow-ups: adopted-order kit check, completed-order release guards, scope-dirty census
+
+- Warehouse order adoption: a kit whose recipe cannot be read, adopted from a warehouse order that lists its components, is now flagged as differing, so the amendment pass checks its quantity instead of treating it as matching. The refused-action note for adopted orders now says when its row closes.
+- Completed-order leftover release: the shared trim now checks the order is COMPLETED or DELIVERED itself, and skips the component-graph integrity check only for the lines whose allocation was written against an older recipe (the other lines are still checked). The warehouse scope-dirty census also catches shorthand, quoted, computed, assigned and destructured forms of the opt-out and ties the marker condition to the writer's own parameter. Help text for the release now describes the per-row trim accurately.

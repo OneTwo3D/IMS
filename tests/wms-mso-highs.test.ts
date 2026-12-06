@@ -293,6 +293,14 @@ test('adopt: a kit added after the lost create (nothing on the warehouse order f
   assert.equal(mapWarehouseItemsToOrderLines(kitOrder({ qty: 3 }), [ITEM('C1', 6), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, false, 'components match recipe x quantity')
 })
 
+test('adopt: a kit with no usable recipe (absorbAll) cannot have its quantity proven from listed components, so it differs even when only its quantity was edited', () => {
+  // No component SKU is known (the recipe cannot be resolved): the warehouse lists components, nothing says how many kits they make.
+  assert.equal(mapWarehouseItemsToOrderLines(kitOrder({ qty: 3 }), [ITEM('C1', 2), ITEM('A', 1, '2')]).differs, true)
+  assert.equal(mapWarehouseItemsToOrderLines(kitOrder(), [ITEM('C1', 2), ITEM('A', 1, '2')]).differs, true)
+  // The kit listed under its own SKU is still compared by quantity.
+  assert.equal(mapWarehouseItemsToOrderLines(kitOrder(), [ITEM('KIT-1', 1), ITEM('A', 1, '2')]).differs, false)
+})
+
 test('adopt: a component SKU that is also a non-kit line keeps its own quantity (not summed with the kit components)', () => {
   const order = adoptable([line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: KIT_PIN('kit', 'c1'), product: { type: 'KIT', sku: 'KIT-1' } }), line('ol-c', 'C1', 1)]).order
   const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('C1', 3)], { componentSkuByProduct: new Map([['c1', 'C1']]) })
