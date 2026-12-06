@@ -506,3 +506,58 @@ test('[optional streams] their jobs are off by default, daily/hourly as the limi
   for (const row of READ_SYNC_EXCLUDED_FEEDS) assert.ok(row.why.length > 20)
   assert.ok(!READ_SYNC_STREAMS.some((def) => def.cronSlug === 'mintsoft-webhook-sweeper' || def.cronSlug === 'mintsoft-bundle-verify'))
 })
+
+test('[optional grace] a feed switched on within its limit is pending-first-run: no exit code, no alarm text, not counted as a problem', () => {
+  const base = allOnInputs()
+  const cases: Array<{ id: 'mintsoft-returns-sync' | 'mintsoft-product-verify'; slug: string; type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY'; limit: number }> = [
+    { id: 'mintsoft-returns-sync', slug: 'mintsoft-returns-sync', type: 'RETURNS_SYNC', limit: 6 * HOUR },
+    { id: 'mintsoft-product-verify', slug: 'mintsoft-product-verify', type: 'PRODUCT_VERIFY', limit: 36 * HOUR },
+  ]
+  for (const { id, slug, type, limit } of cases) {
+    const build = (last: Date | null, since: Date | null | undefined, ran = last !== null) => assembleReadSyncReport({
+      ...base,
+      lastScheduledJobSuccessAt: { ...base.lastScheduledJobSuccessAt, [type]: last },
+      enabledSince: since === undefined ? undefined : { [slug]: since },
+      anyScheduledRunExists: { RETURNS_SYNC: ran, PRODUCT_VERIFY: ran },
+    }, NOW)
+    const entryOf = (report: ReturnType<typeof build>) => report.entries.find((e) => e.stream === id)!
+    // Never run, just switched on: pending, exit 0.
+    const justOn = build(null, ago(HOUR))
+    assert.equal(entryOf(justOn).state, 'pending-first-run', `${id} never`)
+    assert.equal(justOn.counts['pending-first-run'], 1)
+    assert.equal(justOn.counts.never, 0)
+    assert.equal(readSyncStatusExitCode(justOn), 0)
+    assert.match(renderReadSyncStatusText(justOn), /PENDING .*first scheduled run is awaited/)
+    assert.match(renderReadSyncStatusText(justOn), /^NO PROBLEM FOUND:/)
+    // A feed that has EVER succeeded gets no grace: switched back on after months it is stale (accepted), whatever the switch-on time.
+    const backOn = build(ago(90 * 24 * HOUR), ago(HOUR))
+    assert.equal(entryOf(backOn).state, 'stale', `${id} stale`)
+    assert.equal(readSyncStatusExitCode(backOn), 1)
+    // The grace ends one limit after the switch-on: then it is a real breach again.
+    assert.equal(entryOf(build(null, ago(limit - 1))).state, 'pending-first-run')
+    assert.equal(entryOf(build(null, ago(limit))).state, 'never')
+    assert.equal(readSyncStatusExitCode(build(null, ago(limit))), 2)
+    // No switch-on time known: no grace (unchanged behaviour).
+    assert.equal(entryOf(build(null, null)).state, 'never')
+    assert.equal(entryOf(build(null, undefined)).state, 'never')
+    // A scheduled run that FAILED (so no success, but a run exists) ends the grace for good: a re-save cannot renew it.
+    assert.equal(entryOf(build(null, ago(HOUR), true)).state, 'never')
+    assert.equal(readSyncStatusExitCode(build(null, ago(HOUR), true)), 2)
+    // A fresh success wins over the grace.
+    assert.equal(entryOf(build(ago(HOUR / 2), ago(HOUR))).state, 'fresh')
+  }
+})
+
+test('[optional grace] required streams never take the grace, whatever enabledSince says', () => {
+  const base = allOnInputs()
+  const everyRequired: Record<string, Date> = {}
+  for (const def of READ_SYNC_STREAMS) if (def.cronSlug) everyRequired[def.cronSlug] = ago(1)
+  const stale = new Map(base.settings)
+  for (const def of READ_SYNC_STREAMS) if (def.source.kind === 'setting' && def.optional !== true) stale.delete(def.source.key)
+  const report = assembleReadSyncReport({ ...base, settings: stale, lastDispatchSuccessAt: null, enabledSince: everyRequired }, NOW)
+  for (const def of READ_SYNC_STREAMS.filter((candidate) => candidate.optional !== true && candidate.source.kind !== 'binding-column')) {
+    assert.equal(report.entries.find((e) => e.stream === def.id)!.state, 'never', def.id)
+  }
+  assert.equal(report.counts['pending-first-run'], 0)
+  assert.equal(readSyncStatusExitCode(report), 2)
+})

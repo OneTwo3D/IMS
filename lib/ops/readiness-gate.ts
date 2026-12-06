@@ -624,13 +624,13 @@ export function readSyncShapeProblem(parsed: unknown): string | null {
   if (parsed.schemaVersion !== READ_SYNC_SCHEMA_VERSION) return `schemaVersion is not ${READ_SYNC_SCHEMA_VERSION}, so the meaning of its fields is not the one this gate was written against`
   if (typeof parsed.generatedAt !== 'string' || !ISO_RE.test(parsed.generatedAt) || !Number.isFinite(Date.parse(parsed.generatedAt))) return 'generatedAt is missing or not an ISO time'
   const counts = parsed.counts
-  if (!isObject(counts) || !['fresh', 'stale', 'never', 'off'].every((state) => Number.isInteger(counts[state]) && (counts[state] as number) >= 0)) return 'counts is missing or does not carry fresh, stale, never and off as whole numbers'
+  if (!isObject(counts) || !['fresh', 'stale', 'never', 'off'].every((state) => Number.isInteger(counts[state]) && (counts[state] as number) >= 0) || (counts['pending-first-run'] !== undefined && !(Number.isInteger(counts['pending-first-run']) && (counts['pending-first-run'] as number) >= 0))) return 'counts is missing or does not carry fresh, stale, never and off as whole numbers'
   if (!Array.isArray(parsed.entries) || parsed.entries.length === 0) return 'entries is missing or empty (an empty list proves nothing is fresh)'
   for (const [index, raw] of parsed.entries.entries()) {
     if (!isObject(raw)) return `entries[${index}] is not an object`
     if (typeof raw.stream !== 'string' || raw.stream === '') return `entries[${index}] has no stream name`
     if (!('instance' in raw) || (raw.instance !== null && typeof raw.instance !== 'string')) return `entries[${index}] (${raw.stream}) has no instance (null or a string)`
-    if (typeof raw.state !== 'string' || !['fresh', 'stale', 'never', 'off'].includes(raw.state)) return `entries[${index}] (${raw.stream}) has an unrecognised state ${JSON.stringify(raw.state)}`
+    if (typeof raw.state !== 'string' || !['fresh', 'stale', 'never', 'off', 'pending-first-run'].includes(raw.state)) return `entries[${index}] (${raw.stream}) has an unrecognised state ${JSON.stringify(raw.state)}`
     if (!('lastSuccessAt' in raw) || (raw.lastSuccessAt !== null && typeof raw.lastSuccessAt !== 'string')) return `entries[${index}] (${raw.stream}) has no lastSuccessAt (null or a string)`
     if (!('ageMs' in raw) || (raw.ageMs !== null && typeof raw.ageMs !== 'number')) return `entries[${index}] (${raw.stream}) has no ageMs (null or a number)`
     if (!('maxAgeMs' in raw) || (raw.maxAgeMs !== null && typeof raw.maxAgeMs !== 'number')) return `entries[${index}] (${raw.stream}) has no maxAgeMs (null or a number)`
@@ -678,14 +678,17 @@ export function assessReadSyncStatus(run: { exitCode: number | null; stdout: str
   const problems: string[] = []
   if (Math.abs(now.getTime() - generated) > READ_SYNC_GENERATED_TOLERANCE_MS) problems.push(`the read-sync status says it was generated at ${root.generatedAt}, which is not now`)
   const seen = new Set<string>()
+  const pending: string[] = []
   const streams = new Set<string>()
-  const tally: Record<string, number> = { fresh: 0, stale: 0, never: 0, off: 0 }
+  const tally: Record<string, number> = { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }
   for (const entry of root.entries) {
     const name = entry.stream
     tally[entry.state] = (tally[entry.state] ?? 0) + 1
     const optional = (OPTIONAL_READ_SYNC_STREAMS as readonly string[]).includes(name)
     // An optional stream that is switched off is not monitored and is not a reason to withhold a go.
     if (optional && entry.state === 'off') continue
+    // An optional feed switched on within its limit and awaiting its first run is not fresh and not failing; a required stream never reports this and falls through to "not fresh" below.
+    if (optional && entry.state === 'pending-first-run') { pending.push(name); continue }
     if (!optional && !(REQUIRED_READ_SYNC_STREAMS as readonly string[]).includes(name)) { problems.push(`read-sync reports a stream ${name} that is not in the required catalogue`); continue }
     const key = `${name}/${entry.instance ?? ''}`
     if (seen.has(key)) return unreadable(`read-sync entry ${key} is listed twice`)
@@ -700,7 +703,7 @@ export function assessReadSyncStatus(run: { exitCode: number | null; stdout: str
     if (entry.maxAgeMs === null || !(entry.maxAgeMs > 0)) { problems.push(`stream ${key} reports no age limit`); continue }
     if (generated - at >= entry.maxAgeMs) problems.push(`stream ${key} last succeeded at ${entry.lastSuccessAt}, older than its limit`)
   }
-  if (Object.keys(tally).some((state) => root.counts[state] !== tally[state])) problems.push('the read-sync counts do not match the entries they summarise')
+  if (Object.keys(tally).some((state) => (root.counts[state] ?? 0) !== tally[state])) problems.push('the read-sync counts do not match the entries they summarise')
   for (const required of REQUIRED_READ_SYNC_STREAMS) {
     if (!streams.has(required)) problems.push(`required stream ${required} is missing from the read-sync status output`)
   }
@@ -710,8 +713,9 @@ export function assessReadSyncStatus(run: { exitCode: number | null; stdout: str
   if (scheduler.blockProblem !== null) problems.push('the managed crontab block has a problem, so the scheduled jobs may not run')
   if (scheduler.unscheduled.length > 0) problems.push('a job behind a read-sync stream has no managed crontab entry')
   if (scheduler.disabled.length > 0) problems.push('a job behind a read-sync stream is disabled in the crontab')
-  const detail = { streams: [...streams].sort(), entries: seen.size }
-  return problems.length === 0 ? pass(`${seen.size} entries across ${streams.size} required streams, each fresh with a valid last success`, detail) : fail(problems, detail)
+  const detail = { streams: [...streams].sort(), entries: seen.size, ...(pending.length > 0 ? { awaitingFirstRun: pending.sort() } : {}) }
+  const awaiting = pending.length > 0 ? `; optional feed(s) awaiting a first scheduled run after being switched on (not yet proven, not failing): ${pending.join(', ')}` : ''
+  return problems.length === 0 ? pass(`${seen.size} entries across ${streams.size} required streams, each fresh with a valid last success${awaiting}`, detail) : fail(problems, detail)
 }
 
 // ---------------------------------------------------------------------------------------------
