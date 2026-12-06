@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { findOrderWarehouseShadowRecords, warehouseCreateObligationUnrecorded } from '@/lib/connectors/wms/producer-seam'
 import { planUnshippedTrimForOrder, wmsSentScopeDespatched } from '@/lib/domain/sales/allocation-service'
-import { assessWarehouseOrderFinished } from '@/lib/domain/sales/no-refund-close'
+import { assessWarehouseOrderFinished, warehouseScopeOpen } from '@/lib/domain/sales/no-refund-close'
 import { planCompletedOrderLeftovers, type CompletedOrderLeftoverPlan } from '@/lib/domain/sales/completed-order-leftovers'
 
 const THEN_DO = 'try again here'
@@ -57,16 +57,13 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
   // that everything sent was despatched, so it can never pass the finished test and has no acknowledgement. Say so plainly instead of the generic refusal.
   const recordedLines = link.sentLineSkus && typeof link.sentLineSkus === 'object' ? Object.keys(link.sentLineSkus as Record<string, unknown>).length : 0
   if (!mixed && (link.state === 'SYNCED' || link.state === 'MERGED') && link.externalOrderId && recordedLines === 0) return { acknowledgeable: false, refusal: NO_SENT_RECORD_REFUSAL }
-  const amendPending = (link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now)
-    || link.lineSnapshotUnsafeAt !== null
-    || link.scopeFrozenAt !== null
   const verdict = assessWarehouseOrderFinished({
     state: link.state,
     externalOrderId: link.externalOrderId,
     dispatchedCallFloor: link.dispatchedCallFloor,
     pushedAt: link.pushedAt,
     despatchSettledAt: link.despatchSettledAt,
-    scopeOpen: amendPending || (mixed && link.scopeDirtyAt !== null),
+    scopeOpen: warehouseScopeOpen(link, now),
     sentScopeDespatched,
   }, THEN_DO)
   return verdict.eligible ? null : { acknowledgeable: false, refusal: `The warehouse could still pick goods for this order, so nothing was changed. ${verdict.reason}` }

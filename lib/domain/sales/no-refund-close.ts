@@ -51,6 +51,23 @@ export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'external
   return link.externalOrderId === null && link.pushedAt === null && link.dispatchedCallFloor === 0
 }
 
+/**
+ * Has the link's scope a change that has not reached the warehouse (or could not be taken)? The ONE rule the no-refund close and the completed-order
+ * leftovers release share. A frozen scope, a live amend lease and an unsafe line snapshot always count. `scopeDirtyAt` counts ONLY for a MIXED link: every
+ * shipment writer (a despatch included) sets it, and only the amend pass clears it, which with the mixed-warehouse switch off, or once the order is out of
+ * the statuses the pass selects, never happens for a whole-order link, so there it is permanently set after a despatch and says nothing about what the
+ * warehouse holds. (Whether everything sent was despatched is judged separately, from the despatch records.)
+ */
+export function warehouseScopeOpen(
+  link: { scopeMode: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null; amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null },
+  now: Date = new Date(),
+): boolean {
+  return link.scopeFrozenAt !== null
+    || link.lineSnapshotUnsafeAt !== null
+    || (link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now)
+    || (link.scopeMode === 'MIXED' && link.scopeDirtyAt !== null)
+}
+
 export type NoRefundCloseAssessment = { eligible: true } | { eligible: false; reason: string }
 
 /**
