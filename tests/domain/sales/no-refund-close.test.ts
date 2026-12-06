@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assessNoRefundClose, createNeverDispatched, type NoRefundCloseFacts, type NoRefundCloseWmsLink } from '@/lib/domain/sales/no-refund-close'
+import { assessNoRefundClose, createNeverDispatched, warehouseScopeOpen, type NoRefundCloseFacts, type NoRefundCloseWmsLink } from '@/lib/domain/sales/no-refund-close'
 import { provesNoRemoteWmsCall, wmsCreateOutcomeIsAmbiguous, wmsOrderMayExist } from '@/lib/domain/wms/order-push-sweep'
 import { isInvoiceGoneDeferral, unwindReversesAllocatedDebit, unwindRefusalAllocatedDebitNote } from '@/lib/domain/accounting/invoice-basis-deferral'
 
@@ -98,4 +98,17 @@ test('the nightly unwind reverses the Allocated debit for a cancelled or no-refu
   assert.equal(unwindRefusalAllocatedDebitNote({ status: 'COMPLETED', noRefundClosedAt: null }), '', 'an ordinary completed order gets no note')
   assert.match(unwindRefusalAllocatedDebitNote({ status: 'CANCELLED' }), /is cancelled/)
   assert.equal(unwindRefusalAllocatedDebitNote({ status: 'ALLOCATED' }), '')
+})
+
+test('warehouseScopeOpen: dirty counts only for a MIXED link; frozen, a live amend lease and an unsafe snapshot always count', () => {
+  const now = new Date('2026-12-06T12:00:00Z')
+  const base = { scopeMode: null, scopeDirtyAt: null, scopeFrozenAt: null, amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: null }
+  assert.equal(warehouseScopeOpen(base, now), false)
+  assert.equal(warehouseScopeOpen({ ...base, scopeDirtyAt: now }, now), false, 'whole-order link: every despatch sets it')
+  assert.equal(warehouseScopeOpen({ ...base, scopeMode: 'FULL', scopeDirtyAt: now }, now), false)
+  assert.equal(warehouseScopeOpen({ ...base, scopeMode: 'MIXED', scopeDirtyAt: now }, now), true)
+  assert.equal(warehouseScopeOpen({ ...base, scopeFrozenAt: now }, now), true)
+  assert.equal(warehouseScopeOpen({ ...base, lineSnapshotUnsafeAt: now }, now), true)
+  assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() + 1000) }, now), true)
+  assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() - 1000) }, now), false, 'expired lease')
 })

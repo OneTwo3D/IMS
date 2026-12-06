@@ -52,7 +52,7 @@ import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'
-import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
+import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, warehouseScopeOpen, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
 import { allocationOpenBalanceFromSources, proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import {
   assertNoSalesInvoicePostingInFlight,
@@ -3084,6 +3084,7 @@ export const NO_REFUND_CLOSE_ORDER_SELECT = {
     select: {
       id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
+      amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
     },
   },
@@ -3198,7 +3199,8 @@ export function noRefundCloseFacts(order: {
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
   wmsOrderPush: {
     state: string; externalOrderId: string | null; dispatchedCallFloor: number; pushedAt: Date | null; despatchSettledAt: Date | null
-    scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
+    scopeMode: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
+    amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null
   } | null
 }, sentScopeDespatched: boolean): NoRefundCloseFacts {
   const link = order.wmsOrderPush
@@ -3215,7 +3217,7 @@ export function noRefundCloseFacts(order: {
         dispatchedCallFloor: link.dispatchedCallFloor,
         pushedAt: link.pushedAt,
         despatchSettledAt: link.despatchSettledAt,
-        scopeOpen: link.scopeDirtyAt !== null || link.scopeFrozenAt !== null,
+        scopeOpen: warehouseScopeOpen(link),
         sentScopeDespatched,
       }
       : null,
