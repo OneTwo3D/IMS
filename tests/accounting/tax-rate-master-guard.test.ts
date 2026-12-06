@@ -41,6 +41,28 @@ test('STRUCTURAL: the operator action is gone and the queue processor carries th
   const hold = processor.indexOf('const held = xeroProducerSeamVerdict(')
   assert.ok(guard > 0 && hold > guard, 'a queued TAX_RATE_SYNC row is retired BEFORE the producer hold can shadow and dead-letter it')
   const fn = processor.slice(processor.indexOf('async function retireTaxRateSyncRow'), processor.indexOf('export async function processClaimedEntry('))
-  assert.match(fn, /status|retireOverSettlingInvoicePayment/)
-  assert.match(fn, /skipped: true/, 'the outbox job completes, so no FAILED row or alarm is left')
+  assert.match(fn, /await db\.\$transaction\(\(tx\) => retireOverSettlingInvoicePayment\(tx, \{ entryId: params\.entryId, claim: params\.lease, reason \}\)\)/, 'the row is retired through the claim-fenced primitive, not by a bare status write')
+  assert.match(fn, /return \{ success: true, skipped: true \}\s*\}\s*$/, 'the outbox job completes, so no FAILED row or alarm is left')
+  assert.doesNotMatch(fn, /success: false/, 'the retirement never hands the row back as a failure')
+  assert.match(fn, /retryCount/, 'an earlier attempt shown by the retry count is treated as possibly sent')
+  const capacity = readFileSync('lib/domain/accounting/invoice-payment-capacity.ts', 'utf8')
+  const retireFn = capacity.slice(capacity.indexOf('export async function retireOverSettlingInvoicePayment'))
+  assert.match(retireFn, /status: 'CANCELLED', errorMessage: params\.reason/, 'and the primitive closes the row CANCELLED with the reason on it')
+})
+
+test('the accounting facade refuses a TAX_RATE_SYNC enqueue and writes nothing', async () => {
+  const { queueAccountingSync, queueAccountingSyncTxWithOutcome } = await import('@/lib/accounting')
+  const params = {
+    type: 'TAX_RATE_SYNC' as const, referenceType: 'TaxRate', referenceId: 'r1', payload: { name: 'X' }, chartConnector: 'xero' as const,
+  }
+  const answer = await queueAccountingSync(params)
+  assert.equal(answer.queued, false)
+  assert.equal(answer.reason, 'refused')
+  assert.equal(answer.refusalRecorded, undefined, 'no refusal is recorded: no posting is owed, because no write can ever be made')
+  const touched: string[] = []
+  const tx = new Proxy({}, { get: (_t, prop) => { touched.push(String(prop)); throw new Error(`the transaction must not be touched (${String(prop)})`) } })
+  const inTx = await queueAccountingSyncTxWithOutcome(tx as never, params)
+  assert.equal(inTx.queued, false)
+  assert.equal(inTx.reason, 'refused')
+  assert.deepEqual(touched, [])
 })

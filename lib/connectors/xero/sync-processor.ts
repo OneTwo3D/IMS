@@ -7506,10 +7506,14 @@ async function retireFxJournalRow(args: {
  * keep its alarm for ever, because nothing re-queues a tax-rate push. The row carries no ledger document, so there is nothing to reverse.
  */
 async function retireTaxRateSyncRow(params: { entryId: string; lease: HeldClaim; referenceType: string; referenceId: string }): Promise<EntryResult> {
-  const reason = TAX_RATE_MASTER_REFUSAL
-  // A row stuck mid-attempt from before the retirement carries a remote attempt stamp: its earlier call may have reached Xero, so "nothing was sent" is only said
-  // of a row with no recorded attempt, and the other is told to check the rate in the accounting system. Read before the write; the stamp is never cleared.
-  const attempted = (await db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { remoteAttemptedAt: true } }))?.remoteAttemptedAt != null
+  // A row that was attempted before the retirement may have reached Xero: it carries a remote attempt stamp, or its retry count shows an earlier attempt (a
+  // retry spends the count whether or not the stamp survived). "Nothing was sent" is said only of a row with neither; the other is CANCELLED with the outcome
+  // stated as UNKNOWN on the row itself, and told to check the rate in the accounting system. Read before the write; the stamp and the count are never cleared.
+  const before = await db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { remoteAttemptedAt: true, retryCount: true } })
+  const attempted = before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0
+  const reason = attempted
+    ? `${TAX_RATE_MASTER_REFUSAL} The row was cancelled by that rule; an earlier attempt of it may have reached Xero, so whether this tax rate was sent is UNKNOWN. Check the rate in the accounting system.`
+    : TAX_RATE_MASTER_REFUSAL
   const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId: params.entryId, claim: params.lease, reason }))
   const outcome = attempted
     ? 'was cancelled by this retirement; an earlier attempt of it may have reached Xero, so check the tax rate in the accounting system'
@@ -7519,7 +7523,7 @@ async function retireTaxRateSyncRow(params: { entryId: string; lease: HeldClaim;
     action: 'xero_tax_rate_sync_refused_master',
     tag: 'accounting',
     level: 'WARNING',
-    description: `${reason} The queued tax-rate push (sync row ${params.entryId}, ${params.referenceType} ${params.referenceId}) ${outcome}.`,
+    description: `${TAX_RATE_MASTER_REFUSAL} The queued tax-rate push (sync row ${params.entryId}, ${params.referenceType} ${params.referenceId}) ${outcome}.`,
     metadata: { syncLogId: params.entryId, referenceType: params.referenceType, referenceId: params.referenceId, retired, earlierAttemptPossible: attempted },
     resolveUser: false,
   }).catch(() => { /* logging must never turn a safe refusal into a failure */ })

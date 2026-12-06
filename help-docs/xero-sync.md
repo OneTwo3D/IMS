@@ -1752,7 +1752,7 @@ rate list, the drift check, the mapping screen).
 * Saving a rate in IMS queues nothing. If a rate with components differs from Xero, the Settings badge says
   "Xero drift": correct the IMS rate to match Xero, or correct it in Xero.
 * The "Generate missing rates" button is gone; the preview and mapping screens still read from Xero.
-* A `TAX_RATE_SYNC` row that was already queued is never sent. The next sync run cancels it with the reason on the row and a warning in the activity log (`xero_tax_rate_sync_refused_master`), whether or not the producer hold is enforced for Xero. Saving a tax rate that has components in IMS also records a warning (`tax_rate_sync_refused_master`): the rate was saved in IMS only, so create or change it in Xero.
+* A `TAX_RATE_SYNC` row that was already queued is never sent. The next sync run cancels it with the reason on the row and a warning in the activity log (`xero_tax_rate_sync_refused_master`), whether or not the producer hold is enforced for Xero. A row that had already been attempted before the retirement (it shows an attempt stamp or a retry) is cancelled with the outcome stated as unknown: an earlier attempt may have reached Xero, so check the rate in Xero. Saving a tax rate that has components in IMS also records a warning (`tax_rate_sync_refused_master`): the rate was saved in IMS only, so create or change it in Xero.
 
 Because IMS does not push rates, every IMS invoice or bill that
 uses a multi-component rate also emits a one-shot WARNING activity log
