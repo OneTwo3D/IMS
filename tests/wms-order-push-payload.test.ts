@@ -233,3 +233,9 @@ test('regression: a kit refunded to nothing deletes every row it left, whatever 
   // a kit line netted to 0 is not exploded (no recipe needed)
   assert.deepEqual(planMintsoftItemAmendments(rows, [kitLine('K', 0, [])]), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
 })
+
+test('planMintsoftItemAmendments: duplicate rows whose total already equals the wanted quantity write nothing; a differing total is raised first, duplicates deleted last', () => {
+  assert.deepEqual(planMintsoftItemAmendments([{ ID: 1, SKU: 'A', Quantity: 1 }, { ID: 2, SKU: 'A', Quantity: 1 }], [wmsLine('A', 2)]), [])
+  const plan = planMintsoftItemAmendments([{ ID: 1, SKU: 'A', Quantity: 1 }, { ID: 2, SKU: 'A', Quantity: 1 }], [wmsLine('A', 3)])
+  assert.deepEqual(plan.map((p) => p.kind), ['update', 'delete'])
+})

@@ -19,7 +19,7 @@ import { isMirroredFeeLine } from './mirrored-fee-line'
 import { deriveShippingVat } from './push-shipping-vat'
 import { reconcilePushTotals, withheldGoodsGross, withheldLineCount } from './push-total-guard'
 import { resolveEnabledWmsConnector, wmsResolutionSkipReason } from '@/lib/connectors/wms/enabled-connector'
-import { WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
+import { WmsAmendmentNotSentError, WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
 import { getWmsConnector } from '@/lib/connectors/wms/registry'
 import { wmsCreateObligationFloor, wmsProducerHold, wmsProducerSeam } from '@/lib/connectors/wms/producer-seam'
 import type { ProducerDecisionContext } from '@/lib/security/producer-disposition'
@@ -4461,6 +4461,12 @@ export async function runWmsOrderPushSweepCore(
         if (error instanceof WmsOrderUpdatePartialError && lineToken) await port.replaceOrderItems?.(link.order.id, link.externalOrderId as string, [], lineToken).catch(() => {})
         // A refusal that provably sent nothing (the outbound-write hold) applied no fallback: the marker this attempt set is withdrawn. Any other failure
         // may have been accepted, so the marker stays and the courier pass records the task.
+        // An amendment the connector refused before sending ANYTHING (a recipe it needs could not be obtained) applied no fallback either: the marker is withdrawn, and
+        // a refusal a retry cannot change is a standing operator row (the same one as every other unbuildable amendment), not just lastError.
+        if (error instanceof WmsAmendmentNotSentError) {
+          if (courierMarkerSetHere) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
+          if (error.operatorVisible) await recordUnbuildableAmendment(link, amendedOrder ?? link.order, error)
+        }
         if (courierMarkerSetHere && !(error instanceof WmsOrderUpdatePartialError) && isOutboundWriteHeldError(error) && error.nothingSent) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
         const partial = error instanceof WmsOrderUpdatePartialError ? await settleAmendedCourier(link, error.applied, courierMarkerSetHere, earlierCourierTaskRecorded, amendService, amendEpisode).catch(() => null) : null
         // The lines the failed line reconcile had ALREADY added keep the SKU they were sent as, so the retry does not re-derive it from the flag as it is then

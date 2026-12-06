@@ -231,6 +231,21 @@ test('amend (kit): an unsendable scope (HOLD/REFUSED) still attaches/refuses kit
   } finally { console.error = original }
 })
 
+test('amend: a connector refusal before any write is an operator row when a retry cannot change it, and a plain retry when transient (either way no courier marker is left)', async () => {
+  const { WmsAmendmentNotSentError } = await import('../lib/connectors/wms/courier-form.ts')
+  const original = console.error
+  console.error = () => {}
+  try {
+    for (const visible of [true, false]) {
+      const { port, refusals, updates } = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+      const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: recipe', visible) } }), 'mintsoft', port, { now: NOW })
+      assert.equal(r.failed, 1)
+      assert.equal(refusals.some((x) => x.gate === 'WMS_AMEND_UNBUILDABLE'), visible)
+      assert.ok(updates.some((u) => String(u.data.lastError).includes('Not amended')))
+    }
+  } finally { console.error = original }
+})
+
 test('amend: an unsendable scope with no recorded part to rebuild from sends nothing (never the whole order)', async () => {
   let called = 0
   const { port } = makePort({ updatable: [dueLink()], loadMixedScope: async () => HOLD, loadRecordedMixedScope: async () => null })

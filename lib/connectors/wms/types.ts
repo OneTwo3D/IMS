@@ -511,7 +511,9 @@ export type WmsOrderPushLine = {
    *   - `components`: IMS's pinned recipe as SKUs (units ONE kit needs), used ONLY when no product id is linked.
    * Absent on a create (the kit SKU is sent as it always was) and on a plain line.
    */
-  kit?: { components?: Array<{ sku: string; perUnit: number }>; externalProductId?: string }
+  kit?: { components?: Array<{ sku: string; perUnit: number; externalProductId?: string }>; externalProductId?: string }
+  /** The warehouse's product id of THIS line's SKU, when known (a kit component read from the warehouse's own recipe): sent with the SKU on an item add. */
+  externalProductId?: string
 }
 
 /** A storefront/IMS order to create in the WMS for fulfilment (Phase 8 push). */

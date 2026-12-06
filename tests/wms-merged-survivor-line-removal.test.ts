@@ -1852,7 +1852,8 @@ test('AMEND, a merge done in the warehouse AFTER the order post: the identity is
 test('AMEND CONTROL: with no merge the re-check passes and the item reconcile runs', async () => {
   await withEnv(OFF, async () => {
     resetFake()
-    fake.orders.set('4242', { status: 1, number: 'WC-1001', items: [{ ID: 7001, SKU: 'SKU-1', Quantity: 1 }, { ID: 7002, SKU: 'SKU-1', Quantity: 3 }], merged: false })
+    // The duplicate rows total 3 against the 4 wanted, so they are consolidated (rows that already add up to the wanted total are left alone).
+    fake.orders.set('4242', { status: 1, number: 'WC-1001', items: [{ ID: 7001, SKU: 'SKU-1', Quantity: 1 }, { ID: 7002, SKU: 'SKU-1', Quantity: 2 }], merged: false })
     const { updateMintsoftOrder } = await import('../lib/connectors/mintsoft/api/order-push.ts')
     const result = await updateMintsoftOrder('4242', INPUT)
     assert.equal(result.updated, true)

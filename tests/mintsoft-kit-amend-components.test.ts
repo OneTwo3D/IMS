@@ -109,7 +109,9 @@ test('a linked kit is diffed at component level against MINTSOFT\'s own recipe (
   await amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }])
   assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU ?? w.path.split('/').pop()}`), ['PUT A', 'PUT B', 'DELETE 13'])
   assert.deepEqual(writes.filter((w) => w.method === 'PUT').map((w) => w.body?.Quantity), [1, 3])
-  assert.ok(writes.every((w) => w.body?.SKU !== 'K' && w.body?.SKU !== 'IMS-FLAT' && w.body?.ProductId === undefined))
+  assert.ok(writes.every((w) => w.body?.SKU !== 'K' && w.body?.SKU !== 'IMS-FLAT'))
+  // each component add carries its Mintsoft ProductId from the Bundle read, with the SKU
+  assert.deepEqual(writes.filter((w) => w.method === 'PUT').map((w) => w.body?.ProductId), [1, 2])
   assert.equal(bundleReads, 1)
   // Second pass against the rows the first one produced: converged, no write at all (so a repeat can never add a kit twice).
   await amend([KIT_ID], [{ ID: 21, SKU: 'A', Quantity: 1 }, { ID: 22, SKU: 'B', Quantity: 3 }])
@@ -127,15 +129,47 @@ test('a failed LATER write followed by a rerun never adds the kit twice (the kit
   } finally { refuseSku = null }
 })
 
-test('a linked kit whose Mintsoft recipe cannot be read refuses the amendment before ANY write (no header post, no item write)', async () => {
+test('a linked kit whose Mintsoft recipe cannot be read refuses the amendment before ANY write; an unreadable bundle is operator-visible, a failed read is a plain retry', async () => {
+  const { WmsAmendmentNotSentError } = await import('@/lib/connectors/wms/courier-form')
   const original = bundleAnswer
   try {
-    for (const answer of [{ error: 'Mintsoft request failed with status 500' }, { data: {} }, { data: { ID: 322271, SKU: 'K', Components: [] } }, { data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', Quantity: 1 }, { Quantity: 2 }] } }]) {
+    for (const [answer, visible] of [
+      [{ error: 'Mintsoft request failed with status 500', status: 500 }, false],
+      [{ data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', Quantity: 1 }, { Quantity: 2 }] } }, true],
+    ] as const) {
       bundleAnswer = answer
-      await assert.rejects(() => amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]), /Mintsoft recipe of kit K/)
+      const error = await amend([{ ...KIT_ID, kit: { externalProductId: '322271' } }], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]).then(() => null, (e: unknown) => e)
+      assert.ok(error instanceof WmsAmendmentNotSentError)
+      assert.equal((error as InstanceType<typeof WmsAmendmentNotSentError>).operatorVisible, visible)
+      assert.match((error as Error).message, /Mintsoft recipe of kit K/)
       assert.deepEqual(writes, [])
     }
   } finally { bundleAnswer = original }
+})
+
+test('a linked kit whose Mintsoft product is NOT a bundle (404 or nothing) falls back to the pinned IMS recipe; with none it refuses operator-visibly', async () => {
+  const original = bundleAnswer
+  try {
+    for (const answer of [{ status: 404, error: 'Mintsoft request failed with status 404' }, { data: {} }]) {
+      bundleAnswer = answer
+      await amend([KIT_ID], [])
+      assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU}`), ['PUT IMS-FLAT'])
+      assert.equal(writes[0]!.body?.Quantity, 9)
+      const error = await amend([{ ...KIT_ID, kit: { externalProductId: '322271' } }], []).then(() => null, (e: unknown) => e)
+      assert.equal((error as { operatorVisible?: boolean }).operatorVisible, true)
+      assert.deepEqual(writes, [])
+    }
+  } finally { bundleAnswer = original }
+})
+
+test('duplicate rows that already add up to the wanted total are left alone: kits sharing a component converge to NO write on the second run', async () => {
+  // Two kits share component A: K (A x1 + B x3) and K2 (A x1). Mintsoft keeps one row per source: A 1 + A 1, B 3.
+  bundleAnswer = { data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', ProductId: 1, Quantity: 1 }, { SKU: 'B', ProductId: 2, Quantity: 3 }] } }
+  const K2 = line('K2', 1, { kit: { components: [{ sku: 'A', perUnit: 1 }] } })
+  await amend([KIT_ID, K2], [])
+  assert.deepEqual(writes.filter((w) => w.method === 'PUT').map((w) => `${w.body?.SKU}x${w.body?.Quantity}`), ['Ax2', 'Bx3'])
+  await amend([KIT_ID, K2], [{ ID: 1, SKU: 'A', Quantity: 1 }, { ID: 2, SKU: 'A', Quantity: 1 }, { ID: 3, SKU: 'B', Quantity: 3 }])
+  assert.deepEqual(writes, [], 'no consolidation of rows whose total already matches')
 })
 
 test('a DELETE answered 200 Success:false is a failure (the pass throws), like a refused add', async () => {

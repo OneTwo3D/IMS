@@ -11,7 +11,7 @@ import type {
   WmsOrderPushResult,
   WmsOrderUpdateResult,
 } from '@/lib/connectors/wms/types'
-import { WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
+import { WmsAmendmentNotSentError, WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
 import { roundTransmittedMoney } from '@/lib/connectors/wms/transmitted-money'
 import { extractMintsoftArrayPayload, extractMintsoftArrayPayloadStrict, extractMintsoftObjectPayload, normalizeMintsoftBundle } from './normalizers'
 import { mintsoftRequest } from './client'
@@ -786,34 +786,47 @@ function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
       unitPriceExVat: index === 0 ? totalEx / quantity : 0,
       unitPriceVat: index === 0 ? totalVat / quantity : 0,
       description: line.description,
+      ...(component.externalProductId ? { externalProductId: component.externalProductId } : {}),
     }
   })
 }
 
-/** Why an amendment is refused before any write when a linked kit's own Mintsoft recipe cannot be read (fixed wording, SKUs only). */
+/** Why an amendment is refused before any write when a linked kit has no usable recipe (fixed wording, SKUs only). */
 function mintsoftRecipeUnreadableReason(sku: string, why: string): string {
   return `Not amended: the Mintsoft recipe of kit ${sku} could not be used (${why}), and IMS never sends a kit SKU to an existing order. Nothing was sent.`
 }
 
+type KitComponent = { sku: string; perUnit: number; externalProductId?: string }
+
 /**
  * Resolve every KIT line that names its Mintsoft product id into Mintsoft's OWN recipe (READ-ONLY GET Product/{id}/Bundle, once per product per call), as
- * components (units per kit). Mintsoft explodes the kit by its own definition, so diffing against that recipe converges and never rewrites the explosion to
- * IMS's. A linked kit whose recipe cannot be read (a failed read, no bundle, an unreadable component, a part-unit quantity) THROWS, before any write. A kit with
- * no product id keeps the pinned IMS recipe the sweep attached; a plain line is untouched.
+ * components (units per kit, each with its Mintsoft ProductId). Mintsoft explodes the kit by its own definition, so diffing against that recipe converges.
+ *  - Mintsoft DEFINITIVELY says the product is not a bundle (404, or nothing): the pinned IMS recipe the sweep attached is used, as for an unlinked kit; with no
+ *    usable pinned recipe the amendment is refused, operator-visibly.
+ *  - A bundle with a component that cannot be read: refused, operator-visibly.
+ *  - A failed read (transport, 5xx, timeout): refused for THIS sweep only, not operator-visible (a plain retry).
+ * All before any write. A kit with no product id keeps the pinned recipe; a plain line is untouched.
  */
 async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOrderPushLine[]> {
-  const recipes = new Map<string, Promise<Array<{ sku: string; perUnit: number }>>>()
-  const read = (line: WmsOrderPushLine, productId: string): Promise<Array<{ sku: string; perUnit: number }>> => {
-    let pending = recipes.get(productId)
+  type Read = { kind: 'components'; components: KitComponent[] } | { kind: 'absent' } | { kind: 'unreadable' } | { kind: 'failed' }
+  const reads = new Map<string, Promise<Read>>()
+  const read = (productId: string): Promise<Read> => {
+    let pending = reads.get(productId)
     if (!pending) {
-      pending = (async () => {
+      pending = (async (): Promise<Read> => {
         const result = await mintsoftRequest<unknown>(`/api/Product/${encodeURIComponent(productId)}/Bundle`)
-        if (result.error) throw new Error(mintsoftRecipeUnreadableReason(line.sku, 'the read failed'))
-        const bundle = normalizeMintsoftBundle(result.data)
-        if (!bundle || bundle.components.length === 0 || (bundle.unreadableComponentCount ?? 0) > 0) throw new Error(mintsoftRecipeUnreadableReason(line.sku, 'Mintsoft returned no readable bundle'))
-        return bundle.components.map((component) => ({ sku: component.sku, perUnit: component.quantity }))
+        if (result.status === 404) return { kind: 'absent' }
+        if (result.error) return { kind: 'failed' }
+        const data = result.data
+        const empty = data === null || data === undefined || data === ''
+          || (Array.isArray(data) && data.length === 0)
+          || (typeof data === 'object' && !Array.isArray(data) && Object.keys(data as object).length === 0)
+        if (empty) return { kind: 'absent' }
+        const bundle = normalizeMintsoftBundle(data)
+        if (!bundle || bundle.components.length === 0 || (bundle.unreadableComponentCount ?? 0) > 0) return { kind: 'unreadable' }
+        return { kind: 'components', components: bundle.components.map((component) => ({ sku: component.sku, perUnit: component.quantity, ...(component.externalProductId ? { externalProductId: component.externalProductId } : {}) })) }
       })()
-      recipes.set(productId, pending)
+      reads.set(productId, pending)
     }
     return pending
   }
@@ -821,8 +834,16 @@ async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOr
   for (const line of lines) {
     const productId = line.kit?.externalProductId?.trim()
     if (!line.kit || !productId || !(line.quantity > 0)) { out.push(line); continue }
-    const components = await read(line, productId)
-    out.push({ ...line, kit: { components } })
+    const found = await read(productId)
+    if (found.kind === 'failed') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'the read of its bundle failed'), false)
+    if (found.kind === 'unreadable') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'Mintsoft returned a bundle IMS cannot read'), true)
+    if (found.kind === 'absent') {
+      // Not a bundle in Mintsoft: the pinned IMS recipe, as for an unlinked kit (it is refused below, in the planner's check, when there is none).
+      if (!line.kit.components?.length) throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'its product is not a bundle in Mintsoft and IMS has no readable recipe for it'), true)
+      out.push({ ...line, kit: { components: line.kit.components } })
+      continue
+    }
+    out.push({ ...line, kit: { components: found.components } })
   }
   return out
 }
@@ -851,8 +872,10 @@ export function planMintsoftItemAmendments(
     const sku = line.sku?.trim()
     if (!sku) return
     const existing = desired.get(sku)
-    if (existing) existing.quantity += line.quantity
-    else desired.set(sku, { quantity: line.quantity, line })
+    if (existing) {
+      existing.quantity += line.quantity
+      if (!existing.line.externalProductId && line.externalProductId) existing.line = { ...existing.line, externalProductId: line.externalProductId }
+    } else desired.set(sku, { quantity: line.quantity, line })
   }
   for (const line of desiredLines) {
     // A kit is never sent to /Items: it is its components (Mintsoft's own recipe for a linked kit, IMS's pinned recipe for an unlinked one), diffed against the rows like any line.
@@ -883,6 +906,9 @@ export function planMintsoftItemAmendments(
       adds.push({ kind: 'add', line: wanted.line, quantity: wanted.quantity })
       continue
     }
+    // Rows that already add up to the wanted total are left exactly as they are (Mintsoft keeps one row per source, e.g. a component of two kits): no
+    // consolidation, no write. Only a total that differs is consolidated into the first row (raised/lowered first, the duplicates deleted last).
+    if (have.reduce((sum, item) => sum + item.Quantity, 0) === wanted.quantity) continue
     const [primary, ...duplicates] = have
     for (const dup of duplicates) deletes.push({ kind: 'delete', itemId: dup.ID })
     if (primary.Quantity !== wanted.quantity) {
@@ -900,6 +926,9 @@ function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number,
     UnitPriceVat: round2(line.unitPriceVat),
     Details: (line.description ?? '').slice(0, 255),
   }
+  // A kit component read from Mintsoft's own recipe carries its Mintsoft ProductId (the form proven live for an add on an existing order).
+  const productId = line.externalProductId ? Number.parseInt(line.externalProductId, 10) : NaN
+  if (Number.isFinite(productId) && productId > 0) payload.ProductId = productId
   const warehouseId = Number.parseInt(externalWarehouseId, 10)
   if (Number.isFinite(warehouseId)) payload.WarehouseId = warehouseId
   return payload
