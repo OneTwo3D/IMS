@@ -175,13 +175,52 @@ test('a failing return with no parseable timestamp holds the cursor and never le
   )
 })
 
-test('re-reading an imported return is an inbox upsert on the unique return key and books no stock', async () => {
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync(new URL('../lib/connectors/mintsoft/sync/returns-sync.ts', import.meta.url), 'utf8')
-  assert.match(src, /connector_externalReturnId/)
-  assert.match(src, /wmsReturnsInbox\.upsert/)
-  assert.doesNotMatch(src, /stockMovement|stockLayer|inventoryLevel|restock\w*\(/i)
-  // The update branch never touches status, so an already-restocked return stays restocked when re-read.
-  const update = src.slice(src.indexOf('update: {', src.indexOf('wmsReturnsInbox.upsert')), src.indexOf('select: {', src.indexOf('update: {', src.indexOf('wmsReturnsInbox.upsert'))))
-  assert.doesNotMatch(update, /status:/)
+test('the cursor never moves earlier than the previous cursor, and a failure stamped after the run start holds it', () => {
+  const since = new Date('2026-04-20T10:00:00.000Z')
+  const previousCursor = new Date('2026-04-20T10:15:00.000Z')
+  const startedAt = new Date('2026-04-21T10:00:00.000Z')
+  assert.deepEqual(
+    returnsSync.resolveMintsoftReturnsNextCursor({ since, startedAt, earliestFailedReceivedAt: new Date('2026-01-01T00:00:00.000Z'), replayFullWindow: false }),
+    previousCursor,
+  )
+  const skewed = returnsSync.recordMintsoftReturnFailure({ earliestFailedReceivedAt: null, replayFullWindow: false }, '2026-04-21T10:30:00.000Z', startedAt)
+  assert.equal(skewed.replayFullWindow, true)
+})
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+function fakeTx(existing: { id: string; productId: string | null; sku: string | null; erasedAt: Date | null } | null) {
+  const calls: Array<{ op: string; args: Record<string, any> }> = []
+  return {
+    calls,
+    wmsReturnsInbox: {
+      findUnique: async (args: Record<string, any>) => { calls.push({ op: 'findUnique', args }); return existing },
+      upsert: async (args: Record<string, any>) => { calls.push({ op: 'upsert', args }); return { id: 'r1', productId: args.update.productId, sku: args.update.sku, erasedAt: null } },
+    },
+  }
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+const polled = { connector: 'mintsoft', externalReturnId: '42', orderId: 'o1', productId: null, sku: 'RENAMED', qty: 9, reason: null, reference: 'x', warehouseId: 'w1', receivedAt: null, rawPayload: {}, status: 'NEW' }
+
+test('re-reading an operator-handled return writes nothing to its inbox row', async () => {
+  for (const status of ['RESTOCKED', 'UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
+    const tx = fakeTx({ id: 'r1', productId: 'p1', sku: 'OLD', erasedAt: null })
+    const saved = await returnsSync.writeMintsoftReturnInboxRow(tx as never, {
+      inboxKey: { k: 1 } as never, locked: { status, warehouseId: 'w2' }, create: polled as never, bindingWarehouseId: 'w1', now: new Date(),
+    })
+    assert.equal(tx.calls.some((c) => c.op === 'upsert'), false, status)
+    assert.equal(saved.productId, 'p1')
+    assert.equal(saved.sku, 'OLD')
+  }
+})
+
+test('a NEW (or absent) return row is still refreshed from the warehouse record', async () => {
+  const tx = fakeTx(null)
+  await returnsSync.writeMintsoftReturnInboxRow(tx as never, { inboxKey: { k: 1 } as never, locked: { status: 'NEW', warehouseId: 'w0' }, create: polled as never, bindingWarehouseId: 'w1', now: new Date() })
+  const up = tx.calls.find((c) => c.op === 'upsert')!
+  assert.equal(up.args.update.sku, 'RENAMED')
+  assert.equal(up.args.update.warehouseId, 'w1')
+  assert.equal('status' in up.args.update, false)
+  const tx2 = fakeTx(null)
+  await returnsSync.writeMintsoftReturnInboxRow(tx2 as never, { inboxKey: { k: 1 } as never, locked: null, create: polled as never, bindingWarehouseId: 'w1', now: new Date() })
+  assert.equal(tx2.calls.some((c) => c.op === 'upsert'), true)
 })

@@ -100,13 +100,57 @@ export function selectMintsoftReturnBinding(
 export type MintsoftReturnFailureState = { earliestFailedReceivedAt: Date | null; replayFullWindow: boolean }
 
 /** Fold one failed return into the run's failure state: the earliest parseable failure is kept; an unplaceable one holds the cursor. */
-export function recordMintsoftReturnFailure(state: MintsoftReturnFailureState, receivedAt: string | null): MintsoftReturnFailureState {
+export function recordMintsoftReturnFailure(state: MintsoftReturnFailureState, receivedAt: string | null, notAfter?: Date): MintsoftReturnFailureState {
   const failedAt = parseReceivedAt(receivedAt)
-  if (!failedAt) return { ...state, replayFullWindow: true }
+  // A received time after the run's own start is impossible: timestamp skew (offsetless local time), so it is not trusted and holds the cursor.
+  if (!failedAt || (notAfter && failedAt > notAfter)) return { ...state, replayFullWindow: true }
   if (!state.earliestFailedReceivedAt || failedAt < state.earliestFailedReceivedAt) {
     return { ...state, earliestFailedReceivedAt: failedAt }
   }
   return state
+}
+
+export type MintsoftReturnInboxSaved = { id: string; productId: string | null; sku: string | null; erasedAt: Date | null }
+export type MintsoftReturnInboxLockedRow = { status: string; warehouseId: string | null } | null
+
+/**
+ * Writes the inbox row for one polled return. The status is the one read UNDER the row lock. A row an operator has already acted on (any status
+ * other than NEW) is never rewritten: its product, SKU, qty, order and warehouse stay as the operator's action (and any booked stock) left them,
+ * so re-reading the same return on a later run is a no-op for it. Only a NEW row is refreshed from the warehouse.
+ */
+export async function writeMintsoftReturnInboxRow(
+  tx: Pick<Prisma.TransactionClient, 'wmsReturnsInbox'>,
+  input: {
+    inboxKey: Prisma.WmsReturnsInboxWhereUniqueInput
+    locked: MintsoftReturnInboxLockedRow
+    create: Prisma.WmsReturnsInboxUncheckedCreateInput
+    bindingWarehouseId: string | null
+    now: Date
+  },
+): Promise<MintsoftReturnInboxSaved> {
+  const select = { id: true, productId: true, sku: true, erasedAt: true }
+  if (input.locked && input.locked.status !== 'NEW') {
+    const untouched = await tx.wmsReturnsInbox.findUnique({ where: input.inboxKey, select })
+    if (untouched) return untouched
+  }
+  const fields: Prisma.WmsReturnsInboxUncheckedUpdateInput = { ...input.create }
+  delete fields.connector
+  delete fields.externalReturnId
+  delete fields.status
+  return tx.wmsReturnsInbox.upsert({
+    where: input.inboxKey,
+    create: input.create,
+    update: {
+      ...fields,
+      warehouseId: resolveMintsoftReturnWarehouseId({
+        existingStatus: input.locked?.status ?? null,
+        existingWarehouseId: input.locked?.warehouseId ?? null,
+        bindingWarehouseId: input.bindingWarehouseId,
+      }),
+      updatedAt: input.now,
+    },
+    select,
+  })
 }
 
 export function resolveMintsoftReturnsNextCursor(params: {
@@ -123,7 +167,8 @@ export function resolveMintsoftReturnsNextCursor(params: {
     next = previousCursor
   }
   if (params.earliestFailedReceivedAt && params.earliestFailedReceivedAt < next) {
-    next = params.earliestFailedReceivedAt
+    // Never earlier than the previous cursor: the same window already returns the failure again, so going further back only re-reads more.
+    next = params.earliestFailedReceivedAt < previousCursor && previousCursor < next ? previousCursor : params.earliestFailedReceivedAt
   }
 
   return next
@@ -443,12 +488,13 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
           }
           // THE INBOX ROW IS LOCKED TOO (after the orders, the erasure's own order: orders, then linked rows) and its marker re-read under that lock: a return with no
           // order link has no order lock to wait on, and an erasure committing after the unlocked read above would otherwise be missed.
-          const lockedRow = await tx.$queryRaw<Array<{ erasedAt: Date | null }>>`SELECT "erasedAt" FROM "wms_returns_inbox" WHERE "connector" = 'mintsoft' AND "externalReturnId" = ${record.externalReturnId} FOR UPDATE`
+          const lockedRow = await tx.$queryRaw<Array<{ erasedAt: Date | null; status: string; warehouseId: string | null }>>`SELECT "erasedAt", "status"::text AS "status", "warehouseId" FROM "wms_returns_inbox" WHERE "connector" = 'mintsoft' AND "externalReturnId" = ${record.externalReturnId} FOR UPDATE`
           if (lockedRow[0]?.erasedAt) orderErased = true
           const reason = orderErased ? null : reasonText
           const rawPayload = (orderErased ? {} : (record.raw ?? {})) as Prisma.InputJsonValue
-          const saved = await tx.wmsReturnsInbox.upsert({
-            where: inboxKey,
+          const saved = await writeMintsoftReturnInboxRow(tx, {
+            inboxKey,
+            locked: lockedRow[0] ?? null,
             create: {
               connector: 'mintsoft',
               externalReturnId: record.externalReturnId,
@@ -463,28 +509,8 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
               rawPayload,
               status: 'NEW',
             },
-            update: {
-              orderId: effectiveOrderId,
-              productId: product?.id ?? null,
-              sku: trimToNull(record.sku),
-              qty,
-              reason,
-              reference,
-              warehouseId: resolveMintsoftReturnWarehouseId({
-                existingStatus: existing?.status ?? null,
-                existingWarehouseId: existing?.warehouseId ?? null,
-                bindingWarehouseId: binding?.warehouseId ?? null,
-              }),
-              receivedAt,
-              rawPayload,
-              updatedAt: now,
-            },
-            select: {
-              id: true,
-              productId: true,
-              sku: true,
-              erasedAt: true,
-            },
+            bindingWarehouseId: binding?.warehouseId ?? null,
+            now,
           })
           // THE SYNC LOG ROW IS WRITTEN IN THIS SAME TRANSACTION, under the same order lock, with the same decision: a log row used to carry the raw
           // warehouse payload only when the effective order is NOT erased. For an erased order it carries identity-free structured fields only.
@@ -536,7 +562,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
         }
       } catch (error) {
         counters.errors += 1
-        const failures = recordMintsoftReturnFailure({ earliestFailedReceivedAt, replayFullWindow }, record.receivedAt)
+        const failures = recordMintsoftReturnFailure({ earliestFailedReceivedAt, replayFullWindow }, record.receivedAt, startedAt)
         earliestFailedReceivedAt = failures.earliestFailedReceivedAt
         replayFullWindow = failures.replayFullWindow
         await writeReturnsErrorLog(job.id, record, error)
