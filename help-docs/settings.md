@@ -471,7 +471,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/product-sync-marks` | Sends the shop and warehouse sync owed by products edited by CSV, 25 products per run | Every 5 min | On |
 | `/api/cron/reallocation-sweep` | Re-run allocation for processing orders left short | Every 15 min | On |
 | `/api/cron/invariant-check` | Scheduled data-integrity check (see below) | Daily at 04:00 | On |
-| `/api/cron/read-sync-liveness` | Hourly check that every read feed that keeps IMS current (store order sweep, warehouse despatch poll and status refresh, account balance snapshots, tax rates, chart refresh) has succeeded recently; alerts administrators once per breach | Hourly (at :25) | On |
+| `/api/cron/read-sync-liveness` | Hourly check that every read feed that keeps IMS current (store order sweep, warehouse despatch poll and status refresh, account balance snapshots, tax rates, chart refresh, and the optional Mintsoft returns sync and product verification while their jobs are on) has succeeded recently; alerts administrators once per breach | Hourly (at :25) | On |
 | `/api/cron/writers-check` | Hourly record of whether IMS and another system could both write the same thing; for the switchover only | Hourly (at :40) | Off |
 | `/api/cron/invoice-documents` | Fetch the customer invoice PDF from the ledger for storefront orders after a set start date, and for any historic order a customer has asked for (when on-demand fetch is on) | Every 15 min | Off |
 | `/api/cron/backup` | Database backup (also controlled from Backup & Restore) | Daily at 01:00 | Off until you switch it on |

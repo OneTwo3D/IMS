@@ -30,6 +30,7 @@ import {
   READINESS_GATE_EXIT_CODES,
   READINESS_PHASES,
   READ_SYNC_SCHEMA_VERSION,
+  OPTIONAL_READ_SYNC_STREAMS,
   REQUIRED_READ_SYNC_STREAMS,
   REHEARSAL_CLOCK_SKEW_MS,
   REHEARSAL_MAX_AGE_DAYS,
@@ -682,7 +683,10 @@ export function assessReadSyncStatus(run: { exitCode: number | null; stdout: str
   for (const entry of root.entries) {
     const name = entry.stream
     tally[entry.state] = (tally[entry.state] ?? 0) + 1
-    if (!(REQUIRED_READ_SYNC_STREAMS as readonly string[]).includes(name)) { problems.push(`read-sync reports a stream ${name} that is not in the required catalogue`); continue }
+    const optional = (OPTIONAL_READ_SYNC_STREAMS as readonly string[]).includes(name)
+    // An optional stream that is switched off is not monitored and is not a reason to withhold a go.
+    if (optional && entry.state === 'off') continue
+    if (!optional && !(REQUIRED_READ_SYNC_STREAMS as readonly string[]).includes(name)) { problems.push(`read-sync reports a stream ${name} that is not in the required catalogue`); continue }
     const key = `${name}/${entry.instance ?? ''}`
     if (seen.has(key)) return unreadable(`read-sync entry ${key} is listed twice`)
     seen.add(key)

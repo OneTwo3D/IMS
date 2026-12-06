@@ -3,7 +3,8 @@
  *
  * IMS is kept current by feeds that only READ from a vendor: the WooCommerce order sweep, the Mintsoft
  * stock sync, the Mintsoft despatch poll, the Mintsoft order-status refresh, the Xero balance-snapshot
- * pull and the Xero tax-rate read. A feed that stops looks exactly like a feed that is working and has
+ * pull, the Xero tax-rate read and the Xero chart refresh, plus two optional feeds (the Mintsoft returns sync and
+ * product verification) that are monitored only while their jobs are switched on. A feed that stops looks exactly like a feed that is working and has
  * nothing new to say, so each one carries a LAST-SUCCESS timestamp that is written only by a run that
  * finished its read cleanly - separate from any last-attempt column, which advances on failures too.
  *
@@ -25,13 +26,43 @@ export const READ_SYNC_STREAM_IDS = [
   'xero-tax-rates',
   'xero-chart-of-accounts',
 ] as const
-export type ReadSyncStreamId = (typeof READ_SYNC_STREAM_IDS)[number]
+/**
+ * Streams that are monitored only while the operator has switched their scheduled job on. They are off by
+ * default, so a switched-off one is reported as `off` but is NOT a problem: it does not move the status
+ * exit code and the go/no-go gate accepts it as off. Once switched on it is judged like any other stream.
+ */
+export const READ_SYNC_OPTIONAL_STREAM_IDS = [
+  'mintsoft-returns-sync',
+  'mintsoft-product-verify',
+] as const
+export type ReadSyncStreamId = (typeof READ_SYNC_STREAM_IDS)[number] | (typeof READ_SYNC_OPTIONAL_STREAM_IDS)[number]
+
+/** Every stream id, required and optional. */
+export const READ_SYNC_ALL_STREAM_IDS: readonly ReadSyncStreamId[] = [...READ_SYNC_STREAM_IDS, ...READ_SYNC_OPTIONAL_STREAM_IDS]
+
+/**
+ * WHAT IS DELIBERATELY NOT A STREAM, AND WHY. Each is a decision, not an omission.
+ * - mintsoft-webhook-sweeper: event-driven. It drains booked-in events that already exist; a quiet spell means
+ *   nothing arrived, which is not a failure, and a silence alarm on it would fire on every quiet weekend. It records
+ *   no run of its own (no stamp, no sync-job row), so a "sweeper run missing" check has nothing to read.
+ * - booked-in ASN receipts: webhook-driven for the same reason. Overdue ASNs are already alarmed by the WMS watchdog.
+ * - mintsoft-bundle-verify: it writes no sync-job row and no stamp, only an activity-log line that is written whether
+ *   the run was clean or not, so there is no clear success record to read.
+ */
+export const READ_SYNC_EXCLUDED_FEEDS: ReadonlyArray<{ feed: string; why: string }> = [
+  { feed: 'Mintsoft webhook sweeper', why: 'event-driven: silence means no events arrived, not that anything failed, and the sweeper records no run of its own to check' },
+  { feed: 'Mintsoft booked-in ASN receipts', why: 'webhook-driven: silence is not failure, and the WMS watchdog already alerts on overdue ASNs' },
+  { feed: 'Mintsoft bundle verification', why: 'it records no run outcome (no sync-job row and no stamp, only an activity-log line written for clean and failed runs alike), so there is no success record to read' },
+]
+
+/** The sync-job types a stream reads its last success from. */
+export type ReadSyncJobType = 'DISPATCH_SYNC' | 'RETURNS_SYNC' | 'PRODUCT_VERIFY'
 
 /** Where a stream's last-success timestamp is stored. */
 export type ReadSyncSource =
   | { kind: 'setting'; key: string }
   | { kind: 'binding-column'; column: 'lastStockSyncSuccessAt' }
-  | { kind: 'sync-job'; connector: 'mintsoft'; jobType: 'DISPATCH_SYNC' }
+  | { kind: 'sync-job'; connector: 'mintsoft'; jobType: ReadSyncJobType; scheduledOnly?: boolean }
 
 /** How a stream's age limit is derived. */
 export type ReadSyncMaxAge =
@@ -56,6 +87,10 @@ export type ReadSyncStreamDef = {
   rationale: string
   /** Who raises the alarm for this stream. */
   alarm: 'read-sync-liveness' | 'wms-watchdog'
+  /** Optional streams are off by default; switched off is reported as off and is not a problem. */
+  optional?: boolean
+  /** A stream that cannot run without an active Mintsoft returns binding or warehouse binding. */
+  needs?: 'returns-binding' | 'warehouse-binding'
 }
 
 const MINUTE_MS = 60_000
@@ -99,7 +134,7 @@ export const READ_SYNC_OWNED_SETTING_KEYS: readonly string[] = [
   XERO_BALANCE_SNAPSHOT_LAST_SUCCESS_SETTING,
   XERO_CHART_OF_ACCOUNTS_LAST_SUCCESS_SETTING,
   READ_SYNC_FIRST_EVALUATED_SETTING,
-  ...READ_SYNC_STREAM_IDS.map(readSyncAlertedSettingKey),
+  ...READ_SYNC_ALL_STREAM_IDS.map(readSyncAlertedSettingKey),
 ]
 
 export const READ_SYNC_STREAMS: readonly ReadSyncStreamDef[] = [
@@ -187,6 +222,34 @@ export const READ_SYNC_STREAMS: readonly ReadSyncStreamDef[] = [
     rationale: 'a day and a half: one missed daily run is the first thing that is not explained by the schedule',
     alarm: 'read-sync-liveness',
   },
+  {
+    id: 'mintsoft-returns-sync',
+    label: 'Mintsoft returns sync',
+    plugin: 'mintsoft',
+    cronSlug: 'mintsoft-returns-sync',
+    source: { kind: 'sync-job', connector: 'mintsoft', jobType: 'RETURNS_SYNC', scheduledOnly: true },
+    maxAge: { kind: 'fixed', ms: 6 * HOUR_MS },
+    cadence: 'hourly at 15 past (the mintsoft-returns-sync job; off by default, and monitored only while it is switched on)',
+    successMeans: 'the scheduled run finished with job status SUCCEEDED, which excludes a run that had per-return errors or failed; a run that found no returns counts, and a run that was skipped (no returns binding) writes no job and does not',
+    rationale: 'six missed hourly runs, long enough to ride out a Mintsoft outage',
+    alarm: 'read-sync-liveness',
+    optional: true,
+    needs: 'returns-binding',
+  },
+  {
+    id: 'mintsoft-product-verify',
+    label: 'Mintsoft product verification',
+    plugin: 'mintsoft',
+    cronSlug: 'mintsoft-product-verify',
+    source: { kind: 'sync-job', connector: 'mintsoft', jobType: 'PRODUCT_VERIFY', scheduledOnly: true },
+    maxAge: { kind: 'fixed', ms: 36 * HOUR_MS },
+    cadence: 'daily at 03:00 (the mintsoft-product-verify job; off by default, and monitored only while it is switched on)',
+    successMeans: 'the scheduled run finished with job status SUCCEEDED, which excludes a run with per-product errors or one that failed; a run that found no mismatches counts, and a run on demand, for chosen SKUs only or by an operator, does not',
+    rationale: 'a day and a half: one missed daily run is the first thing that is not explained by the schedule',
+    alarm: 'read-sync-liveness',
+    optional: true,
+    needs: 'warehouse-binding',
+  },
 ]
 
 export function getReadSyncStream(id: ReadSyncStreamId): ReadSyncStreamDef {
@@ -219,7 +282,7 @@ export const READ_SYNC_STATUS_EXIT_CODES: readonly ReadSyncStatusExitCode[] = [
   { code: 1, name: 'stale', meaning: 'at least one stream that is switched on last succeeded longer ago than its limit (or has a last-success time in the future, which is not believed)' },
   { code: 6, name: 'unscheduled', meaning: 'a job this report depends on is switched off, or enabled but without an active entry the scheduler would write in a complete managed crontab block (the alarm job, the job behind a stream that is switched on, and the wms-watchdog job while the stock sync is in play), or the crontab could not be read; a newly registered job is only scheduled by Settings > System > Scheduler > Save & Apply; no stream is stale' },
   { code: 2, name: 'never', meaning: 'at least one stream that is switched on has no successful run recorded; no stream is stale' },
-  { code: 4, name: 'off', meaning: 'at least one stream is switched off or cannot run (plugin disabled, scheduled job disabled, not connected, no active binding), so it is not keeping IMS current; no stream that is switched on is stale, without a success or unscheduled' },
+  { code: 4, name: 'off', meaning: 'at least one required stream is switched off or cannot run (plugin disabled, scheduled job disabled, not connected, no active binding), so it is not keeping IMS current; no stream that is switched on is stale, without a success or unscheduled. An optional stream (the Mintsoft returns sync and product verification, which are off by default) that is switched off is shown as off but is not counted here' },
   { code: 0, name: 'ok', meaning: 'every stream is switched on and last succeeded within its limit' },
 ]
 
@@ -301,6 +364,8 @@ export const READ_SYNC_DOC_BLOCKS: Record<ReadSyncDocBlockId, string> = {
     'During a parallel run IMS only reads from WooCommerce, Mintsoft and Xero, and a feed that has stopped looks exactly like a feed that has nothing new to say. So every read feed records the time of its last SUCCESSFUL run, separately from the time of its last attempt (an attempt that failed does not move it, and a run that legitimately found nothing new does), and a feed whose last success is older than its limit is reported as stale. A stale feed means the data IMS holds from that source may be old; it does not show that any record is wrong.',
     '',
     `The \`${READ_SYNC_ALARM_CRON_SLUG}\` scheduled job (hourly, on by default) raises an admin notification and a WARNING activity entry once per breach for every feed except the Mintsoft stock sync, whose alert is raised by the existing \`wms-watchdog\` job. A feed that has never recorded a success is only alarmed once its limit has passed since the job first ran, so a fresh deployment does not alarm for a feed that has not yet had its first scheduled run.`,
+    '',
+    `The Mintsoft returns sync and the Mintsoft product verification are optional feeds: their jobs are off by default, and a feed whose job is switched off is shown as off and is not monitored (it does not change the exit code and is not a reason to withhold a go). Once the job is switched on the feed is judged like any other. These feeds are deliberately not covered: ${READ_SYNC_EXCLUDED_FEEDS.map((row) => `the ${row.feed} (${row.why})`).join('; ')}.`,
   ].join('\n'),
   streams: [
     '| Feed | Expected cadence | Counts as a success when | Stale after | Alarm raised by |',

@@ -20,7 +20,7 @@
  * crontab (a child process) and nothing else. The report builder is injected, so the tests drive it directly.
  */
 
-import { READ_SYNC_ALARM_CRON_SLUG, READ_SYNC_STREAMS, READ_SYNC_STREAM_IDS, READ_SYNC_STATUS_SCHEMA_VERSION, type ReadSyncStreamId } from '@/lib/ops/read-sync-liveness-constants'
+import { READ_SYNC_ALARM_CRON_SLUG, READ_SYNC_ALL_STREAM_IDS, READ_SYNC_STREAMS, READ_SYNC_STATUS_SCHEMA_VERSION, type ReadSyncStreamId } from '@/lib/ops/read-sync-liveness-constants'
 import type { ReadSyncReport } from '@/lib/ops/read-sync-status'
 import { READ_SYNC_FUTURE_TOLERANCE_MS } from '@/lib/ops/read-sync-liveness'
 import { isStreamStamp } from '@/lib/reconciliation-pack/compare'
@@ -62,7 +62,7 @@ const JOB_SLUGS: ReadonlySet<string> = new Set([
   READ_SYNC_ALARM_CRON_SLUG,
   WATCHDOG_JOB_SLUG,
 ])
-const STREAM_IDS: ReadonlySet<string> = new Set(READ_SYNC_STREAM_IDS)
+const STREAM_IDS: ReadonlySet<string> = new Set(READ_SYNC_ALL_STREAM_IDS)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

@@ -14,7 +14,9 @@ import {
   READ_SYNC_STATUS_EXIT_CODES,
   READ_SYNC_STATUS_SCHEMA_VERSION,
   READ_SYNC_STREAMS,
-  READ_SYNC_STREAM_IDS,
+  READ_SYNC_ALL_STREAM_IDS,
+  READ_SYNC_EXCLUDED_FEEDS,
+  READ_SYNC_OPTIONAL_STREAM_IDS,
   bindingStaleAfterMs,
   buildReadSyncAlert,
   type ReadSyncStreamId,
@@ -66,6 +68,9 @@ function allOnInputs(overrides: Partial<ReadSyncInputs> = {}): ReadSyncInputs {
     cronEnabled,
     bindings: [{ id: 'b1', warehouseCode: 'MS1', syncFrequencyMinutes: 60, lastStockSyncSuccessAt: ago(HOUR / 2) }],
     lastDispatchSuccessAt: ago(HOUR / 2),
+    lastScheduledJobSuccessAt: { RETURNS_SYNC: ago(HOUR / 2), PRODUCT_VERIFY: ago(HOUR / 2) },
+    activeWarehouseBindingCount: 1,
+    returnsBindingCount: 1,
     cronJobDefs: registryDefs(),
     cronSchedules: {},
     ...overrides,
@@ -119,8 +124,8 @@ test('a non-positive limit is a programming error, not a verdict', () => {
 })
 
 test('the stream table: ids unique, each source and limit well formed, each registered job exists', () => {
-  assert.deepEqual([...new Set(READ_SYNC_STREAMS.map((def) => def.id))].sort(), [...READ_SYNC_STREAM_IDS].sort())
-  assert.equal(READ_SYNC_STREAMS.length, READ_SYNC_STREAM_IDS.length)
+  assert.deepEqual([...new Set(READ_SYNC_STREAMS.map((def) => def.id))].sort(), [...READ_SYNC_ALL_STREAM_IDS].sort())
+  assert.equal(READ_SYNC_STREAMS.length, READ_SYNC_ALL_STREAM_IDS.length)
   const slugs = new Set(getAllCronJobs().map((job) => job.slug))
   let checked = 0
   for (const def of READ_SYNC_STREAMS) {
@@ -157,8 +162,8 @@ test('the stock-sync verdict equals the watchdog verdict for every cadence and a
 test('[report names every stream] a fully fresh install reports every stream fresh and exits 0', () => {
   const report = assembleReadSyncReport(allOnInputs(), NOW)
   const seen = new Set(report.entries.map((entry) => entry.stream))
-  console.log(`precondition: ${report.entries.length} entries covering ${seen.size} of ${READ_SYNC_STREAM_IDS.length} streams`)
-  for (const id of READ_SYNC_STREAM_IDS) assert.ok(seen.has(id), `the report ignores ${id}`)
+  console.log(`precondition: ${report.entries.length} entries covering ${seen.size} of ${READ_SYNC_ALL_STREAM_IDS.length} streams`)
+  for (const id of READ_SYNC_ALL_STREAM_IDS) assert.ok(seen.has(id), `the report ignores ${id}`)
   assert.equal(report.counts.fresh, report.entries.length)
   assert.equal(readSyncStatusExitCode(report), 0)
   assert.match(renderReadSyncStatusText(report), /^CURRENT:/)
@@ -175,8 +180,10 @@ test('[report names every stream] stopping each stream in turn turns the report 
       inputs = { ...base, settings }
     } else if (def.source.kind === 'binding-column') {
       inputs = { ...base, bindings: [{ id: 'b1', warehouseCode: 'MS1', syncFrequencyMinutes: 60, lastStockSyncSuccessAt: ago(bindingStaleAfterMs(60) + 1000) }] }
-    } else {
+    } else if (def.source.jobType === 'DISPATCH_SYNC') {
       inputs = { ...base, lastDispatchSuccessAt: ago(2 * HOUR + 1000) }
+    } else {
+      inputs = { ...base, lastScheduledJobSuccessAt: { ...base.lastScheduledJobSuccessAt, [def.source.jobType]: ago((def.maxAge.kind === 'fixed' ? def.maxAge.ms : 0) + 1000) } }
     }
     const report = assembleReadSyncReport(inputs, NOW)
     const stale = report.entries.filter((entry) => entry.state === 'stale').map((entry) => entry.stream)
@@ -274,7 +281,7 @@ test('[exit code] the CLI returns the table codes: 0, 1, 3 (usage) and 5 (failur
 test('alert text says only what the stamp shows, names no unconditional action, and is single-sourced per stream', () => {
   const forbidden = /\b(nothing was|no data was lost|you must (reverse|void|delete|re-?post|credit)|re-?post|void it|delete it)\b/i
   let texts = 0
-  for (const id of READ_SYNC_STREAM_IDS as readonly ReadSyncStreamId[]) {
+  for (const id of READ_SYNC_ALL_STREAM_IDS as readonly ReadSyncStreamId[]) {
     const max = id === 'mintsoft-stock-sync' ? 3 * HOUR : 36 * HOUR
     const stale = buildReadSyncAlert({ stream: id, state: 'stale', lastSuccessAt: '2026-10-06T00:00:00.000Z', maxAgeMs: max, trackedSince: null })
     const never = buildReadSyncAlert({ stream: id, state: 'never', lastSuccessAt: null, maxAgeMs: max, trackedSince: '2026-10-01T00:00:00.000Z' })
@@ -288,12 +295,12 @@ test('alert text says only what the stamp shows, names no unconditional action, 
     assert.match(never.message, /No successful run .* has been recorded since liveness tracking began on 2026-10-01/)
   }
   console.log(`precondition: ${texts} alert texts checked`)
-  assert.equal(texts, READ_SYNC_STREAM_IDS.length * 2)
+  assert.equal(texts, READ_SYNC_ALL_STREAM_IDS.length * 2)
   const future = buildReadSyncAlert({ stream: 'xero-tax-rates', state: 'stale', lastSuccessAt: '2027-01-01T00:00:00.000Z', maxAgeMs: 6 * HOUR, trackedSince: null, futureTimestamp: true })
   assert.match(future.message, /later than the clock/)
 })
 
-const NEEDED = ['read-sync-liveness', 'wc-reconcile', 'mintsoft-dispatch-sync', 'wms-order-status', 'account-balance-snapshot', 'xero-chart-sync', 'xero-tax-rate-drift', 'mintsoft-stock-sync', 'wms-watchdog']
+const NEEDED = ['read-sync-liveness', 'mintsoft-returns-sync', 'mintsoft-product-verify', 'wc-reconcile', 'mintsoft-dispatch-sync', 'wms-order-status', 'account-balance-snapshot', 'xero-chart-sync', 'xero-tax-rate-drift', 'mintsoft-stock-sync', 'wms-watchdog']
 const ENV_FILE = '/opt/ims/.env'
 // Assembled at run time: a fixture value, not a credential (and not a literal a secret scanner would flag).
 const LITERAL_CRON_SECRET = ['fixture', 'cron', 'value', String(NOW.getUTCFullYear())].join('_')
@@ -444,4 +451,58 @@ test('[scheduler] CRLF and lone-CR crontabs: a complete block is scheduled, a da
   assert.deepEqual(verdict(commented).missing, ['read-sync-liveness'])
   const twoBlocks = crlf + good.replace(/\n/g, '\r\n')
   assert.notEqual(verdict(twoBlocks).blockProblem, null)
+})
+
+test('[optional streams] returns sync and product verify are monitored only while switched on; off is shown but is not a problem', () => {
+  const base = allOnInputs()
+  for (const id of READ_SYNC_OPTIONAL_STREAM_IDS) {
+    const def = READ_SYNC_STREAMS.find((candidate) => candidate.id === id)!
+    assert.equal(def.optional, true, id)
+    const off = assembleReadSyncReport({ ...base, cronEnabled: { ...base.cronEnabled, [def.cronSlug!]: false } }, NOW)
+    const entry = off.entries.find((e) => e.stream === id)!
+    assert.equal(entry.state, 'off', id)
+    assert.match(entry.detail ?? '', /scheduled job is disabled/)
+    assert.equal(off.counts.off, 1)
+    assert.equal(readSyncStatusExitCode(off), 0, `${id} switched off must not move the exit code`)
+    assert.match(renderReadSyncStatusText(off), /^CURRENT:/)
+    assert.match(renderReadSyncStatusText(off), /optional feed: not monitored while off/)
+  }
+  // A required stream that is off still exits 4 beside an optional one that is off.
+  const both = assembleReadSyncReport({ ...base, cronEnabled: { ...base.cronEnabled, 'mintsoft-returns-sync': false, 'wms-order-status': false } }, NOW)
+  assert.equal(readSyncStatusExitCode(both), 4)
+})
+
+test('[optional streams] switched on, each is judged on the last SUCCEEDED scheduled run: never, fresh, stale', () => {
+  const base = allOnInputs()
+  const cases: Array<{ id: 'mintsoft-returns-sync' | 'mintsoft-product-verify'; type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY'; limit: number }> = [
+    { id: 'mintsoft-returns-sync', type: 'RETURNS_SYNC', limit: 6 * HOUR },
+    { id: 'mintsoft-product-verify', type: 'PRODUCT_VERIFY', limit: 36 * HOUR },
+  ]
+  for (const { id, type, limit } of cases) {
+    const at = (last: Date | null) => assembleReadSyncReport({ ...base, lastScheduledJobSuccessAt: { ...base.lastScheduledJobSuccessAt, [type]: last } }, NOW).entries.find((e) => e.stream === id)!
+    assert.equal(at(null).state, 'never')
+    assert.equal(at(ago(limit - 1)).state, 'fresh')
+    assert.equal(at(ago(limit)).state, 'stale')
+    assert.equal(at(ago(limit)).maxAgeMs, limit)
+    assert.equal(readSyncStatusExitCode(assembleReadSyncReport({ ...base, lastScheduledJobSuccessAt: { [type]: null } }, NOW)), 2)
+  }
+})
+
+test('[optional streams] a switched-on stream with nothing to run on is off with a reason', () => {
+  const base = allOnInputs()
+  const noReturns = assembleReadSyncReport({ ...base, returnsBindingCount: 0 }, NOW)
+  assert.match(noReturns.entries.find((e) => e.stream === 'mintsoft-returns-sync')?.detail ?? '', /no active Mintsoft binding with returns polling/)
+  const noWarehouse = assembleReadSyncReport({ ...base, activeWarehouseBindingCount: 0 }, NOW)
+  assert.match(noWarehouse.entries.find((e) => e.stream === 'mintsoft-product-verify')?.detail ?? '', /no active Mintsoft warehouse binding/)
+  assert.equal(readSyncStatusExitCode(noReturns), 0)
+})
+
+test('[optional streams] their jobs are off by default, daily/hourly as the limits assume, and the excluded feeds are recorded', () => {
+  const jobs = new Map(getAllCronJobs().map((job) => [job.slug, job]))
+  for (const slug of ['mintsoft-returns-sync', 'mintsoft-product-verify']) assert.equal(jobs.get(slug)?.defaultEnabled, false, slug)
+  assert.equal(jobs.get('mintsoft-returns-sync')?.defaultSchedule, '15 * * * *')
+  assert.equal(jobs.get('mintsoft-product-verify')?.defaultSchedule, '0 3 * * *')
+  assert.deepEqual(READ_SYNC_EXCLUDED_FEEDS.map((row) => row.feed), ['Mintsoft webhook sweeper', 'Mintsoft booked-in ASN receipts', 'Mintsoft bundle verification'])
+  for (const row of READ_SYNC_EXCLUDED_FEEDS) assert.ok(row.why.length > 20)
+  assert.ok(!READ_SYNC_STREAMS.some((def) => def.cronSlug === 'mintsoft-webhook-sweeper' || def.cronSlug === 'mintsoft-bundle-verify'))
 })
