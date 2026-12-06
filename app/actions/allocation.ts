@@ -1546,7 +1546,7 @@ export async function releaseCompletedOrderLeftovers(
             action: 'completed_order_allocation_released',
             tag: 'sales',
             level: 'WARNING',
-            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${auditReason})${relaxedIntegrity ? '; the bundle component-set check was relaxed to shipped-coverage only for a partially shipped kit line' : ''}`,
+            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${auditReason})${relaxedIntegrity ? '; the recipe-structure check was relaxed: ${relaxedIntegrity.reason}' : ''}`,
             metadata: { reason: parsed.data.reason, warehouseCheckedAcknowledged: acknowledged, releases: plan.releases, discardedDraftCount: discarded.length, ...(relaxedIntegrity ? { recipeStructureCheckRelaxed: relaxedIntegrity } : {}) },
           },
         })
