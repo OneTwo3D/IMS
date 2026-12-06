@@ -1,5 +1,6 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
+import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -53,7 +54,7 @@ export type SwitchDefinition = {
    * true), however well the settings are mapped. For a switch whose later steps are not built yet, so that turning it on cannot leave the books half-way
    * through a policy (purchase FX step 3).
    */
-  readonly turnOnBlockedUntil?: { installed: boolean; why: string }
+  readonly turnOnBlockedUntil?: { installed: boolean; why: string; /** The sentence that names what flips `installed`; defaults to the purchase FX one. */ hint?: string }
 }
 
 const BOOLEAN_VALUES = ['true', 'false'] as const
@@ -102,6 +103,8 @@ export const PURCHASE_EVENT_FX_SWITCH_KEY = 'purchase_event_fx_rates_enabled'
  * off until an admin turns it on with `npm run settings:set`.
  */
 export const PURCHASE_EVENT_FX_STEPS_COMPLETE = false
+/** Refund and credit-note support for the discount-account shape. FALSE until PR 2 of that work lands (which removes this block): with it false the coupon-discount switch cannot be turned on, so nothing is posted in that shape. */
+export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = false
 export const PURCHASE_PRICE_VARIANCE_ACCOUNT_KEY = 'xero_purchase_price_variance_account'
 export const REALISED_FX_ACCOUNT_KEY = 'xero_realised_fx_gain_loss_account'
 
@@ -188,6 +191,31 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // (it imports the database client); tests hold them equal to its keys.
   { ...booleanSwitch(INVOICE_BASIS_DEFERRAL_SWITCH_KEY, undefined, true), stampOnKey: INVOICE_BASIS_DEFERRAL_ENABLED_AT_KEY },
   booleanSwitch(REFUND_DELETE_SWITCH_KEY, undefined, true),
+  // The operator's record that the coupon-discount reclass journals (May to October, 200 to 220: posted by a tool outside IMS, so IMS holds no state for them) are posted and approved in the ledger.
+  // It is the prerequisite of the coupon-discount switch below (the refusal hook): off, nothing can turn that switch on.
+  booleanSwitch(COUPON_RECLASS_JOURNALS_POSTED_KEY, undefined, true),
+  // Coupon discounts on the discount account (lib/domain/accounting/coupon-discount-shape.ts). ADMIN: it changes the lines IMS posts to the LIVE ledger. Turning it ON stamps the instant
+  // (`stampOnKey`, the effective date): only invoices built at or after it take the new shape, so invoices already posted keep theirs (their credit notes are unchanged). Refused until the
+  // reclass journals are recorded as posted, and with Xero sync on while the discount account is unmapped. Credit notes and refunds against a new-shape invoice REFUSE until they are taught the shape.
+  {
+    ...booleanSwitch(COUPON_DISCOUNT_SWITCH_KEY, [{
+      key: COUPON_RECLASS_JOURNALS_POSTED_KEY,
+      value: 'true',
+      why: 'the coupon-discount reclass journals (200 to 220) must be posted and approved in the ledger first, or the discounts they move would be counted twice; record that with settings:set once they are',
+    }], true),
+    stampOnKey: COUPON_DISCOUNT_ENABLED_AT_KEY,
+    turnOnBlockedUntil: {
+      installed: COUPON_DISCOUNT_REFUND_SUPPORT_BUILT,
+      why: 'refund and credit-note support for the discount-account shape is not built yet, and a refund of such an invoice is refused',
+      hint: 'It stays off until that support is installed (COUPON_DISCOUNT_REFUND_SUPPORT_BUILT in lib/domain/settings/system-switches.ts).',
+    },
+    requiresMappedSettings: {
+      whenKey: 'xero_sync_enabled',
+      whenValue: 'true',
+      settings: [{ key: 'xero_discount_account', label: 'Discounts Given' }],
+      why: 'the coupon discount is posted as a negative line on the discount account; with it unmapped an invoice would keep its discount netted into sales',
+    },
+  },
   {
     ...booleanSwitch(LANDED_FLOOR_COGS_SWITCH_KEY, undefined, true),
     requiresMappedSettings: {
@@ -301,7 +329,7 @@ type ReadClient = { setting: { findUnique(args: { where: { key: string } }): Pro
 export async function crossKeyRefusal(client: ReadClient, def: SwitchDefinition, proposed: string): Promise<string | null> {
   if (isOn(def, proposed)) {
     if (def.turnOnBlockedUntil && !def.turnOnBlockedUntil.installed) {
-      return `${def.key} cannot be turned on yet: ${def.turnOnBlockedUntil.why}. It stays off until that step is installed (PURCHASE_EVENT_FX_STEPS_COMPLETE in lib/domain/settings/system-switches.ts).`
+      return `${def.key} cannot be turned on yet: ${def.turnOnBlockedUntil.why}. ${def.turnOnBlockedUntil.hint ?? 'It stays off until that step is installed (PURCHASE_EVENT_FX_STEPS_COMPLETE in lib/domain/settings/system-switches.ts).'}`
     }
     const mapped = def.requiresMappedSettings
     if (mapped) {

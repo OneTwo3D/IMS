@@ -1,4 +1,0 @@
-### Revenue deferral: no hand-post advice while the unwind is still owed (accounting)
-- A cancelled order whose invoice is gone and whose revenue-deferral unwind is still owed no longer tells the operator to post DR Inventory / CR Allocated Inventory by hand: the nightly unwind retries that reversal for the whole open debit, so a hand-posted journal would credit Allocated Inventory twice. The standing-debit record now says so, and the stranded-Allocated check stays quiet until the unwind has run and the debit still stands.
-- The stranded-Allocated advice for an order re-invoiced after the unwind now says a refund or cancel of the new live invoice relieves the debit.
-- Help docs: corrected the fully shipped re-invoiced case and documented how a partly shipped order restored in full is released.

@@ -1,1 +1,0 @@
-- Session-lock wording corrected: the pooler refusal no longer says the client handed the contaminated backend is excluded, the shared-lock-space remedy no longer claims a closed list, and the lock-holder table in docs/installation.md counts connection holders (adding the first-load archive command) instead of "four domains". The guard test now asserts the exact holder set.

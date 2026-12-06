@@ -5,6 +5,8 @@
 import { xeroPost } from './api'
 import { assertXeroLineQuantitiesKept, planXeroRoundingLine, xeroUnitDpFields, type XeroRoundingPlanInput, type XeroTaxRateOf, type XeroTotalLine } from './write-path'
 import { resolveUnitDpRoundingAccount } from './unit-dp-rounding'
+import { loadStoredXeroRateOf } from './tax-rate-lookup'
+import { XeroCouponDiscountShapeError, isXeroCouponDiscountShapeError, lineTakesDiscountShape, planCouponDiscountLines } from './coupon-discount-lines'
 import { findOrCreateContact } from './contacts'
 import { findOrCreateItem } from './items'
 import { xeroDocumentRevisionAt } from './document-revision'
@@ -161,7 +163,20 @@ export function buildSalesInvoicePayload(
   // `DiscountAmount` (absolute) or `DiscountRate` (a percentage) — we send the amount, so the generic
   // per-line `discountAmount` crosses the boundary without a lossy conversion. Only this connector
   // knows about the target system's discount representation.
-  const lineItems = data.lines.map((line: InvoiceLine) => {
+  // THE COUPON DISCOUNT SHAPE (invoice recorded in it): a line's discount is its own negative line on the discount account, the goods line is sent gross, the tax unchanged.
+  // Decided from the shape recorded on the invoice, never from a setting read here.
+  const couponShape = data.couponDiscountToAccount === true
+  if (couponShape && (data.discountAccountCode ?? '').trim() === '') {
+    throw new XeroCouponDiscountShapeError(`Sales invoice ${data.invoiceNumber ?? '(no number)'} was built to post its coupon discount on the discount account, but no discount account came with it. Nothing was sent.`)
+  }
+  const couponSplits = couponShape
+    ? planCouponDiscountLines({
+        lines: data.lines, inclusive: Boolean(data.lineAmountsIncludeTax), discountAccountCode: data.discountAccountCode as string, rateOf: taxRateOf,
+        what: `Sales invoice ${data.invoiceNumber ?? '(no number)'}`,
+      })
+    : []
+  const splitIndexes = new Set(couponSplits.map((s) => s.lineIndex))
+  const lineItems = data.lines.map((line: InvoiceLine, lineIndex: number) => {
     const xeroLine: Record<string, unknown> = {
       Description: line.description,
       ...xeroUnitDpFields(line.quantity, line.unitAmount),
@@ -169,7 +184,7 @@ export function buildSalesInvoicePayload(
       TaxType: line.taxType,
     }
     if (line.itemCode && !droppedItemCodes.has(line.itemCode)) xeroLine.ItemCode = line.itemCode
-    if (line.discountAmount && line.discountAmount > 0) {
+    if (line.discountAmount && line.discountAmount > 0 && !splitIndexes.has(lineIndex)) {
       // DiscountAmount, NOT DiscountRate. Xero accepts either on an ACCREC line, and the rate is a
       // percentage it stores to 2dp — so converting an absolute discount into one is lossy in exactly
       // the direction that loses money: £0.01 off a £1,000.00 line is 0.001%, which rounds to 0.00 and
@@ -181,6 +196,9 @@ export function buildSalesInvoicePayload(
     }
     return xeroLine
   })
+
+  // The coupon discount lines follow the goods lines (the first `data.lines.length` items stay the IMS lines, in order).
+  for (const split of couponSplits) lineItems.push(split.discountLine)
 
   // Add shipping as separate line item. When the caller supplies a
   // shippingTaxType (e.g. the order has a VAT rate), use it so shipping is
@@ -273,6 +291,21 @@ async function prepareSalesInvoicePayload(
   const rounding = await resolveUnitDpRoundingAccount({ ...salesInvoiceRoundingInput(data), what: `Sales invoice ${data.invoiceNumber ?? '(no number)'}` })
   if (!rounding.ok) return { success: false, error: rounding.error }
 
+  // The coupon discount shape needs the stored tax-rate list to prove the tax unchanged (also for a tax-inclusive document): asked BEFORE any round trip that creates something.
+  let couponShapeRateOf: XeroTaxRateOf | undefined
+  if (data.couponDiscountToAccount === true && data.lines.some(lineTakesDiscountShape)) {
+    const rates = await loadStoredXeroRateOf()
+    if (!rates.ok) return { success: false, error: `Sales invoice ${data.invoiceNumber ?? '(no number)'} cannot be posted with its coupon discount on the discount account: ${rates.error} Nothing was sent.` }
+    couponShapeRateOf = rates.rateOf
+    // Planned once here as well, so a tax type whose rate is not known refuses before the contact and item round trips.
+    try {
+      planCouponDiscountLines({ lines: data.lines, inclusive: Boolean(data.lineAmountsIncludeTax), discountAccountCode: (data.discountAccountCode ?? '').trim() || 'unset', rateOf: rates.rateOf, what: `Sales invoice ${data.invoiceNumber ?? '(no number)'}` })
+    } catch (error) {
+      if (isXeroCouponDiscountShapeError(error)) return { success: false, error: error.message }
+      throw error
+    }
+  }
+
   // Find or create the contact
   let contactName = data.contactName
   let contactEmail = data.contactEmail
@@ -319,10 +352,10 @@ async function prepareSalesInvoicePayload(
   try {
     return {
       success: true,
-      invoice: buildSalesInvoicePayload(data, status, contactResult.contactId, droppedItemCodes, baseCurrency, rounding.account, rounding.rateOf),
+      invoice: buildSalesInvoicePayload(data, status, contactResult.contactId, droppedItemCodes, baseCurrency, rounding.account, rounding.rateOf ?? couponShapeRateOf),
     }
   } catch (error) {
-    if (isXeroForeignCurrencyRateError(error) || isXeroSalesDocumentTaxTypeError(error)) return { success: false, error: error.message }
+    if (isXeroForeignCurrencyRateError(error) || isXeroSalesDocumentTaxTypeError(error) || isXeroCouponDiscountShapeError(error)) return { success: false, error: error.message }
     throw error
   }
 }

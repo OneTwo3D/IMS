@@ -1,2 +1,0 @@
-### Transfer cancel buttons visible on touch screens (UX)
-- The Edit, Cancel transfer and Cancel dispatch icon buttons on the Warehouse Transfers list were only revealed on mouse hover, so on touch screens they were invisible yet still tappable. They are now always visible and carry an accessible name. Cancel transfer and Cancel dispatch now open the standard confirmation dialog instead of a browser prompt. The Edit icon in Stock Adjustment history is always visible too.

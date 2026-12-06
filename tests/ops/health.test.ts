@@ -15,6 +15,7 @@ import {
   buildPublicHealthResponse,
   buildWmsStockSyncHealth,
   collectAdminHealth,
+  pendingAccountingEventKeysBeforeCutoff,
   createAdminHealthHandler,
   summarizeHealthStatus,
 } from '../../lib/ops/health.ts'
@@ -734,4 +735,46 @@ test('[o3d-1e7sl D8] the latest accounting batch is only "SYNCED" (ok) on the CO
   }
   console.log(`# D8 cases: ${cases.length}; relabelled: ${relabelled}`)
   assert.equal(relabelled, 1, 'only the operator-typed SYNCED row is relabelled')
+})
+
+test('accounting events check: events mirrored from a queued pre-cut-off sync row are named for exclusion; no floor means nothing is excluded', async () => {
+  const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('../../lib/security/producer-disposition-constants.ts')
+  const { OUTBOUND_GRANT_ENV } = await import('../../lib/security/outbound-write-hold-constants.ts')
+  const { buildMirroredAccountingEventIdempotencyKey } = await import('../../lib/domain/accounting/accounting-event-mirror.ts')
+  const saved = [PRODUCER_HOLD_ENFORCED_ENV, OUTBOUND_GRANT_ENV.xero, PRODUCER_CUTOFF_ENV.xero].map((key) => [key, process.env[key]] as const)
+  const row = { id: 'sl-1', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'o-1', payload: { reference: 'SO-1' } }
+  let seenWhere: unknown = null
+  let calls = 0
+  const client = {
+    accountingSyncLog: {
+      findMany: async (args: { where: unknown }) => { calls += 1; seenWhere = args.where; return [row] },
+    },
+  }
+  try {
+    delete process.env[PRODUCER_HOLD_ENFORCED_ENV]
+    assert.deepEqual(await pendingAccountingEventKeysBeforeCutoff(client, FIXED_DATE), [], 'CONTROL: switch off excludes nothing')
+    assert.equal(calls, 0, 'and reads nothing')
+
+    process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
+    process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
+    process.env[PRODUCER_CUTOFF_ENV.xero] = '2026-04-01T00:00:00Z'
+    const keys = await pendingAccountingEventKeysBeforeCutoff(client, FIXED_DATE)
+    const expected = buildMirroredAccountingEventIdempotencyKey({ syncLogId: row.id, ...row })
+    assert.ok(expected)
+    assert.ok(keys.includes(expected), 'the event mirrored from the pre-cut-off row is excluded')
+    const where = JSON.stringify(seenWhere)
+    assert.match(where, /"createdAt":\{"lt":"2026-04-01T00:00:00.000Z"\}/, 'only rows created before the live-from instant')
+    assert.match(where, /"status":\{"in":\["PENDING","PROCESSING"\]\}/, 'only rows still queued')
+  } finally {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
+  }
+})
+
+test('accounting events check: the health reader filters PENDING events by the pre-cut-off keys but keeps FAILED events counted', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile('lib/ops/health.ts', 'utf8')
+  const reader = source.slice(source.indexOf('async function getAccountingEventsHealth'))
+  assert.match(reader, /pendingAccountingEventKeysBeforeCutoff\(/)
+  assert.match(reader, /\{ status: 'FAILED' \}, \{ status: 'PENDING', \.\.\.pendingFilter \}/)
+  assert.match(reader, /where: \{ status: 'PENDING', \.\.\.pendingFilter \}/)
 })

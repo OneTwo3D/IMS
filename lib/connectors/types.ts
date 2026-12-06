@@ -255,6 +255,12 @@ export type InvoiceData = {
    */
   orderTotal?: number
   reference?: string
+  /**
+   * The SHAPE this sales invoice was built in (lib/domain/accounting/coupon-discount-shape.ts). When true, a line's per-line discount is NOT netted into the line: the line is sent at
+   * its gross and the discount is a separate negative line on `discountAccountCode` at the line's own tax type, the document's tax unchanged. Recorded on the invoice when it is built,
+   * so it never follows the switch as it stands later. Absent = the netted shape, as ever.
+   */
+  couponDiscountToAccount?: boolean
 }
 
 export type BillData = {

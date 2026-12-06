@@ -38,6 +38,7 @@ import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantit
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
+import { couponShapeCreditNoteRefusal, orderHasCouponDiscountShapeInvoice } from '@/lib/domain/accounting/coupon-discount-shape'
 import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -5237,6 +5238,9 @@ export async function createSalesOrderRefund(
     // and passes it; the RETRY path re-asks the same question at retry time, so enabling posting later
     // does not slip a stale, unfenced credit note through.
     // ---------------------------------------------------------------------------------------------
+    // An invoice posted with its coupon discount on the discount account has no credit note yet: the refunded items' discount would go back to the sales account. REFUSED, nothing created or posted.
+    // Read from the order's stamped invoice rows as well as the posted record, so a record that reads as null (in flight, unusable, not yet posted) cannot make a new-shape order look netted. Parked for the operator, not retried in a loop.
+    if (input.creditNotePostingEnabled && (postedInvoiceCodes?.couponDiscountToAccount === true || await orderHasCouponDiscountShapeInvoice(tx, so.id))) return { error: couponShapeCreditNoteRefusal(), quarantine: true as const }
     if (input.creditNotePostingEnabled) {
       const postingRates = postedAwareRateIndex(
         await tx.taxRate.findMany({
@@ -6677,7 +6681,12 @@ export async function retrySalesOrderRefundAccounting(
       // -------------------------------------------------------------------------------------------
       const replayLines = refund.lines.map(reconstructReplayLine)
       // A rate-182 refund (the EAS plugin re-priced its tax; recorded under the creation fence's rate-182 replacement) is not re-fenced per line either: its VAT was confirmed against its own stated figures and the order's aggregate bound when it was created, and the credit-note treatment checks both again.
-      const postedTaxRefusal = input.creditNotePostingEnabled && refund.eas182StatedTaxForeign == null
+      // The same refusal on the retry: a staged credit note against an invoice posted with its coupon discount on the discount account is never replayed.
+      const couponShapeRefusal = input.creditNotePostingEnabled
+        && (await orderHasCouponDiscountShapeInvoice(tx, refund.order.id))
+        ? couponShapeCreditNoteRefusal()
+        : null
+      const postedTaxRefusal = couponShapeRefusal ?? (input.creditNotePostingEnabled && refund.eas182StatedTaxForeign == null
         ? await fenceRetryPostedTax(
             tx,
             refund.order.id,
@@ -6686,7 +6695,7 @@ export async function retrySalesOrderRefundAccounting(
             refund.chargeback,
             input.accountingSettings.reverseChargeSalesTaxType,
           )
-        : null
+        : null)
 
       // o3d-r5uk: asked BEFORE the parse, because the parse is what makes an unroutable pin
       // invisible. Refusing leaves `accountingRetryRequired` set and the staged syncs on the row.

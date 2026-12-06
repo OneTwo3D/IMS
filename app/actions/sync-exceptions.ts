@@ -770,7 +770,7 @@ export type AccountingPostingRefusalRow = {
   lastRefusedAt: string
   /** o3d-j625 r6 (review H4): the site kind, and from it whether the row may be marked handled. */
   kind: string | null
-  clearing: 'auto' | 'retried' | 'manual' | null
+  clearing: 'auto' | 'retried' | 'manual' | 'cancelled' | null
   /** What raises the posting again (auto), or why nothing does (manual) — from the kind, not the row. */
   clearingNote: string | null
   /**

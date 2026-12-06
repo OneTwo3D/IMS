@@ -1397,7 +1397,7 @@ export async function getCompletedOrderLeftovers(
   try {
     await requireRole('ADMIN', 'MANAGER')
     const order = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
-    if (!order || order.status !== 'COMPLETED') return { success: true, view: null }
+    if (!order || (order.status !== 'COMPLETED' && order.status !== 'DELIVERED')) return { success: true, view: null }
     const view = await db.$transaction((tx) => loadCompletedOrderLeftoversView(tx, orderId))
     if (!view || (completedOrderLeftoversIsEmpty(view.plan) && view.plan.blockedShipments.length === 0)) return { success: true, view: null }
     return { success: true, view }
@@ -1489,8 +1489,9 @@ export async function releaseCompletedOrderLeftovers(
         select: { status: true, orderNumber: true, externalOrderNumber: true },
       })
       if (!order) throw new Error('Order not found')
-      if (order.status !== 'COMPLETED') {
-        throw new Error(`This action is only for completed orders; this order is ${order.status}. Use the Stock Allocation panel on an open order.`)
+      // DELIVERED is the terminal state a completed order moves to (carrier tracking); the plan and every guard below do not depend on which of the two it is.
+      if (order.status !== 'COMPLETED' && order.status !== 'DELIVERED') {
+        throw new Error(`This action is only for completed or delivered orders; this order is ${order.status}. Use the Stock Allocation panel on an open order.`)
       }
       const plan = await loadCompletedOrderLeftoverPlan(tx, parsed.data.orderId)
       if (completedOrderLeftoversIsEmpty(plan)) return { discarded: 0, releasedRows: 0, releasedQty: toDecimal(0), productIds: [] as string[] }
@@ -1762,9 +1763,9 @@ export async function reopenShipmentForRepackAction(
         error: `This recovery cannot be completed: ${message}. Nothing on this order changed — reopening `
           + 'this shipment would only turn it into a draft that stock can never be re-allocated to, because '
           + 'the re-allocation is refused while any shipment on the order is not a draft and a dispatched '
-          + 'one can never go back to being one. Reconcile the outstanding refund reservation against the '
-          + 'dispatched shipment instead; it stays visible as a failed refund.reservation-release row on the '
-          + 'Sync Exceptions page.',
+          + 'one can never go back to being one. The refund itself is not stuck: a refund on an order with a '
+          + 'dispatched shipment releases the refunded units\' unshipped reservation automatically, so only '
+          + 'the repack reopen is a dead end.',
       }
     }
     if (e instanceof RepackRecoveryAborted) {

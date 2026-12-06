@@ -70,15 +70,25 @@ test('retry-owing refund with NO recorded relief: nothing to count (cap stays 10
   assert.ok(r.unreadable)
 })
 
-test('the cap is never higher than the pre-change one: counting a retry-owing figure only subtracts', async () => {
-  for (const relief of [0, 0.01, 25, 100, 250]) {
-    const before = allocationOpenBalanceFromSources({ recordedDebit: 100, groupBRelief: 0, refundRelief: 0, reversalRelief: 0 })
-    const { cap } = await capFor([], [{ id: 'r1', allocatedReliefAmount: relief, accountingRetryRequired: true, reversalStagingState: null }])
-    assert.ok(cap <= before, `relief ${relief}`)
+test('the cap is never higher than the PRE-CHANGE rule (skip a retry-owing refund) over mixed refund sets, and strictly lower when a retry-owing figure is recorded', async () => {
+  const sets: RefundRow[][] = [
+    [{ id: 'a', allocatedReliefAmount: 25, accountingRetryRequired: true, reversalStagingState: null }],
+    [{ id: 'a', allocatedReliefAmount: 25, accountingRetryRequired: true, reversalStagingState: null }, { id: 'b', allocatedReliefAmount: 10, accountingRetryRequired: false, reversalStagingState: 'NOT_STAGED' }],
+    [{ id: 'a', allocatedReliefAmount: 250, accountingRetryRequired: true, reversalStagingState: null }, { id: 'b', allocatedReliefAmount: 10, accountingRetryRequired: false, reversalStagingState: 'NOT_STAGED' }],
+    [{ id: 'a', allocatedReliefAmount: null, accountingRetryRequired: true, reversalStagingState: null }, { id: 'b', allocatedReliefAmount: 10, accountingRetryRequired: false, reversalStagingState: 'NOT_STAGED' }],
+    [{ id: 'b', allocatedReliefAmount: 10, accountingRetryRequired: false, reversalStagingState: 'NOT_STAGED' }],
+  ]
+  for (const refunds of sets) {
+    const oldRefundRelief = refunds.filter((x) => !x.accountingRetryRequired).reduce((sum, x) => sum + (x.allocatedReliefAmount ?? 0), 0)
+    const before = allocationOpenBalanceFromSources({ recordedDebit: 100, groupBRelief: 0, refundRelief: oldRefundRelief, reversalRelief: 0 })
+    const { cap } = await capFor([], refunds)
+    const owing = refunds.some((x) => x.accountingRetryRequired && (x.allocatedReliefAmount ?? 0) > 0)
+    assert.ok(cap <= before, `cap ${cap} must not exceed the pre-change ${before}`)
+    if (owing) assert.ok(cap < before || before === 0, 'a recorded retry-owing figure lowers the cap (unless it is already 0)')
   }
 })
 
-test('trim over an unreadable relief proceeds on what IS recorded: dispatched-not-journaled shipment is ignored (bound = debit less recorded sources), flagged wait', async () => {
+test('loader over an unreadable relief nets only what IS recorded: dispatched-not-journaled shipment is ignored (bound = debit less recorded sources), flagged wait', async () => {
   const { r, cap } = await capFor(
     [
       { id: 's1', status: 'SHIPPED', shipmentJournalDate: journaled, allocatedReliefAmount: 20 },

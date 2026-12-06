@@ -2224,7 +2224,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       )}
 
       {/* Completed order leftovers: Admin / Manager only; renders nothing unless something is left to release or discard */}
-      {so.status === 'COMPLETED' && (currentUserRole === 'ADMIN' || currentUserRole === 'MANAGER') && (
+      {(so.status === 'COMPLETED' || so.status === 'DELIVERED') && (currentUserRole === 'ADMIN' || currentUserRole === 'MANAGER') && (
         <CompletedOrderLeftoversPanel orderId={so.id} />
       )}
 

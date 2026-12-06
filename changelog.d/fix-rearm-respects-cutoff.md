@@ -1,2 +1,0 @@
-### Xero: re-queueing a delivery job now respects the writer-side cut-off
-- Scheduling or re-arming the delivery job of a Xero sync row now applies the same cut-off refusal as the claim: a row queued before the live-from instant gets no job, and a finished job of it is not made pending again. A retired writer's row stays exempt. Nothing was being delivered before (the claim and the last check refused such rows); this closes the gap at the source.

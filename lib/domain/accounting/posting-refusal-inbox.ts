@@ -5,7 +5,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { withSavepoint } from '@/lib/db/savepoint'
 import type { PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
-import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
+import { accountingPostingKey, accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { accountingSyncRowCanPostOrHasPosted } from '@/lib/domain/accounting/postable-sync-statuses'
 import { recordHandPostDeferral, runUnderPostingKeyLock, type PostingKeyLockClient, type PostingSuppressionClient } from '@/lib/domain/accounting/posting-suppression'
 import { enqueueProvisionalPostingRefusal } from '@/lib/domain/accounting/posting-refusal-provisional'
@@ -178,6 +178,11 @@ export type RecordRefusalOptions = {
    */
   withSavepoint?: <T>(fn: () => Promise<T>) => Promise<T>
   /**
+   * For a caller that ROLLS ITS OWN TRANSACTION BACK when this write fails (the bill payment guard retires its row in the same transaction): the sentence
+   * that replaces "the refusal itself stands and the inbox will not list it", which would be false there. Said at the same ERROR level.
+   */
+  failureConsequence?: string
+  /**
    * o3d-j625 r9 — WHEN THE REFUSAL WAS DECIDED, not when it is being written. The enqueue funnels pass the
    * moment the enqueue began; every other site gets the moment this call began.
    *
@@ -282,7 +287,9 @@ async function guarded(
       tag: 'accounting',
       level: 'ERROR',
       description:
-        `IMS refused an accounting posting and could not record it as outstanding work (${what}). The `
+        options?.failureConsequence
+          ? `IMS refused an accounting posting and could not record it as outstanding work (${what}): ${key.type} for ${key.referenceType} ${key.referenceId}. ${options.failureConsequence} Cause: ${error instanceof Error ? error.message : String(error)}`
+          : `IMS refused an accounting posting and could not record it as outstanding work (${what}). The `
         + `refusal itself stands and is in the accounting activity log, but the exception inbox will NOT `
         + `list it: ${key.type} for ${key.referenceType} ${key.referenceId}. Cause: ${error instanceof Error ? error.message : String(error)}`,
       metadata: { ...key, error: error instanceof Error ? error.message : String(error) },
@@ -1280,4 +1287,24 @@ export async function clearOrderAllocatedReversalRefusals(
       await (options?.withSavepoint ? options.withSavepoint(write) : write()).catch(() => { /* an audit line that cannot be written must not fail the clear */ })
     }
   }
+}
+
+/**
+ * The outstanding-reversal row for the part of an order's Allocated debit a re-allocation trim held back because a refund's relief was counted,
+ * when that refund's reversal journal turns out never to exist (refund-accounting-discharge.ts). ONE row per refund: the key is derived here from
+ * `accountingPostingKey` over a payload token naming the refund, so it can never collide with a trim's own `reversal:<uuid>` row. Cleared with the
+ * order's other Allocated reversal rows (`clearOrderAllocatedReversalRefusals`) when a whole-open-debit reversal queues or finds nothing open.
+ */
+export const refundReliefShortfallToken = (refundId: string): string => `refund-relief:${refundId}`
+export function recordRefundReliefShortfallRefusal(
+  client: PostingRefusalClient,
+  ids: { orderId: string; refundId: string },
+  record: AccountingPostingRefusalRecord,
+  options?: RecordRefusalOptions,
+): Promise<RefusalRecordOutcome> {
+  const key = accountingPostingKey({
+    type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: ids.orderId,
+    payload: { _reversalToken: refundReliefShortfallToken(ids.refundId) },
+  })
+  return recordAccountingPostingRefusal(client, key, record, options)
 }
