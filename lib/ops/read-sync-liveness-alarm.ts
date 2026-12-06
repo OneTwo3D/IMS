@@ -185,6 +185,8 @@ export async function runReadSyncLivenessAlarm(deps: ReadSyncAlarmDeps): Promise
 
   for (const entry of entries) {
     const stampKey = readSyncAlertedSettingKey(entry.stream)
+    // An optional feed switched on within its limit and not yet run: no alarm, and nothing to forget (there is no breach yet).
+    if (entry.state === 'pending-first-run') continue
     if (entry.state === 'fresh' || entry.state === 'off') {
       // Healed or switched off: forget the breach so a renewed one alerts again.
       if (stored.has(stampKey)) await withStatementTimeout(db, ALARM_STATEMENT_TIMEOUT_MS, (tx) => tx.setting.deleteMany({ where: { key: stampKey } }))

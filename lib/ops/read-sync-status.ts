@@ -27,9 +27,14 @@ import {
   type ReadSyncStreamDef,
   type ReadSyncStreamId,
 } from './read-sync-liveness-constants'
-import { evaluateReadSyncStream, parseReadSyncStamp, type ReadSyncFreshness } from './read-sync-liveness'
+import { evaluateReadSyncStream, parseReadSyncStamp, READ_SYNC_FUTURE_TOLERANCE_MS, type ReadSyncFreshness } from './read-sync-liveness'
 
-export type ReadSyncState = ReadSyncFreshness | 'off'
+/**
+ * `pending-first-run`: an OPTIONAL feed that was switched on (or back on) less than its own limit ago and has no
+ * success inside that limit yet. It is not fresh (nothing has been proven) and it is not a failure: the first
+ * scheduled run has not had its chance. Required streams never take this state.
+ */
+export type ReadSyncState = ReadSyncFreshness | 'off' | 'pending-first-run'
 
 export type ReadSyncBindingInput = {
   id: string
@@ -51,6 +56,18 @@ export type ReadSyncInputs = {
   lastDispatchSuccessAt: Date | null
   /** finishedAt of the newest SUCCEEDED job started by the scheduler, by job type, for the streams that read one. */
   lastScheduledJobSuccessAt?: Partial<Record<'RETURNS_SYNC' | 'PRODUCT_VERIFY', Date | null>>
+  /**
+   * When each OPTIONAL stream was last switched on, by cron slug: the newest of its enable setting's updatedAt and
+   * (for a stream that needs one) the newest creation time of the binding it runs on. Absent or null = unknown, so
+   * no grace is given. Only optional streams read it.
+   */
+  enabledSince?: Readonly<Record<string, Date | null | undefined>>
+  /**
+   * Whether ANY cron-triggered job of the type exists, of any status (SUCCEEDED, PARTIAL, FAILED, RUNNING...). The grace needs
+   * this to be exactly `false`: once a scheduled run has happened, a non-success is a real breach and no re-save or new binding
+   * can renew the grace. Absent = unknown = no grace.
+   */
+  anyScheduledRunExists?: Partial<Record<'RETURNS_SYNC' | 'PRODUCT_VERIFY', boolean>>
   /** Active Mintsoft bindings on an active connection (what a product verification needs), and those that poll returns. */
   activeWarehouseBindingCount?: number
   returnsBindingCount?: number
@@ -231,10 +248,22 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
     const detail = def.source.kind === 'setting' && inputs.settings.has(def.source.key) && lastSuccessAt === null
       ? `the stored value of ${def.source.key} is not a time, so it is treated as no success recorded`
       : null
-    entries.push(evaluatedEntry(def, lastSuccessAt, now, def.maxAge.ms, null, detail))
+    const entry = evaluatedEntry(def, lastSuccessAt, now, def.maxAge.ms, null, detail)
+    // GRACE FOR AN OPTIONAL FEED JUST SWITCHED ON, ONLY WHILE IT HAS NEVER HAD A QUALIFYING SUCCESSFUL RUN: `never` is not yet
+    // a breach until one limit has passed since the switch-on time. A feed that has ever succeeded is never in grace (stale
+    // stays stale, so a scheduler re-save cannot hide a dead feed), and a required stream is never given this.
+    if (def.optional === true && entry.state === 'never' && def.cronSlug !== null && def.source.kind === 'sync-job' && def.source.jobType !== 'DISPATCH_SYNC' && inputs.anyScheduledRunExists?.[def.source.jobType] === false) {
+      const since = inputs.enabledSince?.[def.cronSlug] ?? null
+      const sinceAge = since ? now.getTime() - since.getTime() : null
+      if (sinceAge !== null && sinceAge >= -READ_SYNC_FUTURE_TOLERANCE_MS && sinceAge < def.maxAge.ms) {
+        entry.state = 'pending-first-run'
+        entry.detail = `switched on ${formatReadSyncAge(Math.max(sinceAge, 0))} ago; its first scheduled run is awaited (the limit of ${formatReadSyncAge(def.maxAge.ms)} counts from then)`
+      }
+    }
+    entries.push(entry)
   }
 
-  const counts: Record<ReadSyncState, number> = { fresh: 0, stale: 0, never: 0, off: 0 }
+  const counts: Record<ReadSyncState, number> = { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }
   for (const entry of entries) counts[entry.state] += 1
   return { schemaVersion: READ_SYNC_STATUS_SCHEMA_VERSION, generatedAt: now.toISOString(), entries, counts, scheduler: checkScheduler(inputs) }
 }
@@ -268,10 +297,13 @@ export function readSyncStatusExitCode(report: ReadSyncReport): number {
 export function renderReadSyncStatusText(report: ReadSyncReport): string {
   const lines: string[] = []
   const bad = report.counts.stale + report.counts.never + countedOff(report) + (schedulerProblem(report.scheduler) ? 1 : 0)
+  const pending = report.counts['pending-first-run']
   lines.push(
-    bad === 0
+    bad === 0 && pending === 0
       ? `CURRENT: all ${report.entries.length} read feeds last succeeded within their limits.`
-      : `NOT PROVEN CURRENT: ${report.counts.stale} stale, ${report.counts.never} without a recorded success, ${report.counts.off} off, ${report.counts.fresh} fresh.`,
+      : bad === 0
+        ? `NO PROBLEM FOUND: ${report.counts.fresh} fresh, ${pending} optional ${pending === 1 ? 'feed' : 'feeds'} switched on recently and awaiting the first scheduled run (not yet proven current).`
+        : `NOT PROVEN CURRENT: ${report.counts.stale} stale, ${report.counts.never} without a recorded success, ${report.counts.off} off, ${pending} awaiting a first run, ${report.counts.fresh} fresh.`,
   )
   for (const entry of report.entries) {
     const name = entry.instance ? `${entry.label} (${entry.instance})` : entry.label
@@ -279,6 +311,10 @@ export function renderReadSyncStatusText(report: ReadSyncReport): string {
     if (entry.state === 'off') {
       const optional = getReadSyncStream(entry.stream).optional === true ? ' (optional feed: not monitored while off)' : ''
       lines.push(`  ${state} ${name} - ${entry.detail}${optional}`)
+      continue
+    }
+    if (entry.state === 'pending-first-run') {
+      lines.push(`  PENDING ${name} - ${entry.detail}`)
       continue
     }
     if (entry.state === 'never') {
@@ -349,8 +385,9 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
       if (job.legacyEnabledKey) wantedKeys.add(job.legacyEnabledKey)
     }
   }
-  const rows = await db.setting.findMany({ where: { key: { in: [...wantedKeys] } }, select: { key: true, value: true } })
+  const rows = await db.setting.findMany({ where: { key: { in: [...wantedKeys] } }, select: { key: true, value: true, updatedAt: true } })
   const settings = new Map(rows.map((row) => [row.key, row.value]))
+  const settingUpdatedAt = new Map(rows.map((row) => [row.key, row.updatedAt as Date | undefined]))
 
   const cronEnabled: Record<string, boolean> = {}
   for (const def of READ_SYNC_STREAMS) {
@@ -415,11 +452,43 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
   const returnsBindingCount = await db.externalWmsBinding.count({
     where: { connector: 'mintsoft', active: true, returnsMode: { in: ['POLL', 'WEBHOOK'] }, connection: { active: true } },
   })
+  // Only a SUCCEEDED run counts. A PARTIAL run (any per-record error) does not: the returns sync re-reads already imported
+  // returns in its overlap window, so a PARTIAL run with some records handled is not proof of forward progress.
   const lastScheduledSuccess = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
     where: { connector: 'mintsoft', type, status: 'SUCCEEDED', triggeredBy: 'cron', finishedAt: { not: null } },
     orderBy: { finishedAt: 'desc' },
     select: { finishedAt: true },
   }))?.finishedAt ?? null
+
+  // WHEN WAS EACH OPTIONAL FEED SWITCHED ON: the newest of its enable setting's updatedAt (canonical or legacy row) and, for
+  // the binding a stream needs, the newest binding creation time. Neither is perfect (a re-save of the scheduler can touch
+  // the setting), so the most recent of those that exist is taken and the grace stays at most one limit long.
+  const anyScheduledRun = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
+    where: { connector: 'mintsoft', type, triggeredBy: 'cron' },
+    select: { id: true },
+  })) !== null
+  const newestBindingCreatedAt = async (where: Record<string, unknown>) => (await db.externalWmsBinding.findFirst({
+    where: { connector: 'mintsoft', active: true, connection: { active: true }, ...where },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  }))?.createdAt ?? null
+  const enabledSince: Record<string, Date | null> = {}
+  for (const def of READ_SYNC_STREAMS) {
+    if (def.optional !== true || !def.cronSlug) continue
+    const job = jobs.find((candidate) => candidate.slug === def.cronSlug)
+    const times: Date[] = []
+    if (job) {
+      for (const key of [`cron_${job.settingKey}_enabled`, job.legacyEnabledKey]) {
+        const at = key ? settingUpdatedAt.get(key) : undefined
+        if (at instanceof Date && !Number.isNaN(at.getTime())) times.push(at)
+      }
+    }
+    const bindingAt = def.needs === 'returns-binding'
+      ? await newestBindingCreatedAt({ returnsMode: { in: ['POLL', 'WEBHOOK'] } })
+      : def.needs === 'warehouse-binding' ? await newestBindingCreatedAt({}) : null
+    if (bindingAt) times.push(bindingAt)
+    enabledSince[def.cronSlug] = times.length > 0 ? new Date(Math.max(...times.map((time) => time.getTime()))) : null
+  }
 
   const bindings = await db.externalWmsBinding.findMany({
     where: { connector: 'mintsoft', active: true, connection: { active: true }, stockSyncMode: { not: 'DISABLED' } },
@@ -445,6 +514,8 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
       lastStockSyncSuccessAt: binding.lastStockSyncSuccessAt,
     })),
     lastDispatchSuccessAt: lastDispatch?.finishedAt ?? null,
+    enabledSince,
+    anyScheduledRunExists: { RETURNS_SYNC: await anyScheduledRun('RETURNS_SYNC'), PRODUCT_VERIFY: await anyScheduledRun('PRODUCT_VERIFY') },
     lastScheduledJobSuccessAt: { RETURNS_SYNC: await lastScheduledSuccess('RETURNS_SYNC'), PRODUCT_VERIFY: await lastScheduledSuccess('PRODUCT_VERIFY') },
     activeWarehouseBindingCount,
     returnsBindingCount,
