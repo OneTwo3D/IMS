@@ -300,6 +300,8 @@ not reverse them a second time); do not post it by hand.
 
 Kit and bill-of-materials lines are released across every component row, each row trimmed down to what is committed to shipments from it (not as one unit). If the kit's component recipe was edited after the order was allocated, the release still goes ahead on a completed order: the "re-allocate this order" refusal that applies to open orders is not applied here, because a completed order cannot be re-allocated and nothing will be built from its rows again.
 
+A kit line that shipped only **some of its components** (for example one component of a two-component kit, because the shipment was reduced by hand) is released the same way: each row is trimmed to what shipped from it. The kit's whole-recipe check ("complete component set", "matching quantities") can no longer hold for such a line, so on a completed order that check is relaxed to "nothing that shipped has been un-reserved"; every row stays at or above what shipped. The activity-log entry for the release says when this happened and names the lines. A shipment that is not covered by its allocation row still refuses the release.
+
 It **refuses as a whole, changing nothing (neither drafts nor allocation)**, when the warehouse could
 still pick goods for the order. A warehouse order counts as finished when it was cancelled there, when a
 push provably created nothing, or when it is synced (or merged) and everything that was sent has been
