@@ -284,6 +284,23 @@ test('adopt: an unchanged kit order whose warehouse lists the COMPONENTS (or the
   assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('KIT-1', 3), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, true, 'the kit listed under its own SKU with another quantity')
 })
 
+test('adopt: a kit added after the lost create (nothing on the warehouse order for it), or a kit quantity edit with components listed, differs', () => {
+  const components = new Map([['c1', 'C1']])
+  const order = kitOrder()
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, true, 'recipe known: no component held')
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('A', 1, '2')]).differs, true, 'recipe unknown: nothing attributed to the kit')
+  assert.equal(mapWarehouseItemsToOrderLines(kitOrder({ qty: 3 }), [ITEM('C1', 2), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, true, 'kit quantity edited: 3 kits need 6 of C1')
+  assert.equal(mapWarehouseItemsToOrderLines(kitOrder({ qty: 3 }), [ITEM('C1', 6), ITEM('A', 1, '2')], { componentSkuByProduct: components }).differs, false, 'components match recipe x quantity')
+})
+
+test('adopt: a component SKU that is also a non-kit line keeps its own quantity (not summed with the kit components)', () => {
+  const order = adoptable([line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: KIT_PIN('kit', 'c1'), product: { type: 'KIT', sku: 'KIT-1' } }), line('ol-c', 'C1', 1)]).order
+  const mapped = mapWarehouseItemsToOrderLines(order, [ITEM('C1', 3)], { componentSkuByProduct: new Map([['c1', 'C1']]) })
+  assert.equal(mapped.record['ol-c'].qty, 1)
+  assert.equal(mapped.differs, false)
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2)], { componentSkuByProduct: new Map([['c1', 'C1']]) }).differs, true)
+})
+
 test('adopt: a component renamed since the create is still the kit\'s (rename history), not a foreign item', () => {
   const mapped = mapWarehouseItemsToOrderLines(kitOrder(), [ITEM('C1-OLD', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]), componentAliasesByProduct: new Map([['c1', ['c1-old']]]) })
   assert.equal(mapped.unmapped.length, 0)

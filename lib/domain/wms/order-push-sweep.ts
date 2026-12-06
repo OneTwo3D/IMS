@@ -33,7 +33,7 @@ import { scrubWmsError } from './error-scrub'
 import { isSkuRenameRemapEnabled } from '@/lib/domain/wms/sku-rename-remap-flag'
 import { ALL_SHIPPED_REASON, AllShippedError, PreShippedUnreadableError, preShippedByLine, requirePreShippedByLine, withPreShipped, type PreShippedRead } from '@/lib/domain/wms/pre-shipped'
 import { lineSkuMissingAtWarehouse, normaliseSkuForHold, sentSkuForLine, SKU_RENAME_HOLD_REASON_PREFIX, skuRenameHoldReason, withSkuRenameHolds, parseSentLineSkus, type SentLineSkus, type SkuRemap, type SkuRenameHold } from '@/lib/domain/wms/sku-rename-hold'
-import { amendmentSeverity, classifyAmendmentLineChange, recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type AmendmentLineChange, type RefusedActionInput } from '@/lib/domain/refused-actions'
+import { amendmentSeverity, classifyAmendmentLineChange, type KitLineDefinition, recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type AmendmentLineChange, type RefusedActionInput } from '@/lib/domain/refused-actions'
 import { raiseRefundRemainderTasks } from './refund-remainder'
 import { amendmentNotAppliedQuery, courierFallbackQuery, describeTaskLines, identityCheckQuery, INVESTIGATE_NOTICE_PREFIX, mergedLinesRemovedQuery, noticeQuery, partialRemovalCheckQuery, raiseWmsOperatorTask, warehouseOrderRef, type WmsOperatorTaskInput } from './operator-tasks'
 import { proveMergeLineage } from './merge-lineage'
@@ -964,7 +964,7 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
   const keyOf = (sku: string | null | undefined): string => normaliseSkuForHold(sku ?? '').toLowerCase()
   const refunded = refundedQtyByLine(order)
   const shipped = preShippedByLine(order.preShipped)
-  type Candidate = { id: string; own: string; sent: string; keys: Set<string>; exact: Set<string>; kit: boolean; absorbAll: boolean; expected: number; ordered: number }
+  type Candidate = { id: string; own: string; sent: string; keys: Set<string>; exact: Set<string>; kit: boolean; absorbAll: boolean; recipe: Array<{ keys: Set<string>; perUnit: number }> | null; expected: number; ordered: number }
   const candidates: Candidate[] = []
   for (const line of order.lines) {
     if (!line.id || !line.sku || isMirroredFeeLine(line)) continue
@@ -978,6 +978,7 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
     }
     let kit = false
     let absorbAll = false
+    let recipe: Array<{ keys: Set<string>; perUnit: number }> | null = null
     try {
       kit = lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
       if (kit) {
@@ -988,13 +989,21 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
         for (const sku of componentSkus) { const key = keyOf(sku); if (key) keys.add(key) }
         // A component renamed since the create (its earlier SKUs, from the rename history), (the pin already expands nested kits to their leaves).
         for (const requirement of snapshot?.requirements ?? []) for (const sku of options.componentAliasesByProduct?.get(requirement.productId) ?? []) { const key = keyOf(sku); if (key) keys.add(key) }
+        // The recipe: per component, every key it is known by and the units one kit needs (to compare the component totals the warehouse lists).
+        if (!absorbAll && snapshot) {
+          recipe = snapshot.requirements.map((requirement) => {
+            const componentKeys = new Set<string>()
+            for (const sku of [options.componentSkuByProduct?.get(requirement.productId), ...(options.componentAliasesByProduct?.get(requirement.productId) ?? [])]) { const key = keyOf(sku); if (key) componentKeys.add(key) }
+            return { keys: componentKeys, perUnit: Number(requirement.factor.toString()) }
+          })
+        }
       }
     } catch {
       kit = true
       absorbAll = true // a pin that cannot be read is "cannot say": not compared
     }
     const expected = Math.max(0, (num(line.qty) || 1) - (refunded.get(line.id) ?? 0) - (shipped.get(line.id) ?? 0))
-    candidates.push({ id: line.id, own: line.sku, sent, keys, exact, kit, absorbAll, expected, ordered: num(line.qty) || 1 })
+    candidates.push({ id: line.id, own: line.sku, sent, keys, exact, kit, absorbAll, recipe, expected, ordered: num(line.qty) || 1 })
   }
   const kits = candidates.filter((candidate) => candidate.kit)
 
@@ -1012,6 +1021,10 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
 
   const record: Record<string, { own: string; sent: string; qty?: number }> = {}
   const kitHeld = new Map<string, number>()
+  // Units of each key left over once the order's non-kit lines have had their own quantity (a component SKU a non-kit line also carries is not summed with it), and the kits that
+  // something on the warehouse order is attributed to.
+  const spare = new Map<string, number>()
+  const kitSeen = new Set<string>()
   for (const [key, group] of groups) {
     // A line already holding another SKU's items is not given a second SKU: the line's own/sent SKU matches first, its aliases (product SKU, remap history) only as a fallback.
     const free = candidates.filter((candidate) => !candidate.kit && !record[candidate.id])
@@ -1020,27 +1033,42 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
     if (lines.length === 0) {
       // Accounted for only by a kit line: its own SKU, or a component its pinned recipe names (or any item, when the recipe cannot be resolved).
       if (!kits.some((kit) => kit.keys.has(key) || kit.absorbAll)) unmapped.push(...group.items)
+      spare.set(key, (spare.get(key) ?? 0) + group.qty)
+      for (const kit of kits) if (kit.keys.has(key) || kit.absorbAll) kitSeen.add(kit.id)
       // The warehouse lists the kit under its own SKU: its quantity can be compared (components cannot).
       for (const kit of kits) if (kit.exact.has(key)) kitHeld.set(kit.id, (kitHeld.get(kit.id) ?? 0) + group.qty)
       continue
     }
     let remaining = group.qty
+    // NON-KIT LINES HAVE PRECEDENCE for their own quantity of a SKU a kit's recipe also names: what is left over is the kit's component units, not the line's.
+    const componentOfKit = kits.some((kit) => kit.recipe?.some((component) => component.keys.has(key)))
     lines.forEach((candidate, index) => {
-      const take = index === lines.length - 1 ? remaining : Math.min(remaining, candidate.expected)
+      const take = index === lines.length - 1 && !componentOfKit ? remaining : Math.min(remaining, candidate.expected)
       remaining -= take
       if (take > 0) record[candidate.id] = { own: candidate.own, sent: group.label, qty: take }
     })
+    if (remaining > 1e-6 && componentOfKit) spare.set(key, (spare.get(key) ?? 0) + remaining)
   }
   for (const candidate of candidates) if (candidate.kit && candidate.expected > 0) record[candidate.id] = { own: candidate.own, sent: candidate.sent, qty: candidate.expected }
 
   // Does the warehouse hold what IMS would send now? Per line: the same SKU (case-insensitive) and quantity; a kit as described below.
   const wanted = new Map(candidates.filter((candidate) => candidate.expected > 0).map((candidate) => [candidate.id, candidate]))
-  // A kit is compared only where it can be: its expected quantity against the units ordered (a refund or hand shipment changed it), and against the quantity the warehouse lists under the kit's own SKU.
+  // A kit is compared where it can be: its expected quantity against the units ordered (a refund or hand shipment changed it), the quantity listed under its own SKU, or, when components are listed, each component total against the recipe times the units ordered. A kit with nothing at all on the warehouse order (added after the lost create) differs.
   let differs = unmapped.length > 0 || Object.keys(record).length !== wanted.size
   for (const kit of kits) {
     if (Math.abs(kit.expected - kit.ordered) > 1e-6) differs = true
+    if (!(kit.expected > 0)) continue
     const held = kitHeld.get(kit.id)
-    if (held !== undefined && Math.abs(held - kit.expected) > 1e-6) differs = true
+    if (held !== undefined) {
+      if (Math.abs(held - kit.expected) > 1e-6) differs = true
+    } else if (kit.recipe && kit.recipe.length > 0) {
+      // Listed as components (or not listed at all, a kit added after the lost create): each component's total must be the recipe times the units ordered.
+      for (const component of kit.recipe) {
+        let total = 0
+        for (const key of component.keys) total += spare.get(key) ?? 0
+        if (component.keys.size === 0 || Math.abs(total - component.perUnit * kit.expected) > 1e-6) differs = true
+      }
+    } else if (!kitSeen.has(kit.id)) differs = true // no recipe to compare and nothing at all attributed to the kit
   }
   if (!differs) {
     for (const [id, entry] of Object.entries(record)) {
@@ -1440,6 +1468,8 @@ export interface WmsOrderPushPort {
    * notice is raised as before.
    */
   readOrderItems?(linkId: string): Promise<WmsOrderItemRef[]>
+  /** Every SKU each of these (component) products is known by: its current SKU and its rename history. Optional: a port without it cannot name a kit's components, and the line comparison then stays strict (it can only raise a HIGH row, never hide one). */
+  readComponentSkus?(productIds: string[]): Promise<Map<string, string[]>>
   /**
    * Replace the recorded line ids of an order with this set, read from warehouse order `externalOrderId`, as the AMENDMENT that holds the
    * link's generation `token` (from setLineIdsUnsafe). The `token` is REQUIRED: the write is a compare-and-set on the link still holding
@@ -1543,7 +1573,7 @@ export interface WmsOrderPushPort {
    * Open HIGH amendment refusals of this connector's linked orders, with the lines IMS wanted the warehouse order to hold, oldest first. Read by the
    * verification pass, which closes one only when the warehouse's own lines match.
    */
-  openAmendmentRefusals?(connector: string, limit: number): Promise<Array<{ orderId: string; externalOrderId: string; lines: Array<{ sku: string; quantity: number }>; kitSkus?: string[] }>>
+  openAmendmentRefusals?(connector: string, limit: number): Promise<Array<{ orderId: string; externalOrderId: string; lines: Array<{ sku: string; quantity: number }>; kits?: KitLineDefinition[] }>>
   /** Close this order's open refusals of one action: the action later succeeded. */
   resolveRefusedActions?(orderId: string, action: RefusedActionInput['action'], gate?: string | readonly string[]): Promise<void>
   /** Live links with a courier-fallback task due and not yet recorded. */
@@ -1632,16 +1662,40 @@ async function resolveConnectorPushInput(connector: { resolvePushInput?: (input:
 }
 
 /** PII-free projection of a push input for the audit timeline: what IMS asked the WMS to hold. */
-/** The SKUs of the order's kit lines (by the line's pinned recipe, as the despatch quantity check judges a kit), for the kit-aware line comparison. */
-function kitSkusOfLines(lines: ReadonlyArray<CandidateLine> | undefined): string[] {
-  const out: string[] = []
+/**
+ * The order's kit lines as the kit-aware line comparison needs them (by the line's pinned recipe, as the despatch quantity check judges a kit): every SKU the line is known
+ * by on the wire (its own AND the sent, remapped one) and the components the recipe names with every SKU each is known by. A component whose SKUs cannot be read is
+ * left with none, which makes the comparison treat the kit as "cannot say".
+ */
+async function kitsOfLines(port: Pick<WmsOrderPushPort, 'readComponentSkus'>, lines: ReadonlyArray<CandidateLine> | undefined, skuRemap?: SkuRemap, sentSkuByLine?: SentLineSkus): Promise<KitLineDefinition[]> {
+  const found: Array<{ skus: string[]; requirements: Array<{ productId: string; perUnit: number }> }> = []
   for (const line of lines ?? []) {
     if (!line.sku || isMirroredFeeLine(line)) continue
     try {
-      if (lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })) out.push(line.sku)
+      if (!lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })) continue
+      const snapshot = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id ?? null)
+      const merged = new Map<string, number>()
+      for (const requirement of snapshot?.requirements ?? []) merged.set(requirement.productId, (merged.get(requirement.productId) ?? 0) + Number(requirement.factor.toString()))
+      found.push({ skus: [...new Set([line.sku, sentSkuForLine(line, skuRemap, sentSkuByLine)])], requirements: [...merged].map(([productId, perUnit]) => ({ productId, perUnit })) })
     } catch { /* a pin that cannot be read: not judged as a kit */ }
   }
-  return out
+  if (found.length === 0) return []
+  const ids = [...new Set(found.flatMap((kit) => kit.requirements.map((requirement) => requirement.productId)))]
+  let skusByProduct = new Map<string, string[]>()
+  if (port.readComponentSkus && ids.length > 0) skusByProduct = await port.readComponentSkus(ids).catch(() => new Map<string, string[]>())
+  return found.map((kit) => ({ skus: kit.skus, components: kit.requirements.map((requirement) => ({ skus: skusByProduct.get(requirement.productId) ?? [], perUnit: requirement.perUnit })) }))
+}
+
+/** The kits stored in a refusal's intent (strictly parsed: anything else is dropped, which only makes the comparison stricter). */
+function readStoredKits(value: unknown): KitLineDefinition[] {
+  if (!Array.isArray(value)) return []
+  const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return []
+    const { skus, components } = entry as { skus?: unknown; components?: unknown }
+    if (strings(skus).length === 0 || !Array.isArray(components)) return []
+    return [{ skus: strings(skus), components: components.map((c) => ({ skus: strings((c as { skus?: unknown })?.skus), perUnit: Number((c as { perUnit?: unknown })?.perUnit) })) }]
+  })
 }
 
 function pushIntentSummary(input: WmsOrderPushInput) {
@@ -1774,12 +1828,12 @@ export async function runWmsOrderPushSweepCore(
    * lines recorded on the warehouse order (or cannot be compared), LOW when only money, courier or other header data moved. A HIGH one also raises an
    * operator task carrying the exact lines IMS wants (the owner's ruling: warehouse-facing follow-up is a person raising a query, never an order comment).
    */
-  const recordRefusedAmendment = async (link: { id: string; externalOrderId: string | null; order: { id: string; orderNumber: string | null } }, input: WmsOrderPushInput, wmsStatus: string, orderLines?: ReadonlyArray<CandidateLine>): Promise<void> => {
+  const recordRefusedAmendment = async (link: { id: string; externalOrderId: string | null; order: { id: string; orderNumber: string | null } }, input: WmsOrderPushInput, wmsStatus: string, orderLines?: ReadonlyArray<CandidateLine>, skuRemap?: SkuRemap, sentSkuByLine?: SentLineSkus): Promise<void> => {
     if (!port.recordRefusedAction) return
     const status = scrubWmsError(wmsStatus, 'unknown')
-    const kitSkus = kitSkusOfLines(orderLines)
+    const kits = await kitsOfLines(port, orderLines, skuRemap, sentSkuByLine)
     const recorded = port.readOrderItems ? await port.readOrderItems(link.id).catch(() => null) : null
-    const lineChange = classifyAmendmentLineChange(input.lines.map((line) => ({ sku: line.sku, quantity: Number(line.quantity) })), recorded, { kitSkus })
+    const lineChange = classifyAmendmentLineChange(input.lines.map((line) => ({ sku: line.sku, quantity: Number(line.quantity) })), recorded, { kits })
     const severity = amendmentSeverity(lineChange)
     const notNew = wmsStatus === 'NOT_NEW'
     await port.recordRefusedAction({
@@ -1789,7 +1843,7 @@ export async function runWmsOrderPushSweepCore(
       gate: notNew ? 'WMS_ORDER_NOT_NEW' : 'WMS_ORDER_NOT_AMENDABLE',
       permanence: 'PERMANENT',
       severity,
-      intent: { ...pushIntentSummary(input), wmsStatus: status, lineChange, ...(kitSkus.length > 0 ? { kitSkus } : {}) } as unknown as Prisma.InputJsonValue,
+      intent: { ...pushIntentSummary(input), wmsStatus: status, lineChange, ...(kits.length > 0 ? { kits } : {}) } as unknown as Prisma.InputJsonValue,
       detail: notNew
         ? 'The warehouse order is already past NEW, so IMS could not amend it and changed nothing there.'
         : `The warehouse order could not be amended (warehouse status ${status}) and IMS changed nothing there.`,
@@ -1834,7 +1888,7 @@ export async function runWmsOrderPushSweepCore(
           const skuAsRecorded = new Map(order.lines.map((l) => [sentSkuForLine(l, order.skuRemap, order.sentSkuByLine), heldAs.get(l.productId ?? '') ?? sentSkuForLine(l, order.skuRemap, order.sentSkuByLine)] as const))
           const wanted = buildLines(order.lines, refundedQtyByLine(order), undefined, order.skuRemap, order.sentSkuByLine, requirePreShippedByLine(order.preShipped)).map((line) => ({ sku: skuAsRecorded.get(line.sku) ?? line.sku, quantity: Number(line.quantity) }))
           const recorded = port.readOrderItems ? await port.readOrderItems(link.id).catch(() => null) : null
-          lineChange = classifyAmendmentLineChange(wanted, recorded, { kitSkus: kitSkusOfLines(order.lines) })
+          lineChange = classifyAmendmentLineChange(wanted, recorded, { kits: await kitsOfLines(port, order.lines, order.skuRemap, order.sentSkuByLine) })
         } catch {
           lineChange = 'UNKNOWN'
         }
@@ -4018,7 +4072,7 @@ export async function runWmsOrderPushSweepCore(
         for (const open of await port.openAmendmentRefusals(connectorId, AMENDMENT_VERIFY_BATCH)) {
           const held = await connector.fetchOrderItemRefs(open.externalOrderId).catch(() => null)
           if (!held || held.length === 0) continue
-          if (classifyAmendmentLineChange(open.lines, held.map((item) => ({ sku: item.sku, quantity: Number(item.quantity) })), { kitSkus: open.kitSkus }) === 'UNCHANGED') await port.resolveRefusedActions(open.orderId, 'WMS_ORDER_AMEND', VERIFIABLE_AMEND_GATES)
+          if (classifyAmendmentLineChange(open.lines, held.map((item) => ({ sku: item.sku, quantity: Number(item.quantity) })), { kits: open.kits }) === 'UNCHANGED') await port.resolveRefusedActions(open.orderId, 'WMS_ORDER_AMEND', VERIFIABLE_AMEND_GATES)
         }
       } catch (error) {
         console.error('[wms-order-push] could not verify the unapplied amendments', error)
@@ -4302,7 +4356,7 @@ export async function runWmsOrderPushSweepCore(
           // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
           if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
         }
-        else await recordRefusedAmendment(link, input, update.status, amendOrder.lines)
+        else await recordRefusedAmendment(link, input, update.status, amendOrder.lines, amendOrder.skuRemap, amendOrder.sentSkuByLine)
         // Bump pushedAt either way so we don't re-attempt until the next change;
         // a non-NEW WMS order can no longer be amended (inbound webhooks aside).
         await port.updateLink(link.id, {
@@ -4915,6 +4969,22 @@ export type AdoptBindResult = {
   unmapped: WmsOrderItemRef[]
 }
 
+/** Each component product's current SKU, and every earlier SKU it was known by (the rename history). */
+async function loadComponentSkus(client: Pick<typeof db, 'product' | 'wmsStockDiscrepancy'>, componentIds: string[]): Promise<{ componentSkuByProduct: Map<string, string>; componentAliasesByProduct: Map<string, string[]> }> {
+  const componentSkuByProduct = new Map<string, string>()
+  const componentAliasesByProduct = new Map<string, string[]>()
+  if (componentIds.length === 0) return { componentSkuByProduct, componentAliasesByProduct }
+  for (const product of await client.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })) if (product.sku) componentSkuByProduct.set(product.id, product.sku)
+  const past = await client.wmsStockDiscrepancy.findMany({ where: { category: 'PRODUCT_SKU_RENAMED', productId: { in: componentIds } }, select: { productId: true, imsValue: true, wmsValue: true } })
+  for (const row of past) {
+    if (!row.productId) continue
+    const list = componentAliasesByProduct.get(row.productId) ?? []
+    for (const sku of [row.imsValue, row.wmsValue]) if (sku) list.push(sku)
+    componentAliasesByProduct.set(row.productId, list)
+  }
+  return { componentSkuByProduct, componentAliasesByProduct }
+}
+
 /**
  * BIND AN ADOPTED WAREHOUSE ORDER (identity already proved by the reference) AND RECORD WHAT IT HOLDS, in ONE transaction under the order's lock. The order is RE-READ
  * inside the transaction, so the record and the push stamp are never taken from a stale snapshot. The warehouse's own lines are mapped onto the order's lines
@@ -4934,21 +5004,7 @@ export async function bindAdoptedCreateWithLines(client: typeof db, args: AdoptB
     const [heldRead] = await withSkuRenameHolds(tx, [fresh], undefined, remap)
     const [held] = await withPreShipped(tx, [heldRead!])
     const componentIds = kitComponentProductIds(held.lines)
-    const componentSkuByProduct = new Map<string, string>()
-    if (componentIds.length > 0) {
-      for (const product of await tx.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })) if (product.sku) componentSkuByProduct.set(product.id, product.sku)
-    }
-    // The components' rename history (every SKU a component product was known by). The pinned recipe already holds the expanded leaves of a nested kit.
-    const componentAliasesByProduct = new Map<string, string[]>()
-    if (componentIds.length > 0) {
-      const past = await tx.wmsStockDiscrepancy.findMany({ where: { category: 'PRODUCT_SKU_RENAMED', productId: { in: componentIds } }, select: { productId: true, imsValue: true, wmsValue: true } })
-      for (const row of past) {
-        if (!row.productId) continue
-        const list = componentAliasesByProduct.get(row.productId) ?? []
-        for (const sku of [row.imsValue, row.wmsValue]) if (sku) list.push(sku)
-        componentAliasesByProduct.set(row.productId, list)
-      }
-    }
+    const { componentSkuByProduct, componentAliasesByProduct } = await loadComponentSkus(tx, componentIds)
     const mapped = args.items && args.items.length > 0 ? mapWarehouseItemsToOrderLines(held as unknown as OrderForPush, args.items, { componentSkuByProduct, componentAliasesByProduct }) : null
     const record = mapped && Object.keys(mapped.record).length > 0 ? mapped.record : null
     // THE AMEND PASS IS MADE DUE ONLY WHEN THE MAPPING SHOWS A REAL DIFFERENCE (a line that does not match, a kit whose units changed, an item nothing explains) or the
@@ -5421,6 +5477,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         select: { id: true, orderId: true, externalOrderId: true, externalOrderNumber: true, attempts: true, state: true, order: { select: { orderNumber: true } } },
         take: limit,
       }).then((rows) => rows.map(({ order, ...link }) => ({ ...link, orderNumber: order.orderNumber })) as WmsPushLinkRef[]),
+    async readComponentSkus(productIds) {
+      const { componentSkuByProduct, componentAliasesByProduct } = await loadComponentSkus(db, productIds)
+      return new Map(productIds.map((id) => [id, [...new Set([componentSkuByProduct.get(id), ...(componentAliasesByProduct.get(id) ?? [])].filter((sku): sku is string => !!sku))]] as const))
+    },
     async readOrderItems(linkId) {
       // A link whose ids are marked untrustworthy has no usable record: the merged-order removal then falls back to the notice.
       const mark = await db.wmsOrderPushLink.findUnique({ where: { id: linkId }, select: { lineSnapshotUnsafeAt: true, amendLeaseExpiresAt: true } })
@@ -5679,10 +5739,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         RETURNING r.entity_id, r.intent, p.external_order_id
       `
       return rows.flatMap((row) => {
-        const intent = row.intent && typeof row.intent === 'object' && !Array.isArray(row.intent) ? (row.intent as { lines?: unknown; kitSkus?: unknown }) : {}
+        const intent = row.intent && typeof row.intent === 'object' && !Array.isArray(row.intent) ? (row.intent as { lines?: unknown; kits?: unknown }) : {}
         const lines = Array.isArray(intent.lines) ? intent.lines.flatMap((line) => (line && typeof (line as { sku?: unknown }).sku === 'string' ? [{ sku: (line as { sku: string }).sku, quantity: Number((line as { quantity?: unknown }).quantity) }] : [])) : []
-        const kitSkus = Array.isArray(intent.kitSkus) ? intent.kitSkus.filter((sku): sku is string => typeof sku === 'string') : []
-        return lines.length > 0 ? [{ orderId: row.entity_id, externalOrderId: row.external_order_id, lines, ...(kitSkus.length > 0 ? { kitSkus } : {}) }] : []
+        const kits = readStoredKits(intent.kits)
+        return lines.length > 0 ? [{ orderId: row.entity_id, externalOrderId: row.external_order_id, lines, ...(kits.length > 0 ? { kits } : {}) }] : []
       })
     },
     async resolveRefusedActions(orderId, action, gate) {
