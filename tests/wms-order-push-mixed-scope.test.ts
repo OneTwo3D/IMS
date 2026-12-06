@@ -246,6 +246,22 @@ test('amend: a connector refusal before any write is an operator row when a retr
   } finally { console.error = original }
 })
 
+test('amend: a repeated operator-visible connector refusal keeps its standing row OPEN (never closed before the connector call); it closes when the connector answers', async () => {
+  const { WmsAmendmentNotSentError } = await import('../lib/connectors/wms/courier-form.ts')
+  const original = console.error
+  console.error = () => {}
+  try {
+    const refused = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: recipe', true) } }), 'mintsoft', refused.port, { now: NOW })
+    assert.ok(refused.refusals.some((x) => x.gate === 'WMS_AMEND_UNBUILDABLE'))
+    assert.equal(refused.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 0, 'the row must not be closed and re-opened')
+    // A transient (not operator-visible) failure of the connector: the order built, so the row is closed.
+    const transient = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: read failed', false) } }), 'mintsoft', transient.port, { now: NOW })
+    assert.equal(transient.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 1)
+  } finally { console.error = original }
+})
+
 test('amend: an unsendable scope with no recorded part to rebuild from sends nothing (never the whole order)', async () => {
   let called = 0
   const { port } = makePort({ updatable: [dueLink()], loadMixedScope: async () => HOLD, loadRecordedMixedScope: async () => null })
@@ -434,6 +450,7 @@ function makePort(seed: Seed) {
   const validationFailures: Array<{ orderId: string; error: string }> = []
   const recorded: Array<{ orderId: string; scope: MixedScope; readAt: Date }> = []
   const refusals: RefusedActionInput[] = []
+  const resolves: Array<{ orderId: string; action: string; gate?: string }> = []
   const freezes: Array<{ orderId: string; readAt: Date }> = []
   const taskPort = recordingTaskPort()
   const port: WmsOrderPushPort = {
@@ -455,11 +472,12 @@ function makePort(seed: Seed) {
     countOpenOperatorTasks: taskPort.countOpenOperatorTasks,
     recordEvent: async () => {},
     recordRefusedAction: async (input) => { refusals.push(input) },
+    resolveRefusedActions: async (orderId: string, action: string, gate?: string) => { resolves.push({ orderId, action, gate }) },
     freezeMixedScope: async (orderId: string, readAt: Date) => { freezes.push({ orderId, readAt }) },
     ...(seed.loadRecordedMixedScope ? { loadRecordedMixedScope: seed.loadRecordedMixedScope } : {}),
     ...(seed.loadMixedScope ? { loadMixedScope: seed.loadMixedScope, recordMixedScope: async (orderId: string, scope: MixedScope, readAt: Date) => { recorded.push({ orderId, scope, readAt }) } } : {}),
   }
-  return { port, upserts, updates, validationFailures, recorded, refusals, freezes }
+  return { port, upserts, updates, validationFailures, recorded, refusals, resolves, freezes }
 }
 const okPush = async (): Promise<WmsOrderPushResult> => ({ externalOrderId: 'wms-1', externalOrderNumber: 'WN-1', status: 'NEW' })
 function connector(overrides: { pushOrder?: (input: WmsOrderPushInput) => Promise<WmsOrderPushResult>; updateOrder?: (id: string, input: WmsOrderPushInput) => Promise<WmsOrderUpdateResult>; cancelOrder?: () => Promise<{ cancelled: boolean; status: string }> } = {}) {
