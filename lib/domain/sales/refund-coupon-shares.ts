@@ -42,6 +42,8 @@ export type RefundCouponSharePlan = {
   shares: Map<string, Decimal>
   /** refund line id -> the share to store on it: every line of THIS refund whose share was not stored yet (zero included: decided, nothing handed back). */
   toStore: Map<string, Decimal>
+  /** refund line id -> the share an EARLIER refund's line was worked out at (never stored yet) and that this refund's running total therefore relied on. Stored first, so every share a total depends on is fixed once. */
+  earlierToStore: Map<string, Decimal>
 }
 
 export async function planRefundCouponShares(client: ShareReader, input: {
@@ -53,7 +55,8 @@ export async function planRefundCouponShares(client: ShareReader, input: {
 }): Promise<RefundCouponSharePlan> {
   const shares = new Map<string, Decimal>()
   const toStore = new Map<string, Decimal>()
-  if (!input.lines.some((line) => line.lineKind === 'sale' && line.lineId)) return { shares, toStore }
+  const earlierToStore = new Map<string, Decimal>()
+  if (!input.lines.some((line) => line.lineKind === 'sale' && line.lineId)) return { shares, toStore, earlierToStore }
   const [orderLines, thisRefund, ownStored] = await Promise.all([
     client.salesOrderLine.findMany({ where: { orderId: input.orderId }, select: { id: true, qty: true, unitPriceForeign: true, discountAmount: true, couponDiscountAmount: true } }),
     client.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { createdAt: true } }),
@@ -92,7 +95,10 @@ export async function planRefundCouponShares(client: ShareReader, input: {
       if (!line.salesOrderLineId || (line.lineKind ?? 'sale') !== 'sale') continue
       const net = netOf(line)
       const decided = shareOf(line.salesOrderLineId, net, line.couponDiscountShare)
-      if (decided) addTo(returned, line.salesOrderLineId, decided.share)
+      if (decided) {
+        if (!decided.wasStored) earlierToStore.set(line.id, decided.share)
+        addTo(returned, line.salesOrderLineId, decided.share)
+      }
       addTo(refundedNet, line.salesOrderLineId, net)
     }
   }
@@ -107,7 +113,7 @@ export async function planRefundCouponShares(client: ShareReader, input: {
     }
     addTo(refundedNet, line.lineId, net)
   }
-  return { shares, toStore }
+  return { shares, toStore, earlierToStore }
 }
 
 type ShareStore = {
@@ -124,8 +130,9 @@ type ShareStore = {
  */
 export async function storeAndReadRefundCouponShares(client: ShareStore, plan: RefundCouponSharePlan): Promise<Map<string, Decimal>> {
   const shares = new Map(plan.shares)
-  if (plan.toStore.size === 0) return shares
-  for (const [refundLineId, share] of plan.toStore) {
+  if (plan.toStore.size === 0 && plan.earlierToStore.size === 0) return shares
+  // The shares of earlier refunds this plan relied on first, then this refund's own: a later total never rests on an amount that only exists in memory.
+  for (const [refundLineId, share] of [...plan.earlierToStore, ...plan.toStore]) {
     await client.salesOrderRefundLine.updateMany({ where: { id: refundLineId, couponDiscountShare: null }, data: { couponDiscountShare: share.toFixed(4) } })
   }
   const stored = await client.salesOrderRefundLine.findMany({ where: { id: { in: [...plan.toStore.keys()] } }, select: { id: true, couponDiscountShare: true } })
@@ -136,4 +143,19 @@ export async function storeAndReadRefundCouponShares(client: ShareStore, plan: R
     else shares.delete(row.id)
   }
   return shares
+}
+
+type ShareTransactionClient = ShareReader & ShareStore & { $executeRaw(query: TemplateStringsArray, ...values: unknown[]): Promise<unknown> }
+type ShareTransactionRunner = { $transaction<T>(fn: (tx: ShareTransactionClient) => Promise<T>): Promise<T> }
+
+/**
+ * Plans and stores the shares of one refund as ONE unit under a per-order lock: two attempts for the same order (a retry racing the first build, or two refunds of one order line built together) take turns, the second
+ * plans from what the first stored, and every line of the refund is written (or none) in one transaction, so a stored set is always one attempt's consistent set. The credit note is built from the returned map.
+ */
+export async function planAndStoreRefundCouponShares(runner: ShareTransactionRunner, input: Parameters<typeof planRefundCouponShares>[1]): Promise<Map<string, Decimal>> {
+  return runner.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`refund-coupon-shares:${input.orderId}`}, 0))`
+    const plan = await planRefundCouponShares(tx, input)
+    return storeAndReadRefundCouponShares(tx, plan)
+  })
 }
