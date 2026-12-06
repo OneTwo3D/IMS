@@ -843,7 +843,8 @@ export function withKitComponents(
   if (bySentSku.size === 0) return input
   // Every component of every kit line of the order, including a kit line that is no longer sent (refunded): the rows the amendment may take off.
   const kitComponentSkus = [...new Set(Object.values(recipes).flatMap((recipe) => recipe.map((component) => component.sku.trim())))]
-  return { ...input, kitComponentSkus, lines: input.lines.map((line) => { const components = bySentSku.get(line.sku.trim()); return components ? { ...line, components } : line }) }
+  const plainLineSkus = [...new Set(order.lines.filter((line) => line.id && line.sku && !recipes[line.id] && !isMirroredFeeLine(line)).map((line) => sentSkuForLine(line, order.skuRemap, order.sentSkuByLine).trim()))]
+  return { ...input, kitComponentSkus, plainLineSkus, lines: input.lines.map((line) => { const components = bySentSku.get(line.sku.trim()); return components ? { ...line, components } : line }) }
 }
 
 export function buildPushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope, opts?: { recordedLines?: boolean }): WmsOrderPushInput {

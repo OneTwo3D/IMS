@@ -183,7 +183,7 @@ test('planMintsoftItemAmendments (kit): kit quantity reduced, components listed 
 
 test('planMintsoftItemAmendments (kit): kit fully refunded -> its components are deleted', () => {
   const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 1 }]
-  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('A', 1)], new Set(['C1', 'C2'])), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('A', 1)], { kitComponentSkus: new Set(['C1', 'C2']) }), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
 })
 
 test('planMintsoftItemAmendments (no kit): a foreign item is deleted, but after the adds and updates', () => {
@@ -195,13 +195,13 @@ test('planMintsoftItemAmendments (no kit): a foreign item is deleted, but after 
 
 test('planMintsoftItemAmendments (kit): on an order that holds a kit a NON_INVENTORY leaflet row and a sub-kit row are LEFT, never deleted', () => {
   const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }, { ID: 8, SKU: 'SUBKIT', Quantity: 1 }]
-  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)], new Set(['C1', 'C2']))
+  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)], { kitComponentSkus: new Set(['C1', 'C2']) })
   assert.deepEqual(plan, [{ kind: 'leave', itemId: 7, sku: 'LEAFLET', quantity: 1 }, { kind: 'leave', itemId: 8, sku: 'SUBKIT', quantity: 1 }])
 })
 
 test('planMintsoftItemAmendments (kit): a refunded kit on an order with other goods takes only its components off; an unexplained row stays', () => {
   const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 1 }]
-  const plan = planMintsoftItemAmendments(current, [wmsLine('A', 1)], new Set(['C1', 'C2']))
+  const plan = planMintsoftItemAmendments(current, [wmsLine('A', 1)], { kitComponentSkus: new Set(['C1', 'C2']) })
   assert.deepEqual(plan.map((p) => p.kind), ['delete', 'delete', 'leave'])
 })
 
@@ -275,4 +275,20 @@ test('withKitComponents: attaches a kit line\'s recipe to the payload line sent 
   assert.deepEqual(out.lines[0].components, [{ sku: 'C1', factor: 6 }])
   assert.equal(out.lines[1].components, undefined)
   assert.equal(withKitComponents(input, order, {}), input)
+})
+
+test('planMintsoftItemAmendments (kit): a plain line refunded to nothing on a kit order is removed, as before; a truly unexplained row stays', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'PLAIN', Quantity: 2 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)], { kitComponentSkus: new Set(['C1', 'C2']), plainLineSkus: new Set(['PLAIN']) })
+  assert.deepEqual(plan, [{ kind: 'delete', itemId: 3 }, { kind: 'leave', itemId: 7, sku: 'LEAFLET', quantity: 1 }])
+})
+
+test('planMintsoftItemAmendments (kit): a refunded plain line whose SKU is also a kit component loses only the surplus above the kit demand', () => {
+  // C1 was sold plain (x2, now refunded to 0) and inside the kit (6): the row holds 8, the kit still needs 6.
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 8 }, { ID: 2, SKU: 'C2', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)], { kitComponentSkus: new Set(['C1', 'C2']), plainLineSkus: new Set(['C1']) })
+  assert.deepEqual(plan.map((p) => [p.kind, p.kind === 'update' ? p.quantity : 0]), [['update', 6]])
+  // with a plain C1 line still at 1: the row keeps 7
+  const kept = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS), wmsLine('C1', 1)], { kitComponentSkus: new Set(['C1', 'C2']), plainLineSkus: new Set(['C1']) })
+  assert.deepEqual(kept.map((p) => [p.kind, p.kind === 'update' ? p.quantity : 0]), [['update', 7]])
 })

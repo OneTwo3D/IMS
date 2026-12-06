@@ -579,6 +579,8 @@ export type WmsOrderPushInput = {
   lines: WmsOrderPushLine[]
   /** Every component SKU of every kit line of the order, including kit lines no longer sent (refunded). Set on an amendment only; never sent. */
   kitComponentSkus?: readonly string[]
+  /** The SKU of every plain (non-kit) goods line of the order, including lines refunded to nothing that are no longer in `lines`. Set on an amendment of an order with a kit; never sent. */
+  plainLineSkus?: readonly string[]
 }
 
 /**
