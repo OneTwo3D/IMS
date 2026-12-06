@@ -4,6 +4,7 @@ import test from 'node:test'
 import { SHADOWED_OBLIGATION_WHERE, ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
 import {
   collectAccountingInvariantRows,
+  STRANDED_DEFERRAL_PAGE,
   evaluateAccountingInvariantRows,
   type AccountingInvariantRows,
 } from '@/lib/domain/accounting/invariants'
@@ -1410,4 +1411,55 @@ test('o3d-gzfm R1: an earlier A2 pass that raised no journal by design (no log i
     evaluateAccountingInvariantRows(rows).filter((f) => f.code === 'sales_order_inventory_allocation_without_sync_evidence').length,
     0,
   )
+})
+
+test('the stranded invoice-basis deferral read is paged by id and returns every row in id order', async () => {
+  const total = STRANDED_DEFERRAL_PAGE * 2 + 7
+  const all = Array.from({ length: total }, (_, i) => ({
+    id: `o-${String(i).padStart(5, '0')}`, orderNumber: `SO-${i}`, shipments: [], refunds: [],
+  }))
+  const calls: Array<{ take?: number; cursor?: { id: string }; skip?: number; orderBy?: unknown }> = []
+  const client = {
+    salesOrder: {
+      async findMany(args: { where?: { revenueDeferralBasis?: string }; take?: number; cursor?: { id: string }; skip?: number; orderBy?: unknown }) {
+        if (args.where?.revenueDeferralBasis !== 'INVOICE') return []
+        calls.push({ take: args.take, cursor: args.cursor, skip: args.skip, orderBy: args.orderBy })
+        const start = args.cursor ? all.findIndex((row) => row.id === args.cursor!.id) + (args.skip ?? 0) : 0
+        return all.slice(start, start + (args.take as number))
+      },
+    },
+    shipment: { async findMany() { return [] } },
+    accountingSyncLog: { async findMany() { return [] } },
+    salesOrderRefund: { async findMany() { return [] } },
+  }
+  const rows = await collectAccountingInvariantRows(client as never, { now: new Date('2026-08-31T00:00:00.000Z'), syncLogRetentionMonths: 6 })
+  const got = rows.strandedInvoiceBasisDeferrals ?? []
+  assert.deepEqual(got.map((row) => row.id), all.map((row) => row.id), 'identical rows, id order, none dropped or doubled')
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every((call) => call.take === STRANDED_DEFERRAL_PAGE), 'every read is bounded')
+  assert.deepEqual(calls[0].orderBy, { id: 'asc' })
+  assert.equal(calls[1].cursor?.id, all[STRANDED_DEFERRAL_PAGE - 1].id)
+})
+
+test('the stranded read stops after a short page and after an exactly full last page', async () => {
+  for (const total of [0, STRANDED_DEFERRAL_PAGE - 1, STRANDED_DEFERRAL_PAGE]) {
+    const all = Array.from({ length: total }, (_, i) => ({ id: `o-${i}`, shipments: [], refunds: [] }))
+    let reads = 0
+    const client = {
+      salesOrder: {
+        async findMany(args: { where?: { revenueDeferralBasis?: string }; take?: number; cursor?: { id: string }; skip?: number }) {
+          if (args.where?.revenueDeferralBasis !== 'INVOICE') return []
+          reads += 1
+          const start = args.cursor ? all.findIndex((row) => row.id === args.cursor!.id) + 1 : 0
+          return all.slice(start, start + (args.take as number))
+        },
+      },
+      shipment: { async findMany() { return [] } },
+      accountingSyncLog: { async findMany() { return [] } },
+      salesOrderRefund: { async findMany() { return [] } },
+    }
+    const rows = await collectAccountingInvariantRows(client as never, { now: new Date('2026-08-31T00:00:00.000Z'), syncLogRetentionMonths: 6 })
+    assert.equal((rows.strandedInvoiceBasisDeferrals ?? []).length, total)
+    assert.equal(reads, total === STRANDED_DEFERRAL_PAGE ? 2 : 1)
+  }
 })

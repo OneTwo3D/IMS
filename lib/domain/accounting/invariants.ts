@@ -1268,6 +1268,9 @@ async function resolveSyncLogRetentionMonths(
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SYNC_LOG_RETENTION_MONTHS
 }
 
+/** Orders read per page by the stranded invoice-basis deferral read. */
+export const STRANDED_DEFERRAL_PAGE = 500
+
 export async function collectAccountingInvariantRows(
   client: AccountingInvariantClient = db as unknown as AccountingInvariantClient,
   options: { now?: Date; syncLogRetentionMonths?: number } = {},
@@ -1293,37 +1296,46 @@ export async function collectAccountingInvariantRows(
       }
   // Unpaid-invoice deferral: CANCELLED orders included on purpose (see the row set's comment). Bounded by what qualifies:
   // INVOICE-basis deferrals not yet unwound, so with the switch never turned on this returns nothing.
-  const strandedInvoiceBasisDeferrals = await client.salesOrder.findMany({
-    where: {
-      revenueDeferralBasis: 'INVOICE',
-      revenueDeferredDate: { not: null },
-      OR: [
-        { revenueDeferralUnwoundAmount: null, OR: [{ accountingInvoiceId: null }, { status: 'CANCELLED' }, { revenueDeferralUnwindOwedAt: { not: null } }] },
-        { status: 'CANCELLED', inventoryAllocatedDate: { not: null } },
-        // o3d-04dyj R3-4: an unwound order of ANY status whose A2 debit may still be open (a partly shipped voided order).
-        { revenueDeferralUnwoundAmount: { not: null }, inventoryAllocatedDate: { not: null } },
-      ],
-    },
-    select: {
-      id: true,
-      orderNumber: true,
-      externalOrderNumber: true,
-      status: true,
-      accountingInvoiceId: true,
-      revenueDeferralBasis: true,
-      unearnedRevenueAmount: true,
-      revenueDeferralUnwoundAmount: true,
-      revenueDeferralUnwindOwedAt: true,
-      revenueDeferralUnwindReason: true,
-      noRefundClosedAt: true,
-      inventoryAllocatedDate: true,
-      allocationBatchAmount: true,
-      allocationReversalAmount: true,
-      shipments: { select: { status: true, shipmentJournalDate: true, revenueRecognizedAmount: true, allocatedReliefAmount: true } },
-      refunds: { where: { deletedAt: null }, select: { id: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true, allocatedReliefAmount: true } },
-    },
-  }).then((orders) => (orders as unknown as Array<StrandedInvoiceBasisDeferralRow & { shipments: Array<{ allocatedReliefAmount: DecimalLike | null }>; refunds: Array<{ allocatedReliefAmount: DecimalLike | null }> }>)
-    .map((order) => ({ ...order, allocationShipmentRelief: order.shipments, allocationRefundRelief: order.refunds }))) as StrandedInvoiceBasisDeferralRow[]
+  // Read in id-ordered pages (keyset) so the read never loads the whole qualifying set at once; the rows are the same, in id order.
+  const strandedInvoiceBasisDeferrals: StrandedInvoiceBasisDeferralRow[] = []
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrder.findMany({
+      where: {
+        revenueDeferralBasis: 'INVOICE',
+        revenueDeferredDate: { not: null },
+        OR: [
+          { revenueDeferralUnwoundAmount: null, OR: [{ accountingInvoiceId: null }, { status: 'CANCELLED' }, { revenueDeferralUnwindOwedAt: { not: null } }] },
+          { status: 'CANCELLED', inventoryAllocatedDate: { not: null } },
+          // o3d-04dyj R3-4: an unwound order of ANY status whose A2 debit may still be open (a partly shipped voided order).
+          { revenueDeferralUnwoundAmount: { not: null }, inventoryAllocatedDate: { not: null } },
+        ],
+      },
+      select: {
+        id: true,
+        orderNumber: true,
+        externalOrderNumber: true,
+        status: true,
+        accountingInvoiceId: true,
+        revenueDeferralBasis: true,
+        unearnedRevenueAmount: true,
+        revenueDeferralUnwoundAmount: true,
+        revenueDeferralUnwindOwedAt: true,
+        revenueDeferralUnwindReason: true,
+        noRefundClosedAt: true,
+        inventoryAllocatedDate: true,
+        allocationBatchAmount: true,
+        allocationReversalAmount: true,
+        shipments: { select: { status: true, shipmentJournalDate: true, revenueRecognizedAmount: true, allocatedReliefAmount: true } },
+        refunds: { where: { deletedAt: null }, select: { id: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true, allocatedReliefAmount: true } },
+      },
+      orderBy: { id: 'asc' },
+      take: STRANDED_DEFERRAL_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    }) as unknown as Array<StrandedInvoiceBasisDeferralRow & { id: string; shipments: Array<{ allocatedReliefAmount: DecimalLike | null }>; refunds: Array<{ allocatedReliefAmount: DecimalLike | null }> }>
+    for (const order of page) strandedInvoiceBasisDeferrals.push({ ...order, allocationShipmentRelief: order.shipments, allocationRefundRelief: order.refunds } as StrandedInvoiceBasisDeferralRow)
+    if (page.length < STRANDED_DEFERRAL_PAGE) break
+    cursor = page[page.length - 1].id
+  }
   const [salesOrders, postedShipments, syncLogs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds] = await Promise.all([
     client.salesOrder.findMany({
       where: {
