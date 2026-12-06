@@ -66,7 +66,8 @@ test('a credit note built netted against a new-shape invoice sends nothing, reti
   assert.deepEqual(writes, [], 'the row is not retired and the refund is not re-armed')
   assert.equal(refusals.length, 1, 'one operator inbox row')
   assert.match(String(refusals[0]!.sql), /refused_actions/)
-  assert.ok(refusals[0]!.values.includes('CREDIT_NOTE_SHAPE_MISMATCH') && refusals[0]!.values.includes('XERO_COUPON_SHAPE'))
+  const values = refusals[0]!.values as unknown[]
+  assert.ok(values.includes('CREDIT_NOTE_SHAPE_MISMATCH') && values.includes('XERO_COUPON_SHAPE'))
 })
 
 test('a stamped credit note against a netted invoice is refused the same way; a matching shape goes past the check', async () => {
