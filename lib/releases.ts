@@ -22,6 +22,7 @@ export const RELEASES: AppRelease[] = [
     userHighlights: [
       'Xero: refunds, credit notes, chargebacks and invoice edits for coupon discounts on the Discounts Given account, including EU-scheme credit notes (built, switched off).',
       'Warehouse: an order adopted after an unrecorded create is read back and amended once if it differs.',
+      'Operations: the read-sync status and hourly alarm also watch the Mintsoft returns sync and product verification while their jobs are switched on.',
       'Sales: leftover allocation on a completed order releases even when a kit line shipped only some of its components, and Close without refund is no longer refused for a fully despatched whole-order warehouse push.',
     ],
     technicalHighlights: [

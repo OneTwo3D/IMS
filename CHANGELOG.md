@@ -90,6 +90,11 @@ Docs: help-docs/sales.md (releasing leftover allocation on a completed order).
 
 - A partly shipped order whose warehouse (whole-order) push had despatched everything it was sent could be refused "Close without refund" for good: every despatch marks the link's scope changed, and with split-warehouse pushing off (or once nothing re-checks the order) nothing ever cleared the mark. The mark is now ignored for a whole-order link, as the completed-order leftover release already did; the despatch records still have to prove everything sent was despatched. A frozen scope, an amendment in flight or of unknown outcome, and a changed split-warehouse part still refuse.
 
+### Read-sync liveness covers the Mintsoft returns sync and product verification
+
+- The read-sync status and its hourly alarm now also watch the Mintsoft returns sync and the Mintsoft product verification, but only while their scheduled jobs are switched on (both are off by default). A switched-off one is shown as off and does not change the status exit code or hold back the go/no-go gate; a switched-on one is stale when its last scheduled run that finished without errors is older than 6 hours (returns) or 36 hours (product verification).
+- Deliberately not watched: the Mintsoft webhook sweeper and booked-in ASN receipts (event-driven, so silence is not a failure, and the warehouse watchdog already alerts on overdue ASNs) and the bundle verification (it records no run outcome). No sync behaviour changed.
+
 ## 5.2.0 - 2026-12-05
 
 ### Operator actions (breaking)

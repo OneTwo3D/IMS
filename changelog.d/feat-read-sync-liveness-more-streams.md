@@ -1,4 +1,0 @@
-### Read-sync liveness covers the Mintsoft returns sync and product verification
-
-- The read-sync status and its hourly alarm now also watch the Mintsoft returns sync and the Mintsoft product verification, but only while their scheduled jobs are switched on (both are off by default). A switched-off one is shown as off and does not change the status exit code or hold back the go/no-go gate; a switched-on one is stale when its last scheduled run that finished without errors is older than 6 hours (returns) or 36 hours (product verification).
-- Deliberately not watched: the Mintsoft webhook sweeper and booked-in ASN receipts (event-driven, so silence is not a failure, and the warehouse watchdog already alerts on overdue ASNs) and the bundle verification (it records no run outcome). No sync behaviour changed.
