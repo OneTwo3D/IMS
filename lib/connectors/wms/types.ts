@@ -571,6 +571,10 @@ export type WmsOrderPushInput = {
   discountExVat: number
   discountVat: number
   lines: WmsOrderPushLine[]
+  /** AMENDMENTS ONLY, never sent. The kit lines of the order (sent SKU and pinned recipe), including kits no longer in `lines` (refunded). Absent on an order with no kit line. */
+  kitLines?: ReadonlyArray<{ sku: string; components: ReadonlyArray<{ sku: string; factor: number }> }>
+  /** AMENDMENTS ONLY, never sent. The SKU of every plain (non-kit) goods line, including one refunded to nothing that is no longer in `lines`. Set with `kitLines`. */
+  plainLineSkus?: readonly string[]
 }
 
 /**
@@ -694,6 +698,10 @@ export type WmsOrderUpdateResult = {
   courierFallback?: boolean
   /** The warehouse order's lines as they stand after the amendment (a re-read), so the stored line ids stay current. Absent when unread. */
   items?: WmsOrderItemRef[]
+  /** Sentences for the operator about the line amendment (rows left alone because IMS cannot explain them, a kit that could not be planned). Absent when there is nothing to say. */
+  lineNotices?: string[]
+  /** Kit changes IMS does not write: one sentence per kit whose wanted quantity differs from what the warehouse holds. The operator adjusts the kit by hand. */
+  kitNotices?: string[]
   /** True only when the warehouse order's item set was actually brought in line with the order (false or absent: the item reconcile was skipped, e.g. a non-whole quantity, or the amendment was header-only). */
   itemsReconciled?: boolean
 }

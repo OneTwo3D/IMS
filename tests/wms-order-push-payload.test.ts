@@ -161,3 +161,70 @@ test('planMintsoftItemAmendments: aggregates a SKU split across lines and consol
 test('planMintsoftItemAmendments: matches on trimmed SKUs so an unchanged order yields no writes', () => {
   assert.deepEqual(planMintsoftItemAmendments([{ ID: 11, SKU: ' A ', Quantity: 2 }], [wmsLine('A', 2)]), [])
 })
+
+// ---- Kit orders: IMS never writes a kit's rows (Mintsoft lists a kit as components by its own definition) ----
+const KIT = { sku: 'KIT', components: [{ sku: 'C1', factor: 6 }, { sku: 'C2', factor: 1 }] }
+const ctx = (plain: string[] = []) => ({ kits: [KIT], plainLineSkus: new Set(plain) })
+const kinds = (plan: ReturnType<typeof planMintsoftItemAmendments>) => plan.map((p) => p.kind)
+
+test('kit order: an order with no kit line is planned exactly as development (deletes, updates, adds)', () => {
+  const current = [{ ID: 1, SKU: 'A', Quantity: 3 }, { ID: 2, SKU: 'GONE', Quantity: 1 }]
+  assert.deepEqual(kinds(planMintsoftItemAmendments(current, [wmsLine('A', 1), wmsLine('NEW', 1)])), ['delete', 'update', 'add'])
+})
+
+test('kit order: components listed and the kit unchanged -> no operations, no notice', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 12 }, { ID: 2, SKU: 'C2', Quantity: 2 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('KIT', 2)], ctx()), [])
+})
+
+test('kit order: kit quantity reduced -> NO write to its rows, a kit notice with wanted and held', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 12 }, { ID: 2, SKU: 'C2', Quantity: 2 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('KIT', 1)], ctx()), [{ kind: 'kit', sku: 'KIT', wanted: 1, held: 2 }])
+})
+
+test('kit order: kit fully refunded -> its rows are NOT deleted, a kit notice says so', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 1 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('A', 1)], ctx(['A'])), [{ kind: 'kit', sku: 'KIT', wanted: 0, held: 1 }])
+})
+
+test('kit order: a kit added after the create (nothing of it listed) is NOT added, a kit notice says so', () => {
+  assert.deepEqual(planMintsoftItemAmendments([{ ID: 3, SKU: 'A', Quantity: 1 }], [wmsLine('A', 1), wmsLine('KIT', 1)], ctx(['A'])), [{ kind: 'kit', sku: 'KIT', wanted: 1, held: 0 }])
+})
+
+test('kit order: the plain lines are amended exactly as development does, in development\'s order', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 3 }, { ID: 4, SKU: 'GONE', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [wmsLine('KIT', 1), wmsLine('A', 1), wmsLine('NEW', 2)], ctx(['A', 'GONE', 'NEW']))
+  assert.deepEqual(kinds(plan), ['delete', 'update', 'add'])
+  assert.deepEqual(plan[0], { kind: 'delete', itemId: 4 })
+})
+
+test('kit order: a refunded plain line (not in the lines any more) is deleted, as development', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'PLAIN', Quantity: 2 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('KIT', 1)], ctx(['PLAIN'])), [{ kind: 'delete', itemId: 3 }])
+})
+
+test('kit order: a NON_INVENTORY leaflet row and a sub-kit row are left and reported, never deleted', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }, { ID: 8, SKU: 'SUBKIT', Quantity: 1 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('KIT', 1)], ctx()), [
+    { kind: 'leave', itemId: 7, sku: 'LEAFLET', quantity: 1, reason: 'unexplained' },
+    { kind: 'leave', itemId: 8, sku: 'SUBKIT', quantity: 1, reason: 'unexplained' },
+  ])
+})
+
+test('kit order: a SKU that is both a plain line and a kit component is not touched, and is reported; the kit is judged net of the plain demand', () => {
+  // plain C1 x1 + kit (C1 x6, C2 x1): rows hold C1 7 and C2 1; the plain line was refunded to 0 and the kit is kept.
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 7 }, { ID: 2, SKU: 'C2', Quantity: 1 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('KIT', 1)], ctx(['C1'])), [{ kind: 'leave', itemId: 1, sku: 'C1', quantity: 7, reason: 'shared' }])
+  const kept = planMintsoftItemAmendments(current, [wmsLine('KIT', 1), wmsLine('C1', 1)], ctx(['C1']))
+  assert.deepEqual(kept, [{ kind: 'leave', itemId: 1, sku: 'C1', quantity: 7, reason: 'shared' }])
+})
+
+test('withKitLines: attaches the kit lines and the plain SKUs (refunded included); an order with no kit is returned as it is', async () => {
+  const { withKitLines } = await import('../lib/domain/wms/order-push-sweep.ts')
+  const input = { lines: [wmsLine('KIT', 2)] } as unknown as WmsOrderPushInput
+  const order = { lines: [{ id: 'l1', sku: 'KIT', productId: 'p1' }, { id: 'l2', sku: 'A', productId: 'p2' }], skuRemap: undefined, sentSkuByLine: undefined } as never
+  const out = withKitLines(input, order, { l1: [{ sku: 'C1', factor: 6 }] })
+  assert.deepEqual(out.kitLines, [{ sku: 'KIT', components: [{ sku: 'C1', factor: 6 }] }])
+  assert.deepEqual(out.plainLineSkus, ['A'])
+  assert.equal(withKitLines(input, order, {}), input)
+})

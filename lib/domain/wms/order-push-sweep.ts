@@ -32,6 +32,8 @@ import { removalNoteKey, REMOVAL_NOTE_KEY_PREFIX, parseRemovalNote, serializeRem
 import { scrubWmsError } from './error-scrub'
 import { isSkuRenameRemapEnabled } from '@/lib/domain/wms/sku-rename-remap-flag'
 import { ALL_SHIPPED_REASON, AllShippedError, PreShippedUnreadableError, preShippedByLine, requirePreShippedByLine, withPreShipped, type PreShippedRead } from '@/lib/domain/wms/pre-shipped'
+import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { lineSkuMissingAtWarehouse, normaliseSkuForHold, sentSkuForLine, SKU_RENAME_HOLD_REASON_PREFIX, skuRenameHoldReason, withSkuRenameHolds, parseSentLineSkus, type SentLineSkus, type SkuRemap, type SkuRenameHold } from '@/lib/domain/wms/sku-rename-hold'
 import { amendmentSeverity, classifyAmendmentLineChange, recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type AmendmentLineChange, type RefusedActionInput } from '@/lib/domain/refused-actions'
 import { raiseRefundRemainderTasks } from './refund-remainder'
@@ -823,6 +825,41 @@ export function recordedPushLines(order: OrderForPush): WmsOrderPushLine[] | nul
   return out
 }
 
+/** Could any line of this order be a kit? Judged from the line itself (its pinned recipe, else the product type); a recipe that cannot be read counts as "might". */
+export function mayHoldKit(order: Pick<OrderForPush, 'lines'>): boolean {
+  return order.lines.some((line) => {
+    if (isMirroredFeeLine(line)) return false
+    try {
+      return lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
+    } catch {
+      return true
+    }
+  })
+}
+
+/**
+ * Attach the kit lines of the order (sent SKU and pinned recipe, refunded kits included) and the SKUs of its plain goods lines (refunded ones included)
+ * to an AMENDMENT's payload, for a connector that has to tell a kit's rows from the plain lines' rows. A line is matched by the SKU actually sent
+ * (sentSkuForLine). Pure: the recipes come from the port. An order with no kit line is returned as it is.
+ */
+export function withKitLines(
+  input: WmsOrderPushInput,
+  order: Pick<OrderForPush, 'lines' | 'skuRemap' | 'sentSkuByLine'>,
+  recipes: Record<string, Array<{ sku: string; factor: number }>>,
+): WmsOrderPushInput {
+  const kitLines: Array<{ sku: string; components: Array<{ sku: string; factor: number }> }> = []
+  const plain = new Set<string>()
+  for (const line of order.lines) {
+    if (!line.id || !line.sku || isMirroredFeeLine(line)) continue
+    const sent = sentSkuForLine(line, order.skuRemap, order.sentSkuByLine).trim()
+    const recipe = recipes[line.id]
+    if (recipe && recipe.length > 0) { if (!kitLines.some((kit) => kit.sku === sent)) kitLines.push({ sku: sent, components: recipe }) }
+    else plain.add(sent)
+  }
+  if (kitLines.length === 0) return input
+  return { ...input, kitLines, plainLineSkus: [...plain] }
+}
+
 export function buildPushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope, opts?: { recordedLines?: boolean }): WmsOrderPushInput {
   if (order.erasedAt) throw new Error(ERASED_ORDER_PUSH_REASON)
   const recipient = resolvePushRecipient(order)
@@ -1496,6 +1533,12 @@ export interface WmsOrderPushPort {
    */
   setLineIdsUnsafe?(linkId: string, unsafe: boolean, token?: string): Promise<{ token: string; wasUnsafe: boolean } | null>
   /**
+   * The kit recipes of an order's lines, per line id: for each line whose fulfilment recipe (the pinned one, else the current component graph) is more
+   * than the line itself, the component SKUs and the factor one unit of the line needs. Lines that are only themselves are absent. Read before an
+   * AMENDMENT so a connector can tell a kit from its exploded components. Optional: a port without it sends no recipes.
+   */
+  readKitRecipes?(orderId: string): Promise<Record<string, Array<{ sku: string; factor: number }>>>
+  /**
    * For the merged-order removal: in ONE transaction (the link row locked), take the amendment lease and read the recorded line ids.
    * LEASED: another owner's lease is live (skip, stay due). UNTRUSTED: the ids are marked untrustworthy or none are recorded (no lease
    * taken; the caller raises the notice). CLAIMED: the lease is held under `token` (release it with releaseAmendLease) and `items` are the ids.
@@ -1879,6 +1922,36 @@ export async function runWmsOrderPushSweepCore(
       })
     } catch (recordError) {
       console.error('[wms-order-push] could not record an unbuildable amendment', recordError)
+    }
+  }
+
+  /** Rows or kits the line amendment could not handle on its own (MEDIUM, RETRYABLE): a standing row on Sync > Exceptions. Best effort, never throws. */
+  const recordLineNotices = async (link: { order: { id: string; orderNumber: string | null } }, notices: string[]): Promise<void> => {
+    if (!port.recordRefusedAction) return
+    try {
+      await port.recordRefusedAction({
+        entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: link.order.id, action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_KIT_ROWS', permanence: 'RETRYABLE', severity: 'MEDIUM',
+        intent: { orderNumber: link.order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
+        detail: `The warehouse order's lines need a person to look at them: ${notices.slice(0, 5).join(' ')}`.slice(0, 900),
+        now: now(),
+      })
+    } catch (recordError) {
+      console.error('[wms-order-push] could not record a line notice', recordError)
+    }
+  }
+
+  /** A kit differs from what IMS wants (HIGH, RETRYABLE): IMS never writes a kit's rows, so a person adjusts the kit in the warehouse. Re-raised by every amendment while it differs, closed by the first that finds it equal. Best effort, never throws. */
+  const recordKitNotices = async (link: { order: { id: string; orderNumber: string | null } }, notices: string[]): Promise<void> => {
+    if (!port.recordRefusedAction) return
+    try {
+      await port.recordRefusedAction({
+        entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: link.order.id, action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_KIT_CHANGE', permanence: 'RETRYABLE', severity: 'HIGH',
+        intent: { orderNumber: link.order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
+        detail: `A kit on this order differs from the warehouse order and IMS does not change a kit's lines: ${notices.slice(0, 5).join(' ')}`.slice(0, 900),
+        now: now(),
+      })
+    } catch (recordError) {
+      console.error('[wms-order-push] could not record a kit change', recordError)
     }
   }
 
@@ -4210,6 +4283,23 @@ export async function runWmsOrderPushSweepCore(
         }
         // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
         if (!lineGateError) await closeUnbuildableAmendment(link.order.id)
+        // A kit's recipe goes with its line, so a connector that sees the warehouse list the kit's components can tell them from foreign goods.
+        // A KIT ORDER's recipes go with the amendment (the connector never writes a kit's rows). An order with no kit line is untouched, and a failing recipe read
+        // never reaches it: the check below needs no read.
+        if (!headerOnly && port.readKitRecipes && mayHoldKit(amendOrder)) {
+          try {
+            input = withKitLines(input, amendOrder, await port.readKitRecipes(link.order.id))
+          } catch (recipeError) {
+            // The recipes of a KIT order could not be read: its LINES are not sent this time, but the header changes still are, exactly as when the shipped units
+            // cannot be counted. A standing row says the lines are outstanding; no attempt is spent.
+            console.error(`[wms-order-push] kit recipes of ${link.order.id} unreadable: ${scrubWmsError(recipeError, 'read failed')}`)
+            let held: WmsOrderPushInput
+            try { held = { ...applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, undefined, { recordedLines: true }), link), headerOnly: true } } catch { throw recipeError }
+            lineGateError = new Error(`The kit recipes of this order could not be read, so its lines were not sent: ${scrubWmsError(recipeError, 'read failed')}`)
+            headerOnly = true
+            input = held
+          }
+        }
         input = await resolveConnectorPushInput(connector, input)
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
@@ -4319,6 +4409,9 @@ export async function runWmsOrderPushSweepCore(
           if (!lineGateError && !headerOnly && update.itemsReconciled === true) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_ADOPT')
           // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
           if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
+          // Rows the amendment left alone because IMS cannot explain them on an order that holds a kit (or a kit it could not plan): told to the operator, closed by the next amendment that has none.
+          if (update.lineNotices && update.lineNotices.length > 0) await recordLineNotices(link, update.lineNotices)
+          if (update.kitNotices && update.kitNotices.length > 0) await recordKitNotices(link, update.kitNotices)
         }
         else await recordRefusedAmendment(link, input, update.status)
         // Bump pushedAt either way so we don't re-attempt until the next change;
@@ -5483,6 +5576,28 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
           })
         }
       })
+    },
+    async readKitRecipes(orderId) {
+      const lines = await db.salesOrderLine.findMany({ where: { orderId }, select: { id: true, productId: true, fulfillmentRequirements: true } })
+      const productIds = lines.map((line) => line.productId).filter((id): id is string => !!id)
+      if (productIds.length === 0) return {}
+      const graph = await loadFulfillmentProductGraph(db as never, productIds)
+      const own = new Map<string, Array<{ productId: string; factor: number }>>()
+      for (const line of lines) {
+        if (!line.productId) continue
+        const requirements = lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements }, graph)
+        if (requirements.length === 1 && requirements[0].productId === line.productId && requirements[0].factor.eq(1)) continue
+        own.set(line.id, requirements.map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() })))
+      }
+      const componentIds = [...new Set([...own.values()].flatMap((rows) => rows.map((row) => row.productId)))]
+      const skus = new Map((componentIds.length === 0 ? [] : await db.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })).map((product) => [product.id, product.sku]))
+      const out: Record<string, Array<{ sku: string; factor: number }>> = {}
+      for (const [lineId, rows] of own) {
+        const mapped = rows.map((row) => ({ sku: skus.get(row.productId) ?? '', factor: row.factor }))
+        // A component whose SKU cannot be named would make the recipe unreadable: no recipe at all (the line is then planned as itself).
+        if (mapped.every((row) => row.sku !== '' && Number.isFinite(row.factor) && row.factor > 0)) out[lineId] = mapped
+      }
+      return out
     },
     async setLineIdsUnsafe(linkId, unsafe, token) {
       if (unsafe) {
