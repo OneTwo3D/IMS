@@ -1514,6 +1514,7 @@ export async function releaseCompletedOrderLeftovers(
         markWmsDirty: false,
       })
       let releasedQty = toDecimal(0)
+      let relaxedIntegrity: { lineIds: string[]; reason: string } | null = null
       if (plan.releases.length > 0) {
         // The SHARED shipment-safe trim (the refund / close path), run with no demand: the same planner that produced the list the operator confirmed, the same
         // row and reservation arithmetic, plus (reverseAccounting) the accounting-record carry-over and the Allocated Inventory reversal of the freed units.
@@ -1534,6 +1535,7 @@ export async function releaseCompletedOrderLeftovers(
           && trim.steps.every((step) => planned.get(`${step.lineId}|${step.productId}|${step.warehouseId}`)?.eq(toDecimal(step.qty)) === true)
         if (!executedMatches) throw new Error(LEFTOVER_PLAN_CHANGED_REFUSAL)
         releasedQty = trim.steps.reduce((sum, step) => sum.add(step.qty), toDecimal(0))
+        relaxedIntegrity = trim.relaxedIntegrity
       }
       if (plan.releases.length > 0) {
         await tx.activityLog.create({
@@ -1544,8 +1546,8 @@ export async function releaseCompletedOrderLeftovers(
             action: 'completed_order_allocation_released',
             tag: 'sales',
             level: 'WARNING',
-            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${auditReason})`,
-            metadata: { reason: parsed.data.reason, warehouseCheckedAcknowledged: acknowledged, releases: plan.releases, discardedDraftCount: discarded.length },
+            description: `Released ${releasedQty.toString()} leftover allocated unit(s) on ${plan.releases.length} row(s) of completed order ${orderRef} (reason: ${auditReason})${relaxedIntegrity ? `; the recipe-structure check was relaxed: ${relaxedIntegrity.reason}` : ''}`,
+            metadata: { reason: parsed.data.reason, warehouseCheckedAcknowledged: acknowledged, releases: plan.releases, discardedDraftCount: discarded.length, ...(relaxedIntegrity ? { recipeStructureCheckRelaxed: relaxedIntegrity } : {}) },
           },
         })
       }

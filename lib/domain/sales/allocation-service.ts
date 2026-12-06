@@ -2609,7 +2609,7 @@ export async function trimUnshippedAllocationsForRefundTx(
     /** The completed-order release: plan each row to its own committed floor (see planUnshippedTrim `perRowFloor`). Refund and close callers leave it off. */
     perRowFloor?: boolean
   },
-): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>; demandRemains: boolean }> {
+): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>; demandRemains: boolean; relaxedIntegrity: { lineIds: string[]; reason: string } | null }> {
   if (params.completedOrder === true) {
     // The stale-graph relaxation below is only safe on an order that can never be re-allocated: check that here, not in the caller.
     const order = await tx.salesOrder.findUnique({ where: { id: params.orderId }, select: { status: true } })
@@ -2617,9 +2617,10 @@ export async function trimUnshippedAllocationsForRefundTx(
       throw new Error('The completed-order trim runs only on a COMPLETED or DELIVERED order.')
     }
   }
+  let relaxedIntegrity: { lineIds: string[]; reason: string } | null = null
   const { rows, committed, steps, demandRemains } = await planUnshippedTrimForOrder(tx, params.orderId, params.noDemand, params.perRowFloor === true)
-  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
-  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
+  if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains, relaxedIntegrity: null }
+  if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains, relaxedIntegrity: null }
 
   const stepKey = (row: { lineId: string; productId: string; warehouseId: string }) => `${row.lineId}|${row.productId}|${row.warehouseId}`
   const stepQtyByRow = new Map(steps.map((step) => [stepKey(step), toDecimal(step.qty)]))
@@ -2665,10 +2666,20 @@ export async function trimUnshippedAllocationsForRefundTx(
     const checkedLineIds = integrityLineIds.filter((lineId) => !staleLineIds.has(lineId))
     if (checkedLineIds.length > 0) {
       const integrityError = await validateAllocationIntegrity(tx, params.orderId, checkedLineIds)
-      if (integrityError) throw new Error(integrityError)
+      if (integrityError && params.completedOrder === true) {
+        // A completed order is never rebuilt, and the per-row release leaves each row at what shipped, so a kit line whose shipped components are only part
+        // of a recipe set legitimately ends out of recipe proportion. Structure is then not the question; only "nothing shipped is un-reserved" is. The
+        // relaxation is reported (the release action writes it to the activity log); any other refusal (an uncovered shipment) still throws.
+        const coverageError = await validateCommittedScopeCoverage(tx, params.orderId, checkedLineIds)
+        if (coverageError) throw new Error(coverageError)
+        relaxedIntegrity = { lineIds: checkedLineIds, reason: integrityError }
+      } else if (integrityError) {
+        throw new Error(integrityError)
+      }
     }
   }
   return {
+    relaxedIntegrity,
     trimmed: steps.length,
     syncProductIds: [...new Set(steps.map((step) => step.productId))],
     retiredPendingShipments: reconciliation.retired,
@@ -3708,6 +3719,30 @@ export async function validateCommittedShipmentCoverage(
     rows.allocations,
     committedScopeRows(rows.activeShipmentLines),
   )
+}
+
+/**
+ * The ONLY integrity question left on a completed order's leftover release when the full check (`validateAllocationIntegrity`) refuses on RECIPE STRUCTURE:
+ * does every allocation scope still cover what its committed shipments carry (nothing that shipped has been un-reserved)? Graph-free and recipe-free: per
+ * (line, warehouse, component) the retained row must be at or above the committed quantity. Returns the refusal text, or null.
+ */
+export async function validateCommittedScopeCoverage(client: AllocationServiceClient, orderId: string, lineIds?: string[]): Promise<string | null> {
+  const rows = await loadAllocationIntegrityRows(client, orderId, lineIds)
+  if (!rows) return null
+  const key = (row: { lineId: string; warehouseId: string; productId: string }) => `${row.lineId}|${row.warehouseId}|${row.productId}`
+  const allocated = new Map<string, Prisma.Decimal>()
+  for (const allocation of rows.allocations) allocated.set(key(allocation), (allocated.get(key(allocation)) ?? new Prisma.Decimal(0)).add(toDecimal(allocation.qty)))
+  const committed = new Map<string, Prisma.Decimal>()
+  for (const row of committedScopeRows(rows.activeShipmentLines)) committed.set(key(row), (committed.get(key(row)) ?? new Prisma.Decimal(0)).add(toDecimal(row.qty)))
+  const labels = new Map(rows.lines.map((line) => [line.id, line.sku ?? line.description]))
+  for (const [scope, committedQty] of committed) {
+    const [lineId, warehouseId] = scope.split('|')
+    const allocatedQty = allocated.get(scope) ?? new Prisma.Decimal(0)
+    if (committedQty.sub(allocatedQty).gt(ALLOCATION_EPSILON_DECIMAL)) {
+      return `Shipments for sales line ${labels.get(lineId) ?? lineId} in warehouse ${warehouseId} commit ${committedQty.toString()} unit(s) but only ${allocatedQty.toString()} are allocated there`
+    }
+  }
+  return null
 }
 
 /** True when any of the lines' allocation rows was written against an older component graph than the one the line is judged by today. */

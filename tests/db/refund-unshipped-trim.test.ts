@@ -271,3 +271,110 @@ test('[db] a stale graph on one line skips the integrity check for that line onl
     await assert.rejects(() => release(tx, fx.orderId), /commit 1 unit\(s\) but only 0 are allocated/, 'the healthy-graph line is still validated')
   })
 })
+
+/** A COMPLETED order of 1 kit (K = 1 x A + 1 x B) whose shipment carried only A: B was short-shipped. Rows A 3 / B 3 (the line is 3 kits); reservation is the post-dispatch state: allocated less shipped, per component. */
+async function seedPartialKit(tx: Tx, shipped: Array<'a' | 'b'>, shippedQty: { a: string; b: string } = { a: '1', b: '1' }) {
+  const suffix = randomUUID().slice(0, 8)
+  const a = await tx.product.create({ data: { sku: `PA-${suffix}`, name: 'a', type: 'SIMPLE' }, select: { id: true } })
+  const b = await tx.product.create({ data: { sku: `PB-${suffix}`, name: 'b', type: 'SIMPLE' }, select: { id: true } })
+  const kit = await tx.product.create({ data: { sku: `PK-${suffix}`, name: 'kit', type: 'KIT', productComponents: { create: [{ componentId: a.id, qty: D('1') }, { componentId: b.id, qty: D('1') }] } }, select: { id: true } })
+  const wh = await tx.warehouse.create({ data: { code: `P${suffix}`, name: `p ${suffix}` }, select: { id: true } })
+  const order = await tx.salesOrder.create({
+    data: {
+      orderNumber: `P-${suffix}`, status: 'COMPLETED', currency: 'GBP', fxRateToBase: D('1'),
+      subtotalForeign: D('30'), totalForeign: D('30'), subtotalBase: D('30'), taxBase: D('0'), totalBase: D('30'),
+      lines: { create: [{ productId: kit.id, description: 'kit', qty: D('3'), unitPriceForeign: D('10'), unitPriceBase: D('10'), taxForeign: D('0'), taxBase: D('0'), totalForeign: D('30'), totalBase: D('30') }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  const lineId = order.lines[0].id
+  await tx.orderAllocation.create({ data: { orderId: order.id, lineId, productId: a.id, warehouseId: wh.id, qty: D('3') } })
+  await tx.orderAllocation.create({ data: { orderId: order.id, lineId, productId: b.id, warehouseId: wh.id, qty: D('3') } })
+  const shippedOf = (k: 'a' | 'b') => (shipped.includes(k) ? D(shippedQty[k]) : D('0'))
+  await tx.stockLevel.create({ data: { productId: a.id, warehouseId: wh.id, quantity: D('9'), reservedQty: D('3').sub(shippedOf('a')) } })
+  await tx.stockLevel.create({ data: { productId: b.id, warehouseId: wh.id, quantity: D('9'), reservedQty: D('3').sub(shippedOf('b')) } })
+  const ids = { a: a.id, b: b.id }
+  await tx.shipment.create({
+    data: { orderId: order.id, warehouseId: wh.id, status: 'SHIPPED', lines: { create: shipped.map((k) => ({ lineId, productId: ids[k], qty: D(shippedQty[k]) })) } },
+  })
+  return { orderId: order.id, a: a.id, b: b.id, wh: wh.id, lineId }
+}
+
+test('[db] a kit line that shipped only one component (A x1, B none) is released to each row\'s shipped floor, the relaxation is reported, and nothing shipped is un-reserved', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a'])
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.trimmed, 2)
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '1.0000', 'the shipped unit of A stays')
+    assert.equal(await qtyOf(tx, fx.orderId, fx.b), null, 'B shipped nothing: its row goes')
+    assert.equal(await reserved(tx, fx.a, fx.wh), '0.0000', 'the 2 unshipped units of A came back; the shipped one was already handed back at dispatch')
+    assert.equal(await reserved(tx, fx.b, fx.wh), '0.0000', 'all 3 unshipped units of B came back')
+    assert.deepEqual(result.relaxedIntegrity?.lineIds, [fx.lineId])
+    assert.equal((await release(tx, fx.orderId)).trimmed, 0, 'a replay frees nothing')
+  })
+})
+
+test('[db] disproportionate shipped components (A x2, B x1 of a 1:1 kit) release to each floor; coverage-only check applies', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a', 'b'], { a: '2', b: '1' })
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.trimmed, 2)
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '2.0000')
+    assert.equal(await qtyOf(tx, fx.orderId, fx.b), '1.0000')
+    assert.ok(result.relaxedIntegrity)
+  })
+})
+
+test('[db] a fully shipped kit (A x3, B x3) releases nothing and reports no relaxation', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a', 'b'], { a: '3', b: '3' })
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.trimmed, 0)
+    assert.equal(result.relaxedIntegrity, null)
+    assert.equal(await qtyOf(tx, fx.orderId, fx.a), '3.0000')
+  })
+})
+
+test('[db] a kit released in recipe proportion reports no relaxation (the full check passed)', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedKitCompleted(tx)
+    assert.equal((await release(tx, fx.orderId)).relaxedIntegrity, null)
+  })
+})
+
+test('[db] a non-kit line with a partial shipment releases its leftover with no relaxation', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await tx.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'COMPLETED' } })
+    const result = await release(tx, fx.orderId)
+    assert.equal(result.relaxedIntegrity, null)
+    assert.equal(await rowQty(tx, fx.orderId, fx.lineA), '3.0000')
+    assert.equal(await reserved(tx, fx.a, fx.wh), '0.0000')
+  })
+})
+
+test('[db] the coverage-only fallback still refuses a shipment no allocation row covers', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a'])
+    await tx.orderAllocation.update({ where: { id: (await tx.orderAllocation.findFirst({ where: { orderId: fx.orderId, productId: fx.a } })).id }, data: { qty: D('0.5') } })
+    await assert.rejects(() => release(tx, fx.orderId), /commit 1 unit\(s\) but only/)
+  })
+})
+
+test('[db] the partial-kit fixture still refuses with the full check when completedOrder is omitted (refund/close callers)', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a'])
+    await assert.rejects(
+      trimUnshippedAllocationsForRefundTx(tx, { orderId: fx.orderId, noDemand: true, userId: null, reverseAccounting: true, markWmsDirty: false, perRowFloor: true }),
+      /complete component set|matching quantities/,
+    )
+  })
+})
+
+test('[db] completedOrder=true on a PROCESSING order refuses before any trim', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seedPartialKit(tx, ['a'])
+    await tx.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'PROCESSING' } })
+    await assert.rejects(() => release(tx, fx.orderId), /runs only on a COMPLETED or DELIVERED order/)
+  })
+})
