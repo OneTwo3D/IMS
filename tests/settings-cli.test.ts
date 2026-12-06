@@ -668,22 +668,21 @@ test('stock_adjustment_release_reserved and mintsoft_align_up_requires_receipt_e
   }
 })
 
-test('xero_coupon_discount_account_enabled: HARD REFUSAL until refund and credit-note support exists, however well everything else is set (PR 2 removes it; MUTATION: flip the constant or drop the block => red)', async () => {
+test('xero_coupon_discount_account_enabled: the refund and credit-note block is OPEN (support installed), but the switch is still refused without the reclass-journals flag', async () => {
   const { COUPON_DISCOUNT_REFUND_SUPPORT_BUILT } = await import('../lib/domain/settings/system-switches')
-  assert.equal(COUPON_DISCOUNT_REFUND_SUPPORT_BUILT, false)
+  assert.equal(COUPON_DISCOUNT_REFUND_SUPPORT_BUILT, true)
+  const noReclass = fakeDb({ xero_sync_enabled: 'true', xero_discount_account: '220' })
+  const refused = await run('set', ['--key', COUPON_DISCOUNT_SWITCH_KEY, '--value', 'true', ...SET, '--yes', '--confirm-admin'], noReclass)
+  assert.equal(refused.code, 3, refused.out)
+  assert.match(refused.err, /reclass journals/)
+  assert.equal(noReclass.settings.get(COUPON_DISCOUNT_SWITCH_KEY), undefined)
   const ready = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
-  const r = await run('set', ['--key', COUPON_DISCOUNT_SWITCH_KEY, '--value', 'true', ...SET, '--yes', '--confirm-admin'], ready)
-  assert.equal(r.code, 3, r.out)
-  assert.match(r.err, /refund and credit-note support for the discount-account shape is not built yet/)
-  assert.equal(ready.settings.get(COUPON_DISCOUNT_SWITCH_KEY), undefined)
-  assert.equal(ready.audits.length, 0)
+  const on = await run('set', ['--key', COUPON_DISCOUNT_SWITCH_KEY, '--value', 'true', ...SET, '--yes', '--confirm-admin'], ready)
+  assert.equal(on.code, 0, on.err)
 })
 
-test('xero_coupon_discount_account_enabled: an ADMIN switch, off by default, refused on until the reclass journals are recorded as posted and (Xero sync on) the discount account is mapped, stamps its effective date, and turning it off removes the stamp (refund support block opened for this proof)', async () => {
-  const def0 = findSwitch(COUPON_DISCOUNT_SWITCH_KEY)! as { turnOnBlockedUntil?: { installed: boolean; why: string } }
-  const blocked = def0.turnOnBlockedUntil
-  def0.turnOnBlockedUntil = { installed: true, why: blocked?.why ?? '' }
-  try { await couponSwitchRules() } finally { def0.turnOnBlockedUntil = blocked }
+test('xero_coupon_discount_account_enabled: an ADMIN switch, off by default, refused on until the reclass journals are recorded as posted and (Xero sync on) the discount account is mapped, stamps its effective date, and turning it off removes the stamp', async () => {
+  await couponSwitchRules()
 })
 
 async function couponSwitchRules() {

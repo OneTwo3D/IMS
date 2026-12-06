@@ -1,0 +1,9 @@
+### Coupon discounts on the Discounts Given account: refunds, credit notes, chargebacks and edits (Xero)
+
+- A refund, credit note or chargeback of an invoice posted in the new shape now mirrors it: each refunded goods line is credited at its full price on the sales account and the refunded items' share of the coupon discount comes back as its own negative line on the Discounts Given account at the line's tax type. The share is proportional to the net refunded, taken as a running total to the penny, so refunds that add up to the whole line return exactly its discount. The credit note's total, tax and tax per tax type equal the netted credit note's (every discount line carries an explicit VAT amount). Credit notes for invoices posted before the switch stay netted, unchanged.
+- An invoice held for a missing WooCommerce number (it lives in the storefront sync log) is covered: a refund that arrives during the hold takes the shape the invoice will post with. The credit-note poster and the invoice-update poster now check the document's shape against the order's invoice just before sending, so a mismatched credit note or update can never post.
+- An edit of a new-shape invoice (`SALES_INVOICE_UPDATE`) keeps its shape instead of being refused.
+- A stamped invoice that was cancelled, refused before any request, shadowed or settled as not posted no longer blocks the order's refunds for ever; only an order whose invoice rows disagree is refused and parked, with the rows named.
+- The block on the switch is removed (`COUPON_DISCOUNT_REFUND_SUPPORT_BUILT` is true). `xero_coupon_discount_account_enabled` stays off by default and still needs `xero_coupon_reclass_journals_posted`. With it off nothing is posted differently.
+
+Docs: help-docs/xero-sync.md (Coupon discounts on the Discounts Given account).

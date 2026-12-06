@@ -103,8 +103,8 @@ export const PURCHASE_EVENT_FX_SWITCH_KEY = 'purchase_event_fx_rates_enabled'
  * off until an admin turns it on with `npm run settings:set`.
  */
 export const PURCHASE_EVENT_FX_STEPS_COMPLETE = false
-/** Refund and credit-note support for the discount-account shape. FALSE until PR 2 of that work lands (which removes this block): with it false the coupon-discount switch cannot be turned on, so nothing is posted in that shape. */
-export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = false
+/** Refund, credit-note, chargeback and invoice-update support for the discount-account shape: INSTALLED. The coupon-discount switch stays OFF by default and still needs `xero_coupon_reclass_journals_posted`; this constant only keeps the block's hook in place. */
+export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = true
 export const PURCHASE_PRICE_VARIANCE_ACCOUNT_KEY = 'xero_purchase_price_variance_account'
 export const REALISED_FX_ACCOUNT_KEY = 'xero_realised_fx_gain_loss_account'
 
@@ -196,7 +196,7 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch(COUPON_RECLASS_JOURNALS_POSTED_KEY, undefined, true),
   // Coupon discounts on the discount account (lib/domain/accounting/coupon-discount-shape.ts). ADMIN: it changes the lines IMS posts to the LIVE ledger. Turning it ON stamps the instant
   // (`stampOnKey`, the effective date): only invoices built at or after it take the new shape, so invoices already posted keep theirs (their credit notes are unchanged). Refused until the
-  // reclass journals are recorded as posted, and with Xero sync on while the discount account is unmapped. Credit notes and refunds against a new-shape invoice REFUSE until they are taught the shape.
+  // reclass journals are recorded as posted, and with Xero sync on while the discount account is unmapped. Credit notes, refunds, chargebacks and updates take the shape of the invoice they act on.
   {
     ...booleanSwitch(COUPON_DISCOUNT_SWITCH_KEY, [{
       key: COUPON_RECLASS_JOURNALS_POSTED_KEY,

@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/coupon-discount-shape.ts::resolveOrderCouponShape::cmp-cancelled#1", class: "GUARD",
+    reason: "Which shape an order's sales invoice stands in: a SALES_INVOICE create that is CANCELLED and names no ledger document is abandoned or superseded work and is ignored, so a stamped create that was cancelled (and rebuilt netted, or never posted) does not block the order's refunds, credit notes and updates for ever. Every other row is first asked of ledgerStanding (a proven-not-posted, shadowed or operator-settled-as-not-posted row is ignored too); a cancelled row that names a document still counts. The shape is then a guard on what may be raised, never a money figure." },
   { key: "lib/domain/accounting/verify-absent.ts::assessVerifyAbsentRow::cmp-cancelled#1", class: "GUARD",
     reason: "Verify absent in the accounting system: the eligibility gate. Only a CANCELLED row can be lifted to VERIFIED_ABSENT (the basis is valid on CANCELLED with no id only, ledger-standing.ts row 5b); a FAILED or in-flight row keeps its own remedies and is refused by name. The row's STANDING is not re-derived here: it is asked of ledgerStanding two statements later, and only ASSERTED_NOT_POSTED / UNKNOWN pass. The compare-and-swap that writes the stamp fences on the same status." },
   { key: "app/actions/sync-exceptions.ts::pruneResolvedDuplicateHolds::cmp-synced#1", class: "DISPLAY",

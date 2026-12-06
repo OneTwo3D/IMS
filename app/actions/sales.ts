@@ -86,7 +86,9 @@ import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolveSalesLineTaxType, taxTypeForBasis } from '@/lib/accounting/reverse-charge'
 import { creditNoteLineTaxTypeResolver, priceSnapshottedTaxIdentity } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { refusedCreditNotePayload } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { recordCreditNoteTreatmentRefusal, treatCreditNotePayload } from '@/lib/domain/sales/eu-vat-credit-note-treatment'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { creditNoteLinePricing, planRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
+import { recordCreditNoteTreatmentRefusal, treatCreditNotePayload, type TreatedCreditNoteOutcome } from '@/lib/domain/sales/eu-vat-credit-note-treatment'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
@@ -2291,7 +2293,12 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     return entry ? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }) : null
   }
 
+  // AN EDIT KEEPS THE INVOICE'S SHAPE (lib/domain/accounting/coupon-discount-shape.ts): an update of an invoice posted with its coupon discount on the discount account is built stamped, so the connector rebuilds it the same way
+  // (each discounted line gross, its discount on the discount account) instead of netting the discount back into sales. Read from the order's own invoice rows, not the switch; an invoice shape that cannot be established leaves the
+  // update unstamped and the poster refuses it (nothing is sent). An order that never carried the stamp reads two cheap rows and is built exactly as before.
+  const updateCouponShape = so.accountingInvoiceId ? await resolveOrderCouponShape(reader as unknown as Parameters<typeof resolveOrderCouponShape>[0], so.id) : null
   const payload = {
+    ...(updateCouponShape?.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true as const } : {}),
     invoiceNumber: accountingInvoiceNumber,
     contactName: so.customerName ?? 'Unknown',
     contactEmail: so.customerEmail ?? undefined,
@@ -3252,6 +3259,13 @@ async function queueRefundAccountingActions(input: {
     isTypeEnabledFor: isAccountingSyncTypeEnabledFor,
   })
 
+  // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
+  // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
+  const couponShape = await resolveOrderCouponShape(db, input.orderId)
+  const couponShares = couponShape.shape === 'new'
+    ? await planRefundCouponShares(db as unknown as Parameters<typeof planRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
+    : new Map<string, import('@/lib/domain/math/decimal').Decimal>()
+
   const builtCreditNotePayload: Record<string, unknown> = {
     creditNoteNumber: input.creditNoteNumber ?? undefined,
     contactName: cnContactName,
@@ -3273,9 +3287,9 @@ async function queueRefundAccountingActions(input: {
       })(),
       description: line.description || 'Refund line',
       quantity: line.qty > 0 ? line.qty : 1,
-      unitAmount: orderForCN?.currency === baseCurrency
-        ? (line.qty > 0 ? line.unitPriceBase : line.totalBase)
-        : (line.qty > 0 ? line.unitPriceForeign : line.totalForeign),
+      unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
+      // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
+      ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
       accountCode: line.lineKind === 'shipping'
         ? (settings.shippingAccount || settings.salesAccount)
         : line.lineKind === 'discount'
@@ -3300,6 +3314,8 @@ async function queueRefundAccountingActions(input: {
     // that had a gross amount — is now netted at source, so this correctly grosses every line up.
     lineAmountsIncludeTax: false,
     currencyRateToBase: usableStoredFxRate(input.refundFxRate)?.toNumber(),
+    // The shape this credit note is built in, recorded on it (like the invoice's stamp) with the account the discount returns to.
+    ...(couponShape.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, discountAccountCode: couponShape.discountAccountCode } : {}),
   }
 
   // The one enqueue of this hand-off's credit-note row (the treated, plain or REFUSED payload alike).
@@ -3316,7 +3332,10 @@ async function queueRefundAccountingActions(input: {
 
   // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
   // The accounts are the ones read ONCE above for this very payload.
-  const creditNoteTreatment = await treatCreditNotePayload({
+  const treatedOutcome: TreatedCreditNoteOutcome = couponShape.shape === 'unresolved'
+    // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
+    ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
+    : await treatCreditNotePayload({
     refundId: input.refundId,
     orderId: input.orderId,
     payload: builtCreditNotePayload,
@@ -3327,6 +3346,10 @@ async function queueRefundAccountingActions(input: {
     // The hold queues its REFUSED row through the very enqueue below (same key, same chart pin), inside the hold's own transaction, so no stamp or count exists without the row.
     enqueueHeldRow: (reason) => enqueueCreditNoteRow(refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason })),
   })
+  // An EU scheme (IOSS/VOEC/DDP) credit note rebuilds its lines and adds VAT lines of its own: it cannot also carry the coupon-discount split, so on an order whose invoice has the new shape it is refused (nothing queued).
+  const creditNoteTreatment: TreatedCreditNoteOutcome = couponShape.shape === 'new' && treatedOutcome.kind === 'treated'
+    ? { kind: 'refused', reason: withLedgerCheck('This order is on an EU VAT scheme (IOSS, VOEC or DDP) and its invoice carries its coupon discount on the discount account; IMS cannot yet raise a scheme credit note in that shape, so nothing was posted. Raise the credit note by hand.') }
+    : treatedOutcome
   if (creditNoteTreatment.kind === 'held' || creditNoteTreatment.kind === 'hold_conflict' || creditNoteTreatment.kind === 'hold_handled') {
     // The refused row IS the hand-off's credit note (queued, or not: then the obligation stays unmet and a retry holds it again).
     ledger.account(creditNote, creditNoteTreatment.outcome)

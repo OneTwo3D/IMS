@@ -38,7 +38,7 @@ import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantit
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
-import { couponShapeCreditNoteRefusal, orderHasCouponDiscountShapeInvoice } from '@/lib/domain/accounting/coupon-discount-shape'
+import { couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -5238,9 +5238,19 @@ export async function createSalesOrderRefund(
     // and passes it; the RETRY path re-asks the same question at retry time, so enabling posting later
     // does not slip a stale, unfenced credit note through.
     // ---------------------------------------------------------------------------------------------
-    // An invoice posted with its coupon discount on the discount account has no credit note yet: the refunded items' discount would go back to the sales account. REFUSED, nothing created or posted.
-    // Read from the order's stamped invoice rows as well as the posted record, so a record that reads as null (in flight, unusable, not yet posted) cannot make a new-shape order look netted. Parked for the operator, not retried in a loop.
-    if (input.creditNotePostingEnabled && (postedInvoiceCodes?.couponDiscountToAccount === true || await orderHasCouponDiscountShapeInvoice(tx, so.id))) return { error: couponShapeCreditNoteRefusal(), quarantine: true as const }
+    // THE COUPON DISCOUNT SHAPE (lib/domain/accounting/coupon-discount-shape.ts): a credit note takes the shape of the order's invoice, read from the order's own invoice rows and its hold (never from "the posted record",
+    // which reads null while an update is in flight or nothing has posted). The credit note is built in that shape at hand-off, and the poster checks it again before it sends. Only an order whose invoice rows disagree, or
+    // state no usable discount account, is refused here (parked for the operator, not retried in a loop): nothing could say which shape the refund must take.
+    if (input.creditNotePostingEnabled) {
+      const couponShape = await resolveOrderCouponShape(tx, so.id)
+      if (couponShape.shape === 'unresolved') {
+        return {
+          error: couponShapeUnresolvedRefusal('The refund', couponShape.reason)
+            + (input.externalRefundId != null ? ` The money has ALREADY been returned in the storefront (refund ${input.externalRefundId}) — do NOT issue another storefront refund. ${REFUND_PARK_MANUAL_RESOLUTION_HINT}` : ''),
+          quarantine: true as const,
+        }
+      }
+    }
     if (input.creditNotePostingEnabled) {
       const postingRates = postedAwareRateIndex(
         await tx.taxRate.findMany({
@@ -6681,11 +6691,9 @@ export async function retrySalesOrderRefundAccounting(
       // -------------------------------------------------------------------------------------------
       const replayLines = refund.lines.map(reconstructReplayLine)
       // A rate-182 refund (the EAS plugin re-priced its tax; recorded under the creation fence's rate-182 replacement) is not re-fenced per line either: its VAT was confirmed against its own stated figures and the order's aggregate bound when it was created, and the credit-note treatment checks both again.
-      // The same refusal on the retry: a staged credit note against an invoice posted with its coupon discount on the discount account is never replayed.
-      const couponShapeRefusal = input.creditNotePostingEnabled
-        && (await orderHasCouponDiscountShapeInvoice(tx, refund.order.id))
-        ? couponShapeCreditNoteRefusal()
-        : null
+      // The same question on the retry: a staged credit note is never replayed against an order whose invoice shape cannot be established.
+      const retryShape = input.creditNotePostingEnabled ? await resolveOrderCouponShape(tx, refund.order.id) : null
+      const couponShapeRefusal = retryShape?.shape === 'unresolved' ? couponShapeUnresolvedRefusal('The credit note', retryShape.reason) : null
       const postedTaxRefusal = couponShapeRefusal ?? (input.creditNotePostingEnabled && refund.eas182StatedTaxForeign == null
         ? await fenceRetryPostedTax(
             tx,

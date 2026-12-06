@@ -183,6 +183,12 @@ export type InvoiceLine = {
    */
   noTaxKind?: SalesNoTaxLineKind | PurchaseNoTaxLineKind
   /**
+   * Sales CREDIT NOTES in the coupon-discount shape only (lib/domain/accounting/coupon-discount-shape.ts): the coupon discount this line hands back, in whole pennies. The line's `unitAmount`
+   * stays what the netted credit note would post; the connector sends the goods line at its full price (`unitAmount x quantity` plus this) and this amount as its own line on the discount
+   * account at the same tax type, the document's total and tax unchanged. Absent = the netted line, as ever.
+   */
+  couponDiscountShare?: number
+  /**
    * Per-line discount amount (in the invoice currency, same tax convention
    * as `unitAmount`). Generic across connectors — each connector decides how
    * to represent it in its target system:
@@ -296,6 +302,10 @@ export type CreditNoteData = {
    */
   orderTotal?: number
   reference?: string
+  /** The SHAPE this credit note was built in, as `InvoiceData.couponDiscountToAccount`: lines carrying a `couponDiscountShare` return it on `discountAccountCode`. Absent = the netted credit note, as ever. */
+  couponDiscountToAccount?: boolean
+  /** The account the coupon discount returns to (the one the invoice posted it on). Required when `couponDiscountToAccount` is set and a line carries a share. */
+  discountAccountCode?: string
 }
 
 export interface AccountingConnector {

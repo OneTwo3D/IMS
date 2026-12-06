@@ -96,7 +96,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { postedInvoicedAt } from '@/lib/domain/accounting/posted-invoice-date'
 import { refuseUnreconciledDocument } from '@/lib/domain/accounting/document-tax-reconciliation'
 import { purchaseDocumentTaxTypeRefusal } from '@/lib/domain/accounting/purchase-document-tax-types'
-import { payloadHasCouponDiscountShape, couponShapeUpdateGuard } from '@/lib/domain/accounting/coupon-discount-shape'
+import { payloadHasCouponDiscountShape, couponShapePostingRefusal } from '@/lib/domain/accounting/coupon-discount-shape'
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
 import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import {
@@ -7679,10 +7679,10 @@ export async function processClaimedEntry(
       if (!accountingInvoiceId) {
         return { success: false, error: 'Missing accountingInvoiceId for SALES_INVOICE_UPDATE' }
       }
-      // An invoice built with its coupon discount on the discount account is not rebuilt in the netted shape. The shape is read from the order's stamped SALES_INVOICE row (the update's own
-      // payload never carries the stamp, and the update row being processed is not a source of it).
+      // An invoice built with its coupon discount on the discount account keeps that shape through an edit: the update is built stamped (queueSalesInvoiceForOrder) and is checked here against the shape
+      // of the order's own invoice rows (the create, or a hold), never against the update row being processed. A mismatch, or an invoice shape that cannot be established, sends nothing.
       if (referenceType === 'SalesOrder') {
-        const shapeRefusal = await couponShapeUpdateGuard(db, referenceId, String(payload.invoiceNumber ?? '(no number)'))
+        const shapeRefusal = await couponShapePostingRefusal(db, { orderId: referenceId, payload, what: `The update of sales invoice ${String(payload.invoiceNumber ?? '(no number)')}` })
         if (shapeRefusal) return { success: false, error: shapeRefusal }
       }
       const salesDeleting = await pendingDocumentDeletionRefusal(accountingInvoiceId, 'update')
@@ -8181,13 +8181,24 @@ export async function processClaimedEntry(
       if (creditNoteSchemeRefusal) return { success: false, error: creditNoteSchemeRefusal }
       const storeCreditRefusal = await guardStoreCreditCreditNote(referenceType, referenceId)
       if (storeCreditRefusal) return storeCreditRefusal
-      const creditCustomerId = referenceType === 'SalesOrderRefund'
-        // soft-delete exception: credit-note builder read by id, kept for the credit-note void cascade of a deleted refund.
-        ? (await db.salesOrderRefund.findUnique({
+      // soft-delete exception: credit-note builder read by id, kept for the credit-note void cascade of a deleted refund.
+      const creditRefund = referenceType === 'SalesOrderRefund'
+        ? await db.salesOrderRefund.findUnique({
             where: { id: referenceId },
-            select: { order: { select: { customerId: true } } },
-          }).catch(() => null))?.order.customerId ?? undefined
-        : undefined
+            select: { orderId: true, order: { select: { customerId: true } } },
+          }).catch(() => null)
+        : null
+      const creditCustomerId = creditRefund?.order.customerId ?? undefined
+      // THE POSTER'S SHAPE CHECK: a credit note posts only in the shape of the order's invoice (stamped when the invoice carries its coupon discount on the discount account), whatever the refund
+      // knew when it was built (an invoice held or still queued then, a rebuild after). A mismatch, or a shape that cannot be established, sends nothing. A refund whose order cannot be read is
+      // refused when the credit note carries the stamp, and passes as ever when it does not (nothing is read for an order that never carried a stamped invoice).
+      const creditShapeStamped = payloadHasCouponDiscountShape(payload)
+      if (creditRefund) {
+        const creditShapeRefusal = await couponShapePostingRefusal(db, { orderId: creditRefund.orderId, payload, what: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')}` })
+        if (creditShapeRefusal) return { success: false, error: creditShapeRefusal }
+      } else if (creditShapeStamped) {
+        return { success: false, error: `Credit note ${String(payload.creditNoteNumber ?? '(no number)')} carries a coupon-discount shape but its order cannot be read, so nothing was sent.` }
+      }
       // o3d-pnc8p note 1 / o3d-0lpnb MED-3 (switch xero_credit_note_duplicate_check_enabled, default off): never create a second credit note for a refund Xero already
       // credits (162199 was duplicated on 2026-11-21 because the search was by order id alone). Read-only; unreadable is a refusal.
       const duplicateRefusal = await salesCreditNoteDuplicateRefusal(entryId, referenceType, referenceId, payload)
@@ -8205,10 +8216,11 @@ export async function processClaimedEntry(
         date: payload.date as string,
         currency: payload.currency as string,
         currencyRateToBase: payload.currencyRateToBase as number | undefined,
-        lines: payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind }>,
+        lines: payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind; couponDiscountShare?: number }>,
         reference: payload.reference as string | undefined,
         lineAmountsIncludeTax: payload.lineAmountsIncludeTax as boolean | undefined,
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
+        ...(creditShapeStamped ? { couponDiscountToAccount: true, discountAccountCode: typeof payload.discountAccountCode === 'string' ? payload.discountAccountCode : undefined } : {}),
       }, resolveInvoiceStatus(postingMode), { idempotencyKey: buildXeroIdempotencyKey(entryId, 'credit-note'), customerId: creditCustomerId, ...(creditNoteBeforePostHook ? { beforePost: creditNoteBeforePostHook } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) }).then(r => ({ success: r.success, externalId: r.creditNoteId, error: r.error }))
     }
 
