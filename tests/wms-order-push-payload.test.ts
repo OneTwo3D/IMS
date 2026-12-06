@@ -148,16 +148,81 @@ test('planMintsoftItemAmendments: add carries the aggregated quantity for a dupl
   assert.deepEqual(plan, [{ kind: 'add', line: wmsLine('A', 2), quantity: 3 }])
 })
 
-test('planMintsoftItemAmendments: aggregates a SKU split across lines and consolidates duplicate WMS rows (delete before update)', () => {
+test('planMintsoftItemAmendments: aggregates a SKU split across lines and consolidates duplicate WMS rows (update before delete)', () => {
   const current = [{ ID: 11, SKU: 'A', Quantity: 4 }, { ID: 12, SKU: 'A', Quantity: 1 }]
   const plan = planMintsoftItemAmendments(current, [wmsLine('A', 2), wmsLine('A', 1)])
-  // desired total = 3: duplicate row deleted first, then the primary set to 3 (never overstates).
+  // desired total = 3: the primary is set to 3 first, the duplicate row is deleted last (a failed update must leave every row in place).
   assert.deepEqual(plan, [
-    { kind: 'delete', itemId: 12 },
     { kind: 'update', itemId: 11, line: wmsLine('A', 2), quantity: 3 },
+    { kind: 'delete', itemId: 12 },
   ])
 })
 
 test('planMintsoftItemAmendments: matches on trimmed SKUs so an unchanged order yields no writes', () => {
   assert.deepEqual(planMintsoftItemAmendments([{ ID: 11, SKU: ' A ', Quantity: 2 }], [wmsLine('A', 2)]), [])
+})
+
+// --- kit lines on an amendment: components, never the kit SKU; adds before deletes ---------------
+const kitLine = (sku: string, quantity: number, components: Array<{ sku: string; perUnit: number }>): WmsOrderPushLine => ({
+  ...wmsLine(sku, quantity), kit: { components },
+})
+
+test('planMintsoftItemAmendments: a re-added kit becomes component adds (x the kit quantity), no kit SKU, adds before deletes', () => {
+  // The order holds a stale line the kit replaces; the kit K = 2 x A + 1 x B, two kits wanted.
+  const current = [{ ID: 5, SKU: 'OLD', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [kitLine('K', 2, [{ sku: 'A', perUnit: 2 }, { sku: 'B', perUnit: 1 }])])
+  assert.deepEqual(plan.map((p) => p.kind), ['add', 'add', 'delete'])
+  const adds = plan.filter((p) => p.kind === 'add') as Array<{ kind: 'add'; line: WmsOrderPushLine; quantity: number }>
+  assert.deepEqual(adds.map((a) => [a.line.sku, a.quantity]), [['A', 4], ['B', 2]])
+  assert.equal(plan.some((p) => p.kind === 'add' && p.line.sku === 'K'), false)
+  assert.equal(adds[0]!.line.kit, undefined)
+  // The kit's price rides the first component row, the others carry 0 (as the warehouse does when it explodes a kit itself): 2 kits x 10 = 20 over 4 units.
+  assert.equal(adds[0]!.line.unitPriceExVat * adds[0]!.quantity, 20)
+  assert.equal(adds[1]!.line.unitPriceExVat, 0)
+  assert.deepEqual(plan[2], { kind: 'delete', itemId: 5 })
+})
+
+test('planMintsoftItemAmendments: updates and adds precede every delete, including a consolidation delete', () => {
+  const current = [{ ID: 11, SKU: 'A', Quantity: 4 }, { ID: 12, SKU: 'A', Quantity: 1 }, { ID: 13, SKU: 'GONE', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [wmsLine('A', 2), wmsLine('NEW', 1)])
+  const kinds = plan.map((p) => p.kind)
+  assert.deepEqual(kinds, ['update', 'add', 'delete', 'delete'])
+})
+
+test('planMintsoftItemAmendments: a kit with a known product id stays ONE add of the kit; the old component rows are deleted by id, after it', () => {
+  const kit = { ...wmsLine('K', 1), kit: { externalProductId: '322271', components: [{ sku: 'A', perUnit: 1 }] } }
+  const plan = planMintsoftItemAmendments([{ ID: 11, SKU: 'A', Quantity: 1 }], [kit])
+  assert.deepEqual(plan.map((p) => p.kind), ['add', 'delete'])
+  assert.equal((plan[0] as { line: WmsOrderPushLine }).line.sku, 'K')
+  assert.deepEqual(plan[1], { kind: 'delete', itemId: 11 })
+})
+
+test('planMintsoftItemAmendments: a kit whose components are already on the order with the right quantities needs no write', () => {
+  const current = [{ ID: 1, SKU: 'A', Quantity: 2 }, { ID: 2, SKU: 'B', Quantity: 1 }]
+  assert.deepEqual(planMintsoftItemAmendments(current, [kitLine('K', 1, [{ sku: 'A', perUnit: 2 }, { sku: 'B', perUnit: 1 }])]), [])
+})
+
+test('planMintsoftItemAmendments: a kit with an unusable recipe throws before any plan exists', () => {
+  assert.throws(() => planMintsoftItemAmendments([], [kitLine('K', 1, [])]), /no readable recipe/)
+  assert.throws(() => planMintsoftItemAmendments([], [kitLine('K', 1, [{ sku: 'A', perUnit: 0.5 }])]), /whole number/)
+})
+
+// r3 HIGH 1 of the parked rewrite: a refunded/reduced PLAIN line whose SKU is also a component of a kit on the order.
+test('regression: a plain line reduced/refunded while its SKU is also a kit component ends with exactly the kit components plus the reduced plain units', () => {
+  const kit = kitLine('K', 1, [{ sku: 'A', perUnit: 1 }, { sku: 'B', perUnit: 1 }])
+  const rows = [{ ID: 1, SKU: 'A', Quantity: 1 }, { ID: 2, SKU: 'A', Quantity: 1 }, { ID: 3, SKU: 'B', Quantity: 1 }]
+  // plain A refunded entirely: only the kit remains -> one A row left (the duplicate goes), B untouched
+  assert.deepEqual(planMintsoftItemAmendments(rows, [kit]), [{ kind: 'delete', itemId: 2 }])
+  // plain A reduced 3 -> 1 (rows: A x3 plain + A x1 kit as one row of 4): wanted A = 1 + 1 = 2
+  const merged = [{ ID: 1, SKU: 'A', Quantity: 4 }, { ID: 3, SKU: 'B', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(merged, [wmsLine('A', 1), kit])
+  assert.deepEqual(plan.map((p) => [p.kind, p.kind === 'update' ? p.quantity : undefined]), [['update', 2]])
+})
+
+// r3 HIGH 2: a refunded kit (not in the lines) whose recipe names a component the warehouse does not hold is simply gone, as on development.
+test('regression: a kit refunded to nothing deletes every row it left, whatever its recipe named (same as development)', () => {
+  const rows = [{ ID: 1, SKU: 'S', Quantity: 1 }, { ID: 2, SKU: 'Z', Quantity: 1 }]
+  assert.deepEqual(planMintsoftItemAmendments(rows, []), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
+  // a kit line netted to 0 is not exploded (no recipe needed)
+  assert.deepEqual(planMintsoftItemAmendments(rows, [kitLine('K', 0, [])]), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
 })

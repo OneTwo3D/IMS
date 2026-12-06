@@ -926,6 +926,90 @@ export function addedSkuRecord(order: OrderForPush, scope: MixedScope | undefine
   return changed ? out : null
 }
 
+/** Why an amendment of an order holding a kit is refused when the warehouse product id of the kit is unknown and its pinned recipe cannot be turned into component SKUs (fixed wording, SKUs only). */
+export function kitRecipeUnreadableReason(sku: string): string {
+  return `Not amended: kit ${sku} has no known warehouse product id and no readable pinned recipe (or its recipe names a component with no SKU, or a part-unit quantity), and the warehouse refuses a bare kit SKU on an existing order, so its lines cannot be worked out. Nothing was sent. Fix the kit's recipe or change the lines in the warehouse by hand.`
+}
+
+/** The warehouse's product ids and the component SKUs the amendment needs: `kitProductIds` are the kit products, `componentIds` their recipes' components. */
+export type KitLookup = (kitProductIds: string[], componentIds: string[]) => Promise<{ skuByProduct: Map<string, string>; externalIdByKitProduct: Map<string, string> }>
+
+/**
+ * Attach to every KIT line of an AMENDMENT's payload what the connector needs to add it to an existing order (see WmsOrderPushLine.kit): the kit's warehouse
+ * product id when IMS has one linked (the warehouse then explodes the kit with its own recipe, as on create), and the pinned recipe as component SKUs as the
+ * fallback. Lines are matched to order lines by the SKU sent. THROWS (the amendment is refused before any write, as every other unbuildable amendment) when a
+ * kit line being sent has neither a usable product id nor a usable recipe; a kit refunded to nothing is not in the payload and needs neither. Orders with no
+ * kit line are returned untouched without a query. `lookup` defaults to the database (the connector's product links, the components' current SKUs).
+ */
+export async function attachKitRecipesForAmendment(
+  order: OrderForPush,
+  input: WmsOrderPushInput,
+  connectorId: string,
+  lookup: KitLookup = async (kitIds, componentIds) => {
+    const skuByProduct = new Map<string, string>()
+    const externalIdByKitProduct = new Map<string, string>()
+    if (componentIds.length > 0) for (const product of await db.product.findMany({ where: { id: { in: componentIds } }, select: { id: true, sku: true } })) if (product.sku) skuByProduct.set(product.id, product.sku)
+    if (kitIds.length > 0) for (const link of await db.wmsProductLink.findMany({ where: { connector: connectorId, productId: { in: kitIds } }, select: { productId: true, externalProductId: true } })) externalIdByKitProduct.set(link.productId, link.externalProductId)
+    return { skuByProduct, externalIdByKitProduct }
+  },
+): Promise<WmsOrderPushInput> {
+  type Recipe = { requirements: Array<{ productId: string; perUnit: number }> } | null
+  type Entry = { kit: boolean; productId: string | null; recipe: Recipe }
+  const bySku = new Map<string, Entry[]>()
+  for (const line of order.lines) {
+    if (!line.sku || isMirroredFeeLine(line)) continue
+    let kit = false
+    let recipe: Recipe = null
+    try {
+      kit = lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
+      if (kit) {
+        const snapshot = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id ?? null)
+        if (snapshot && snapshot.requirements.length > 0) {
+          const perProduct = new Map<string, number>()
+          for (const requirement of snapshot.requirements) perProduct.set(requirement.productId, (perProduct.get(requirement.productId) ?? 0) + Number(requirement.factor.toString()))
+          recipe = { requirements: [...perProduct].map(([productId, perUnit]) => ({ productId, perUnit })) }
+        }
+      }
+    } catch {
+      kit = true
+      recipe = null
+    }
+    const key = normaliseSkuForHold(sentSkuForLine(line, order.skuRemap, order.sentSkuByLine))
+    const list = bySku.get(key) ?? []
+    list.push({ kit, productId: line.productId ?? null, recipe })
+    bySku.set(key, list)
+  }
+  const kitLines = input.lines.filter((line) => line.quantity > 0 && bySku.get(normaliseSkuForHold(line.sku))?.some((entry) => entry.kit))
+  if (kitLines.length === 0) return input
+  const componentIds = new Set<string>()
+  const kitIds = new Set<string>()
+  for (const line of kitLines) for (const entry of bySku.get(normaliseSkuForHold(line.sku)) ?? []) {
+    if (entry.productId) kitIds.add(entry.productId)
+    for (const requirement of entry.recipe?.requirements ?? []) componentIds.add(requirement.productId)
+  }
+  let found: Awaited<ReturnType<KitLookup>>
+  try {
+    found = await lookup([...kitIds], [...componentIds])
+  } catch {
+    throw new Error(kitRecipeUnreadableReason(kitLines[0].sku))
+  }
+  const lines = input.lines.map((line) => {
+    if (!(line.quantity > 0)) return line
+    const entries = bySku.get(normaliseSkuForHold(line.sku))
+    if (!entries?.some((entry) => entry.kit)) return line
+    // A SKU shared by a kit line and a plain line cannot be told apart: refuse rather than guess.
+    if (entries.length !== 1) throw new Error(kitRecipeUnreadableReason(line.sku))
+    const entry = entries[0]
+    const externalId = entry.productId ? found.externalIdByKitProduct.get(entry.productId)?.trim() : undefined
+    const externalProductId = externalId && /^\d+$/.test(externalId) && Number(externalId) > 0 ? externalId : undefined
+    const components = entry.recipe?.requirements.map((requirement) => ({ sku: found.skuByProduct.get(requirement.productId) ?? '', perUnit: requirement.perUnit })) ?? []
+    const usable = components.length > 0 && components.every((component) => component.sku.trim() && component.perUnit > 0 && Number.isInteger(Math.round(component.perUnit * line.quantity * 1e6) / 1e6))
+    if (!externalProductId && !usable) throw new Error(kitRecipeUnreadableReason(line.sku))
+    return { ...line, kit: { ...(externalProductId ? { externalProductId } : {}), ...(usable ? { components } : {}) } }
+  })
+  return { ...input, lines }
+}
+
 /** The result of mapping the lines a warehouse order holds onto the IMS order's lines (see mapWarehouseItemsToOrderLines). */
 export type AdoptedLinesMap = {
   /** The link's record of what the warehouse holds, keyed by IMS line id: the WAREHOUSE's SKU and quantity for every line it holds; a kit line as IMS would have sent it. */
@@ -4204,6 +4288,16 @@ export async function runWmsOrderPushSweepCore(
           // when a later amendment is applied). Best effort: a failure to record never hides the build error, which still fails this link as before.
           await recordUnbuildableAmendment(link, amendOrder, buildError)
           throw buildError
+        }
+        // A kit line is amended with its components (the warehouse refuses a kit SKU on an existing order): a recipe that cannot be read refuses the
+        // amendment here, before any write, like any other unbuildable amendment. A header-only amendment sends no lines.
+        if (!lineGateError && !headerOnly) {
+          try {
+            input = await attachKitRecipesForAmendment(amendOrder, input, connectorId)
+          } catch (kitError) {
+            await recordUnbuildableAmendment(link, amendOrder, kitError)
+            throw kitError
+          }
         }
         // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
         if (!lineGateError) await closeUnbuildableAmendment(link.order.id)

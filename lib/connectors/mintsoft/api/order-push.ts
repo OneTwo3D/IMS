@@ -766,24 +766,61 @@ export type MintsoftItemAmendment =
   | { kind: 'delete'; itemId: number }
 
 /**
+ * A kit line as the rows Mintsoft holds for it: the pinned recipe's component SKUs, each at its per-kit units x the kit quantity. Mintsoft explodes a bundle
+ * SKU into component rows when an order is CREATED but refuses the bundle SKU on an existing order (PUT /Items answers 200 Success:false "Invalid ProductId!"),
+ * so an amendment never names the kit SKU: it names its components. The price of the kit line is carried on the first component row and the others carry 0,
+ * as Mintsoft does when it explodes the kit itself. Throws (before anything is written) on a recipe it cannot turn into whole component units.
+ */
+function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
+  const components = line.kit?.components ?? []
+  if (components.length === 0) throw new Error(`Kit ${line.sku} has no readable recipe components, so its warehouse rows cannot be amended`)
+  const totalEx = line.unitPriceExVat * line.quantity
+  const totalVat = line.unitPriceVat * line.quantity
+  return components.map((component, index) => {
+    const sku = component.sku?.trim()
+    const quantity = Math.round(component.perUnit * line.quantity * 1e6) / 1e6
+    if (!sku || !Number.isInteger(quantity) || quantity <= 0) throw new Error(`Kit ${line.sku} needs ${quantity} of component ${sku || '(no SKU)'}, which is not a whole number of units; its warehouse rows cannot be amended`)
+    return {
+      sku,
+      quantity,
+      unitPriceExVat: index === 0 ? totalEx / quantity : 0,
+      unitPriceVat: index === 0 ? totalVat / quantity : 0,
+      description: line.description,
+    }
+  })
+}
+
+/**
  * Pure planner: diff a Mintsoft order's current items against the desired (refund-netted)
  * line set and return the amendments needed. Quantities are absolute. Matched by trimmed
  * SKU; an order carrying the same SKU on more than one line is aggregated, and any duplicate
  * WMS rows for that SKU are consolidated into the first (the rest deleted). Lines that net to
- * zero (or are gone) are deleted; lines not yet on the order are added. The plan is ordered
- * deletes → updates → adds so a consolidation never transiently overstates demand for a SKU.
+ * zero (or are gone) are deleted; lines not yet on the order are added.
+ *
+ * A desired KIT line (`line.kit`, quantity above zero) with a known Mintsoft product id stays one line, and its add carries that id (the item payload sends
+ * ProductId). Without one it is replaced by its components before the diff (see explodeKitLine), so the plan never carries a kit SKU without a product id
+ * and a component SKU shared with a plain line is summed with it, like any SKU named by two lines. Deletes name the row ids read BEFORE any add (a kit add
+ * leaves the same SKU on new rows next to the old ones, so a delete is never by SKU).
+ *
+ * The plan is ordered updates -> adds -> deletes: every write that puts goods on the order comes first and a delete is last, so a refused or failed
+ * add can never be preceded by the removal of the rows it was to replace (the executor stops at the first failure and sends no delete after it).
  */
 export function planMintsoftItemAmendments(
   current: MintsoftOrderItem[],
   desiredLines: WmsOrderPushLine[],
 ): MintsoftItemAmendment[] {
   const desired = new Map<string, { quantity: number; line: WmsOrderPushLine }>()
-  for (const line of desiredLines) {
+  const want = (line: WmsOrderPushLine) => {
     const sku = line.sku?.trim()
-    if (!sku) continue
+    if (!sku) return
     const existing = desired.get(sku)
     if (existing) existing.quantity += line.quantity
     else desired.set(sku, { quantity: line.quantity, line })
+  }
+  for (const line of desiredLines) {
+    // A kit whose Mintsoft product id is known is kept as ONE line and added WITH that id (Mintsoft explodes it with its own recipe, as on create); otherwise its components.
+    if (line.kit && line.quantity > 0 && !line.kit.externalProductId) for (const component of explodeKitLine(line)) want(component)
+    else want(line)
   }
 
   const currentBySku = new Map<string, MintsoftOrderItem[]>()
@@ -799,23 +836,23 @@ export function planMintsoftItemAmendments(
   const updates: MintsoftItemAmendment[] = []
   const adds: MintsoftItemAmendment[] = []
   for (const sku of new Set<string>([...desired.keys(), ...currentBySku.keys()])) {
-    const want = desired.get(sku)
+    const wanted = desired.get(sku)
     const have = currentBySku.get(sku) ?? []
-    if (!want || want.quantity <= 0) {
+    if (!wanted || wanted.quantity <= 0) {
       for (const item of have) deletes.push({ kind: 'delete', itemId: item.ID })
       continue
     }
     if (have.length === 0) {
-      adds.push({ kind: 'add', line: want.line, quantity: want.quantity })
+      adds.push({ kind: 'add', line: wanted.line, quantity: wanted.quantity })
       continue
     }
     const [primary, ...duplicates] = have
     for (const dup of duplicates) deletes.push({ kind: 'delete', itemId: dup.ID })
-    if (primary.Quantity !== want.quantity) {
-      updates.push({ kind: 'update', itemId: primary.ID, line: want.line, quantity: want.quantity })
+    if (primary.Quantity !== wanted.quantity) {
+      updates.push({ kind: 'update', itemId: primary.ID, line: wanted.line, quantity: wanted.quantity })
     }
   }
-  return [...deletes, ...updates, ...adds]
+  return [...updates, ...adds, ...deletes]
 }
 
 function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number, externalWarehouseId: string): Record<string, unknown> {
@@ -826,6 +863,9 @@ function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number,
     UnitPriceVat: round2(line.unitPriceVat),
     Details: (line.description ?? '').slice(0, 255),
   }
+  // A kit is added WITH its Mintsoft product id: without it Mintsoft refuses a bundle SKU on an existing order ("Invalid ProductId!").
+  const kitProductId = line.kit?.externalProductId ? Number.parseInt(line.kit.externalProductId, 10) : NaN
+  if (Number.isFinite(kitProductId) && kitProductId > 0) payload.ProductId = kitProductId
   const warehouseId = Number.parseInt(externalWarehouseId, 10)
   if (Number.isFinite(warehouseId)) payload.WarehouseId = warehouseId
   return payload
@@ -973,6 +1013,12 @@ async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOr
       })
     }
     if (result.error) throw new Error(result.error)
+    // Mintsoft refuses an item write with HTTP 200 and Success:false (e.g. "Invalid ProductId!"): that is a failed add/update, never a quiet success.
+    // The plan puts every add/update before every delete, so this throw means NO delete is sent in this pass.
+    if (amendment.kind !== 'delete' && (result.data as { Success?: unknown; Message?: unknown } | null)?.Success === false) {
+      const message = toStr((result.data as { Message?: unknown }).Message)
+      throw new Error(`Mintsoft refused the ${amendment.kind} of ${amendment.line.sku}${message ? `: ${message}` : ''}`)
+    }
   }
   } catch (error) {
     throw new MintsoftItemReconcileError(error instanceof Error ? error.message : String(error), added)
@@ -1126,7 +1172,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
       throw new WmsOrderUpdatePartialError(error instanceof Error ? error.message : String(error), applied, error instanceof MintsoftItemReconcileError ? error.addedSkus : [])
     }
     // The amendment may have deleted, added or consolidated lines (new ids), so the stored line ids are re-read.
-    const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines, 'bySku')
+    const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines.flatMap((line) => (line.kit?.components?.length && line.quantity > 0 ? explodeKitLine(line) : [line])), 'bySku')
     return { updated: true, status: 'NEW', ...applied, itemsReconciled, ...(items ? { items } : {}) }
   }
   throw new Error(toStr(data?.Message) ?? 'Mintsoft order update failed')
