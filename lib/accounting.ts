@@ -1366,11 +1366,6 @@ export async function queueAccountingSyncTx(
   // rather than reopening a row nobody owes (posting-refusal-inbox.ts).
   const decidedAt = new Date()
   const posting = accountingPostingKey(params)
-  // THE TAX-RATE WRITER IS RETIRED (lib/accounting/tax-rate-master.ts): refused here too, before any write or refusal record.
-  if (params.type === 'TAX_RATE_SYNC') {
-    params.reportOutcome?.({ queued: false, reason: 'refused', connector: params.connector ?? params.chartConnector ?? null, posting })
-    return false
-  }
   const refusalClient = params.recordRefusalAsOutstanding
     ? {
         client: tx as unknown as PostingRefusalClient,
@@ -1438,6 +1433,8 @@ export async function queueAccountingSyncTx(
     }
     return outcome.queued
   }
+  // THE TAX-RATE WRITER IS RETIRED (lib/accounting/tax-rate-master.ts): refused here too, before any write; nothing is recorded as owed because no write can ever be made.
+  if (params.type === 'TAX_RATE_SYNC') return answer({ queued: false, reason: 'refused' }, params.connector ?? params.chartConnector ?? null)
   // o3d-j625 r7: NO early suppression read here, unlike the facade. Nothing may touch `tx` before the pinned-
   // ledger fence (o3d-i0o6 r8), and a second, pooled connection inside the caller's transaction is not a
   // price worth paying for an answer the row-creating primitive gives anyway, under the lock: a posting
