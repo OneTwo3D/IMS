@@ -92,60 +92,12 @@ function bySku(lines: ReadonlyArray<IntentLine>): Map<string, number> {
   return out
 }
 
-/**
- * A kit as the line comparison needs it: every SKU the kit line is known by on the wire (its own and the sent, remapped one) and the components its pinned recipe
- * names (every SKU each is known by, current and earlier, and the units one kit needs). A kit whose components cannot all be named is "cannot say" and its items are
- * not explained away.
- */
-export type KitLineDefinition = { skus: ReadonlyArray<string>; components: ReadonlyArray<{ skus: ReadonlyArray<string>; perUnit: number }> }
-
-export function classifyAmendmentLineChange(intentLines: ReadonlyArray<IntentLine>, recorded: ReadonlyArray<IntentLine> | null | undefined, options: { kits?: ReadonlyArray<KitLineDefinition> } = {}): AmendmentLineChange {
+export function classifyAmendmentLineChange(intentLines: ReadonlyArray<IntentLine>, recorded: ReadonlyArray<IntentLine> | null | undefined): AmendmentLineChange {
   if (!recorded || recorded.length === 0) return 'UNKNOWN'
-  const kits = options.kits ?? []
-  if (kits.length === 0) {
-    const want = bySku(intentLines)
-    const have = bySku(recorded)
-    if (want.size !== have.size) return 'CHANGED'
-    for (const [sku, quantity] of want) if (have.get(sku) !== quantity) return 'CHANGED'
-    return 'UNCHANGED'
-  }
-  // KIT-AWARE (as the despatch quantity check is): the warehouse may list a kit under its own SKU or as its components, so the two are not in the same terms.
-  // Kit lines are not compared by SKU. ONLY the kit's own pinned components are taken out of what the warehouse holds (their units are checked against the recipe
-  // times the kit's quantity); every other SKU the intent no longer names (a refunded non-kit line) is still a change, as it is on an order with no kit. A
-  // component SKU that is also a non-kit line of the order is shared out: the kit's units first, the rest is the line's own.
-  const lc = (sku: string) => sku.trim().toLowerCase()
-  const kitSkuSet = new Set(kits.flatMap((kit) => kit.skus.map(lc)))
-  const isKit = (sku: string) => kitSkuSet.has(lc(sku))
-  if (!intentLines.some((line) => isKit(line.sku)) && recorded.some((line) => isKit(line.sku))) return 'CHANGED'
-  const tally = (lines: ReadonlyArray<IntentLine>) => {
-    const out = new Map<string, number>()
-    for (const line of lines) if (!isKit(line.sku)) out.set(lc(line.sku), (out.get(lc(line.sku)) ?? 0) + Number(line.quantity))
-    return out
-  }
-  const want = tally(intentLines)
-  const have = tally(recorded)
-  const EPS = 1e-6
-  for (const kit of kits) {
-    const kitSkus = new Set(kit.skus.map(lc))
-    const ordered = intentLines.filter((line) => kitSkus.has(lc(line.sku))).reduce((sum, line) => sum + Number(line.quantity), 0)
-    if (!(ordered > 0)) continue
-    if (kit.components.length === 0 || kit.components.some((component) => component.skus.length === 0)) continue
-    if (recorded.some((line) => kitSkus.has(lc(line.sku)))) continue // listed under its own SKU: no components to account for
-    for (const component of kit.components) {
-      const needed = component.perUnit * ordered
-      let taken = 0
-      // The component's other names first, so a SKU the order's own non-kit line carries is taken last.
-      const keys = [...new Set(component.skus.map(lc))].sort((a, b) => Number(want.has(a)) - Number(want.has(b)))
-      for (const key of keys) {
-        const take = Math.min(have.get(key) ?? 0, needed - taken)
-        if (take > 0) { have.set(key, (have.get(key) ?? 0) - take); taken += take }
-      }
-      if (Math.abs(taken - needed) > EPS) return 'CHANGED' // the kit's units are not (all) on the warehouse order
-    }
-  }
-  for (const [key, quantity] of have) if (Math.abs(quantity) <= EPS) have.delete(key)
+  const want = bySku(intentLines)
+  const have = bySku(recorded)
   if (want.size !== have.size) return 'CHANGED'
-  for (const [sku, quantity] of want) if (Math.abs((have.get(sku) ?? NaN) - quantity) > EPS) return 'CHANGED'
+  for (const [sku, quantity] of want) if (have.get(sku) !== quantity) return 'CHANGED'
   return 'UNCHANGED'
 }
 

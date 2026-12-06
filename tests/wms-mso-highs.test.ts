@@ -301,6 +301,17 @@ test('adopt: a component SKU that is also a non-kit line keeps its own quantity 
   assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2)], { componentSkuByProduct: new Map([['c1', 'C1']]) }).differs, true)
 })
 
+test('adopt: a recipe naming the same component twice is one component (factors summed); an unreadable-recipe kit is not seen through another kit\'s components', () => {
+  const dup = { ...KIT_PIN('kit', 'c1'), requirements: [{ productId: 'c1', factor: '1' }, { productId: 'c1', factor: '1' }] }
+  const order = adoptable([line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: dup, product: { type: 'KIT', sku: 'KIT-1' } }), line('ol-1', 'A', 1)]).order
+  assert.equal(mapWarehouseItemsToOrderLines(order, [ITEM('C1', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]) }).differs, false)
+  const two = adoptable([
+    line('ol-k', 'KIT-1', 1, { productId: 'kit', fulfillmentRequirements: KIT_PIN('kit', 'c1'), product: { type: 'KIT', sku: 'KIT-1' } }),
+    line('ol-j', 'KIT-2', 1, { productId: 'kit2', fulfillmentRequirements: null, product: { type: 'KIT', sku: 'KIT-2' } }),
+  ]).order
+  assert.equal(mapWarehouseItemsToOrderLines(two, [ITEM('C1', 2)], { componentSkuByProduct: new Map([['c1', 'C1']]) }).differs, true, 'KIT-2 has nothing of its own on the warehouse order')
+})
+
 test('adopt: a component renamed since the create is still the kit\'s (rename history), not a foreign item', () => {
   const mapped = mapWarehouseItemsToOrderLines(kitOrder(), [ITEM('C1-OLD', 2), ITEM('A', 1, '2')], { componentSkuByProduct: new Map([['c1', 'C1']]), componentAliasesByProduct: new Map([['c1', ['c1-old']]]) })
   assert.equal(mapped.unmapped.length, 0)

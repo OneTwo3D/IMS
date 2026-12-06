@@ -611,44 +611,15 @@ test('an unapplied serious amendment is resolved only when the warehouse lines r
   assert.deepEqual(await verify(new Error('down')), [], 'a failed read proves nothing')
 })
 
-test('classifyAmendmentLineChange is kit-aware: a kit order that agrees is UNCHANGED whether the warehouse lists the kit or its components; a refunded kit still listed is CHANGED', async () => {
+test('classifyAmendmentLineChange is the strict SKU + quantity comparison on every order, kit orders included', async () => {
   const { classifyAmendmentLineChange } = await import('../lib/domain/refused-actions.ts')
-  const intent = [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }]
-  const kits = [{ skus: ['KIT-1'], components: [{ skus: ['C1', 'C1-OLD'], perUnit: 2 }] }]
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 1 }], { kits }), 'UNCHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'c1-old', quantity: 2 }, { sku: 'A', quantity: 1 }], { kits }), 'UNCHANGED', 'a component under an earlier SKU')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }], { kits }), 'UNCHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 2 }], { kits }), 'CHANGED')
-  assert.equal(classifyAmendmentLineChange([{ sku: 'A', quantity: 1 }], [{ sku: 'KIT-1', quantity: 1 }, { sku: 'A', quantity: 1 }], { kits }), 'CHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }, { sku: 'A', quantity: 1 }]), 'CHANGED', 'without kit knowledge the old strict comparison stands')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 1 }], [{ sku: 'K', quantity: 2 }]), 'CHANGED', 'a kit quantity differs')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 2 }], [{ sku: 'K', quantity: 2 }]), 'UNCHANGED')
+  assert.equal(classifyAmendmentLineChange([{ sku: 'K', quantity: 1 }], [{ sku: 'C1', quantity: 1 }, { sku: 'C2', quantity: 1 }, { sku: 'B', quantity: 1 }]), 'CHANGED', 'a refunded non-kit line')
 })
 
-test('the verify pass does not close a kit order\'s row while a refunded non-kit line is still on the warehouse order', async () => {
-  const row = { lines: [{ sku: 'KIT-1', quantity: 1 }], kits: [{ skus: ['KIT-1'], components: [{ skus: ['C1'], perUnit: 1 }, { skus: ['C2'], perUnit: 1 }] }] }
-  const item = (sku: string, quantity: number) => ({ externalItemId: sku, sku, quantity })
-  assert.deepEqual(await verify([item('C1', 1), item('C2', 1), item('B', 1)], row), [], 'B is still there: not closed')
-  assert.deepEqual(await verify([item('C1', 1), item('C2', 1)], row), ['so-u'], 'B gone: closed')
-})
-
-test('classifyAmendmentLineChange on a kit order: a refunded NON-kit line is still CHANGED (only the kit\'s own components are explained away)', async () => {
-  const { classifyAmendmentLineChange } = await import('../lib/domain/refused-actions.ts')
-  const kits = [{ skus: ['KIT-1'], components: [{ skus: ['C1'], perUnit: 1 }, { skus: ['C2'], perUnit: 1 }] }]
-  const intent = [{ sku: 'KIT-1', quantity: 1 }] // B refunded in full: the intent no longer names it
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 1 }, { sku: 'C2', quantity: 1 }, { sku: 'B', quantity: 1 }], { kits }), 'CHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'KIT-1', quantity: 1 }, { sku: 'B', quantity: 1 }], { kits }), 'CHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 1 }, { sku: 'C2', quantity: 1 }], { kits }), 'UNCHANGED')
-  // a kit with nothing on the warehouse order, and a component total that is not the recipe times the quantity
-  assert.equal(classifyAmendmentLineChange([{ sku: 'KIT-1', quantity: 1 }, { sku: 'B', quantity: 1 }], [{ sku: 'B', quantity: 1 }], { kits }), 'CHANGED')
-  assert.equal(classifyAmendmentLineChange([{ sku: 'KIT-1', quantity: 2 }], [{ sku: 'C1', quantity: 1 }, { sku: 'C2', quantity: 1 }], { kits }), 'CHANGED')
-  // a recipe whose component SKUs cannot be named is never explained away
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 1 }], { kits: [{ skus: ['KIT-1'], components: [{ skus: [], perUnit: 1 }] }] }), 'CHANGED')
-})
-
-test('classifyAmendmentLineChange: a component SKU that is also a non-kit line is not summed with it', async () => {
-  const { classifyAmendmentLineChange } = await import('../lib/domain/refused-actions.ts')
-  const kits = [{ skus: ['KIT-1'], components: [{ skus: ['C1'], perUnit: 2 }] }]
-  const intent = [{ sku: 'KIT-1', quantity: 1 }, { sku: 'C1', quantity: 1 }]
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 3 }], { kits }), 'UNCHANGED')
-  assert.equal(classifyAmendmentLineChange(intent, [{ sku: 'C1', quantity: 2 }], { kits }), 'CHANGED', 'the line\'s own unit is missing')
-  assert.equal(classifyAmendmentLineChange([{ sku: 'KIT-1', quantity: 1 }], [{ sku: 'C1', quantity: 3 }], { kits }), 'CHANGED', 'the line was refunded')
+test('the verify pass does not close a kit order row while the warehouse quantity differs', async () => {
+  const row = { lines: [{ sku: 'K', quantity: 1 }] }
+  assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 2 }], row), [])
+  assert.deepEqual(await verify([{ externalItemId: 'k', sku: 'K', quantity: 1 }], row), ['so-u'])
 })
