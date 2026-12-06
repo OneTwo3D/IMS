@@ -22,6 +22,7 @@ import {
   READ_SYNC_STATUS_SCHEMA_VERSION,
   READ_SYNC_STREAMS,
   bindingStaleAfterMs,
+  getReadSyncStream,
   formatReadSyncAge,
   type ReadSyncStreamDef,
   type ReadSyncStreamId,
@@ -48,6 +49,11 @@ export type ReadSyncInputs = {
   bindings: readonly ReadSyncBindingInput[]
   /** finishedAt of the newest DISPATCH_SYNC job with status SUCCEEDED, or null. */
   lastDispatchSuccessAt: Date | null
+  /** finishedAt of the newest SUCCEEDED job started by the scheduler, by job type, for the streams that read one. */
+  lastScheduledJobSuccessAt?: Partial<Record<'RETURNS_SYNC' | 'PRODUCT_VERIFY', Date | null>>
+  /** Active Mintsoft bindings on an active connection (what a product verification needs), and those that poll returns. */
+  activeWarehouseBindingCount?: number
+  returnsBindingCount?: number
   /**
    * The application user's crontab as read, or why it could not be. Absent = the scheduler was not
    * examined (tests that are about freshness alone).
@@ -188,6 +194,14 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
       entries.push(offEntry(def, `the ${def.cronSlug} scheduled job is disabled`))
       continue
     }
+    if (def.needs === 'returns-binding' && (inputs.returnsBindingCount ?? 0) === 0) {
+      entries.push(offEntry(def, 'there is no active Mintsoft binding with returns polling'))
+      continue
+    }
+    if (def.needs === 'warehouse-binding' && (inputs.activeWarehouseBindingCount ?? 0) === 0) {
+      entries.push(offEntry(def, 'there is no active Mintsoft warehouse binding'))
+      continue
+    }
     if (def.id === 'woocommerce-order-sweep' && inputs.settings.get('wc_sync_enabled') !== 'true') {
       entries.push(offEntry(def, 'WooCommerce sync is disabled (wc_sync_enabled is not true)'))
       continue
@@ -211,7 +225,9 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
     }
     const lastSuccessAt = def.source.kind === 'setting'
       ? parseReadSyncStamp(inputs.settings.get(def.source.key))
-      : inputs.lastDispatchSuccessAt
+      : def.source.jobType === 'DISPATCH_SYNC'
+        ? inputs.lastDispatchSuccessAt
+        : inputs.lastScheduledJobSuccessAt?.[def.source.jobType] ?? null
     const detail = def.source.kind === 'setting' && inputs.settings.has(def.source.key) && lastSuccessAt === null
       ? `the stored value of ${def.source.key} is not a time, so it is treated as no success recorded`
       : null
@@ -221,6 +237,11 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
   const counts: Record<ReadSyncState, number> = { fresh: 0, stale: 0, never: 0, off: 0 }
   for (const entry of entries) counts[entry.state] += 1
   return { schemaVersion: READ_SYNC_STATUS_SCHEMA_VERSION, generatedAt: now.toISOString(), entries, counts, scheduler: checkScheduler(inputs) }
+}
+
+/** Off entries that count against the exit code: an optional stream that is switched off is shown but not a problem. */
+function countedOff(report: ReadSyncReport): number {
+  return report.entries.filter((entry) => entry.state === 'off' && getReadSyncStream(entry.stream).optional !== true).length
 }
 
 export function schedulerProblem(check: ReadSyncSchedulerCheck): boolean {
@@ -239,14 +260,14 @@ export function readSyncStatusExitCode(report: ReadSyncReport): number {
     if (row.name === 'stale' && report.counts.stale > 0) return row.code
     if (row.name === 'unscheduled' && schedulerProblem(report.scheduler)) return row.code
     if (row.name === 'never' && report.counts.never > 0) return row.code
-    if (row.name === 'off' && report.counts.off > 0) return row.code
+    if (row.name === 'off' && countedOff(report) > 0) return row.code
   }
   return exitCode('ok')
 }
 
 export function renderReadSyncStatusText(report: ReadSyncReport): string {
   const lines: string[] = []
-  const bad = report.counts.stale + report.counts.never + report.counts.off + (schedulerProblem(report.scheduler) ? 1 : 0)
+  const bad = report.counts.stale + report.counts.never + countedOff(report) + (schedulerProblem(report.scheduler) ? 1 : 0)
   lines.push(
     bad === 0
       ? `CURRENT: all ${report.entries.length} read feeds last succeeded within their limits.`
@@ -256,7 +277,8 @@ export function renderReadSyncStatusText(report: ReadSyncReport): string {
     const name = entry.instance ? `${entry.label} (${entry.instance})` : entry.label
     const state = entry.state.toUpperCase().padEnd(5)
     if (entry.state === 'off') {
-      lines.push(`  ${state} ${name} - ${entry.detail}`)
+      const optional = getReadSyncStream(entry.stream).optional === true ? ' (optional feed: not monitored while off)' : ''
+      lines.push(`  ${state} ${name} - ${entry.detail}${optional}`)
       continue
     }
     if (entry.state === 'never') {
@@ -388,6 +410,17 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
     xero: state.xero === true,
   }
 
+  const activeWarehouseBindingCount = await db.externalWmsBinding.count({ where: { connector: 'mintsoft', active: true, connection: { active: true } } })
+  // Mirrors the returns sync's own binding query (POLL and legacy WEBHOOK bindings are polled).
+  const returnsBindingCount = await db.externalWmsBinding.count({
+    where: { connector: 'mintsoft', active: true, returnsMode: { in: ['POLL', 'WEBHOOK'] }, connection: { active: true } },
+  })
+  const lastScheduledSuccess = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
+    where: { connector: 'mintsoft', type, status: 'SUCCEEDED', triggeredBy: 'cron', finishedAt: { not: null } },
+    orderBy: { finishedAt: 'desc' },
+    select: { finishedAt: true },
+  }))?.finishedAt ?? null
+
   const bindings = await db.externalWmsBinding.findMany({
     where: { connector: 'mintsoft', active: true, connection: { active: true }, stockSyncMode: { not: 'DISABLED' } },
     select: { id: true, syncFrequencyMinutes: true, lastStockSyncSuccessAt: true, warehouse: { select: { code: true } } },
@@ -412,6 +445,9 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
       lastStockSyncSuccessAt: binding.lastStockSyncSuccessAt,
     })),
     lastDispatchSuccessAt: lastDispatch?.finishedAt ?? null,
+    lastScheduledJobSuccessAt: { RETURNS_SYNC: await lastScheduledSuccess('RETURNS_SYNC'), PRODUCT_VERIFY: await lastScheduledSuccess('PRODUCT_VERIFY') },
+    activeWarehouseBindingCount,
+    returnsBindingCount,
     cronJobDefs,
     cronSchedules,
     crontab,

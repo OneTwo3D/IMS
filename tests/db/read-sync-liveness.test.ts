@@ -6,7 +6,7 @@ import { config } from 'dotenv'
 import { runReadSyncLivenessAlarm, type ReadSyncAlarmDb, type ReadSyncAlarmTx } from '../../lib/ops/read-sync-liveness-alarm'
 import {
   READ_SYNC_FIRST_EVALUATED_SETTING,
-  READ_SYNC_STREAM_IDS,
+  READ_SYNC_ALL_STREAM_IDS,
   readSyncAlertedSettingKey,
   XERO_TAX_RATE_LAST_SUCCESS_SETTING,
 } from '../../lib/ops/read-sync-liveness-constants'
@@ -64,7 +64,7 @@ test('the reader\'s queries run against the real schema and the report names eve
   const report = assembleReadSyncReport(inputs, new Date())
   const seen = new Set(report.entries.map((entry) => entry.stream))
   console.log(`precondition: real reader returned ${report.entries.length} entries over ${seen.size} streams; bindings=${inputs.bindings.length}; counts=${JSON.stringify(report.counts)}`)
-  for (const id of READ_SYNC_STREAM_IDS) assert.ok(seen.has(id), `the real report ignores ${id}`)
+  for (const id of READ_SYNC_ALL_STREAM_IDS) assert.ok(seen.has(id), `the real report ignores ${id}`)
   assert.equal(inputs.settings instanceof Map, true)
   await db.$disconnect()
 })
@@ -179,4 +179,24 @@ test('the guard\'s bounded reads work on a real transaction client, and the serv
   console.log(`precondition: pg_sleep(5) cancelled by the server after ${elapsed}ms against a 200ms bound`)
   assert.ok(elapsed < 3_000)
   await db.$disconnect()
+})
+
+test('the scheduled-run stamps read only SUCCEEDED jobs started by the scheduler (a manual or failed run does not count)', { skip }, async () => {
+  const outcome = await withRollback(async (tx: Tx) => {
+    const cronAt = new Date(Date.now() - 3 * 3_600_000)
+    const manualAt = new Date(Date.now() - 1 * 3_600_000)
+    const mk = (type: string, status: string, triggeredBy: string, finishedAt: Date) => tx.wmsSyncJob.create({
+      data: { connector: 'mintsoft', type, status, triggeredBy, startedAt: finishedAt, finishedAt, summary: {} },
+    })
+    await mk('RETURNS_SYNC', 'SUCCEEDED', 'cron', cronAt)
+    await mk('RETURNS_SYNC', 'SUCCEEDED', 'manual', manualAt)
+    await mk('RETURNS_SYNC', 'FAILED', 'cron', manualAt)
+    await mk('PRODUCT_VERIFY', 'PARTIAL', 'cron', manualAt)
+    await mk('PRODUCT_VERIFY', 'SUCCEEDED', 'e2e', manualAt)
+    const inputs = await readReadSyncInputs({ client: tx, crontab: { resolved: false, reason: 'not examined in this test' } })
+    return { cronAt, stamps: inputs.lastScheduledJobSuccessAt }
+  })
+  console.log(`precondition: stamps=${JSON.stringify(outcome.stamps)}`)
+  assert.equal(outcome.stamps?.RETURNS_SYNC?.getTime(), outcome.cronAt.getTime())
+  assert.equal(outcome.stamps?.PRODUCT_VERIFY ?? null, null)
 })

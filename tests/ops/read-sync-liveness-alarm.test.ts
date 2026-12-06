@@ -157,6 +157,12 @@ function inputs(overrides: Partial<ReadSyncInputs> = {}, stale: Partial<Record<R
     cronEnabled,
     bindings: [{ id: 'b1', warehouseCode: 'MS1', syncFrequencyMinutes: 60, lastStockSyncSuccessAt: new Date(at.getTime() - 10 * HOUR) }],
     lastDispatchSuccessAt: stale['mintsoft-dispatch-poll'] === undefined ? fresh() : stale['mintsoft-dispatch-poll'],
+    lastScheduledJobSuccessAt: {
+      RETURNS_SYNC: stale['mintsoft-returns-sync'] === undefined ? fresh() : stale['mintsoft-returns-sync'],
+      PRODUCT_VERIFY: stale['mintsoft-product-verify'] === undefined ? fresh() : stale['mintsoft-product-verify'],
+    },
+    activeWarehouseBindingCount: 1,
+    returnsBindingCount: 1,
     ...overrides,
   }
 }

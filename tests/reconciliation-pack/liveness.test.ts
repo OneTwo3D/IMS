@@ -28,7 +28,7 @@ test('precondition: the catalogue has items that depend on streams and items tha
   console.log(`precondition: ${ITEMS_WITH_STREAMS.length} items with streams, ${ITEMS_WITHOUT_STREAMS.length} without`)
   assert.ok(ITEMS_WITH_STREAMS.length >= 6)
   assert.ok(ITEMS_WITHOUT_STREAMS.length >= 5)
-  for (const spec of ITEMS_WITH_STREAMS) for (const stream of spec.streams) assert.ok(READ_SYNC_STREAM_IDS.includes(stream))
+  for (const spec of ITEMS_WITH_STREAMS) for (const stream of spec.streams) assert.ok((READ_SYNC_STREAM_IDS as readonly string[]).includes(stream))
 })
 
 test('a clean bracket lets every item through, with equal stamps and ages and states recorded for both reads', () => {
