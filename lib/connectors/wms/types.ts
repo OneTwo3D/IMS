@@ -577,6 +577,8 @@ export type WmsOrderPushInput = {
   discountExVat: number
   discountVat: number
   lines: WmsOrderPushLine[]
+  /** Every component SKU of every kit line of the order, including kit lines no longer sent (refunded). Set on an amendment only; never sent. */
+  kitComponentSkus?: readonly string[]
 }
 
 /**
@@ -700,6 +702,8 @@ export type WmsOrderUpdateResult = {
   courierFallback?: boolean
   /** The warehouse order's lines as they stand after the amendment (a re-read), so the stored line ids stay current. Absent when unread. */
   items?: WmsOrderItemRef[]
+  /** Sentences for the operator about the line amendment (rows left alone because IMS cannot explain them, a kit that could not be planned). Absent when there is nothing to say. */
+  lineNotices?: string[]
 }
 
 /**

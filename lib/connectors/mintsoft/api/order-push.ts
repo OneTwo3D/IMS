@@ -757,13 +757,16 @@ async function fetchMintsoftOrderStatusId(
   return { found: true, isNew: statusId === MINTSOFT_STATUS_NEW, statusId, merged: identity === 'MERGED', orderNumber, identity }
 }
 
-type MintsoftOrderItem = { ID: number; SKU: string | null; Quantity: number; Price?: number; Vat?: number }
+type MintsoftOrderItem = { ID: number; SKU: string | null; Quantity: number }
 
 /** One concrete amendment to bring a Mintsoft order's items in line with the desired set. */
 export type MintsoftItemAmendment =
-  | { kind: 'update'; itemId: number; line: WmsOrderPushLine; quantity: number }
+  /** `keepPrice`: the row carries (part of) a kit's price, which is never rewritten: only the quantity is sent. */
+  | { kind: 'update'; itemId: number; line: WmsOrderPushLine; quantity: number; keepPrice?: true }
   | { kind: 'add'; line: WmsOrderPushLine; quantity: number }
   | { kind: 'delete'; itemId: number }
+  /** A row nothing in IMS explains, on an order that carries a kit: NOT touched, reported to the operator. */
+  | { kind: 'leave'; itemId: number; sku: string; quantity: number }
 
 /**
  * Pure planner: diff a Mintsoft order's current items against the desired (refund-netted)
@@ -779,7 +782,8 @@ export type MintsoftItemAmendment =
  *   - otherwise, if its components are listed (a component row holds more than the plain lines want of that SKU): the components are the
  *     line, held at quantity x factor (absent ones added, others adjusted, none deleted);
  *   - otherwise the kit SKU is added (Mintsoft explodes it).
- * A row is deleted only when it is neither a desired SKU nor a component of a desired kit.
+ * On an order that carries a kit line a row is deleted only when it is a plain line taken to zero, or a component of a kit line (wanted, reduced or
+ * refunded) that the IMS demand no longer needs; any other unexplained row is LEFT and reported (`leave`).
  *
  * ORDER: adds, then updates, then deletes. A failure part-way can therefore never leave the order short of goods it should hold (the
  * worst it leaves is a transient surplus the next sweep removes). The executor stops at the first failed request, so a failed add
@@ -788,6 +792,8 @@ export type MintsoftItemAmendment =
 export function planMintsoftItemAmendments(
   current: MintsoftOrderItem[],
   desiredLines: WmsOrderPushLine[],
+  /** Every component SKU of every kit line of the order, wanted or not (a refunded kit's components are the rows that may be taken off). */
+  kitComponentSkus: ReadonlySet<string> = new Set(),
 ): MintsoftItemAmendment[] {
   const desired = new Map<string, { quantity: number; line: WmsOrderPushLine }>()
   for (const line of desiredLines) {
@@ -818,12 +824,14 @@ export function planMintsoftItemAmendments(
     if (components.length > 0) kits.push({ sku, quantity: entry.quantity, components })
   }
   const kitSkus = new Set(kits.map((kit) => kit.sku))
+  // An order that carries a kit line is never swept for unexplained rows: Mintsoft explodes a bundle by ITS definition, which may hold rows IMS's recipe omits (a non-stock part, a sub-kit).
+  const carriesKit = kits.length > 0 || kitComponentSkus.size > 0
 
   // What the order must hold per SKU: the plain lines first; then each kit, either as its own SKU or as its components.
-  const want = new Map<string, { quantity: number; line: WmsOrderPushLine }>()
+  const want = new Map<string, { quantity: number; line: WmsOrderPushLine; keepPrice: boolean }>()
   for (const [sku, entry] of desired) {
     if (kitSkus.has(sku) && (currentBySku.get(sku)?.length ?? 0) === 0) continue // decided below
-    want.set(sku, { quantity: entry.quantity, line: entry.line })
+    want.set(sku, { quantity: entry.quantity, line: entry.line, keepPrice: false })
   }
   const protectedSkus = new Set<string>()
   for (const kit of kits) for (const component of kit.components) protectedSkus.add(component.sku)
@@ -831,33 +839,33 @@ export function planMintsoftItemAmendments(
     if ((currentBySku.get(kit.sku)?.length ?? 0) > 0) continue // the kit SKU itself is listed: matched as a plain line
     const listed = kit.components.some((component) => currentQty(component.sku) > (want.get(component.sku)?.quantity ?? 0))
     if (!listed) {
-      want.set(kit.sku, { quantity: desired.get(kit.sku)!.quantity, line: desired.get(kit.sku)!.line })
+      want.set(kit.sku, { quantity: desired.get(kit.sku)!.quantity, line: desired.get(kit.sku)!.line, keepPrice: false })
       continue
     }
     for (const component of kit.components) {
       const quantity = kit.quantity * component.factor
       const existing = want.get(component.sku)
-      if (existing) existing.quantity += quantity
-      else {
-        const row = currentBySku.get(component.sku)?.[0]
-        want.set(component.sku, {
-          quantity,
-          // A component the order already holds keeps the price Mintsoft carries on its row (the kit's price is spread over its rows there); one it lacks is added at nil.
-          line: { sku: component.sku, quantity, unitPriceExVat: row?.Price ?? 0, unitPriceVat: row?.Vat ?? 0, description: null },
-        })
-      }
+      if (existing) { existing.quantity += quantity; existing.keepPrice = true }
+      else want.set(component.sku, { quantity, keepPrice: true, line: { sku: component.sku, quantity, unitPriceExVat: 0, unitPriceVat: 0, description: null } })
     }
   }
 
   const deletes: MintsoftItemAmendment[] = []
+  const duplicateDeletes: MintsoftItemAmendment[] = []
   const updates: MintsoftItemAmendment[] = []
   const adds: MintsoftItemAmendment[] = []
+  const leaves: MintsoftItemAmendment[] = []
   for (const sku of new Set<string>([...want.keys(), ...currentBySku.keys()])) {
     const wanted = want.get(sku)
     const have = currentBySku.get(sku) ?? []
     if (!wanted || wanted.quantity <= 0) {
       // A component of a kit that is still wanted is never deleted (the kit decides what the order holds of it).
       if (!wanted && protectedSkus.has(sku)) continue
+      // Nothing in IMS explains this row and the order carries a kit: left alone, and reported.
+      if (carriesKit && !kitComponentSkus.has(sku) && !(wanted && wanted.quantity <= 0)) {
+        for (const item of have) leaves.push({ kind: 'leave', itemId: item.ID, sku, quantity: item.Quantity })
+        continue
+      }
       for (const item of have) deletes.push({ kind: 'delete', itemId: item.ID })
       continue
     }
@@ -866,15 +874,41 @@ export function planMintsoftItemAmendments(
       continue
     }
     const [primary, ...duplicates] = have
-    for (const dup of duplicates) deletes.push({ kind: 'delete', itemId: dup.ID })
+    for (const dup of duplicates) duplicateDeletes.push({ kind: 'delete', itemId: dup.ID })
     if (primary.Quantity !== wanted.quantity) {
-      updates.push({ kind: 'update', itemId: primary.ID, line: wanted.line, quantity: wanted.quantity })
+      updates.push({ kind: 'update', itemId: primary.ID, line: wanted.line, quantity: wanted.quantity, ...(wanted.keepPrice ? { keepPrice: true as const } : {}) })
     }
   }
-  return [...adds, ...updates, ...deletes]
+  // A consolidation's duplicate deletes go BEFORE the updates (they only remove what the primary row is about to be set to cover, so the order is never over-stated);
+  // every other delete goes last.
+  return [...adds, ...duplicateDeletes, ...updates, ...deletes, ...leaves]
 }
 
-function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number, externalWarehouseId: string): Record<string, unknown> {
+/**
+ * Why the lines of an order with kits cannot be planned (null when they can): a kit whose components would not come to whole units. The
+ * item reconcile is skipped for such an order and the operator is told, rather than sending a fractional quantity every sweep.
+ */
+export function kitPlanRefusal(desiredLines: WmsOrderPushLine[]): string | null {
+  for (const line of desiredLines) {
+    for (const component of line.components ?? []) {
+      const quantity = line.quantity * component.factor
+      if (!Number.isFinite(quantity) || Math.abs(quantity - Math.round(quantity)) > 1e-6) {
+        return `kit ${line.sku} needs ${quantity} of ${component.sku}, which is not a whole number`
+      }
+    }
+  }
+  return null
+}
+
+function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number, externalWarehouseId: string, keepPrice = false): Record<string, unknown> {
+  // A row that carries a kit's price is updated by quantity only: no price, VAT or description is sent, so nothing is rewritten or moved between rows.
+  // (UNVERIFIED against the live tenant: it assumes an update that omits the price fields leaves them as they are; no write was made to check.)
+  if (keepPrice) {
+    const kept: Record<string, unknown> = { SKU: line.sku, Quantity: quantity }
+    const warehouse = Number.parseInt(externalWarehouseId, 10)
+    if (Number.isFinite(warehouse)) kept.WarehouseId = warehouse
+    return kept
+  }
   const payload: Record<string, unknown> = {
     SKU: line.sku,
     Quantity: quantity,
@@ -898,9 +932,7 @@ async function fetchMintsoftOrderItems(externalOrderId: string, clientId: number
       const r = raw as RawOrder
       const id = typeof r.ID === 'number' ? r.ID : Number.parseInt(toStr(r.ID) ?? '', 10)
       const qty = typeof r.Quantity === 'number' ? r.Quantity : Number.parseInt(toStr(r.Quantity) ?? '', 10)
-      const price = typeof r.Price === 'number' && Number.isFinite(r.Price) ? r.Price : undefined
-      const vat = typeof r.Vat === 'number' && Number.isFinite(r.Vat) ? r.Vat : undefined
-      return { ID: id, SKU: toStr(r.SKU), Quantity: Number.isFinite(qty) ? qty : 0, ...(price !== undefined ? { Price: price } : {}), ...(vat !== undefined ? { Vat: vat } : {}) }
+      return { ID: id, SKU: toStr(r.SKU), Quantity: Number.isFinite(qty) ? qty : 0 }
     })
     .filter((item): item is MintsoftOrderItem => Number.isFinite(item.ID))
 }
@@ -982,21 +1014,24 @@ async function snapshotMintsoftOrderItems(
 
 /** The line reconcile failed part-way: `addedSkus` are the SKUs of the lines it had added or was adding when it failed (an add whose reply was lost may have landed). */
 class MintsoftItemReconcileError extends Error {
-  constructor(message: string, readonly addedSkus: string[]) {
+  constructor(message: string, readonly addedSkus: string[], readonly pendingDeletes: number = 0) {
     super(message)
     this.name = 'MintsoftItemReconcileError'
   }
 }
 
 /** Bring a NEW Mintsoft order's line items in line with the (refund-netted) desired set. */
-async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOrderPushInput, clientId: number): Promise<void> {
+async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOrderPushInput, clientId: number): Promise<string[]> {
   // Mintsoft item quantities are whole units. If any desired line is non-integer or
   // negative, skip item reconciliation rather than send rejects in a retry loop — the
   // refund still surfaces a manual line-item query. Whole-unit orders (the norm) reconcile.
-  if (input.lines.some((line) => !Number.isInteger(line.quantity) || line.quantity < 0)) return
+  if (input.lines.some((line) => !Number.isInteger(line.quantity) || line.quantity < 0)) return []
+  const refusal = kitPlanRefusal(input.lines)
+  if (refusal) return [`The lines of this order were not amended: ${refusal}.`]
 
-  const plan = planMintsoftItemAmendments(await fetchMintsoftOrderItems(externalOrderId, clientId), input.lines)
+  const plan = planMintsoftItemAmendments(await fetchMintsoftOrderItems(externalOrderId, clientId), input.lines, new Set((input.kitComponentSkus ?? []).map((sku) => sku.trim())))
   await executeMintsoftItemAmendments(plan, externalOrderId, input.externalWarehouseId, (path, init) => mintsoftRequest<unknown>(path, init))
+  return plan.flatMap((amendment) => (amendment.kind === 'leave' ? [`${amendment.sku} x${amendment.quantity} is on the warehouse order but IMS does not explain it (the order holds a kit, whose bundle may include it); it was left as it is.`] : []))
 }
 
 /**
@@ -1011,8 +1046,10 @@ export async function executeMintsoftItemAmendments(
 ): Promise<void> {
   const added: string[] = []
   const base = `/api/Order/${encodeURIComponent(externalOrderId)}/Items`
+  const todo = plan.filter((amendment) => amendment.kind !== 'leave')
+  let done = 0
   try {
-  for (const amendment of plan) {
+  for (const amendment of todo) {
     let result
     if (amendment.kind === 'delete') {
       result = await send(`${base}/${encodeURIComponent(String(amendment.itemId))}`, { method: 'DELETE' })
@@ -1024,17 +1061,20 @@ export async function executeMintsoftItemAmendments(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildMintsoftOrderItemPayload(amendment.line, amendment.quantity, externalWarehouseId)),
       })
-    } else {
+    } else if (amendment.kind === 'update') {
       result = await send(`${base}/${encodeURIComponent(String(amendment.itemId))}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildMintsoftOrderItemPayload(amendment.line, amendment.quantity, externalWarehouseId)),
+        body: JSON.stringify(buildMintsoftOrderItemPayload(amendment.line, amendment.quantity, externalWarehouseId, amendment.keepPrice === true)),
       })
-    }
+    } else continue
     if (result.error) throw new Error(result.error)
+    done += 1
   }
   } catch (error) {
-    throw new MintsoftItemReconcileError(error instanceof Error ? error.message : String(error), added)
+    // The deletes that did not go out (the failed one and those after it): goods the warehouse order may still hold that IMS no longer wants (an over-pick risk), reported to the caller.
+    const pending = todo.slice(done).filter((amendment) => amendment.kind === 'delete').length
+    throw new MintsoftItemReconcileError(error instanceof Error ? error.message : String(error), added, pending)
   }
 }
 
@@ -1177,14 +1217,15 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     if (lateRefusal) return lateRefusal
     // A header-only amendment leaves the warehouse order's items alone (and has no item snapshot to refresh).
     if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied }
+    let lineNotices: string[] = []
     try {
-      await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
+      lineNotices = await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
     } catch (error) {
-      throw new WmsOrderUpdatePartialError(error instanceof Error ? error.message : String(error), applied, error instanceof MintsoftItemReconcileError ? error.addedSkus : [])
+      throw new WmsOrderUpdatePartialError(error instanceof Error ? error.message : String(error), applied, error instanceof MintsoftItemReconcileError ? error.addedSkus : [], error instanceof MintsoftItemReconcileError ? error.pendingDeletes : 0)
     }
     // The amendment may have deleted, added or consolidated lines (new ids), so the stored line ids are re-read.
     const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines, 'bySku')
-    return { updated: true, status: 'NEW', ...applied, ...(items ? { items } : {}) }
+    return { updated: true, status: 'NEW', ...applied, ...(items ? { items } : {}), ...(lineNotices.length > 0 ? { lineNotices } : {}) }
   }
   throw new Error(toStr(data?.Message) ?? 'Mintsoft order update failed')
 }

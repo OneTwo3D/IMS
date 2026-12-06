@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildPushPayload,
   executeMintsoftItemAmendments,
+  kitPlanRefusal,
   parseDefaultCourierId,
   planMintsoftItemAmendments,
   resolveMappedCourierId,
@@ -149,13 +150,13 @@ test('planMintsoftItemAmendments: add carries the aggregated quantity for a dupl
   assert.deepEqual(plan, [{ kind: 'add', line: wmsLine('A', 2), quantity: 3 }])
 })
 
-test('planMintsoftItemAmendments: aggregates a SKU split across lines and consolidates duplicate WMS rows (update before delete)', () => {
+test('planMintsoftItemAmendments: aggregates a SKU split across lines and consolidates duplicate WMS rows (duplicate delete before update)', () => {
   const current = [{ ID: 11, SKU: 'A', Quantity: 4 }, { ID: 12, SKU: 'A', Quantity: 1 }]
   const plan = planMintsoftItemAmendments(current, [wmsLine('A', 2), wmsLine('A', 1)])
-  // desired total = 3: the primary is set to 3 first, then the duplicate row is deleted (a failure in between leaves a surplus, never a shortfall).
+  // desired total = 3: the duplicate row is deleted first, then the primary set to 3 (never overstates).
   assert.deepEqual(plan, [
-    { kind: 'update', itemId: 11, line: wmsLine('A', 2), quantity: 3 },
     { kind: 'delete', itemId: 12 },
+    { kind: 'update', itemId: 11, line: wmsLine('A', 2), quantity: 3 },
   ])
 })
 
@@ -174,24 +175,56 @@ test('planMintsoftItemAmendments (kit): components listed and kit unchanged -> n
 })
 
 test('planMintsoftItemAmendments (kit): kit quantity reduced, components listed -> components are adjusted, never deleted and re-added', () => {
-  const current = [{ ID: 1, SKU: 'C1', Quantity: 12, Price: 5, Vat: 1 }, { ID: 2, SKU: 'C2', Quantity: 2 }]
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 12 }, { ID: 2, SKU: 'C2', Quantity: 2 }]
   const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)])
-  assert.deepEqual(plan.map((p) => [p.kind, p.kind === 'delete' ? p.itemId : p.kind === 'update' ? p.itemId : p.line.sku, p.kind === 'delete' ? 0 : p.quantity]), [['update', 1, 6], ['update', 2, 1]])
-  const first = plan[0]
-  assert.ok(first.kind === 'update')
-  assert.equal(first.line.unitPriceExVat, 5, 'keeps the price Mintsoft carries on the row')
+  assert.deepEqual(plan.map((p) => [p.kind, p.kind === 'delete' || p.kind === 'update' ? p.itemId : 'other', p.kind === 'delete' ? 0 : p.quantity]), [['update', 1, 6], ['update', 2, 1]])
+  assert.ok(plan.every((p) => p.kind === 'update' && p.keepPrice === true), 'component rows are updated by quantity only; the kit price is never rewritten')
 })
 
 test('planMintsoftItemAmendments (kit): kit fully refunded -> its components are deleted', () => {
   const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 1 }]
-  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('A', 1)]), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
+  assert.deepEqual(planMintsoftItemAmendments(current, [wmsLine('A', 1)], new Set(['C1', 'C2'])), [{ kind: 'delete', itemId: 1 }, { kind: 'delete', itemId: 2 }])
 })
 
-test('planMintsoftItemAmendments (kit): a foreign item is deleted, but after the adds and updates', () => {
+test('planMintsoftItemAmendments (no kit): a foreign item is deleted, but after the adds and updates', () => {
   const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 9, SKU: 'FOREIGN', Quantity: 1 }]
-  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS), wmsLine('NEW', 1)])
+  const plan = planMintsoftItemAmendments(current.slice(2), [wmsLine('NEW', 1)])
   assert.deepEqual(plan.map((p) => p.kind), ['add', 'delete'])
   assert.deepEqual(plan[1], { kind: 'delete', itemId: 9 })
+})
+
+test('planMintsoftItemAmendments (kit): on an order that holds a kit a NON_INVENTORY leaflet row and a sub-kit row are LEFT, never deleted', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }, { ID: 8, SKU: 'SUBKIT', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [kitLine('KIT', 1, KIT_COMPONENTS)], new Set(['C1', 'C2']))
+  assert.deepEqual(plan, [{ kind: 'leave', itemId: 7, sku: 'LEAFLET', quantity: 1 }, { kind: 'leave', itemId: 8, sku: 'SUBKIT', quantity: 1 }])
+})
+
+test('planMintsoftItemAmendments (kit): a refunded kit on an order with other goods takes only its components off; an unexplained row stays', () => {
+  const current = [{ ID: 1, SKU: 'C1', Quantity: 6 }, { ID: 2, SKU: 'C2', Quantity: 1 }, { ID: 7, SKU: 'LEAFLET', Quantity: 1 }, { ID: 3, SKU: 'A', Quantity: 1 }]
+  const plan = planMintsoftItemAmendments(current, [wmsLine('A', 1)], new Set(['C1', 'C2']))
+  assert.deepEqual(plan.map((p) => p.kind), ['delete', 'delete', 'leave'])
+})
+
+test('kitPlanRefusal: a kit whose components would not be whole units is refused', () => {
+  assert.notEqual(kitPlanRefusal([kitLine('KIT', 1, [{ sku: 'C1', factor: 0.5 }])]), null)
+  assert.equal(kitPlanRefusal([kitLine('KIT', 2, KIT_COMPONENTS)]), null)
+  assert.notEqual(kitPlanRefusal([kitLine('KIT', 1, [{ sku: 'C1', factor: 0.5 }])]), null)
+})
+
+test('planMintsoftItemAmendments: a duplicate-row consolidation deletes the duplicate before it updates the primary', () => {
+  const plan = planMintsoftItemAmendments([{ ID: 11, SKU: 'A', Quantity: 1 }, { ID: 12, SKU: 'A', Quantity: 1 }], [wmsLine('A', 3)])
+  assert.deepEqual(plan.map((p) => p.kind), ['delete', 'update'])
+})
+
+test('executeMintsoftItemAmendments: a component update sends the quantity only, and a failed delete is counted as pending', async () => {
+  const bodies: string[] = []
+  const plan = planMintsoftItemAmendments([{ ID: 1, SKU: 'C1', Quantity: 12 }, { ID: 2, SKU: 'C2', Quantity: 2 }, { ID: 9, SKU: 'GONE', Quantity: 1 }], [kitLine('KIT', 1, KIT_COMPONENTS), wmsLine('GONE', 0)])
+  assert.deepEqual(plan.map((p) => p.kind), ['update', 'update', 'delete'])
+  await assert.rejects(
+    executeMintsoftItemAmendments(plan, '55', '301', async (path, init) => { if (init?.body) bodies.push(init.body); return init?.method === 'DELETE' ? { error: 'refused' } : {} }),
+    (error: unknown) => (error as { pendingDeletes?: number }).pendingDeletes === 1,
+  )
+  assert.deepEqual(bodies.map((b) => Object.keys(JSON.parse(b)).sort()), [['Quantity', 'SKU', 'WarehouseId'], ['Quantity', 'SKU', 'WarehouseId']])
 })
 
 test('planMintsoftItemAmendments (kit): nothing of the kit listed -> the kit SKU is added (Mintsoft explodes it)', () => {

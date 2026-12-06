@@ -836,7 +836,9 @@ export function withKitComponents(
     bySentSku.set(sentSkuForLine(line, order.skuRemap, order.sentSkuByLine).trim(), recipe)
   }
   if (bySentSku.size === 0) return input
-  return { ...input, lines: input.lines.map((line) => { const components = bySentSku.get(line.sku.trim()); return components ? { ...line, components } : line }) }
+  // Every component of every kit line of the order, including a kit line that is no longer sent (refunded): the rows the amendment may take off.
+  const kitComponentSkus = [...new Set(Object.values(recipes).flatMap((recipe) => recipe.map((component) => component.sku.trim())))]
+  return { ...input, kitComponentSkus, lines: input.lines.map((line) => { const components = bySentSku.get(line.sku.trim()); return components ? { ...line, components } : line }) }
 }
 
 export function buildPushInput(order: OrderForPush, externalWarehouseId: string, scope?: MixedScope, opts?: { recordedLines?: boolean }): WmsOrderPushInput {
@@ -1724,6 +1726,36 @@ export async function runWmsOrderPushSweepCore(
       })
     } catch (recordError) {
       console.error('[wms-order-push] could not record an unbuildable amendment', recordError)
+    }
+  }
+
+  /** Rows or kits the line amendment could not handle on its own (MEDIUM, RETRYABLE): a standing row on Sync > Exceptions. Best effort, never throws. */
+  const recordLineNotices = async (link: { order: { id: string; orderNumber: string | null } }, notices: string[]): Promise<void> => {
+    if (!port.recordRefusedAction) return
+    try {
+      await port.recordRefusedAction({
+        entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: link.order.id, action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_KIT_ROWS', permanence: 'RETRYABLE', severity: 'MEDIUM',
+        intent: { orderNumber: link.order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
+        detail: `The warehouse order's lines need a person to look at them: ${notices.slice(0, 5).join(' ')}`.slice(0, 900),
+        now: now(),
+      })
+    } catch (recordError) {
+      console.error('[wms-order-push] could not record a line notice', recordError)
+    }
+  }
+
+  /** A delete the line amendment planned did not go out: goods IMS no longer wants may still be on the warehouse order (HIGH, RETRYABLE). The link stays due and every sweep retries it. Best effort. */
+  const recordPendingDeletes = async (link: { order: { id: string; orderNumber: string | null } }, count: number): Promise<void> => {
+    if (!port.recordRefusedAction) return
+    try {
+      await port.recordRefusedAction({
+        entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: link.order.id, action: 'WMS_ORDER_AMEND', gate: 'WMS_AMEND_DELETE_PENDING', permanence: 'RETRYABLE', severity: 'HIGH',
+        intent: { orderNumber: link.order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
+        detail: `${count} line(s) IMS no longer wants could not be removed from the warehouse order, so it may hold (and the warehouse may pick) more than the customer is owed. The removal is retried every sweep; remove them in the warehouse system if it keeps failing.`,
+        now: now(),
+      })
+    } catch (recordError) {
+      console.error('[wms-order-push] could not record a pending delete', recordError)
     }
   }
 
@@ -4032,7 +4064,20 @@ export async function runWmsOrderPushSweepCore(
         // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
         if (!lineGateError) await closeUnbuildableAmendment(link.order.id)
         // A kit's recipe goes with its line, so a connector that sees the warehouse list the kit's components can tell them from foreign goods.
-        if (!headerOnly && port.readKitRecipes) input = withKitComponents(input, amendOrder, await port.readKitRecipes(link.order.id))
+        if (!headerOnly && port.readKitRecipes) {
+          try {
+            input = withKitComponents(input, amendOrder, await port.readKitRecipes(link.order.id))
+          } catch (recipeError) {
+            // The recipes could not be read (an unreadable pinned recipe, a circular kit, a read fault): the LINES are not sent this time, but the header
+            // changes still are, exactly as when the shipped units cannot be counted. A standing row says the lines are outstanding; no attempt is spent.
+            console.error(`[wms-order-push] kit recipes of ${link.order.id} unreadable: ${scrubWmsError(recipeError, 'read failed')}`)
+            let held: WmsOrderPushInput
+            try { held = { ...applyLinkCourierForm(buildPushInput(amendOrder, externalWarehouseId, undefined, { recordedLines: true }), link), headerOnly: true } } catch { throw recipeError }
+            lineGateError = new Error(`The kit recipes of this order could not be read, so its lines were not sent: ${scrubWmsError(recipeError, 'read failed')}`)
+            headerOnly = true
+            input = held
+          }
+        }
         input = await resolveConnectorPushInput(connector, input)
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
@@ -4140,6 +4185,8 @@ export async function runWmsOrderPushSweepCore(
           await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
           // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
           if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
+          // Rows the amendment left alone because IMS cannot explain them on an order that holds a kit (or a kit it could not plan): told to the operator, closed by the next amendment that has none.
+          if (update.lineNotices && update.lineNotices.length > 0) await recordLineNotices(link, update.lineNotices)
         }
         else await recordRefusedAmendment(link, input, update.status)
         // Bump pushedAt either way so we don't re-attempt until the next change;
@@ -4179,6 +4226,7 @@ export async function runWmsOrderPushSweepCore(
         const message = scrubWmsError(error, 'WMS order update failed')
         result.failed += 1
         noteOutboundHeld(result, error)
+        if (error instanceof WmsOrderUpdatePartialError && error.pendingDeletes > 0) await recordPendingDeletes(link, error.pendingDeletes)
         // The lease is released (the mark stays set: the ids remain untrusted until a verified snapshot is stored).
         if (lineToken) await port.releaseAmendLease?.(link.id, lineToken).catch(() => {})
         // The order post was accepted and the item reconcile failed: the courier on the WMS order has already changed, so its

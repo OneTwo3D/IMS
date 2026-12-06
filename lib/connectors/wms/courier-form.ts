@@ -28,6 +28,8 @@ export class WmsOrderUpdatePartialError extends Error {
     readonly applied: { courierForm?: 'NAME' | 'LEGACY' | 'PLACEHOLDER'; courierFormName?: string | null; courierFallback?: boolean },
     /** The SKU put on the wire for each line the failed line reconcile had added or was adding (an add whose reply was lost may have landed) (the amendment's record of what was sent). */
     readonly addedSkus: readonly string[] = [],
+    /** Deletes the line amendment planned and did not send (a failed one, and those after it): goods the warehouse order may still hold that IMS no longer wants. */
+    readonly pendingDeletes: number = 0,
   ) {
     super(message)
     this.name = 'WmsOrderUpdatePartialError'
