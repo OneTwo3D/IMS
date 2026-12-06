@@ -504,6 +504,12 @@ export type WmsOrderPushLine = {
   unitPriceExVat: number
   unitPriceVat: number
   description: string | null
+  /**
+   * A kit line's recipe, one entry per good the warehouse may hold INSTEAD of this line's SKU: the component's SKU and how many of it one unit of
+   * the line needs (the pinned fulfilment recipe's factor). Absent for a line that is only itself. Read by a connector that has to recognise a
+   * kit the warehouse has exploded into its components; never part of what is sent.
+   */
+  components?: ReadonlyArray<{ sku: string; factor: number }>
 }
 
 /** A storefront/IMS order to create in the WMS for fulfilment (Phase 8 push). */
