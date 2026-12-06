@@ -334,3 +334,19 @@ test('STREAMLESS ITEMS: R2, R3, R4 and every other item with no dependent stream
   const unrelated = goodReport({ scheduler: { unscheduled: ['account-balance-snapshot'] } })
   for (const id of streamless) assert.deepEqual(itemLivenessVerdict(bracketLiveness(read(unrelated), read(unrelated)), id), { ok: true }, id)
 })
+
+test('pending-first-run on an optional stream: the read stays readable, items on other streams still pass, and a dependent stream is not fresh (STALE_BASIS)', () => {
+  const pending = (stream: ReadSyncStreamId): ReturnType<typeof freshEntry> => ({ ...freshEntry(stream), state: 'pending-first-run', lastSuccessAt: null, ageMs: null, maxAgeMs: 36 * 3_600_000, detail: 'switched on recently' } as never)
+  const base = goodReport()
+  const report = recount({ ...base, entries: [...base.entries, pending('mintsoft-product-verify')] })
+  assert.equal(report.counts['pending-first-run'], 1)
+  const parsed = read(JSON.parse(JSON.stringify(report)))
+  assert.equal(parsed.ok, true, 'a pending optional entry must not make the whole read unreadable')
+  const bracket = bracketLiveness(parsed, parsed)
+  assert.equal(bracket.readable, true)
+  for (const spec of ITEMS_WITH_STREAMS) assert.deepEqual(itemLivenessVerdict(bracket, spec.id), { ok: true }, `${spec.id} depends on no optional stream`)
+  assert.deepEqual(streamsVerdict(bracket, ['mintsoft-product-verify']), { ok: false, reason: 'STALE_BASIS' })
+  // A pending entry that carries a stamp contradicts itself and is unreadable.
+  const bad = recount({ ...base, entries: [...base.entries, { ...pending('mintsoft-product-verify'), lastSuccessAt: STAMP_A, ageMs: 1 } as never] })
+  assert.equal(read(JSON.parse(JSON.stringify(bad))).ok, false)
+})

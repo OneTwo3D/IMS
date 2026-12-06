@@ -528,14 +528,13 @@ test('[optional grace] a feed switched on within its limit is pending-first-run:
     assert.equal(readSyncStatusExitCode(justOn), 0)
     assert.match(renderReadSyncStatusText(justOn), /PENDING .*first scheduled run is awaited/)
     assert.match(renderReadSyncStatusText(justOn), /^NO PROBLEM FOUND:/)
-    // Switched back on after months (old last success): pending too, not stale.
+    // A feed that has EVER succeeded gets no grace: switched back on after months it is stale (accepted), whatever the switch-on time.
     const backOn = build(ago(90 * 24 * HOUR), ago(HOUR))
-    assert.equal(entryOf(backOn).state, 'pending-first-run', `${id} stale`)
-    assert.equal(readSyncStatusExitCode(backOn), 0)
+    assert.equal(entryOf(backOn).state, 'stale', `${id} stale`)
+    assert.equal(readSyncStatusExitCode(backOn), 1)
     // The grace ends one limit after the switch-on: then it is a real breach again.
     assert.equal(entryOf(build(null, ago(limit - 1))).state, 'pending-first-run')
     assert.equal(entryOf(build(null, ago(limit))).state, 'never')
-    assert.equal(entryOf(build(ago(90 * 24 * HOUR), ago(limit))).state, 'stale')
     assert.equal(readSyncStatusExitCode(build(null, ago(limit))), 2)
     // No switch-on time known: no grace (unchanged behaviour).
     assert.equal(entryOf(build(null, null)).state, 'never')

@@ -383,15 +383,17 @@ test('[bounded reads] the alarm reads its inputs and breach stamps inside a boun
   assert.equal(healed.unboundedReads, 0)
 })
 
-test('[optional grace] a feed switched back on after months is not alarmed until one limit after the switch-on, then alarmed once', async () => {
+test('[optional grace] a never-run feed is not alarmed until one limit after the switch-on, then alarmed once; a feed that has ever succeeded gets no grace', async () => {
   const switchedOn = new Date(NOW.getTime() - HOUR)
-  const harness = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': ago(90 * 24 * HOUR) }, at))
-  assert.deepEqual((await harness.run()).alerted, [], 'stale only because it was off: inside the grace')
+  const harness = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': null }, at))
+  assert.deepEqual((await harness.run()).alerted, [], 'never run, just switched on: inside the grace')
   const limit = 36 * HOUR
   assert.deepEqual((await harness.run(new Date(switchedOn.getTime() + limit - 1))).alerted, [])
   assert.equal(harness.delivered.length, 0)
-  assert.deepEqual((await harness.run(new Date(switchedOn.getTime() + limit))).alerted, ['mintsoft-product-verify'])
-  assert.equal(harness.delivered.length, 1)
+  // (the alarm's own first-evaluation anchor, written at NOW, also has to have aged one limit)
+  assert.deepEqual((await harness.run(new Date(NOW.getTime() + limit))).alerted, ['mintsoft-product-verify'])
+  const old = new Harness((at) => inputs({ enabledSince: { 'mintsoft-product-verify': switchedOn } }, { 'mintsoft-product-verify': ago(90 * 24 * HOUR) }, at))
+  assert.deepEqual((await old.run()).alerted, ['mintsoft-product-verify'], 'stale stays stale, a scheduler re-save cannot hide it')
 })
 
 test('[optional grace] a REQUIRED feed that is stale is alarmed at once even when enabledSince says it was just switched on', async () => {

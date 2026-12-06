@@ -243,9 +243,10 @@ export function assembleReadSyncReport(inputs: ReadSyncInputs, now: Date): ReadS
       ? `the stored value of ${def.source.key} is not a time, so it is treated as no success recorded`
       : null
     const entry = evaluatedEntry(def, lastSuccessAt, now, def.maxAge.ms, null, detail)
-    // GRACE FOR AN OPTIONAL FEED JUST SWITCHED ON: never / stale is not yet a breach until one limit has passed since
-    // it was switched on. A required stream is never given this.
-    if (def.optional === true && (entry.state === 'never' || entry.state === 'stale') && !entry.futureTimestamp && def.cronSlug !== null) {
+    // GRACE FOR AN OPTIONAL FEED JUST SWITCHED ON, ONLY WHILE IT HAS NEVER HAD A QUALIFYING SUCCESSFUL RUN: `never` is not yet
+    // a breach until one limit has passed since the switch-on time. A feed that has ever succeeded is never in grace (stale
+    // stays stale, so a scheduler re-save cannot hide a dead feed), and a required stream is never given this.
+    if (def.optional === true && entry.state === 'never' && def.cronSlug !== null) {
       const since = inputs.enabledSince?.[def.cronSlug] ?? null
       const sinceAge = since ? now.getTime() - since.getTime() : null
       if (sinceAge !== null && sinceAge >= -READ_SYNC_FUTURE_TOLERANCE_MS && sinceAge < def.maxAge.ms) {
@@ -445,20 +446,13 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
   const returnsBindingCount = await db.externalWmsBinding.count({
     where: { connector: 'mintsoft', active: true, returnsMode: { in: ['POLL', 'WEBHOOK'] }, connection: { active: true } },
   })
-  // A run counts as alive when it SUCCEEDED, or (returns sync only) when it ended PARTIAL but handled at least one return:
-  // the returns job counts one error per failed return and one checked per return, so `totalChecked > errors` is a reliable
-  // "some records went through". The product verify counts errors per check, not per product (a product can add several),
-  // so a PARTIAL verify run is never taken as alive.
-  const lastScheduledSuccess = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => {
-    const candidates = await db.wmsSyncJob.findMany({
-      where: { connector: 'mintsoft', type, status: type === 'RETURNS_SYNC' ? { in: ['SUCCEEDED', 'PARTIAL'] } : 'SUCCEEDED', triggeredBy: 'cron', finishedAt: { not: null } },
-      orderBy: { finishedAt: 'desc' },
-      take: 50,
-      select: { finishedAt: true, status: true, totalChecked: true, errors: true },
-    })
-    const alive = candidates.find((job) => job.status === 'SUCCEEDED' || (job.status === 'PARTIAL' && job.totalChecked > job.errors))
-    return alive?.finishedAt ?? null
-  }
+  // Only a SUCCEEDED run counts. A PARTIAL run (any per-record error) does not: the returns sync re-reads already imported
+  // returns in its overlap window, so a PARTIAL run with some records handled is not proof of forward progress.
+  const lastScheduledSuccess = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
+    where: { connector: 'mintsoft', type, status: 'SUCCEEDED', triggeredBy: 'cron', finishedAt: { not: null } },
+    orderBy: { finishedAt: 'desc' },
+    select: { finishedAt: true },
+  }))?.finishedAt ?? null
 
   // WHEN WAS EACH OPTIONAL FEED SWITCHED ON: the newest of its enable setting's updatedAt (canonical or legacy row) and, for
   // the binding a stream needs, the newest binding creation time. Neither is perfect (a re-save of the scheduler can touch

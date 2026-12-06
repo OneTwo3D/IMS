@@ -28,7 +28,7 @@ import { getPackItem, type PackItemId, type PackReasonCode } from '@/lib/reconci
 import { identityToken, type SafeToken } from '@/lib/reconciliation-pack/identity'
 import type { StreamBracket } from '@/lib/reconciliation-pack/report'
 
-export const LIVENESS_STATES = ['fresh', 'stale', 'never', 'off'] as const
+export const LIVENESS_STATES = ['fresh', 'stale', 'never', 'off', 'pending-first-run'] as const
 export type LivenessState = (typeof LIVENESS_STATES)[number]
 
 /** One entry of one read, reduced to what the bracket needs (validated by `reduceStatusReport`). */
@@ -104,11 +104,11 @@ export function reduceStatusReport(report: unknown): LivenessRead {
   const entries: LivenessEntry[] = []
   const seen = new Set<string>()
   const duplicates = new Set<ReadSyncStreamId>()
-  const tally: Record<string, number> = { fresh: 0, stale: 0, never: 0, off: 0 }
+  const tally: Record<string, number> = { fresh: 0, stale: 0, never: 0, off: 0, 'pending-first-run': 0 }
   for (const raw of report.entries) {
     if (!isRecord(raw) || typeof raw.stream !== 'string' || !STREAM_IDS.has(raw.stream)) return { ok: false }
     if (raw.instance !== null && typeof raw.instance !== 'string') return { ok: false }
-    if (raw.state !== 'fresh' && raw.state !== 'stale' && raw.state !== 'never' && raw.state !== 'off') return { ok: false }
+    if (raw.state !== 'fresh' && raw.state !== 'stale' && raw.state !== 'never' && raw.state !== 'off' && raw.state !== 'pending-first-run') return { ok: false }
     if (typeof raw.futureTimestamp !== 'boolean') return { ok: false }
     if (raw.lastSuccessAt !== null && !isStreamStamp(raw.lastSuccessAt)) return { ok: false }
     for (const field of [raw.maxAgeMs, raw.ageMs]) if (field !== null && (typeof field !== 'number' || !Number.isFinite(field))) return { ok: false }
@@ -119,12 +119,12 @@ export function reduceStatusReport(report: unknown): LivenessRead {
     if (maxAgeMs !== null && maxAgeMs <= 0) return { ok: false }
     if (lastSuccessAt === null) {
       // Without a stamp there is no age and no future-dating, whatever the state: `never` and `off` only.
-      if (state !== 'never' && state !== 'off') return { ok: false }
+      if (state !== 'never' && state !== 'off' && state !== 'pending-first-run') return { ok: false }
       if (ageMs !== null || raw.futureTimestamp) return { ok: false }
-      if (state === 'never' && maxAgeMs === null) return { ok: false }
+      if ((state === 'never' || state === 'pending-first-run') && maxAgeMs === null) return { ok: false }
       if (state === 'off' && maxAgeMs !== null) return { ok: false }
     } else {
-      if (state === 'never' || state === 'off') return { ok: false }
+      if (state === 'never' || state === 'off' || state === 'pending-first-run') return { ok: false }
       if (maxAgeMs === null || ageMs === null) return { ok: false }
       // The age is the distance from the report's own clock to the stamp, to the millisecond.
       if (ageMs !== generatedAtMs - Date.parse(lastSuccessAt)) return { ok: false }
@@ -141,7 +141,7 @@ export function reduceStatusReport(report: unknown): LivenessRead {
     tally[state] = (tally[state] ?? 0) + 1
     entries.push({ stream, instance, state, lastSuccessAt, maxAgeMs, ageMs })
   }
-  for (const state of ['fresh', 'stale', 'never', 'off']) if (report.counts[state] !== tally[state]) return { ok: false }
+  for (const state of ['fresh', 'stale', 'never', 'off', 'pending-first-run']) if ((report.counts[state] ?? 0) !== tally[state]) return { ok: false }
   return {
     ok: true,
     entries,
