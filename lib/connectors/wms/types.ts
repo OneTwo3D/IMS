@@ -504,12 +504,6 @@ export type WmsOrderPushLine = {
   unitPriceExVat: number
   unitPriceVat: number
   description: string | null
-  /**
-   * A kit line's recipe, one entry per good the warehouse may hold INSTEAD of this line's SKU: the component's SKU and how many of it one unit of
-   * the line needs (the pinned fulfilment recipe's factor). Absent for a line that is only itself. Read by a connector that has to recognise a
-   * kit the warehouse has exploded into its components; never part of what is sent.
-   */
-  components?: ReadonlyArray<{ sku: string; factor: number }>
 }
 
 /** A storefront/IMS order to create in the WMS for fulfilment (Phase 8 push). */
@@ -577,9 +571,9 @@ export type WmsOrderPushInput = {
   discountExVat: number
   discountVat: number
   lines: WmsOrderPushLine[]
-  /** Every component SKU of every kit line of the order, including kit lines no longer sent (refunded). Set on an amendment only; never sent. */
-  kitComponentSkus?: readonly string[]
-  /** The SKU of every plain (non-kit) goods line of the order, including lines refunded to nothing that are no longer in `lines`. Set on an amendment of an order with a kit; never sent. */
+  /** AMENDMENTS ONLY, never sent. The kit lines of the order (sent SKU and pinned recipe), including kits no longer in `lines` (refunded). Absent on an order with no kit line. */
+  kitLines?: ReadonlyArray<{ sku: string; components: ReadonlyArray<{ sku: string; factor: number }> }>
+  /** AMENDMENTS ONLY, never sent. The SKU of every plain (non-kit) goods line, including one refunded to nothing that is no longer in `lines`. Set with `kitLines`. */
   plainLineSkus?: readonly string[]
 }
 
@@ -706,6 +700,8 @@ export type WmsOrderUpdateResult = {
   items?: WmsOrderItemRef[]
   /** Sentences for the operator about the line amendment (rows left alone because IMS cannot explain them, a kit that could not be planned). Absent when there is nothing to say. */
   lineNotices?: string[]
+  /** Kit changes IMS does not write: one sentence per kit whose wanted quantity differs from what the warehouse holds. The operator adjusts the kit by hand. */
+  kitNotices?: string[]
   /** True only when the warehouse order's item set was actually brought in line with the order (false or absent: the item reconcile was skipped, e.g. a non-whole quantity, or the amendment was header-only). */
   itemsReconciled?: boolean
 }

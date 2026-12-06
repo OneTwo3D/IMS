@@ -1,6 +1,6 @@
-### Mintsoft order amendment understands kits (warehouse sync)
-- The line amendment no longer deletes a kit's components and re-adds the kit SKU. Mintsoft lists a kit as its components, so a kit line is now satisfied by its pinned recipe components at quantity x factor (or by the kit SKU itself).
-- On an order that carries a kit, a row is deleted only when it matches a plain IMS line (even one refunded to nothing) or a component of a refunded or reduced kit, and a shared SKU keeps the kit's demand; any other row IMS cannot explain is left and reported on Sync > Exceptions. Component rows are updated by quantity only, so a kit's price is never rewritten.
-- The amendment is ordered adds, updates, deletes and stops at the first failed request; a delete that fails is reported as a pending removal. If the kit recipes cannot be read, header changes still go and the lines wait.
+### Mintsoft order amendment no longer breaks kit orders (warehouse sync)
+- On an order that holds a kit, the line amendment no longer deletes a kit's component rows and re-adds the kit SKU. IMS now writes nothing that belongs to a kit: the plain lines are amended as before, and any kit change (refunded, quantity changed, added after the create) is raised as a HIGH standing row on Sync > Exceptions asking for the kit to be adjusted in the warehouse by hand. Rows IMS cannot explain are left and reported.
+- An adopted order's unmapped-items row now closes only when the amendment actually left nothing in place.
+- Orders with no kit are amended exactly as before.
 
 Docs: docs/mintsoft.md (Order Dispatch Push, line amendments of kit orders).
