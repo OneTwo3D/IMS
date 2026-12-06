@@ -877,6 +877,18 @@ export async function readMintsoftOrderItemRefs(externalOrderId: string): Promis
 }
 
 /**
+ * READ-ONLY. The lines of an order, only when it is provably ours and NOT flagged merged (MergedOrder is not True): a merged order answers null, because its lines
+ * are other orders' too. Throws when the order is not found or its lines are unreadable.
+ */
+export async function readMintsoftOwnOrderItemRefs(externalOrderId: string): Promise<WmsOrderItemRef[] | null> {
+  const clientId = await getPushClientId('Mintsoft order lines read')
+  const gate = await fetchMintsoftOrderStatusId(externalOrderId, clientId, null)
+  if (!gate.found) throw new Error(`Mintsoft order ${externalOrderId} not found`)
+  if (gate.merged) return null
+  return fetchMintsoftOrderItemsStrict(externalOrderId, clientId)
+}
+
+/**
  * The lines of an order IMS has just created or amended, as the warehouse numbers them. BEST EFFORT and never throws: the order exists
  * already, so a failed read must not fail the push (a retry would duplicate it). The create response carries no lines (live), so this is
  * a read-back of the order just created.
@@ -931,11 +943,11 @@ class MintsoftItemReconcileError extends Error {
 }
 
 /** Bring a NEW Mintsoft order's line items in line with the (refund-netted) desired set. */
-async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOrderPushInput, clientId: number): Promise<void> {
+async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOrderPushInput, clientId: number): Promise<boolean> {
   // Mintsoft item quantities are whole units. If any desired line is non-integer or
   // negative, skip item reconciliation rather than send rejects in a retry loop — the
   // refund still surfaces a manual line-item query. Whole-unit orders (the norm) reconcile.
-  if (input.lines.some((line) => !Number.isInteger(line.quantity) || line.quantity < 0)) return
+  if (input.lines.some((line) => !Number.isInteger(line.quantity) || line.quantity < 0)) return false
 
   const plan = planMintsoftItemAmendments(await fetchMintsoftOrderItems(externalOrderId, clientId), input.lines)
   const added: string[] = []
@@ -965,6 +977,7 @@ async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOr
   } catch (error) {
     throw new MintsoftItemReconcileError(error instanceof Error ? error.message : String(error), added)
   }
+  return true
 }
 
 /**
@@ -1106,14 +1119,15 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     if (lateRefusal) return lateRefusal
     // A header-only amendment leaves the warehouse order's items alone (and has no item snapshot to refresh).
     if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied }
+    let itemsReconciled = false
     try {
-      await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
+      itemsReconciled = await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
     } catch (error) {
       throw new WmsOrderUpdatePartialError(error instanceof Error ? error.message : String(error), applied, error instanceof MintsoftItemReconcileError ? error.addedSkus : [])
     }
     // The amendment may have deleted, added or consolidated lines (new ids), so the stored line ids are re-read.
     const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines, 'bySku')
-    return { updated: true, status: 'NEW', ...applied, ...(items ? { items } : {}) }
+    return { updated: true, status: 'NEW', ...applied, itemsReconciled, ...(items ? { items } : {}) }
   }
   throw new Error(toStr(data?.Message) ?? 'Mintsoft order update failed')
 }

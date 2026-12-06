@@ -330,7 +330,7 @@ test('[o3d-bjc.6] an owned NEW order amends its items and posts the update — t
   const result = await updateMintsoftOrder('900', INPUT)
   // The amendment re-reads the lines to keep the recorded ids current, but records them only when they are exactly what IMS sent;
   // this fixture's static lines are not, so nothing is recorded.
-  assert.deepEqual(result, { updated: true, status: 'NEW' })
+  assert.deepEqual(result, { updated: true, status: 'NEW', itemsReconciled: true })
   // The ownership gate is the FIRST call, before any mutation.
   assert.ok(calls[0].startsWith('/api/Order/900?'), `gate ran first (was ${calls[0]})`)
   assert.ok(writes.length > 0, 'item + order writes happened')

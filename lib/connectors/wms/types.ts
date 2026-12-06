@@ -694,6 +694,8 @@ export type WmsOrderUpdateResult = {
   courierFallback?: boolean
   /** The warehouse order's lines as they stand after the amendment (a re-read), so the stored line ids stay current. Absent when unread. */
   items?: WmsOrderItemRef[]
+  /** True only when the warehouse order's item set was actually brought in line with the order (false or absent: the item reconcile was skipped, e.g. a non-whole quantity, or the amendment was header-only). */
+  itemsReconciled?: boolean
 }
 
 /**
@@ -861,6 +863,11 @@ export interface WmsConnector<Id extends string = WmsConnectorId> {
    * recorded line id of the order) before a link is re-pointed at it.
    */
   fetchOrderItemRefs?(externalOrderId: string): Promise<WmsOrderItemRef[]>
+  /**
+   * READ-ONLY. The same lines, but only when the warehouse order is provably this client's own and NOT flagged as a merge of several orders: a merged order answers null
+   * (its lines are other orders' too, so none may be recorded as this order's). Used to record what an adopted warehouse order holds.
+   */
+  fetchOwnOrderItemRefs?(externalOrderId: string): Promise<WmsOrderItemRef[] | null>
   /**
    * READ-ONLY. The amend gate without the amendment: can this warehouse order still be amended (it exists, is this order, is not merged, is still NEW)? Used before IMS commits a change the warehouse order would have to take.
    * Throws when the warehouse cannot be read; the caller treats that as unknown, never as amendable.

@@ -2,7 +2,6 @@
 
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
-import { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
@@ -12,7 +11,7 @@ import { WMS_PRE_CUTOVER_NOTICE, WMS_PRE_CUTOVER_PUSH_STATE, wmsPaidBeforeCreate
 import { getEnabledWmsConnectorId } from '@/lib/connectors/wms/active-connector'
 import { resolveEnabledWmsConnector, wmsResolutionSkipReason } from '@/lib/connectors/wms/enabled-connector'
 import { decideWmsPushReplay, wmsPushProducerFacts } from '@/lib/domain/wms/push-recovery-affordance'
-import { wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference } from '@/lib/domain/wms/order-push-sweep'
+import { bindAdoptedCreateWithLines, wmsCreateOutcomeIsAmbiguous, wmsPushOrderReference } from '@/lib/domain/wms/order-push-sweep'
 
 /**
  * Read + recovery surface for the outbound WMS order push (Phase 8). Reads the
@@ -214,32 +213,22 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
           }
         }
         if (reconciled.kind === 'ADOPT') {
-          const linked = await db.wmsOrderPushLink.updateMany({
-            where: { id: link.id, state: link.state, attempts: link.attempts, dispatchedCallFloor: link.dispatchedCallFloor, externalOrderId: null, pushedAt: link.pushedAt },
-            data: {
-              state: 'PENDING_VERIFY',
-              // The adopted warehouse order's lines are not known to IMS: any earlier record described a different order.
-              sentLineSkus: Prisma.DbNull,
-              externalOrderId: reconciled.externalOrderId,
-              externalOrderNumber: reconciled.externalOrderNumber,
-              attempts: 0,
-              pushedAt: new Date(),
-              lastError: null,
-              lastAttemptAt: new Date(),
-              cancelledAt: null,
-              dispatchFailureCount: 0,
-              dispatchLastError: null,
-              dispatchDeadLetteredAt: null,
-              dispatchUnresolvedCount: 0,
-              dispatchUnresolvedError: null,
-              dispatchUnresolvedAt: null,
-              holdNoticeAt: null,
-              cancelNoticeAt: null,
-              holdNoticeCommentAt: null,
-              cancelNoticeCommentAt: null,
-            },
+          // The same bind the sweep makes: the link is bound (the reference proved the identity) and what the warehouse order holds is recorded from its own
+          // lines (read only), in one transaction with the order re-read, so the amend pass corrects any difference from the order as IMS has it now.
+          let heldItems: Awaited<ReturnType<NonNullable<typeof connector.fetchOrderItemRefs>>> | null = null
+          try {
+            heldItems = connector.fetchOwnOrderItemRefs ? await connector.fetchOwnOrderItemRefs(reconciled.externalOrderId) : connector.fetchOrderItemRefs ? await connector.fetchOrderItemRefs(reconciled.externalOrderId) : null
+          } catch { heldItems = null }
+          const linked = await bindAdoptedCreateWithLines(db, {
+            linkId: link.id,
+            connector: link.connector,
+            where: { state: link.state, attempts: link.attempts, dispatchedCallFloor: link.dispatchedCallFloor, externalOrderId: null, pushedAt: link.pushedAt },
+            externalOrderId: reconciled.externalOrderId,
+            externalOrderNumber: reconciled.externalOrderNumber,
+            items: heldItems,
+            at: new Date(),
           })
-          if (linked.count === 0) {
+          if (!linked.bound) {
             return {
               success: false,
               error: 'This push changed while you were looking at it. Reload the order and check its current push state before replaying.',
