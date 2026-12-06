@@ -954,12 +954,13 @@ export async function attachKitRecipesForAmendment(
   },
 ): Promise<WmsOrderPushInput> {
   type Recipe = { requirements: Array<{ productId: string; perUnit: number }> } | null
-  type Entry = { kit: boolean; productId: string | null; recipe: Recipe }
+  type Entry = { kit: boolean; productId: string | null; recipe: Recipe; recipeFailed: boolean }
   const bySku = new Map<string, Entry[]>()
   for (const line of order.lines) {
     if (!line.sku || isMirroredFeeLine(line)) continue
     let kit = false
     let recipe: Recipe = null
+    let recipeFailed = false
     try {
       kit = lineExpandsBeyondItself({ id: line.id, productId: line.productId ?? null, fulfillmentRequirements: line.fulfillmentRequirements, product: line.product })
       if (kit) {
@@ -971,12 +972,13 @@ export async function attachKitRecipesForAmendment(
         }
       }
     } catch {
+      // A pin that cannot be read: a kit with no recipe (the amendment below refuses unless the kit's warehouse product id is known).
       kit = true
-      recipe = null
+      recipeFailed = true
     }
     const key = normaliseSkuForHold(sentSkuForLine(line, order.skuRemap, order.sentSkuByLine))
     const list = bySku.get(key) ?? []
-    list.push({ kit, productId: line.productId ?? null, recipe })
+    list.push({ kit, productId: line.productId ?? null, recipe, recipeFailed })
     bySku.set(key, list)
   }
   const kitLines = input.lines.filter((line) => line.quantity > 0 && bySku.get(normaliseSkuForHold(line.sku))?.some((entry) => entry.kit))
@@ -1003,7 +1005,7 @@ export async function attachKitRecipesForAmendment(
     const externalId = entry.productId ? found.externalIdByKitProduct.get(entry.productId)?.trim() : undefined
     const externalProductId = externalId && /^\d+$/.test(externalId) && Number(externalId) > 0 ? externalId : undefined
     const components = entry.recipe?.requirements.map((requirement) => ({ sku: found.skuByProduct.get(requirement.productId) ?? '', perUnit: requirement.perUnit })) ?? []
-    const usable = components.length > 0 && components.every((component) => component.sku.trim() && component.perUnit > 0 && Number.isInteger(Math.round(component.perUnit * line.quantity * 1e6) / 1e6))
+    const usable = !entry.recipeFailed && components.length > 0 && components.every((component) => component.sku.trim() && component.perUnit > 0 && Number.isInteger(Math.round(component.perUnit * line.quantity * 1e6) / 1e6))
     if (!externalProductId && !usable) throw new Error(kitRecipeUnreadableReason(line.sku))
     return { ...line, kit: { ...(externalProductId ? { externalProductId } : {}), ...(usable ? { components } : {}) } }
   })
