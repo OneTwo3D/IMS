@@ -98,6 +98,7 @@ test('the credit note takes the STORED share when the conditional store loses', 
   const plan: RefundCouponSharePlan = {
     shares: new Map([['rl1', toDecimal('4.5')], ['rl2', toDecimal('1.25')]]),
     toStore: new Map([['rl1', toDecimal('4.5')], ['rl2', toDecimal('1.25')]]),
+    earlierToStore: new Map(),
   }
   const shares = await storeAndReadRefundCouponShares(client, plan)
   assert.equal(shares.get('rl1')!.toFixed(4), '4.0000', 'lost store: the stored amount wins')
@@ -105,6 +106,6 @@ test('the credit note takes the STORED share when the conditional store loses', 
   assert.equal(stored.get('rl1'), '4.0000')
 
   stored.set('rl3', '0.0000')
-  const zero = await storeAndReadRefundCouponShares(client, { shares: new Map([['rl3', toDecimal('2')]]), toStore: new Map([['rl3', toDecimal('2')]]) })
+  const zero = await storeAndReadRefundCouponShares(client, { shares: new Map([['rl3', toDecimal('2')]]), toStore: new Map([['rl3', toDecimal('2')]]), earlierToStore: new Map() })
   assert.equal(zero.has('rl3'), false, 'stored 0 = decided, nothing handed back')
 })

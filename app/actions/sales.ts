@@ -87,7 +87,7 @@ import { rateBinding, resolveSalesLineTaxType, taxTypeForBasis } from '@/lib/acc
 import { creditNoteLineTaxTypeResolver, priceSnapshottedTaxIdentity } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { refusedCreditNotePayload } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, clampCouponDiscountAmount, couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
-import { creditNoteLinePricing, planRefundCouponShares, storeAndReadRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
+import { creditNoteLinePricing, planAndStoreRefundCouponShares } from '@/lib/domain/sales/refund-coupon-shares'
 import { recordCreditNoteTreatmentRefusal, treatCreditNotePayload, type TreatedCreditNoteOutcome } from '@/lib/domain/sales/eu-vat-credit-note-treatment'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -3273,12 +3273,11 @@ async function queueRefundAccountingActions(input: {
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
   // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
   const couponShape = await resolveOrderCouponShape(db, input.orderId)
-  const couponPlan = couponShape.shape === 'new'
-    ? await planRefundCouponShares(db as unknown as Parameters<typeof planRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
-    : { shares: new Map<string, import('@/lib/domain/math/decimal').Decimal>(), toStore: new Map<string, import('@/lib/domain/math/decimal').Decimal>() }
-  // Fix each line's share the first time it is worked out: later refunds of the line, and a retry of this one, take it from the stored amount (lib/domain/sales/refund-coupon-shares.ts). Only a line never decided is written,
-  // and the credit note is built from what is STORED afterwards (a concurrent attempt may have fixed another amount first), never from this attempt's in-memory share.
-  const couponShares = await storeAndReadRefundCouponShares(db as unknown as Parameters<typeof storeAndReadRefundCouponShares>[0], couponPlan)
+  // Plan and fix each line's share as one unit under a per-order lock (lib/domain/sales/refund-coupon-shares.ts): later refunds of the line, and a retry of this one, take the share from the stored amount, and the credit note
+  // is built from what is STORED afterwards, never from this attempt's in-memory share. The shares of earlier refunds this one relied on are stored in the same step.
+  const couponShares = couponShape.shape === 'new'
+    ? await planAndStoreRefundCouponShares(db as unknown as Parameters<typeof planAndStoreRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
+    : new Map<string, import('@/lib/domain/math/decimal').Decimal>()
 
   const builtCreditNotePayload: Record<string, unknown> = {
     creditNoteNumber: input.creditNoteNumber ?? undefined,
