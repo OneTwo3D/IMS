@@ -156,7 +156,7 @@ test('a LINKED kit whose Mintsoft product is NOT a bundle (404 or nothing) is re
       const error = await amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]).then(() => null, (e: unknown) => e)
       assert.ok(error instanceof WmsAmendmentNotSentError)
       assert.equal((error as InstanceType<typeof WmsAmendmentNotSentError>).operatorVisible, true)
-      assert.equal((error as Error).message, 'Mintsoft product 322271 linked to kit K is not a bundle: fix the product link. Nothing was sent.')
+      assert.equal((error as Error).message, 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle. Nothing was sent.')
       assert.deepEqual(writes, [])
     }
     // unlinked kit: pinned recipe, no Bundle read

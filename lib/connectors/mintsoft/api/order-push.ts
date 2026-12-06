@@ -801,7 +801,7 @@ type KitComponent = { sku: string; perUnit: number; externalProductId?: string }
 /**
  * Resolve every KIT line that names its Mintsoft product id into Mintsoft's OWN recipe (READ-ONLY GET Product/{id}/Bundle, once per product per call), as
  * components (units per kit, each with its Mintsoft ProductId). Mintsoft explodes the kit by its own definition, so diffing against that recipe converges.
- *  - Mintsoft DEFINITIVELY says a LINKED product is not a bundle (404, or nothing): the amendment is refused, operator-visibly ("fix the product link"). IMS's
+ *  - Mintsoft DEFINITIVELY says a LINKED product is not a bundle (404, or nothing): the amendment is refused, operator-visibly (set the product up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle). IMS's
  *    pinned recipe is NOT applied: it could rewrite rows the warehouse holds. The pinned recipe is only for an UNLINKED kit (no product id; handled below).
  *  - A bundle with a component that cannot be read: refused, operator-visibly.
  *  - A failed read (transport, 5xx, timeout): refused for THIS sweep only, not operator-visible (a plain retry).
@@ -838,7 +838,7 @@ async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOr
     if (found.kind === 'failed') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'the read of its bundle failed'), false)
     if (found.kind === 'unreadable') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'Mintsoft returned a bundle IMS cannot read'), true)
     if (found.kind === 'absent') {
-      throw new WmsAmendmentNotSentError(`Mintsoft product ${productId} linked to kit ${line.sku} is not a bundle: fix the product link. Nothing was sent.`, true)
+      throw new WmsAmendmentNotSentError(`Mintsoft product ${productId} linked to kit ${line.sku} is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle. Nothing was sent.`, true)
     }
     out.push({ ...line, kit: { components: found.components } })
   }
