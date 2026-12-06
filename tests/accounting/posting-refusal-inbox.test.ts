@@ -78,6 +78,8 @@ const TAX_RATE = {
  * A test-local DRIVER of the shared seam, shaped like the site that used to drive it (the tax-rate push trigger, now retired: IMS does not write tax
  * rates to the accounting system, see tests/accounting/tax-rate-master-guard.test.ts). The seam under test is `reportPostingNotQueued` and the kind
  * `tax_rate_sync` still exists in the classification, so this makes the same enqueue-then-report call the trigger made.
+ * The real trigger (`maybeQueueTaxRateSync`) can no longer drive it: it refuses before any enqueue, and the real facade refuses a TAX_RATE_SYNC enqueue
+ * too (tests/accounting/tax-rate-master-guard.test.ts), so the facade is a test double here and its answer is the only thing this driver takes from it.
  */
 async function pushTaxRate() {
   const { queueAccountingSync } = await import('@/lib/accounting')

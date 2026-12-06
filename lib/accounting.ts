@@ -861,6 +861,9 @@ export async function queueAccountingSync(params: {
   // rather than reopening a row nobody owes (posting-refusal-inbox.ts).
   const decidedAt = new Date()
   const posting = accountingPostingKey(params)
+  // THE TAX-RATE WRITER IS RETIRED (lib/accounting/tax-rate-master.ts): the accounting system is the master of tax rates and no TAX_RATE_SYNC row is queued, whoever asks.
+  // Nothing is written and no refusal is recorded: there is no posting owed, because there is no write that could ever be made.
+  if (params.type === 'TAX_RATE_SYNC') return { queued: false, reason: 'refused', connector: params.connector ?? params.chartConnector ?? null, posting }
   // o3d-j625 r16 — AND THE SAME IS TRUE WHILE AN OPERATOR IS POSTING IT BY HAND. The claim they took
   // before going to the ledger (claimPostingForHandPosting) is read through this same channel, so this
   // enqueue declines for the duration rather than racing them; the refusal row stays OUTSTANDING and
@@ -1363,6 +1366,11 @@ export async function queueAccountingSyncTx(
   // rather than reopening a row nobody owes (posting-refusal-inbox.ts).
   const decidedAt = new Date()
   const posting = accountingPostingKey(params)
+  // THE TAX-RATE WRITER IS RETIRED (lib/accounting/tax-rate-master.ts): refused here too, before any write or refusal record.
+  if (params.type === 'TAX_RATE_SYNC') {
+    params.reportOutcome?.({ queued: false, reason: 'refused', connector: params.connector ?? params.chartConnector ?? null, posting })
+    return false
+  }
   const refusalClient = params.recordRefusalAsOutstanding
     ? {
         client: tx as unknown as PostingRefusalClient,

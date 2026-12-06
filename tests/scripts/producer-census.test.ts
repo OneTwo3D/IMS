@@ -408,7 +408,7 @@ test('SEAM-2: a call of the primitive inside the primitive\'s own file is exempt
 
 test('SEAM-1: a declared seam must call a consultation BEFORE the site; after it, or not at all, is red', () => {
   const ok = `export async function act() { const v = xeroProducerSeamVerdict({}); await putXeroTaxRate({}) }`
-  const okRun = seamRun('app/actions/settings.ts', ok, [seamDecl('app/actions/settings.ts::act::putXeroTaxRate#1')])
+  const okRun = seamRun('lib/connectors/xero/tax-rates.ts', ok, [seamDecl('lib/connectors/xero/tax-rates.ts::act::putXeroTaxRate#1')])
   assert.equal(okRun.counts.seamSites, 1)
   assert.equal(okRun.counts.seamSitesConsulting, 1)
   assert.deepEqual(okRun.failures, [])
@@ -417,7 +417,7 @@ test('SEAM-1: a declared seam must call a consultation BEFORE the site; after it
     ['consulted after', `export async function act() { await putXeroTaxRate({}); xeroProducerSeamVerdict({}) }`],
     ['consulted in another function', `function ask() { return xeroProducerSeamVerdict({}) }\nexport async function act() { await putXeroTaxRate({}) }`],
   ] as const) {
-    const run = seamRun('app/actions/settings.ts', source, [seamDecl('app/actions/settings.ts::act::putXeroTaxRate#1')])
+    const run = seamRun('lib/connectors/xero/tax-rates.ts', source, [seamDecl('lib/connectors/xero/tax-rates.ts::act::putXeroTaxRate#1')])
     run.failures = run.failures.filter((f) => f.startsWith('SEAM-1'))
     console.log(`# SEAM-1 ${label}: ${run.failures.length} finding(s)`)
     assert.equal(run.failures.length, 1, label)
@@ -450,9 +450,18 @@ test('SEAM-2 over the real tree, MUTATED: removing the shadow read from the dail
 test('SEAM-3: a direct Xero write declared "direct-write" is red; as a seam or as the transport behind one it is green', () => {
   const inputs = realInputs()
   const key = 'lib/connectors/xero/sync-processor.ts::processClaimedEntry::xeroPost#2'
+  // PRECONDITION, so the mutation cannot be a no-op on a key that is not a Xero declaration: the real declaration exists, is a Xero one, and is green as
+  // the transport behind a seam or as a seam, not already 'direct-write'.
+  const real = inputs.declarations.find((d) => d.key === key)
+  assert.ok(real, `PRECONDITION: ${key} is declared`)
+  assert.equal(real.destination, 'xero', 'PRECONDITION: it is a Xero declaration')
+  assert.ok(real.mechanism === 'seam' || real.mechanism === 'drain', `PRECONDITION: it is declared a seam or a drain, not ${real.mechanism}`)
+  assert.equal(reconcile(inputs).failures.some((f) => f.startsWith('SEAM-3')), false, 'CONTROL: the unmutated tree has no SEAM-3 finding')
   const direct = inputs.declarations.map((d) => (d.key === key ? { ...d, mechanism: 'direct-write' as const } : d))
   const report = reconcile({ ...inputs, declarations: direct })
-  assert.ok(report.failures.some((f) => f.startsWith(`SEAM-3 ${key}`)), report.failures.join('\n'))
+  const seam3 = report.failures.filter((f) => f.startsWith('SEAM-3'))
+  assert.equal(seam3.length, 1, `exactly the mutated Xero declaration is red: ${seam3.join('\n')}`)
+  assert.ok(seam3[0]!.startsWith(`SEAM-3 ${key}`), report.failures.join('\n'))
   assert.ok(report.failures.some((f) => f.includes(`SEAM-1 ${key}`)) === false, 'the SEAM-1 check applies only to a declared seam')
   assert.ok(!inputs.declarations.some((d) => d.operation === 'tax-rate' && d.destination === 'xero'), 'no Xero tax-rate producer is declared: the writers are retired')
   assert.deepEqual(reconcile(inputs).failures, [])
