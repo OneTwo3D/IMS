@@ -112,14 +112,12 @@ export function recordMintsoftReturnFailure(state: MintsoftReturnFailureState, r
 
 export type MintsoftReturnInboxSaved = { id: string; productId: string | null; sku: string | null; erasedAt: Date | null }
 export type MintsoftReturnInboxLockedRow = { status: string; warehouseId: string | null } | null
-export type MintsoftReturnInboxWriteResult = MintsoftReturnInboxSaved & { outcome: 'written' | 'filled' | 'unchanged'; filled: string[] }
+export type MintsoftReturnInboxWriteResult = MintsoftReturnInboxSaved & { outcome: 'written' | 'unchanged' }
 
 /**
- * Writes the inbox row for one polled return, deciding on the status read UNDER the row lock.
- * - NEW or absent: refreshed from the warehouse record, as before.
- * - RESTOCKED: frozen entirely (stock is booked against its product, order and warehouse; the refund cover reads those).
- * - Every other status (UNDER_REVIEW, QUARANTINED, REFUNDED_ONLY, REPLACED, INSPECT, DISMISSED) can still be restocked, so the row keeps its
- *   status and every non-null field, but a null product, SKU, order, qty or warehouse is filled in once the warehouse record resolves it.
+ * Writes the inbox row for one polled return, deciding on the status read UNDER the row lock. A RESTOCKED row is frozen (stock is booked against its
+ * product, order and warehouse, and the refund cover reads them): nothing is written. Every other status gets development's full refresh, which
+ * keeps the row's status.
  */
 export async function writeMintsoftReturnInboxRow(
   tx: Pick<Prisma.TransactionClient, 'wmsReturnsInbox'>,
@@ -131,34 +129,10 @@ export async function writeMintsoftReturnInboxRow(
     now: Date
   },
 ): Promise<MintsoftReturnInboxWriteResult> {
-  const select = { id: true, productId: true, sku: true, erasedAt: true, orderId: true, qty: true, warehouseId: true }
-  if (input.locked && input.locked.status !== 'NEW') {
+  const select = { id: true, productId: true, sku: true, erasedAt: true }
+  if (input.locked?.status === 'RESTOCKED') {
     const row = await tx.wmsReturnsInbox.findUnique({ where: input.inboxKey, select })
-    if (row) {
-      const result = (outcome: 'filled' | 'unchanged', filled: string[]): MintsoftReturnInboxWriteResult => ({
-        id: row.id, productId: row.productId, sku: row.sku, erasedAt: row.erasedAt, outcome, filled,
-      })
-      if (input.locked.status === 'RESTOCKED' || row.erasedAt) return result('unchanged', [])
-      const data: Prisma.WmsReturnsInboxUncheckedUpdateInput = {}
-      const filled: string[] = []
-      const wanted: Array<['orderId' | 'productId' | 'sku' | 'qty' | 'warehouseId', unknown, unknown]> = [
-        ['orderId', row.orderId, input.create.orderId],
-        ['productId', row.productId, input.create.productId],
-        ['sku', row.sku, input.create.sku],
-        ['qty', row.qty, input.create.qty],
-        ['warehouseId', row.warehouseId, input.bindingWarehouseId],
-      ]
-      for (const [field, current, polled] of wanted) {
-        if (current == null && polled != null) {
-          ;(data as Record<string, unknown>)[field] = polled
-          filled.push(field)
-        }
-      }
-      if (filled.length === 0) return result('unchanged', [])
-      data.updatedAt = input.now
-      const updated = await tx.wmsReturnsInbox.update({ where: input.inboxKey, data, select })
-      return { id: updated.id, productId: updated.productId, sku: updated.sku, erasedAt: updated.erasedAt, outcome: 'filled', filled }
-    }
+    if (row) return { ...row, outcome: 'unchanged' }
   }
   const fields: Prisma.WmsReturnsInboxUncheckedUpdateInput = { ...input.create }
   delete fields.connector
@@ -178,7 +152,7 @@ export async function writeMintsoftReturnInboxRow(
     },
     select,
   })
-  return { id: saved.id, productId: saved.productId, sku: saved.sku, erasedAt: saved.erasedAt, outcome: 'written', filled: [] }
+  return { id: saved.id, productId: saved.productId, sku: saved.sku, erasedAt: saved.erasedAt, outcome: 'written' }
 }
 
 export function resolveMintsoftReturnsNextCursor(params: {
@@ -504,6 +478,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
         // the inbox row: the erasure's own order, customer -> orders -> linked rows): the order this delivery resolves to, or, when it
         // resolves to none (a redelivery with a missing order reference), the order the inbox row is ALREADY linked to. An established link is
         // never cleared by an unresolved delivery.
+        let frozen = false
         await db.$transaction(async (tx) => {
           const current = await tx.wmsReturnsInbox.findUnique({ where: inboxKey, select: { orderId: true, erasedAt: true } })
           const effectiveOrderId = order?.id ?? current?.orderId ?? null
@@ -540,6 +515,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
             bindingWarehouseId: binding?.warehouseId ?? null,
             now,
           })
+          frozen = saved.outcome === 'unchanged'
           // THE SYNC LOG ROW IS WRITTEN IN THIS SAME TRANSACTION, under the same order lock, with the same decision: a log row used to carry the raw
           // warehouse payload only when the effective order is NOT erased. For an erased order it carries identity-free structured fields only.
           await tx.wmsSyncLog.create({
@@ -558,25 +534,23 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
             },
           })
           // THE AUDIT EVENT TOO, in this transaction: it carries the reason, so it is written under the same lock and with the same decision.
-          // A row that was not written (handled/restocked, nothing to fill) gets no audit event: it would claim values the row does not have.
+          // A row that was not written (restocked) gets no audit event: it would claim values the row does not have.
           if (saved.outcome !== 'unchanged') await tx.wmsMutationEvent.create({
             data: toWmsMutationEventRow({
               connector: 'mintsoft', direction: 'INBOUND', action: 'return_inbox', outcome: 'SUCCEEDED',
               entityType: 'RETURN', entityId: saved.id, externalId: record.externalReturnId, jobId: job.id,
-              summary: saved.outcome === 'filled'
-                ? `Mintsoft return ${record.externalReturnId} handled row: filled ${saved.filled.join(', ')} only`
-                : existing
+              summary: existing
                 ? `Mintsoft return ${record.externalReturnId} updated in the returns inbox`
                 : `Mintsoft return ${record.externalReturnId} staged in the returns inbox`,
               before: lockedRow[0] ? { status: lockedRow[0].status, warehouseId: lockedRow[0].warehouseId } : null,
-              after: saved.outcome === 'filled' ? { filled: saved.filled } : { sku: saved.sku, qty, reason: saved.erasedAt ? null : reason, reference, orderMatched: Boolean(order), productMatched: Boolean(product) },
+              after: { sku: saved.sku, qty, reason: saved.erasedAt ? null : reason, reference, orderMatched: Boolean(order), productMatched: Boolean(product) },
               triggeredBy: 'returns-sync',
             }),
           })
         })
 
         if (existing) {
-          updatedCount += 1
+          if (!frozen) updatedCount += 1
         } else {
           createdCount += 1
           counters.corrected += 1

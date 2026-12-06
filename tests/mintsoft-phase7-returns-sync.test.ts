@@ -212,7 +212,7 @@ const write = (tx: ReturnType<typeof fakeTx>, status: string | null) => returnsS
   inboxKey: { k: 1 } as never, locked: status ? { status, warehouseId: 'w2' } : null, create: polled as never, bindingWarehouseId: 'w1', now: new Date(),
 })
 
-test('a RESTOCKED return is frozen entirely on re-read, even with null links', async () => {
+test('a RESTOCKED return is frozen entirely on re-read', async () => {
   for (const row of [handledRow, { ...handledRow, productId: null, orderId: null }]) {
     const tx = fakeTx(row)
     const res = await write(tx, 'RESTOCKED')
@@ -221,33 +221,18 @@ test('a RESTOCKED return is frozen entirely on re-read, even with null links', a
   }
 })
 
-test('every other handled status keeps its non-null fields on re-read', async () => {
-  for (const status of ['UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
+test('every status other than RESTOCKED gets the full development refresh, keeping its status', async () => {
+  for (const status of ['NEW', 'UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
     const tx = fakeTx(handledRow)
     const res = await write(tx, status)
-    assert.equal(res.outcome, 'unchanged', status)
-    assert.equal(res.productId, 'p1')
-    assert.deepEqual(tx.calls.map((c) => c.op), ['findUnique'], status)
+    assert.equal(res.outcome, 'written', status)
+    const up = tx.calls.find((c) => c.op === 'upsert')!
+    assert.equal(up.args.update.sku, 'RENAMED', status)
+    assert.equal(up.args.update.productId, 'p-new', status)
+    assert.equal(up.args.update.orderId, 'o1', status)
+    assert.equal(up.args.update.qty, 9, status)
+    assert.equal('status' in up.args.update, false, status)
   }
-})
-
-test('a handled, not-yet-restocked return gets its null links filled and nothing else changed', async () => {
-  for (const status of ['UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY', 'REPLACED', 'INSPECT', 'DISMISSED']) {
-    const tx = fakeTx({ ...handledRow, productId: null, orderId: null, sku: null, qty: null, warehouseId: null })
-    const res = await write(tx, status)
-    assert.equal(res.outcome, 'filled', status)
-    const up = tx.calls.find((c) => c.op === 'update')!
-    assert.deepEqual(Object.keys(up.args.data).sort(), ['orderId', 'productId', 'qty', 'sku', 'updatedAt', 'warehouseId'])
-    assert.equal('status' in up.args.data, false)
-  }
-  // Only the null field is filled; a non-null product is never replaced.
-  const tx = fakeTx({ ...handledRow, orderId: null })
-  const res = await write(tx, 'UNDER_REVIEW')
-  assert.deepEqual(res.filled, ['orderId'])
-  assert.equal(tx.calls.find((c) => c.op === 'update')!.args.data.productId, undefined)
-  // An erased row is never filled.
-  const tx2 = fakeTx({ ...handledRow, orderId: null, erasedAt: new Date() })
-  assert.equal((await write(tx2, 'UNDER_REVIEW')).outcome, 'unchanged')
 })
 
 test('a NEW (or absent) return row is still refreshed from the warehouse record', async () => {

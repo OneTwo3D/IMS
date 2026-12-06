@@ -267,7 +267,7 @@ On the Xero connector's **Daily Batch** tab, an amber box above the preview figu
 
 ### A warehouse return is not in the returns inbox
 - The Mintsoft returns sync retries every return that failed: its position moves only up to the earliest failed return, however many failed in one run. A run with failures shows as Partial in the Sync Log, with one error line per failed return; fix the cause (for example an unreadable order or product) and the next hourly run imports them.
-- A return that fails on every run holds the position back, so the sync keeps re-reading later returns each run (a log row each time). Re-reading never changes a restocked return and never books stock; a return you have reviewed but not restocked only gets empty links (product, SKU, order, quantity, warehouse) filled in, and never loses or changes one that is set; returns still New are refreshed.
+- A return that fails on every run holds the position back, so the sync keeps re-reading later returns each run (a log row each time). Re-reading never changes a restocked return and never books stock; every other return is refreshed from Mintsoft as usual.
 
 ## When all else fails
 
