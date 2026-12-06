@@ -550,3 +550,12 @@ test('the NO-GO report states which schema checks ran and that validate:db did N
   }
   console.log(`precondition: ${reports} reports checked`)
 })
+
+test('read-sync status: optional streams (returns sync, product verify) may be off or fresh, never stale', () => {
+  const run = (entries: unknown[]) => assessReadSyncStatus({ exitCode: 0, stdout: rsOut({ entries }) }, RS_NOW).kind
+  const off = (stream: string) => rsEntry(stream, { state: 'off', lastSuccessAt: null, ageMs: null, maxAgeMs: null })
+  assert.equal(run([...rsAll(), off('mintsoft-returns-sync'), off('mintsoft-product-verify')]), 'pass', 'switched off is accepted')
+  assert.equal(run([...rsAll(), rsEntry('mintsoft-returns-sync'), rsEntry('mintsoft-product-verify')]), 'pass', 'switched on and fresh is accepted')
+  assert.equal(run([...rsAll(), rsEntry('mintsoft-returns-sync', { state: 'stale' })]), 'fail', 'switched on and stale is not')
+  assert.equal(run([...rsAll(), rsEntry('mintsoft-product-verify', { state: 'never', lastSuccessAt: null, ageMs: null })]), 'fail', 'switched on and never succeeded is not')
+})
