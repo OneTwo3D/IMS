@@ -505,11 +505,11 @@ export type WmsOrderPushLine = {
   unitPriceVat: number
   description: string | null
   /**
-   * Set on an AMENDMENT's line that is a kit. A warehouse that explodes a kit into component rows when an order is created may refuse the bare kit SKU on
-   * an existing order, but accept it when the request names the kit's warehouse product id (it then explodes the kit with its own recipe, as on create).
-   *   - `externalProductId`: the kit's product id at the warehouse, when IMS knows it. The connector sends the kit with it.
-   *   - `components`: the pinned recipe as SKUs (units ONE kit needs), the fallback when no product id is known: the connector adds these (x the quantity).
-   * A kit SKU is never sent without a product id. Absent on a create (the kit SKU is sent as it always was) and on a plain line.
+   * Set on an AMENDMENT's line that is a kit. A warehouse that explodes a kit into component rows when an order is created may refuse the kit SKU on an
+   * existing order, and a kit add is not idempotent (the kit never shows on a read), so a connector never sends the kit: it works at component level.
+   *   - `externalProductId`: the kit's product id at the warehouse, when IMS has one linked. The connector READS the warehouse's own recipe with it.
+   *   - `components`: IMS's pinned recipe as SKUs (units ONE kit needs), used ONLY when no product id is linked.
+   * Absent on a create (the kit SKU is sent as it always was) and on a plain line.
    */
   kit?: { components?: Array<{ sku: string; perUnit: number }>; externalProductId?: string }
 }

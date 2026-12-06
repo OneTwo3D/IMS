@@ -4292,8 +4292,9 @@ export async function runWmsOrderPushSweepCore(
           throw buildError
         }
         // A kit line is amended with its components (the warehouse refuses a kit SKU on an existing order): a recipe that cannot be read refuses the
-        // amendment here, before any write, like any other unbuildable amendment. A header-only amendment sends no lines.
-        if (!lineGateError && !headerOnly) {
+        // amendment here, before any write, like any other unbuildable amendment. Keyed on what the connector WILL do with the lines (`input.headerOnly`), not on
+        // the local flag: the scope HOLD/REFUSED path sets the local flag yet still sends the real line set to be reconciled.
+        if (!lineGateError && input.headerOnly !== true) {
           try {
             input = await attachKitRecipesForAmendment(amendOrder, input, connectorId)
           } catch (kitError) {

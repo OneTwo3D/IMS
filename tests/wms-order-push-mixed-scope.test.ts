@@ -203,6 +203,34 @@ test('amend (HIGH 1): an unsendable scope gates only the LINE SET: an address/se
   }
 })
 
+test('amend (kit): an unsendable scope (HOLD/REFUSED) still attaches/refuses kit lines: a bare kit SKU never reaches the connector, on a MIXED link and with the flag on', async () => {
+  const kitOrder = (updatedAt: Date) => ({
+    ...candidate(), shipFromWarehouseId: 'wh-1', updatedAt,
+    lines: [
+      { id: 'l1', sku: 'A', qty: 2, taxForeign: 4, totalForeign: 20, description: 'Kit', product: { type: 'KIT', sku: 'A' } },
+      { id: 'l2', sku: 'B', qty: 1, taxForeign: 2, totalForeign: 10, description: 'Gadget' },
+    ],
+  })
+  const original = console.error
+  console.error = () => {}
+  try {
+    for (const scope of [HOLD, { mode: 'REFUSED', code: 'SPLIT_KIT', lineIds: ['l1'], reason: 'kit split' } as MixedScope]) {
+      // (1) a MIXED link: rebuilt from the recorded part, whose line is the kit
+      const mixed = makePort({ updatable: [dueLink({ order: kitOrder(new Date('2026-11-18T09:45:00.000Z')) })], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+      let sent: WmsOrderPushInput | null = null
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { sent = input; return { updated: true, status: 'NEW' } } }), 'mintsoft', mixed.port, { now: NOW })
+      assert.equal(sent, null, 'a kit with no linked product id and no readable recipe is refused before any write (a bare kit SKU is never sent)')
+      assert.ok(mixed.refusals.some((r) => r.gate !== 'WMS_SCOPE_UNSENDABLE'), 'the refusal is operator-visible')
+      // (2) the flag on, the link not MIXED: the whole order's lines are reconciled
+      const flagged = makePort({ updatable: [dueLink({ scopeMode: null, order: kitOrder(new Date('2026-11-18T09:45:00.000Z')) })], loadMixedScope: async () => scope })
+      sent = null
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { sent = input; return { updated: true, status: 'NEW' } } }), 'mintsoft', flagged.port, { now: NOW })
+      assert.equal(sent, null)
+      assert.ok(flagged.refusals.some((r) => r.gate !== 'WMS_SCOPE_UNSENDABLE'))
+    }
+  } finally { console.error = original }
+})
+
 test('amend: an unsendable scope with no recorded part to rebuild from sends nothing (never the whole order)', async () => {
   let called = 0
   const { port } = makePort({ updatable: [dueLink()], loadMixedScope: async () => HOLD, loadRecordedMixedScope: async () => null })

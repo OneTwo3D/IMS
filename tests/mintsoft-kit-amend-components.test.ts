@@ -11,6 +11,11 @@ let itemRows: Array<{ ID: number; SKU: string; Quantity: number }> = []
 let writes: Array<{ method: string; path: string; body?: Record<string, unknown> }> = []
 let refuseSku: string | null = null
 let transportFailSku: string | null = null
+let refuseDelete = false
+let bundleReads = 0
+let bundleAnswer: { status?: number; data?: unknown; error?: string } = {
+  data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', ProductId: 1, Quantity: 1 }, { SKU: 'B', ProductId: 2, Quantity: 3 }] },
+}
 
 mock.module('@/lib/connectors/mintsoft/settings/schema', {
   namedExports: {
@@ -28,12 +33,14 @@ mock.module('@/lib/connectors/mintsoft/api/client', {
     mintsoftRequest: async (path: string, init?: { method?: string; body?: string }) => {
       const pathname = path.split('?')[0]
       const method = init?.method ?? 'GET'
+      if (pathname === '/api/Product/322271/Bundle') { bundleReads += 1; return { data: null, status: 200, ...bundleAnswer } }
       if (pathname === '/api/Order/900' && method === 'GET') return { data: { ID: 900, OrderNumber: 'WC-1001', ExternalOrderReference: 'REF-1001', OrderStatusId: 1, ClientId: 5 }, status: 200 }
       if (pathname === '/api/Order/900' && method === 'POST') return { data: { Success: true, OrderId: 900 }, status: 200 }
       if (pathname.startsWith('/api/Order/900/Items')) {
         if (method === 'GET') return { data: itemRows, status: 200 }
         const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : undefined
         writes.push({ method, path: pathname, body })
+        if (method === 'DELETE' && refuseDelete) return { data: { Success: false, Message: 'Cannot delete' }, status: 200 }
         if (body && body.SKU === transportFailSku) return { data: null, error: 'Mintsoft request failed with status 500', status: 500 }
         if (body && body.SKU === refuseSku) return { data: { Success: false, Message: 'Invalid ProductId!' }, status: 200 }
         return { data: { Success: true }, status: 200 }
@@ -94,29 +101,51 @@ test('a refused UPDATE sends no delete either', async () => {
   assert.deepEqual(writes.map((w) => w.method), ['POST'])
 })
 
-const KIT_ID = line('K', 1, { kit: { externalProductId: '322271', components: [{ sku: 'A', perUnit: 1 }, { sku: 'B', perUnit: 2 }] } })
+const KIT_ID = line('K', 1, { kit: { externalProductId: '322271', components: [{ sku: 'IMS-FLAT', perUnit: 9 }] } })
 
-test('a kit with a known Mintsoft product id is added WITH ProductId (one add of the kit SKU), and deletes name the row ids read before the adds', async () => {
-  // The order holds the kit's exploded rows (ids 11, 12) and a plain row (13) that is gone now.
-  const result = await amend([KIT_ID], [{ ID: 11, SKU: 'A', Quantity: 1 }, { ID: 12, SKU: 'B', Quantity: 2 }, { ID: 13, SKU: 'GONE', Quantity: 1 }])
-  assert.equal(result.updated, true)
-  assert.deepEqual(writes.map((w) => w.method), ['PUT', 'DELETE', 'DELETE', 'DELETE'])
-  assert.equal(writes[0]!.body?.SKU, 'K')
-  assert.equal(writes[0]!.body?.ProductId, 322271)
-  assert.deepEqual(writes.slice(1).map((w) => w.path.split('/').pop()).sort(), ['11', '12', '13'])
-  // never a delete by SKU: every delete path ends in a numeric row id read before the add
-  assert.ok(writes.filter((w) => w.method === 'DELETE').every((w) => /^\d+$/.test(w.path.split('/').pop() ?? '')))
+test('a linked kit is diffed at component level against MINTSOFT\'s own recipe (not IMS\'s), never sent as a kit SKU, and re-running on the post-add rows writes nothing', async () => {
+  bundleReads = 0
+  // First pass: the order holds nothing of the kit. Mintsoft's recipe is A x1 + B x3.
+  await amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }])
+  assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU ?? w.path.split('/').pop()}`), ['PUT A', 'PUT B', 'DELETE 13'])
+  assert.deepEqual(writes.filter((w) => w.method === 'PUT').map((w) => w.body?.Quantity), [1, 3])
+  assert.ok(writes.every((w) => w.body?.SKU !== 'K' && w.body?.SKU !== 'IMS-FLAT' && w.body?.ProductId === undefined))
+  assert.equal(bundleReads, 1)
+  // Second pass against the rows the first one produced: converged, no write at all (so a repeat can never add a kit twice).
+  await amend([KIT_ID], [{ ID: 21, SKU: 'A', Quantity: 1 }, { ID: 22, SKU: 'B', Quantity: 3 }])
+  assert.deepEqual(writes, [])
 })
 
-test('a refused add of a kit WITH ProductId sends no delete', async () => {
-  refuseSku = 'K'
+test('a failed LATER write followed by a rerun never adds the kit twice (the kit rows already match, so only the failing write is retried)', async () => {
+  const rows = [{ ID: 21, SKU: 'A', Quantity: 1 }, { ID: 22, SKU: 'B', Quantity: 3 }]
+  refuseSku = 'X'
   try {
-    await assert.rejects(() => amend([KIT_ID], [{ ID: 11, SKU: 'A', Quantity: 1 }]), /Invalid ProductId!/)
+    for (let pass = 0; pass < 3; pass += 1) {
+      await assert.rejects(() => amend([KIT_ID, line('X', 1)], rows), /Invalid ProductId!/)
+      assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU}`), ['PUT X'], 'only the refused write is repeated; no kit row is added')
+    }
   } finally { refuseSku = null }
-  assert.deepEqual(writes.map((w) => w.method), ['PUT'])
 })
 
-test('a component add carries no ProductId and never the kit SKU', async () => {
+test('a linked kit whose Mintsoft recipe cannot be read refuses the amendment before ANY write (no header post, no item write)', async () => {
+  const original = bundleAnswer
+  try {
+    for (const answer of [{ error: 'Mintsoft request failed with status 500' }, { data: {} }, { data: { ID: 322271, SKU: 'K', Components: [] } }, { data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', Quantity: 1 }, { Quantity: 2 }] } }]) {
+      bundleAnswer = answer
+      await assert.rejects(() => amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]), /Mintsoft recipe of kit K/)
+      assert.deepEqual(writes, [])
+    }
+  } finally { bundleAnswer = original }
+})
+
+test('a DELETE answered 200 Success:false is a failure (the pass throws), like a refused add', async () => {
+  refuseDelete = true
+  try {
+    await assert.rejects(() => amend([line('A', 1)], [{ ID: 1, SKU: 'A', Quantity: 1 }, { ID: 2, SKU: 'GONE', Quantity: 1 }]), /refused the delete of item 2: Cannot delete/)
+  } finally { refuseDelete = false }
+})
+
+test('an UNLINKED kit adds the pinned IMS components: no ProductId, never the kit SKU', async () => {
   await amend([KIT], [])
   assert.deepEqual(writes.map((w) => w.body?.SKU), ['A', 'B'])
   assert.ok(writes.every((w) => w.body?.ProductId === undefined))

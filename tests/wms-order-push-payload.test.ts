@@ -189,12 +189,19 @@ test('planMintsoftItemAmendments: updates and adds precede every delete, includi
   assert.deepEqual(kinds, ['update', 'add', 'delete', 'delete'])
 })
 
-test('planMintsoftItemAmendments: a kit with a known product id stays ONE add of the kit; the old component rows are deleted by id, after it', () => {
+test('planMintsoftItemAmendments: a kit that names a product id is still exploded (the connector swaps in Mintsoft\'s recipe); the plan never carries the kit SKU', () => {
   const kit = { ...wmsLine('K', 1), kit: { externalProductId: '322271', components: [{ sku: 'A', perUnit: 1 }] } }
   const plan = planMintsoftItemAmendments([{ ID: 11, SKU: 'A', Quantity: 1 }], [kit])
-  assert.deepEqual(plan.map((p) => p.kind), ['add', 'delete'])
-  assert.equal((plan[0] as { line: WmsOrderPushLine }).line.sku, 'K')
-  assert.deepEqual(plan[1], { kind: 'delete', itemId: 11 })
+  assert.deepEqual(plan, [])
+  assert.throws(() => planMintsoftItemAmendments([], [{ ...wmsLine('K', 1), kit: { externalProductId: '322271' } }]), /no readable recipe/)
+})
+
+test('planMintsoftItemAmendments: converges: the plan run against the rows it produces writes nothing', () => {
+  const kit = kitLine('K', 2, [{ sku: 'A', perUnit: 2 }, { sku: 'B', perUnit: 1 }])
+  const lines = [wmsLine('X', 1), kit]
+  const plan = planMintsoftItemAmendments([{ ID: 9, SKU: 'OLD', Quantity: 1 }], lines)
+  const rows = plan.filter((p) => p.kind === 'add').map((p, i) => ({ ID: 100 + i, SKU: (p as { line: WmsOrderPushLine }).line.sku, Quantity: (p as { quantity: number }).quantity }))
+  assert.deepEqual(planMintsoftItemAmendments(rows, lines), [])
 })
 
 test('planMintsoftItemAmendments: a kit whose components are already on the order with the right quantities needs no write', () => {

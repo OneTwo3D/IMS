@@ -13,7 +13,7 @@ import type {
 } from '@/lib/connectors/wms/types'
 import { WmsOrderUpdatePartialError, legacyCourierFormInput } from '@/lib/connectors/wms/courier-form'
 import { roundTransmittedMoney } from '@/lib/connectors/wms/transmitted-money'
-import { extractMintsoftArrayPayload, extractMintsoftArrayPayloadStrict, extractMintsoftObjectPayload } from './normalizers'
+import { extractMintsoftArrayPayload, extractMintsoftArrayPayloadStrict, extractMintsoftObjectPayload, normalizeMintsoftBundle } from './normalizers'
 import { mintsoftRequest } from './client'
 import { assertMintsoftOrderClient, mergedParts as mintsoftMergedParts, requireMintsoftClientId } from './orders'
 import { readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
@@ -767,7 +767,7 @@ export type MintsoftItemAmendment =
 
 /**
  * A kit line as the rows Mintsoft holds for it: the pinned recipe's component SKUs, each at its per-kit units x the kit quantity. Mintsoft explodes a bundle
- * SKU into component rows when an order is CREATED but refuses the bundle SKU on an existing order (PUT /Items answers 200 Success:false "Invalid ProductId!"),
+ * SKU into component rows when an order is CREATED but refuses the bare bundle SKU on an existing order (PUT /Items answers 200 Success:false "Invalid ProductId!"),
  * so an amendment never names the kit SKU: it names its components. The price of the kit line is carried on the first component row and the others carry 0,
  * as Mintsoft does when it explodes the kit itself. Throws (before anything is written) on a recipe it cannot turn into whole component units.
  */
@@ -790,6 +790,43 @@ function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
   })
 }
 
+/** Why an amendment is refused before any write when a linked kit's own Mintsoft recipe cannot be read (fixed wording, SKUs only). */
+function mintsoftRecipeUnreadableReason(sku: string, why: string): string {
+  return `Not amended: the Mintsoft recipe of kit ${sku} could not be used (${why}), and IMS never sends a kit SKU to an existing order. Nothing was sent.`
+}
+
+/**
+ * Resolve every KIT line that names its Mintsoft product id into Mintsoft's OWN recipe (READ-ONLY GET Product/{id}/Bundle, once per product per call), as
+ * components (units per kit). Mintsoft explodes the kit by its own definition, so diffing against that recipe converges and never rewrites the explosion to
+ * IMS's. A linked kit whose recipe cannot be read (a failed read, no bundle, an unreadable component, a part-unit quantity) THROWS, before any write. A kit with
+ * no product id keeps the pinned IMS recipe the sweep attached; a plain line is untouched.
+ */
+async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOrderPushLine[]> {
+  const recipes = new Map<string, Promise<Array<{ sku: string; perUnit: number }>>>()
+  const read = (line: WmsOrderPushLine, productId: string): Promise<Array<{ sku: string; perUnit: number }>> => {
+    let pending = recipes.get(productId)
+    if (!pending) {
+      pending = (async () => {
+        const result = await mintsoftRequest<unknown>(`/api/Product/${encodeURIComponent(productId)}/Bundle`)
+        if (result.error) throw new Error(mintsoftRecipeUnreadableReason(line.sku, 'the read failed'))
+        const bundle = normalizeMintsoftBundle(result.data)
+        if (!bundle || bundle.components.length === 0 || (bundle.unreadableComponentCount ?? 0) > 0) throw new Error(mintsoftRecipeUnreadableReason(line.sku, 'Mintsoft returned no readable bundle'))
+        return bundle.components.map((component) => ({ sku: component.sku, perUnit: component.quantity }))
+      })()
+      recipes.set(productId, pending)
+    }
+    return pending
+  }
+  const out: WmsOrderPushLine[] = []
+  for (const line of lines) {
+    const productId = line.kit?.externalProductId?.trim()
+    if (!line.kit || !productId || !(line.quantity > 0)) { out.push(line); continue }
+    const components = await read(line, productId)
+    out.push({ ...line, kit: { components } })
+  }
+  return out
+}
+
 /**
  * Pure planner: diff a Mintsoft order's current items against the desired (refund-netted)
  * line set and return the amendments needed. Quantities are absolute. Matched by trimmed
@@ -797,10 +834,10 @@ function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
  * WMS rows for that SKU are consolidated into the first (the rest deleted). Lines that net to
  * zero (or are gone) are deleted; lines not yet on the order are added.
  *
- * A desired KIT line (`line.kit`, quantity above zero) with a known Mintsoft product id stays one line, and its add carries that id (the item payload sends
- * ProductId). Without one it is replaced by its components before the diff (see explodeKitLine), so the plan never carries a kit SKU without a product id
- * and a component SKU shared with a plain line is summed with it, like any SKU named by two lines. Deletes name the row ids read BEFORE any add (a kit add
- * leaves the same SKU on new rows next to the old ones, so a delete is never by SKU).
+ * A desired KIT line (`line.kit`, quantity above zero) is replaced by its components before the diff (see explodeKitLine): a kit SKU is NEVER sent to /Items on
+ * an existing order (a bare one is refused, and one sent with the bundle's ProductId is not idempotent: Mintsoft explodes it, so the kit never shows on a read
+ * and every pass would add it again). At component level the diff converges: running the plan against the rows it produced yields no write. A component SKU
+ * shared with a plain line is summed with it, like any SKU named by two lines. Deletes name the row ids read before any add, never a SKU.
  *
  * The plan is ordered updates -> adds -> deletes: every write that puts goods on the order comes first and a delete is last, so a refused or failed
  * add can never be preceded by the removal of the rows it was to replace (the executor stops at the first failure and sends no delete after it).
@@ -818,8 +855,8 @@ export function planMintsoftItemAmendments(
     else desired.set(sku, { quantity: line.quantity, line })
   }
   for (const line of desiredLines) {
-    // A kit whose Mintsoft product id is known is kept as ONE line and added WITH that id (Mintsoft explodes it with its own recipe, as on create); otherwise its components.
-    if (line.kit && line.quantity > 0 && !line.kit.externalProductId) for (const component of explodeKitLine(line)) want(component)
+    // A kit is never sent to /Items: it is its components (Mintsoft's own recipe for a linked kit, IMS's pinned recipe for an unlinked one), diffed against the rows like any line.
+    if (line.kit && line.quantity > 0) for (const component of explodeKitLine(line)) want(component)
     else want(line)
   }
 
@@ -863,9 +900,6 @@ function buildMintsoftOrderItemPayload(line: WmsOrderPushLine, quantity: number,
     UnitPriceVat: round2(line.unitPriceVat),
     Details: (line.description ?? '').slice(0, 255),
   }
-  // A kit is added WITH its Mintsoft product id: without it Mintsoft refuses a bundle SKU on an existing order ("Invalid ProductId!").
-  const kitProductId = line.kit?.externalProductId ? Number.parseInt(line.kit.externalProductId, 10) : NaN
-  if (Number.isFinite(kitProductId) && kitProductId > 0) payload.ProductId = kitProductId
   const warehouseId = Number.parseInt(externalWarehouseId, 10)
   if (Number.isFinite(warehouseId)) payload.WarehouseId = warehouseId
   return payload
@@ -1014,10 +1048,10 @@ async function reconcileMintsoftOrderItems(externalOrderId: string, input: WmsOr
     }
     if (result.error) throw new Error(result.error)
     // Mintsoft refuses an item write with HTTP 200 and Success:false (e.g. "Invalid ProductId!"): that is a failed add/update, never a quiet success.
-    // The plan puts every add/update before every delete, so this throw means NO delete is sent in this pass.
-    if (amendment.kind !== 'delete' && (result.data as { Success?: unknown; Message?: unknown } | null)?.Success === false) {
+    // The plan puts every add/update before every delete, so a refused add/update means NO delete is sent in this pass; a refused delete is a failure too (the old rows were not removed). The throw reaches the sweep as the partial-amendment error (the order stays due, the failure is recorded on the link).
+    if ((result.data as { Success?: unknown; Message?: unknown } | null)?.Success === false) {
       const message = toStr((result.data as { Message?: unknown }).Message)
-      throw new Error(`Mintsoft refused the ${amendment.kind} of ${amendment.line.sku}${message ? `: ${message}` : ''}`)
+      throw new Error(`Mintsoft refused the ${amendment.kind} of ${amendment.kind === 'delete' ? `item ${amendment.itemId}` : amendment.line.sku}${message ? `: ${message}` : ''}`)
     }
   }
   } catch (error) {
@@ -1075,6 +1109,9 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
   // the link is NOT moved to MERGED; the caller raises a durable notice and leaves the amendment due. Only OK amends.
   const gateRefusal = await amendGateRefusal(externalOrderId, clientId, input.orderNumber)
   if (gateRefusal) return gateRefusal
+
+  // Mintsoft's own recipe of every linked kit, read BEFORE any write: an unreadable one refuses the amendment with nothing sent. A header-only amendment sends no lines.
+  if (input.headerOnly !== true) input = { ...input, lines: await resolveMintsoftKitLines(input.lines) }
 
   const settings = await getMintsoftSettings()
   input = withShippingVat(input, settings)
