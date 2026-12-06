@@ -140,6 +140,9 @@ test('every other invoice row retention compacts keeps only the document id it n
   assert.deepEqual(invoiceRowTombstonePayload({ ...base, type: 'SALES_INVOICE_UPDATE', payload: { accountingInvoiceId: 'inv-1', contactName: 'x', _connectionProvenance: 'org-1' } }), { accountingInvoiceId: 'inv-1', _connectionProvenance: 'org-1' })
   assert.equal(invoiceRowTombstonePayload({ ...base, type: 'SALES_INVOICE', payload: { lines: [] } }), null)
   assert.equal(invoiceRowTombstonePayload({ ...base, type: 'CREDIT_NOTE', payload: { accountingInvoiceId: 'inv-1' } }), null)
+  // The coupon-discount shape of a row that still stands survives compaction even when the row names no document id (an operator-asserted or unconfirmed create); an unstamped one compacts as before.
+  assert.deepEqual(invoiceRowTombstonePayload({ ...base, type: 'SALES_INVOICE', payload: { lines: [], contactName: 'x', _couponDiscountToAccount: true, discountAccountCode: '220' } }), { _couponDiscountToAccount: true, discountAccountCode: '220' })
+  assert.deepEqual(invoiceRowTombstonePayload({ ...base, type: 'SALES_INVOICE_UPDATE', payload: { accountingInvoiceId: 'inv-1', _couponDiscountToAccount: true, discountAccountCode: '220' } }), { accountingInvoiceId: 'inv-1', _couponDiscountToAccount: true, discountAccountCode: '220' })
   assert.equal(invoiceRowTombstonePayload({ connector: 'qoblex', referenceType: 'SalesOrder', type: 'SALES_INVOICE_UPDATE', payload: { accountingInvoiceId: 'inv-1' } }), null, 'another connector compacts to {}')
   assert.equal(invoiceRowTombstonePayload({ connector: 'xero', referenceType: 'PurchaseOrder', type: 'SALES_INVOICE_UPDATE', payload: { accountingInvoiceId: 'inv-1' } }), null, 'another reference type compacts to {}')
 })

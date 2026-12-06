@@ -86,8 +86,14 @@ export function invoiceRowTombstonePayload(row: { connector?: string | null; ref
   if (row.type !== 'SALES_INVOICE' && row.type !== 'SALES_INVOICE_UPDATE') return null
   const record = typeof row.payload === 'object' && row.payload !== null ? (row.payload as Record<string, unknown>) : {}
   const id = record.accountingInvoiceId
-  if (typeof id !== 'string' || id.trim() === '') return null
-  return { accountingInvoiceId: id, ...pick(record, [ACCOUNTING_PAYLOAD_CONNECTION_KEY]) }
+  // THE COUPON-DISCOUNT SHAPE OF A ROW THAT STILL STANDS (an operator-asserted create, an unconfirmed one): the stamp and the discount account survive compaction wherever the row is not a confirmed posted record
+  // (that projection keeps them already), or the order would read as netted and a refund would be raised against its invoice in the wrong shape. Rows that never carried the stamp compact exactly as before.
+  const shape = payloadHasCouponDiscountShape(record)
+    ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, ...pick(record, ['discountAccountCode']) }
+    : {}
+  const hasId = typeof id === 'string' && id.trim() !== ''
+  if (!hasId && Object.keys(shape).length === 0) return null
+  return { ...(hasId ? { accountingInvoiceId: id } : {}), ...pick(record, [ACCOUNTING_PAYLOAD_CONNECTION_KEY]), ...shape }
 }
 
 export type PostedInvoiceTaxCodes = {

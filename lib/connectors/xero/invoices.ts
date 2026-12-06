@@ -6,6 +6,7 @@ import { xeroPost } from './api'
 import { assertXeroLineQuantitiesKept, planXeroRoundingLine, xeroUnitDpFields, type XeroRoundingPlanInput, type XeroTaxRateOf, type XeroTotalLine } from './write-path'
 import { resolveUnitDpRoundingAccount } from './unit-dp-rounding'
 import { loadStoredXeroRateOf } from './tax-rate-lookup'
+import { couponTotalsMismatch } from './coupon-totals-check'
 import { XeroCouponDiscountShapeError, isXeroCouponDiscountShapeError, lineTakesDiscountShape, planCouponDiscountLines } from './coupon-discount-lines'
 import { findOrCreateContact } from './contacts'
 import { findOrCreateItem } from './items'
@@ -92,12 +93,24 @@ export function withSalesInvoiceAuthorization<T>(check: BeforeRemoteWrite | unde
   )
 }
 
+/** Told, after a coupon-discount-shaped document posted, when Xero's returned totals differ from the model's prediction (see coupon-totals-check.ts). Never changes the result. */
+export type CouponTotalsMismatchHook = (detail: string) => Promise<void>
+
+async function reportCouponTotals(data: InvoiceData, sent: Record<string, unknown>, inv: { Total?: number; TotalTax?: number }, hook: CouponTotalsMismatchHook | undefined): Promise<void> {
+  if (!hook || data.couponDiscountToAccount !== true || !data.lines.some(lineTakesDiscountShape)) return
+  try {
+    const detail = await couponTotalsMismatch(`Sales invoice ${data.invoiceNumber ?? '(no number)'}`, sent, inv)
+    if (detail) await hook(detail)
+  } catch { /* a visibility check must never fail a posted document */ }
+}
+
 type XeroInvoiceResponse = {
   Invoices: Array<{
     InvoiceID: string
     InvoiceNumber: string
     Status: string
     Total?: number
+    TotalTax?: number
     AmountDue?: number
     // o3d-cvj9 r3: Xero's own revision stamp for the document, applied by THIS write. It is what
     // orders two competing revisions of one invoice — see xeroDocumentRevisionAt.
@@ -372,7 +385,7 @@ async function prepareSalesInvoicePayload(
 export async function pushSalesInvoice(
   data: InvoiceData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate },
+  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; invoiceId?: string; invoiceNumber?: string; total?: number; externalRevisionAt?: Date | null; error?: string }> {
   const prepared = await prepareSalesInvoicePayload(data, status, opts)
   if (!prepared.success) return prepared
@@ -394,6 +407,7 @@ export async function pushSalesInvoice(
   }
 
   const inv = res.data.Invoices[0]
+  await reportCouponTotals(data, prepared.invoice, inv, opts?.onCouponTotalsMismatch)
   return {
     success: true,
     invoiceId: inv.InvoiceID,
@@ -407,7 +421,7 @@ export async function updateSalesInvoice(
   accountingInvoiceId: string,
   data: InvoiceData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate },
+  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; invoiceId?: string; invoiceNumber?: string; total?: number; externalRevisionAt?: Date | null; error?: string }> {
   const prepared = await prepareSalesInvoicePayload(data, status, opts)
   if (!prepared.success) return prepared
@@ -424,6 +438,7 @@ export async function updateSalesInvoice(
   }
 
   const inv = res.data.Invoices[0]
+  await reportCouponTotals(data, prepared.invoice, inv, opts?.onCouponTotalsMismatch)
   return {
     success: true,
     invoiceId: inv.InvoiceID,

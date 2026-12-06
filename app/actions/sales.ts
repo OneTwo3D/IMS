@@ -3348,7 +3348,7 @@ async function queueRefundAccountingActions(input: {
   })
   // An EU scheme (IOSS/VOEC/DDP) credit note rebuilds its lines and adds VAT lines of its own: it cannot also carry the coupon-discount split, so on an order whose invoice has the new shape it is refused (nothing queued).
   const creditNoteTreatment: TreatedCreditNoteOutcome = couponShape.shape === 'new' && treatedOutcome.kind === 'treated'
-    ? { kind: 'refused', reason: withLedgerCheck('This order is on an EU VAT scheme (IOSS, VOEC or DDP) and its invoice carries its coupon discount on the discount account; IMS cannot yet raise a scheme credit note in that shape, so nothing was posted. Raise the credit note by hand.') }
+    ? { kind: 'refused', code: 'hand_post', reason: withLedgerCheck('This order is on an EU VAT scheme (IOSS, VOEC or DDP) and its invoice carries its coupon discount on the discount account; IMS cannot yet raise a scheme credit note in that shape, so nothing was posted. Raise the credit note by hand.') }
     : treatedOutcome
   if (creditNoteTreatment.kind === 'held' || creditNoteTreatment.kind === 'hold_conflict' || creditNoteTreatment.kind === 'hold_handled') {
     // The refused row IS the hand-off's credit note (queued, or not: then the obligation stays unmet and a retry holds it again).

@@ -1,6 +1,6 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
-import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -194,6 +194,9 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // The operator's record that the coupon-discount reclass journals (May to October, 200 to 220: posted by a tool outside IMS, so IMS holds no state for them) are posted and approved in the ledger.
   // It is the prerequisite of the coupon-discount switch below (the refusal hook): off, nothing can turn that switch on.
   booleanSwitch(COUPON_RECLASS_JOURNALS_POSTED_KEY, undefined, true),
+  // The operator's attestation that the Xero demo-organisation checks passed (see COUPON_DEMO_CHECKS_PASSED_KEY for the list: explicit TaxAmount honoured on invoice and credit-note lines with matching Total/TotalTax,
+  // foreign-currency VAT per tax type, the discount account is the intended one). The second prerequisite of the coupon-discount switch.
+  booleanSwitch(COUPON_DEMO_CHECKS_PASSED_KEY, undefined, true),
   // Coupon discounts on the discount account (lib/domain/accounting/coupon-discount-shape.ts). ADMIN: it changes the lines IMS posts to the LIVE ledger. Turning it ON stamps the instant
   // (`stampOnKey`, the effective date): only invoices built at or after it take the new shape, so invoices already posted keep theirs (their credit notes are unchanged). Refused until the
   // reclass journals are recorded as posted, and with Xero sync on while the discount account is unmapped. Credit notes, refunds, chargebacks and updates take the shape of the invoice they act on.
@@ -202,6 +205,10 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
       key: COUPON_RECLASS_JOURNALS_POSTED_KEY,
       value: 'true',
       why: 'the coupon-discount reclass journals (200 to 220) must be posted and approved in the ledger first, or the discounts they move would be counted twice; record that with settings:set once they are',
+    }, {
+      key: COUPON_DEMO_CHECKS_PASSED_KEY,
+      value: 'true',
+      why: 'the Xero demo-organisation checks must pass first (explicit VAT amount honoured on invoice and credit-note lines with the returned total and VAT matching, foreign-currency VAT per tax type, the discount account is the intended one); record that with settings:set once they have',
     }], true),
     stampOnKey: COUPON_DISCOUNT_ENABLED_AT_KEY,
     turnOnBlockedUntil: {

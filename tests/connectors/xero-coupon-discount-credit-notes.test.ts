@@ -15,12 +15,21 @@ const sent: Array<{ url: string; body: Record<string, unknown> }> = []
 const RATES: Record<string, number> = { OUTPUT2: 20, OUTPUT: 5, ZERORATEDOUTPUT: 0 }
 const rateOf: XeroTaxRateOf = (t) => (t in RATES ? RATES[t]! : null)
 let ratesKnown = true
+/** What the mocked Xero answers for Total / TotalTax: null = echo nothing. */
+let answerTotals: { Total: number; TotalTax: number } | 'model' | null = null
+// Imported AFTER the mocks below are registered (the module reads the stored tax-rate list).
+const lastBodyModel = async (body: Record<string, unknown>) => (await import('@/lib/connectors/xero/coupon-totals-check')).modelSentDocumentTotals(body, rateOf)
 
 mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyCode: async () => 'GBP', resolveBaseCurrencyCode: async () => 'GBP' } })
 mock.module('@/lib/connectors/xero/api', {
   namedExports: {
     xeroGet: async () => ({ ok: true, status: 200, data: { CreditNotes: [] } }),
-    xeroPost: async (path: string, body: Record<string, unknown>) => { sent.push({ url: path, body }); return { ok: true, status: 200, data: { CreditNotes: [{ CreditNoteID: 'cn-1' }], Invoices: [{ InvoiceID: 'inv-1', InvoiceNumber: 'INV-1', Status: 'AUTHORISED' }] } } },
+    xeroPost: async (path: string, body: Record<string, unknown>) => {
+      sent.push({ url: path, body })
+      const m = answerTotals === 'model' ? await lastBodyModel(body) : null
+      const totals = answerTotals === null ? {} : answerTotals === 'model' ? { Total: Number(m!.total), TotalTax: Number(m!.tax) } : answerTotals
+      return { ok: true, status: 200, data: { CreditNotes: [{ CreditNoteID: 'cn-1', ...totals }], Invoices: [{ InvoiceID: 'inv-1', InvoiceNumber: 'INV-1', Status: 'AUTHORISED', ...totals }] } }
+    },
     xeroPut: async (path: string, body: Record<string, unknown>) => { sent.push({ url: path, body }); return { ok: true, status: 200, data: { CreditNotes: [{ CreditNoteID: 'cn-1' }], Invoices: [{ InvoiceID: 'inv-1', InvoiceNumber: 'INV-1', Status: 'AUTHORISED' }] } } },
   },
 })
@@ -29,7 +38,7 @@ mock.module('@/lib/connectors/xero/items', { namedExports: { findOrCreateItem: a
 mock.module('@/lib/connectors/xero/settings', { namedExports: { getXeroSettings: async () => ({ xero_rounding_difference_account: '860' }) } })
 mock.module('@/lib/connectors/xero/tax-rate-lookup', { namedExports: { loadStoredXeroRateOf: async () => (ratesKnown ? { ok: true, rateOf } : { ok: false, error: 'The stored Xero tax-rate list is empty.' }) } })
 
-test.beforeEach(() => { sent.length = 0; ratesKnown = true })
+test.beforeEach(() => { sent.length = 0; ratesKnown = true; answerTotals = null })
 
 type Wire = { Description?: string; Quantity: number; UnitAmount: number; AccountCode?: string; TaxType?: string; TaxAmount?: number; ItemCode?: string; DiscountAmount?: number }
 
@@ -231,4 +240,52 @@ test('an UPDATE of a new-shape invoice, built stamped, is rebuilt in the new sha
   assert.equal((nettedBody.LineItems as Wire[])[0]!.DiscountAmount, 10)
   assert.equal((shapedBody.LineItems as Wire[])[0]!.DiscountAmount, undefined)
   assert.equal(sent.at(-1)!.url, 'Invoices/inv-1')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// The post-response check: Xero's returned Total / TotalTax against the model's prediction for the document sent.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+test('POST-RESPONSE CHECK: a credit note whose returned total or VAT differs from the prediction raises the hook (nothing is reversed, the post still succeeds); a matching one, an unstamped one and a note with no totals do not', async () => {
+  const { pushCreditNote } = await import('@/lib/connectors/xero/credit-notes')
+  const calls: string[] = []
+  const hook = async (detail: string) => { calls.push(detail) }
+  const data = shaped([{ quantity: 2, unitAmount: 45, taxType: 'OUTPUT2', couponDiscountShare: 10 }])
+  // matching: Xero totals what the model says (net 90 + VAT 18 = 108)
+  answerTotals = 'model'
+  assert.equal((await pushCreditNote(data, 'AUTHORISED', { onCouponTotalsMismatch: hook })).success, true)
+  assert.deepEqual(calls, [])
+  assert.equal((await lastBodyModel(sent.at(-1)!.body))!.total, '108.00')
+  // a penny of VAT off
+  answerTotals = { Total: 108.01, TotalTax: 18.01 }
+  const r = await pushCreditNote(data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  assert.equal(r.success, true, 'the document stands; the difference is only made visible')
+  assert.equal(calls.length, 1)
+  assert.match(calls[0]!, /differ from the 108\.00 and 18\.00 IMS predicted/)
+  // an unstamped (netted) credit note is never checked
+  calls.length = 0
+  await pushCreditNote(credit([{ quantity: 2, unitAmount: 45, taxType: 'OUTPUT2' }]), 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  assert.deepEqual(calls, [])
+  // no totals in the response: nothing to compare
+  answerTotals = null
+  await pushCreditNote(data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  assert.deepEqual(calls, [])
+})
+
+test('POST-RESPONSE CHECK on an invoice (create and update): a new-shape invoice whose returned totals differ raises the hook', async () => {
+  const { pushSalesInvoice, updateSalesInvoice } = await import('@/lib/connectors/xero/invoices')
+  const calls: string[] = []
+  const hook = async (detail: string) => { calls.push(detail) }
+  const data = {
+    invoiceNumber: 'INV-1', contactName: 'C', date: '2026-12-01', currency: 'GBP', discountAccountCode: '220', couponDiscountToAccount: true,
+    lines: [{ description: 'Widget', accountCode: '200', quantity: 2, unitAmount: 50, taxType: 'OUTPUT2', discountAmount: 10 }],
+  } as InvoiceData
+  answerTotals = 'model'
+  await pushSalesInvoice(data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  await updateSalesInvoice('inv-1', data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  assert.deepEqual(calls, [])
+  answerTotals = { Total: 109, TotalTax: 19 }
+  await pushSalesInvoice(data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  await updateSalesInvoice('inv-1', data, 'AUTHORISED', { onCouponTotalsMismatch: hook })
+  assert.equal(calls.length, 2)
 })

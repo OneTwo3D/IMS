@@ -2,7 +2,8 @@
  * Push credit notes to Xero.
  */
 
-import { withSalesInvoiceAuthorization, type BeforeRemoteWrite, type ContactGate } from './invoices'
+import { withSalesInvoiceAuthorization, type BeforeRemoteWrite, type ContactGate, type CouponTotalsMismatchHook } from './invoices'
+import { couponTotalsMismatch } from './coupon-totals-check'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createHash } from 'node:crypto'
 import { xeroGet, xeroPost, xeroPut, type RequiredXeroConnection, type XeroBoundedCall } from './api'
@@ -31,6 +32,8 @@ type XeroCreditNoteResponse = {
     CreditNoteID: string
     CreditNoteNumber: string
     Status: string
+    Total?: number
+    TotalTax?: number
   }>
 }
 
@@ -74,7 +77,7 @@ export const XERO_SALES_CREDIT_NOTE_TYPE = 'ACCRECCREDIT'
 export async function pushCreditNote(
   data: CreditNoteData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; contactGate?: ContactGate; beforePost?: BeforeRemoteWrite },
+  opts?: { idempotencyKey?: string; customerId?: string; contactGate?: ContactGate; beforePost?: BeforeRemoteWrite; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; creditNoteId?: string; error?: string }> {
   // Xero mandates a TaxType on every line, and there is NO default: a missing one is refused, an explicit NONE only
   // where the line names why it carries no tax (lib/domain/accounting/sales-document-tax-types.ts). BEFORE every round trip.
@@ -171,6 +174,14 @@ export async function pushCreditNote(
   const res = await withSalesInvoiceAuthorization(opts?.beforePost, () => xeroPost<XeroCreditNoteResponse>('CreditNotes', creditNote, opts))
   if (!res.ok || !res.data?.CreditNotes?.length) {
     return { success: false, error: res.error ?? 'Failed to create credit note' }
+  }
+
+  // A coupon-discount-shaped credit note: Xero's returned totals are compared with the model's prediction for what was sent; a difference is made visible, never reversed.
+  if (couponSplits.length > 0 && opts?.onCouponTotalsMismatch) {
+    try {
+      const detail = await couponTotalsMismatch(`Credit note ${data.creditNoteNumber ?? '(no number)'}`, creditNote, res.data.CreditNotes[0])
+      if (detail) await opts.onCouponTotalsMismatch(detail)
+    } catch { /* a visibility check must never fail a posted document */ }
   }
 
   return { success: true, creditNoteId: res.data.CreditNotes[0].CreditNoteID }

@@ -8,7 +8,7 @@ import { runSettingsCli } from '../scripts/settings-cli'
 import { SYSTEM_SWITCH_KEYS, validateSwitchValue, findSwitch } from '../lib/domain/settings/system-switches'
 import { REFUND_DELETE_SETTING, refundDeleteEnabledFromSetting } from '../lib/domain/sales/refund-delete-policy'
 import { REFUND_RETURNS_IN_TRANSIT_SETTING } from '../lib/domain/sales/return-expectation'
-import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY } from '../lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '../lib/domain/accounting/coupon-discount-shape'
 import { SENSITIVE_SETTING_KEYS } from '../lib/settings-store'
 
 type Row = { value: string }
@@ -64,7 +64,7 @@ const SET = ['--by', 'jan', '--reason', 'switchover step M']
 
 test('allowlist contains exactly the switches that exist on development, and none is a credential', () => {
   assert.deepEqual([...SYSTEM_SWITCH_KEYS].sort(), [
-    'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_refund_payment_cash_out_date_enabled',
+    'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_refund_payment_cash_out_date_enabled',
   ])
   for (const k of SYSTEM_SWITCH_KEYS) assert.equal(SENSITIVE_SETTING_KEYS.has(k), false)
 })
@@ -676,7 +676,7 @@ test('xero_coupon_discount_account_enabled: the refund and credit-note block is 
   assert.equal(refused.code, 3, refused.out)
   assert.match(refused.err, /reclass journals/)
   assert.equal(noReclass.settings.get(COUPON_DISCOUNT_SWITCH_KEY), undefined)
-  const ready = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
+  const ready = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', [COUPON_DEMO_CHECKS_PASSED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
   const on = await run('set', ['--key', COUPON_DISCOUNT_SWITCH_KEY, '--value', 'true', ...SET, '--yes', '--confirm-admin'], ready)
   assert.equal(on.code, 0, on.err)
 })
@@ -700,13 +700,20 @@ async function couponSwitchRules() {
   assert.equal(refused.code, 3, refused.out)
   assert.match(refused.err, new RegExp(COUPON_RECLASS_JOURNALS_POSTED_KEY))
   assert.equal(noReclass.settings.get(COUPON_DISCOUNT_SWITCH_KEY), undefined)
+  // Reclass journals recorded but the demo-organisation checks not: refused, naming the flag.
+  const noDemo = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
+  const refusedDemo = await run('set', on, noDemo)
+  assert.equal(refusedDemo.code, 3)
+  assert.match(refusedDemo.err, new RegExp(COUPON_DEMO_CHECKS_PASSED_KEY))
+  assert.equal(findSwitch(COUPON_DEMO_CHECKS_PASSED_KEY)?.adminOnly, true)
+  assert.equal(findSwitch(COUPON_DEMO_CHECKS_PASSED_KEY)?.defaultValue, 'false')
   // Recorded as posted, Xero sync on, discount account unmapped.
-  const unmapped = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', xero_sync_enabled: 'true' })
+  const unmapped = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', [COUPON_DEMO_CHECKS_PASSED_KEY]: 'true', xero_sync_enabled: 'true' })
   const refusedUnmapped = await run('set', on, unmapped)
   assert.equal(refusedUnmapped.code, 3)
   assert.match(refusedUnmapped.err, /Discounts Given \(xero_discount_account\) is not mapped/)
   // All satisfied: on, stamped.
-  const ok = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
+  const ok = fakeDb({ [COUPON_RECLASS_JOURNALS_POSTED_KEY]: 'true', [COUPON_DEMO_CHECKS_PASSED_KEY]: 'true', xero_sync_enabled: 'true', xero_discount_account: '220' })
   const done = await run('set', on, ok)
   assert.equal(done.code, 0, done.err)
   assert.equal(ok.settings.get(COUPON_DISCOUNT_SWITCH_KEY)!.value, 'true')
@@ -714,6 +721,8 @@ async function couponSwitchRules() {
   // The prerequisite cannot be withdrawn while the switch is on.
   const withdraw = await run('set', ['--key', COUPON_RECLASS_JOURNALS_POSTED_KEY, '--value', 'false', ...SET, '--yes', '--confirm-admin'], ok)
   assert.equal(withdraw.code, 3)
+  const withdrawDemo = await run('set', ['--key', COUPON_DEMO_CHECKS_PASSED_KEY, '--value', 'false', ...SET, '--yes', '--confirm-admin'], ok)
+  assert.equal(withdrawDemo.code, 3)
   // Off: allowed, stamp removed.
   const off = await run('set', ['--key', COUPON_DISCOUNT_SWITCH_KEY, '--value', 'false', ...SET, '--yes', '--confirm-admin'], ok)
   assert.equal(off.code, 0, off.err)

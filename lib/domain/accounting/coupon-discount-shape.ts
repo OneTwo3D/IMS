@@ -28,6 +28,14 @@ export const COUPON_DISCOUNT_ENABLED_AT_KEY = 'xero_coupon_discount_account_enab
  * (system-switches `requires`), so the new shape cannot double-count discounts the journals also move.
  */
 export const COUPON_RECLASS_JOURNALS_POSTED_KEY = 'xero_coupon_reclass_journals_posted'
+/**
+ * THE SECOND REFUSAL HOOK: the operator's attestation that the Xero DEMO-ORGANISATION CHECKS were run and passed, so the new shape is proven before it touches the live ledger. Turning the
+ * switch ON is refused while this is not `true` (system-switches `requires`), and it cannot be withdrawn while the switch is on. It attests that, on the demo organisation: (1) Xero honours
+ * an explicit TaxAmount on a sales-invoice line AND on a credit-note line, on one VAT-inclusive and one VAT-exclusive document, and the returned Total and TotalTax equal the netted
+ * document's (a partial and a full refund of a new-shape invoice included); (2) a foreign-currency invoice and credit note at 20% keep the base-currency VAT per tax type and the 200/220
+ * split to the penny (or the shape has been limited to base-currency documents); (3) the Discounts Given account in `xero_discount_account` is the intended one (220).
+ */
+export const COUPON_DEMO_CHECKS_PASSED_KEY = 'xero_coupon_demo_checks_passed'
 /** The payload key that records the shape of an invoice. */
 export const COUPON_DISCOUNT_PAYLOAD_KEY = '_couponDiscountToAccount'
 
@@ -192,19 +200,27 @@ export async function couponShapePostingRefusal(
   client: ShapeRowReader,
   input: { orderId: string; payload: unknown; what: string },
 ): Promise<string | null> {
+  return (await couponShapePostingCheck(client, input))?.refusal ?? null
+}
+
+/** As `couponShapePostingRefusal`, with whether REBUILDING the document would resolve it (a mismatch of shape or account does; an order whose invoice rows disagree does not). */
+export async function couponShapePostingCheck(
+  client: ShapeRowReader,
+  input: { orderId: string; payload: unknown; what: string },
+): Promise<{ refusal: string; rebuildable: boolean } | null> {
   const stampedPayload = payloadHasCouponDiscountShape(input.payload)
   const resolved = await resolveOrderCouponShape(client, input.orderId)
-  if (resolved.shape === 'unresolved') return couponShapeUnresolvedRefusal(input.what, resolved.reason)
+  if (resolved.shape === 'unresolved') return { refusal: couponShapeUnresolvedRefusal(input.what, resolved.reason), rebuildable: false }
   if (resolved.shape === 'new' && !stampedPayload) {
-    return `${input.what} was built with the coupon discount netted into sales, but the order’s invoice carries it on the discount account (${resolved.discountAccountCode}). Nothing was sent. Rebuild it (retry the refund's accounting, or re-queue the update) so it takes the invoice's shape.`
+    return { refusal: `${input.what} was built with the coupon discount netted into sales, but the order\u2019s invoice carries it on the discount account (${resolved.discountAccountCode}). Nothing was sent. Rebuild it (retry the refund's accounting, or re-queue the update) so it takes the invoice's shape.`, rebuildable: true }
   }
   if (resolved.shape === 'netted' && stampedPayload) {
-    return `${input.what} was built for an invoice with its coupon discount on the discount account, but the order’s invoice does not carry it. Nothing was sent. Rebuild it so it takes the invoice's shape.`
+    return { refusal: `${input.what} was built for an invoice with its coupon discount on the discount account, but the order\u2019s invoice does not carry it. Nothing was sent. Rebuild it so it takes the invoice's shape.`, rebuildable: true }
   }
   if (resolved.shape === 'new' && stampedPayload) {
     const account = isRecord(input.payload) && typeof input.payload.discountAccountCode === 'string' ? input.payload.discountAccountCode.trim() : ''
     if (account !== resolved.discountAccountCode) {
-      return `${input.what} would return the coupon discount to account ${account || '(none)'}, but the order’s invoice posted it to ${resolved.discountAccountCode}. Nothing was sent. Restore the Discounts Given account mapping, then retry.`
+      return { refusal: `${input.what} would return the coupon discount to account ${account || '(none)'}, but the order\u2019s invoice posted it to ${resolved.discountAccountCode}. Nothing was sent. Restore the Discounts Given account mapping, then retry.`, rebuildable: true }
     }
   }
   return null
