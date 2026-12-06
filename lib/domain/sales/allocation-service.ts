@@ -2600,15 +2600,23 @@ export async function trimUnshippedAllocationsForRefundTx(
     /** Default true. The release action passes false: the warehouse order is proven finished, so what it frees was never part of what was sent. */
     markWmsDirty?: boolean
     /**
-     * The completed-order release only: the order is COMPLETED, so nothing will ever be built from these rows again. When the product's component graph
-     * changed after they were written, the post-trim integrity check is skipped for the lines it would refuse ("re-allocate", which an operator cannot do on
-     * a completed order). Every other check (shipped rows kept, reservations, accounting records) is unchanged, and a current-graph order is still checked.
+     * The completed-order release only: the order is COMPLETED or DELIVERED (the trim reads the status itself and refuses otherwise, it does not trust
+     * the caller), so nothing will ever be built from these rows again. When the product's component graph changed after they were written, the post-trim
+     * integrity check is skipped for THOSE LINES ONLY ("re-allocate", which an operator cannot do on a completed order). Every other check (shipped rows kept,
+     * reservations, accounting records) is unchanged, and the lines whose rows match the current graph are still checked.
      */
     completedOrder?: boolean
     /** The completed-order release: plan each row to its own committed floor (see planUnshippedTrim `perRowFloor`). Refund and close callers leave it off. */
     perRowFloor?: boolean
   },
 ): Promise<{ trimmed: number; syncProductIds: string[]; retiredPendingShipments: RetiredPendingShipment[]; steps: Array<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>; demandRemains: boolean }> {
+  if (params.completedOrder === true) {
+    // The stale-graph relaxation below is only safe on an order that can never be re-allocated: check that here, not in the caller.
+    const order = await tx.salesOrder.findUnique({ where: { id: params.orderId }, select: { status: true } })
+    if (!order || (order.status !== 'COMPLETED' && order.status !== 'DELIVERED')) {
+      throw new Error('The completed-order trim runs only on a COMPLETED or DELIVERED order.')
+    }
+  }
   const { rows, committed, steps, demandRemains } = await planUnshippedTrimForOrder(tx, params.orderId, params.noDemand, params.perRowFloor === true)
   if (rows.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
   if (steps.length === 0) return { trimmed: 0, syncProductIds: [], retiredPendingShipments: [], steps: [], demandRemains }
@@ -2652,9 +2660,11 @@ export async function trimUnshippedAllocationsForRefundTx(
       await refileAccountedRecordsForScope(tx, params.orderId, scope, lockedScopeRecords.get(`${scope.lineId}|${scope.productId}`) ?? [])
     }
     const integrityLineIds = [...new Set(scopes.map((scope) => scope.lineId))]
-    const staleOnCompleted = params.completedOrder === true && await hasStaleFulfillmentGraphAllocation(tx, params.orderId, integrityLineIds)
-    if (!staleOnCompleted) {
-      const integrityError = await validateAllocationIntegrity(tx, params.orderId, integrityLineIds)
+    // On a completed order only the lines whose rows were written against an older component graph skip the check; every other line is still validated.
+    const staleLineIds = params.completedOrder === true ? new Set(await staleFulfillmentGraphLineIds(tx, params.orderId, integrityLineIds)) : new Set<string>()
+    const checkedLineIds = integrityLineIds.filter((lineId) => !staleLineIds.has(lineId))
+    if (checkedLineIds.length > 0) {
+      const integrityError = await validateAllocationIntegrity(tx, params.orderId, checkedLineIds)
       if (integrityError) throw new Error(integrityError)
     }
   }
@@ -3705,6 +3715,18 @@ export async function hasStaleFulfillmentGraphAllocation(client: AllocationServi
   const rows = await loadAllocationIntegrityRows(client, orderId, lineIds)
   if (!rows) return false
   return findStaleFulfillmentGraphAllocation(rows.versionedLines, rows.allocations) !== null
+}
+
+/** The ids of the given lines whose allocation rows were written against an older component graph than the one the line is judged by today (see hasStaleFulfillmentGraphAllocation). */
+export async function staleFulfillmentGraphLineIds(client: AllocationServiceClient, orderId: string, lineIds?: string[]): Promise<string[]> {
+  const rows = await loadAllocationIntegrityRows(client, orderId, lineIds)
+  if (!rows) return []
+  const stale = new Set<string>()
+  for (const line of rows.versionedLines) {
+    const own = rows.allocations.filter((allocation) => allocation.lineId === line.id)
+    if (findStaleFulfillmentGraphAllocation([line], own) !== null) stale.add(line.id)
+  }
+  return [...stale]
 }
 
 /**

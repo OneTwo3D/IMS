@@ -48,8 +48,29 @@ function functionName(node: ts.Node): string {
   return '<module>'
 }
 
-/** The one condition a marker may sit behind: the caller's explicit opt-out argument (`opts.markWmsDirty !== false`), so the mark is the default. */
-const OPT_OUT_CONDITION = /^[A-Za-z_.]+\.markWmsDirty\s*!==\s*false$/
+/** The nearest function-like ancestor of a node. */
+function enclosingFunction(node: ts.Node): ts.SignatureDeclaration | null {
+  let current: ts.Node | undefined = node.parent
+  while (current) {
+    if (ts.isFunctionDeclaration(current) || ts.isFunctionExpression(current) || ts.isArrowFunction(current) || ts.isMethodDeclaration(current)) return current
+    current = current.parent
+  }
+  return null
+}
+
+/**
+ * The one condition a marker may sit behind: the writer's OWN opt-out parameter (`opts.markWmsDirty !== false`, where `opts` is a parameter of the function the
+ * statement is in), so the mark is the default. An unrelated object (a local, a module constant, a closure variable) does not qualify.
+ */
+function isOwnOptOutCondition(statement: ts.IfStatement): boolean {
+  const condition = statement.expression
+  if (!ts.isBinaryExpression(condition) || condition.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken || condition.right.kind !== ts.SyntaxKind.FalseKeyword) return false
+  const left = condition.left
+  if (!ts.isPropertyAccessExpression(left) || left.name.text !== 'markWmsDirty' || !ts.isIdentifier(left.expression)) return false
+  const owner = left.expression.text
+  const fn = enclosingFunction(statement)
+  return !!fn && fn.parameters.some((parameter) => ts.isIdentifier(parameter.name) && parameter.name.text === owner)
+}
 
 function isMarkerCall(statement: ts.Statement): boolean {
   if (!ts.isExpressionStatement(statement)) return false
@@ -61,7 +82,7 @@ function isMarkerCall(statement: ts.Statement): boolean {
 function isMarkerStatement(statement: ts.Statement): boolean {
   if (isMarkerCall(statement)) return true
   // `if (params.markWmsDirty !== false) await markWmsScopeDirtyInTx(...)`: marked unless the caller passes the opt-out, which a second census pins to its callers.
-  return ts.isIfStatement(statement) && !statement.elseStatement && OPT_OUT_CONDITION.test(statement.expression.getText())
+  return ts.isIfStatement(statement) && !statement.elseStatement && isOwnOptOutCondition(statement)
     && (isMarkerCall(statement.thenStatement) || (ts.isBlock(statement.thenStatement) && statement.thenStatement.statements.length === 1 && isMarkerCall(statement.thenStatement.statements[0])))
 }
 
@@ -130,23 +151,76 @@ const OPT_OUT_CALLERS: Record<string, { count: number; why: string }> = {
   'app/actions/allocation.ts::releaseCompletedOrderLeftovers': { count: 2, why: 'the completed-order release refuses first unless no warehouse order can still pick goods for the order, so what it frees was never part of what was sent' },
 }
 
+/**
+ * Every place that is not a plain read of the opt-out flag and not `markWmsDirty: true`: a property assignment with any other value (including a quoted or
+ * computed key), a shorthand (`{ markWmsDirty }`, whose value the census cannot see), an assignment to the property, and a destructuring of it. A bare
+ * read (`opts.markWmsDirty`) and the declaration of the option's type are not opt-outs. The census refuses what it cannot classify rather than miss it.
+ */
+function optOutSites(file: string, text: string): string[] {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const keys: string[] = []
+  const nameIs = (name: ts.Node | undefined): boolean => {
+    if (!name) return false
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text === 'markWmsDirty'
+    if (ts.isComputedPropertyName(name)) return ts.isStringLiteralLike(name.expression) && name.expression.text === 'markWmsDirty'
+    return false
+  }
+  const add = (node: ts.Node) => keys.push(`${file}::${functionName(node)}`)
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && nameIs(node.name) && node.initializer.kind !== ts.SyntaxKind.TrueKeyword) add(node)
+    else if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'markWmsDirty') add(node)
+    else if (ts.isBindingElement(node) && (nameIs(node.propertyName) || (!node.propertyName && ts.isIdentifier(node.name) && node.name.text === 'markWmsDirty'))) add(node)
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const left = node.left
+      if ((ts.isPropertyAccessExpression(left) && left.name.text === 'markWmsDirty') || (ts.isElementAccessExpression(left) && ts.isStringLiteralLike(left.argumentExpression) && left.argumentExpression.text === 'markWmsDirty')) add(node)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return keys
+}
+
 test('only the listed callers opt out of the scope-dirty mark (markWmsDirty: false), and each one is exact', () => {
   const found = new Map<string, number>()
   const files = execFileSync('git', ['ls-files', '--', 'app', 'lib', ':!app/generated', ':!*.test.ts'], { encoding: 'utf8', cwd }).split('\n').filter((f) => /\.(ts|tsx)$/.test(f))
   for (const file of files) {
     const text = readFileSync(`${cwd}${file}`, 'utf8')
     if (!/markWmsDirty/.test(text)) continue
-    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    for (const key of optOutSites(file, text)) found.set(key, (found.get(key) ?? 0) + 1)
+  }
+  assert.deepEqual(Object.fromEntries(found), Object.fromEntries(Object.entries(OPT_OUT_CALLERS).map(([key, entry]) => [key, entry.count])), 'a new caller opts out of the warehouse scope mark: prove why it is safe and list it, or remove the opt-out')
+})
+
+test('the opt-out census catches the literal, shorthand, quoted, computed, assigned and destructured forms (and ignores true and plain reads)', () => {
+  const count = (code: string) => optOutSites('x.ts', code).length
+  assert.equal(count('function f(){ g({ markWmsDirty: false }) }'), 1)
+  assert.equal(count('function f(flag){ g({ markWmsDirty: flag }) }'), 1)
+  assert.equal(count('function f(markWmsDirty){ g({ markWmsDirty }) }'), 1)
+  assert.equal(count("function f(){ g({ 'markWmsDirty': false }) }"), 1)
+  assert.equal(count("function f(){ g({ ['markWmsDirty']: false }) }"), 1)
+  assert.equal(count('function f(o){ o.markWmsDirty = false }'), 1)
+  assert.equal(count("function f(o){ o['markWmsDirty'] = false }"), 1)
+  assert.equal(count('function f(o){ const { markWmsDirty } = o }'), 1)
+  assert.equal(count('function f(o){ const { markWmsDirty: skip = true } = o }'), 1)
+  assert.equal(count('function f(){ g({ markWmsDirty: true }) }'), 0)
+  assert.equal(count('function f(o){ if (o.markWmsDirty !== false) mark() }'), 0)
+  assert.equal(count('function f(o: { markWmsDirty?: boolean }){ }'), 0)
+})
+
+test('a marker behind the opt-out of something that is not the writer\'s own parameter does not count', () => {
+  const marked = (code: string): boolean | null => {
+    const source = ts.createSourceFile('x.ts', code, ts.ScriptTarget.Latest, true)
+    let result: boolean | null = null
     const visit = (node: ts.Node): void => {
-      if (ts.isPropertyAssignment(node) && node.name.getText() === 'markWmsDirty' && node.initializer.kind !== ts.SyntaxKind.TrueKeyword) {
-        const key = `${file}::${functionName(node)}`
-        found.set(key, (found.get(key) ?? 0) + 1)
-      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'deleteMany') result = markedAbove(node)
       ts.forEachChild(node, visit)
     }
     visit(source)
+    return result
   }
-  assert.deepEqual(Object.fromEntries(found), Object.fromEntries(Object.entries(OPT_OUT_CALLERS).map(([key, entry]) => [key, entry.count])), 'a new caller opts out of the warehouse scope mark: prove why it is safe and list it, or remove the opt-out')
+  assert.equal(marked('async function w(tx, opts){ if (opts.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, 1); await tx.shipment.deleteMany({ where: {} }) }'), true)
+  assert.equal(marked('async function w(tx){ if (config.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, 1); await tx.shipment.deleteMany({ where: {} }) }'), false)
+  assert.equal(marked('async function w(tx){ const local = { markWmsDirty: false }; if (local.markWmsDirty !== false) await markWmsScopeDirtyInTx(tx, 1); await tx.shipment.deleteMany({ where: {} }) }'), false)
 })
 
 test('a marker behind any other condition does not count', () => {

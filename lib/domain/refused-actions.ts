@@ -28,7 +28,7 @@ export type RefusedActionSeverity = (typeof REFUSED_ACTION_SEVERITIES)[number]
 export const REFUSED_ACTIONS = {
   /** An amendment attempted after the warehouse order left NEW. */
   WMS_ORDER_AMEND: { label: 'Order change not applied in the warehouse', gates: ['WMS_ORDER_NOT_NEW', 'WMS_AMEND_UNBUILDABLE', 'WMS_SCOPE_UNSENDABLE', 'WMS_MERGE_HELD'] },
-  /** A warehouse order IMS adopted after an unrecorded create holds items no line of the order accounts for. The link is bound and the amend pass corrects what it can; the row stands (a successful amendment does not close it) until the order ends, so a person checks the items in the warehouse. */
+  /** A warehouse order IMS adopted after an unrecorded create holds items no line of the order accounts for. The link is bound and the amend pass corrects what it can; the row closes when an amendment reconciles the item set (the warehouse order then holds exactly what IMS sends) or when the order ends, and otherwise stands, so a person checks the items in the warehouse. */
   WMS_ORDER_ADOPT: { label: 'Adopted warehouse order holds items IMS cannot match to a line', gates: ['WMS_ADOPTED_ITEM_UNMAPPED'] },
   /** A warehouse despatch for a mixed-warehouse order that IMS could not apply because the part it sent no longer matches the order's allocation and shipments. */
   WMS_DESPATCH_SCOPE: { label: 'Despatch does not match the part sent to the warehouse', gates: ['WMS_SCOPE_MISMATCH'] },

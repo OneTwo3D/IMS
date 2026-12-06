@@ -1024,10 +1024,8 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
 
   const record: Record<string, { own: string; sent: string; qty?: number }> = {}
   const kitHeld = new Map<string, number>()
-  // Units of each key left over once the order's non-kit lines have had their own quantity (a component SKU a non-kit line also carries is not summed with it), and the kits that
-  // something on the warehouse order is attributed to.
+  // Units of each key left over once the order's non-kit lines have had their own quantity (a component SKU a non-kit line also carries is not summed with it).
   const spare = new Map<string, number>()
-  const kitSeen = new Set<string>()
   for (const [key, group] of groups) {
     // A line already holding another SKU's items is not given a second SKU: the line's own/sent SKU matches first, its aliases (product SKU, remap history) only as a fallback.
     const free = candidates.filter((candidate) => !candidate.kit && !record[candidate.id])
@@ -1037,7 +1035,6 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
       // Accounted for only by a kit line: its own SKU, or a component its pinned recipe names (or any item, when the recipe cannot be resolved).
       if (!kits.some((kit) => kit.keys.has(key) || kit.absorbAll)) unmapped.push(...group.items)
       spare.set(key, (spare.get(key) ?? 0) + group.qty)
-      for (const kit of kits) if (kit.keys.has(key) || (kit.absorbAll && !kits.some((other) => other !== kit && other.keys.has(key)))) kitSeen.add(kit.id)
       // The warehouse lists the kit under its own SKU: its quantity can be compared (components cannot).
       for (const kit of kits) if (kit.exact.has(key)) kitHeld.set(kit.id, (kitHeld.get(kit.id) ?? 0) + group.qty)
       continue
@@ -1071,7 +1068,7 @@ export function mapWarehouseItemsToOrderLines(order: OrderForPush, items: Readon
         for (const key of component.keys) total += spare.get(key) ?? 0
         if (component.keys.size === 0 || Math.abs(total - component.perUnit * kit.expected) > 1e-6) differs = true
       }
-    } else if (!kitSeen.has(kit.id)) differs = true // no recipe to compare and nothing at all attributed to the kit
+    } else differs = true // no recipe to compare (absorbAll) and no quantity listed under the kit's own SKU: nothing proves the quantity, so the amend pass decides, not this guess
   }
   if (!differs) {
     for (const [id, entry] of Object.entries(record)) {
