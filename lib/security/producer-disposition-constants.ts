@@ -122,9 +122,12 @@ export const PRODUCER_REASON_TEXT: Record<ProducerReason, string> = {
 }
 
 /**
- * THE SHADOW REASONS THAT MEAN ANOTHER WRITER OWNS THE WORK. A shadow occupies its posting (IMS must not create it live later) only for these.
- * The configuration-failure reasons (no_grant, unreadable_grant, no_cutoff, unreadable_cutoff, attestation_missing, invalid_input, unreadable)
- * say IMS's own writes were held, not that anybody else posted: once the configuration is repaired the posting goes through, as it always did.
+ * THE SHADOW REASONS THAT NAME ANOTHER WRITER AS THE OWNER (an OWNER HOLD). A shadow with one of these reasons occupies its posting at any time:
+ * the work belongs to the incumbent whatever the configuration later says.
+ *
+ * The other reasons (no_grant, unreadable_grant, no_cutoff, unreadable_cutoff, attestation_missing, invalid_input, unreadable) say IMS's writes were
+ * held. In the documented parallel run that IS the incumbent-owned state (neither the grant nor the live-from instant is set, so EVERY shadow
+ * is `no_grant`), so such a shadow occupies by WHEN it was produced instead, see {@link shadowOccupiesAtLive}.
  */
 export const SHADOW_OCCUPYING_REASONS: readonly ProducerReason[] = [
   'before_cutoff', 'not_ims_owned', 'owner_unknown', 'unreadable_obligation', 'obligation_time_required', 'obligation_before_cutoff',
@@ -135,8 +138,8 @@ export function shadowReasonOccupies(reason: string): boolean {
 }
 
 /**
- * The same question asked of a shadow sync ROW, which stores the notice sentence rather than the reason code: a notice that carries the text of a
- * configuration-failure reason does not occupy. A missing or unrecognised message occupies (the conservative answer).
+ * The same question asked of a shadow sync ROW, which stores the notice sentence rather than the reason code: true when the notice carries no text of
+ * a non-owner reason (an OWNER HOLD). A missing or unrecognised message is an owner hold (the conservative answer).
  */
 export function shadowNoticeOccupies(message: string | null | undefined): boolean {
   if (typeof message !== 'string' || message === '') return true
@@ -145,6 +148,21 @@ export function shadowNoticeOccupies(message: string | null | undefined): boolea
     if (message.includes(PRODUCER_REASON_TEXT[reason])) return false
   }
   return true
+}
+
+/**
+ * WHETHER A SHADOW OCCUPIES ITS POSTING, ASKED WHEN THE SEAM WOULD NOW SEND.
+ *
+ * A shadow occupies when the work was produced while the incumbent still owned the era: before the live-from instant (`cutoff`, the one the live
+ * decision carries), or while no live-from instant is set at all (`cutoff` null: legacy, nothing says the era has started), OR when its reason names an
+ * owner (`ownerHold`). A shadow of a missing grant produced AFTER the live-from instant (a grant lost in P2) does not occupy: nobody else owned that
+ * work, and it goes through once the setting is repaired. An unknown production time occupies (conservative).
+ */
+export function shadowOccupiesAtLive(input: { ownerHold: boolean; producedAt: Date | null | undefined; cutoff: Date | null | undefined }): boolean {
+  if (input.ownerHold) return true
+  if (!input.cutoff) return true
+  if (!input.producedAt) return true
+  return input.producedAt.getTime() < input.cutoff.getTime()
 }
 
 /** How an operator reads an owner in a sentence. */

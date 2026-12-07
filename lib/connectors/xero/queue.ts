@@ -135,7 +135,7 @@ export async function queueXeroSync(params: {
     let staleDiscount: { payloadDiscount: number; liveDiscount: number } | null = null
     let priorVerdict: ReturnType<typeof classifyPriorAttempts> | null = null
     // A prior HELD_SHADOW row: the repeat may still be recorded as a shadow; a verdict that would send refuses.
-    let priorShadowSyncLogId: string | undefined
+    let priorShadow: { syncLogId: string; ownerHold: boolean; createdAt: Date | null } | undefined
     await db.$transaction(async (tx) => {
       // o3d-hrak: join the sales-order delete protocol. The hard delete locks the order and
       // checks for live accounting work; without taking the SAME lock here, a poster holding a
@@ -226,7 +226,7 @@ export async function queueXeroSync(params: {
           select: PRIOR_ATTEMPT_SELECT,
         })
         const verdict = classifyPriorAttempts(priorAttempts)
-        if (verdict.kind === 'held_shadow') priorShadowSyncLogId = verdict.syncLogId
+        if (verdict.kind === 'held_shadow') priorShadow = { syncLogId: verdict.syncLogId, ownerHold: verdict.ownerHold, createdAt: verdict.createdAt }
         else if (verdict.kind !== 'none') {
           // Nothing is written: the answer is given after the transaction, where the logging is
           // best-effort exactly as it was.
@@ -254,11 +254,11 @@ export async function queueXeroSync(params: {
           // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
           // money-attempt-provenance.ts. A row created without it is never recycled again.
           ...stampingCustodyOnCreate(),
-        }, priorShadowSyncLogId ? { priorShadowSyncLogId } : undefined)
+        }, priorShadow ? { priorShadow } : undefined)
       } catch (error) {
         // Thrown before anything is written: the transaction is intact and commits as a no-op.
         if (!(error instanceof HeldShadowOccupiedError)) throw error
-        priorVerdict = { kind: 'held_shadow', syncLogId: error.priorShadowSyncLogId }
+        priorVerdict = { kind: 'held_shadow', syncLogId: error.priorShadowSyncLogId, ownerHold: true, createdAt: null }
         return
       }
       // o3d-j625 r18 (Codex round 17, HIGH 1): the two suppressions are no longer one answer. A completed

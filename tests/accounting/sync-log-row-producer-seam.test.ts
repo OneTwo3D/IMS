@@ -44,10 +44,10 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promis
   })
 }
 
-type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number }
+type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number; durableSql: string[]; shadowUpsertSql: string[] }
 
 function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean } = {}) {
-  const recorded: Recorded = { creates: [], shadowUpserts: 0 }
+  const recorded: Recorded = { creates: [], shadowUpserts: 0, durableSql: [], shadowUpsertSql: [] }
   const client = {
     accountingSyncLog: {
       create: async ({ data }: { data: Record<string, unknown> }) => {
@@ -61,6 +61,8 @@ function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | '
     $queryRaw: async (query: { strings?: readonly string[] }) => {
       const text = (query.strings ?? []).join('?')
       if (!text.includes('outbound_shadow_writes')) return []
+      if (text.includes('shadow_of_work')) recorded.durableSql.push(text)
+      else recorded.shadowUpsertSql.push(text)
       if (text.includes('shadow_of_work')) return options.durableShadow ? [{ id: 'shadow-durable', accounting_sync_log_id: null, shadow_of_work: true }] : []
       recorded.shadowUpserts += 1
       if (options.shadowTable === 'fails') throw new Error('relation "outbound_shadow_writes" does not exist')
@@ -199,7 +201,7 @@ test('a shadow does not clear an outstanding refusal (it is not a posting): no r
 test('A SHADOW OCCUPIES THE SLOT: the prior-attempt verdict over a shadow row is held_shadow, so a later LIVE enqueue for the same key is refused, not created beside it', () => {
   const shadow = { id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW' }
   assert.equal(workSlotStanding(shadow).slot, 'FREE', 'PRECONDITION: a shadow does not hold the partial-index work slot; the classifier is what refuses')
-  assert.deepEqual(classifyPriorAttempts([shadow]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
+  assert.deepEqual(classifyPriorAttempts([shadow]), { kind: 'held_shadow', syncLogId: 'row-shadow', ownerHold: true, createdAt: null })
   // The control: the same row WITHOUT the basis is an orphan-sweep cancellation and frees the key, and a real queued row does not.
   assert.deepEqual(classifyPriorAttempts([{ ...shadow, settlementBasis: null }]), { kind: 'none' })
   assert.equal(classifyPriorAttempts([{ ...shadow, status: 'PENDING', settlementBasis: null, abandonedBeforeRemoteCall: null }]).kind, 'live')
@@ -215,7 +217,7 @@ test('a prior shadow with the hold now SENDING refuses before any write; with th
   await withEnv({}, async () => {
     const { client, recorded } = recordingClient()
     await assert.rejects(
-      () => primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' }),
+      () => primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadow: { syncLogId: 'row-shadow', ownerHold: true, createdAt: null } }),
       (error: unknown) => error instanceof HeldShadowOccupiedError && error.priorShadowSyncLogId === 'row-shadow' && error.verdict === 'legacy',
     )
     assert.equal(recorded.creates.length, 0, 'nothing written')
@@ -227,7 +229,7 @@ test('a prior shadow with the hold now SENDING refuses before any write; with th
   // Hold enforced and still shadowing: a repeat is recorded as a shadow, not refused.
   await withEnv({ [PRODUCER_HOLD_ENFORCED_ENV]: 'xero' }, async () => {
     const { client, recorded } = recordingClient({ shadowTable: 'repeat' })
-    const result = await primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' })
+    const result = await primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadow: { syncLogId: 'row-shadow', ownerHold: true, createdAt: null } })
     assert.ok(result.shadowed)
     assert.equal(recorded.creates.length, 0, 'the repeat counts an occurrence and writes no row')
   })
@@ -256,25 +258,91 @@ test('unresolved OUTRANKS held_shadow: a failed IMS attempt that may have landed
   assert.deepEqual(classifyPriorAttempts([failed, shadow]), { kind: 'unresolved', syncLogId: 'row-failed' })
 })
 
-test('only a shadow whose reason means ANOTHER WRITER owns the work occupies: configuration-failure shadows (no grant, unreadable grant, no cut-off) let the posting through', async () => {
-  const { PRODUCER_REASON_TEXT, PRODUCER_REASONS, shadowReasonOccupies, shadowNoticeOccupies, producerShadowNotice } = await import('@/lib/security/producer-disposition-constants')
-  const occupying = ['before_cutoff', 'not_ims_owned', 'obligation_before_cutoff']
-  const configuration = ['no_grant', 'unreadable_grant', 'no_cutoff', 'unreadable_cutoff', 'attestation_missing', 'invalid_input', 'unreadable']
-  for (const reason of occupying) assert.equal(shadowReasonOccupies(reason), true, reason)
-  for (const reason of configuration) assert.equal(shadowReasonOccupies(reason), false, reason)
+test('a shadow occupies by its OWNER (reason) or by WHEN it was produced: a no_grant shadow made before the live-from instant occupies, one made after it does not', async () => {
+  const { PRODUCER_REASON_TEXT, PRODUCER_REASONS, shadowReasonOccupies, shadowNoticeOccupies, shadowOccupiesAtLive, producerShadowNotice } = await import('@/lib/security/producer-disposition-constants')
+  const owner = ['before_cutoff', 'not_ims_owned', 'obligation_before_cutoff']
+  const held = ['no_grant', 'unreadable_grant', 'no_cutoff', 'unreadable_cutoff', 'attestation_missing', 'invalid_input', 'unreadable']
+  for (const reason of owner) assert.equal(shadowReasonOccupies(reason), true, reason)
+  for (const reason of held) assert.equal(shadowReasonOccupies(reason), false, reason)
   assert.equal(shadowReasonOccupies('live'), false)
-  // The row stores the notice, not the code: the classifier reads the reason out of it, for every reason the vocabulary has.
+  // The row stores the notice, not the code: the classifier reads the owner-hold out of it, for every reason the vocabulary has.
   for (const reason of PRODUCER_REASONS) {
     if (reason === 'live') continue
     const notice = producerShadowNotice({ connector: 'xero', reason, owner: 'xeroom' } as never)
     assert.equal(shadowNoticeOccupies(notice), shadowReasonOccupies(reason), `notice for ${reason}: ${PRODUCER_REASON_TEXT[reason]}`)
   }
-  const shadow = (errorMessage: string | undefined) => ({ id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(errorMessage === undefined ? {} : { errorMessage }) })
+  const shadow = (errorMessage: string | undefined, createdAt?: Date) => ({ id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(errorMessage === undefined ? {} : { errorMessage }), ...(createdAt ? { createdAt } : {}) })
   const noGrant = producerShadowNotice({ connector: 'xero', reason: 'no_grant', owner: 'qoblex-native' } as never)
   const beforeCutoff = producerShadowNotice({ connector: 'xero', reason: 'before_cutoff', owner: 'qoblex-native' } as never)
-  assert.deepEqual(classifyPriorAttempts([shadow(noGrant)]), { kind: 'none' }, 'a no_grant shadow lets the posting through, as on development')
-  assert.deepEqual(classifyPriorAttempts([shadow(beforeCutoff)]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
-  assert.deepEqual(classifyPriorAttempts([shadow(undefined)]), { kind: 'held_shadow', syncLogId: 'row-shadow' }, 'no message: conservative')
+  const made = new Date('2026-12-01T10:00:00Z')
+  assert.deepEqual(classifyPriorAttempts([shadow(noGrant, made)]), { kind: 'held_shadow', syncLogId: 'row-shadow', ownerHold: false, createdAt: made })
+  assert.deepEqual(classifyPriorAttempts([shadow(beforeCutoff)]), { kind: 'held_shadow', syncLogId: 'row-shadow', ownerHold: true, createdAt: null })
+  assert.deepEqual(classifyPriorAttempts([shadow(undefined)]), { kind: 'held_shadow', syncLogId: 'row-shadow', ownerHold: true, createdAt: null }, 'no message: conservative')
+  // An owner-hold shadow is the one named when both kinds are present.
+  assert.equal((classifyPriorAttempts([{ ...shadow(noGrant, made), id: 'a' }, { ...shadow(beforeCutoff), id: 'b' }]) as { syncLogId: string }).syncLogId, 'b')
+  // The rule itself.
+  const liveFrom = new Date('2026-12-12T00:00:00Z')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: false, producedAt: made, cutoff: liveFrom }), true, 'no_grant shadow made before live-from: the documented parallel run')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: false, producedAt: new Date('2026-12-13T00:00:00Z'), cutoff: liveFrom }), false, 'no_grant after live-from (a P2 grant loss): not occupied')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: false, producedAt: liveFrom, cutoff: liveFrom }), false, 'produced AT live-from is the live side')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: false, producedAt: new Date('2030-01-01T00:00:00Z'), cutoff: null }), true, 'live-from unset: occupied')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: false, producedAt: null, cutoff: liveFrom }), true, 'unknown production time: conservative')
+  assert.equal(shadowOccupiesAtLive({ ownerHold: true, producedAt: new Date('2030-01-01T00:00:00Z'), cutoff: liveFrom }), true, 'owner hold occupies at any time')
+})
+
+test('the primitive applies the clock rule to a prior no_grant shadow: legacy (no live-from) refuses; a live verdict refuses only when the shadow predates live-from', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  const before = { syncLogId: 'row-shadow', ownerHold: false, createdAt: new Date('2019-06-01T00:00:00Z') }
+  const after = { syncLogId: 'row-shadow', ownerHold: false, createdAt: new Date('2099-06-01T00:00:00Z') }
+  const liveEnv = { [PRODUCER_HOLD_ENFORCED_ENV]: 'xero', XERO_WRITE_ALLOWED_TENANT: '4f7f0c6e-1111-4222-8333-944455556666', XERO_WRITES_LIVE_FROM: '2020-01-01T00:00:00Z' }
+  await withEnv({}, async () => {
+    await assert.rejects(() => create(recordingClient().client as never, row() as never, { priorShadow: after }), (e: unknown) => e instanceof HeldShadowOccupiedError, 'legacy: no live-from is set, so it occupies')
+  })
+  await withEnv(liveEnv, async () => {
+    await assert.rejects(() => create(recordingClient().client as never, row() as never, { priorShadow: before }), (e: unknown) => e instanceof HeldShadowOccupiedError && e.verdict === 'live')
+    assert.ok((await create(recordingClient().client as never, row() as never, { priorShadow: after })).row, 'a no_grant shadow made after live-from does not occupy')
+    await assert.rejects(() => create(recordingClient().client as never, row() as never, { priorShadow: { ...after, ownerHold: true } }), (e: unknown) => e instanceof HeldShadowOccupiedError, 'an owner hold occupies at any time')
+  })
+})
+
+test('SUBJECT-LEVEL OCCUPANCY: a document-creating type asks for a shadow of ANY content for the subject (an edited order has a new payload key and digest); other types still match by digest and key', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  await withEnv({}, async () => {
+    for (const [type, referenceType] of [['SALES_INVOICE', 'SalesOrder'], ['PURCHASE_INVOICE', 'PurchaseInvoice'], ['CREDIT_NOTE', 'SalesOrderRefund'], ['PURCHASE_CREDIT_NOTE', 'SupplierCreditNote']] as const) {
+      const { client, recorded } = recordingClient({ durableShadow: true })
+      await assert.rejects(
+        () => create(client as never, row({ type, referenceType, referenceId: 'x-1', payload: { date: '2026-06-01', _idempotencyKey: 'sales-invoice:x-1:EDITED-HASH', amount: 99 } }) as never),
+        (error: unknown) => error instanceof HeldShadowOccupiedError, type,
+      )
+      assert.equal(recorded.creates.length, 0, `${type}: nothing written`)
+      assert.equal(recorded.durableSql.length, 1)
+      assert.ok(!/payload_digest/.test(recorded.durableSql[0]!), `${type}: the question names no payload digest`)
+      assert.ok(!/keyDigest/.test(recorded.durableSql[0]!), `${type}: and no key`)
+    }
+    // Control: a non-document type keeps the content-and-key identity.
+    const { client, recorded } = recordingClient()
+    await create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'x-2', payload: { paymentId: 'p', paymentDate: '2026-06-01', _idempotencyKey: 'k' } }) as never)
+    assert.ok(/payload_digest/.test(recorded.durableSql[0]!) && /keyDigest/.test(recorded.durableSql[0]!))
+    // Control: the same edited invoice with no shadow behind it is created.
+    const control = recordingClient()
+    assert.ok((await create(control.client as never, row({ type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'x-3' }) as never)).row)
+  })
+})
+
+test('the durable question carries the live-from instant: owner-hold reasons or produced before it; legacy (none) asks no clock', async () => {
+  const { createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  const liveEnv = { [PRODUCER_HOLD_ENFORCED_ENV]: 'xero', [OUTBOUND_GRANT_ENV.xero]: TENANT, [PRODUCER_CUTOFF_ENV.xero]: '2020-01-01T00:00:00Z' }
+  await withEnv(liveEnv, async () => {
+    const { client, recorded } = recordingClient()
+    await create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'c-1', payload: { paymentId: 'p', paymentDate: '2026-06-01' } }) as never)
+    assert.ok(/first_produced_at </.test(recorded.durableSql[0]!), 'a clock term')
+    assert.ok(/reason IN/.test(recorded.durableSql[0]!), 'and the owner reasons')
+  })
+  await withEnv({}, async () => {
+    const { client, recorded } = recordingClient()
+    await create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'c-2', payload: { paymentId: 'p', paymentDate: '2026-06-01' } }) as never)
+    assert.ok(!/first_produced_at </.test(recorded.durableSql[0]!), 'no live-from set: every shadow occupies, no clock')
+  })
 })
 
 test('production never skips the durable read: a client that cannot be asked THROWS unless a test run has opted in to structural doubles', async () => {

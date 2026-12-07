@@ -98,31 +98,46 @@ export async function attachShadowSyncLog(client: object, shadowId: string, acco
 }
 
 /**
- * Whether a shadow of THIS work was recorded that OCCUPIES it: destination, operation, subject and payload digest (the table's own unique key), a reason that
- * means another writer owns the work (a configuration-failure shadow, held only because IMS's own writes were off, does not occupy), and, when the new
- * work carries an idempotency key, the same event. The digest is content identity, not event identity (it drops every underscore-prefixed key), so the key
- * is compared through the shadow's `keyDigest` summary field; a shadow written before that field existed carries none and matches on content alone.
+ * Whether a shadow of THIS work was recorded that OCCUPIES it, asked when the seam would SEND: destination, operation, subject and (unless `subjectLevel`)
+ * the payload digest (the table's own unique key). It occupies by {@link shadowOccupiesAtLive}: an owner-hold reason, or first produced before `cutoff`
+ * (the live-from instant of the live decision), or `cutoff` null (none set). A shadow of a missing grant made after the live-from instant does not.
+ *
+ * With `subjectLevel`, a shadow of ANY content for the subject and operation counts (a document-creating type, one document per subject: an edited
+ * order has a new payload-hashed key and digest but is the same invoice). Otherwise, when the new work carries an idempotency key, the same event is
+ * required: the digest is content identity, not event identity (it drops every underscore-prefixed key), so the key is compared through the shadow's
+ * `keyDigest` summary field; a shadow written before those existed carries none and matches on content alone.
  * Returns the record's id and the sync row it names when that row still exists, or null. A client that cannot run the read THROWS: "could not ask" is
  * never "none recorded".
  */
 export async function findShadowOfWork(
   client: object,
-  work: { destination: string; operations: readonly string[]; subjectType: string; subjectId: string; payload: unknown; idempotencyKey?: string },
+  work: {
+    destination: string; operations: readonly string[]; subjectType: string; subjectId: string; payload: unknown; idempotencyKey?: string
+    /** The live-from instant the live decision carries; null when the seam does not name one (every shadow then occupies). */
+    cutoff: Date | null
+    subjectLevel?: boolean
+  },
 ): Promise<{ id: string; accountingSyncLogId: string | null } | null> {
   const raw = client as ShadowRawClient
   if (typeof raw?.$queryRaw !== 'function') throw new Error('findShadowOfWork needs a client that can read outbound_shadow_writes')
   if (work.operations.length === 0) return null
-  const digest = payloadDigest(work.payload)
   const keyDigest = work.idempotencyKey ? createHash('sha256').update(work.idempotencyKey).digest('hex') : null
-  const keyMatch = keyDigest === null ? Prisma.empty : Prisma.sql` AND (summary ->> 'keyDigest' IS NULL OR summary ->> 'keyDigest' = ${keyDigest})`
+  const contentMatch = work.subjectLevel ? Prisma.empty : Prisma.sql` AND payload_digest = ${payloadDigest(work.payload)}`
+  const keyMatch = work.subjectLevel || keyDigest === null
+    ? Prisma.empty
+    : Prisma.sql` AND (summary ->> 'keyDigest' IS NULL OR summary ->> 'keyDigest' = ${keyDigest})`
+  // first_produced_at is a UTC timestamp without a zone, like `cutoff`.
+  const occupies = work.cutoff === null
+    ? Prisma.empty
+    : Prisma.sql` AND (reason IN (${Prisma.join([...SHADOW_OCCUPYING_REASONS])}) OR first_produced_at < (${work.cutoff.toISOString()}::timestamptz AT TIME ZONE 'UTC'))`
   const rows = await raw.$queryRaw<Array<{ id: string; accounting_sync_log_id: string | null; shadow_of_work?: boolean }>>(Prisma.sql`
     SELECT id,
            CASE WHEN EXISTS (SELECT 1 FROM accounting_sync_logs s WHERE s.id = outbound_shadow_writes.accounting_sync_log_id) THEN accounting_sync_log_id ELSE NULL END AS accounting_sync_log_id,
            true AS shadow_of_work
     FROM outbound_shadow_writes
     WHERE destination = ${work.destination} AND operation IN (${Prisma.join([...work.operations])})
-      AND subject_type = ${work.subjectType} AND subject_id = ${work.subjectId} AND payload_digest = ${digest}
-      AND reason IN (${Prisma.join([...SHADOW_OCCUPYING_REASONS])})${keyMatch}
+      AND subject_type = ${work.subjectType} AND subject_id = ${work.subjectId}${contentMatch}${occupies}${keyMatch}
+    ORDER BY first_produced_at
     LIMIT 1
   `)
   // The statement always returns `shadow_of_work`; a row without it is not an answer to this question.

@@ -19,6 +19,8 @@ import { config } from 'dotenv'
  *  a  shadow-is-none          classifyPriorAttempts stops returning held_shadow: arms 1 go red (a live row is queued beside the shadow)
  *  b  summary-drops-payment   shadowSummary omits paymentId: arm 4 goes red
  *  c  durable-ignores-summary findDurableShadowRecords drops the summary condition: the "another payment" half of arm 4 goes red
+ *  d  no-grant-never-occupies findShadowOfWork / shadowOccupiesAtLive treat only the owner reasons as occupying (the old rule): the parallel-run test goes red
+ *  e  digest-only-identity    SUBJECT_OCCUPIED_SYNC_TYPES is empty: the edited-document test goes red
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
@@ -213,7 +215,7 @@ test('EVERY creator, and RETENTION: with the hold off, a recorded shadow of the 
   })
 })
 
-test('a shadow held only by a CONFIGURATION failure (no grant) does not occupy: once the grant is back the same posting goes live, through the enqueue, the facade and the primitive', { skip }, async (t) => {
+test('a no_grant shadow made AFTER live-from (a grant lost in P2, nobody else owned it) does not occupy: once the grant is back the same posting goes live, through the enqueue, the facade and the primitive', { skip }, async (t) => {
   const d = await deps()
   const ids = { tx: `HSHAD-cfg-${randomUUID()}`, fac: `HSHAD-cfgf-${randomUUID()}`, prim: `HSHAD-cfgp-${randomUUID()}` }
   t.after(() => cleanup(d.db, Object.values(ids)))
@@ -272,4 +274,67 @@ test('a FOLLOW-UP enqueue over a shadow of the same work, after the hold lifts, 
   assert.equal(after.enqueued, true, 'terminal and not owed by IMS: not a refusal that would FAIL and re-run the parent')
   assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: orderId } }), 1, 'no live row beside the shadow')
   assert.equal(await d.db.activityLog.count({ where: { action: 'accounting_enqueue_refused_held_shadow', description: { contains: orderId } } }), 1)
+})
+
+// Backdate a subject's shadows (record and sync row) to before LIVE_ENV's live-from instant (2020-01-01), the state of a shadow made in the parallel run.
+async function backdate(d: Deps, referenceId: string) {
+  await d.db.$executeRaw`UPDATE outbound_shadow_writes SET first_produced_at = '2019-06-01T00:00:00' WHERE subject_id = ${referenceId}`
+  await d.db.$executeRaw`UPDATE accounting_sync_logs SET "createdAt" = '2019-06-01T00:00:00' WHERE "referenceId" = ${referenceId}`
+}
+
+test('THE DOCUMENTED PARALLEL RUN: a shadow made with NO grant and NO live-from (reason no_grant) occupies once the hold lifts, because it was produced before live-from; through the enqueue, the facade and (after retention) the durable record', { skip }, async (t) => {
+  const d = await deps()
+  const ids = { tx: `HSHAD-par-${randomUUID()}`, fac: `HSHAD-parf-${randomUUID()}`, prim: `HSHAD-parp-${randomUUID()}` }
+  t.after(() => cleanup(d.db, Object.values(ids)))
+  const { HeldShadowOccupiedError } = await import('../../lib/domain/accounting/sync-log-row.ts')
+  await withSettings(d.db, async () => {
+    for (const [id, key] of [[ids.tx, 'par-1'], [ids.fac, 'par-2']] as const) {
+      const first = await withEnv(HELD, () => (id === ids.tx ? enqueueTx(d, id, key) : facade(d, id, key)))
+      assert.equal(first.reason, 'shadowed', 'PRECONDITION: shadowed for want of a grant, the agreed parallel-run state')
+      const record = await d.db.outboundShadowWrite.findMany({ where: { subjectId: id }, select: { reason: true } })
+      assert.deepEqual(record.map((r: { reason: string }) => r.reason), ['no_grant'])
+      await backdate(d, id)
+      const after = await withEnv(LIVE_ENV, () => (id === ids.tx ? enqueueTx(d, id, key) : facade(d, id, key)))
+      assert.equal(after.queued, false, `${id}: refused, the incumbent owns it`)
+      assert.equal(after.reason, 'refused')
+      assert.deepEqual((await rowsOf(d, id)).map((r) => r.status), ['CANCELLED'], 'no live row beside the shadow')
+    }
+    // After retention (the sync row gone) the durable record still occupies.
+    const make = () => d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
+      connector: 'xero', type: 'INVOICE_PAYMENT', status: 'PENDING', referenceType: 'SalesOrder', referenceId: ids.prim, payload: { paymentId: 'p', paymentDate: '2026-06-01' },
+    }))
+    await withEnv(HELD, make)
+    await backdate(d, ids.prim)
+    await d.db.accountingSyncLog.deleteMany({ where: { referenceId: ids.prim } })
+    await withEnv(LIVE_ENV, async () => { await assert.rejects(make, (e: unknown) => e instanceof HeldShadowOccupiedError) })
+  })
+})
+
+test('SUBJECT-LEVEL: once the hold stops shadowing, an EDITED document (new payload, new payload-hashed key and digest) is refused over the shadow of the same subject, and a different subject is not', { skip }, async (t) => {
+  const d = await deps()
+  const orderId = `HSHAD-sub-${randomUUID()}`
+  const billId = `HSHAD-bill-${randomUUID()}`
+  const otherId = `HSHAD-subo-${randomUUID()}`
+  t.after(() => cleanup(d.db, [orderId, billId, otherId]))
+  const { HeldShadowOccupiedError } = await import('../../lib/domain/accounting/sync-log-row.ts')
+  const { accountingPayloadKey } = await import('../../lib/accounting/payload-key.ts')
+  const document = (type: 'SALES_INVOICE' | 'PURCHASE_INVOICE', referenceType: string, referenceId: string, total: number) => {
+    const payload = { date: '2026-06-01', total, lines: [{ description: 'x', amount: total }] }
+    return d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
+      connector: 'xero', type, status: 'PENDING', referenceType, referenceId,
+      payload: { ...payload, _idempotencyKey: accountingPayloadKey(`doc:${referenceId}`, payload) },
+    }))
+  }
+  // A sales invoice (hold no longer enforced: legacy) and a bill (live, IMS-owned in P2).
+  assert.ok((await withEnv(OWNED_ELSEWHERE, () => document('SALES_INVOICE', 'SalesOrder', orderId, 10))).shadowed, 'PRECONDITION: the invoice was shadowed')
+  assert.ok((await withEnv(OWNED_ELSEWHERE, () => document('PURCHASE_INVOICE', 'PurchaseInvoice', billId, 10))).shadowed, 'PRECONDITION: the bill was shadowed')
+  await withEnv({}, async () => {
+    await assert.rejects(() => document('SALES_INVOICE', 'SalesOrder', orderId, 12), (e: unknown) => e instanceof HeldShadowOccupiedError, 'the edited order is the same invoice')
+    assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: orderId } }), 1, 'nothing written')
+    assert.ok((await document('SALES_INVOICE', 'SalesOrder', otherId, 10)).row, 'CONTROL: another order with the same content is created')
+  })
+  await withEnv(LIVE_ENV, async () => {
+    await assert.rejects(() => document('PURCHASE_INVOICE', 'PurchaseInvoice', billId, 12), (e: unknown) => e instanceof HeldShadowOccupiedError, 'the edited bill is the same bill')
+    assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: billId } }), 1, 'nothing written')
+  })
 })

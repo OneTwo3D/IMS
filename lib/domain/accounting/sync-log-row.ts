@@ -8,6 +8,7 @@ import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { shadowOccupiesAtLive } from '@/lib/security/producer-disposition-constants'
 import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import {
@@ -57,6 +58,12 @@ export class DateUnknownPayloadNotShadowedError extends Error {
  * a live row beside the shadow would double-post what the incumbent owns. Thrown BEFORE anything is written, so the caller's
  * transaction is intact; the two enqueues turn it into a refusal with nothing sent.
  */
+/**
+ * The sync types that CREATE a document, one per subject: a sales invoice (subject: the sales order), a bill (the purchase invoice), a sales and a
+ * supplier credit note (the refund, the supplier credit note). A shadow of any content for the same subject and operation occupies it.
+ */
+export const SUBJECT_OCCUPIED_SYNC_TYPES: ReadonlySet<string> = new Set(['SALES_INVOICE', 'PURCHASE_INVOICE', 'CREDIT_NOTE', 'PURCHASE_CREDIT_NOTE'])
+
 export class HeldShadowOccupiedError extends Error {
   constructor(public readonly priorShadowSyncLogId: string, public readonly verdict: 'live' | 'legacy') {
     super(`A shadow (sync row ${priorShadowSyncLogId}) already holds this posting and the hold no longer shadows it (${verdict}). Nothing was queued.`)
@@ -115,9 +122,9 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
     createInSavepoint?: boolean
     /**
      * The caller's prior-attempt read found this HELD_SHADOW row. A repeat shadow is still recorded (the hold is on);
-     * a verdict that would SEND throws {@link HeldShadowOccupiedError} before any write.
+     * a verdict that would SEND throws {@link HeldShadowOccupiedError} before any write when the shadow occupies (see shadowOccupiesAtLive).
      */
-    priorShadowSyncLogId?: string
+    priorShadow?: { syncLogId: string; ownerHold: boolean; createdAt: Date | null }
   },
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
@@ -196,7 +203,12 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // A payload that says its document date is unknown (today's date stands in for it) may only be RECORDED as a shadow: queued live, today's date would re-date a posted invoice in the ledger.
   // Refused whatever the writer map says, so a later ownership change cannot turn the flag into a send. Nothing is written; the caller's transaction rolls back.
   if (verdict.kind !== 'shadow' && payloadDateIsUnknown(data.payload)) throw new DateUnknownPayloadNotShadowedError(String(data.type), verdict.kind)
-  if (verdict.kind !== 'shadow' && options?.priorShadowSyncLogId) throw new HeldShadowOccupiedError(options.priorShadowSyncLogId, verdict.kind)
+  // The live-from instant the shadows are measured against: the live decision carries it; any other sending verdict (legacy) has none set.
+  const sendsFrom = verdict.kind === 'live' ? verdict.decision.cutoff : null
+  if (verdict.kind !== 'shadow' && options?.priorShadow
+    && shadowOccupiesAtLive({ ownerHold: options.priorShadow.ownerHold, producedAt: options.priorShadow.createdAt, cutoff: sendsFrom })) {
+    throw new HeldShadowOccupiedError(options.priorShadow.syncLogId, verdict.kind)
+  }
   // THE DURABLE HALF, FOR EVERY CREATOR: when the seam would SEND, a recorded shadow of exactly this work occupies the posting, whether or not the caller
   // looked, and whether or not the shadow's sync row still exists. Covers the follow-up enqueue, which has its own live-row check and never read shadows.
   // EXCEPT the daily batches (subject DailyBatch): their shadows are a deliberate held state with their own rules (the rows a shadowed batch was built
@@ -213,6 +225,10 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
       payload: { type: String(data.type), payload: data.payload },
+      cutoff: sendsFrom ?? null,
+      // A document-creating type has ONE document per subject: a shadow of any content for it occupies (the payload-hashed keys of an edited order are new
+      // keys and new digests, so identity by content or key would walk past the shadow and post a second document once the hold stops shadowing).
+      subjectLevel: SUBJECT_OCCUPIED_SYNC_TYPES.has(String(data.type)),
       ...(typeof eventKey === 'string' && eventKey !== '' ? { idempotencyKey: eventKey } : {}),
     })
     if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(the sync row has expired; shadow record ${found.id})`, verdict.kind)
