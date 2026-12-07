@@ -266,6 +266,10 @@ type ScheduledInvariantCheckDependencies = {
   getPreviousCriticalFindingsHash?: () => Promise<string | null>
   setCriticalFindingsHash?: (hash: string | null) => Promise<void>
   commitWarningBaseline?: typeof commitWarningBaseline
+  /** Raise the lost store-credit allocation Exceptions rows (a WRITE). Only the cron route passes true; the readiness gate and the preflight are read only and leave it off. */
+  raiseStoreCreditRows?: boolean
+  /** Test seam for the writer above. */
+  raiseLostStoreCreditAllocations?: () => Promise<unknown>
 }
 
 const EMPTY_SUMMARY: InvariantReportSummary = {
@@ -441,9 +445,9 @@ export async function runScheduledInvariantCheck(
     runAccountingReport(),
     runSalesReport(),
   ])
-  // The scheduled WRITER of the lost store-credit allocation rows (the report itself is read only). Only on a real run: a test that injects its own accounting report gets no database call.
-  const storeCreditRaiseError: string | null = dependencies.runAccountingReport === undefined
-    ? await import('@/lib/connectors/xero/store-credit-settlement-sweep').then((m) => m.raiseLostStoreCreditAllocations()).then(() => null, (error: unknown) => normalizeError(error))
+  // The scheduled WRITER of the lost store-credit allocation rows (the report itself is read only). Only when the caller asks for it explicitly (the cron route): the readiness gate and the preflight write nothing.
+  const storeCreditRaiseError: string | null = dependencies.raiseStoreCreditRows === true
+    ? await (dependencies.raiseLostStoreCreditAllocations ?? (() => import('@/lib/connectors/xero/store-credit-settlement-sweep').then((m) => m.raiseLostStoreCreditAllocations())))().then(() => null, (error: unknown) => normalizeError(error))
     : null
   const inventory = inventoryResult.status === 'fulfilled' ? inventoryResult.value : null
   const accounting = accountingResult.status === 'fulfilled' ? accountingResult.value : null
