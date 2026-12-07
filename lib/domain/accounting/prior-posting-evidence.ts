@@ -372,3 +372,15 @@ export const HELD_SHADOW_OPERATOR_NEXT_STEP = withLedgerCheck(
   'If the document is already there, nothing more is needed. If it is genuinely missing, post it there by hand and mark '
   + 'the posting handled in IMS; there is no button that sends it from IMS.',
 )
+
+/** The remedy text on the posting refusal for a posting that sits over a shadow (named by its sync row or shadow record). */
+export function heldShadowRemedy(shadowRef: string): string {
+  return `This posting was held during the parallel run (shadow sync row ${shadowRef}): the incumbent system owns it. `
+    + `Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`
+}
+
+/** The activity-log description for a follow-up answered as settled because a shadow of the same work is on record. */
+export function describeHeldShadowFollowUp(params: { type: string; referenceType: string; referenceId: string }): string {
+  return `NOTHING WAS SENT. This ${params.type} for ${params.referenceType} ${params.referenceId} was held during the parallel run (a shadow of the same work is on record): `
+    + `the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`
+}

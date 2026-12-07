@@ -13,7 +13,7 @@ import { getRateLimitBackoffMs, isRateLimitError, localBudgetDeferMs, rateLimitD
 import { pendingDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
 import { isOutboundWriteHeldError } from '@/lib/security/outbound-write-grant'
-import { HELD_SHADOW_OPERATOR_NEXT_STEP } from '@/lib/domain/accounting/prior-posting-evidence'
+import { describeHeldShadowFollowUp } from '@/lib/domain/accounting/prior-posting-evidence'
 import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { isUsableImsRate } from '@/lib/domain/accounting/foreign-currency-rate-guard'
@@ -1815,8 +1815,7 @@ export async function enqueueFollowUpSyncLog(
         action: 'accounting_enqueue_refused_held_shadow',
         tag: 'accounting',
         level: 'WARNING',
-        description: `NOTHING WAS SENT. This ${type} for ${referenceType} ${referenceId} was held during the parallel run (a shadow of the same work is on record): `
-          + `the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`,
+        description: describeHeldShadowFollowUp({ type, referenceType, referenceId }),
         metadata: { type, referenceType, referenceId, reason: 'held_shadow' },
       })
       return FOLLOW_UPS_ENQUEUED

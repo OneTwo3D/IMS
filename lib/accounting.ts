@@ -26,7 +26,7 @@ import {
   describeAssertedPriorAttempt,
   describeBlockedPriorAttempt,
   describeHeldShadowOccupied,
-  HELD_SHADOW_OPERATOR_NEXT_STEP,
+  heldShadowRemedy,
   describeUnresolvedPriorAttempt,
   isIdempotencyKeyIndexCollision,
   PRIOR_ATTEMPT_SELECT,
@@ -1838,9 +1838,7 @@ export async function queueAccountingSyncTx(
       })
       return answer({ queued: false, reason: 'refused' }, context.connector, {
         reason: 'held_shadow_prior_attempt',
-        remedy:
-          `This posting was held during the parallel run (shadow sync row ${error.priorShadowSyncLogId}): the incumbent system owns it. `
-          + `Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`,
+        remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },
       })
     }
