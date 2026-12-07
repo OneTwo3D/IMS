@@ -368,6 +368,7 @@ export function describeHeldShadowOccupied(params: {
  * the shadowed one (a fixed key reused across the go-live instant, a document date edited across it): the refusal is the safe answer and the
  * ledger is the judge.
  */
-export const HELD_SHADOW_OPERATOR_NEXT_STEP =
-  'Check the accounting system. If the document is there, nothing more is needed. If it is genuinely missing, post it there by hand and mark '
-  + 'the posting handled in IMS; there is no button that sends it from IMS.'
+export const HELD_SHADOW_OPERATOR_NEXT_STEP = withLedgerCheck(
+  'If the document is already there, nothing more is needed. If it is genuinely missing, post it there by hand and mark '
+  + 'the posting handled in IMS; there is no button that sends it from IMS.',
+)
