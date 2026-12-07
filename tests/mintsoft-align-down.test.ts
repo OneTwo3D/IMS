@@ -330,3 +330,14 @@ test('unlinked orders older than 14 days are the ones that raise an operator row
   assert.match(text, /32 days/)
   assert.doesNotMatch(text, /mintsoft/i)
 })
+
+test('planMintsoftAlignDown holds while ASN creation is shadowed: an ASN made by hand is not in IMS, so zero pending is not "no inbound"', () => {
+  const decision = planMintsoftAlignDown(baseInput({ openAsnPendingQty: 0, asnCreateShadowNotice: 'writes to Mintsoft are held' }))
+  assert.equal(decision.action, 'hold')
+  assert.match((decision as { reason: string }).reason, /cannot be known while ASN creation is held/)
+  assert.match((decision as { reason: string }).reason, /writes to Mintsoft are held/)
+})
+
+test('planMintsoftAlignDown control: with ASN creation live (no notice) a zero pending quantity does not hold', () => {
+  assert.notEqual(planMintsoftAlignDown(baseInput({ openAsnPendingQty: 0, asnCreateShadowNotice: null })).action, 'hold')
+})

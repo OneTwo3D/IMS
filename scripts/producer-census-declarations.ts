@@ -546,6 +546,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Queues PURCHASE_INVOICE_UPDATE when a posted bill changes.'),
   d('lib/domain/sales/allocation-service.ts::reverseOrphanedAllocationPostingInner::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues ALLOCATION_REVERSAL for an orphaned allocation posting.'),
+  d('lib/domain/sales/allocation-service.ts::recordShadowedOrphanReversal::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
+    'Queues ALLOCATION_REVERSAL only when the producer hold would shadow it (the order\'s A2 debit is the incumbent\'s): the enqueue records the shadow instead of queuing.'),
   d('lib/domain/sales/refund-reservation-release-outbox.ts::scheduleRefundReservationReleaseOutbox::enqueueIntegrationOutbox#1', 'internal', 'refund-reservation-release', 'queue-producer', 'not-applicable',
     'Internal: releases a stock reservation after a refund.'),
   d('lib/domain/sales/refund-reservation-release-outbox.ts::scheduleRefundUnmatchedWarningOutbox::enqueueIntegrationOutbox#1', 'internal', 'refund-unmatched-warning', 'queue-producer', 'not-applicable',

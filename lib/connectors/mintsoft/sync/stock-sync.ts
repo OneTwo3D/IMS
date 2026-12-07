@@ -110,6 +110,7 @@ import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floo
 import type { FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { businessDateYmd } from '@/lib/business-date'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
+import { mintsoftAsnCreateShadowNotice } from '@/lib/connectors/mintsoft/producer-seam'
 
 /**
  * Codex P2 (6oyu.1): an applied alignment changes IMS on-hand, so the storefront
@@ -2665,6 +2666,7 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
     ...(reasonState.inventoryAccountMissing ? { inventoryAccountMissing: true } : {}),
     thresholds: parseMintsoftThresholds(params.binding.discrepancyThresholds),
     openAsnPendingQty,
+    asnCreateShadowNotice: mintsoftAsnCreateShadowNotice(),
     inFlightDispatchQty: inFlightDispatch.qty,
     unlinkedOrderQty: inFlightDispatch.unlinkedQty,
     ignoredDiscrepancy: ignoredDiscrepancy != null,

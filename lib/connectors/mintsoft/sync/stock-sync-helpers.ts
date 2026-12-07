@@ -474,6 +474,12 @@ export type MintsoftAlignDownInput = {
    */
   openAsnPendingQty: number
   /**
+   * Set (the operator sentence) while ASN creation from IMS is shadowed by the producer-side hold: ASNs are then made by hand in the warehouse's
+   * system and IMS holds no map of them, so `openAsnPendingQty` reads zero whether or not stock is inbound. Absence of an ASN is not evidence of
+   * none: the plan holds rather than writing off what may be receipt timing. Absent / null = ASNs are created by IMS and the map is complete.
+   */
+  asnCreateShadowNotice?: string | null
+  /**
    * Units the WMS has despatched (or may have: the despatch sweep gave up on the order, or the cached WMS
    * status is missing or stale) that IMS has not yet recorded as SHIPPED: they still sit in IMS on-hand and reservedQty, while Mintsoft has already taken
    * them off its balance. A positive value means a lower Mintsoft balance can be an unrecorded despatch, so
@@ -623,6 +629,13 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     return {
       action: 'hold',
       reason: 'Delta breaches the discrepancy thresholds; deltas this large stay manual.',
+    }
+  }
+
+  if (input.asnCreateShadowNotice) {
+    return {
+      action: 'hold',
+      reason: `Inbound ASNs for this product cannot be known while ASN creation is held (${input.asnCreateShadowNotice}): an ASN made by hand in the warehouse's system is not in IMS, so the lower Mintsoft balance may be receipt timing, not shrinkage. Align-down resumes when IMS creates the ASNs itself.`,
     }
   }
 

@@ -3215,7 +3215,17 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         for (const row of [...order.shipments, ...order.refunds]) remaining = remaining.sub(toDecimal(row.allocatedReliefAmount ?? 0))
         return remaining
       }
-      const open = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && openAmount(order).greaterThan(0))
+      const openCandidates = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && openAmount(order).greaterThan(0))
+      // An order whose A2 debit was a shadow (the incumbent owns it) already has the reversal recorded as a shadow by the reversal itself, and
+      // it never records relief, so it would be retried (and shadowed again) every night and crowd out the orders IMS owes. A client that cannot
+      // read the record leaves the order in the retry.
+      let shadowedReversalOrderIds = new Set<string>()
+      if (openCandidates.length > 0) {
+        try {
+          shadowedReversalOrderIds = new Set((await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrder', exactIds: openCandidates.map((order) => order.id), operations: [destinationAndOperationForSyncType('ALLOCATION_REVERSAL')?.operation ?? 'inventory.journals'], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }], { onePerSubject: true })).map((record) => record.subjectId))
+        } catch { /* ask again tomorrow */ }
+      }
+      const open = openCandidates.filter((order) => !shadowedReversalOrderIds.has(order.id))
       // An order that fails the open-debit pre-filter (relieved by shipments, refunds or earlier reversals) never reaches the reversal, so its
       // refusal rows (the retry's, an INVOICE-basis trim's, an unclaimed manual trim's) are cleared here: nothing is open for them to be about.
       const notOpenIds = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && !open.includes(order)).map((order) => order.id)
