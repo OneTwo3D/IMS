@@ -293,6 +293,48 @@ test('flags reversed payment when only a partial credit note covers the posted r
   assert.ok(codes.includes('revenue_posted_without_payment'))
 })
 
+// Held by the parallel run: a shadowed batch stamps the order, and a shadowed credit note never sets a credit-note id.
+function heldRows(durable: string[] | undefined, over: Record<string, unknown> = {}): AccountingInvariantRows {
+  const rows = cleanRows()
+  rows.salesOrders[0] = {
+    ...rows.salesOrders[0],
+    paidAt: null,
+    refunds: [],
+    shipments: [],
+    revenueDeferredBatchRef: 'A1-2026-12-01',
+    inventoryAllocatedBatchRef: 'A2-2026-12-01',
+    ...over,
+  }
+  rows.postedShipments = []
+  rows.syncLogs = []
+  if (durable) rows.durablyShadowedBatchRefs = durable
+  return rows
+}
+
+test('a reversed payment on an order whose every batch is durably shadowed is a held warning, not a critical', () => {
+  const finding = evaluateAccountingInvariantRows(heldRows(['A1-2026-12-01', 'A2-2026-12-01'])).find((f) => f.code === 'revenue_posted_without_payment')
+  assert.ok(finding, 'still reported')
+  assert.equal(finding?.severity, 'warning')
+  assert.match(finding?.message ?? '', /held as shadows/)
+})
+
+test('the held downgrade needs the durable record for EVERY posting leg', () => {
+  for (const durable of [undefined, [], ['A1-2026-12-01'], ['A2-2026-12-01']]) {
+    const finding = evaluateAccountingInvariantRows(heldRows(durable)).find((f) => f.code === 'revenue_posted_without_payment')
+    assert.equal(finding?.severity, 'critical', JSON.stringify(durable))
+  }
+  const noRef = evaluateAccountingInvariantRows(heldRows(['A1-2026-12-01', 'A2-2026-12-01'], { revenueDeferredBatchRef: null })).find((f) => f.code === 'revenue_posted_without_payment')
+  assert.equal(noRef?.severity, 'critical')
+})
+
+test('a shipment journal resting on the order keeps the finding critical even when the batches are shadowed', () => {
+  const rows = cleanRows()
+  rows.salesOrders[0] = { ...rows.salesOrders[0], paidAt: null, refunds: [], revenueDeferredBatchRef: 'A1-2026-12-01', inventoryAllocatedBatchRef: 'A2-2026-12-01' }
+  rows.durablyShadowedBatchRefs = ['A1-2026-12-01', 'A2-2026-12-01']
+  const finding = evaluateAccountingInvariantRows(rows).find((f) => f.code === 'revenue_posted_without_payment')
+  assert.equal(finding?.severity, 'critical')
+})
+
 test('does not flag posted revenue while payment is still present', () => {
   const rows = cleanRows()
   rows.salesOrders[0] = { ...rows.salesOrders[0], paidAt: A1_DATE, refunds: [] }
@@ -783,6 +825,29 @@ test('accounting row collection selects staged orders, posted shipments, and syn
       ],
     },
   )
+})
+
+test('the collector asks the durable shadow record only for the unpaid orders batches, and a failed read proves nothing', async () => {
+  const order = { id: 'o1', paidAt: null, revenueDeferredBatchRef: 'A1-x', inventoryAllocatedBatchRef: ' A2-x ' }
+  const paid = { id: 'o2', paidAt: new Date(), revenueDeferredBatchRef: 'A1-paid', inventoryAllocatedBatchRef: null }
+  const make = (queryRaw?: (...args: unknown[]) => Promise<unknown>) => ({
+    salesOrder: { findMany: async () => [order, paid] },
+    shipment: { findMany: async () => [] },
+    accountingSyncLog: { findMany: async () => [] },
+    salesOrderRefund: { findMany: async () => [] },
+    ...(queryRaw ? { $queryRaw: queryRaw } : {}),
+  }) as unknown as Parameters<typeof collectAccountingInvariantRows>[0]
+  let sql = ''
+  const ok = await collectAccountingInvariantRows(make(async (query: unknown) => {
+    sql = JSON.stringify(query)
+    return [{ id: 'w1', operation: 'inventory.journals', subject_type: 'DailyBatch', subject_id: 'A1-x', occurrences: 1 }]
+  }), { syncLogRetentionMonths: 6 })
+  assert.deepEqual(ok.durablyShadowedBatchRefs, ['A1-x'])
+  assert.ok(sql.includes('A1-x') && sql.includes('A2-x') && !sql.includes('A1-paid'))
+  const failed = await collectAccountingInvariantRows(make(async () => { throw new Error('no table') }), { syncLogRetentionMonths: 6 })
+  assert.deepEqual(failed.durablyShadowedBatchRefs, [])
+  const none = await collectAccountingInvariantRows(make(), { syncLogRetentionMonths: 6 })
+  assert.deepEqual(none.durablyShadowedBatchRefs, [])
 })
 
 // --- scjz.75: A1 deferred revenue == Group-B recognized revenue tie-out ---

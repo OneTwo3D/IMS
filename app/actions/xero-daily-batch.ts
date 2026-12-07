@@ -379,6 +379,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
   const bReversalSyncsByOrder = new Map<string, Array<{ payload: unknown; payloadAccountNets?: unknown; refundId?: string | null }>>()
   const bRefundsByOrder = new Map<string, Array<{ id: string; unearnedReversedAmount: unknown; accountingRetryRequired?: boolean | null; shadowed?: boolean }>>()
   const bReversalStandingRowsByOrder = new Map<string, UnearnedReversalSyncRow[]>()
+  const bShadowedRefundIds = new Set<string>()
   const unearnedReversalWarnings: string[] = []
   const bShippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
   const bRefundedUnshippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
@@ -388,9 +389,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
       where: { orderId: { in: bOrderIds } },
       select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true },
     })
-    const bShadowedRefundIds = new Set(
-      bRefunds.length === 0 ? [] : (await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrderRefund', exactIds: bRefunds.map((refund) => refund.id), operations: ['inventory.journals'] }])).map((record) => record.subjectId),
-    )
+    for (const record of bRefunds.length === 0 ? [] : await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrderRefund', exactIds: bRefunds.map((refund) => refund.id), operations: ['inventory.journals'] }])) bShadowedRefundIds.add(record.subjectId)
     for (const refund of bRefunds) bRefundsByOrder.set(refund.orderId, [...(bRefundsByOrder.get(refund.orderId) ?? []), { ...refund, shadowed: bShadowedRefundIds.has(refund.id) }])
     const bRefundIdToOrderId = new Map(bRefunds.map((refund) => [refund.id, refund.orderId]))
     // o3d-3la07 (M6, D3: REPORT-ONLY): the same read width and the same counted set as the cron's
@@ -492,7 +491,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
     )
     const unearnedReport = describeUnearnedReversalReport(
       getSalesOrderReference({ id: orderId, ...order }),
-      unearnedReversalStandingReport(bReversalStandingRowsByOrder.get(orderId) ?? []),
+      unearnedReversalStandingReport(bReversalStandingRowsByOrder.get(orderId) ?? [], bShadowedRefundIds),
     )
     if (unearnedReport) unearnedReversalWarnings.push(unearnedReport)
     // o3d-oyur (Codex r2 HIGH): same as the sync - the order's shipments are not journaled while a counted reversal is unreadable, so none is previewed.

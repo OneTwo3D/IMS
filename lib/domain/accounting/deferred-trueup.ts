@@ -28,6 +28,7 @@
 import {
   UNPROVEN_CANCELLED_WHERE,
   WORK_SLOT_OCCUPIED_WHERE,
+  isShadowedObligation,
   ledgerStanding,
   workSlotStanding,
   type LedgerStandingRow,
@@ -201,22 +202,36 @@ export type UnearnedReversalStandingReport = {
   assertedCounted: string[]
   /** NOT counted although they may have reached the ledger (asserted NOT_POSTED / unproven CANCELLED). */
   mayHavePostedNotCounted: string[]
+  /**
+   * NOT counted: a reversal IMS recorded as a shadow (the producer hold; IMS sent nothing and the incumbent system owns it), for a
+   * refund whose shadow the DURABLE record proves. Reported apart from `mayHavePostedNotCounted` because "cancelled but may have
+   * reached the ledger" is the wrong sentence for a row that never could have been sent by IMS; it is still a warning, since the
+   * incumbent system may have posted it.
+   */
+  heldShadowNotCounted: string[]
 }
 
 /** The rows an order's netting rests on that are not ledger facts. Empty when there are none. */
-export function unearnedReversalStandingReport(rows: UnearnedReversalSyncRow[]): UnearnedReversalStandingReport {
+export function unearnedReversalStandingReport(
+  rows: UnearnedReversalSyncRow[],
+  /** Refund ids whose shadow the durable record proves. Absent or empty: a shadow row reads as it always did (unproven cancelled). */
+  durablyShadowedRefundIds: ReadonlySet<string> = new Set(),
+): UnearnedReversalStandingReport {
   const counted = new Set(countedUnearnedReversalRows(rows).map((row) => row.id))
   const assertedCounted: string[] = []
   const mayHavePostedNotCounted: string[] = []
+  const heldShadowNotCounted: string[] = []
   for (const row of rows) {
     const standing = ledgerStanding(row)
     if (counted.has(row.id)) {
       if (standing === 'ASSERTED_POSTED') assertedCounted.push(row.id)
+    } else if (isShadowedObligation(row) && row.referenceType === 'SalesOrderRefund' && durablyShadowedRefundIds.has(row.referenceId)) {
+      heldShadowNotCounted.push(row.id)
     } else if (standing !== 'PROVEN_NOT_POSTED') {
       mayHavePostedNotCounted.push(row.id)
     }
   }
-  return { assertedCounted, mayHavePostedNotCounted }
+  return { assertedCounted, mayHavePostedNotCounted, heldShadowNotCounted }
 }
 
 /** The operator-facing sentence for one order, or null when its netting rests on ledger facts alone. */
@@ -224,13 +239,16 @@ export function describeUnearnedReversalReport(
   orderRef: string,
   report: UnearnedReversalStandingReport,
 ): string | null {
-  if (report.assertedCounted.length === 0 && report.mayHavePostedNotCounted.length === 0) return null
+  if (report.assertedCounted.length === 0 && report.mayHavePostedNotCounted.length === 0 && report.heldShadowNotCounted.length === 0) return null
   const parts: string[] = []
   if (report.assertedCounted.length > 0) {
     parts.push(`sync log(s) ${report.assertedCounted.join(', ')} were settled as posted by an OPERATOR and are COUNTED as unearned revenue already reversed on their queued figure, which was not verified against the ledger`)
   }
   if (report.mayHavePostedNotCounted.length > 0) {
     parts.push(`sync log(s) ${report.mayHavePostedNotCounted.join(', ')} are cancelled but may have reached the ledger and are NOT counted, so the true-up may recognise revenue a reversal already took out`)
+  }
+  if (report.heldShadowNotCounted.length > 0) {
+    parts.push(`sync log(s) ${report.heldShadowNotCounted.join(', ')} are shadows held by the parallel run (IMS sent no reversal; the incumbent system owns it) and are NOT counted, so a true-up IMS posts once the hold is lifted may recognise revenue the incumbent system's reversal already took out`)
   }
   return `Order ${orderRef}: the deferred-revenue true-up netted UNEARNED_REV_REVERSAL rows it cannot vouch for - ${parts.join('; ')}. The arithmetic is unchanged (report only); check the unearned revenue account for this order.`
 }
