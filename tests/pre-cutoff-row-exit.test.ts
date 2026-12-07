@@ -17,7 +17,7 @@ const FLOOR = new Date('2026-12-01T00:00:00Z')
 const NOW = new Date('2026-12-07T12:00:00Z')
 const row = (over: Partial<PreCutoffExitRow> = {}): PreCutoffExitRow => ({
   connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', createdAt: new Date('2026-11-20T00:00:00Z'),
-  externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null, attemptRevision: 0, processingStartedAt: null, ...over,
+  externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null, attemptRevision: 0, claimStartedAt: null, ...over,
 })
 const refused = (over: Partial<PreCutoffExitRow>, floor: Date | null = FLOOR) => {
   const verdict = classifyPreCutoffRow(row(over), floor, NOW)
@@ -27,7 +27,7 @@ const refused = (over: Partial<PreCutoffExitRow>, floor: Date | null = FLOOR) =>
 
 test('a never-sent PENDING, FAILED or stale PROCESSING row created before the cut-off is eligible', () => {
   for (const status of ['PENDING', 'FAILED', 'PROCESSING']) {
-    assert.equal(classifyPreCutoffRow(row({ status, attemptRevision: status === 'PENDING' ? 0 : 2, processingStartedAt: status === 'PROCESSING' ? new Date('2026-11-25T00:00:00Z') : null }), FLOOR, NOW).eligible, true, status)
+    assert.equal(classifyPreCutoffRow(row({ status, attemptRevision: status === 'PENDING' ? 0 : 2, claimStartedAt: status === 'PROCESSING' ? new Date('2026-11-25T00:00:00Z') : null }), FLOOR, NOW).eligible, true, status)
   }
   assert.equal(classifyPreCutoffRow(row({ type: 'DAILY_BATCH_REVENUE_DEFERRAL' }), FLOOR, NOW).eligible, true)
 })
@@ -45,7 +45,7 @@ test('refused: not before the cut-off, no cut-off, terminal status, settled basi
   assert.match(refused({ status: 'SYNCED' }), /already SYNCED/)
   assert.match(refused({ status: 'CANCELLED' }), /already CANCELLED/)
   assert.match(refused({ settlementBasis: 'OPERATOR_ASSERTION' }), /settlement basis/)
-  assert.match(refused({ status: 'PROCESSING', processingStartedAt: new Date(NOW.getTime() - 60_000) }), /recently/)
+  assert.match(refused({ status: 'PROCESSING', claimStartedAt: new Date(NOW.getTime() - 60_000) }), /recently/)
   assert.match(refused({ connector: 'quickbooks' }), /not Xero/)
   assert.match(refused({ type: 'INVOICE_PDF' }), /not judged by the Xero cut-off/)
   assert.match(refused({ type: 'TAX_RATE_SYNC' }), /not judged by the Xero cut-off/)

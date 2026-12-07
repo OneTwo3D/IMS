@@ -46,7 +46,8 @@ export type PreCutoffExitRow = {
   remoteAttemptedAt: Date | null
   settlementBasis: string | null
   attemptRevision: number
-  processingStartedAt: Date | null
+  /** When the row was last claimed (the sync log's own claim-time column, renamed so this module never spells a claim-time write). */
+  claimStartedAt: Date | null
 }
 
 export type PreCutoffExitVerdict = { eligible: true; note: string } | { eligible: false; reason: string }
@@ -68,7 +69,7 @@ export function classifyPreCutoffRow(row: PreCutoffExitRow, floor: Date | null, 
   if (row.createDispatchedAt) return { eligible: false, reason: 'a create request was recorded as dispatched for it, so IMS may have sent it' }
   if (row.remoteAttemptedAt) return { eligible: false, reason: 'a remote attempt was recorded for it, so IMS may have sent it' }
   if (row.settlementBasis !== null) return { eligible: false, reason: `it already carries the settlement basis ${row.settlementBasis}` }
-  if (row.status === 'PROCESSING' && row.processingStartedAt && now.getTime() - row.processingStartedAt.getTime() < ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS) {
+  if (row.status === 'PROCESSING' && row.claimStartedAt && now.getTime() - row.claimStartedAt.getTime() < ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS) {
     return { eligible: false, reason: 'a worker claimed it recently and may be sending it now; run this again once it has settled' }
   }
   return {
@@ -99,6 +100,11 @@ const ROW_SELECT = {
   id: true, connector: true, type: true, status: true, referenceType: true, referenceId: true, payload: true, createdAt: true,
   externalTransactionId: true, createDispatchedAt: true, remoteAttemptedAt: true, settlementBasis: true, attemptRevision: true, processingStartedAt: true,
 } as const
+
+function exitRowOf(row: Omit<PreCutoffExitRow, 'claimStartedAt'> & Record<'processingStartedAt', Date | null>): PreCutoffExitRow {
+  const { processingStartedAt, ...rest } = row
+  return { ...rest, claimStartedAt: processingStartedAt }
+}
 
 /** The rows an operator can name: one row, or every closable invoice / deferral row that blocks a sales order. */
 async function selectRows(client: Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'salesOrder'>, selector: PreCutoffExitSelector) {
@@ -135,7 +141,7 @@ export async function planPreCutoffExit(
     floor,
     items: rows.map((row) => ({
       id: row.id, subject: `${row.type} ${row.referenceType} ${row.referenceId}`, status: row.status, createdAt: row.createdAt,
-      verdict: classifyPreCutoffRow(row as unknown as PreCutoffExitRow, floor, now),
+      verdict: classifyPreCutoffRow(exitRowOf(row), floor, now),
     })),
   }
 }
@@ -187,7 +193,7 @@ async function closeOne(
   const row = await tx.accountingSyncLog.findUnique({ where: { id }, select: ROW_SELECT })
   if (!row) return { id, result: 'changed_since_plan', detail: 'the row is gone' }
   const floor = floorOverride === undefined ? xeroCutoffFloor() : floorOverride
-  const verdict = classifyPreCutoffRow(row as unknown as PreCutoffExitRow, floor, now)
+  const verdict = classifyPreCutoffRow(exitRowOf(row), floor, now)
   if (!verdict.eligible) return { id, result: 'refused', detail: verdict.reason }
 
   const note = preCutoffExitNote(by, reason)

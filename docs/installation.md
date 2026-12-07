@@ -5939,7 +5939,7 @@ A refused login after an HTTP 401 is a pure hold only when that 401 came straigh
 | 3 | usage | an unknown argument was given; nothing was evaluated |
 | 4 | expected-held-violated | `--expect-held` was given and at least one connector has a readable grant (IMS may write to something), or at least one operation of an enforced destination decides LIVE |
 | 5 | failed | the report could not be produced because of an unexpected error |
-| 6 | pre-cutoff-queued | an enforced destination is in its live phase and work queued before its live-from instant is still in a queue (accounting sync rows, outbox jobs or warehouse order links); IMS refuses to deliver all of it, so it must be retired with `npm run retire:held-backlog` (scratch or development) or, for a Xero accounting row on a live installation, closed with `npm run retire:pre-cutoff-row` |
+| 6 | pre-cutoff-queued | an enforced destination is in its live phase and work queued before its live-from instant is still in a queue (accounting sync rows, outbox jobs or warehouse order links); IMS refuses to deliver all of it, so it must be retired with `npm run retire:held-backlog` |
 | 7 | inconsistent | an enforced destination has a grant without a live-from instant, or a live-from instant without a grant; every producer shadows, but the transport and the producers disagree about whether the destination is live |
 | 8 | shadow-unrecorded | in the last 24 hours IMS shadowed work and could not keep the record of it (`outbound_shadow_unrecorded` in the activity log); the work was not queued, but evidence of it was lost |
 <!-- /outbound-write-hold:status-command -->

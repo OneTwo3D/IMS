@@ -561,6 +561,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Ledger posting preview.',
   },
   {
+    file: 'lib/domain/accounting/pre-cutoff-row-exit.ts',
+    figures: ['revenueDeferredBatchRef'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Operator exit for a queued accounting row created before the writer-side cut-off. `revenueDeferredBatchRef` is read only to find the batch\u2019s own deferral rows by reference; no amount is read, netted or written.',
+  },
+  {
     file: 'lib/domain/accounting/daily-batch-reference.ts',
     figures: ['revenueDeferredBatchRef'],
     treatment: 'not-refund-sensitive',
