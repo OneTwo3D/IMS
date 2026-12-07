@@ -785,12 +785,14 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       const batchRef = (value: string | null | undefined) => (value?.trim() ? value.trim() : null)
       const a1Ref = batchRef(order.revenueDeferredBatchRef)
       const a2Ref = batchRef(order.inventoryAllocatedBatchRef)
-      // EVERY A2 pass counts (the stamp is only the latest): an earlier pass may have posted live before a later one was shadowed.
-      const a2Refs = hasA2 ? allocationBatchRefsForHold(order) : []
+      // EVERY A2 pass counts (the stamp is only the latest, and a reset that un-stages the allocation clears the stamp but keeps the
+      // pass history and the debit amount): an order carries an A2 leg whenever it has ANY pass history or a recorded debit, stamp or not.
+      const hasA2Leg = hasA2 || order.allocationBatchPasses != null || (order.allocationBatchAmount != null && decimalToNumber(order.allocationBatchAmount) !== 0)
+      const a2Refs = hasA2Leg ? allocationBatchRefsForHold(order) : []
       const heldByParallelRun = postedShipments.length === 0
-        && (hasA1 || hasA2)
+        && (hasA1 || hasA2Leg)
         && (!hasA1 || (a1Ref !== null && shadowedBatchRefs.has(a1Ref)))
-        && (!hasA2 || (a2Ref !== null && a2Refs !== null && a2Refs.includes(a2Ref) && a2Refs.every((ref) => shadowedBatchRefs.has(ref))))
+        && (!hasA2Leg || (a2Refs !== null && a2Refs.every((ref) => shadowedBatchRefs.has(ref)) && (!hasA2 || (a2Ref !== null && a2Refs.includes(a2Ref)))))
       findings.push({
         severity: heldByParallelRun ? 'warning' : 'critical',
         code: 'revenue_posted_without_payment',

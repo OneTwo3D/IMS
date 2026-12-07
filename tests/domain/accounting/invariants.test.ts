@@ -341,6 +341,18 @@ test('an EARLIER live A2 pass keeps the finding critical; so does a missing or u
   assert.equal(all?.severity, 'warning')
 })
 
+test('an A2 debit kept after the stamp was cleared (allocation reset) still counts as an A2 leg: live pass R1 keeps it critical', () => {
+  const pass = (batchRef: string) => ({ amount: 30, syncLogId: null, connector: 'xero', accountCode: '1', batchRef, at: '2026-11-30T00:00:00.000Z' })
+  const reset = { inventoryAllocatedDate: null, inventoryAllocatedBatchRef: null, allocationBatchAmount: 30, allocationBatchPasses: [pass('A2-2026-11-30')] }
+  const sev = (durable: string[], over: Record<string, unknown>) => evaluateAccountingInvariantRows(heldRows(durable, { ...reset, ...over })).find((f) => f.code === 'revenue_posted_without_payment')?.severity
+  // A1 shadowed, R1 not in the durable record (posted live): critical.
+  assert.equal(sev(['A1-2026-12-01'], {}), 'critical')
+  // History gone but the debit amount kept: unprovable, critical.
+  assert.equal(sev(['A1-2026-12-01'], { allocationBatchPasses: null }), 'critical')
+  // R1 itself durably shadowed: held.
+  assert.equal(sev(['A1-2026-12-01', 'A2-2026-11-30'], {}), 'warning')
+})
+
 test('an inventory-costed shipment with a posted journal keeps the finding critical', () => {
   const rows = heldRows(['A1-2026-12-01', 'A2-2026-12-01'])
   const shipment = { id: 's1', status: 'SHIPPED', shipmentJournalDate: B_DATE, revenueRecognizedAmount: 0, cogsBatchAmount: 5, cogsRelievedFromInventoryAt: B_DATE }
