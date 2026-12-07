@@ -9,7 +9,9 @@
  *   - the exit codes, documented ONCE in docs/installation.md and asserted against this table;
  *   - the step catalogue and which steps are required;
  *   - what counts as a correctly seeded installation (`assessSeededRows`);
- *   - restore parity, table by table (`compareParity`);
+ *   - restore parity, table by table (`compareParity`), sequence by sequence (`compareSequences`),
+ *     the public schema's catalogue (`compareCatalogue`) and the other schemas and extensions
+ *     (`compareInventory`), folded into one verdict by `assessRestoreFidelity`;
  *   - the guards that keep a rehearsal away from any database that is not its own cluster
  *     (`assertThrowawayDatabaseUrl`) and away from connector credentials (`assertNoConnectorEnv`);
  *   - the verdict, and the JSON and Markdown renderings of the report.
@@ -75,7 +77,7 @@ export const STEP_CATALOGUE: readonly StepDefinition[] = [
   { id: 'validate-db', item: 6, title: 'npm run validate:db', prerequisite: false },
   { id: 'invariant-preflight', item: 7, title: 'npm run invariant-check:preflight exits 0', prerequisite: false },
   { id: 'outbound-status', item: 8, title: 'npm run outbound:status reports every connector held', prerequisite: false },
-  { id: 'restore-parity', item: 9, title: 'Restore point dumped and restored into a second database: row-count and md5 parity per table', prerequisite: false },
+  { id: 'restore-parity', item: 9, title: 'Restore point dumped and restored into a second database: row-count and md5 parity per table, sequence parity, schema catalogue parity, other schemas and extensions', prerequisite: false },
 ]
 
 export type StepStatus = 'passed' | 'failed' | 'skipped'
@@ -326,6 +328,124 @@ export function assessParity(result: ParityResult): Assessment {
       : ''}`)
   }
   return { ok: failures.length === 0, failures }
+}
+
+// ---- Restore fidelity beyond table content: sequences, the schema itself, other schemas, extensions.
+
+/** A sequence's state as `select last_value, is_called from <sequence>` reports it (last_value is a bigint, kept as text). */
+export type SequenceState = { lastValue: string; isCalled: boolean }
+export type SequenceMismatch = {
+  sequence: string
+  kind: 'missing-in-restore' | 'unexpected-in-restore' | 'value'
+  source?: SequenceState
+  restored?: SequenceState
+}
+export type SequenceResult = { ok: boolean; sequencesCompared: number; mismatches: SequenceMismatch[] }
+
+/**
+ * Compare every sequence of the public schema of EITHER side. A restore that loads the rows but not the
+ * sequence positions hands out ids that already exist the first time something inserts, so the position
+ * (last_value AND is_called: the pair decides the next value) is part of the restore.
+ */
+export function compareSequences(
+  source: ReadonlyMap<string, SequenceState>,
+  restored: ReadonlyMap<string, SequenceState>,
+): SequenceResult {
+  const names = [...new Set([...source.keys(), ...restored.keys()])].sort()
+  const mismatches: SequenceMismatch[] = []
+  for (const sequence of names) {
+    const left = source.get(sequence)
+    const right = restored.get(sequence)
+    if (left && !right) mismatches.push({ sequence, kind: 'missing-in-restore', source: left })
+    else if (!left && right) mismatches.push({ sequence, kind: 'unexpected-in-restore', restored: right })
+    else if (left && right && (left.lastValue !== right.lastValue || left.isCalled !== right.isCalled)) {
+      mismatches.push({ sequence, kind: 'value', source: left, restored: right })
+    }
+  }
+  return { ok: mismatches.length === 0, sequencesCompared: names.length, mismatches }
+}
+
+/** One normalised catalogue line per schema object ("column t.c 1 text notnull=true ..."), as read from the system catalogues. */
+export type CatalogueLine = string
+export type CatalogueDifference = { line: string; side: 'source-only' | 'restored-only' }
+export type CatalogueResult = { ok: boolean; objectsCompared: number; differences: CatalogueDifference[] }
+
+/**
+ * Schema-only comparison of the public schema: the two sorted catalogues must be the same multiset of
+ * lines. Anything that exists on one side only (or whose definition text differs, which shows as one
+ * line on each side) is a difference. Ownership, ACLs and comments are not in the catalogue, so they
+ * cannot cause noise (the restore is run with --no-owner).
+ */
+export function compareCatalogue(source: readonly CatalogueLine[], restored: readonly CatalogueLine[]): CatalogueResult {
+  const counts = new Map<string, number>()
+  for (const line of source) counts.set(line, (counts.get(line) ?? 0) + 1)
+  for (const line of restored) counts.set(line, (counts.get(line) ?? 0) - 1)
+  const differences: CatalogueDifference[] = []
+  for (const [line, balance] of [...counts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (let i = 0; i < Math.abs(balance); i += 1) differences.push({ line, side: balance > 0 ? 'source-only' : 'restored-only' })
+  }
+  return { ok: differences.length === 0, objectsCompared: source.length, differences }
+}
+
+/** What exists in the database besides the public schema's tables. */
+export type DatabaseInventory = {
+  /** Non-public, non-system schemas, by name, with the number of tables they hold. */
+  schemas: ReadonlyMap<string, number>
+  /** Installed extensions, by name, with their version. */
+  extensions: ReadonlyMap<string, string>
+}
+export type InventoryResult = { ok: boolean; mismatches: string[]; warnings: string[] }
+
+/**
+ * Other schemas and extensions. Their tables are not row-compared here, so a non-public schema that holds
+ * tables is a WARNING (named, so a human sees that part of the database is outside the drill); a difference
+ * between the two sides (a schema or extension that is missing, invented, holds another number of tables or
+ * has another version) FAILS, closed.
+ */
+export function compareInventory(source: DatabaseInventory, restored: DatabaseInventory): InventoryResult {
+  const mismatches: string[] = []
+  const warnings: string[] = []
+  for (const name of [...new Set([...source.schemas.keys(), ...restored.schemas.keys()])].sort()) {
+    const left = source.schemas.get(name)
+    const right = restored.schemas.get(name)
+    if (left === undefined) mismatches.push(`schema ${name}: unexpected-in-restore`)
+    else if (right === undefined) mismatches.push(`schema ${name}: missing-in-restore`)
+    else if (left !== right) mismatches.push(`schema ${name}: table count source ${left}, restored ${right}`)
+    const tables = Math.max(left ?? 0, right ?? 0)
+    if (tables > 0) warnings.push(`schema ${name} holds ${tables} table(s); their rows are not compared by this drill`)
+  }
+  for (const name of [...new Set([...source.extensions.keys(), ...restored.extensions.keys()])].sort()) {
+    const left = source.extensions.get(name)
+    const right = restored.extensions.get(name)
+    if (left === undefined) mismatches.push(`extension ${name}: unexpected-in-restore`)
+    else if (right === undefined) mismatches.push(`extension ${name}: missing-in-restore`)
+    else if (left !== right) mismatches.push(`extension ${name}: version source ${left}, restored ${right}`)
+  }
+  return { ok: mismatches.length === 0, mismatches, warnings }
+}
+
+export type FidelityEvidence = {
+  sequences: SequenceResult
+  catalogue: CatalogueResult
+  inventory: InventoryResult
+}
+export type FidelityAssessment = Assessment & { warnings: string[] }
+
+const MAX_LISTED = 20
+
+/** Fold the three comparisons into failures (any difference) and warnings (informational). A catalogue of nothing is vacuous. */
+export function assessRestoreFidelity(evidence: FidelityEvidence): FidelityAssessment {
+  const failures: string[] = []
+  if (evidence.catalogue.objectsCompared === 0) failures.push('schema catalogue: no objects were read, so the schema comparison proves nothing')
+  for (const m of evidence.sequences.mismatches) {
+    failures.push(`sequence ${m.sequence}: ${m.kind}${m.source && m.restored
+      ? ` (source ${m.source.lastValue}/${m.source.isCalled}, restored ${m.restored.lastValue}/${m.restored.isCalled})`
+      : ''}`)
+  }
+  for (const d of evidence.catalogue.differences.slice(0, MAX_LISTED)) failures.push(`schema ${d.side}: ${d.line}`)
+  if (evidence.catalogue.differences.length > MAX_LISTED) failures.push(`schema: ${evidence.catalogue.differences.length - MAX_LISTED} more difference(s) not listed`)
+  failures.push(...evidence.inventory.mismatches)
+  return { ok: failures.length === 0, failures, warnings: evidence.inventory.warnings }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -19,6 +19,12 @@ import {
   assessOutboundStatus,
   assessBaseCurrencyLock,
   assessParity,
+  assessRestoreFidelity,
+  compareCatalogue,
+  compareInventory,
+  compareSequences,
+  type DatabaseInventory,
+  type SequenceState,
   assessSeededRows,
   compareParity,
   isRed,
@@ -117,6 +123,77 @@ test('assessParity: a comparison over nothing, or over only empty tables, is vac
   const result = assessParity(compareParity(onlyEmpty, onlyEmpty))
   assert.equal(result.ok, false)
   assert.match(result.failures.join(' '), /every compared table was empty/)
+})
+
+function sequences(entries: Record<string, [string, boolean]>): Map<string, SequenceState> {
+  return new Map(Object.entries(entries).map(([name, [lastValue, isCalled]]) => [name, { lastValue, isCalled }]))
+}
+
+test('compareSequences: last_value, is_called, a missing and an invented sequence are each a mismatch', () => {
+  const source = sequences({ a_seq: ['10', true], b_seq: ['1', false] })
+  const same = compareSequences(source, sequences({ a_seq: ['10', true], b_seq: ['1', false] }))
+  assert.equal(same.ok, true)
+  assert.equal(same.sequencesCompared, 2)
+  assert.deepEqual(compareSequences(source, sequences({ a_seq: ['9', true], b_seq: ['1', false] })).mismatches.map((m) => [m.sequence, m.kind]), [['a_seq', 'value']])
+  assert.deepEqual(compareSequences(source, sequences({ a_seq: ['10', true], b_seq: ['1', true] })).mismatches.map((m) => [m.sequence, m.kind]), [['b_seq', 'value']], 'is_called alone is a difference')
+  assert.deepEqual(compareSequences(source, sequences({ a_seq: ['10', true] })).mismatches.map((m) => [m.sequence, m.kind]), [['b_seq', 'missing-in-restore']])
+  assert.deepEqual(compareSequences(source, sequences({ a_seq: ['10', true], b_seq: ['1', false], c_seq: ['1', false] })).mismatches.map((m) => [m.sequence, m.kind]), [['c_seq', 'unexpected-in-restore']])
+  // bigint values beyond 2^53 must not be compared as numbers.
+  assert.equal(compareSequences(sequences({ s: ['9007199254740993', true] }), sequences({ s: ['9007199254740992', true] })).ok, false)
+})
+
+test('compareCatalogue: identical is ok; a line on one side only, a changed definition and a duplicate-count change are differences', () => {
+  const base = ['relation t kind=r persistence=p', 'column t.id pos=1 type=text notnull=true', 'index t_pkey CREATE UNIQUE INDEX t_pkey ON public.t USING btree (id)']
+  assert.equal(compareCatalogue(base, [...base].reverse()).ok, true, 'order does not matter')
+  const dropped = compareCatalogue(base, base.slice(0, 2))
+  assert.deepEqual(dropped.differences.map((d) => d.side), ['source-only'])
+  const added = compareCatalogue(base, [...base, 'index t_x CREATE INDEX t_x ON public.t USING btree (id)'])
+  assert.deepEqual(added.differences.map((d) => d.side), ['restored-only'])
+  const changed = compareCatalogue(base, [base[0]!, 'column t.id pos=1 type=integer notnull=true', base[2]!])
+  assert.deepEqual(changed.differences.map((d) => d.side).sort(), ['restored-only', 'source-only'])
+  assert.equal(compareCatalogue([...base, base[0]!], base).ok, false, 'a repeated line is counted')
+  assert.equal(compareCatalogue(base, base).objectsCompared, 3)
+})
+
+function inventory(schemas: Record<string, number>, extensions: Record<string, string>): DatabaseInventory {
+  return { schemas: new Map(Object.entries(schemas)), extensions: new Map(Object.entries(extensions)) }
+}
+
+test('compareInventory: a non-public schema with tables warns; any difference between the sides fails closed', () => {
+  const same = compareInventory(inventory({ audit: 2, empty: 0 }, { plpgsql: '1.0' }), inventory({ audit: 2, empty: 0 }, { plpgsql: '1.0' }))
+  assert.equal(same.ok, true)
+  assert.deepEqual(same.warnings, ['schema audit holds 2 table(s); their rows are not compared by this drill'], 'only the schema with tables warns')
+  assert.equal(compareInventory(inventory({}, {}), inventory({}, {})).warnings.length, 0)
+  assert.deepEqual(compareInventory(inventory({ audit: 2 }, {}), inventory({ audit: 1 }, {})).mismatches, ['schema audit: table count source 2, restored 1'])
+  assert.deepEqual(compareInventory(inventory({ audit: 2 }, {}), inventory({}, {})).mismatches, ['schema audit: missing-in-restore'])
+  assert.deepEqual(compareInventory(inventory({}, {}), inventory({ x: 0 }, {})).mismatches, ['schema x: unexpected-in-restore'])
+  assert.deepEqual(compareInventory(inventory({}, { citext: '1.6' }), inventory({}, {})).mismatches, ['extension citext: missing-in-restore'])
+  assert.deepEqual(compareInventory(inventory({}, {}), inventory({}, { citext: '1.6' })).mismatches, ['extension citext: unexpected-in-restore'])
+  assert.deepEqual(compareInventory(inventory({}, { citext: '1.6' }), inventory({}, { citext: '1.7' })).mismatches, ['extension citext: version source 1.6, restored 1.7'])
+})
+
+test('assessRestoreFidelity: clean passes with warnings carried; each of the three comparisons alone fails it; an empty catalogue is vacuous', () => {
+  const clean = {
+    sequences: compareSequences(sequences({ a: ['1', true] }), sequences({ a: ['1', true] })),
+    catalogue: compareCatalogue(['relation t kind=r persistence=p'], ['relation t kind=r persistence=p']),
+    inventory: compareInventory(inventory({ audit: 1 }, {}), inventory({ audit: 1 }, {})),
+  }
+  const ok = assessRestoreFidelity(clean)
+  assert.equal(ok.ok, true)
+  assert.equal(ok.warnings.length, 1)
+  const seq = assessRestoreFidelity({ ...clean, sequences: compareSequences(sequences({ a: ['1', true] }), sequences({ a: ['2', true] })) })
+  assert.equal(seq.ok, false)
+  assert.match(seq.failures.join(' '), /sequence a: value \(source 1\/true, restored 2\/true\)/)
+  const schema = assessRestoreFidelity({ ...clean, catalogue: compareCatalogue(['relation t kind=r persistence=p'], []) })
+  assert.equal(schema.ok, false)
+  assert.match(schema.failures.join(' '), /schema source-only: relation t/)
+  const inv = assessRestoreFidelity({ ...clean, inventory: compareInventory(inventory({}, {}), inventory({}, { x: '1' })) })
+  assert.equal(inv.ok, false)
+  const vacuous = assessRestoreFidelity({ ...clean, catalogue: compareCatalogue([], []) })
+  assert.equal(vacuous.ok, false)
+  assert.match(vacuous.failures.join(' '), /proves nothing/)
+  const many = assessRestoreFidelity({ ...clean, catalogue: compareCatalogue(Array.from({ length: 30 }, (_, i) => `relation t${i}`), ['relation x']) })
+  assert.match(many.failures.join(' '), /more difference\(s\) not listed/)
 })
 
 test('assertThrowawayDatabaseUrl accepts only the rehearsal cluster and names what is wrong otherwise', () => {
@@ -414,6 +491,10 @@ test('EVERY STEP: all pass on a fresh cluster, secrets never reach argv, the rep
   const parity = byId(report.steps, 'restore-parity').detail as { tablesCompared: number; tablesWithRows: number; mismatches: number }
   console.log(`# parity: ${parity.tablesCompared} tables compared, ${parity.tablesWithRows} with rows, ${parity.mismatches} mismatches`)
   assert.ok(parity.tablesCompared > 50 && parity.tablesWithRows >= 5 && parity.mismatches === 0)
+  const fidelity = byId(report.steps, 'restore-parity').detail as { sequencesCompared: number; sequenceMismatches: number; schemaObjectsCompared: number; schemaDifferences: number; inventoryMismatches: number }
+  console.log(`# fidelity: ${fidelity.sequencesCompared} sequences, ${fidelity.schemaObjectsCompared} schema objects, ${fidelity.schemaDifferences} schema differences`)
+  assert.ok(fidelity.sequencesCompared >= 1 && fidelity.schemaObjectsCompared > 500)
+  assert.ok(fidelity.sequenceMismatches === 0 && fidelity.schemaDifferences === 0 && fidelity.inventoryMismatches === 0)
   const identifier = (byId(report.steps, 'system-identifier').detail as { systemIdentifier: string }).systemIdentifier
   assert.match(identifier, /^\d{10,}$/)
   assert.equal(report.cluster.scramVerified, true)
@@ -519,6 +600,33 @@ test('ARM (b): a restore-parity mismatch (one changed row, one lost row) is dete
   assert.match(parity.reason ?? '', /settings: md5/)
   assert.match(parity.reason ?? '', /tax_rates: row-count/)
   assert.equal((parity.detail as { mismatches: number }).mismatches, 2)
+  assert.equal(report.verdict, 'RED')
+  assert.equal(outcome.exitCode, REHEARSAL_EXIT.RED)
+  assertTornDown(parent, outcome)
+})
+
+test('ARM (b2): a sequence position, a schema difference, an invented schema and an extra extension in the restored copy each fail the drill', { timeout: TIMEOUT }, async (t) => {
+  const { parent, outcome, report } = await rehearse(t, {
+    only: LIGHT,
+    hooks: {
+      afterRestore: async (client) => {
+        const seq = await client.query<{ relname: string }>(`select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'S' order by c.relname limit 1`)
+        assert.equal(seq.rowCount, 1, 'precondition: the schema has a sequence')
+        await client.query(`select setval('public.${seq.rows[0]!.relname}', 424242, true)`)
+        await client.query(`create index tampered_settings_idx on settings (value)`)
+        await client.query(`create schema stray_schema`)
+        await client.query(`create table stray_schema.t (id int)`)
+      },
+    },
+  })
+  const parity = byId(report.steps, 'restore-parity')
+  console.log(`# restore-parity: ${parity.status}: ${parity.reason}`)
+  assert.equal(parity.status, 'failed')
+  assert.match(parity.reason ?? '', /sequence \w+: value/)
+  assert.match(parity.reason ?? '', /schema restored-only: index tampered_settings_idx/)
+  assert.match(parity.reason ?? '', /schema stray_schema: unexpected-in-restore/)
+  const detail = parity.detail as { sequencesCompared: number; sequenceMismatches: number; schemaDifferences: number }
+  assert.ok(detail.sequencesCompared >= 1 && detail.sequenceMismatches === 1 && detail.schemaDifferences === 1)
   assert.equal(report.verdict, 'RED')
   assert.equal(outcome.exitCode, REHEARSAL_EXIT.RED)
   assertTornDown(parent, outcome)
