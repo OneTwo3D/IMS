@@ -17,7 +17,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { createSupplier, updateSupplier, importSuppliersCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
+import { createSupplier, updateSupplier, importSuppliersCsv, importSupplierProductsCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
@@ -28,6 +28,8 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type Props = {
   initialSuppliers: SupplierRow[]
+  /** purchasing.create and inventory.prices: the product costs file writes cost figures (enforced again on the server). */
+  canImportCosts: boolean
   taxRates: TaxRateRow[]
   currencies: CurrencyRow[]
 }
@@ -364,7 +366,7 @@ function SupplierFormDialog({
   )
 }
 
-export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Props) {
+export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImportCosts }: Props) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -413,6 +415,7 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
         </Link>
         <div className="flex flex-wrap items-center gap-2">
           <CsvBar exportUrl="/api/export/suppliers" templateUrl="/api/export/suppliers?template=1" importAction={importSuppliersCsv} />
+          {canImportCosts && <CsvBar exportUrl="/api/export/supplier-products" templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />}
           <Button size="sm" onClick={() => setEditing(null)}>
             <Plus className="h-4 w-4 mr-1" />New Supplier
           </Button>
