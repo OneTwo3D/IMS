@@ -168,7 +168,7 @@ export const POSTING_REFUSAL_KINDS = {
     how: 'A re-allocation trim\'s own reversal (an order whose revenue was not deferred from its invoice) is not raised again by the trim; the whole open debit is reversed by the order\'s later cancel, close without refund, refund or revenue-deferral unwind, and the nightly run retries a cancelled or closed-without-refund order whose invoice is gone until it is raised. Do not post it by hand: that reversal would be raised again.',
   },
   // ── cancelled: a daily batch IMS refused to post because the incumbent writer's era owns it (a durable shadow record names the batch) ──
-  daily_batch_revenue_deferral_incumbent_era: {
+  daily_batch_deferral_incumbent_era: {
     type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceType: 'DailyBatch', clearing: 'cancelled',
     how: 'IMS did not post the revenue deferral (Group A1) for work of the parallel run: a shadow record of the same batch shows IMS held it while the incumbent writer owned the work, so it may already be in the accounting system. IMS does not retry it: check the accounting system for the journal before anything is done about it.',
   },
