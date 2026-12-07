@@ -40,11 +40,13 @@ test('clearing sets the column to null on the entry row; a failed clear leaves t
 
 test('the processor marks BEFORE the invoice is sent and clears only when every allocation succeeded', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
-  const mark = src.indexOf('markStoreCreditAllocationPending(entryId)')
-  const post = src.indexOf('const invoiceResult = await pushSalesInvoice(', mark)
+  const mark = src.indexOf('markStoreCreditAllocationPending(input.entryId)')
+  const prep = src.indexOf('await prepareStoreCreditForPost(', mark)
+  const post = src.indexOf('const invoiceResult = await pushSalesInvoice(', prep)
+  assert.ok(mark > 0 && prep > mark, 'the marker is written inside prepareStoreCreditForPost, which the entry calls before the post')
   const settle = src.indexOf('settleStoreCreditAllocations(\n', post)
   const clear = src.indexOf('clearStoreCreditAllocationPending(entryId)', settle)
-  assert.ok(mark > 0 && post > mark && settle > post && clear > settle, 'mark, then post, then allocate, then clear')
+  assert.ok(post > prep && settle > post && clear > settle, 'mark, then post, then allocate, then clear')
   const guard = src.slice(src.lastIndexOf('if (', clear), clear)
   assert.match(guard, /outcomes\.every\(\(o\) => o\.ok\)/)
 })

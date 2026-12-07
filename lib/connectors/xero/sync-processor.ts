@@ -403,7 +403,14 @@ async function prepareStoreCreditForPost(input: {
     idempotencyKey: (operation) => buildXeroIdempotencyKey(input.entryId, operation, input.payload),
   })
   const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }>, draft: input.draft }, deps)
-  return prepared.ok ? { ok: true, settlement: prepared, deps } : { ok: false, error: prepared.error }
+  if (!prepared.ok) return { ok: false, error: prepared.error }
+  // The allocation is still owed after the post: write the durable marker on this row BEFORE the invoice is sent (a worker that dies between the post and the allocation leaves it set, and the
+  // nightly check flags it even once an operator has settled the row by hand). A marker that cannot be written refuses the post: nothing is sent.
+  if (prepared.allocations.length > 0) {
+    const marked = await markStoreCreditAllocationPending(input.entryId)
+    if (!marked.ok) return { ok: false, error: marked.error }
+  }
+  return { ok: true, settlement: prepared, deps }
 }
 
 /** The activity entry that evidences an allocation could not be written: say so on the Exceptions inbox instead, so the nightly check (which reads the entries) neither misses a real problem nor raises a false one. */
@@ -7799,12 +7806,6 @@ export async function processClaimedEntry(
       const storeCreditPrep = await prepareStoreCreditForPost({ plan: settlementPlan, payload, contact: postContact, customerId, entryId, draft: postingMode === 'draft' })
       if (!storeCreditPrep.ok) return { success: false, error: storeCreditPrep.error }
       const { settlement: storeCreditSettlement, deps: storeCreditDeps } = storeCreditPrep
-      // The allocation is still owed after the post: write the durable marker on this row BEFORE the invoice is sent (a worker that dies between the post and the allocation leaves it set,
-      // and the nightly check flags it even once an operator has settled the row by hand). A marker that cannot be written refuses the post: nothing is sent.
-      if (storeCreditSettlement && storeCreditSettlement.allocations.length > 0) {
-        const marked = await markStoreCreditAllocationPending(entryId)
-        if (!marked.ok) return { success: false, error: marked.error }
-      }
       const fence = await lease.fenceBeforeRemoteWrite('sales-invoice')
       if (!fence.ok) return fence.result
       const invoiceResult = await pushSalesInvoice({
