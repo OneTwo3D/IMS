@@ -144,9 +144,12 @@ import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domai
 import {
   DailyBatchIncumbentEraError,
   GRIR_INCUMBENT_SHADOW_MARKER,
+  dailyBatchFamilyPrefix,
+  dailyBatchIncumbentEraNotice,
   findDailyBatchShadowRecords,
   recordDailyBatchIncumbentEraRefusal,
 } from '@/lib/domain/accounting/daily-batch-incumbent-era'
+import { withSavepoint } from '@/lib/db/savepoint'
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 const XERO_CONNECTOR = 'xero'
 export const XERO_DAILY_BATCH_DEFAULT_LIMIT = 1_000
@@ -475,10 +478,12 @@ async function createPendingSyncLog(
   /** Optional: set to whether the journal was QUEUED (false = the producer hold recorded a shadow and nothing was queued). */
   outcome?: { queued: boolean },
   /**
-   * The batch family a durable shadow record must NOT name when the journal would SEND (see daily-batch-incumbent-era.ts): the creator refuses, with
-   * nothing written, instead of posting live over work the incumbent owned. Unset = no probe (a fresh batch's reference is new by construction).
+   * What to do when the journal would SEND but a durable shadow record names its batch family (`<group>-<date>-`, see daily-batch-incumbent-era.ts):
+   * 'refuse' throws DailyBatchIncumbentEraError with nothing written (the GR/IR reclass, whose source rows are not stamped); 'shadow' records the batch
+   * as a shadow exactly as the hold does (the caller stamps its source rows with the shadow's id) and raises an exception-inbox entry. Unset = no probe
+   * (the recreate sweeps and the reconciliation sweeps are judged by dailyBatchRecreateVerdict).
    */
-  incumbentEra?: { idPrefixes: readonly string[] },
+  incumbentEra?: 'refuse' | 'shadow',
 ): Promise<string> {
   // o3d-19gy: the connection this batch was composed against. A daily-batch journal carries no external
   // document id, but every account code and tax type in it was resolved from the chart of accounts of
@@ -492,10 +497,12 @@ async function createPendingSyncLog(
     params.payload,
     await activeAccountingIdProvenance(XERO_CONNECTOR),
   )
-  if (incumbentEra && xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type: params.type, payload }).kind !== 'shadow'
+  let incumbentShadows: Awaited<ReturnType<typeof findDailyBatchShadowRecords>> = []
+  const familyPrefix = incumbentEra ? dailyBatchFamilyPrefix(params.referenceId) : null
+  if (familyPrefix && xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type: params.type, payload }).kind !== 'shadow'
     && (typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function' || process.env.IMS_TEST_STRUCTURAL_DOUBLES !== '1')) {
-    const [named] = await findDailyBatchShadowRecords(tx as unknown as ShadowEvidenceClient, { idPrefixes: incumbentEra.idPrefixes })
-    if (named) throw new DailyBatchIncumbentEraError(params.type, params.referenceId, named)
+    incumbentShadows = await findDailyBatchShadowRecords(tx as unknown as ShadowEvidenceClient, { idPrefixes: [familyPrefix] })
+    if (incumbentShadows[0] && incumbentEra === 'refuse') throw new DailyBatchIncumbentEraError(params.type, params.referenceId, incumbentShadows[0])
   }
   const created = await createAccountingSyncLogRow(tx, {
       connector: XERO_CONNECTOR,
@@ -517,7 +524,7 @@ async function createPendingSyncLog(
       // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
       // money-attempt-provenance.ts. A row created without it is never recycled again.
       ...stampingCustodyOnCreate(),
-    })
+    }, incumbentShadows[0] ? { forceShadow: { notice: dailyBatchIncumbentEraNotice(incumbentShadows[0]) } } : undefined)
   // o3d-j625 r7: a daily-batch journal has no refusal kind, so nothing can mark it handled and the
   // primitive cannot suppress it. If that ever changes, this must decide what a suppressed batch means
   // rather than carry on without a row.
@@ -535,7 +542,12 @@ async function createPendingSyncLog(
   // accounting event. The shadow row's own id is returned (status CANCELLED, never posted by IMS), so the batch stamps
   // the rows it was built from with an id whose status says what happened to it, exactly as for a queued journal.
   if (outcome) outcome.queued = false
-  if (created.shadowed) return created.shadowed.id
+  if (created.shadowed) {
+    if (incumbentShadows.length > 0) {
+      await recordDailyBatchIncumbentEraRefusal(tx as unknown as PostingRefusalClient, { type: params.type, referenceId: params.referenceId }, incumbentShadows, { withSavepoint: <R,>(fn: () => Promise<R>) => withSavepoint(tx as never, fn) })
+    }
+    return created.shadowed.id
+  }
   if (outcome) outcome.queued = true
   const log = created.row
   await scheduleXeroAccountingOutbox(tx, {
@@ -780,7 +792,7 @@ export type XeroDailyBatchResult = {
   /** GR/IR reclass journals the producer hold recorded as shadows this run (their source rows stay unconsumed). */
   grirReclassShadowed?: number
   /** GR/IR reclass groups refused after the hold lifted because a durable shadow record names their day (movements consumed terminally, exception-inbox entry raised). */
-  grirIncumbentEra?: { groups: number; movements: number }
+  grirIncumbentEra?: { groups: number; orders: number; movements: number }
   /** GR/IR movements whose own event day is before the Xero cut-off: marked terminally (never posted, never re-read), with their net (credit-positive). */
   grirPreCutoff?: { count: number; net: string; orders: number }
 }
@@ -964,19 +976,23 @@ export async function dailyBatchRecreateVerdict(
   // lifted, rebuilding it here would post the incumbent's journal a second time, so every "not blocked" answer below asks the durable record first and
   // a batch it names blocks. The shadow ROW itself blocks quietly (below); this arm raises the exception-inbox entry because no row survives to show
   // the operator.
-  const notBlockedUnlessDurablyShadowed = async (): Promise<DailyBatchRecreateVerdict> => {
+  const notBlockedUnlessDurablyShadowed = async (judgement: 'no-row' | 'rows-exist'): Promise<DailyBatchRecreateVerdict> => {
     // A structural test double with no raw query is skipped only under a test run (IMS_TEST_STRUCTURAL_DOUBLES, set by tests/no-outbound-network.cjs);
     // production never skips: "could not ask" is never "none recorded".
     if (typeof (db as { $queryRaw?: unknown }).$queryRaw !== 'function' && process.env.IMS_TEST_STRUCTURAL_DOUBLES === '1') return { blocked: false, refusal: null }
+    // The batch's OWN reference, exactly. Only a batch with NO sync row at all (and no persisted reference: a derived key) is matched by the day's family
+    // as well, because its digest is unknown; a batch whose rows exist is never blocked by another batch of its day (that one may be IMS-era work).
     const durable = await findDailyBatchShadowRecords(db as unknown as ShadowEvidenceClient, {
       exactIds: [...exact, ...derived],
-      idPrefixes: derived.map((reference) => `${reference}-`),
+      idPrefixes: judgement === 'no-row' ? derived.map((reference) => `${reference}-`) : [],
     })
     if (durable.length === 0) return { blocked: false, refusal: null }
-    for (const record of durable) await recordDailyBatchIncumbentEraRefusal(db as unknown as PostingRefusalClient, { type, referenceId: record.subjectId }, record)
+    // ONE entry, for the batch being judged, naming every matching record.
+    const judged = exact[0] ?? derived[0]
+    if (judged) await recordDailyBatchIncumbentEraRefusal(db as unknown as PostingRefusalClient, { type, referenceId: judged }, durable)
     return { blocked: true, refusal: null }
   }
-  if (rows.length === 0) return notBlockedUnlessDurablyShadowed()
+  if (rows.length === 0) return notBlockedUnlessDurablyShadowed('no-row')
   const live = rows.filter((row) => LIVE_DAILY_BATCH_STATUSES.includes(row.status as typeof LIVE_DAILY_BATCH_STATUSES[number]))
   if (live.length > 0) {
     const asserted = live.filter((row) => isOperatorAssertedSettlement(row.settlementBasis))
@@ -1003,7 +1019,7 @@ export async function dailyBatchRecreateVerdict(
   // because handing a shared rule a row with the field missing is how a silent `undefined` becomes
   // a verdict.
   const unprovedOrShadow = rows.filter((row) => !cancelledClaimIsResolved(row))
-  if (unprovedOrShadow.length === 0) return notBlockedUnlessDurablyShadowed()
+  if (unprovedOrShadow.length === 0) return notBlockedUnlessDurablyShadowed('rows-exist')
   // A SHADOW is the producer-side hold's record of this very batch: IMS did not send it and a rebuild must not happen over it (it blocks),
   // but it is not "a cancelled or failed row that might have posted by mistake", and there is nothing for an operator to settle or re-post: the
   // refusal's remedy would have them duplicate the owner's journal. It blocks quietly; any OTHER unproved row still gets the refusal.
@@ -1758,7 +1774,7 @@ async function stageGrirReclassJournals(
       }
     }
     const moves: Array<{ date: string; movedFromLockedDays: string[] }> = []
-    const incumbentRefusals: Array<{ referenceId: string; shadow: { id: string; subjectId: string }; count: number; net: string; date: string }> = []
+    const incumbentRefusals: Array<{ referenceId: string; shadow: { id: string; subjectId: string }; count: number; orders: number; net: string; date: string }> = []
     await db.$transaction(async (tx) => {
       // A movement of an order already marked pre-cut-off (written after the marking above, before this read) is not posted: the next run marks it.
       const markedOrders = preCutoffFloor === null ? [] : (await tx.grirSubledgerMovement.findMany({
@@ -1766,16 +1782,56 @@ async function stageGrirReclassJournals(
         select: { poId: true },
         distinct: ['poId'],
       })).map((row) => row.poId)
+      // THE INCUMBENT-ERA MARKING IS PER ORDER, like the pre-cut-off one: an order any of whose movements was refused over a durable shadow record stays whole
+      // on Stock in Transit, so a movement written LATER for it (its bill, its next receipt) is marked the same way and never posted alone (the half that
+      // posted would leave a GR/IR and Stock in Transit residual that nothing clears).
+      const incumbentMarked = await tx.grirSubledgerMovement.findMany({
+        where: { xeroBatchRef: { startsWith: `${GRIR_INCUMBENT_SHADOW_MARKER}:` } },
+        select: { poId: true, xeroBatchRef: true },
+        distinct: ['poId'],
+      })
+      for (const row of incumbentMarked) {
+        await tx.grirSubledgerMovement.updateMany({
+          where: { poId: row.poId, sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null },
+          data: { xeroBatchRef: row.xeroBatchRef },
+        })
+      }
       const window = takeDailyBatchWindow(await tx.grirSubledgerMovement.findMany({
         where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, ...(markedOrders.length > 0 ? { poId: { notIn: markedOrders } } : {}) },
-        select: { id: true, baseDelta: true, journalDate: true },
+        select: { id: true, baseDelta: true, journalDate: true, poId: true },
         orderBy: [{ journalDate: 'asc' }, { id: 'asc' }],
         take: batchLimit + 1,
       }), batchLimit)
       if (window.rows.length === 0) return
       // A movement dated before the floor (only a back-dated one of an order already reclassed reaches here) posts on the floor day.
       const dated = groupByPostingDate(window.rows, (row) => { const day = businessDay(row.journalDate); return floorDay !== null && day !== null && day !== undefined && day < floorDay ? floorDay : day }, context)
-      for (const group of dated.groups) {
+      // A group the hold lifted over, whose day a durable shadow record names, is refused WHOLE-ORDER: every unconsumed movement of its orders is marked
+      // (including movements of other days in this window, which is why every group is probed before any is posted).
+      const consumedHere = new Set<string>()
+      const refuseOrdersOf = async (rowsOfGroup: Array<{ id: string; poId: string; baseDelta: Prisma.Decimal | number | string }>, date: string, referenceId: string, shadow: { id: string; subjectId: string }) => {
+        const poIds = [...new Set(rowsOfGroup.map((row) => row.poId))]
+        const unconsumedOfOrders = await tx.grirSubledgerMovement.findMany({
+          where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, poId: { in: poIds } },
+          select: { id: true, baseDelta: true },
+        })
+        await tx.grirSubledgerMovement.updateMany({
+          where: { id: { in: unconsumedOfOrders.map((row) => row.id) }, xeroBatchRef: null },
+          data: { xeroBatchRef: `${GRIR_INCUMBENT_SHADOW_MARKER}:${shadow.id}` },
+        })
+        for (const row of unconsumedOfOrders) consumedHere.add(row.id)
+        incumbentRefusals.push({ referenceId, shadow, count: unconsumedOfOrders.length, orders: poIds.length, net: netGrirMovements(unconsumedOfOrders).toFixed(2), date })
+      }
+      const canAskShadows = typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function' || process.env.IMS_TEST_STRUCTURAL_DOUBLES !== '1'
+      for (const candidate of dated.groups) {
+        if (!canAskShadows || xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type: 'DAILY_BATCH_GRIR_RECLASS', payload: { date: candidate.date } }).kind === 'shadow') continue
+        const pending = candidate.rows.filter((row) => !consumedHere.has(row.id))
+        if (pending.length === 0) continue
+        const [named] = await findDailyBatchShadowRecords(tx as unknown as ShadowEvidenceClient, { idPrefixes: [`GRIR-${candidate.date}-`] })
+        if (named) await refuseOrdersOf(pending, candidate.date, buildGrirReclassReferenceId(candidate.date, pending.map((row) => row.id)), named)
+      }
+      for (const original of dated.groups) {
+        const group = { ...original, rows: original.rows.filter((row) => !consumedHere.has(row.id)) }
+        if (group.rows.length === 0) continue
         const referenceId = buildGrirReclassReferenceId(group.date, group.rows.map((row) => row.id))
         const journal = buildGrirReclassJournal({
           net: netGrirMovements(group.rows),
@@ -1802,17 +1858,11 @@ async function stageGrirReclassJournals(
               batchEntityCount: group.rows.length,
               _postingMode: 'submitted',
             },
-          }, staged, { idPrefixes: [`GRIR-${group.date}-`] })
+          }, staged, 'refuse')
           } catch (error) {
             if (!(error instanceof DailyBatchIncumbentEraError)) throw error
-            // THE HOLD HAS LIFTED BUT A DURABLE SHADOW RECORD NAMES THIS DAY'S GR/IR RECLASS: the movements are work of the incumbent's era, which may
-            // already be in the accounting system. They are consumed terminally (not posted, not re-read, so no starved window; the order stays on the
-            // plain Stock in Transit treatment) and the operator is told in the exception inbox. Nothing was written for the journal.
-            await tx.grirSubledgerMovement.updateMany({
-              where: { id: { in: group.rows.map((row) => row.id) }, xeroBatchRef: null },
-              data: { xeroBatchRef: `${GRIR_INCUMBENT_SHADOW_MARKER}:${error.shadow.id}` },
-            })
-            incumbentRefusals.push({ referenceId, shadow: error.shadow, count: group.rows.length, net: netGrirMovements(group.rows).toFixed(2), date: group.date })
+            // The group's day became named between the probe above and the journal (a concurrent shadow): the same whole-order refusal.
+            await refuseOrdersOf(group.rows, group.date, referenceId, error.shadow)
             continue
           }
           // A shadow is never posted by IMS: the ledger did not move, so the transit sub-ledger must not claim it did, and the rows the journal was
@@ -1842,14 +1892,14 @@ async function stageGrirReclassJournals(
     // Reported only AFTER the transaction committed, so a rolled-back run does not report a move that never happened.
     for (const move of moves) await reportLockedPeriodMoves('GR/IR', move.date, move.movedFromLockedDays, context.lockDate)
     for (const refused of incumbentRefusals) {
-      await recordDailyBatchIncumbentEraRefusal(db as unknown as PostingRefusalClient, { type: 'DAILY_BATCH_GRIR_RECLASS', referenceId: refused.referenceId }, refused.shadow)
-      result.grirIncumbentEra = { groups: (result.grirIncumbentEra?.groups ?? 0) + 1, movements: (result.grirIncumbentEra?.movements ?? 0) + refused.count }
+      await recordDailyBatchIncumbentEraRefusal(db as unknown as PostingRefusalClient, { type: 'DAILY_BATCH_GRIR_RECLASS', referenceId: refused.referenceId }, [refused.shadow])
+      result.grirIncumbentEra = { groups: (result.grirIncumbentEra?.groups ?? 0) + 1, orders: (result.grirIncumbentEra?.orders ?? 0) + refused.orders, movements: (result.grirIncumbentEra?.movements ?? 0) + refused.count }
       await logActivity({
         entityType: 'SYSTEM',
         action: 'grir_reclass_refused_incumbent_era',
         tag: 'sync',
         level: 'WARNING',
-        description: `GR/IR reclass for ${refused.date} not posted: ${refused.count} movement(s), net ${refused.net}, fall on a day the parallel-run hold recorded as a shadow (batch ${refused.shadow.subjectId}), so the incumbent writer may already have posted them. They stay on Stock in Transit; check the accounting system for the journal (the exception inbox entry says what to do).`,
+        description: `GR/IR reclass for ${refused.date} not posted: ${refused.count} movement(s) of ${refused.orders} order(s), net ${refused.net}, because the parallel-run hold recorded that day as a shadow (batch ${refused.shadow.subjectId}), so the incumbent writer may already have posted them. The WHOLE order stays on Stock in Transit (its other movements, including later ones, are not posted either); check the accounting system for the journal (the exception inbox entry says what to do).`,
         metadata: { ...refused, shadowRecordId: refused.shadow.id },
         resolveUser: false,
       }).catch(() => { /* a report that cannot be written must not change what the batch did */ })
@@ -2650,7 +2700,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               splitBatch: result.hasMore.groupB,
               _postingMode: 'submitted',
             },
-          })
+          }, undefined, 'shadow')
           if (groupCogsNumber > 0) groupBSyncLogId = createdLogId
         }
         for (const shipment of group.rows) {
@@ -3023,7 +3073,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               splitBatch: result.hasMore.groupA1,
               _postingMode: 'submitted',
             },
-          })
+          }, undefined, 'shadow')
           // The durable witness: each refund carries the adjustment journal that netted it, in the same
           // transaction as the journal, so a lost log can be rebuilt (and rebuilt once) and the rebuilt paid-day
           // journal knows which refunds to add back.
@@ -3053,7 +3103,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 splitBatch: result.hasMore.groupA1,
                 _postingMode: 'submitted',
               },
-            })
+            }, undefined, 'shadow')
           }
 
           const deferralByOrderId = new Map(group.rows.map((order) => [order.orderId, order.storedAmount]))
@@ -3176,7 +3226,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 batchEntityCount: group.rows.length,
                 _postingMode: 'submitted',
               },
-            })
+            }, undefined, 'shadow')
           }
           for (const row of group.rows) {
             const stamped = await tx.salesOrder.updateMany({
@@ -3462,7 +3512,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 batchEntityCount: group.rows.length,
                 _postingMode: 'submitted',
               },
-            })
+            }, undefined, 'shadow')
           }
           for (const row of group.rows) {
             const cleared = await tx.salesOrder.updateMany({
@@ -3866,7 +3916,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 splitBatch: candidateWindow.hasMore, // o3d-f3a8 L-4: this pass's own window, not the previous pass's
                 _postingMode: 'submitted',
               },
-            })
+            }, undefined, 'shadow')
           }
           for (const order of group.rows) a2JournalByOrderId.set(order.id, { referenceId, syncLogId: groupSyncLogId })
           a2PostedGroups.push({ date: group.date, movedFromLockedDays: group.movedFromLockedDays })

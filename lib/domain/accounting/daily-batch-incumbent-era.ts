@@ -48,17 +48,35 @@ export async function findDailyBatchShadowRecords(
 }
 
 /**
- * The exception-inbox entry for a daily batch refused over a shadow record (reason `held_shadow_prior_attempt`, one per posting key, so a repeat
- * does not add another). Never throws: the refusal itself stands whether or not the inbox row could be written.
+ * The batch family of a fresh batch reference: `<group>-<date>-` for `<group>-<date>-<8 hex>` (the A1, A2, B and GR/IR references), or null for a
+ * reference with no digest (the reconciliation sweeps, which are judged by their own exact key). The date is zero-padded, so a family never
+ * matches another day.
+ */
+export function dailyBatchFamilyPrefix(referenceId: string): string | null {
+  const match = /^(.+-\d{4}-\d{2}-\d{2})-[0-9a-f]{8}$/.exec(referenceId)
+  return match ? `${match[1]}-` : null
+}
+
+/** The operator sentence of a batch recorded as a shadow, after the hold lifted, because a durable record shows its day belongs to the incumbent's era. */
+export function dailyBatchIncumbentEraNotice(shadow: Pick<DurableShadowRecord, 'id' | 'subjectId'>): string {
+  return `Not sent by IMS: a shadow record (${shadow.id}, batch ${shadow.subjectId}) shows IMS held this day's batches of the same group during the parallel run, so the incumbent writer owns the day and IMS leaves it unsent. `
+    + 'IMS kept a shadow record of what it would have written and queued nothing. This does not say whether the incumbent has written it: check Xero before acting.'
+}
+
+/**
+ * The exception-inbox entry for ONE daily batch refused over shadow records (reason `held_shadow_prior_attempt`, one per posting key, so a repeat does
+ * not add another). `shadows` names every matching record in the entry. Never throws: the refusal itself stands whether or not the inbox row could be written.
  */
 export async function recordDailyBatchIncumbentEraRefusal(
   client: PostingRefusalClient,
   posting: { type: string; referenceId: string },
-  shadow: Pick<DurableShadowRecord, 'id'>,
+  shadows: ReadonlyArray<Pick<DurableShadowRecord, 'id'>>,
+  options?: Parameters<typeof recordHeldShadowRefusal>[3],
 ): Promise<void> {
   await recordHeldShadowRefusal(
     client,
     accountingPostingKey({ type: posting.type, referenceType: 'DailyBatch', referenceId: posting.referenceId }),
-    `(shadow record ${shadow.id})`,
+    `(shadow record${shadows.length === 1 ? '' : 's'} ${shadows.map((shadow) => shadow.id).join(', ')})`,
+    options,
   )
 }

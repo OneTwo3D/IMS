@@ -7,6 +7,7 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
+import type { ProducerDecision } from '@/lib/security/producer-disposition'
 import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
@@ -124,6 +125,11 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
      * a verdict that would SEND throws {@link HeldShadowOccupiedError} before any write.
      */
     priorShadowSyncLogId?: string
+    /**
+     * Record this posting as a SHADOW whatever the seam says (a producer answer of live or legacy is replaced), with this operator sentence: the caller
+     * holds evidence that the work belongs to the incumbent writer's era (a durable shadow record of the same batch family) and must not send it.
+     */
+    forceShadow?: { notice: string }
   },
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
@@ -193,12 +199,27 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // THE PRODUCER SEAM. After the suppression read on purpose: a posting marked handled by hand, or held by an operator's
   // claim, is answered above whatever the hold says, so a shadow can never discharge or postpone a claim.
   // A follow-up carries no date of its own: it takes the obligation of the row it was raised from (read in this same transaction).
-  const verdict = xeroProducerSeamVerdict({
+  let verdict = xeroProducerSeamVerdict({
     connector: String(data.connector),
     type: String(data.type),
     payload: data.payload,
     obligationAt: await xeroResolveObligationAt(client, { type: String(data.type), payload: data.payload, connector: String(data.connector), referenceType: String(data.referenceType), referenceId: String(data.referenceId) }),
   })
+  if (options?.forceShadow && verdict.kind !== 'shadow') {
+    const target = destinationAndOperationForSyncType(String(data.type))
+    if (target) {
+      const base: ProducerDecision = verdict.kind === 'live'
+        ? verdict.decision
+        : { disposition: 'SHADOW', reason: 'obligation_before_cutoff', owner: 'unknown', phase: 'P1', cutoff: null, grant: 'absent' }
+      verdict = {
+        kind: 'shadow',
+        destination: target.destination,
+        operation: target.operation,
+        decision: { ...base, disposition: 'SHADOW', reason: 'obligation_before_cutoff' },
+        notice: options.forceShadow.notice,
+      }
+    }
+  }
   // A payload that says its document date is unknown (today's date stands in for it) may only be RECORDED as a shadow: queued live, today's date would re-date a posted invoice in the ledger.
   // Refused whatever the writer map says, so a later ownership change cannot turn the flag into a send. Nothing is written; the caller's transaction rolls back.
   if (verdict.kind !== 'shadow' && payloadDateIsUnknown(data.payload)) throw new DateUnknownPayloadNotShadowedError(String(data.type), verdict.kind)

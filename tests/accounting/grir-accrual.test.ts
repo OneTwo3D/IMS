@@ -456,6 +456,10 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   // THE HOLD IS LIFTED, but the durable shadow record (outbound_shadow_writes, subject DailyBatch) names this day's GR/IR reclass: the movements are
   // work of the incumbent's era, which may already be in the accounting system, so IMS no longer posts them. Nothing is queued, the movements are
   // consumed terminally under the INCUMBENT-SHADOW marker (so the window is not starved), and the operator gets one exception-inbox entry.
+  // The order STRADDLES the lift: its bill (dated on another day) is entered after the hold shadowed its receipt, before the lift run. Refusing the receipt's
+  // day alone would let the bill's half post and leave a GR/IR residual nothing clears, so the refusal is per ORDER.
+  assert.equal((await bill(po, 4, 7)).success, true)
+  assert.ok(await unconsumed() > pendingRows, 'PRECONDITION: the bill movement is unconsumed')
   const shadowRecords = await s.db.outboundShadowWrite.findMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } }, select: { id: true, subjectId: true } })
   assert.ok(shadowRecords.length >= 1, 'PRECONDITION: the shadow left a durable record')
   const lifted = await runDailyBatchSync()
@@ -469,9 +473,15 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   const inbox = await s.db.accountingPostingRefusal.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', reason: 'held_shadow_prior_attempt' } })
   assert.equal(inbox.length, 1, 'one exception-inbox entry')
   assert.equal(inbox[0]!.kind, 'daily_batch_grir_reclass_incumbent_era')
-  // A later run finds nothing to do and adds no second entry.
+  assert.equal(lifted.grirIncumbentEra?.orders, 1, 'one order, refused whole')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 2, 'BOTH halves (receipt and bill) are marked: neither posts alone')
+  // A movement written for that order LATER (a second bill) is marked the same way on the next run, never posted alone.
+  assert.equal((await bill(po, 3, 7)).success, true)
   const again = await runDailyBatchSync()
   assert.equal(again.grirIncumbentEra, undefined)
+  assert.equal(again.grirReclassJournals, 0)
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 3, 'the later bill is marked too')
+  assert.equal(await unconsumed(), 0)
   assert.equal((await s.db.accountingPostingRefusal.count({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' } })), 1)
   // CONTROL: with no durable record of the day, the same kind of movement posts live exactly as before (the IMS era is unchanged).
   await s.db.outboundShadowWrite.deleteMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } } })
