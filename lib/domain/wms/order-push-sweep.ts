@@ -4159,6 +4159,8 @@ export async function runWmsOrderPushSweepCore(
       let lineToken: string | undefined
       // The order the amendment payload was built from (set once it is built): a partially applied amendment records the lines it had added from it.
       let amendedOrder: typeof link.order | undefined
+      // The order built, so a standing unbuildable row is closed once the connector has answered (NOT before: a connector refusal that raises it again must keep its age).
+      let amendmentBuilt = false
       let courierMarkerSetHere = false
       let earlierCourierTaskRecorded = false
       // The stable episode of any courier fallback this amendment applies: persisted with the marker BEFORE the warehouse call.
@@ -4302,8 +4304,9 @@ export async function runWmsOrderPushSweepCore(
             throw kitError
           }
         }
-        // It builds: any standing unbuildable row is no longer true, whether or not the warehouse then takes the change.
-        if (!lineGateError) await closeUnbuildableAmendment(link.order.id)
+        // It builds. Its standing unbuildable row is closed only AFTER the connector answers, and not when the connector refuses the same way (operator-visible):
+        // closing it here and raising it again would restart its age every sweep, so it would never escalate.
+        amendmentBuilt = !lineGateError
         input = await resolveConnectorPushInput(connector, input)
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
@@ -4330,6 +4333,8 @@ export async function runWmsOrderPushSweepCore(
         // was applied. If it cannot be written nothing is sent. (An existing marker is left as it is.)
         if ((link.courierTaskService == null || earlierCourierTaskRecorded) && port.setCourierTaskDue) courierMarkerSetHere = await port.setCourierTaskDue(link.order.id, amendService ?? '—', amendEpisode)
         update = await connector.updateOrder(link.externalOrderId, input, amendSeam.clearance)
+        // The connector answered (it did not refuse the same way): the unbuildable row, if any, is no longer true. Whatever the outcome, its own row or gate takes over.
+        if (amendmentBuilt) await closeUnbuildableAmendment(link.order.id)
         // A RESULT THAT PROVES NO COURIER POST HAPPENED clears the marker this attempt set: `updated: false` is the connector's answer that nothing was amended
         // (Mintsoft: NOT_FOUND, NOT_NEW, MERGED_SURVIVOR, ORDER_NUMBER_MISMATCH, ORDER_UNVERIFIABLE all return before any write). Only an applied or partially
         // applied (WmsOrderUpdatePartialError) or ambiguous (any other throw) outcome keeps it.
@@ -4467,6 +4472,8 @@ export async function runWmsOrderPushSweepCore(
           if (courierMarkerSetHere) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
           if (error.operatorVisible) await recordUnbuildableAmendment(link, amendedOrder ?? link.order, error)
         }
+        // The order built and the connector failed some other way: the build is fine, so a standing unbuildable row is closed (as before the connector call).
+        if (amendmentBuilt && !(error instanceof WmsAmendmentNotSentError && error.operatorVisible)) await closeUnbuildableAmendment(link.order.id)
         if (courierMarkerSetHere && !(error instanceof WmsOrderUpdatePartialError) && isOutboundWriteHeldError(error) && error.nothingSent) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
         const partial = error instanceof WmsOrderUpdatePartialError ? await settleAmendedCourier(link, error.applied, courierMarkerSetHere, earlierCourierTaskRecorded, amendService, amendEpisode).catch(() => null) : null
         // The lines the failed line reconcile had ALREADY added keep the SKU they were sent as, so the retry does not re-derive it from the flag as it is then

@@ -147,18 +147,23 @@ test('a linked kit whose Mintsoft recipe cannot be read refuses the amendment be
   } finally { bundleAnswer = original }
 })
 
-test('a linked kit whose Mintsoft product is NOT a bundle (404 or nothing) falls back to the pinned IMS recipe; with none it refuses operator-visibly', async () => {
+test('a LINKED kit whose Mintsoft product is NOT a bundle (404 or nothing) is refused operator-visibly before any write; an UNLINKED kit keeps the pinned recipe', async () => {
+  const { WmsAmendmentNotSentError } = await import('@/lib/connectors/wms/courier-form')
   const original = bundleAnswer
   try {
     for (const answer of [{ status: 404, error: 'Mintsoft request failed with status 404' }, { data: {} }]) {
       bundleAnswer = answer
-      await amend([KIT_ID], [])
-      assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU}`), ['PUT IMS-FLAT'])
-      assert.equal(writes[0]!.body?.Quantity, 9)
-      const error = await amend([{ ...KIT_ID, kit: { externalProductId: '322271' } }], []).then(() => null, (e: unknown) => e)
-      assert.equal((error as { operatorVisible?: boolean }).operatorVisible, true)
+      const error = await amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]).then(() => null, (e: unknown) => e)
+      assert.ok(error instanceof WmsAmendmentNotSentError)
+      assert.equal((error as InstanceType<typeof WmsAmendmentNotSentError>).operatorVisible, true)
+      assert.equal((error as Error).message, 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle. Nothing was sent.')
       assert.deepEqual(writes, [])
     }
+    // unlinked kit: pinned recipe, no Bundle read
+    const reads = bundleReads
+    await amend([KIT], [])
+    assert.deepEqual(writes.map((w) => w.body?.SKU), ['A', 'B'])
+    assert.equal(bundleReads, reads)
   } finally { bundleAnswer = original }
 })
 
