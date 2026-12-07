@@ -200,3 +200,20 @@ test('the scheduled-run stamps read only SUCCEEDED jobs started by the scheduler
   assert.equal(outcome.stamps?.RETURNS_SYNC?.getTime(), outcome.cronAt.getTime())
   assert.equal(outcome.stamps?.PRODUCT_VERIFY ?? null, null)
 })
+
+test('a scheduled run still in progress does not end the optional grace; a finished one of any outcome does', { skip }, async () => {
+  const outcome = await withRollback(async (tx: Tx) => {
+    const at = new Date(Date.now() - 3_600_000)
+    const mk = (type: string, status: string, triggeredBy: string, finishedAt: Date | null) => tx.wmsSyncJob.create({
+      data: { connector: 'mintsoft', type, status, triggeredBy, startedAt: at, finishedAt, summary: {} },
+    })
+    // RETURNS_SYNC: only a RUNNING cron job. PRODUCT_VERIFY: a FAILED (finished) cron job, plus a RUNNING manual one.
+    await mk('RETURNS_SYNC', 'RUNNING', 'cron', null)
+    await mk('PRODUCT_VERIFY', 'FAILED', 'cron', at)
+    await mk('PRODUCT_VERIFY', 'RUNNING', 'manual', null)
+    const inputs = await readReadSyncInputs({ client: tx, crontab: { resolved: false, reason: 'not examined in this test' } })
+    return inputs.anyScheduledRunExists
+  })
+  assert.equal(outcome?.RETURNS_SYNC, false)
+  assert.equal(outcome?.PRODUCT_VERIFY, true)
+})
