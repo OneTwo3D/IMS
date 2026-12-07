@@ -180,12 +180,12 @@ export type RefusedActionResolution = 'ACTION_SUCCEEDED' | 'NO_LONGER_NEEDED' | 
 /** Close every open refusal of this entity (and, when named, this action and gate). Returns how many rows were closed. Safe to call when there is none. */
 export async function resolveRefusedActions(
   client: Pick<Prisma.TransactionClient, 'refusedAction'>,
-  where: { entityType: string; entityId: string; action?: RefusedActionName; gate?: string | readonly string[]; exceptGate?: string },
+  where: { entityType: string; entityId: string; action?: RefusedActionName; gate?: string | readonly string[]; exceptGate?: string | readonly string[] },
   resolution: RefusedActionResolution,
   now: Date = new Date(),
 ): Promise<number> {
   const { count } = await client.refusedAction.updateMany({
-    where: { entityType: where.entityType, entityId: where.entityId, resolvedAt: null, ...(where.action ? { action: where.action } : {}), ...(where.gate ? { gate: typeof where.gate === 'string' ? where.gate : { in: [...where.gate] } } : where.exceptGate ? { gate: { not: where.exceptGate } } : {}) },
+    where: { entityType: where.entityType, entityId: where.entityId, resolvedAt: null, ...(where.action ? { action: where.action } : {}), ...(where.gate ? { gate: typeof where.gate === 'string' ? where.gate : { in: [...where.gate] } } : where.exceptGate ? { gate: typeof where.exceptGate === 'string' ? { not: where.exceptGate } : { notIn: [...where.exceptGate] } } : {}) },
     data: { resolvedAt: now, resolution },
   })
   return count

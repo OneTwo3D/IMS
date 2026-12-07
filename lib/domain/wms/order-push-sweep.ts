@@ -1661,7 +1661,7 @@ export interface WmsOrderPushPort {
    */
   openAmendmentRefusals?(connector: string, limit: number): Promise<Array<{ orderId: string; externalOrderId: string; lines: Array<{ sku: string; quantity: number }>; }>>
   /** Close this order's open refusals of one action: the action later succeeded. */
-  resolveRefusedActions?(orderId: string, action: RefusedActionInput['action'], gate?: string | readonly string[], exceptGate?: string): Promise<void>
+  resolveRefusedActions?(orderId: string, action: RefusedActionInput['action'], gate?: string | readonly string[], exceptGate?: string | readonly string[]): Promise<void>
   /** Live links with a courier-fallback task due and not yet recorded. */
   courierTasksDue?(connector: string, limit: number): Promise<Array<{ orderId: string; externalOrderId: string; externalOrderNumber: string | null; orderNumber: string | null; service: string; pushedAt?: Date | null; courierTaskEpisode?: Date | null }>>
   /** Persist the courier due-marker for this order and service BEFORE an amendment call, only while none is set. True when this call set it. */
@@ -4313,7 +4313,8 @@ export async function runWmsOrderPushSweepCore(
         // The header of THIS order revision is already on the warehouse order (an earlier pass applied it and held the items back): only the items are retried, the
         // header is not posted again. A newer order change is a new revision, so both are sent again.
         const revision = (amendOrder as { updatedAt?: Date | null }).updatedAt ?? link.order.updatedAt ?? null
-        const itemsOnly = !headerOnly && !lineGateError && !!link.headerAppliedFor && !!revision && link.headerAppliedFor.getTime() === revision.getTime()
+        // Decided from what the connector will do (`input.headerOnly`), not the local flag: the scope HOLD/REFUSED path sets the local flag but still sends the real line set.
+        const itemsOnly = input.headerOnly !== true && !lineGateError && !!link.headerAppliedFor && !!revision && link.headerAppliedFor.getTime() === revision.getTime()
         if (itemsOnly) input = { ...input, itemsOnly: true }
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
@@ -4424,7 +4425,7 @@ export async function runWmsOrderPushSweepCore(
         // is visible on Sync > Exceptions and ages into an alert. If it cannot be written this throws and the link stays due. NO warehouse comment is written.
         if (update.updated) {
           // An amendment whose lines stay held keeps its standing unbuildable row in place (re-recorded below), so the row's age is not reset by every order change.
-          if (lineGateError || itemsHeldByConnector) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND', undefined, 'WMS_AMEND_UNBUILDABLE')
+          if (lineGateError || itemsHeldByConnector) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND', undefined, itemsHeldByConnector && headerOnly ? ['WMS_AMEND_UNBUILDABLE', 'WMS_SCOPE_UNSENDABLE'] : 'WMS_AMEND_UNBUILDABLE')
           else await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
           // The connector reports that the item set was reconciled, so the items an adopted order held that no line explained are gone: close that row too (never when the reconcile was skipped).
           if (!lineGateError && !headerOnly && !itemsHeldByConnector && update.itemsReconciled === true) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_ADOPT')
@@ -5709,7 +5710,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       const remap = await remapOptions(connectorId)
       return db.$transaction(async (tx) => {
         await lockSalesOrder(tx, orderId)
-        const fresh = await tx.salesOrder.findUnique({ where: { id: orderId }, select: ORDER_PUSH_SELECT })
+        const fresh = await tx.salesOrder.findUnique({ where: { id: orderId }, select: forAmendment ? { ...ORDER_PUSH_SELECT, updatedAt: true } : ORDER_PUSH_SELECT })
         if (!fresh) return null
         const [heldRead] = await withSkuRenameHolds(tx, [fresh], (order) => sentToWarehouseId ?? order.shipFromWarehouseId, remap)
         // The units shipped outside the warehouse, read under the same order lock as the payload's other fields.

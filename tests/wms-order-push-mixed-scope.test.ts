@@ -328,6 +328,32 @@ test('amend: a later sweep for the SAME order revision sends the items only (no 
   } finally { console.error = original }
 })
 
+test('amend: scope HOLD/REFUSED + a kit not yet a bundle: the header goes once; the next sweep is items-only (no header re-post) and the scope row is never closed by the held-items path', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    const revision = new Date('2026-11-18T09:45:00.000Z')
+    for (const scope of [HOLD, { mode: 'REFUSED', code: 'SPLIT_KIT', lineIds: ['l1'], reason: 'kit split' } as MixedScope]) {
+      const sent: Array<{ itemsOnly: boolean; headerOnly: boolean }> = []
+      const answer = async (_id: string, input: WmsOrderPushInput) => { sent.push({ itemsOnly: input.itemsOnly === true, headerOnly: input.headerOnly === true }); return { updated: true, status: 'NEW', itemsNotApplied: 'not a bundle (yet)' } as WmsOrderUpdateResult }
+      const first = makePort({ updatable: [dueLink()], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(connector({ updateOrder: answer }), 'mintsoft', first.port, { now: NOW })
+      const marker = first.updates.find((u) => 'headerAppliedFor' in u.data)
+      assert.equal((marker!.data.headerAppliedFor as Date).toISOString(), revision.toISOString())
+      assert.equal('pushedAt' in marker!.data, false)
+      assert.deepEqual(first.resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)?.exceptGate, ['WMS_AMEND_UNBUILDABLE', 'WMS_SCOPE_UNSENDABLE'], 'neither the scope row nor the unbuildable row is closed')
+      for (let sweep = 0; sweep < 2; sweep += 1) {
+        const later = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+        const r = await runWmsOrderPushSweepCore(connector({ updateOrder: answer }), 'mintsoft', later.port, { now: NOW })
+        assert.equal(r.updated, 0)
+        assert.equal(later.updates.some((u) => 'pushedAt' in u.data && u.data.pushedAt !== undefined && !('headerAppliedFor' in u.data)), false)
+      }
+      assert.deepEqual(sent.map((x) => x.itemsOnly), [false, true, true], 'the header is sent at most once')
+      assert.ok(sent.every((x) => !x.headerOnly))
+    }
+  } finally { console.error = original }
+})
+
 test('amend: an unsendable scope with no recorded part to rebuild from sends nothing (never the whole order)', async () => {
   let called = 0
   const { port } = makePort({ updatable: [dueLink()], loadMixedScope: async () => HOLD, loadRecordedMixedScope: async () => null })
