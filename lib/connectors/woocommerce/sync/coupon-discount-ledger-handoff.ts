@@ -328,7 +328,7 @@ export type WcCouponLedgerEvidence = {
    * The batch above was a SHADOW IMS held instead of posting: the stamp is set, IMS posted no journal and the
    * incumbent system owns it. LABEL ONLY, read live, never persisted in a reviewed file, never compared.
    */
-  revenueDeferralShadowed?: boolean
+  deferralBatchShadowed?: boolean
   /**
    * REQUIRED, never defaulted. An optional field would let a caller that simply forgot to read the
    * refunds assert on the operator's behalf that there are none — about the one class of order
@@ -2199,7 +2199,7 @@ export async function buildWcCouponLedgerHandoff(
     ? {
         batchRef: input.evidence.revenueDeferredBatchRef,
         unearnedRevenueAmount: input.evidence.unearnedRevenueAmount ?? null,
-        ...(input.evidence.revenueDeferralShadowed ? { shadowed: true } : {}),
+        ...(input.evidence.deferralBatchShadowed ? { shadowed: true } : {}),
       }
     : null
 

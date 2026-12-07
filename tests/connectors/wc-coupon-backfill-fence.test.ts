@@ -795,9 +795,9 @@ test('a SHADOWED deferral batch is not a posted IMS journal: it is recorded as h
   assert.equal(result.outcome, 'CORRECTED')
   assert.equal(store.orders[0].discountAmount, 0)
   assert.equal(result.outcome === 'CORRECTED' ? result.handoff : 'x', null, 'no IMS journal, so no ledger hand-off')
-  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, true)
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchShadowed : null, true)
   assert.equal(store.activity[0].metadata.posted, false)
-  assert.equal(store.activity[0].metadata.revenueDeferralShadowed, true)
+  assert.equal(store.activity[0].metadata.deferralBatchShadowed, true)
   assert.match(store.activity[0].description ?? '', /held as a shadow: IMS posted no journal for it and the incumbent accounting system owns it/)
   assert.doesNotMatch(store.activity[0].description ?? '', /recorded against this order as/)
   assert.doesNotMatch(store.activity[0].description ?? '', /ACCOUNTING ACTION/)
@@ -816,7 +816,7 @@ test('a shadow beside a POSTED row of the same batch is still a posted journal',
   const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
 
   assert.equal(result.outcome, 'CORRECTED')
-  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, undefined)
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchShadowed : null, undefined)
   assert.equal(store.activity[0].metadata.posted, true)
 })
 
@@ -845,7 +845,7 @@ test('an unrecorded-basis CANCELLED batch row is not read as a shadow', async ()
   const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
 
   assert.equal(result.outcome, 'CORRECTED')
-  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, undefined)
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchShadowed : null, undefined)
   assert.equal(store.activity[0].metadata.posted, true)
 })
 

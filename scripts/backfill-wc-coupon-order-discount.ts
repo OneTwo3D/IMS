@@ -707,7 +707,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
       neverSentQueuedJobs:
         (neverSentCounts.get(order.id) ?? 0) +
         (order.revenueDeferredBatchRef ? (neverSentBatchCounts.get(order.revenueDeferredBatchRef) ?? 0) : 0),
-      revenueDeferralShadowed: !!order.revenueDeferredBatchRef && shadowedBatchRefs.has(order.revenueDeferredBatchRef),
+      deferralBatchShadowed: !!order.revenueDeferredBatchRef && shadowedBatchRefs.has(order.revenueDeferredBatchRef),
       refunds: {
         ...sortedWcCouponRefundEvidence({
         disposition: normalizeWcCouponRefundDisposition(order.refundStatus),
@@ -759,7 +759,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
       entry.row.accountingInvoiceId ||
       entry.row.postedInvoiceExternalIds.length > 0 ||
       // A shadowed batch is not a journal IMS posted (see `wcCouponCorrectionNeedsLedgerAdjustment`).
-      (entry.row.revenueDeferredBatchRef && !entry.row.revenueDeferralShadowed) ||
+      (entry.row.revenueDeferredBatchRef && !entry.row.deferralBatchShadowed) ||
       // o3d-y14 r6 finding 1: a credit note is a document derived from the same amount, and an
       // order can carry one with no invoice evidence at all. It is the same set apply classifies
       // (`wcCouponCorrectionNeedsLedgerAdjustment`), so the reviewer sees what apply will act on.
@@ -820,7 +820,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
           postedInvoiceExternalIds: row.postedInvoiceExternalIds,
           unconfirmedInvoiceDocuments: row.unconfirmedInvoiceDocuments,
           revenueDeferredBatchRef: row.revenueDeferredBatchRef,
-          revenueDeferralShadowed: row.revenueDeferralShadowed,
+          deferralBatchShadowed: row.deferralBatchShadowed,
           // o3d-y14 r6 finding 1. Passed, never defaulted: the handoff prescribes a DIFFERENT job
           // for a refunded order, and an omitted refund position here would print the unrefunded
           // remedy — the instruction that bills an already-refunded customer a second time.
@@ -837,7 +837,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
 
   // Operator-visible outcomes that are NOT blockers: they used to be invisible (a shadow read as a posted journal)
   // or a permanent refusal (a queued row IMS never sends).
-  const shadowedDeferrals = corrections.filter((entry) => entry.row.revenueDeferralShadowed)
+  const shadowedDeferrals = corrections.filter((entry) => entry.row.deferralBatchShadowed)
   if (shadowedDeferrals.length) {
     console.log('')
     console.log(

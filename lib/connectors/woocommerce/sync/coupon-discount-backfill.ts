@@ -781,7 +781,7 @@ export type WcCouponBackfillRow = {
    * incumbent accounting system owns it. LABEL ONLY: derived from the sync rows at read time, never
    * written to the reviewed file, never compared. Absent = false.
    */
-  revenueDeferralShadowed?: boolean
+  deferralBatchShadowed?: boolean
   /**
    * WHAT HAS ALREADY BEEN CREDITED BACK (o3d-y14 r6 finding 1).
    *
@@ -1179,7 +1179,7 @@ export type WcCouponPostedEvidence = {
    * That batch was a SHADOW IMS held instead of posting (see `isWcCouponDeferralBatchShadowed`): the stamp is
    * set but IMS posted no journal. LABEL ONLY, read live, never persisted in the reviewed file, never compared.
    */
-  revenueDeferralShadowed?: boolean
+  deferralBatchShadowed?: boolean
   /**
    * What has already been credited back against this order (o3d-y14 r6 finding 1). Read under the
    * SAME lock as everything else here, because the handoff derived from it decides whether an
@@ -1324,7 +1324,7 @@ async function readLiveInvoiceEvidence(
         : money(order.unearnedRevenueAmount as DecimalInput),
     ...(order.revenueDeferredBatchRef &&
     (await readWcCouponShadowedDeferralBatches(tx, [order.revenueDeferredBatchRef])).has(order.revenueDeferredBatchRef)
-      ? { revenueDeferralShadowed: true }
+      ? { deferralBatchShadowed: true }
       : {}),
   }
 }
@@ -1505,7 +1505,7 @@ export function wcCouponCorrectionNeedsLedgerAdjustment(posted: WcCouponPostedEv
     posted.postedInvoiceExternalIds.length > 0 ||
     // A SHADOWED batch is a journal IMS never posted (the incumbent system owns it), so its stamp is not a
     // document derived from the old amount in IMS's ledger. It is still recorded, worded as a shadow.
-    (!!posted.revenueDeferredBatchRef && !posted.revenueDeferralShadowed) ||
+    (!!posted.revenueDeferredBatchRef && !posted.deferralBatchShadowed) ||
     // r6 finding 1. A CREDIT NOTE is a document derived from the pre-correction amount too, and an
     // order can carry one with no invoice evidence at all (the invoice's back-reference never
     // written, its sync row pruned). Without this the refunded order the handoff exists to protect
@@ -1835,7 +1835,7 @@ export async function applyWcCouponCorrection(
               posted.postedInvoiceExternalIds.length
                 ? `unlinked invoice(s) ${describeLedgerDocumentIds(posted.postedInvoiceExternalIds, posted.unconfirmedInvoiceDocuments)}`
                 : null,
-              posted.revenueDeferredBatchRef && !posted.revenueDeferralShadowed
+              posted.revenueDeferredBatchRef && !posted.deferralBatchShadowed
                 ? `revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount}`
                 : null,
               // r6 finding 1: a credit note is a ledger document derived from the same amount, and
@@ -1859,7 +1859,7 @@ export async function applyWcCouponCorrection(
           : '') +
         // A SHADOWED batch is not a journal IMS posted, so it is not "recorded against this order" above; it is
         // stated on its own, as what it is, whether or not another document produced a handoff.
-        (posted.revenueDeferredBatchRef && posted.revenueDeferralShadowed
+        (posted.revenueDeferredBatchRef && posted.deferralBatchShadowed
           ? ` Revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount} was held as a shadow: ` +
             'IMS posted no journal for it and the incumbent accounting system owns it.'
           : '') +
@@ -1883,7 +1883,7 @@ export async function applyWcCouponCorrection(
         revenueDeferredBatchRef: posted.revenueDeferredBatchRef,
         unearnedRevenueAmount: posted.unearnedRevenueAmount,
         // True when the batch above was held as a shadow: the stamp is set but IMS posted no journal.
-        ...(posted.revenueDeferralShadowed ? { revenueDeferralShadowed: true } : {}),
+        ...(posted.deferralBatchShadowed ? { deferralBatchShadowed: true } : {}),
         // Queued rows created before the cut-off, which IMS never sends and which therefore did not block.
         ...(neverSentQueuedRows > 0 ? { neverSentQueuedRows } : {}),
         // The DERIVED classification, kept as a field so the handoff can be re-read from the log
