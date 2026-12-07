@@ -6,8 +6,8 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
-import { payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
-import { attachShadowSyncLog, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
+import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import {
   HandPostDeferralUnrecordableError,
@@ -196,6 +196,22 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // Refused whatever the writer map says, so a later ownership change cannot turn the flag into a send. Nothing is written; the caller's transaction rolls back.
   if (verdict.kind !== 'shadow' && payloadDateIsUnknown(data.payload)) throw new DateUnknownPayloadNotShadowedError(String(data.type), verdict.kind)
   if (verdict.kind !== 'shadow' && options?.priorShadowSyncLogId) throw new HeldShadowOccupiedError(options.priorShadowSyncLogId, verdict.kind)
+  // THE DURABLE HALF, FOR EVERY CREATOR: when the seam would SEND, a recorded shadow of exactly this work occupies the posting, whether or not the caller
+  // looked, and whether or not the shadow's sync row still exists. Covers the follow-up enqueue, which has its own live-row check and never read shadows.
+  // EXCEPT the daily batches (subject DailyBatch): their shadows are a deliberate held state with their own rules (the rows a shadowed batch was built
+  // from stay unconsumed and the batch is rebuilt when the hold lifts; the recreate verdict refuses over a stamped shadow batch), so they are not occupied here.
+  // (A structural test double without `$queryRaw` cannot be asked; every Prisma client and transaction client can.)
+  if (verdict.kind !== 'shadow' && String(data.connector) === 'xero' && String(data.referenceType) !== 'DailyBatch' && typeof (client as { $queryRaw?: unknown }).$queryRaw === 'function') {
+    const target = destinationAndOperationForSyncType(String(data.type))
+    const found = await findShadowOfWork(client, {
+      destination: target?.destination ?? 'xero',
+      operations: target ? [target.operation] : [`unmapped:${String(data.type)}`],
+      subjectType: String(data.referenceType),
+      subjectId: String(data.referenceId),
+      payload: { type: String(data.type), payload: data.payload },
+    })
+    if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(shadow record ${found.id})`, verdict.kind)
+  }
   let rowData = data
   let shadow: PreparedShadow | null = null
   if (verdict.kind === 'shadow') {

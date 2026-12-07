@@ -172,10 +172,6 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
   const blocked = standings.find((s) => s.slot.slot === 'BLOCKED')
   if (blocked) return { kind: 'blocked', syncLogId: blocked.row.id }
 
-  // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
-  const shadow = rows.find((row) => isShadowedObligation(row))
-  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
-
   // FAILED, or a CANCELLED row whose standing is UNKNOWN (o3d-f709 / o3d-kj718, Codex HIGH on #724). The
   // partial unique index no longer covers a cancelled row, so nothing else stops a same-key retry
   // writing a SECOND posting beside an attempt that may have reached the ledger. The key is freed ONLY
@@ -189,6 +185,11 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
   // exactly the terminal attempt nobody can speak for.
   const unresolved = rows.find((row) => ledgerStanding(row) === 'UNKNOWN')
   if (unresolved) return { kind: 'unresolved', syncLogId: unresolved.id }
+
+  // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
+  // AFTER `unresolved`, on purpose: a failed or possibly-landed IMS attempt is the more useful thing to name and keeps the posting owed.
+  const shadow = rows.find((row) => isShadowedObligation(row))
+  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
 
   return { kind: 'none' }
 }

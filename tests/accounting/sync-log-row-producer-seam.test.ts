@@ -46,7 +46,7 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promis
 
 type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number }
 
-function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat' } = {}) {
+function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean } = {}) {
   const recorded: Recorded = { creates: [], shadowUpserts: 0 }
   const client = {
     accountingSyncLog: {
@@ -61,6 +61,7 @@ function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | '
     $queryRaw: async (query: { strings?: readonly string[] }) => {
       const text = (query.strings ?? []).join('?')
       if (!text.includes('outbound_shadow_writes')) return []
+      if (text.includes('shadow_of_work')) return options.durableShadow ? [{ id: 'shadow-durable', accounting_sync_log_id: null, shadow_of_work: true }] : []
       recorded.shadowUpserts += 1
       if (options.shadowTable === 'fails') throw new Error('relation "outbound_shadow_writes" does not exist')
       if (options.shadowTable === 'repeat') {
@@ -205,8 +206,6 @@ test('A SHADOW OCCUPIES THE SLOT: the prior-attempt verdict over a shadow row is
   // A shadow beside a queued row changes nothing about the queued row's verdict; beside a document it is outranked too.
   assert.equal(classifyPriorAttempts([shadow, { id: 'row-live', status: 'PENDING', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }]).kind, 'live')
   assert.equal(classifyPriorAttempts([shadow, { id: 'row-doc', status: 'FAILED', externalTransactionId: 'DOC-1', abandonedBeforeRemoteCall: null, settlementBasis: null }]).kind, 'posted')
-  // A shadow outranks an unresolved failed attempt: either refuses, but the incumbent-owns-it reason is the more useful one.
-  assert.equal(classifyPriorAttempts([{ id: 'row-failed', status: 'FAILED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }, shadow]).kind, 'held_shadow')
 })
 
 test('a prior shadow with the hold now SENDING refuses before any write; with the hold still shadowing the repeat is shadowed again', async () => {
@@ -232,6 +231,29 @@ test('a prior shadow with the hold now SENDING refuses before any write; with th
     assert.ok(result.shadowed)
     assert.equal(recorded.creates.length, 0, 'the repeat counts an occurrence and writes no row')
   })
+})
+
+test('EVERY creator is held to a recorded shadow: with the seam SENDING and a durable shadow of the same work on record, the primitive refuses before any write, with no sync row to read', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  await withEnv({}, async () => {
+    const { client, recorded } = recordingClient({ durableShadow: true })
+    await assert.rejects(
+      // No priorShadowSyncLogId: the caller (a follow-up enqueue) never looked at shadows.
+      () => create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-1', payload: { paymentId: 'p1', paymentDate: '2026-06-01' } }) as never),
+      (error: unknown) => error instanceof HeldShadowOccupiedError && /shadow record shadow-durable/.test(error.priorShadowSyncLogId),
+    )
+    assert.equal(recorded.creates.length, 0)
+    // Control: no durable shadow, same call, writes the live row.
+    const control = recordingClient()
+    assert.ok((await create(control.client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-1', payload: { paymentId: 'p1', paymentDate: '2026-06-01' } }) as never)).row)
+  })
+})
+
+test('unresolved OUTRANKS held_shadow: a failed IMS attempt that may have landed is named first, as on development', () => {
+  const shadow = { id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW' }
+  const failed = { id: 'row-failed', status: 'FAILED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }
+  assert.deepEqual(classifyPriorAttempts([shadow, failed]), { kind: 'unresolved', syncLogId: 'row-failed' })
+  assert.deepEqual(classifyPriorAttempts([failed, shadow]), { kind: 'unresolved', syncLogId: 'row-failed' })
 })
 
 test('a shadowed INVOICE_PAYMENT carries its non-secret payment id in the shadow summary; other types do not', async () => {

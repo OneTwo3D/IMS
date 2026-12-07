@@ -94,3 +94,28 @@ export async function attachShadowSyncLog(client: object, shadowId: string, acco
   const raw = client as ShadowRawClient
   await raw.$executeRaw(Prisma.sql`UPDATE outbound_shadow_writes SET accounting_sync_log_id = ${accountingSyncLogId} WHERE id = ${shadowId}`)
 }
+
+/**
+ * Whether a shadow of EXACTLY this work was recorded: destination, operation, subject and payload digest (the table's own unique key). Read by the
+ * sync-row primitive when the producer seam would now SEND, so a posting the hold shadowed is never created live beside its shadow, whichever
+ * creator asks and whether or not the shadow's sync row still exists (retention deletes it; this record persists). Returns the record's id and
+ * the sync row it names, or null. A client that cannot run the read THROWS: "could not ask" is never "none recorded".
+ */
+export async function findShadowOfWork(
+  client: object,
+  work: { destination: string; operations: readonly string[]; subjectType: string; subjectId: string; payload: unknown },
+): Promise<{ id: string; accountingSyncLogId: string | null } | null> {
+  const raw = client as ShadowRawClient
+  if (typeof raw?.$queryRaw !== 'function') throw new Error('findShadowOfWork needs a client that can read outbound_shadow_writes')
+  if (work.operations.length === 0) return null
+  const digest = payloadDigest(work.payload)
+  const rows = await raw.$queryRaw<Array<{ id: string; accounting_sync_log_id: string | null; shadow_of_work?: boolean }>>(Prisma.sql`
+    SELECT id, accounting_sync_log_id, true AS shadow_of_work FROM outbound_shadow_writes
+    WHERE destination = ${work.destination} AND operation IN (${Prisma.join([...work.operations])})
+      AND subject_type = ${work.subjectType} AND subject_id = ${work.subjectId} AND payload_digest = ${digest}
+    LIMIT 1
+  `)
+  // The statement always returns `shadow_of_work`; a row without it is not an answer to this question.
+  const row = rows.find((candidate) => candidate?.shadow_of_work === true)
+  return row ? { id: row.id, accountingSyncLogId: row.accounting_sync_log_id } : null
+}

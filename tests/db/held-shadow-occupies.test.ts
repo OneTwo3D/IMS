@@ -182,3 +182,31 @@ test('an INVOICE_PAYMENT shadow records its payment id; the durable read finds i
   assert.equal((await ask('pay-A')).length, 1)
   assert.equal((await ask('pay-B')).length, 0, 'another payment of the same order is not blocked by it')
 })
+
+test('EVERY creator, and RETENTION: with the hold off, a recorded shadow of the same work refuses a live row whether or not its sync row still exists; changed work is different work', { skip }, async (t) => {
+  const d = await deps()
+  const orderId = `HSHAD-any-${randomUUID()}`
+  t.after(() => cleanup(d.db, [orderId]))
+  const { HeldShadowOccupiedError } = await import('../../lib/domain/accounting/sync-log-row.ts')
+  const make = (paymentDate = '2026-06-01', extra: Record<string, unknown> = {}) => d.db.$transaction(async (tx: Tx) =>
+    d.createAccountingSyncLogRow(tx, {
+      connector: 'xero', type: 'INVOICE_PAYMENT', status: 'PENDING', referenceType: 'SalesOrder', referenceId: orderId,
+      payload: { paymentId: 'pay-R', paymentDate, amount: 10, ...extra },
+    }))
+  const shadowed = await withEnv(HELD, () => make())
+  assert.ok(shadowed.shadowed, 'PRECONDITION: shadowed under the hold')
+  // Sync row still there: refused, nothing written.
+  await withEnv({}, async () => {
+    await assert.rejects(() => make(), (e: unknown) => e instanceof HeldShadowOccupiedError)
+    assert.equal((await d.db.accountingSyncLog.count({ where: { referenceId: orderId } })), 1)
+  })
+  // Retention deletes the sync row; the shadow record persists: still refused.
+  await d.db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } })
+  await withEnv({}, async () => {
+    await assert.rejects(() => make(), (e: unknown) => e instanceof HeldShadowOccupiedError)
+    assert.equal((await d.db.accountingSyncLog.count({ where: { referenceId: orderId } })), 0, 'nothing was written')
+    // CHANGED work is different work (a new digest): it is created.
+    const changed = await make('2026-06-02')
+    assert.ok(changed.row, 'a different payload is not occupied by the shadow')
+  })
+})
