@@ -9,10 +9,12 @@ import type { WmsOrderPushInput } from '@/lib/connectors/wms/types'
 
 let itemRows: Array<{ ID: number; SKU: string; Quantity: number }> = []
 let writes: Array<{ method: string; path: string; body?: Record<string, unknown> }> = []
+type WriteRecord = typeof writes
 let refuseSku: string | null = null
 let transportFailSku: string | null = null
 let refuseDelete = false
 let bundleReads = 0
+let headerPosts = 0
 let bundleAnswer: { status?: number; data?: unknown; error?: string } = {
   data: { ID: 322271, SKU: 'K', Components: [{ SKU: 'A', ProductId: 1, Quantity: 1 }, { SKU: 'B', ProductId: 2, Quantity: 3 }] },
 }
@@ -35,6 +37,7 @@ mock.module('@/lib/connectors/mintsoft/api/client', {
       const method = init?.method ?? 'GET'
       if (pathname === '/api/Product/322271/Bundle') { bundleReads += 1; return { data: null, status: 200, ...bundleAnswer } }
       if (pathname === '/api/Order/900' && method === 'GET') return { data: { ID: 900, OrderNumber: 'WC-1001', ExternalOrderReference: 'REF-1001', OrderStatusId: 1, ClientId: 5 }, status: 200 }
+      if (pathname === '/api/Order/900' && method === 'POST') headerPosts += 1
       if (pathname === '/api/Order/900' && method === 'POST') return { data: { Success: true, OrderId: 900 }, status: 200 }
       if (pathname.startsWith('/api/Order/900/Items')) {
         if (method === 'GET') return { data: itemRows, status: 200 }
@@ -147,22 +150,36 @@ test('a linked kit whose Mintsoft recipe cannot be read refuses the amendment be
   } finally { bundleAnswer = original }
 })
 
-test('a LINKED kit whose Mintsoft product is NOT a bundle (404 or nothing) is refused operator-visibly before any write; an UNLINKED kit keeps the pinned recipe', async () => {
-  const { WmsAmendmentNotSentError } = await import('@/lib/connectors/wms/courier-form')
+test('a LINKED kit whose Mintsoft product is NOT a bundle (404 or nothing) sends the HEADER only and NO item write of any kind, and says so; an UNLINKED kit keeps the pinned recipe', async () => {
   const original = bundleAnswer
   try {
     for (const answer of [{ status: 404, error: 'Mintsoft request failed with status 404' }, { data: {} }]) {
       bundleAnswer = answer
-      const error = await amend([KIT_ID], [{ ID: 13, SKU: 'GONE', Quantity: 1 }]).then(() => null, (e: unknown) => e)
-      assert.ok(error instanceof WmsAmendmentNotSentError)
-      assert.equal((error as InstanceType<typeof WmsAmendmentNotSentError>).operatorVisible, true)
-      assert.equal((error as Error).message, 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle. Nothing was sent.')
-      assert.deepEqual(writes, [])
+      // a plain line that WOULD change (A 1 -> 2), a stale row that WOULD be deleted, and the kit: none of it is written
+      headerPosts = 0
+      const result = await amend([KIT_ID, line('A', 2)], [{ ID: 13, SKU: 'GONE', Quantity: 1 }, { ID: 14, SKU: 'A', Quantity: 1 }])
+      assert.equal(result.updated, true)
+      assert.equal(result.itemsReconciled, undefined)
+      assert.match(String(result.itemsNotApplied), /^Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft \(yet\): create the bundle in Mintsoft or link the kit to its Mintsoft bundle\./)
+      assert.equal(headerPosts, 1, 'the header change is sent')
+      assert.deepEqual(writes, [], 'no item add, update or delete is sent')
     }
+    // a bundle that is readable on the same order is not held back
+    bundleAnswer = original
+    const ok = await amend([KIT_ID], [])
+    assert.equal(ok.itemsNotApplied, undefined)
+    assert.ok(writes.some((w) => w.method === 'PUT'))
+    // a failed read (transient) still refuses the whole amendment: nothing is sent, header included
+    bundleAnswer = { error: 'Mintsoft request failed with status 500', status: 500 }
+    headerPosts = 0
+    await assert.rejects(() => amend([KIT_ID], []), /Mintsoft recipe of kit K/)
+    assert.deepEqual(writes, [])
+    assert.equal(headerPosts, 0)
+    bundleAnswer = original
     // unlinked kit: pinned recipe, no Bundle read
     const reads = bundleReads
     await amend([KIT], [])
-    assert.deepEqual(writes.map((w) => w.body?.SKU), ['A', 'B'])
+    assert.deepEqual((writes as WriteRecord).map((w) => w.body?.SKU), ['A', 'B'])
     assert.equal(bundleReads, reads)
   } finally { bundleAnswer = original }
 })

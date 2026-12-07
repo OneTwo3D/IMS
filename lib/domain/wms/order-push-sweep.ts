@@ -4319,7 +4319,11 @@ export async function runWmsOrderPushSweepCore(
             orderId: link.order.id, externalOrderId: link.externalOrderId, warehouseRef: link.externalOrderId,
             orderRef: link.order.orderNumber ?? link.order.id, orderNumber: link.order.orderNumber ?? null, service: link.courierTaskService === '—' ? null : link.courierTaskService, episode: dueEpisode(link),
           })
-          if (!recorded) continue
+          if (!recorded) {
+            // Nothing is sent this sweep, but the order DID build: a standing unbuildable row would keep a cause that no longer applies (the courier task is what is outstanding).
+            await closeUnbuildableAmendment(link.order.id)
+            continue
+          }
           earlierCourierTaskRecorded = true
         }
         amendEpisode = courierEpisodeOf(link, earlierCourierTaskRecorded, amendService, ts)
@@ -4334,7 +4338,8 @@ export async function runWmsOrderPushSweepCore(
         if ((link.courierTaskService == null || earlierCourierTaskRecorded) && port.setCourierTaskDue) courierMarkerSetHere = await port.setCourierTaskDue(link.order.id, amendService ?? '—', amendEpisode)
         update = await connector.updateOrder(link.externalOrderId, input, amendSeam.clearance)
         // The connector answered (it did not refuse the same way): the unbuildable row, if any, is no longer true. Whatever the outcome, its own row or gate takes over.
-        if (amendmentBuilt) await closeUnbuildableAmendment(link.order.id)
+        // (A header-only answer that held the ITEMS back raises its own row again below, so the standing row is left alone here.)
+        if (amendmentBuilt && !update.itemsNotApplied) await closeUnbuildableAmendment(link.order.id)
         // A RESULT THAT PROVES NO COURIER POST HAPPENED clears the marker this attempt set: `updated: false` is the connector's answer that nothing was amended
         // (Mintsoft: NOT_FOUND, NOT_NEW, MERGED_SURVIVOR, ORDER_NUMBER_MISMATCH, ORDER_UNVERIFIABLE all return before any write). Only an applied or partially
         // applied (WmsOrderUpdatePartialError) or ambiguous (any other throw) outcome keeps it.
@@ -4389,7 +4394,9 @@ export async function runWmsOrderPushSweepCore(
         // re-read, and when that cannot be had (the read-back failed, was not exactly what IMS sent, or could not be written) the OLD
         // snapshot is DELETED: a stale one would let a later merged-order removal delete the old lines and miss an added one. With no
         // snapshot the removal falls back to the operator notice.
-        if (update.updated && lineGateError) {
+        // The connector applied the header only and held the items back (a kit it cannot amend yet): the same as a line set that is gated here.
+        const itemsHeldByConnector = update.updated && typeof update.itemsNotApplied === 'string'
+        if (update.updated && (lineGateError || itemsHeldByConnector)) {
           // A header-only amendment touched no line: the recorded line ids stay as they are, and the mark this attempt set is cleared.
           if (lineToken) {
             if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken).catch(() => {})
@@ -4415,9 +4422,10 @@ export async function runWmsOrderPushSweepCore(
         if (update.updated) {
           await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_AMEND')
           // The connector reports that the item set was reconciled, so the items an adopted order held that no line explained are gone: close that row too (never when the reconcile was skipped).
-          if (!lineGateError && !headerOnly && update.itemsReconciled === true) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_ADOPT')
+          if (!lineGateError && !headerOnly && !itemsHeldByConnector && update.itemsReconciled === true) await port.resolveRefusedActions?.(link.order.id, 'WMS_ORDER_ADOPT')
           // The header went through but the line set is still gated: the standing row is raised again (the resolve above closes every row of the order).
           if (lineGateError) await recordUnbuildableAmendment(link, amendOrder, lineGateError)
+          else if (itemsHeldByConnector) await recordUnbuildableAmendment(link, amendOrder, new WmsAmendmentNotSentError(update.itemsNotApplied as string, true))
         }
         else await recordRefusedAmendment(link, input, update.status)
         // Bump pushedAt either way so we don't re-attempt until the next change;
@@ -4431,7 +4439,7 @@ export async function runWmsOrderPushSweepCore(
           // sentToWarehouseId IS that warehouse (a MIXED link's push warehouse when it is mapped, else the ship-from the amendment was sent to).
           ...(update.updated ? { pushWarehouseId: sentToWarehouseId ?? null } : {}),
           // The lines the warehouse order now holds are what this amendment sent (a header-only amendment sent none, so the record stands).
-          ...(update.updated && !headerOnly ? { sentLineSkus: sentLineSkusOf(amendOrder, scope) } : {}),
+          ...(update.updated && !headerOnly && !itemsHeldByConnector ? { sentLineSkus: sentLineSkusOf(amendOrder, scope) } : {}),
           lastError: settled.retryable ? 'Courier-fallback operator task not recorded; will retry' : update.updated ? null : `Amendment not propagated (WMS status ${update.status})`,
           ...settled.linkFields,
         })
@@ -4441,7 +4449,7 @@ export async function runWmsOrderPushSweepCore(
         if (!update.updated && scopeChanged && update.status === 'NOT_NEW') {
           await port.freezeMixedScope?.(link.order.id, scopeReadAt, ts).catch((e) => console.error(`[wms-order-push] could not freeze the scope of ${link.order.id}: ${scrubWmsError(e, 'write failed')}`))
         }
-        if (update.updated && scope && !headerOnly && port.recordMixedScope) {
+        if (update.updated && scope && !headerOnly && !itemsHeldByConnector && port.recordMixedScope) {
           await port.recordMixedScope(link.order.id, scope, scopeReadAt).catch((e) => console.error(`[wms-order-push] could not record the scope sent for ${link.order.id}: ${scrubWmsError(e, 'write failed')}`))
         }
         await audit({
@@ -4472,8 +4480,9 @@ export async function runWmsOrderPushSweepCore(
           if (courierMarkerSetHere) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
           if (error.operatorVisible) await recordUnbuildableAmendment(link, amendedOrder ?? link.order, error)
         }
-        // The order built and the connector failed some other way: the build is fine, so a standing unbuildable row is closed (as before the connector call).
-        if (amendmentBuilt && !(error instanceof WmsAmendmentNotSentError && error.operatorVisible)) await closeUnbuildableAmendment(link.order.id)
+        // A standing unbuildable row is closed on a throw only when the connector had got as far as writing (a partially applied amendment). Any other failure
+        // (a transient read or 5xx, a timeout, a refusal that sent nothing) proves nothing about the cause of the row, so it stays open and keeps its age.
+        if (amendmentBuilt && error instanceof WmsOrderUpdatePartialError) await closeUnbuildableAmendment(link.order.id)
         if (courierMarkerSetHere && !(error instanceof WmsOrderUpdatePartialError) && isOutboundWriteHeldError(error) && error.nothingSent) await port.clearCourierTaskDue?.(link.order.id, amendService ?? '—').catch(() => {})
         const partial = error instanceof WmsOrderUpdatePartialError ? await settleAmendedCourier(link, error.applied, courierMarkerSetHere, earlierCourierTaskRecorded, amendService, amendEpisode).catch(() => null) : null
         // The lines the failed line reconcile had ALREADY added keep the SKU they were sent as, so the retry does not re-derive it from the flag as it is then

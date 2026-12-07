@@ -246,7 +246,7 @@ test('amend: a connector refusal before any write is an operator row when a retr
   } finally { console.error = original }
 })
 
-test('amend: a repeated operator-visible connector refusal keeps its standing row OPEN (never closed before the connector call); it closes when the connector answers', async () => {
+test('amend: a standing connector-side row stays OPEN across a repeated refusal and a transient failure; only an applied, not-due or partially applied amendment closes it', async () => {
   const { WmsAmendmentNotSentError } = await import('../lib/connectors/wms/courier-form.ts')
   const original = console.error
   console.error = () => {}
@@ -255,10 +255,42 @@ test('amend: a repeated operator-visible connector refusal keeps its standing ro
     await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: recipe', true) } }), 'mintsoft', refused.port, { now: NOW })
     assert.ok(refused.refusals.some((x) => x.gate === 'WMS_AMEND_UNBUILDABLE'))
     assert.equal(refused.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 0, 'the row must not be closed and re-opened')
-    // A transient (not operator-visible) failure of the connector: the order built, so the row is closed.
-    const transient = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
-    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: read failed', false) } }), 'mintsoft', transient.port, { now: NOW })
-    assert.equal(transient.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 1)
+    // A transient failure (not operator-visible, or any plain error) leaves the standing row exactly as it is: its age must not restart.
+    for (const failure of [new WmsAmendmentNotSentError('Not amended: read failed', false), new Error('Mintsoft request failed with status 503')]) {
+      const transient = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw failure } }), 'mintsoft', transient.port, { now: NOW })
+      assert.equal(transient.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 0, 'a transient failure must not close the standing row')
+    }
+    // A definitive outcome closes it: the amendment is applied, or the connector answers that it is no longer due (updated:false).
+    for (const answer of [{ updated: true, status: 'NEW' }, { updated: false, status: 'NOT_NEW' }] as const) {
+      const answered = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ ...answer }) }), 'mintsoft', answered.port, { now: NOW })
+      assert.ok(answered.resolves.some((x) => x.action === 'WMS_ORDER_AMEND'), `an answer of ${answer.status} closes the standing row`)
+    }
+    // A partially applied amendment (the connector wrote) closes it.
+    const { WmsOrderUpdatePartialError } = await import('../lib/connectors/wms/courier-form.ts')
+    const partial = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}, []) } }), 'mintsoft', partial.port, { now: NOW })
+    assert.equal(partial.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 1)
+  } finally { console.error = original }
+})
+
+test('amend: a header-only answer that held the items back (a linked kit not yet a bundle) advances the link without recording lines, and keeps/raises the standing row with the reason', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    const { port, refusals, updates, recorded } = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    const reason = 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft (yet): create the bundle in Mintsoft or link the kit to its Mintsoft bundle.'
+    const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ updated: true, status: 'NEW', itemsNotApplied: reason }) }), 'mintsoft', port, { now: NOW })
+    assert.equal(r.updated, 1)
+    assert.equal(r.failed, 0)
+    const row = refusals.find((x) => x.gate === 'WMS_AMEND_UNBUILDABLE')
+    assert.ok(row, 'the standing row is raised')
+    assert.match(String(row!.detail), /not a bundle in Mintsoft/)
+    assert.equal(recorded.length, 0, 'no line scope is recorded as sent')
+    const link = updates.find((u) => u.data.pushedAt)
+    assert.ok(link, 'the link advances (the header is not re-sent every sweep)')
+    assert.equal('sentLineSkus' in link!.data, false, 'the lines the warehouse holds are unchanged')
   } finally { console.error = original }
 })
 

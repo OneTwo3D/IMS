@@ -706,6 +706,8 @@ export type WmsOrderUpdateResult = {
   items?: WmsOrderItemRef[]
   /** True only when the warehouse order's item set was actually brought in line with the order (false or absent: the item reconcile was skipped, e.g. a non-whole quantity, or the amendment was header-only). */
   itemsReconciled?: boolean
+  /** Set (with `updated: true`) when the header change was applied but the order's ITEMS were deliberately left untouched because the warehouse cannot take them yet; the reason, for the operator. */
+  itemsNotApplied?: string
 }
 
 /**
