@@ -1,3 +1,4 @@
+import { shadowNoticeOccupies } from '@/lib/security/producer-disposition-constants'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
@@ -99,7 +100,7 @@ export const PRIOR_ATTEMPT_LIVE_STATUSES = WORK_SLOT_STATUSES
  * the whole {@link LedgerStandingRow} is REQUIRED, so a caller that did not load `settlementBasis`
  * fails `tsc` rather than reading an operator's assertion as a connector's answer.
  */
-export type PriorAttemptRow = LedgerStandingRow & { id: string }
+export type PriorAttemptRow = LedgerStandingRow & { id: string; /** The shadow notice, which says why it was shadowed; absent reads as occupying. */ errorMessage?: string | null }
 
 export type PriorAttemptVerdict =
   /** No row for this key. The enqueue may write one. */
@@ -188,7 +189,7 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
 
   // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
   // AFTER `unresolved`, on purpose: a failed or possibly-landed IMS attempt is the more useful thing to name and keeps the posting owed.
-  const shadow = rows.find((row) => isShadowedObligation(row))
+  const shadow = rows.find((row) => isShadowedObligation(row) && shadowNoticeOccupies(row.errorMessage))
   if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
 
   return { kind: 'none' }
@@ -218,7 +219,7 @@ export function priorAttemptsWhere(scope: {
 }
 
 /** The columns {@link classifyPriorAttempts} reads, as a Prisma `select`. */
-export const PRIOR_ATTEMPT_SELECT = { id: true, ...LEDGER_STANDING_SELECT } as const
+export const PRIOR_ATTEMPT_SELECT = { id: true, errorMessage: true, ...LEDGER_STANDING_SELECT } as const
 
 /**
  * "A COUNTERPART FOR THIS POSTING EXISTS OR WILL", as a Prisma predicate — the `live` and `posted`

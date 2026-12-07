@@ -484,3 +484,7 @@ if (!registry[TRAP]) {
   installWorkerTrap()
   process.env.NODE_OPTIONS = withTrap(process.env.NODE_OPTIONS)
 }
+
+// Tests build accounting enqueue clients out of structural doubles with no `$queryRaw`; the sync-row primitive may skip its durable-shadow read for those, and only
+// when this is set (production never sets it, and there a client that cannot be asked throws).
+process.env.IMS_TEST_STRUCTURAL_DOUBLES = '1'

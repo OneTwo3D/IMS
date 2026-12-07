@@ -1721,18 +1721,19 @@ export async function enqueueFollowUpSyncLog(
      * refusal row for the posting carries the postponement until then.
      */
     if (outcome === 'held-shadow') {
-      const message =
-        `NOTHING WAS SENT. This ${type} for ${referenceType} ${referenceId} was held during the parallel run (a shadow of the same work is on record): `
-        + 'the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS.'
+      // TERMINAL AND NOT OWED BY IMS: a shadow of the same work is on record, so the owner of the operation has this posting. Answered as enqueued (the parent
+      // settles, exactly as for a follow-up shadowed under the hold) rather than refused, because a refusal would FAIL the parent and re-run on every pass for a
+      // state that can never clear. The warning names the shadow so the reconciliation is visible.
       await logActivity({
         entityType: 'SYSTEM',
         action: 'accounting_enqueue_refused_held_shadow',
         tag: 'accounting',
         level: 'WARNING',
-        description: message,
+        description: `NOTHING WAS SENT. This ${type} for ${referenceType} ${referenceId} was held during the parallel run (a shadow of the same work is on record): `
+          + 'the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS.',
         metadata: { type, referenceType, referenceId, reason: 'held_shadow' },
       })
-      return refusedFollowUpEnqueue({ type, referenceType, referenceId, reason: 'plan_refused', message })
+      return FOLLOW_UPS_ENQUEUED
     }
     if (outcome === 'hand-post-claim-held') {
       const message =

@@ -256,6 +256,46 @@ test('unresolved OUTRANKS held_shadow: a failed IMS attempt that may have landed
   assert.deepEqual(classifyPriorAttempts([failed, shadow]), { kind: 'unresolved', syncLogId: 'row-failed' })
 })
 
+test('only a shadow whose reason means ANOTHER WRITER owns the work occupies: configuration-failure shadows (no grant, unreadable grant, no cut-off) let the posting through', async () => {
+  const { PRODUCER_REASON_TEXT, PRODUCER_REASONS, shadowReasonOccupies, shadowNoticeOccupies, producerShadowNotice } = await import('@/lib/security/producer-disposition-constants')
+  const occupying = ['before_cutoff', 'not_ims_owned', 'obligation_before_cutoff']
+  const configuration = ['no_grant', 'unreadable_grant', 'no_cutoff', 'unreadable_cutoff', 'attestation_missing', 'invalid_input', 'unreadable']
+  for (const reason of occupying) assert.equal(shadowReasonOccupies(reason), true, reason)
+  for (const reason of configuration) assert.equal(shadowReasonOccupies(reason), false, reason)
+  assert.equal(shadowReasonOccupies('live'), false)
+  // The row stores the notice, not the code: the classifier reads the reason out of it, for every reason the vocabulary has.
+  for (const reason of PRODUCER_REASONS) {
+    if (reason === 'live') continue
+    const notice = producerShadowNotice({ connector: 'xero', reason, owner: 'xeroom' } as never)
+    assert.equal(shadowNoticeOccupies(notice), shadowReasonOccupies(reason), `notice for ${reason}: ${PRODUCER_REASON_TEXT[reason]}`)
+  }
+  const shadow = (errorMessage: string | undefined) => ({ id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(errorMessage === undefined ? {} : { errorMessage }) })
+  const noGrant = producerShadowNotice({ connector: 'xero', reason: 'no_grant', owner: 'qoblex-native' } as never)
+  const beforeCutoff = producerShadowNotice({ connector: 'xero', reason: 'before_cutoff', owner: 'qoblex-native' } as never)
+  assert.deepEqual(classifyPriorAttempts([shadow(noGrant)]), { kind: 'none' }, 'a no_grant shadow lets the posting through, as on development')
+  assert.deepEqual(classifyPriorAttempts([shadow(beforeCutoff)]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
+  assert.deepEqual(classifyPriorAttempts([shadow(undefined)]), { kind: 'held_shadow', syncLogId: 'row-shadow' }, 'no message: conservative')
+})
+
+test('production never skips the durable read: a client that cannot be asked THROWS unless a test run has opted in to structural doubles', async () => {
+  const primitive = await import('@/lib/domain/accounting/sync-log-row')
+  const noQuery = { accountingSyncLog: { create: async () => ({ id: 'x' }) }, accountingPostingRefusal: { findUnique: async () => null }, $executeRaw: async () => 1 }
+  const saved = process.env.IMS_TEST_STRUCTURAL_DOUBLES
+  await withEnv({}, async () => {
+    try {
+      process.env.IMS_TEST_STRUCTURAL_DOUBLES = '1'
+      // The posting-suppression read needs $queryRaw-free doubles to get this far; the durable read is then skipped explicitly.
+      const skipped = await primitive.createAccountingSyncLogRow({ ...noQuery, $queryRaw: undefined } as never, row() as never).catch((e: unknown) => e)
+      assert.ok(!(skipped instanceof Error && /findShadowOfWork needs a client/.test(skipped.message)), 'test opt-in skips')
+      delete process.env.IMS_TEST_STRUCTURAL_DOUBLES
+      const thrown = await primitive.createAccountingSyncLogRow({ ...noQuery, $queryRaw: undefined } as never, row() as never).catch((e: unknown) => e)
+      assert.ok(thrown instanceof Error, 'production path: refuses rather than skipping')
+    } finally {
+      if (saved === undefined) delete process.env.IMS_TEST_STRUCTURAL_DOUBLES; else process.env.IMS_TEST_STRUCTURAL_DOUBLES = saved
+    }
+  })
+})
+
 test('a shadowed INVOICE_PAYMENT carries its non-secret payment id in the shadow summary; other types do not', async () => {
   const { shadowSummary } = await import('@/lib/domain/accounting/sync-log-row')
   assert.deepEqual(shadowSummary({ type: 'INVOICE_PAYMENT', connector: 'xero', payload: { paymentId: 'pay-1', amount: 5 } } as never), { type: 'INVOICE_PAYMENT', connector: 'xero', paymentId: 'pay-1' })

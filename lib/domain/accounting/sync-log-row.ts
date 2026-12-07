@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { gateAccountingPayloadContact } from '@/lib/domain/erasure/contact-gate'
 import { reportUnrecordedShadow } from '@/lib/domain/outbound-shadow/unrecorded'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -200,17 +201,21 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // looked, and whether or not the shadow's sync row still exists. Covers the follow-up enqueue, which has its own live-row check and never read shadows.
   // EXCEPT the daily batches (subject DailyBatch): their shadows are a deliberate held state with their own rules (the rows a shadowed batch was built
   // from stay unconsumed and the batch is rebuilt when the hold lifts; the recreate verdict refuses over a stamped shadow batch), so they are not occupied here.
-  // (A structural test double without `$queryRaw` cannot be asked; every Prisma client and transaction client can.)
-  if (verdict.kind !== 'shadow' && String(data.connector) === 'xero' && String(data.referenceType) !== 'DailyBatch' && typeof (client as { $queryRaw?: unknown }).$queryRaw === 'function') {
+  // A client that cannot be asked THROWS inside findShadowOfWork: "could not ask" is never "none recorded". Only a test run (which sets
+  // IMS_TEST_STRUCTURAL_DOUBLES in tests/no-outbound-network.cjs) may skip a structural double that has no `$queryRaw`; production never does.
+  const canAsk = typeof (client as { $queryRaw?: unknown }).$queryRaw === 'function' || process.env.IMS_TEST_STRUCTURAL_DOUBLES !== '1'
+  if (verdict.kind !== 'shadow' && String(data.connector) === 'xero' && String(data.referenceType) !== 'DailyBatch' && canAsk) {
     const target = destinationAndOperationForSyncType(String(data.type))
+    const eventKey = (data.payload as { _idempotencyKey?: unknown } | null | undefined)?._idempotencyKey
     const found = await findShadowOfWork(client, {
       destination: target?.destination ?? 'xero',
       operations: target ? [target.operation] : [`unmapped:${String(data.type)}`],
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
       payload: { type: String(data.type), payload: data.payload },
+      ...(typeof eventKey === 'string' && eventKey !== '' ? { idempotencyKey: eventKey } : {}),
     })
-    if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(shadow record ${found.id})`, verdict.kind)
+    if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(the sync row has expired; shadow record ${found.id})`, verdict.kind)
   }
   let rowData = data
   let shadow: PreparedShadow | null = null
@@ -303,6 +308,9 @@ async function prepareShadow(
  */
 export function shadowSummary(data: Prisma.AccountingSyncLogUncheckedCreateInput): Record<string, string> {
   const summary: Record<string, string> = { type: String(data.type), connector: String(data.connector) }
+  // The event identity the payload digest does not carry (the digest drops every underscore-prefixed key, the idempotency key included).
+  const key = (data.payload as { _idempotencyKey?: unknown } | null | undefined)?._idempotencyKey
+  if (typeof key === 'string' && key !== '') summary.keyDigest = createHash('sha256').update(key).digest('hex')
   if (data.type === 'INVOICE_PAYMENT') {
     const payload = data.payload as { paymentId?: unknown } | null | undefined
     if (typeof payload?.paymentId === 'string' && payload.paymentId !== '') summary.paymentId = payload.paymentId
