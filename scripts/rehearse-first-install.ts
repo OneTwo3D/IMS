@@ -8,7 +8,8 @@
  *   prisma migrate deploy -> npm run db:seed -> scripts/provision-instance.mjs
  *   then: seeded rows, isBaseCurrencyLocked(), system_identifier, preflight:production,
  *   validate:db, invariant-check:preflight, outbound:status (once the script exists), and a
- *   pg_dump restore point restored into a SECOND database with row-count and md5 parity per table.
+ *   pg_dump restore point restored into a SECOND database with row-count and md5 parity per table,
+ *   sequence parity, a schema-only catalogue comparison, and the other schemas and extensions.
  *
  * Usage:   npm run rehearse:first-install -- [--root <dir>] [--report-dir <dir>]
  *   --root <dir>        parent directory for the throwaway cluster (default /var/tmp; refused on a
@@ -79,6 +80,9 @@ import {
   RehearsalGuardError,
   STEP_CATALOGUE,
   type ParityResult,
+  type CatalogueLine,
+  type DatabaseInventory,
+  type SequenceState,
   type RehearsalExitCode,
   type RehearsalReport,
   type SeededRowFacts,
@@ -96,6 +100,10 @@ import {
   assessSeededRows,
   buildReport,
   compareParity,
+  compareSequences,
+  compareCatalogue,
+  compareInventory,
+  assessRestoreFidelity,
   outboundStatusScriptPresent,
   redactSecrets,
   renderMarkdown,
@@ -437,6 +445,102 @@ async function fingerprintTables(client: pg.Client): Promise<Map<string, TableFi
     out.set(relname, { rows: Number(result.rows[0]!.rows), md5: result.rows[0]!.md5 })
   }
   return out
+}
+
+/** Position of every sequence in the public schema. Read only: `select` on a sequence does not advance it. */
+async function readSequences(client: pg.Client): Promise<Map<string, SequenceState>> {
+  const names = await client.query<{ relname: string }>(
+    `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relkind = 'S' order by c.relname`,
+  )
+  const out = new Map<string, SequenceState>()
+  for (const { relname } of names.rows) {
+    const result = await client.query<{ last_value: string; is_called: boolean }>(
+      `select last_value::text as last_value, is_called from public.${ident(relname)}`,
+    )
+    out.set(relname, { lastValue: result.rows[0]!.last_value, isCalled: result.rows[0]!.is_called })
+  }
+  return out
+}
+
+/**
+ * The public schema as normalised catalogue lines: relations, columns (position among live columns, type,
+ * not null, default, identity, generated, collation), constraints, indexes, enum labels, triggers, view and
+ * function definitions and sequence definitions. Everything comes from the system catalogues through the
+ * server's own deparsers, so there is nothing to strip: no comments, SET lines, owners or ACLs.
+ */
+const CATALOGUE_SQL = `
+  select 'relation ' || c.relname || ' kind=' || c.relkind::text || ' persistence=' || c.relpersistence::text as line
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'public' and c.relkind in ('r', 'p', 'v', 'm', 'f')
+  union all
+  select 'column ' || c.relname || '.' || a.attname || ' pos=' || a.pos::text || ' type=' || format_type(a.atttypid, a.atttypmod)
+         || ' notnull=' || a.attnotnull || ' default=' || coalesce(pg_get_expr(d.adbin, d.adrelid), '')
+         || ' identity=' || a.attidentity::text || ' generated=' || a.attgenerated::text
+         || ' collation=' || coalesce((select collname from pg_collation where oid = a.attcollation and a.attcollation <> 100), '')
+    from (select attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity, attgenerated, attcollation,
+                 row_number() over (partition by attrelid order by attnum) as pos
+            from pg_attribute where attnum > 0 and not attisdropped) a
+    join pg_class c on c.oid = a.attrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+   where n.nspname = 'public' and c.relkind in ('r', 'p', 'v', 'm', 'f')
+  union all
+  select 'constraint ' || c.relname || '.' || k.conname || ' ' || pg_get_constraintdef(k.oid)
+    from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'public'
+  union all
+  select 'index ' || indexname || ' ' || indexdef from pg_indexes where schemaname = 'public'
+  union all
+  select 'enum ' || t.typname || ' ' || string_agg(e.enumlabel, ',' order by e.enumsortorder)
+    from pg_type t join pg_namespace n on n.oid = t.typnamespace join pg_enum e on e.enumtypid = t.oid
+   where n.nspname = 'public' group by t.typname
+  union all
+  select 'trigger ' || c.relname || '.' || g.tgname || ' ' || pg_get_triggerdef(g.oid)
+    from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'public' and not g.tgisinternal
+  union all
+  select 'view ' || c.relname || ' ' || pg_get_viewdef(c.oid)
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'public' and c.relkind in ('v', 'm')
+  union all
+  select 'function ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ') ' || pg_get_functiondef(p.oid)
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+   where n.nspname = 'public' and p.prokind in ('f', 'p')
+     and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+  union all
+  select 'sequence ' || sequencename || ' type=' || data_type::text || ' start=' || start_value || ' min=' || min_value
+         || ' max=' || max_value || ' increment=' || increment_by || ' cycle=' || cycle || ' cache=' || cache_size
+    from pg_sequences where schemaname = 'public'
+`
+
+async function readCatalogue(client: pg.Client): Promise<CatalogueLine[]> {
+  const result = await client.query<{ line: string }>(CATALOGUE_SQL)
+  return result.rows.map((row) => row.line).sort()
+}
+
+/** Non-public, non-system schemas (with their table counts) and installed extensions. */
+async function readInventory(client: pg.Client): Promise<DatabaseInventory> {
+  const schemas = await client.query<{ nspname: string; tables: string }>(
+    `select n.nspname, (select count(*) from pg_class c where c.relnamespace = n.oid and c.relkind in ('r', 'p'))::text as tables
+       from pg_namespace n
+      where n.nspname <> 'public' and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%' order by n.nspname`,
+  )
+  const extensions = await client.query<{ extname: string; extversion: string }>('select extname, extversion from pg_extension order by extname')
+  return {
+    schemas: new Map(schemas.rows.map((row) => [row.nspname, Number(row.tables)])),
+    extensions: new Map(extensions.rows.map((row) => [row.extname, row.extversion])),
+  }
+}
+
+/** Everything the restore drill reads from one side, read only. */
+async function readRestoreEvidence(client: pg.Client) {
+  return {
+    tables: await fingerprintTables(client),
+    sequences: await readSequences(client),
+    catalogue: await readCatalogue(client),
+    inventory: await readInventory(client),
+  }
 }
 
 function countMigrationDirectories(repoRoot: string): number {
@@ -1016,13 +1120,19 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
         if (restore.exitCode !== 0) return { status: 'failed', reason: `pg_restore exited ${restore.exitCode}: ${redact(tail(restore.stderr, 1500))}`, detail: { dumpBytes } }
 
         assertThrowawayDatabaseUrl(restoreUrl, target)
-        const restoredFingerprints = await withClient(restoreUrl, async (client) => {
+        const restoredEvidence = await withClient(restoreUrl, async (client) => {
           await hooks.afterRestore?.(client)
-          return fingerprintTables(client)
+          return readRestoreEvidence(client)
         })
-        const sourceFingerprints = await pgClient((client) => fingerprintTables(client))
-        const parity: ParityResult = compareParity(sourceFingerprints, restoredFingerprints)
-        const assessment = assessParity(parity)
+        const sourceEvidence = await pgClient((client) => readRestoreEvidence(client))
+        const sourceFingerprints = sourceEvidence.tables
+        const parity: ParityResult = compareParity(sourceFingerprints, restoredEvidence.tables)
+        const tableAssessment = assessParity(parity)
+        const sequences = compareSequences(sourceEvidence.sequences, restoredEvidence.sequences)
+        const catalogue = compareCatalogue(sourceEvidence.catalogue, restoredEvidence.catalogue)
+        const inventory = compareInventory(sourceEvidence.inventory, restoredEvidence.inventory)
+        const fidelity = assessRestoreFidelity({ sequences, catalogue, inventory })
+        const assessment = { ok: tableAssessment.ok && fidelity.ok, failures: [...tableAssessment.failures, ...fidelity.failures] }
         const changed = provisionFingerprint
           ? [...sourceFingerprints].filter(([table, fp]) => provisionFingerprint!.get(table)?.md5 !== fp.md5).map(([table]) => table)
           : null
@@ -1036,6 +1146,14 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
             tablesWithRows: parity.tablesWithRows,
             totalRows: parity.totalRows,
             mismatches: parity.mismatches.length,
+            sequencesCompared: sequences.sequencesCompared,
+            sequenceMismatches: sequences.mismatches.length,
+            schemaObjectsCompared: catalogue.objectsCompared,
+            schemaDifferences: catalogue.differences.length,
+            otherSchemas: [...sourceEvidence.inventory.schemas].map(([name, tables]) => `${name}:${tables}`),
+            extensions: [...sourceEvidence.inventory.extensions].map(([name, version]) => `${name}@${version}`),
+            inventoryMismatches: inventory.mismatches.length,
+            warnings: fidelity.warnings,
             tablesChangedSinceProvisioning: changed,
           },
         }
