@@ -168,6 +168,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
     notPersonal: ['connector', 'courierForm', 'courierFormName', 'pushWarehouseId', 'lineSnapshotToken', 'amendLeaseOwner', 'courierTaskService', 'doublePostageDetail',
       // Mixed-warehouse scope: a mode, a version, a hash of the lines sent, stamps, a fixed-vocabulary freeze reason and minor-unit amounts. No person is named.
       'scopeHash', 'scopeFrozenReason',
+      // A one-way SHA-256 of the header body last applied while the items were held back: no person is readable from it, and an erased order builds a different header, so it never matches again.
+      'headerAppliedDigest',
       // The SKU actually sent per order line ({ lineId: { own, sent } }): line ids and SKUs only. No person is named.
       'sentLineSkus'],
     retained: {

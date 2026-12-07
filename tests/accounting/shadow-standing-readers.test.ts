@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { unearnedReversalStandingReport } from '@/lib/domain/accounting/deferred-trueup'
+import { describeUnearnedReversalReport, unearnedReversalStandingReport } from '@/lib/domain/accounting/deferred-trueup'
 import { ledgerStanding, mayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
 import {
   describeAttemptUndecidedRefusal,
@@ -71,6 +71,28 @@ test('DEFERRED-REVENUE NETTING REPORT: a shadowed reversal row is named as unpro
     { id: 'rev-sweep', referenceType: 'SalesOrder', referenceId: 'o', payload: {}, ...orphanSweep },
   ] as never)
   assert.deepEqual(report.mayHavePostedNotCounted, ['rev-shadow'])
+})
+
+test('DEFERRED-REVENUE NETTING REPORT: a shadowed reversal is held only with the durable record of its refund, and is then worded as held', () => {
+  const rows = [
+    { id: 'rev-shadow', referenceType: 'SalesOrderRefund', referenceId: 'refund-1', payload: {}, ...shadow },
+    { id: 'rev-other', referenceType: 'SalesOrderRefund', referenceId: 'refund-2', payload: {}, ...shadow },
+    { id: 'rev-order', referenceType: 'SalesOrder', referenceId: 'o', payload: {}, ...shadow },
+    { id: 'rev-sweep', referenceType: 'SalesOrderRefund', referenceId: 'refund-1', payload: {}, ...orphanSweep },
+  ] as never
+  const held = unearnedReversalStandingReport(rows, new Set(['refund-1']))
+  assert.deepEqual(held.heldShadowNotCounted, ['rev-shadow'])
+  // No durable record for the refund, or an order-level row: unchanged, still "may have reached the ledger".
+  assert.deepEqual(held.mayHavePostedNotCounted, ['rev-other', 'rev-order'])
+  const text = describeUnearnedReversalReport('SO-1', held) ?? ''
+  assert.match(text, /rev-shadow are shadows held by the parallel run/)
+  assert.match(text, /rev-other, rev-order are cancelled but may have reached the ledger/)
+  // Without the set (the old call) nothing is held.
+  assert.deepEqual(unearnedReversalStandingReport(rows).heldShadowNotCounted, [])
+  // A held shadow alone still produces a warning, never silence.
+  const only = unearnedReversalStandingReport([rows[0]] as never, new Set(['refund-1']))
+  assert.ok(describeUnearnedReversalReport('SO-1', only))
+  assert.ok(!/may have reached the ledger/.test(describeUnearnedReversalReport('SO-1', only) ?? ''))
 })
 
 test('MARK-HANDLED / CLAIM: the row is described as a shadow, with no claim about the ledger', () => {

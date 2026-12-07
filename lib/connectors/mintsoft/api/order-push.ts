@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isOutboundMaybeSentRefusalText, isOutboundWriteHeldText, outboundTextAfterEarlierSend } from '@/lib/security/outbound-write-hold-constants'
 import type {
   WmsAmbiguousCreateResolution,
@@ -791,6 +792,16 @@ function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
   })
 }
 
+/** Canonical JSON (keys sorted at every depth) of a header body, hashed: equal headers have equal digests whatever the key order. */
+function digestOfHeaderBody(body: unknown): string {
+  const canonical = (value: unknown): unknown => Array.isArray(value)
+    ? value.map(canonical)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, canonical(v)]))
+      : value
+  return createHash('sha256').update(JSON.stringify(canonical(body))).digest('hex')
+}
+
 /** Why an amendment is refused before any write when a linked kit has no usable recipe (fixed wording, SKUs only). */
 function mintsoftRecipeUnreadableReason(sku: string, why: string): string {
   return `Not amended: the Mintsoft recipe of kit ${sku} could not be used (${why}), and IMS never sends a kit SKU to an existing order. Nothing was sent.`
@@ -801,13 +812,14 @@ type KitComponent = { sku: string; perUnit: number; externalProductId?: string }
 /**
  * Resolve every KIT line that names its Mintsoft product id into Mintsoft's OWN recipe (READ-ONLY GET Product/{id}/Bundle, once per product per call), as
  * components (units per kit, each with its Mintsoft ProductId). Mintsoft explodes the kit by its own definition, so diffing against that recipe converges.
- *  - Mintsoft DEFINITIVELY says a LINKED product is not a bundle (404, or nothing): the amendment is refused, operator-visibly (set the product up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle). IMS's
- *    pinned recipe is NOT applied: it could rewrite rows the warehouse holds. The pinned recipe is only for an UNLINKED kit (no product id; handled below).
+ *  - Mintsoft DEFINITIVELY says a LINKED product is not a bundle (404, or nothing; the normal state of a kit whose bundle is not created yet): its items are NOT amended
+ *    (IMS's pinned recipe is NOT applied, it could rewrite rows the warehouse holds). The caller sends the header change only, with no item write of any kind for the order, and reports
+ *    the refusal so the standing "order change not applied" row stays. The pinned recipe is only for an UNLINKED kit (no product id; handled below).
  *  - A bundle with a component that cannot be read: refused, operator-visibly.
  *  - A failed read (transport, 5xx, timeout): refused for THIS sweep only, not operator-visible (a plain retry).
  * All before any write. A kit with no product id keeps the pinned recipe; a plain line is untouched.
  */
-async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOrderPushLine[]> {
+async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<{ lines: WmsOrderPushLine[]; notBundle: Array<{ productId: string; sku: string }> }> {
   type Read = { kind: 'components'; components: KitComponent[] } | { kind: 'absent' } | { kind: 'unreadable' } | { kind: 'failed' }
   const reads = new Map<string, Promise<Read>>()
   const read = (productId: string): Promise<Read> => {
@@ -831,18 +843,17 @@ async function resolveMintsoftKitLines(lines: WmsOrderPushLine[]): Promise<WmsOr
     return pending
   }
   const out: WmsOrderPushLine[] = []
+  const notBundle: Array<{ productId: string; sku: string }> = []
   for (const line of lines) {
     const productId = line.kit?.externalProductId?.trim()
     if (!line.kit || !productId || !(line.quantity > 0)) { out.push(line); continue }
     const found = await read(productId)
     if (found.kind === 'failed') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'the read of its bundle failed'), false)
     if (found.kind === 'unreadable') throw new WmsAmendmentNotSentError(mintsoftRecipeUnreadableReason(line.sku, 'Mintsoft returned a bundle IMS cannot read'), true)
-    if (found.kind === 'absent') {
-      throw new WmsAmendmentNotSentError(`Mintsoft product ${productId} linked to kit ${line.sku} is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle. Nothing was sent.`, true)
-    }
+    if (found.kind === 'absent') { notBundle.push({ productId, sku: line.sku }); out.push(line); continue }
     out.push({ ...line, kit: { components: found.components } })
   }
-  return out
+  return { lines: out, notBundle }
 }
 
 /**
@@ -1137,7 +1148,20 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
   if (gateRefusal) return gateRefusal
 
   // Mintsoft's own recipe of every linked kit, read BEFORE any write: an unreadable one refuses the amendment with nothing sent. A header-only amendment sends no lines.
-  if (input.headerOnly !== true) input = { ...input, lines: await resolveMintsoftKitLines(input.lines) }
+  // A linked kit that is not a bundle in Mintsoft (yet) holds the amendment's ITEMS back: the header change still goes (as before kit amendments), but no item
+  // add, update or delete is sent for the order in this pass (never a partial item diff), and the result says so, so the caller keeps the standing row.
+  let itemsNotApplied: string | undefined
+  // Whether the CALLER asked for a header-only amendment (the kit hold below forces it too, which must not stop an identical header being skipped).
+  const callerHeaderOnly = input.headerOnly === true
+  if (input.headerOnly !== true) {
+    const resolved = await resolveMintsoftKitLines(input.lines)
+    input = { ...input, lines: resolved.lines }
+    if (resolved.notBundle.length > 0) {
+      input = { ...input, headerOnly: true }
+      itemsNotApplied = resolved.notBundle.map((k) => `Mintsoft product ${k.productId} linked to kit ${k.sku} is not a bundle in Mintsoft (yet)`).join('; ')
+        + ": create the bundle in Mintsoft or link the kit to its Mintsoft bundle. The order's header change was sent; none of its items were changed."
+    }
+  }
 
   const settings = await getMintsoftSettings()
   input = withShippingVat(input, settings)
@@ -1178,11 +1202,17 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     const raw = result.data
     return { refusal: null, data: Array.isArray(raw) ? ((raw[0] as RawOrder) ?? null) : (extractMintsoftObjectPayload(raw) as RawOrder | null) }
   }
+  // THE HEADER THIS AMENDMENT WOULD POST, and its digest (canonical JSON of the body as built now). When the caller names the digest of a header the warehouse order
+  // already took (its items were held back then), an identical header is not posted again: only the items are retried. Any difference (scope totals, courier
+  // settings, address, notes) posts it again, once.
+  const headerBody = buildPushPayload(input, firstCourier, false)
+  const headerDigest = digestOfHeaderBody(headerBody)
+  const itemsOnly = !callerHeaderOnly && !!input.skipHeaderIfDigest && input.skipHeaderIfDigest === headerDigest
   const courierFormName = input.courierService
-  let form: 'NAME' | 'LEGACY' | 'PLACEHOLDER' = input.courierPlaceholder || firstCourier.kind === 'defaultId' ? 'PLACEHOLDER' : 'NAME'
+  let form: 'NAME' | 'LEGACY' | 'PLACEHOLDER' = input.courierPlaceholder || firstCourier?.kind === 'defaultId' ? 'PLACEHOLDER' : 'NAME'
   // Each header POST below is preceded by its own identity read (see `post`). The earlier read above only decides NOT_FOUND / NOT_NEW and
   // the first refusal.
-  const firstPost = await post(buildPushPayload(input, firstCourier, false))
+  const firstPost: GatedPost = itemsOnly ? { refusal: null, data: { Success: true } as RawOrder } : await post(headerBody)
   if (firstPost.refusal) return firstPost.refusal
   let data = firstPost.data
   // The same rule as the create (one shared helper). An order the create already moved to the legacy form arrives with no
@@ -1197,7 +1227,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
   // A link that does not know its order's courier form selects like a fresh create, so after the key (and its one legacy
   // retry) a definitive courier rejection falls to the configured default id, exactly as the create does.
   if (
-    input.courierFormUnknown && defaultId != null && firstCourier.kind !== 'defaultId'
+    input.courierFormUnknown && defaultId != null && firstCourier?.kind !== 'defaultId'
     && data?.Success === false && /courierservice/i.test(toStr(data.Message) ?? '')
   ) {
     form = 'PLACEHOLDER'
@@ -1211,7 +1241,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     // The amendment as the caller needs to hear of it: the form the accepted post ended on, and whether that is the default
     // courier where the order was not already known to be on it (the same warehouse review flag a create fallback raises).
     const movedToDefault = form === 'PLACEHOLDER' && (input.courierFormUnknown === true || !input.courierPlaceholder)
-    const applied = {
+    const applied = itemsOnly ? {} : {
       ...(movedToDefault ? { courierFallback: true } : {}),
       ...(input.courierFormUnknown || retry || (form === 'PLACEHOLDER' && !input.courierPlaceholder) ? { courierForm: form, courierFormName } : {}),
     }
@@ -1227,7 +1257,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     const lateRefusal = await identityRefusalBeforeWrite(externalOrderId, clientId, input.orderNumber)
     if (lateRefusal) return lateRefusal
     // A header-only amendment leaves the warehouse order's items alone (and has no item snapshot to refresh).
-    if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied }
+    if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied, ...(itemsNotApplied ? { itemsNotApplied, headerDigest, headerPosted: !itemsOnly } : {}) }
     let itemsReconciled = false
     try {
       itemsReconciled = await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
@@ -1236,7 +1266,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     }
     // The amendment may have deleted, added or consolidated lines (new ids), so the stored line ids are re-read.
     const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines.flatMap((line) => (line.kit?.components?.length && line.quantity > 0 ? explodeKitLine(line) : [line])), 'bySku')
-    return { updated: true, status: 'NEW', ...applied, itemsReconciled, ...(items ? { items } : {}) }
+    return { updated: true, status: 'NEW', ...applied, ...(itemsOnly ? { headerPosted: false } : {}), itemsReconciled, ...(items ? { items } : {}) }
   }
   throw new Error(toStr(data?.Message) ?? 'Mintsoft order update failed')
 }

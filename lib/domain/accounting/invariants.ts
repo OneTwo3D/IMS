@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
-import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign } from '@/lib/domain/accounting/allocation-debit-passes'
+import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 import { SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
@@ -12,6 +12,26 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { reversalRecordVerdict } from '@/lib/domain/sales/refund-reversal-record'
+import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
+
+/**
+ * Every A2 batch ref an order's allocation debit rests on: the latest stamp plus every recorded pass. The stamp is REPLACED by each
+ * pass, so it says nothing of an earlier pass that may have posted live. null = the history is absent or unreadable (or a pass
+ * with money names no batch), which proves nothing, so a caller deciding "held" must read it as NOT held.
+ */
+export function allocationBatchRefsForHold(order: { inventoryAllocatedBatchRef?: string | null; allocationBatchPasses?: unknown }): string[] | null {
+  const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
+  if (passes === null) return null
+  const refs = new Set<string>()
+  const latest = order.inventoryAllocatedBatchRef?.trim()
+  if (latest) refs.add(latest)
+  for (const pass of passes) {
+    const ref = pass.batchRef?.trim()
+    if (ref) refs.add(ref)
+    else if (pass.amount !== 0) return null
+  }
+  return refs.size > 0 ? [...refs] : null
+}
 
 export type AccountingInvariantSeverity = 'info' | 'warning' | 'critical'
 
@@ -224,6 +244,12 @@ export type AccountingInvariantRows = {
   postedShipments: ShipmentAccountingRow[]
   syncLogs: AccountingSyncLogRow[]
   /**
+   * The daily batch references (of the unpaid orders read) whose posting the producer hold recorded as a shadow, PROVEN by the
+   * durable shadow record (the sync rows expire with retention; the record does not). Optional: absent or empty = no batch is known
+   * to have been held, so every stamp reads as posted revenue exactly as before.
+   */
+  durablyShadowedBatchRefs?: string[]
+  /**
    * o3d-o97 r4: every refund carrying an unresolved allocated-inventory basis, whatever its order's
    * refund status, lifecycle status or age. REQUIRED, not optional: a collector that forgets it
    * would drop the findings silently, which is the exact failure this field exists to end.
@@ -272,6 +298,8 @@ type AccountingInvariantClient = {
   accountingSyncLog: {
     findMany(args: unknown): Promise<AccountingSyncLogRow[]>
   }
+  // Reads outbound_shadow_writes for the held-batch proof. Optional: a double without it simply proves nothing (nothing is held).
+  $queryRaw?: ShadowEvidenceClient['$queryRaw']
   // o3d-o97 r4: the refusal query, and REQUIRED — unlike `setting` below, which has a documented
   // default. A double that omits it would make every refusal invisible, which is the failure this
   // whole row set exists to end, and it would do so without any signal at all.
@@ -681,6 +709,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     }
   }
 
+  const shadowedBatchRefs = new Set(rows.durablyShadowedBatchRefs ?? [])
   for (const order of rows.salesOrders) {
     const label = orderLabel(order)
     const hasA1 = order.revenueDeferredDate != null
@@ -749,12 +778,30 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     // unpaid-invoice deferral: an order Group A1 deferred from its invoice while unpaid never took that deferral from a payment, so
     // revenue with no cash is its ordinary state (an open receivable), not a reversed payment.
     if ((hasA1 || hasA2 || stagedPostedShipments.length > 0) && order.paidAt === null && !fullyCompensated && order.revenueDeferralBasis !== 'INVOICE') {
+      // Held by the parallel run: every posting leg IMS stamped on this order was a shadow (IMS sent nothing, and the incumbent
+      // system owns the journals), proven by the durable shadow record, and no shipment journal rests on it. A shadow never sets
+      // a credit-note id either, so "no compensating credit note" is the held state, not a missing one. Still reported (a warning,
+      // not silence): the incumbent system's ledger is where the reversed payment must be checked.
+      const batchRef = (value: string | null | undefined) => (value?.trim() ? value.trim() : null)
+      const a1Ref = batchRef(order.revenueDeferredBatchRef)
+      const a2Ref = batchRef(order.inventoryAllocatedBatchRef)
+      // EVERY A2 pass counts (the stamp is only the latest, and a reset that un-stages the allocation clears the stamp but keeps the
+      // pass history and the debit amount): an order carries an A2 leg whenever it has ANY pass history or a recorded debit, stamp or not.
+      const hasA2Leg = hasA2 || order.allocationBatchPasses != null || (order.allocationBatchAmount != null && decimalToNumber(order.allocationBatchAmount) !== 0)
+      const a2Refs = hasA2Leg ? allocationBatchRefsForHold(order) : []
+      const heldByParallelRun = postedShipments.length === 0
+        && (hasA1 || hasA2Leg)
+        && (!hasA1 || (a1Ref !== null && shadowedBatchRefs.has(a1Ref)))
+        && (!hasA2Leg || (a2Refs !== null && a2Refs.every((ref) => shadowedBatchRefs.has(ref)) && (!hasA2 || (a2Ref !== null && a2Refs.includes(a2Ref)))))
       findings.push({
-        severity: 'critical',
+        severity: heldByParallelRun ? 'warning' : 'critical',
         code: 'revenue_posted_without_payment',
         orderId: order.id,
-        message: `Sales order ${label} has posted revenue/allocation but paidAt is cleared and no compensating credit note exists — a reversed payment left recognized revenue without cash`,
+        message: heldByParallelRun
+          ? `Sales order ${label} has its revenue/allocation batches held as shadows by the parallel run (IMS sent no journal; the incumbent system owns them) but paidAt is cleared and no compensating credit note exists in IMS — check whether the incumbent system recognised revenue for a reversed payment`
+          : `Sales order ${label} has posted revenue/allocation but paidAt is cleared and no compensating credit note exists — a reversed payment left recognized revenue without cash`,
         details: {
+          heldByParallelRun,
           status: order.status,
           revenueDeferredDate: order.revenueDeferredDate,
           inventoryAllocatedDate: order.inventoryAllocatedDate,
@@ -1535,7 +1582,28 @@ export async function collectAccountingInvariantRows(
     }) as unknown as Promise<ReversalNeverRecordedRefundRow[]>,
   ])
 
-  return { salesOrders, postedShipments, syncLogs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, historicalBatchCutoff: retentionCutoff }
+  // Only the unpaid orders can raise revenue_posted_without_payment, so only their stamped batches are asked about. "Could not ask"
+  // is never "held": a failed or unavailable read leaves the set empty and the finding stands critical as before.
+  const unpaidBatchRefs = [...new Set(
+    salesOrders
+      .filter((order) => order.paidAt === null)
+      .flatMap((order) => [order.revenueDeferredBatchRef, order.inventoryAllocatedBatchRef, ...(allocationBatchRefsForHold(order) ?? [])])
+      .map((ref) => ref?.trim())
+      .filter((ref): ref is string => !!ref),
+  )]
+  let durablyShadowedBatchRefs: string[] = []
+  if (unpaidBatchRefs.length > 0 && typeof client.$queryRaw === 'function') {
+    try {
+      const evidenceClient = client as unknown as ShadowEvidenceClient
+      for (let i = 0; i < unpaidBatchRefs.length; i += 200) {
+        const records = await findDurableShadowRecords(evidenceClient, 'xero', [{ subjectType: 'DailyBatch', exactIds: unpaidBatchRefs.slice(i, i + 200), operations: ['inventory.journals'] }], { onePerSubject: true })
+        durablyShadowedBatchRefs.push(...records.map((record) => record.subjectId))
+      }
+    } catch {
+      durablyShadowedBatchRefs = []
+    }
+  }
+  return { salesOrders, postedShipments, syncLogs, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, historicalBatchCutoff: retentionCutoff }
 }
 
 /**
