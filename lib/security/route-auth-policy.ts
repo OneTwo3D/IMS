@@ -331,6 +331,10 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated user with inventory permission.',
   },
+  '/api/export/supplier-products': {
+    access: 'authenticated',
+    reason: 'Requires an authenticated user with purchasing permission.',
+  },
   '/api/export/suppliers': {
     access: 'authenticated',
     reason: 'Requires an authenticated user with purchasing permission.',
