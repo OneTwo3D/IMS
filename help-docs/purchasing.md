@@ -566,6 +566,10 @@ Each row has an **Edit** button and a **Deactivate** button (hover for the label
 
 The supplier CSV (export it from the Suppliers page for the exact columns) carries the supplier's currency and, in the `purchaseTaxType` column, its **default tax rate** as a Xero tax type (for example `INPUT2` for 20% VAT on expenses, `ZERORATEDINPUT` for zero-rated purchases, `NONE` for no VAT). The import sets the supplier's tax rate to the one **active tax rate that can be used for purchases** (used for Purchases or Both) and carries that Xero tax type. If no such rate exists, or more than one does, the row is refused and reported (create the missing Purchases rates from Xero's stored list with **Settings > Accounting > Tax > Import purchase tax rates from Xero**; the first load does this itself); the tax rate is never chosen by name. A blank `purchaseTaxType` leaves an existing supplier's tax rate unchanged. The first-load import (a new installation) is stricter: it refuses a supplier with a blank currency or a blank tax class instead of defaulting them, so a base-currency supplier must say `GBP` explicitly (see `docs/first-load-input-spec.md`).
 
+### Importing supplier product costs from CSV
+
+The **Product costs CSV** menu on the Suppliers page imports the last known unit cost of a product from a supplier (the price reorder planning and new purchase orders start from). Use **Template** for the exact columns: `supplierName`, `sku`, `lastUnitCost` and `currency` are required, `supplierSku` and `leadTimeDays` are optional. The supplier and the SKU must already exist: an unknown or ambiguous name or SKU refuses that row and nothing is created. The cost is a plain decimal in the supplier's currency, net of VAT (at most 6 decimals), and the currency must be an active currency in Settings. Importing the same file again changes nothing; a blank `supplierSku` or `leadTimeDays` keeps the stored value. Use the dry run first: it lists every refused row by number.
+
 
 ## Auto-Save Last PO Prices
 

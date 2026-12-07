@@ -7,6 +7,7 @@ import { csvDiagnosticsErrors, parseCsvDiagnosed, parseCsvValidated } from '@/li
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { SYSTEM_IMPORT, withSystemActor, withSystemOutcome, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
+import { parseSupplierProductRow, SUPPLIER_PRODUCTS_REQUIRED_HEADERS } from '@/lib/suppliers/supplier-product-csv'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { toIsoCountryCode } from '@/lib/countries'
 import { loadPurchaseRatesByType } from '@/lib/first-load/purchase-tax-rates'
@@ -496,5 +497,143 @@ async function importSuppliersCsvInner(formData: FormData, system?: SystemImport
     return preview
       ? createCsvImportPreviewResult({ totalRows: 0, created: 0, updated: 0, errorCount: 1, errors: [error], error })
       : createCsvImportExecutionResult({ created: 0, updated: 0, skipped: 0, errors: [error], error, success: false })
+  }
+}
+
+/**
+ * Supplier product costs (SupplierProduct: the last known unit cost of a product from a supplier, in a stated currency).
+ *
+ * Columns: supplierName, sku, lastUnitCost, currency (required) and supplierSku, leadTimeDays (optional). Row rules are in
+ * lib/suppliers/supplier-product-csv.ts. The supplier is matched by name and the product by SKU, case-insensitively, and each must match exactly one record:
+ * an unknown or ambiguous one refuses the row, nothing is created. The currency must be an active row of the currencies table.
+ * Re-running a file is safe: a pair (supplier, product) is one record, a row that states what is already stored writes nothing, and a blank optional cell leaves the stored value alone.
+ */
+export async function importSupplierProductsCsv(formData: FormData): Promise<CsvImportActionResult> {
+  return withCsvCommentRowsNotice(formData, await importSupplierProductsCsvInner(formData))
+}
+
+async function importSupplierProductsCsvInner(formData: FormData): Promise<CsvImportActionResult> {
+  const mode = getCsvImportMode(formData)
+  const preview = isCsvImportDryRunMode(mode)
+  await requirePermission('purchasing.create')
+  const refuse = (error: string, errors: string[] = [error]): CsvImportActionResult => preview
+    ? createCsvImportPreviewResult({ totalRows: 0, created: 0, updated: 0, errorCount: errors.length, errors, error })
+    : createCsvImportExecutionResult({ created: 0, updated: 0, skipped: 0, errors, error, success: false })
+  try {
+    const file = formData.get('file') as File
+    if (!file) return refuse('No file')
+    if (file.size > MAX_IMPORT_BYTES) return refuse(`File exceeds maximum size (${MAX_IMPORT_BYTES / (1024 * 1024)} MB)`)
+    const text = await file.text()
+    const damage = csvDiagnosticsErrors(parseCsvDiagnosed(text).diagnostics)
+    if (damage.length > 0) return refuse(`The file is not a well-formed CSV and nothing was imported. ${damage.join('; ')}`, damage)
+    const parsed = parseCsvValidated(text)
+    const rows = parsed.slice(0, MAX_IMPORT_ROWS)
+    const dropped = parsed.length - rows.length
+    const missingColumns = parsed.length === 0 ? [] : SUPPLIER_PRODUCTS_REQUIRED_HEADERS.filter((h) => !(h in parsed[0]))
+    if (missingColumns.length > 0) return refuse(`Missing required column(s): ${missingColumns.join(', ')}. Nothing was imported.`)
+
+    const [suppliers, products, currencies] = await Promise.all([
+      db.supplier.findMany({ select: { id: true, name: true } }),
+      db.product.findMany({ select: { id: true, sku: true, type: true } }),
+      db.currency.findMany({ select: { code: true, active: true } }),
+    ])
+    const groupBy = <T,>(items: T[], key: (item: T) => string): Map<string, T[]> => {
+      const map = new Map<string, T[]>()
+      for (const item of items) { const k = key(item); map.set(k, [...(map.get(k) ?? []), item]) }
+      return map
+    }
+    const supplierByName = groupBy(suppliers, (s) => s.name.trim().toLowerCase())
+    const productBySku = groupBy(products, (p) => p.sku.trim().toLowerCase())
+    const knownCurrencies = new Set(currencies.map((c) => c.code.toUpperCase()))
+    const activeCurrencies = new Set(currencies.filter((c) => c.active).map((c) => c.code.toUpperCase()))
+
+    let created = 0
+    let updated = 0
+    let skipped = 0
+    let unchanged = 0
+    const errors: string[] = []
+    if (dropped > 0) errors.push(`File has more than ${MAX_IMPORT_ROWS} rows — ${dropped} row(s) skipped`)
+    const seenPairs = new Set<string>()
+
+    for (let index = 0; index < rows.length; index++) {
+      const lineNum = index + 2
+      const checked = parseSupplierProductRow(rows[index], activeCurrencies, knownCurrencies)
+      if (!checked.ok) { errors.push(`Row ${lineNum}: ${checked.reason}`); skipped++; continue }
+      const r = checked.row
+      const supplierMatches = supplierByName.get(r.supplierName.toLowerCase()) ?? []
+      if (supplierMatches.length === 0) { errors.push(`Row ${lineNum}: supplier "${r.supplierName}" not found (suppliers are never created by this import)`); skipped++; continue }
+      if (supplierMatches.length > 1) { errors.push(`Row ${lineNum}: supplier name "${r.supplierName}" matches multiple suppliers`); skipped++; continue }
+      const productMatches = productBySku.get(r.sku.toLowerCase()) ?? []
+      if (productMatches.length === 0) { errors.push(`Row ${lineNum}: SKU "${r.sku}" not found (products are never created by this import)`); skipped++; continue }
+      if (productMatches.length > 1) { errors.push(`Row ${lineNum}: SKU "${r.sku}" matches multiple products`); skipped++; continue }
+      const supplier = supplierMatches[0]
+      const product = productMatches[0]
+      if (product.type === 'VARIABLE') { errors.push(`Row ${lineNum}: SKU "${r.sku}" is a variable parent product; state the cost on a variant`); skipped++; continue }
+      const pairKey = `${supplier.id}:${product.id}`
+      if (seenPairs.has(pairKey)) { errors.push(`Row ${lineNum}: duplicate row for supplier "${r.supplierName}" and SKU "${r.sku}"`); skipped++; continue }
+      seenPairs.add(pairKey)
+
+      try {
+        const existing = await db.supplierProduct.findUnique({
+          where: { supplierId_productId: { supplierId: supplier.id, productId: product.id } },
+          select: { lastUnitCost: true, currency: true, supplierSku: true, leadTimeDays: true },
+        })
+        if (existing) {
+          const same = r.lastUnitCost.eq(existing.lastUnitCost.toString())
+            && existing.currency === r.currency
+            && (r.supplierSku === null || existing.supplierSku === r.supplierSku)
+            && (r.leadTimeDays === null || existing.leadTimeDays === r.leadTimeDays)
+          if (same) { unchanged++; continue }
+          if (!preview) {
+            await db.supplierProduct.update({
+              where: { supplierId_productId: { supplierId: supplier.id, productId: product.id } },
+              data: {
+                lastUnitCost: r.lastUnitCost.toFixed(),
+                currency: r.currency,
+                ...(r.supplierSku !== null ? { supplierSku: r.supplierSku } : {}),
+                ...(r.leadTimeDays !== null ? { leadTimeDays: r.leadTimeDays } : {}),
+              },
+            })
+          }
+          updated++
+        } else {
+          if (!preview) {
+            await db.supplierProduct.create({
+              data: { supplierId: supplier.id, productId: product.id, lastUnitCost: r.lastUnitCost.toFixed(), currency: r.currency, supplierSku: r.supplierSku, leadTimeDays: r.leadTimeDays },
+            })
+          }
+          created++
+        }
+      } catch (error) {
+        errors.push(`Row ${lineNum}: ${String(error)}`)
+        skipped++
+      }
+    }
+    const note = unchanged > 0 ? `${unchanged} row(s) already matched the stored cost and were left as they are.` : undefined
+    if (preview) {
+      return createCsvImportPreviewResult({ totalRows: parsed.length, created, updated, errorCount: skipped + dropped, errors, warnings: note ? [note] : [] })
+    }
+    revalidatePath('/purchase-orders/suppliers')
+    await logActivity({
+      entityType: 'IMPORT',
+      tag: 'import',
+      action: 'imported',
+      level: errors.length && created === 0 && updated === 0 ? 'ERROR' : (errors.length ? 'WARNING' : 'INFO'),
+      description: errors.length
+        ? `Imported ${created} supplier product costs, updated ${updated} from CSV with warnings: ${errors[0]}`
+        : `Imported ${created} supplier product costs, updated ${updated} from CSV`,
+    })
+    return createCsvImportExecutionResult({
+      created,
+      updated,
+      skipped,
+      errors,
+      error: created === 0 && updated === 0 && errors.length > 0 ? errors[0] : undefined,
+      message: note,
+    })
+  } catch (e) {
+    const error = String(e)
+    await runCsvImportMutation(mode, () => logActivity({ entityType: 'IMPORT', tag: 'import', action: 'imported', level: 'ERROR', description: `Failed to import supplier product costs from CSV: ${error}` }))
+    return refuse(error)
   }
 }

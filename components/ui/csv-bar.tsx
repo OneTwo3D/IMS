@@ -11,9 +11,11 @@ type Props = {
   exportUrl: string
   templateUrl: string
   importAction?: CsvImportAction
+  /** Button text and accessible name; defaults to "CSV". */
+  label?: string
 }
 
-export function CsvBar({ exportUrl, templateUrl, importAction }: Props) {
+export function CsvBar({ exportUrl, templateUrl, importAction, label = 'CSV' }: Props) {
   const router = useRouter()
 
   return (
@@ -21,10 +23,10 @@ export function CsvBar({ exportUrl, templateUrl, importAction }: Props) {
       {({ busy, openFilePicker }) => (
         <DropdownMenu>
           <DropdownMenuTrigger
-            render={<Button variant="outline" size="sm" className="h-8" aria-label="CSV actions" />}
+            render={<Button variant="outline" size="sm" className="h-8" aria-label={`${label} actions`} />}
           >
             <Menu className="h-4 w-4" />
-            CSV
+            {label}
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-48">
             <DropdownMenuItem onClick={() => window.location.assign(templateUrl)}>

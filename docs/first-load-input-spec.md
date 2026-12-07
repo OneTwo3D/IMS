@@ -21,7 +21,7 @@ Scope of this tool and what is still open:
   variation with the **same SKU** and emits the parent once as a VARIABLE product, and takes the lifecycle of a simple, KIT or BOM product from its own WooCommerce status. See
   "WooCommerce snapshot command", "Dataset: variant-parents" and "Dataset: woo-product-status".
 - **The apply runner is separate.** What loads these files into an empty installation (reading and verifying a prepared run, the residual, plan, apply and resume) is described in [first-load-apply.md](first-load-apply.md). Its core, the database side, the verification, the command and the readiness-gate check exist.
-- Not covered by an importer, so not produced: supplier product costs (`SupplierProduct` has no CSV importer) and customers (no source is defined for them
+- Not produced by this tool: supplier product costs (the `SupplierProduct` importer exists, but this tool has no dataset for it: you prepare that file by hand, see "Supplier product costs file") and customers (no source is defined for them
   in this work). Both are reported as gaps in the summary at the end of this page.
 
 ## Quick start
@@ -915,6 +915,21 @@ orderKey,supplierName,currency,fxRateToBase,destinationWarehouseCode,sku,qty,uni
 
 `tests/first-load/importer-headers.test.ts` reads each route's source with the TypeScript parser and compares the list passed to `buildTemplateCsv(...)` with these, so a renamed header on either side fails the test.
 
+## Supplier product costs file
+
+Importer: `importSupplierProductsCsv` (app/actions/suppliers.ts; the **CSV** menu labelled "Product costs CSV" on the Suppliers page). Template and export: `app/api/export/supplier-products/route.ts`. The row rules live in `lib/suppliers/supplier-product-csv.ts`. This file is **not** produced by `first-load:prepare` and is **not** a step of the apply runner: write it by hand (or from a spreadsheet) and load it after the suppliers and products files, in the same dry-run-then-import way.
+
+```text
+supplierName,sku,lastUnitCost,currency,supplierSku,leadTimeDays
+```
+
+- `supplierName`, `sku`, `lastUnitCost` and `currency` are required. `supplierSku` (the supplier's own reference) and `leadTimeDays` (a whole number, 0 to 3650) are optional.
+- The supplier is matched by name and the product by SKU, case-insensitively. Each must match **exactly one** record. An unknown supplier or SKU, or an ambiguous one, refuses that row: nothing is created. A variable parent product is refused (state the cost on a variant).
+- `lastUnitCost` is a plain decimal in the **supplier's currency**, net of VAT, with `.` as the decimal point and at most 6 decimals and 12 integer digits (a comma, a thousands separator, an exponent or more decimals is refused, never rounded).
+- `currency` is stated on every row (no default) and must be an **active** row of the currencies table.
+- Re-running: a (supplier, product) pair is one record. A row that states what is already stored writes nothing; a changed cost or currency updates it; a blank `supplierSku` or `leadTimeDays` leaves the stored value alone. The same pair twice in one file refuses the second row.
+- The dry-run preview reports every refusal by row number and writes nothing. The same record is also kept up to date by purchase orders (the last price of each ordered product), so load this file before the first order is created.
+
 ## The report
 
 `validation-report.json` (machine) and `validation-report.md` (people) hold: the inputs with their SHA-256, the checks that ran and the ones that did not, the accounting identity per dataset and per reason code, every finding, every rejected and excluded record
@@ -951,7 +966,7 @@ The rules the tool does prove: required fields, quantity and cost signs and scal
 - The Qoblex stock report has no parent products for its variants (see "Qoblex native exports"); the VARIABLE parents come from WooCommerce through `first-load:woo-snapshot`. Until the owner has run it against the real store, no variant can load. Variants that match no WooCommerce variation, and WooCommerce variable products with no Qoblex variant, are reported and never guessed. Whether a read-only key can list the variations of private and draft products is not yet established: the completeness proof would refuse the snapshot if it could not.
 - A run that supplies `woo-product-status` without `variant-parents` can be prepared but not applied (the apply manifest requires the variant-parents binding); the real load always supplies both.
 - `externalProductId` (the WooCommerce link) is not set by the products import file; the connector link step does that after the first load.
-- Supplier product costs (`SupplierProduct`): there is no CSV importer, so nothing is produced. They are a backfill and may follow go-live.
+- Supplier product costs (`SupplierProduct`): the importer exists (`importSupplierProductsCsv`) but this tool produces no file for it and the apply runner has no step for it, so it is loaded by hand from a file you write (see "Supplier product costs file"). They are a backfill and may follow go-live.
 - Customers: no source is defined for them in this work; they are not read.
 - Warehouse codes, tax rate names and supplier names for suppliers that already exist in IMS cannot be checked without the database; the importers' own dry-run preview does that.
 - The org base currency is asserted by the manifest, not read from IMS.
