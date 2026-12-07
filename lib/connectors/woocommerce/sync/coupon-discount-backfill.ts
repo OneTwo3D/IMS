@@ -109,7 +109,15 @@ import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/dom
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
 import { liveDailyBatchDeferralWhere } from '@/lib/domain/accounting/daily-batch-discount-fence'
 import { buildDiscountRestatement } from '@/lib/domain/accounting/discount-restatement'
-import { LEDGER_STANDING_SELECT, ledgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
+import {
+  LEDGER_STANDING_SELECT,
+  isShadowedObligation,
+  ledgerStanding,
+  mayHaveReachedLedger,
+  type LedgerStandingRow,
+} from '@/lib/domain/accounting/ledger-standing'
+import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
+import { xeroCutoffFloor, xeroNotNeverDeliverablePendingWhere } from '@/lib/domain/accounting/xero-producer-seam'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 
 import { resolveWcOrderLevelDiscount } from './field-mapping'
@@ -762,6 +770,20 @@ export type WcCouponBackfillRow = {
    */
   liveBatchDeferralJobs: number
   /**
+   * Queued (PENDING) invoice or batch-deferral rows that were created BEFORE the writer-side cut-off
+   * (`xeroCutoffFloor`). IMS never delivers such a row, so it can post no snapshot of the old amount
+   * and it is NOT counted in `liveInvoiceJobs` / `liveBatchDeferralJobs` (counting it made the order
+   * decline for ever). It is carried so the report and the durable record say it exists. Absent = 0.
+   */
+  neverSentQueuedJobs?: number
+  /**
+   * True when every row for `revenueDeferredBatchRef` is a shadow IMS held instead of queuing (and
+   * none may have reached the ledger): the batch stamp is set, but IMS posted NO journal, and the
+   * incumbent accounting system owns it. LABEL ONLY: derived from the sync rows at read time, never
+   * written to the reviewed file, never compared. Absent = false.
+   */
+  deferralBatchShadowed?: boolean
+  /**
    * WHAT HAS ALREADY BEEN CREDITED BACK (o3d-y14 r6 finding 1).
    *
    * It changes no decision about the AMOUNT — the duplicated coupon is duplicated whether or not the
@@ -787,7 +809,7 @@ export type WcCouponBackfillDecision =
     }
   | { action: 'SKIP'; reason: 'ALREADY_BACKFILLED' | 'POST_FIX_IMPORT' | 'NOTHING_DUPLICATED'; detail: string }
   | { action: 'UNPROVEN'; reason: WcCouponUnprovenReason; detail: string }
-  | { action: 'BLOCKED'; reason: 'LIVE_INVOICE_QUEUED' | 'LIVE_BATCH_QUEUED'; detail: string }
+  | { action: 'BLOCKED'; reason: 'LIVE_INVOICE_QUEUED' | 'LIVE_BATCH_QUEUED' | 'PRE_CUTOFF_QUEUED'; detail: string }
 
 /**
  * What to do about ONE order.
@@ -858,6 +880,21 @@ export function decideWcCouponBackfill(
       detail:
         `${row.liveBatchDeferralJobs} unposted daily revenue-deferral journal(s) in batch ` +
         `${row.revenueDeferredBatchRef} were derived from the old amount — re-run once the batch posts`,
+    }
+  }
+
+  if ((row.neverSentQueuedJobs ?? 0) > 0) {
+    // Queued before the writer-side cut-off: IMS does not deliver it now, but it still holds the old amount and
+    // would post it if the cut-off were lowered or removed. Not corrected past; a terminal, named outcome.
+    return {
+      action: 'BLOCKED',
+      reason: 'PRE_CUTOFF_QUEUED',
+      detail: describeWcCouponPreCutoffRows({
+        invoiceRows: row.neverSentQueuedJobs ?? 0,
+        batchRows: 0,
+        batchRef: row.revenueDeferredBatchRef,
+        combined: true,
+      }),
     }
   }
 
@@ -1155,6 +1192,11 @@ export type WcCouponPostedEvidence = {
   /** What that batch stamped. Not recomputed by this backfill, so it stays stale until adjusted. */
   unearnedRevenueAmount: number | null
   /**
+   * That batch was a SHADOW IMS held instead of posting (see `isWcCouponDeferralBatchShadowed`): the stamp is
+   * set but IMS posted no journal. LABEL ONLY, read live, never persisted in the reviewed file, never compared.
+   */
+  deferralBatchShadowed?: boolean
+  /**
    * What has already been credited back against this order (o3d-y14 r6 finding 1). Read under the
    * SAME lock as everything else here, because the handoff derived from it decides whether an
    * operator is told to bill this customer again.
@@ -1197,6 +1239,7 @@ export type WcCouponCorrectionResult =
         | 'ALREADY_MARKED'
         | 'LIVE_INVOICE_QUEUED'
         | 'LIVE_BATCH_QUEUED'
+        | 'PRE_CUTOFF_QUEUED'
         | 'POSTING_CHANGED'
       detail: string
     }
@@ -1296,6 +1339,10 @@ async function readLiveInvoiceEvidence(
       order.unearnedRevenueAmount === null || order.unearnedRevenueAmount === undefined
         ? null
         : money(order.unearnedRevenueAmount as DecimalInput),
+    ...(order.revenueDeferredBatchRef &&
+    (await readWcCouponShadowedDeferralBatches(tx, [order.revenueDeferredBatchRef])).has(order.revenueDeferredBatchRef)
+      ? { deferralBatchShadowed: true }
+      : {}),
   }
 }
 
@@ -1420,6 +1467,92 @@ export const WC_COUPON_REFUND_PARK_WHERE = {
 } as const satisfies Prisma.ShoppingSyncLogWhereInput
 
 /**
+ * The terminal, operator-facing outcome for an order held by queued rows created before the writer-side cut-off.
+ * Those rows are not delivered by IMS while the cut-off stands and never drain, so "re-run once the queue drains" would
+ * be false. The real remedies are existing ones: the system that owned the period holds the document (check it, and
+ * correct by hand there if it is wrong), and the stale queue row is retired with `npm run retire:held-backlog` (a dry
+ * run lists it; its apply is for a scratch or development database only, see docs/installation.md). Until the row is
+ * retired this order is left uncorrected on purpose: correcting past it could let a later change to the cut-off post
+ * the old amount with no hand-off.
+ */
+export function describeWcCouponPreCutoffRows(input: {
+  invoiceRows: number
+  batchRows: number
+  batchRef: string | null
+  /** The two kinds were counted together (the report). */
+  combined?: boolean
+}): string {
+  const total = input.invoiceRows + input.batchRows
+  const kinds = input.combined
+    ? 'queued sales-invoice or daily revenue-deferral row(s)'
+    : [
+        input.invoiceRows > 0 ? `${input.invoiceRows} queued sales-invoice row(s)` : null,
+        input.batchRows > 0 ? `${input.batchRows} queued daily revenue-deferral row(s) in batch ${input.batchRef ?? 'unknown'}` : null,
+      ].filter(Boolean).join(' and ')
+  return (
+    `NOT CORRECTED, and not waiting on a drain: ${input.combined ? `${total} ` : ''}${kinds} were created before the writer-side cut-off, so IMS never ` +
+    'delivers them, but they still hold a snapshot of the OLD amount and would post it if the cut-off were lowered or removed. ' +
+    'The system that owned the period holds that document, so check it there before acting. The stale queue ' +
+    'row(s) are listed by the dry run of `npm run retire:held-backlog` (applying it is for a scratch or development database only); once they are retired, re-run.'
+  )
+}
+
+/**
+ * Is this daily-batch deferral a SHADOW: a posting IMS held instead of queuing during the parallel run?
+ *
+ * `SalesOrder.revenueDeferredBatchRef` is stamped whether or not the journal was queued, so the stamp alone
+ * says "batched", not "posted". The batch's own rows say which: a shadow is a CANCELLED row with the held-shadow
+ * settlement basis and no document id (`isShadowedObligation`). The batch counts as shadowed only when at least
+ * one row is such a shadow and EVERY row is either a shadow or proven never to have reached the ledger; any
+ * other row (queued, posted, failed, asserted, unknown) means an IMS journal may stand and the batch is read as
+ * it always was. A shadow proves only that IMS did not send it: the incumbent system owns the journal.
+ */
+export function isWcCouponDeferralBatchShadowed(rows: readonly LedgerStandingRow[]): boolean {
+  if (!rows.some((row) => isShadowedObligation(row))) return false
+  return rows.every((row) => isShadowedObligation(row) || !mayHaveReachedLedger(row))
+}
+
+/** The batch references (of those given) whose deferral rows are all shadows. One query per chunk; nothing is written. */
+export async function readWcCouponShadowedDeferralBatches(
+  client: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
+  batchRefs: readonly string[],
+): Promise<Set<string>> {
+  const shadowed = new Set<string>()
+  for (const chunk of chunkWcCouponIds([...new Set(batchRefs)])) {
+    const rows = await client.accountingSyncLog.findMany({
+      where: { referenceType: 'DailyBatch', referenceId: { in: chunk }, type: 'DAILY_BATCH_REVENUE_DEFERRAL' },
+      select: { referenceId: true, ...LEDGER_STANDING_SELECT },
+    })
+    const byRef = new Map<string, LedgerStandingRow[]>()
+    for (const row of rows) byRef.set(row.referenceId, [...(byRef.get(row.referenceId) ?? []), row])
+    const candidates = [...byRef].filter(([, group]) => isWcCouponDeferralBatchShadowed(group)).map(([ref]) => ref)
+    if (candidates.length === 0) continue
+    // The surviving rows alone cannot say a posted attempt was never there (SYNCED rows are pruned by retention), so
+    // "held" also needs the durable shadow record of the batch. A client that cannot read it, or no record, is NOT a
+    // shadow: it falls back to the posted wording ("could not ask" is never "none recorded").
+    let recorded: Set<string>
+    try {
+      recorded = new Set(
+        (await findDurableShadowRecords(client as unknown as ShadowEvidenceClient, 'xero', [{ subjectType: 'DailyBatch', exactIds: candidates }], { onePerSubject: true })).map((record) => record.subjectId),
+      )
+    } catch {
+      continue
+    }
+    for (const ref of candidates) if (recorded.has(ref)) shadowed.add(ref)
+  }
+  return shadowed
+}
+
+/**
+ * The part of a row-count filter that leaves out a queued row created before the writer-side cut-off: IMS never
+ * delivers it, so it cannot post a snapshot of the old amount. Empty with no cut-off in force (the legacy count).
+ * A PROCESSING or FAILED row is never excluded (a claim taken before the floor moved may still be in flight).
+ */
+export function wcCouponDeliverableRowsWhere(): { NOT?: Record<string, unknown> } {
+  return xeroNotNeverDeliverablePendingWhere(xeroCutoffFloor())
+}
+
+/**
  * Does this evidence describe ANY accounting document derived from the pre-correction amount?
  *
  * It is the trigger for classifying the handoff, NOT the answer to "does a human have to do
@@ -1431,7 +1564,9 @@ export function wcCouponCorrectionNeedsLedgerAdjustment(posted: WcCouponPostedEv
   return (
     !!posted.accountingInvoiceId ||
     posted.postedInvoiceExternalIds.length > 0 ||
-    !!posted.revenueDeferredBatchRef ||
+    // A SHADOWED batch is a journal IMS never posted (the incumbent system owns it), so its stamp is not a
+    // document derived from the old amount in IMS's ledger. It is still recorded, worded as a shadow.
+    (!!posted.revenueDeferredBatchRef && !posted.deferralBatchShadowed) ||
     // r6 finding 1. A CREDIT NOTE is a document derived from the pre-correction amount too, and an
     // order can carry one with no invoice evidence at all (the invoice's back-reference never
     // written, its sync row pruned). Without this the refunded order the handoff exists to protect
@@ -1538,14 +1673,26 @@ export async function applyWcCouponCorrection(
 
   // Re-counted UNDER THE LOCK, so this is the decided state and not a sample: no enqueue can commit
   // between this count and the update below.
+  //
+  // A queued row created BEFORE the writer-side cut-off is not "live work" (IMS does not deliver it while the cut-off
+  // holds), but it is NOT safe to correct past it either: it keeps its snapshot of the old amount, and if the cut-off
+  // is ever lowered or switched off it would post that amount with no hand-off. So the order still DECLINES, but with
+  // its own terminal reason that names the row's kind and the operator remedy, instead of waiting for a drain that
+  // never comes (`describeWcCouponPreCutoffRows`).
+  const deliverable = wcCouponDeliverableRowsWhere()
+  const liveInvoiceWhere = {
+    referenceType: 'SalesOrder',
+    referenceId: entry.orderId,
+    type: { in: [...SALES_INVOICE_SYNC_TYPES] },
+    status: { in: [...LIVE_SALES_INVOICE_STATUSES] },
+  } satisfies Prisma.AccountingSyncLogWhereInput
   const liveInvoiceJobs = await tx.accountingSyncLog.count({
-    where: {
-      referenceType: 'SalesOrder',
-      referenceId: entry.orderId,
-      type: { in: [...SALES_INVOICE_SYNC_TYPES] },
-      status: { in: [...LIVE_SALES_INVOICE_STATUSES] },
-    },
+    where: { ...liveInvoiceWhere, ...(deliverable as Prisma.AccountingSyncLogWhereInput) },
   })
+  // With no cut-off in force the two counts are the same query, so it is not asked twice.
+  const neverSentInvoiceRows = deliverable.NOT
+    ? (await tx.accountingSyncLog.count({ where: liveInvoiceWhere })) - liveInvoiceJobs
+    : 0
   if (liveInvoiceJobs > 0) {
     return {
       outcome: 'DECLINED',
@@ -1558,7 +1705,16 @@ export async function applyWcCouponCorrection(
   // Group A1 journal is keyed on its batch rather than on this order — so the count above is
   // structurally incapable of seeing one, however correct it is about invoices.
   const liveBatchDeferralJobs = order.revenueDeferredBatchRef
-    ? await tx.accountingSyncLog.count({ where: liveDailyBatchDeferralWhere([order.revenueDeferredBatchRef]) })
+    ? await tx.accountingSyncLog.count({
+        where: {
+          ...liveDailyBatchDeferralWhere([order.revenueDeferredBatchRef]),
+          ...(deliverable as Prisma.AccountingSyncLogWhereInput),
+        },
+      })
+    : 0
+  const neverSentBatchRows = order.revenueDeferredBatchRef && deliverable.NOT
+    ? (await tx.accountingSyncLog.count({ where: liveDailyBatchDeferralWhere([order.revenueDeferredBatchRef]) })) -
+      liveBatchDeferralJobs
     : 0
   if (liveBatchDeferralJobs > 0) {
     return {
@@ -1567,6 +1723,17 @@ export async function applyWcCouponCorrection(
       detail:
         `${liveBatchDeferralJobs} unposted daily revenue-deferral journal(s) in batch ` +
         `${order.revenueDeferredBatchRef} were derived from the old amount`,
+    }
+  }
+  if (neverSentInvoiceRows + neverSentBatchRows > 0) {
+    return {
+      outcome: 'DECLINED',
+      reason: 'PRE_CUTOFF_QUEUED',
+      detail: describeWcCouponPreCutoffRows({
+        invoiceRows: neverSentInvoiceRows,
+        batchRows: neverSentBatchRows,
+        batchRef: order.revenueDeferredBatchRef,
+      }),
     }
   }
 
@@ -1741,7 +1908,7 @@ export async function applyWcCouponCorrection(
               posted.postedInvoiceExternalIds.length
                 ? `unlinked invoice(s) ${describeLedgerDocumentIds(posted.postedInvoiceExternalIds, posted.unconfirmedInvoiceDocuments)}`
                 : null,
-              posted.revenueDeferredBatchRef
+              posted.revenueDeferredBatchRef && !posted.deferralBatchShadowed
                 ? `revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount}`
                 : null,
               // r6 finding 1: a credit note is a ledger document derived from the same amount, and
@@ -1762,7 +1929,14 @@ export async function applyWcCouponCorrection(
             // The HEADLINE only. The full remedy is `metadata.handoffLines`, so this column stays a
             // sentence the activity feed can render while the durable record loses nothing.
             (handoff.lines[0] ?? '')
-          : ''),
+          : '') +
+        // A SHADOWED batch is not a journal IMS posted, so it is not "recorded against this order" above; it is
+        // stated on its own, as what it is, whether or not another document produced a handoff.
+        (posted.revenueDeferredBatchRef && posted.deferralBatchShadowed
+          ? ` Revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount} was held as a shadow: ` +
+            'IMS posted no journal for it and the incumbent accounting system owns it.'
+          : '') +
+        '',
       metadata: {
         connector: 'woocommerce',
         couponTotal: entry.storedOrderDiscount,
@@ -1779,6 +1953,8 @@ export async function applyWcCouponCorrection(
           : {}),
         revenueDeferredBatchRef: posted.revenueDeferredBatchRef,
         unearnedRevenueAmount: posted.unearnedRevenueAmount,
+        // True when the batch above was held as a shadow: the stamp is set but IMS posted no journal.
+        ...(posted.deferralBatchShadowed ? { deferralBatchShadowed: true } : {}),
         // The DERIVED classification, kept as a field so the handoff can be re-read from the log
         // without re-parsing English.
         ledgerCase: handoff ? handoff.invoice.case : null,
