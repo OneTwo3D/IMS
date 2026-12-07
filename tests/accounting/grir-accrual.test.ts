@@ -426,7 +426,7 @@ test('with GR/IR posting ON the batch stages one reclass journal per day (Stock 
 })
 
 // [mutation: ignore the producer hold for this type, or consume the rows of a shadowed journal]
-test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed: nothing is queued, no transit row, the rows stay unconsumed and post once the hold is lifted', async () => {
+test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed: nothing is queued, no transit row, the rows stay unconsumed, and once the hold is lifted the day is NOT posted (the durable shadow record names it)', async () => {
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const po = await seedPo(10, 7)
   assert.equal((await receive(po, 10)).success, true)
@@ -453,14 +453,35 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   assert.equal(await s.db.integrationOutbox.count(), outboxBefore, 'no outbox job')
   assert.equal(await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } }), transitBefore, 'the ledger did not move, so the transit sub-ledger claims nothing')
   assert.equal(await unconsumed(), pendingRows, 'the shadowed rows are NOT consumed')
-  // The hold is lifted: the same rows post.
+  // THE HOLD IS LIFTED, but the durable shadow record (outbound_shadow_writes, subject DailyBatch) names this day's GR/IR reclass: the movements are
+  // work of the incumbent's era, which may already be in the accounting system, so IMS no longer posts them. Nothing is queued, the movements are
+  // consumed terminally under the INCUMBENT-SHADOW marker (so the window is not starved), and the operator gets one exception-inbox entry.
+  const shadowRecords = await s.db.outboundShadowWrite.findMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } }, select: { id: true, subjectId: true } })
+  assert.ok(shadowRecords.length >= 1, 'PRECONDITION: the shadow left a durable record')
   const lifted = await runDailyBatchSync()
   assert.equal(lifted.errors.length, 0, lifted.errors.join('; '))
-  assert.ok((lifted.grirReclassJournals ?? 0) >= 1, 'the journal is queued now')
-  assert.equal(await unconsumed(), 0, 'and its rows are consumed')
-  const after = (await grirLogs()).slice(logsBefore)
-  assert.equal(after.filter((l) => l.status === 'PENDING').length, lifted.grirReclassJournals)
-  assert.ok(await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } }) > transitBefore)
+  assert.equal(lifted.grirReclassJournals, 0, 'NOT queued after the hold lifts: the incumbent owned this day')
+  assert.equal(lifted.grirIncumbentEra?.groups, 1)
+  assert.equal(await unconsumed(), 0, 'the movements are consumed terminally, not left to starve the window')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }) >= 1, true, 'marked with the incumbent-era marker')
+  assert.equal((await grirLogs()).slice(logsBefore).filter((l) => l.status === 'PENDING').length, 0, 'no PENDING journal')
+  assert.equal(await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } }), transitBefore, 'the transit sub-ledger claims nothing')
+  const inbox = await s.db.accountingPostingRefusal.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', reason: 'held_shadow_prior_attempt' } })
+  assert.equal(inbox.length, 1, 'one exception-inbox entry')
+  assert.equal(inbox[0]!.kind, 'daily_batch_grir_reclass_incumbent_era')
+  // A later run finds nothing to do and adds no second entry.
+  const again = await runDailyBatchSync()
+  assert.equal(again.grirIncumbentEra, undefined)
+  assert.equal((await s.db.accountingPostingRefusal.count({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' } })), 1)
+  // CONTROL: with no durable record of the day, the same kind of movement posts live exactly as before (the IMS era is unchanged).
+  await s.db.outboundShadowWrite.deleteMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } } })
+  const po2 = await seedPo(10, 9)
+  assert.equal((await receive(po2, 10)).success, true)
+  const control = await runDailyBatchSync()
+  assert.equal(control.errors.length, 0, control.errors.join('; '))
+  assert.ok((control.grirReclassJournals ?? 0) >= 1, 'CONTROL: queued when no shadow record names the day')
+  assert.equal(await unconsumed(), 0)
+  assert.equal((await grirLogs()).slice(logsBefore).filter((l) => l.status === 'PENDING').length, control.grirReclassJournals)
 })
 
 // [mutation: stage with the GR/IR account unmapped]
