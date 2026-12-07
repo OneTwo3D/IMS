@@ -121,6 +121,28 @@ test('a linked kit is diffed at component level against MINTSOFT\'s own recipe (
   assert.deepEqual(writes, [])
 })
 
+test('an ITEMS-ONLY pass (the header is already applied for this revision) posts no header: still unbundled it writes nothing; once the bundle exists it applies the items', async () => {
+  const original = bundleAnswer
+  try {
+    bundleAnswer = { status: 404, error: 'Mintsoft request failed with status 404' }
+    headerPosts = 0
+    itemRows = [{ ID: 13, SKU: 'GONE', Quantity: 1 }]
+    writes = []
+    const { updateMintsoftOrder } = await import('@/lib/connectors/mintsoft/api/order-push')
+    const held = await updateMintsoftOrder('900', { ...input([KIT_ID]), itemsOnly: true })
+    assert.equal(held.updated, true)
+    assert.match(String(held.itemsNotApplied), /not a bundle in Mintsoft/)
+    assert.equal(headerPosts, 0, 'no header re-post')
+    assert.deepEqual(writes, [])
+    bundleAnswer = original
+    writes = []
+    const applied = await updateMintsoftOrder('900', { ...input([KIT_ID]), itemsOnly: true })
+    assert.equal(applied.itemsNotApplied, undefined)
+    assert.equal(headerPosts, 0, 'still no header re-post')
+    assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU ?? w.path.split('/').pop()}`), ['PUT A', 'PUT B', 'DELETE 13'])
+  } finally { bundleAnswer = original }
+})
+
 test('a failed LATER write followed by a rerun never adds the kit twice (the kit rows already match, so only the failing write is retried)', async () => {
   const rows = [{ ID: 21, SKU: 'A', Quantity: 1 }, { ID: 22, SKU: 'B', Quantity: 3 }]
   refuseSku = 'X'

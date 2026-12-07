@@ -565,6 +565,10 @@ export type WmsOrderPushInput = {
    * connector must not reconcile the warehouse order's items (it could restore a quantity or re-add a line removed there) and returns no item snapshot.
    */
   headerOnly?: boolean
+  /**
+   * Set on an AMENDMENT whose header change the warehouse order already took (same order revision): the connector must not post the header again and only reconciles the items.
+   */
+  itemsOnly?: boolean
   totalVat: number
   shippingExVat: number
   shippingVat: number

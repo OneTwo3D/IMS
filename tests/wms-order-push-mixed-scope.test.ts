@@ -275,11 +275,11 @@ test('amend: a standing connector-side row stays OPEN across a repeated refusal 
   } finally { console.error = original }
 })
 
-test('amend: a header-only answer that held the items back (a linked kit not yet a bundle) advances the link without recording lines, and keeps/raises the standing row with the reason', async () => {
+test('amend: a header-only answer that held the items back keeps the link DUE for the items (not stamped pushed), records the header revision, and keeps the standing row in place', async () => {
   const original = console.error
   console.error = () => {}
   try {
-    const { port, refusals, updates, recorded } = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    const { port, refusals, updates, recorded, resolves } = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
     const reason = 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft (yet): create the bundle in Mintsoft or link the kit to its Mintsoft bundle.'
     const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ updated: true, status: 'NEW', itemsNotApplied: reason }) }), 'mintsoft', port, { now: NOW })
     assert.equal(r.updated, 1)
@@ -288,9 +288,43 @@ test('amend: a header-only answer that held the items back (a linked kit not yet
     assert.ok(row, 'the standing row is raised')
     assert.match(String(row!.detail), /not a bundle in Mintsoft/)
     assert.equal(recorded.length, 0, 'no line scope is recorded as sent')
-    const link = updates.find((u) => u.data.pushedAt)
-    assert.ok(link, 'the link advances (the header is not re-sent every sweep)')
-    assert.equal('sentLineSkus' in link!.data, false, 'the lines the warehouse holds are unchanged')
+    const link = updates.find((u) => 'headerAppliedFor' in u.data)
+    assert.ok(link)
+    assert.equal('pushedAt' in link!.data, false, 'the link is not stamped pushed: the items stay due')
+    assert.equal((link!.data.headerAppliedFor as Date).toISOString(), '2026-11-18T09:45:00.000Z')
+    assert.equal(link!.data.lastError, reason, 'the held items are visible on the link even if the row write failed')
+    assert.equal('sentLineSkus' in link!.data, false)
+    const blanket = resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)
+    assert.equal(blanket?.exceptGate, 'WMS_AMEND_UNBUILDABLE', 'the standing row is not closed and re-opened (its age is kept)')
+  } finally { console.error = original }
+})
+
+test('amend: a later sweep for the SAME order revision sends the items only (no header re-post, no courier marker) while still held; once the items apply the marker is cleared and the link advances', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    const revision = new Date('2026-11-18T09:45:00.000Z')
+    const seen: boolean[] = []
+    const reason = 'not a bundle (yet)'
+    // still unbundled, twice: items only, nothing audited or counted as updated again, the link still not stamped pushed
+    for (let sweep = 0; sweep < 2; sweep += 1) {
+      const held = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => MIXED })
+      const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW', itemsNotApplied: reason } } }), 'mintsoft', held.port, { now: NOW })
+      assert.equal(r.updated, 0)
+      assert.equal(held.updates.some((u) => 'pushedAt' in u.data), false)
+    }
+    assert.deepEqual(seen, [true, true])
+    // the bundle now exists: the items apply, the link advances and the marker is cleared
+    const applied = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW', itemsReconciled: true } } }), 'mintsoft', applied.port, { now: NOW })
+    assert.equal(seen[2], true)
+    const done = applied.updates.find((u) => 'pushedAt' in u.data)
+    assert.ok(done)
+    assert.equal(done!.data.headerAppliedFor, null)
+    // a NEWER order change is a new revision: the header goes again
+    const newer = makePort({ updatable: [dueLink({ headerAppliedFor: new Date('2026-11-17T00:00:00.000Z') })], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW' } } }), 'mintsoft', newer.port, { now: NOW })
+    assert.equal(seen[3], false)
   } finally { console.error = original }
 })
 
@@ -482,7 +516,7 @@ function makePort(seed: Seed) {
   const validationFailures: Array<{ orderId: string; error: string }> = []
   const recorded: Array<{ orderId: string; scope: MixedScope; readAt: Date }> = []
   const refusals: RefusedActionInput[] = []
-  const resolves: Array<{ orderId: string; action: string; gate?: string }> = []
+  const resolves: Array<{ orderId: string; action: string; gate?: string; exceptGate?: string }> = []
   const freezes: Array<{ orderId: string; readAt: Date }> = []
   const taskPort = recordingTaskPort()
   const port: WmsOrderPushPort = {
@@ -504,7 +538,7 @@ function makePort(seed: Seed) {
     countOpenOperatorTasks: taskPort.countOpenOperatorTasks,
     recordEvent: async () => {},
     recordRefusedAction: async (input) => { refusals.push(input) },
-    resolveRefusedActions: async (orderId: string, action: string, gate?: string) => { resolves.push({ orderId, action, gate }) },
+    resolveRefusedActions: async (orderId: string, action: string, gate?: string, exceptGate?: string) => { resolves.push({ orderId, action, gate, exceptGate }) },
     freezeMixedScope: async (orderId: string, readAt: Date) => { freezes.push({ orderId, readAt }) },
     ...(seed.loadRecordedMixedScope ? { loadRecordedMixedScope: seed.loadRecordedMixedScope } : {}),
     ...(seed.loadMixedScope ? { loadMixedScope: seed.loadMixedScope, recordMixedScope: async (orderId: string, scope: MixedScope, readAt: Date) => { recorded.push({ orderId, scope, readAt }) } } : {}),

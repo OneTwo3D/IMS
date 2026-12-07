@@ -1166,7 +1166,9 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     : input.courierService ? { kind: 'name' }
     : defaultId != null ? { kind: 'defaultId', courierServiceId: defaultId }
     : null
-  if (!firstCourier) {
+  // An items-only pass (the header was already applied for this order revision) posts no header, so it needs no courier.
+  const itemsOnly = input.itemsOnly === true
+  if (!firstCourier && !itemsOnly) {
     throw new Error(input.courierPlaceholder
       ? 'Mintsoft order amendment not sent: the order was created on the placeholder courier but no default CourierServiceId is configured now; set one or choose the courier in Mintsoft'
       : 'Mintsoft order amendment not sent: the order has no courier service name and no default CourierServiceId is configured; refusing to amend without a courier')
@@ -1190,10 +1192,10 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     return { refusal: null, data: Array.isArray(raw) ? ((raw[0] as RawOrder) ?? null) : (extractMintsoftObjectPayload(raw) as RawOrder | null) }
   }
   const courierFormName = input.courierService
-  let form: 'NAME' | 'LEGACY' | 'PLACEHOLDER' = input.courierPlaceholder || firstCourier.kind === 'defaultId' ? 'PLACEHOLDER' : 'NAME'
+  let form: 'NAME' | 'LEGACY' | 'PLACEHOLDER' = input.courierPlaceholder || firstCourier?.kind === 'defaultId' ? 'PLACEHOLDER' : 'NAME'
   // Each header POST below is preceded by its own identity read (see `post`). The earlier read above only decides NOT_FOUND / NOT_NEW and
   // the first refusal.
-  const firstPost = await post(buildPushPayload(input, firstCourier, false))
+  const firstPost: GatedPost = itemsOnly ? { refusal: null, data: { Success: true } as RawOrder } : await post(buildPushPayload(input, firstCourier as CourierOption, false))
   if (firstPost.refusal) return firstPost.refusal
   let data = firstPost.data
   // The same rule as the create (one shared helper). An order the create already moved to the legacy form arrives with no
@@ -1208,7 +1210,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
   // A link that does not know its order's courier form selects like a fresh create, so after the key (and its one legacy
   // retry) a definitive courier rejection falls to the configured default id, exactly as the create does.
   if (
-    input.courierFormUnknown && defaultId != null && firstCourier.kind !== 'defaultId'
+    input.courierFormUnknown && defaultId != null && firstCourier?.kind !== 'defaultId'
     && data?.Success === false && /courierservice/i.test(toStr(data.Message) ?? '')
   ) {
     form = 'PLACEHOLDER'
@@ -1222,7 +1224,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     // The amendment as the caller needs to hear of it: the form the accepted post ended on, and whether that is the default
     // courier where the order was not already known to be on it (the same warehouse review flag a create fallback raises).
     const movedToDefault = form === 'PLACEHOLDER' && (input.courierFormUnknown === true || !input.courierPlaceholder)
-    const applied = {
+    const applied = itemsOnly ? {} : {
       ...(movedToDefault ? { courierFallback: true } : {}),
       ...(input.courierFormUnknown || retry || (form === 'PLACEHOLDER' && !input.courierPlaceholder) ? { courierForm: form, courierFormName } : {}),
     }
