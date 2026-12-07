@@ -48,7 +48,7 @@ export type SwitchDefinition = {
    * Turning ON is refused while `whenKey` is `whenValue` and any of `settings` is blank (unset or only spaces). Settings rows only, so it is checked here,
    * in the dry run and again inside the write transaction.
    */
-  readonly requiresMappedSettings?: { whenKey: string; whenValue: string; settings: ReadonlyArray<{ key: string; label: string }>; why: string }
+  readonly requiresMappedSettings?: { /** Absent = the settings are required whatever any other setting says (store-credit settlement: it refuses to post without them, so it must not be switched on without them). */ whenKey?: string; whenValue?: string; settings: ReadonlyArray<{ key: string; label: string }>; why: string }
   /**
    * Turning ON is refused until the code the switch depends on is installed (`installed` is a constant in this file that the last step of the work flips to
    * true), however well the settings are mapped. For a switch whose later steps are not built yet, so that turning it on cannot leave the books half-way
@@ -107,6 +107,11 @@ export const PURCHASE_EVENT_FX_STEPS_COMPLETE = false
 export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = true
 export const PURCHASE_PRICE_VARIANCE_ACCOUNT_KEY = 'xero_purchase_price_variance_account'
 export const REALISED_FX_ACCOUNT_KEY = 'xero_realised_fx_gain_loss_account'
+
+// Store-credit settlement (see its entry below). Literals, not imports of lib/domain/accounting/store-credit-settlement.ts; tests/domain/accounting/store-credit-settlement.test.ts holds them equal to its keys.
+export const STORE_CREDIT_SETTLEMENT_SWITCH_KEY = 'xero_store_credit_settlement_enabled'
+export const STORE_CREDIT_ISSUED_ACCOUNT_KEY = 'xero_store_credit_issued_account'
+export const STORE_CREDIT_SOLD_ACCOUNT_KEY = 'xero_store_credit_sold_account'
 
 // The first-load archive command's write switch (scripts/first-load-<wms>-archive.ts reads it from the target with the import proof, `=== 'true'`).
 // Off by default; turned on only at the owner's go for the one run at the cut-over, and back off afterwards. ADMIN: it lets a command write to the LIVE warehouse.
@@ -221,6 +226,19 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
       whenValue: 'true',
       settings: [{ key: 'xero_discount_account', label: 'Discounts Given' }],
       why: 'the coupon discount is posted as a negative line on the discount account; with it unmapped an invoice would keep its discount netted into sales',
+    },
+  },
+  // Store-credit settlement (lib/domain/accounting/store-credit-settlement.ts). ADMIN: it changes what IMS posts to the LIVE ledger. With it ON a sales invoice for an order that carries store credit is
+  // posted at the full goods value and the credit settled by origin (a refund's credit note allocated, a marked 813 or 816 line), the customer's payment is registered for the order total, a refund's credit
+  // note is the refund's own amount, and the EU VAT treatment applies to such an order. OFF: such an order is refused exactly as before. Refused until BOTH liability accounts are mapped, whatever Xero sync says.
+  {
+    ...booleanSwitch(STORE_CREDIT_SETTLEMENT_SWITCH_KEY, undefined, true),
+    requiresMappedSettings: {
+      settings: [
+        { key: STORE_CREDIT_ISSUED_ACCOUNT_KEY, label: 'Customer Credits (store credit issued)' },
+        { key: STORE_CREDIT_SOLD_ACCOUNT_KEY, label: 'Gift Card Sales (gift cards sold)' },
+      ],
+      why: 'a store-credit invoice is refused (nothing is sent) while the liability account its credit clears is unmapped, and the two accounts are the only place the credit is booked when it is not applied from a credit note',
     },
   },
   {
@@ -340,15 +358,16 @@ export async function crossKeyRefusal(client: ReadClient, def: SwitchDefinition,
     }
     const mapped = def.requiresMappedSettings
     if (mapped) {
-      const when = await client.setting.findUnique({ where: { key: mapped.whenKey } })
-      if (when?.value === mapped.whenValue) {
+      const when = mapped.whenKey === undefined ? null : await client.setting.findUnique({ where: { key: mapped.whenKey } })
+      if (mapped.whenKey === undefined || when?.value === mapped.whenValue) {
         const missing: string[] = []
         for (const setting of mapped.settings) {
           const row = await client.setting.findUnique({ where: { key: setting.key } })
           if (!row?.value?.trim()) missing.push(`${setting.label} (${setting.key})`)
         }
         if (missing.length > 0) {
-          return `${def.key} cannot be turned on while ${mapped.whenKey} is ${mapped.whenValue} and ${missing.join(' and ')} ${missing.length === 1 ? 'is' : 'are'} not mapped: ${mapped.why}. Map ${missing.length === 1 ? 'it' : 'them'} first (Sync > Accounting settings).`
+          const condition = mapped.whenKey === undefined ? 'while' : `while ${mapped.whenKey} is ${mapped.whenValue} and`
+          return `${def.key} cannot be turned on ${mapped.whenKey === undefined ? `while ${missing.join(' and ')}` : `${condition} ${missing.join(' and ')}`} ${missing.length === 1 ? 'is' : 'are'} not mapped: ${mapped.why}. Map ${missing.length === 1 ? 'it' : 'them'} first (Sync > Accounting settings).`
         }
       }
     }

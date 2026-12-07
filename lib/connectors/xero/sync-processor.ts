@@ -100,7 +100,12 @@ import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/do
 import type { CouponTotalsMismatchHook } from './invoices'
 import { payloadHasCouponDiscountShape, couponShapePostingRefusal, couponShapePostingCheck } from '@/lib/domain/accounting/coupon-discount-shape'
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
-import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
+import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError, storeCreditSettlementPlanMissingError, storeCreditSettlementPlanMismatchError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_FX_ACCOUNT_KEY } from '@/lib/domain/accounting/store-credit-settlement'
+import { prepareStoreCreditSettlement, settleStoreCreditAllocations } from './store-credit-settlement'
+import { liveStoreCreditSettlementDeps } from './store-credit-settlement-live'
+import { getXeroSettings } from './settings'
 import {
   BACK_REFERENCE_REPAIRABLE_STATUSES,
   applyBackReference,
@@ -359,6 +364,64 @@ function couponTotalsMismatchHook(orderId: string): CouponTotalsMismatchHook {
       entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_COUPON_SHAPE', gate: 'XERO_RESPONSE_TOTALS_DIFFER',
       permanence: 'PERMANENT', severity: 'HIGH', detail,
     }).catch(() => { /* never fail a posted document */ })
+  }
+}
+
+type StoreCreditPrep =
+  | { ok: false; error: string }
+  | { ok: true; settlement: Extract<Awaited<ReturnType<typeof prepareStoreCreditSettlement>>, { ok: true }> | null; deps: ReturnType<typeof liveStoreCreditSettlementDeps> | null }
+
+/**
+ * STORE-CREDIT SETTLEMENT, BEFORE ANYTHING IS SENT: reads the refund credit notes and the invoice's contact (read only), decides per credit, and returns the marked liability lines the invoice
+ * carries. A refusal (unknown origin, an unreadable note, an unmapped account) sends nothing. `plan` null = an invoice with no plan: nothing to prepare.
+ */
+async function prepareStoreCreditForPost(input: {
+  plan: ReturnType<typeof readSettlementPlan>
+  payload: SyncPayload
+  contact: { contactName: string; contactEmail: string | undefined }
+  customerId: string | undefined
+  entryId: string
+}): Promise<StoreCreditPrep> {
+  if (!input.plan) return { ok: true, settlement: null, deps: null }
+  const xeroSettings = await getXeroSettings()
+  const deps = liveStoreCreditSettlementDeps({
+    contact: { name: input.contact.contactName, email: input.contact.contactEmail, customerId: input.customerId },
+    accounts: { issued: xeroSettings.xero_store_credit_issued_account, sold: xeroSettings.xero_store_credit_sold_account, fx: xeroSettings[STORE_CREDIT_FX_ACCOUNT_KEY] },
+    idempotencyKey: (operation) => buildXeroIdempotencyKey(input.entryId, operation, input.payload),
+  })
+  const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }> }, deps)
+  return prepared.ok ? { ok: true, settlement: prepared, deps } : { ok: false, error: prepared.error }
+}
+
+/**
+ * AFTER A STORE-CREDIT INVOICE POSTED: the operator-visible record of anything that was not settled the intended way. A refund credit note that could not be allocated BEFORE
+ * posting was booked on the issued-credit liability (813) instead (a marked No-VAT line, already on the invoice); an allocation that failed AFTER posting leaves the invoice at the
+ * full value with the note still open. Each is an ERROR / WARNING on the order and a Sync > Exceptions row (one per order and gate). Nothing is reversed. Fixed wording, no personal data.
+ */
+async function reportStoreCreditSettlement(
+  orderId: string,
+  invoiceNumber: string,
+  settlement: Extract<Awaited<ReturnType<typeof prepareStoreCreditSettlement>>, { ok: true }>,
+  outcomes: ReadonlyArray<{ creditNoteNumber: string; amount: number; ok: boolean; error?: string }>,
+): Promise<void> {
+  const failed = outcomes.filter((o) => !o.ok)
+  try {
+    if (settlement.fallbacks.length > 0) {
+      const detail = withLedgerCheck(`Sales invoice ${invoiceNumber}: store credit from refund credit note(s) could not be applied to the invoice, so it was booked on the issued-credit liability (813) as a marked No-VAT line instead. `
+        + settlement.fallbacks.map((f) => f.reason).join('; ') + '. Check the credit note(s) in the ledger: they stay open and are netted by the monthly liability true-up, or apply them by hand.')
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'xero_store_credit_fallback_line', tag: 'accounting', level: 'WARNING', description: detail, resolveUser: false })
+      await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_CREDIT_NOTE_NOT_ALLOCATABLE', permanence: 'PERMANENT', severity: 'MEDIUM', detail })
+    }
+    if (failed.length > 0) {
+      const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
+        + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
+        + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice.')
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'xero_store_credit_allocation_failed', tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
+      await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail })
+    }
+  } catch (error) {
+    // Never fail a posted document (a retry would post it again). The unsettled credit stays visible as the invoice's amount due in the ledger.
+    console.error('store-credit settlement review item could not be written', orderId, error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -5567,12 +5630,18 @@ export async function guardCancelledSalesOrderInvoice(
   referenceType: string,
   referenceId: string,
   held: HeldClaim,
+  /**
+   * Only the sales invoice CREATE passes this (store-credit settlement, lib/domain/accounting/store-credit-settlement.ts): `planGross` is the credit the payload's settlement plan accounts
+   * for, null when the payload carries no plan. With the switch `xero_store_credit_settlement_enabled` ON and a plan for exactly the credit the order carries, an order with store credit
+   * is posted (and its credit settled by the poster). An UPDATE never passes it, so an update of a store-credit invoice stays refused; switch OFF is refused exactly as before.
+   */
+  settlement?: { planGross: Decimal | null },
 ): Promise<{ post: true; customerId?: string } | { post: false; result: EntryResult }> {
   if (referenceType !== 'SalesOrder') return { post: true }
   let outcome:
     | { kind: 'missing' }
     | { kind: 'cancelled' }
-    | { kind: 'storeCredit'; block: StoreCreditBlock }
+    | { kind: 'storeCredit'; block: StoreCreditBlock; settlement?: 'no-plan' | 'mismatch' }
     | { kind: 'live'; customerId?: string }
   try {
     outcome = await db.$transaction(async (tx) => {
@@ -5595,7 +5664,18 @@ export async function guardCancelledSalesOrderInvoice(
       // order itself, under the same lock, so it covers every producer (import, hold release, manual
       // re-queue, update) and not just payloads that happen to carry a marker.
       const creditBlock = storeCreditBlock(so)
-      if (creditBlock) return { kind: 'storeCredit' as const, block: creditBlock }
+      // A plan for credit the order does not carry (an order re-imported without it) is never posted: its marked lines would book a liability that is not owed.
+      if (!creditBlock && settlement !== undefined && settlement.planGross !== null) return { kind: 'storeCredit' as const, block: 'CREDIT' as const, settlement: 'mismatch' as const }
+      if (creditBlock) {
+        // Store-credit settlement (switch ON): an order that CARRIES credit (never one held for review) is posted when its payload brought the plan for exactly that credit.
+        // Switch OFF, an update, or no / a different plan: refused as before.
+        if (creditBlock === 'CREDIT' && settlement !== undefined && await isStoreCreditSettlementEnabled(tx)) {
+          if (settlement.planGross === null) return { kind: 'storeCredit' as const, block: creditBlock, settlement: 'no-plan' as const }
+          if (settlement.planGross.minus(toDecimal(String(so.storeCreditForeign))).abs().gte(toDecimal('0.005'))) return { kind: 'storeCredit' as const, block: creditBlock, settlement: 'mismatch' as const }
+          return { kind: 'live' as const, customerId: so.customerId ?? undefined }
+        }
+        return { kind: 'storeCredit' as const, block: creditBlock }
+      }
       return { kind: 'live' as const, customerId: so.customerId ?? undefined }
     })
   } catch (error) {
@@ -5608,7 +5688,10 @@ export async function guardCancelledSalesOrderInvoice(
     return { post: false, result: { success: true, skipped: true } }
   }
   if (outcome.kind === 'storeCredit') {
-    return { post: false, result: { success: false, error: storeCreditInvoicePosterError(outcome.block) } }
+    const error = outcome.settlement === 'no-plan' ? storeCreditSettlementPlanMissingError()
+      : outcome.settlement === 'mismatch' ? storeCreditSettlementPlanMismatchError()
+        : storeCreditInvoicePosterError(outcome.block)
+    return { post: false, result: { success: false, error } }
   }
   return { post: true, customerId: outcome.customerId }
 }
@@ -5625,6 +5708,7 @@ export async function guardStoreCreditCreditNote(
 ): Promise<EntryResult | null> {
   if (referenceType !== 'SalesOrderRefund') return null
   let orderRow: { storeCreditForeign: unknown; storeCreditAssessment: unknown }
+  let settlementOn = false
   try {
     // Read UNDER THE ORDER'S ROW LOCK (the posting-time fence: see store-credit-posting-fence.ts), so a review
     // transition either committed before this read or finds this entry's PROCESSING claim and defers.
@@ -5633,14 +5717,19 @@ export async function guardStoreCreditCreditNote(
       const refund = await tx.salesOrderRefund.findUnique({ where: { id: referenceId }, select: { orderId: true } })
       if (!refund) return null
       await lockSalesOrder(tx, refund.orderId)
-      return tx.salesOrder.findUnique({ where: { id: refund.orderId }, select: { storeCreditForeign: true, storeCreditAssessment: true } })
+      const order = await tx.salesOrder.findUnique({ where: { id: refund.orderId }, select: { storeCreditForeign: true, storeCreditAssessment: true } })
+      // Store-credit settlement (switch ON): the credit note is the refund's own amount and carries no credit line, so an order that CARRIES credit is no obstacle.
+      // Read only when there is credit to refuse for, so an order without credit reads nothing new.
+      return order && storeCreditBlock(order) === 'CREDIT' ? { order, settlementOn: await isStoreCreditSettlementEnabled(tx) } : order ? { order, settlementOn: false } : null
     })
     if (!found) return { success: false, error: `Refund ${referenceId} not found before posting its credit note` }
-    orderRow = found
+    orderRow = found.order
+    settlementOn = found.settlementOn
   } catch (error) {
     return { success: false, error: `Could not read the order of refund ${referenceId} before posting its credit note: ${String(error)}` }
   }
   const block = storeCreditBlock(orderRow)
+  if (block === 'CREDIT' && settlementOn) return null
   return block ? { success: false, error: storeCreditCreditNotePosterError(block) } : null
 }
 
@@ -5657,18 +5746,24 @@ export async function guardStoreCreditFollowUp(
 ): Promise<EntryResult | null> {
   if (!orderId) return { success: false, error: `Missing order reference for the ${what}` }
   let credit: { storeCreditForeign: unknown; storeCreditAssessment: unknown }
+  let settlementOn = false
   try {
     // Under the order's row lock: the posting-time fence (see store-credit-posting-fence.ts).
-    const order = await db.$transaction(async (tx) => {
+    const found = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
-      return tx.salesOrder.findUnique({ where: { id: orderId }, select: { storeCreditForeign: true, storeCreditAssessment: true } })
+      const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { storeCreditForeign: true, storeCreditAssessment: true } })
+      // Store-credit settlement (switch ON): the customer's payment is registered for the order total, which is the cash part, so a payment is no longer refused for an order that
+      // carries credit. The invoice email and the WooCommerce invoice note stay refused (the local document would print the total after the credit).
+      return order && what === 'payment registration' && storeCreditBlock(order) === 'CREDIT' ? { order, settlementOn: await isStoreCreditSettlementEnabled(tx) } : order ? { order, settlementOn: false } : null
     })
-    if (!order) return { success: false, error: `Sales order ${orderId} not found before its ${what}` }
-    credit = order
+    if (!found) return { success: false, error: `Sales order ${orderId} not found before its ${what}` }
+    credit = found.order
+    settlementOn = found.settlementOn
   } catch (error) {
     return { success: false, error: `Could not read sales order ${orderId} before its ${what}: ${String(error)}` }
   }
   const block = storeCreditBlock(credit)
+  if (block === 'CREDIT' && settlementOn) return null
   return block ? { success: false, error: storeCreditFollowUpPosterError(what, block) } : null
 }
 
@@ -7637,7 +7732,10 @@ export async function processClaimedEntry(
       if (policyHold.kind === 'blocked') return { success: false, error: REGIME_POLICY_BLOCKED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.problem) }
       const schemeRefusal = await euSchemePostingRefusal(payload as Record<string, unknown>)
       if (schemeRefusal) return { success: false, error: schemeRefusal }
-      const guard = await guardCancelledSalesOrderInvoice(attempt, referenceType, referenceId, lease)
+      // Store-credit settlement: the plan the importer recorded on the payload (only ever there while the switch was on). The guard admits an order that carries credit only for exactly this credit.
+      const settlementPlan = referenceType === 'SalesOrder' ? readSettlementPlan(payload as Record<string, unknown>) : null
+      const settlementPlanGross = settlementPlan ? settlementPlan.credits.reduce<Decimal>((sum, c) => sum.plus(toDecimal(c.gross)), toDecimal(0)) : null
+      const guard = await guardCancelledSalesOrderInvoice(attempt, referenceType, referenceId, lease, referenceType === 'SalesOrder' ? { planGross: settlementPlanGross } : undefined)
       if (!guard.post) return guard.result
       const customerId = guard.customerId
       // o3d-k26m.5: the number must be ours to post under. Refusing is recoverable; overwriting a
@@ -7652,6 +7750,10 @@ export async function processClaimedEntry(
       // The erasure state is read BEFORE the claim is re-taken and fails closed: if it cannot be read, nothing is posted and the entry is retried.
       const postContact = await resolveSalesPostContact(referenceType, referenceId, payload)
       if (!postContact.ok) return { success: false, error: postContact.error }
+      // Store-credit settlement, decided BEFORE anything is sent (a refusal sends nothing); only an invoice that carries a plan comes through here.
+      const storeCreditPrep = await prepareStoreCreditForPost({ plan: settlementPlan, payload, contact: postContact, customerId, entryId })
+      if (!storeCreditPrep.ok) return { success: false, error: storeCreditPrep.error }
+      const { settlement: storeCreditSettlement, deps: storeCreditDeps } = storeCreditPrep
       const fence = await lease.fenceBeforeRemoteWrite('sales-invoice')
       if (!fence.ok) return fence.result
       const invoiceResult = await pushSalesInvoice({
@@ -7662,7 +7764,10 @@ export async function processClaimedEntry(
         dueDate: payload.dueDate as string | undefined,
         currency: payload.currency as string,
         currencyRateToBase: payload.currencyRateToBase as number | undefined,
-        lines: payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind; discountAmount?: number }>,
+        lines: [
+          ...(payload.lines as Array<{ itemCode?: string; description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: SalesNoTaxLineKind; discountAmount?: number }>),
+          ...(storeCreditSettlement ? storeCreditSettlement.extraLines : []),
+        ],
         shippingAmount: payload.shippingAmount as number | undefined,
         shippingDescription: payload.shippingDescription as string | undefined,
         shippingAccountCode: payload.shippingAccountCode as string | undefined,
@@ -7679,6 +7784,20 @@ export async function processClaimedEntry(
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
       }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      // STORE-CREDIT SETTLEMENT, AFTER THE INVOICE STANDS: apply each refund credit note to it. The invoice is posted whatever happens here (a failed allocation raises a review item and
+      // leaves the note open, it never fails the posted invoice); the allocation call is idempotent, so a retry never allocates twice.
+      if (storeCreditSettlement && storeCreditDeps && invoiceResult.success && invoiceResult.invoiceId) {
+        const outcomes = await settleStoreCreditAllocations(
+          storeCreditSettlement.allocations,
+          { invoiceId: invoiceResult.invoiceId, date: payload.date as string },
+          storeCreditDeps,
+          async () => {
+            const allocationFence = await lease.fenceBeforeRemoteWrite('sales-invoice-store-credit-allocation')
+            return allocationFence.ok ? { ok: true as const } : { ok: false as const, error: allocationFence.result.error ?? 'the claim on this row could not be re-taken' }
+          },
+        )
+        await reportStoreCreditSettlement(referenceId, String(payload.invoiceNumber ?? invoiceResult.invoiceNumber ?? ''), storeCreditSettlement, outcomes)
+      }
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }
     }
 

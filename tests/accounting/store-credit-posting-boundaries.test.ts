@@ -100,6 +100,8 @@ mock.module('@/lib/db', {
     db: {
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
         $queryRaw: async () => [],
+        // The store-credit settlement switch: never set here, so every case below is the switch-OFF behaviour (the refusals as they were).
+        setting: { findUnique: async () => null },
         salesOrder: {
           findUnique: async () => {
             if (state.row === 'throw') throw new Error('connection reset')

@@ -30,6 +30,7 @@ import { buildEuVatRegimeInputFromSettings, readEuVatRegimeMode, readGiftCardFla
 import type { GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
 import { regimePolicyOf, type RegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import type { MappedLine } from './field-mapping'
 import type { WcFullOrder } from './types'
 
@@ -74,13 +75,18 @@ export async function treatImportedSalesInvoice(params: {
   taxBindingDeps: { reverseChargeSalesTaxType: string | null | undefined; invoiceTypes: InvoiceTaxTypesInput }
   accounts: EuVatTreatmentAccounts
   storeCreditForeign: { gt(value: number): boolean }
+  /**
+   * Store-credit settlement ON (lib/domain/accounting/store-credit-settlement.ts): the order's store credit, GROSS. The treatment then applies to a credit order too, and the invoice is
+   * checked against the order total PLUS that credit (the document states the full goods value; the credit is settled against it, not taken off it). Absent = a credit order is skipped, as ever.
+   */
+  settledCreditForeign?: Decimal
   now: Date
 }): Promise<TreatedInvoiceOutcome> {
   // THE SWITCH, ASKED FIRST AND ASKED OF THE CHART'S CONNECTOR (the same verdict the enqueue gives): off means nothing here runs.
   const { isAccountingSyncTypeEnabledFor } = await import('@/lib/accounting')
   if (params.connector !== 'xero' || !(await isAccountingSyncTypeEnabledFor(params.connector, 'SALES_INVOICE'))) return { kind: 'skipped', why: 'switch_off' }
-  // A store-credit invoice is refused whole by its own fence until the store-credit lines exist; it is neither stamped nor re-typed here.
-  if (params.storeCreditForeign.gt(0)) return { kind: 'skipped', why: 'store_credit' }
+  // A store-credit invoice is refused whole by its own fence until the store-credit lines exist; it is neither stamped nor re-typed here. (With settlement on it is treated like any other.)
+  if (params.storeCreditForeign.gt(0) && params.settledCreditForeign === undefined) return { kind: 'skipped', why: 'store_credit' }
   // A document the importer already stamped as not totalling the order (`_taxUnreconciled`) is neither stamped nor treated: the poster refuses it whatever the treatment does, and a treated copy could not be un-treated when the cause is fixed. A held one is re-evaluated by the re-import, which treats it once it totals the order.
   if (EU_UNRECONCILED_KEY in params.payload) return { kind: 'skipped', why: 'unreconciled' }
 
@@ -121,6 +127,17 @@ export async function treatImportedSalesInvoice(params: {
   return completeTreatment(params, stamp, decision, input, outcome.kind === 'stamped' ? outcome.warnings : [], taxBinding, policy)
 }
 
+/** What the treated invoice must total: the order total, plus the store credit that is settled against the invoice (it states the full goods value). The order total alone when there is no settled credit. */
+export function documentTotalOf(params: { wcOrder: WcFullOrder; settledCreditForeign?: Decimal }): string {
+  const total = String(params.wcOrder.total ?? '')
+  if (params.settledCreditForeign === undefined) return total
+  try {
+    return toDecimal(total).plus(params.settledCreditForeign).toString()
+  } catch {
+    return total
+  }
+}
+
 /** The route, the plan and the pure treatment, from a stamp already in hand: shared by the import (which stamps) and the held-invoice preview (which only reads the stamp). */
 async function completeTreatment(params: Parameters<typeof treatImportedSalesInvoice>[0], stamp: Parameters<typeof routeFor>[0], decision: Parameters<typeof routeFor>[1], input: Parameters<typeof routeFor>[2], warnings: RegimeWarning[], taxBinding: WcTaxBinding, policy: RegimePolicy, stampSource?: 'stored' | 'provisional'): Promise<TreatedInvoiceOutcome> {
   const routed = routeFor(stamp, decision, input)
@@ -131,7 +148,7 @@ async function completeTreatment(params: Parameters<typeof treatImportedSalesInv
     lineKinds: lineKindsOf(params.mappedLines),
     feeAccount: params.accounts.fee,
     roundingAccount: params.accounts.rounding,
-    orderTotal: String(params.wcOrder.total ?? ''),
+    orderTotal: documentTotalOf(params),
     lineTax: params.mappedLines.map((line) => String(line.taxForeign)),
     // Asked only for a scheme order: the stored Xero list must show the zero-rated posting type to be known, ACTIVE and exactly 0%.
     schemePostingTypeProblem: routed.route.kind === 'scheme' ? await storedSchemePostingTypeProblem(routed.route.schemePostingTaxType, params.now) : null,
@@ -148,7 +165,7 @@ async function completeTreatment(params: Parameters<typeof treatImportedSalesInv
         applied: true,
         route: treated.applied.route,
         regime: treated.applied.regime,
-        orderTotal: String(params.wcOrder.total ?? ''),
+        orderTotal: documentTotalOf(params),
         // The tax rates the lines and shipping carried BEFORE the treatment re-typed them (and what each resolves to): a held invoice is compared with the order's binding before release.
         taxBinding: recordWcTaxBinding(taxBinding),
         schemePostingTaxType: routed.route.kind === 'scheme' ? routed.route.schemePostingTaxType : null,

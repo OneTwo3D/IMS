@@ -48,6 +48,8 @@ export const REFUSED_ACTIONS = {
   WMS_ALIGN_DOWN_BLOCKED: { label: 'Order with no warehouse link is blocking stock align-down', gates: ['WMS_UNLINKED_ORDER_BLOCKS_ALIGN_DOWN'] },
   /** A sales invoice or credit note posted with its coupon discount on the discount account whose returned Xero total or VAT differs from what IMS predicted for the document it sent. Nothing is reversed; it is raised so someone looks. */
   XERO_COUPON_SHAPE: { label: 'Coupon-discount document needs an operator', gates: ['XERO_RESPONSE_TOTALS_DIFFER', 'CREDIT_NOTE_SHAPE_MISMATCH'] },
+  /** A sales invoice whose store credit (a refund's credit note) could not be settled the intended way: either the credit note could not be allocated before posting and the credit was booked on the issued-credit liability (813) instead, or the allocation failed after the invoice posted. A person checks the credit note in the ledger. */
+  XERO_STORE_CREDIT_SETTLEMENT: { label: 'Store credit settled by a fallback: review the credit note', gates: ['SC_CREDIT_NOTE_NOT_ALLOCATABLE', 'SC_ALLOCATION_FAILED'] },
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 

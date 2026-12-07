@@ -127,3 +127,18 @@ export function assertNoStoreCreditInvoiceDocument(order: { storeCreditForeign?:
   const block = storeCreditBlock(order)
   if (block) throw new Error(storeCreditInvoiceDocumentRefusal(block))
 }
+
+/**
+ * With the store-credit settlement switch ON (lib/domain/accounting/store-credit-settlement.ts) the refusals above no longer apply to an order that carries credit, but the invoice
+ * is still refused, with nothing sent, when it arrives without the plan that says how its credit is settled (it was queued before the switch went on, or by a path that does not
+ * build one), or with a plan for a different amount than the order carries.
+ */
+export function storeCreditSettlementPlanMissingError(): string {
+  return withLedgerCheck('NOTHING WAS SENT. This order carries store credit and store-credit settlement is on, but this invoice was queued without the plan that says how the credit is settled '
+    + '(it was queued before settlement was switched on, or by a path that does not build one), so IMS does not post it. Re-import the order from WooCommerce so the invoice is built with its settlement plan.')
+}
+
+export function storeCreditSettlementPlanMismatchError(): string {
+  return withLedgerCheck('NOTHING WAS SENT. The settlement plan on this invoice does not account for exactly the store credit the order carries now, so IMS does not post it. '
+    + 'Re-import the order from WooCommerce so the invoice is built from the order as it is.')
+}
