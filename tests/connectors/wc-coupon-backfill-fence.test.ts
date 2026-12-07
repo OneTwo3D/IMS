@@ -102,6 +102,8 @@ type Store = {
   orders: OrderRow[]
   syncLogs: SyncLogRow[]
   events?: EventRow[]
+  /** subject ids of durable shadow records (outbound_shadow_writes) of subject type DailyBatch. */
+  shadowRecords?: string[]
   parks?: ParkRow[]
   refundRows?: RefundRow[]
   /**
@@ -144,6 +146,8 @@ function park(over: Partial<ParkRow> = {}): ParkRow {
  */
 function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
   return {
+    $queryRaw: async () =>
+      (store.shadowRecords ?? []).map((id) => ({ id: `rec-${id}`, operation: 'x', subject_type: 'DailyBatch', subject_id: id, occurrences: 1 })),
     salesOrder: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         events.push(`findUnique:${where.id}`)
@@ -788,7 +792,7 @@ test('a SHADOWED deferral batch is not a posted IMS journal: it is recorded as h
   // held-shadow basis and no document id: IMS sent nothing, the incumbent system owns the journal.
   const { applyWcCouponCorrection } = await load()
   reset()
-  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...SHADOW_ROW }] })
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...SHADOW_ROW }], shadowRecords: [BATCH_REF] })
 
   const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
 
@@ -801,6 +805,18 @@ test('a SHADOWED deferral batch is not a posted IMS journal: it is recorded as h
   assert.match(store.activity[0].description ?? '', /held as a shadow: IMS posted no journal for it and the incumbent accounting system owns it/)
   assert.doesNotMatch(store.activity[0].description ?? '', /recorded against this order as/)
   assert.doesNotMatch(store.activity[0].description ?? '', /ACCOUNTING ACTION/)
+})
+
+test('a shadow row with NO durable shadow record is not read as held (a pruned posted attempt cannot be ruled out)', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...SHADOW_ROW }], shadowRecords: [] })
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchShadowed : null, undefined)
+  assert.equal(store.activity[0].metadata.posted, true)
 })
 
 test('a shadow beside a POSTED row of the same batch is still a posted journal', async () => {

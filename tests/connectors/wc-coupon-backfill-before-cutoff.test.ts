@@ -103,16 +103,16 @@ const batchRow = (status: string, createdAt: string): Row => ({
   createdAt: new Date(createdAt),
 })
 
-test('a PENDING batch row created before the cut-off no longer blocks: it is corrected and the row is recorded', async () => {
+test('a PENDING batch row created before the cut-off is NOT corrected past: terminal, named decline', async () => {
   const { applyWcCouponCorrection } = await import('@/lib/connectors/woocommerce/sync/coupon-discount-backfill')
   reset([batchRow('PENDING', '2026-11-01T00:00:00.000Z')])
 
   const result = await applyWcCouponCorrection(tx, entry)
 
-  assert.equal(result.outcome, 'CORRECTED')
-  assert.equal(discountAmount, 0)
-  assert.equal(activity[0].metadata.neverSentQueuedRows, 1)
-  assert.match(activity[0].description ?? '', /1 queued posting\(s\) for this order were created before the cut-off and IMS never sends them/)
+  assert.equal(result.outcome === 'DECLINED' && result.reason, 'PRE_CUTOFF_QUEUED')
+  assert.match(result.outcome === 'DECLINED' ? result.detail : '', /NOT CORRECTED, and not waiting on a drain[\s\S]*batch A1-2026-07-01-abcd1234[\s\S]*retire:held-backlog/)
+  assert.equal(discountAmount, 10, 'left uncorrected: a lowered cut-off must not post the old amount with no hand-off')
+  assert.equal(activity.length, 0)
 })
 
 test('a PENDING batch row created after the cut-off still declines', async () => {
@@ -134,7 +134,7 @@ test('a PROCESSING row created before the cut-off still declines (a claim may be
   assert.equal(result.outcome === 'DECLINED' && result.reason, 'LIVE_BATCH_QUEUED')
 })
 
-test('a PENDING invoice row created before the cut-off no longer blocks either', async () => {
+test('a PENDING invoice row created before the cut-off declines with the same terminal outcome', async () => {
   const { applyWcCouponCorrection } = await import('@/lib/connectors/woocommerce/sync/coupon-discount-backfill')
   reset([
     { referenceType: 'SalesOrder', referenceId: 'order-1', type: 'SALES_INVOICE', status: 'PENDING', createdAt: new Date('2026-11-01T00:00:00.000Z') },
@@ -142,6 +142,22 @@ test('a PENDING invoice row created before the cut-off no longer blocks either',
 
   const result = await applyWcCouponCorrection(tx, entry)
 
-  assert.equal(result.outcome, 'CORRECTED')
-  assert.equal(activity[0].metadata.neverSentQueuedRows, 1)
+  assert.equal(result.outcome === 'DECLINED' && result.reason, 'PRE_CUTOFF_QUEUED')
+  assert.equal(discountAmount, 10)
+})
+
+test('the report decision is a BLOCKED PRE_CUTOFF_QUEUED outcome naming the remedy, not LIVE_BATCH_QUEUED', async () => {
+  const { decideWcCouponBackfill } = await import('@/lib/connectors/woocommerce/sync/coupon-discount-backfill')
+  const decision = decideWcCouponBackfill(
+    {
+      orderId: 'order-1', orderNumber: 'WC-1', externalOrderNumber: '1', currency: 'GBP', storedOrderDiscount: 10, lineDiscountTotal: 10,
+      accountingInvoiceId: null, postedInvoiceExternalIds: [], discountModel: null, importedAt: new Date('2026-05-01T00:00:00.000Z'),
+      alreadyBackfilled: false, liveInvoiceJobs: 0, revenueDeferredBatchRef: BATCH_REF, liveBatchDeferralJobs: 0, neverSentQueuedJobs: 1,
+      refunds: { disposition: 'NONE', refundIds: [], postedCreditNoteExternalIds: [], unresolvedRefundParkExternalIds: [] },
+    },
+    { importedBefore: new Date('2026-06-01T00:00:00.000Z') },
+  )
+  assert.equal(decision.action, 'BLOCKED')
+  assert.equal(decision.action === 'BLOCKED' && decision.reason, 'PRE_CUTOFF_QUEUED')
+  assert.match(decision.action === 'BLOCKED' ? decision.detail : '', /retire:held-backlog/)
 })

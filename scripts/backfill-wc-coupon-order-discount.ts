@@ -835,8 +835,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
     }
   }
 
-  // Operator-visible outcomes that are NOT blockers: they used to be invisible (a shadow read as a posted journal)
-  // or a permanent refusal (a queued row IMS never sends).
+  // A shadowed batch used to read as a posted journal; it is named here as held by the parallel run.
   const shadowedDeferrals = corrections.filter((entry) => entry.row.deferralBatchShadowed)
   if (shadowedDeferrals.length) {
     console.log('')
@@ -849,18 +848,6 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
       console.log(`${LOG}   ${row.orderNumber || row.orderId}: batch ${row.revenueDeferredBatchRef}`)
     }
   }
-  const neverSent = corrections.filter((entry) => (entry.row.neverSentQueuedJobs ?? 0) > 0)
-  if (neverSent.length) {
-    console.log('')
-    console.log(
-      `${LOG} ${neverSent.length} candidate(s) have queued posting(s) created BEFORE the writer-side cut-off. IMS ` +
-        'never sends those, so they cannot post the old amount and they do not block the correction (it records them):',
-    )
-    for (const { row } of neverSent) {
-      console.log(`${LOG}   ${row.orderNumber || row.orderId}: ${row.neverSentQueuedJobs} row(s)`)
-    }
-  }
-
   if (nearCutoff.length) {
     console.log('')
     console.log(
@@ -894,7 +881,8 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
       `${LOG} ${blocked.length} order(s) are BLOCKED by live accounting work — a queued SALES_INVOICE, ` +
         'or a daily revenue-deferral journal that has not posted yet. Both carry a payload snapshot the ' +
         'processors post from, and a worker may already hold it, so this run will not propose them. Let ' +
-        'the queue and the daily batch drain (or resolve the failed jobs) and re-run:',
+        'the queue and the daily batch drain (or resolve the failed jobs) and re-run. A row queued BEFORE the writer-side ' +
+        'cut-off never drains (IMS does not deliver it): its line says NOT CORRECTED and names the remedy:',
     )
     for (const { row, decision } of blocked) {
       console.log(`${LOG}   ${row.orderNumber || row.orderId}: ${decision.detail}`)
