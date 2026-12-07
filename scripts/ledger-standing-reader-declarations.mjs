@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::classifyPreCutoffRow::id-read#1", class: "GUARD",
+    reason: "The operator exit for a row queued before the writer-side cut-off REFUSES a row that names a document id (a document exists or may exist), alongside the dispatch and remote-attempt evidence: the id is read to refuse, never to count a row as posted." },
   { key: "lib/connectors/xero/store-credit-settlement-sweep.ts::findLostStoreCreditAllocations::where-admits-synced#1", class: "DISPLAY",
     reason: "The nightly check for a lost store-credit allocation: SYNCED sales-invoice rows that carry a store-credit settlement plan, to find the ones whose refund credit note has no recorded allocation. It only raises a Sync > Exceptions row for a person; it posts and settles nothing, and the allocation call itself is idempotent." },
   { key: "lib/domain/accounting/coupon-discount-shape.ts::resolveOrderCouponShape::cmp-cancelled#1", class: "GUARD",

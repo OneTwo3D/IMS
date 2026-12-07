@@ -108,6 +108,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
 import { liveDailyBatchDeferralWhere } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { PRE_CUTOFF_EXIT_COMMAND } from '@/lib/domain/accounting/pre-cutoff-row-exit-command'
 import { buildDiscountRestatement } from '@/lib/domain/accounting/discount-restatement'
 import {
   LEDGER_STANDING_SELECT,
@@ -866,7 +867,7 @@ export function decideWcCouponBackfill(
     return {
       action: 'BLOCKED',
       reason: 'LIVE_INVOICE_QUEUED',
-      detail: `${row.liveInvoiceJobs} unposted SALES_INVOICE job(s) still hold the old payload — re-run once the queue drains`,
+      detail: `${row.liveInvoiceJobs} unposted SALES_INVOICE job(s) still hold the old payload — re-run once the queue drains.${xeroCutoffFloor() ? WC_COUPON_PRE_CUTOFF_LIVE_NOTE : ''}`,
     }
   }
 
@@ -879,7 +880,7 @@ export function decideWcCouponBackfill(
       reason: 'LIVE_BATCH_QUEUED',
       detail:
         `${row.liveBatchDeferralJobs} unposted daily revenue-deferral journal(s) in batch ` +
-        `${row.revenueDeferredBatchRef} were derived from the old amount — re-run once the batch posts`,
+        `${row.revenueDeferredBatchRef} were derived from the old amount — re-run once the batch posts.${xeroCutoffFloor() ? WC_COUPON_PRE_CUTOFF_LIVE_NOTE : ''}`,
     }
   }
 
@@ -894,6 +895,7 @@ export function decideWcCouponBackfill(
         batchRows: 0,
         batchRef: row.revenueDeferredBatchRef,
         combined: true,
+        orderId: row.orderId,
       }),
     }
   }
@@ -1469,11 +1471,12 @@ export const WC_COUPON_REFUND_PARK_WHERE = {
 /**
  * The terminal, operator-facing outcome for an order held by queued rows created before the writer-side cut-off.
  * Those rows are not delivered by IMS while the cut-off stands and never drain, so "re-run once the queue drains" would
- * be false. The real remedies are existing ones: the system that owned the period holds the document (check it, and
- * correct by hand there if it is wrong), and the stale queue row is retired with `npm run retire:held-backlog` (a dry
- * run lists it; its apply is for a scratch or development database only, see docs/installation.md). Until the row is
- * retired this order is left uncorrected on purpose: correcting past it could let a later change to the cut-off post
- * the old amount with no hand-off.
+ * be false. The system that owned the period holds the document (check it, and correct by hand there if it is wrong),
+ * and the stale queue row is closed with the live operator exit `npm run retire:pre-cutoff-row` (a dry run by default;
+ * `--apply --yes` closes it as an operator assertion that the incumbent system owns the period, sends nothing, and refuses
+ * any row with a sign it may have been sent). `retire:held-backlog` is NOT that exit: its apply is for scratch or development
+ * only, and it parks a row that was ever claimed as FAILED, which still blocks. Until the row is closed this order is left
+ * uncorrected on purpose: correcting past it could let a later change to the cut-off post the old amount with no hand-off.
  */
 export function describeWcCouponPreCutoffRows(input: {
   invoiceRows: number
@@ -1481,6 +1484,8 @@ export function describeWcCouponPreCutoffRows(input: {
   batchRef: string | null
   /** The two kinds were counted together (the report). */
   combined?: boolean
+  /** The order, so the remedy names the exact command. */
+  orderId?: string
 }): string {
   const total = input.invoiceRows + input.batchRows
   const kinds = input.combined
@@ -1492,10 +1497,15 @@ export function describeWcCouponPreCutoffRows(input: {
   return (
     `NOT CORRECTED, and not waiting on a drain: ${input.combined ? `${total} ` : ''}${kinds} were created before the writer-side cut-off, so IMS never ` +
     'delivers them, but they still hold a snapshot of the OLD amount and would post it if the cut-off were lowered or removed. ' +
-    'The system that owned the period holds that document, so check it there before acting. The stale queue ' +
-    'row(s) are listed by the dry run of `npm run retire:held-backlog` (applying it is for a scratch or development database only); once they are retired, re-run.'
+    'The system that owned the period holds that document, so check it there before acting. To release the order, close the stale row(s) ' +
+    `with \`${PRE_CUTOFF_EXIT_COMMAND} -- --order ${input.orderId ?? '<order id>'}\` (a dry run lists them; \`--apply --yes --by <name> --note <why>\` closes them as your ` +
+    'assertion that the incumbent system owns the period; nothing is sent to Xero), then re-run. Do not use `retire:held-backlog` for this on a live installation.'
   )
 }
+
+/** Appended to a LIVE_* decline while a cut-off is in force: a FAILED or stale PROCESSING row created before it is not live work either. */
+export const WC_COUPON_PRE_CUTOFF_LIVE_NOTE =
+  ` If the row(s) were created before the writer-side cut-off (a FAILED or stale PROCESSING one never drains either), \`${PRE_CUTOFF_EXIT_COMMAND}\` lists and closes them.`
 
 /**
  * Is this daily-batch deferral a SHADOW: a posting IMS held instead of queuing during the parallel run?
@@ -1722,7 +1732,7 @@ export async function applyWcCouponCorrection(
       reason: 'LIVE_BATCH_QUEUED',
       detail:
         `${liveBatchDeferralJobs} unposted daily revenue-deferral journal(s) in batch ` +
-        `${order.revenueDeferredBatchRef} were derived from the old amount`,
+        `${order.revenueDeferredBatchRef} were derived from the old amount.${xeroCutoffFloor() ? WC_COUPON_PRE_CUTOFF_LIVE_NOTE : ''}`,
     }
   }
   if (neverSentInvoiceRows + neverSentBatchRows > 0) {
@@ -1733,6 +1743,7 @@ export async function applyWcCouponCorrection(
         invoiceRows: neverSentInvoiceRows,
         batchRows: neverSentBatchRows,
         batchRef: order.revenueDeferredBatchRef,
+        orderId: entry.orderId,
       }),
     }
   }

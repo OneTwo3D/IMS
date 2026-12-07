@@ -544,7 +544,7 @@ async function retireXeroSyncLog(tx: Prisma.TransactionClient, item: RetirementI
  * non-revivable basis would say IMS no longer owes a document whose earlier attempt may have posted it. Returns why the event was left
  * untouched, or null when it was written.
  */
-async function mirrorBlockedBySibling(
+export async function mirrorBlockedBySibling(
   tx: Prisma.TransactionClient,
   row: { id: string; type: string; referenceType: string; referenceId: string },
 ): Promise<string | null> {
