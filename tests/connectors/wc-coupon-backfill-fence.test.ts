@@ -275,12 +275,13 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
         where: {
           referenceType: string
           referenceId: string | { in: string[] }
-          type: { in: string[] }
+          type: { in: string[] } | string
           status?: { in: string[] }
           externalTransactionId?: { not: null }
         }
       }) => {
         const refs = typeof where.referenceId === 'string' ? [where.referenceId] : where.referenceId.in
+        const typeList = typeof where.type === 'string' ? [where.type] : where.type.in
         events.push(`findMany:${where.referenceType}:${refs.join('|')}`)
         // o3d-djemh: the production read no longer filters on status or id; it reads every row of the
         // type WITH its ledger-standing columns and classifies in TypeScript. The double still honours
@@ -290,11 +291,12 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
             (log) =>
               log.referenceType === where.referenceType &&
               refs.includes(log.referenceId) &&
-              where.type.in.includes(log.type) &&
+              typeList.includes(log.type) &&
               (!where.status || where.status.in.includes(log.status)) &&
               (!('externalTransactionId' in where) || !!log.externalTransactionId),
           )
           .map((log) => ({
+            referenceId: log.referenceId,
             status: log.status,
             externalTransactionId: log.externalTransactionId ?? null,
             abandonedBeforeRemoteCall: log.abandonedBeforeRemoteCall ?? null,
@@ -770,6 +772,93 @@ test('a POSTED batch journal does not block — it is reported instead (o3d-y14 
   )
   assert.equal(store.activity[0].metadata.revenueDeferredBatchRef, BATCH_REF)
   assert.equal(store.activity[0].metadata.posted, true)
+})
+
+const SHADOW_ROW = {
+  referenceType: 'DailyBatch',
+  referenceId: BATCH_REF,
+  type: 'DAILY_BATCH_REVENUE_DEFERRAL',
+  status: 'CANCELLED',
+  settlementBasis: 'HELD_SHADOW',
+  externalTransactionId: null,
+}
+
+test('a SHADOWED deferral batch is not a posted IMS journal: it is recorded as held, with no hand-off', async () => {
+  // The batch stamp is written whether or not the journal was queued. A shadow is a CANCELLED row with the
+  // held-shadow basis and no document id: IMS sent nothing, the incumbent system owns the journal.
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...SHADOW_ROW }] })
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(store.orders[0].discountAmount, 0)
+  assert.equal(result.outcome === 'CORRECTED' ? result.handoff : 'x', null, 'no IMS journal, so no ledger hand-off')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, true)
+  assert.equal(store.activity[0].metadata.posted, false)
+  assert.equal(store.activity[0].metadata.revenueDeferralShadowed, true)
+  assert.match(store.activity[0].description ?? '', /held as a shadow: IMS posted no journal for it and the incumbent accounting system owns it/)
+  assert.doesNotMatch(store.activity[0].description ?? '', /recorded against this order as/)
+  assert.doesNotMatch(store.activity[0].description ?? '', /ACCOUNTING ACTION/)
+})
+
+test('a shadow beside a POSTED row of the same batch is still a posted journal', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({
+    syncLogs: [
+      { id: 'batch-1', ...SHADOW_ROW },
+      { id: 'batch-2', referenceType: 'DailyBatch', referenceId: BATCH_REF, type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'SYNCED', externalTransactionId: 'MJ-1' },
+    ],
+  })
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, undefined)
+  assert.equal(store.activity[0].metadata.posted, true)
+})
+
+test('a shadow beside a still-PENDING row of the batch still declines (the queued row may post)', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({
+    syncLogs: [
+      { id: 'batch-1', ...SHADOW_ROW },
+      { id: 'batch-2', referenceType: 'DailyBatch', referenceId: BATCH_REF, type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'PENDING' },
+    ],
+  })
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome === 'DECLINED' && result.reason, 'LIVE_BATCH_QUEUED')
+})
+
+test('an unrecorded-basis CANCELLED batch row is not read as a shadow', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({
+    syncLogs: [{ id: 'batch-1', ...SHADOW_ROW, settlementBasis: null }],
+  })
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.revenueDeferralShadowed : null, undefined)
+  assert.equal(store.activity[0].metadata.posted, true)
+})
+
+test('isWcCouponDeferralBatchShadowed: needs a shadow and nothing that may have reached the ledger', async () => {
+  const { isWcCouponDeferralBatchShadowed } = await load()
+  const shadow = { status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: 'HELD_SHADOW' }
+  const proven = { status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: null }
+  const unknown = { status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }
+  assert.equal(isWcCouponDeferralBatchShadowed([]), false)
+  assert.equal(isWcCouponDeferralBatchShadowed([shadow]), true)
+  assert.equal(isWcCouponDeferralBatchShadowed([shadow, proven]), true)
+  assert.equal(isWcCouponDeferralBatchShadowed([shadow, unknown]), false)
+  assert.equal(isWcCouponDeferralBatchShadowed([proven]), false, 'proven-not-posted alone is not a shadow')
 })
 
 test('an order with no batch reference never queries for one (o3d-y14 r2 F1)', async () => {

@@ -2437,3 +2437,15 @@ test('NO remedy is prescribed where the ledger holds SEVERAL posted documents (r
   }
   assert.ok(seen >= 4, `the matrix must exercise several-document shapes; it exercised ${seen}`)
 })
+
+test('a SHADOWED deferral batch reads as held by the parallel run, never as a posted manual journal', async () => {
+  const { wcCouponDeferralHandoffLines } = await import('@/lib/connectors/woocommerce/sync/coupon-discount-ledger-handoff')
+  const shadowed = wcCouponDeferralHandoffLines({ batchRef: 'A1-1', unearnedRevenueAmount: 90, shadowed: true }).join('\n')
+  assert.match(shadowed, /held as a shadow/)
+  assert.match(shadowed, /incumbent accounting system owns that journal/)
+  assert.match(shadowed, /NO IMS journal to adjust/)
+  assert.doesNotMatch(shadowed, /posted a manual journal/)
+  const posted = wcCouponDeferralHandoffLines({ batchRef: 'A1-1', unearnedRevenueAmount: 90 }).join('\n')
+  assert.match(posted, /posted a manual journal/)
+  assert.match(posted, /DO NOT ADJUST THAT JOURNAL/)
+})

@@ -212,6 +212,7 @@ import {
   parseWcCouponAllowlist,
   parseWcCouponCliFlags,
   parseWcCouponCutoff,
+  readWcCouponShadowedDeferralBatches,
   reprintWcCouponLedgerHandoff,
   revalidateWcCouponHandoff,
   sortedPostedInvoiceIds,
@@ -222,6 +223,7 @@ import {
   type WcCouponAllowlistEntry,
   type WcCouponBackfillDecision,
   type WcCouponBackfillRow,
+  wcCouponDeliverableRowsWhere,
 } from '../lib/connectors/woocommerce/sync/coupon-discount-backfill'
 import {
   buildWcCouponLedgerHandoff,
@@ -231,6 +233,7 @@ import {
   isWcCouponOrderRefunded,
   type WcCouponLedgerHandoff,
 } from '../lib/connectors/woocommerce/sync/coupon-discount-ledger-handoff'
+import type { Prisma } from '../app/generated/prisma/client'
 import { liveDailyBatchDeferralWhere } from '../lib/domain/accounting/daily-batch-discount-fence'
 import { LEDGER_STANDING_SELECT, type LedgerStandingRow } from '../lib/domain/accounting/ledger-standing'
 
@@ -539,19 +542,34 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
     for (const mark of marks) if (mark.entityId) alreadyBackfilled.add(mark.entityId)
   }
 
+  // A queued row created BEFORE the writer-side cut-off is never delivered by IMS, so it cannot post a snapshot of
+  // the old amount: it is left out of the live counts (it never drains, so counting it declined the order for ever)
+  // and counted on its own so the report still says it exists.
+  const deliverable = wcCouponDeliverableRowsWhere() as Prisma.AccountingSyncLogWhereInput
   const liveJobCounts = new Map<string, number>()
+  const neverSentCounts = new Map<string, number>()
   for (const batch of chunkWcCouponIds(orderIds)) {
+    const liveInvoiceWhere = {
+      referenceType: 'SalesOrder',
+      referenceId: { in: batch },
+      type: { in: [...SALES_INVOICE_SYNC_TYPES] },
+      status: { in: [...LIVE_SALES_INVOICE_STATUSES] },
+    } satisfies Prisma.AccountingSyncLogWhereInput
     const grouped = await db.accountingSyncLog.groupBy({
       by: ['referenceId'],
-      where: {
-        referenceType: 'SalesOrder',
-        referenceId: { in: batch },
-        type: { in: [...SALES_INVOICE_SYNC_TYPES] },
-        status: { in: [...LIVE_SALES_INVOICE_STATUSES] },
-      },
+      where: { ...liveInvoiceWhere, ...deliverable },
       _count: { _all: true },
     })
     for (const group of grouped) liveJobCounts.set(group.referenceId, group._count._all)
+    const everyLive = await db.accountingSyncLog.groupBy({
+      by: ['referenceId'],
+      where: liveInvoiceWhere,
+      _count: { _all: true },
+    })
+    for (const group of everyLive) {
+      const extra = group._count._all - (liveJobCounts.get(group.referenceId) ?? 0)
+      if (extra > 0) neverSentCounts.set(group.referenceId, extra)
+    }
   }
 
   // POSTED-BUT-UNLINKED INVOICES (o3d-y14 r3 finding 2). Read here, in the REPORT, and not only at
@@ -637,14 +655,26 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
   // of any shape would find none of them.
   const batchRefs = [...new Set(orders.map((order) => order.revenueDeferredBatchRef).filter((ref): ref is string => !!ref))]
   const liveBatchCounts = new Map<string, number>()
+  const neverSentBatchCounts = new Map<string, number>()
   for (const batch of chunkWcCouponIds(batchRefs)) {
     const grouped = await db.accountingSyncLog.groupBy({
+      by: ['referenceId'],
+      where: { ...liveDailyBatchDeferralWhere(batch), ...deliverable },
+      _count: { _all: true },
+    })
+    for (const group of grouped) liveBatchCounts.set(group.referenceId, group._count._all)
+    const everyLiveBatch = await db.accountingSyncLog.groupBy({
       by: ['referenceId'],
       where: liveDailyBatchDeferralWhere(batch),
       _count: { _all: true },
     })
-    for (const group of grouped) liveBatchCounts.set(group.referenceId, group._count._all)
+    for (const group of everyLiveBatch) {
+      const extra = group._count._all - (liveBatchCounts.get(group.referenceId) ?? 0)
+      if (extra > 0) neverSentBatchCounts.set(group.referenceId, extra)
+    }
   }
+  // A batch whose deferral rows are all SHADOWS (held, never sent by IMS): the stamp says "batched", not "posted".
+  const shadowedBatchRefs = await readWcCouponShadowedDeferralBatches(db, batchRefs)
 
   const rows: Array<{ row: WcCouponBackfillRow; decision: WcCouponBackfillDecision }> = []
   for (const order of orders) {
@@ -674,6 +704,10 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
       liveBatchDeferralJobs: order.revenueDeferredBatchRef
         ? (liveBatchCounts.get(order.revenueDeferredBatchRef) ?? 0)
         : 0,
+      neverSentQueuedJobs:
+        (neverSentCounts.get(order.id) ?? 0) +
+        (order.revenueDeferredBatchRef ? (neverSentBatchCounts.get(order.revenueDeferredBatchRef) ?? 0) : 0),
+      revenueDeferralShadowed: !!order.revenueDeferredBatchRef && shadowedBatchRefs.has(order.revenueDeferredBatchRef),
       refunds: {
         ...sortedWcCouponRefundEvidence({
         disposition: normalizeWcCouponRefundDisposition(order.refundStatus),
@@ -724,7 +758,8 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
     (entry) =>
       entry.row.accountingInvoiceId ||
       entry.row.postedInvoiceExternalIds.length > 0 ||
-      entry.row.revenueDeferredBatchRef ||
+      // A shadowed batch is not a journal IMS posted (see `wcCouponCorrectionNeedsLedgerAdjustment`).
+      (entry.row.revenueDeferredBatchRef && !entry.row.revenueDeferralShadowed) ||
       // o3d-y14 r6 finding 1: a credit note is a document derived from the same amount, and an
       // order can carry one with no invoice evidence at all. It is the same set apply classifies
       // (`wcCouponCorrectionNeedsLedgerAdjustment`), so the reviewer sees what apply will act on.
@@ -785,6 +820,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
           postedInvoiceExternalIds: row.postedInvoiceExternalIds,
           unconfirmedInvoiceDocuments: row.unconfirmedInvoiceDocuments,
           revenueDeferredBatchRef: row.revenueDeferredBatchRef,
+          revenueDeferralShadowed: row.revenueDeferralShadowed,
           // o3d-y14 r6 finding 1. Passed, never defaulted: the handoff prescribes a DIFFERENT job
           // for a refunded order, and an omitted refund position here would print the unrefunded
           // remedy — the instruction that bills an already-refunded customer a second time.
@@ -796,6 +832,32 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
           `${handoff.needsAccountingAction ? 'ACCOUNTING ACTION REQUIRED' : 'no accounting action'}:`,
       )
       for (const line of handoff.lines) console.log(`${LOG}     ${line}`)
+    }
+  }
+
+  // Operator-visible outcomes that are NOT blockers: they used to be invisible (a shadow read as a posted journal)
+  // or a permanent refusal (a queued row IMS never sends).
+  const shadowedDeferrals = corrections.filter((entry) => entry.row.revenueDeferralShadowed)
+  if (shadowedDeferrals.length) {
+    console.log('')
+    console.log(
+      `${LOG} ${shadowedDeferrals.length} candidate(s) carry a revenue-deferral batch that was HELD AS A SHADOW during ` +
+        'the parallel run: the stamp is set but IMS posted no journal, and the incumbent accounting system owns it. ' +
+        'There is no IMS journal to adjust for these; they are not treated as posted:',
+    )
+    for (const { row } of shadowedDeferrals) {
+      console.log(`${LOG}   ${row.orderNumber || row.orderId}: batch ${row.revenueDeferredBatchRef}`)
+    }
+  }
+  const neverSent = corrections.filter((entry) => (entry.row.neverSentQueuedJobs ?? 0) > 0)
+  if (neverSent.length) {
+    console.log('')
+    console.log(
+      `${LOG} ${neverSent.length} candidate(s) have queued posting(s) created BEFORE the writer-side cut-off. IMS ` +
+        'never sends those, so they cannot post the old amount and they do not block the correction (it records them):',
+    )
+    for (const { row } of neverSent) {
+      console.log(`${LOG}   ${row.orderNumber || row.orderId}: ${row.neverSentQueuedJobs} row(s)`)
     }
   }
 

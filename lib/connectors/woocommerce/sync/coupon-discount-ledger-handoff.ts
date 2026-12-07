@@ -325,6 +325,11 @@ export type WcCouponLedgerEvidence = {
   revenueDeferredBatchRef: string | null
   unearnedRevenueAmount?: number | null
   /**
+   * The batch above was a SHADOW IMS held instead of posting: the stamp is set, IMS posted no journal and the
+   * incumbent system owns it. LABEL ONLY, read live, never persisted in a reviewed file, never compared.
+   */
+  revenueDeferralShadowed?: boolean
+  /**
    * REQUIRED, never defaulted. An optional field would let a caller that simply forgot to read the
    * refunds assert on the operator's behalf that there are none — about the one class of order
    * where that mistake re-bills someone (r6 finding 1).
@@ -685,7 +690,7 @@ export type WcCouponInvoiceHandoff =
 
 export type WcCouponLedgerHandoff = {
   invoice: WcCouponInvoiceHandoff
-  deferral: { batchRef: string; unearnedRevenueAmount: number | null } | null
+  deferral: { batchRef: string; unearnedRevenueAmount: number | null; shadowed?: boolean } | null
   /**
    * THE INVOICE-SIDE POSITION THE FINDING WAS DERIVED FROM (r11 finding 1).
    *
@@ -2138,7 +2143,18 @@ export const NO_CREDIT_NOTE_REVERSAL: CreditNoteOrderDiscountReversal = {
 export function wcCouponDeferralHandoffLines(deferral: {
   batchRef: string
   unearnedRevenueAmount: number | null
+  /** The batch was held as a shadow: IMS posted no journal, the incumbent system owns it. */
+  shadowed?: boolean
 }): string[] {
+  if (deferral.shadowed) {
+    return [
+      `revenue-deferral batch ${deferral.batchRef} was held as a shadow: IMS posted no journal for it ` +
+        `(${deferral.unearnedRevenueAmount ?? 'an unrecorded amount'} (base currency) is stamped on this order, computed from ` +
+        'the pre-correction order-level discount) and the incumbent accounting system owns that journal.',
+      'There is NO IMS journal to adjust. Whether the incumbent system needs a correction is for its owner to ' +
+        'decide; IMS will not post one for it while the parallel run holds this posting.',
+    ]
+  }
   return [
     `revenue-deferral batch ${deferral.batchRef} posted a manual journal deferring ` +
       `${deferral.unearnedRevenueAmount ?? 'an unrecorded amount'} (base currency) for this order, ` +
@@ -2183,6 +2199,7 @@ export async function buildWcCouponLedgerHandoff(
     ? {
         batchRef: input.evidence.revenueDeferredBatchRef,
         unearnedRevenueAmount: input.evidence.unearnedRevenueAmount ?? null,
+        ...(input.evidence.revenueDeferralShadowed ? { shadowed: true } : {}),
       }
     : null
 
