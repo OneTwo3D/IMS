@@ -344,7 +344,8 @@ export type WmsProductContentUpdate = {
 }
 
 /** `sent: false, held: true` is the outbound-write hold refusing BEFORE the request left IMS: nothing was sent. */
-export type WmsProductContentResult = { sent: true } | { sent: false; held: true; message: string }
+/** `warnings`: the write was applied but the WMS holds a slightly different value than was sent; an operator should see it. */
+export type WmsProductContentResult = { sent: true; warnings?: readonly string[] } | { sent: false; held: true; message: string }
 
 /**
  * The answer of {@link WmsConnector.deleteProduct}. `deleted: true` is the WMS confirming the removal. `deleted: false` with `held` is

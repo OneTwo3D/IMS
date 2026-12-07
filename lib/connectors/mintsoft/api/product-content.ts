@@ -65,9 +65,18 @@ export function buildMintsoftProductContentRequest(update: WmsProductContentUpda
 /** Mintsoft ANSWERED the content update and said no (HTTP 2xx, `Success: false`). Distinct from a timeout or a transport error, which say nothing about the value. */
 export class MintsoftContentRefusedError extends Error {
   readonly refusedByMintsoft = true
-  constructor(message: string) {
+  /**
+   * When the refusal is known to concern only some of the fields sent (a read-back mismatch names them), exactly those fields.
+   * Absent for a plain `Success: false`, which names no field. The caller charges only these and records the rest as applied.
+   */
+  readonly fields?: readonly MintsoftContentField[]
+  /** Warnings for the fields of the same request that were applied with a difference. */
+  readonly warnings?: readonly string[]
+  constructor(message: string, detail?: { fields?: readonly MintsoftContentField[]; warnings?: readonly string[] }) {
     super(message)
     this.name = 'MintsoftContentRefusedError'
+    this.fields = detail?.fields
+    this.warnings = detail?.warnings
   }
 }
 
@@ -90,23 +99,53 @@ export async function updateMintsoftProductContent(update: WmsProductContentUpda
   // Success:true is not enough (Mintsoft answers it, with "Nothing to update/add", for a body it ignored): read the product back.
   const message = isRecord(body) && typeof body.Message === 'string' ? body.Message : ''
   const nothingToUpdate = /nothing to update/i.test(message)
+  const sentFields = MINTSOFT_CONTENT_FIELDS.filter((field) => update[field] !== undefined)
   const readBack = await mintsoftRequest<unknown>(`/api/Product/${encodeURIComponent(update.externalProductId.trim())}`)
   if (readBack.error || !isRecord(readBack.data)) {
-    // Not an answer about the value: a plain error, so nothing is recorded as accepted and the field is offered again.
-    throw new Error(`Mintsoft content update could not be verified: ${readBack.error ?? 'the read-back returned no product'}`)
-  }
-  const missing = MINTSOFT_CONTENT_FIELDS.filter((field) => {
-    const sent = update[field]
-    if (sent === undefined) return false
-    const held = readBack.data && (readBack.data as Record<string, unknown>)[MINTSOFT_CONTENT_WIRE[field].wire]
-    return typeof held !== 'string' || held.trim() !== sent.trim()
-  })
-  if (missing.length > 0) {
+    // The write may have been applied but cannot be proved. Counted like any refusal (back-off, then the cap) so it does not repeat on every run.
     throw new MintsoftContentRefusedError(
-      `Mintsoft answered Success:true${nothingToUpdate ? ' ("Nothing to update/add")' : ''} but the read-back does not show the change for: ${missing.map((field) => MINTSOFT_CONTENT_WIRE[field].wire).join(', ')}`,
+      `Mintsoft content update could not be verified (${readBack.error ?? 'the read-back returned no product'}); it is retried after a wait`,
+      { fields: sentFields },
     )
   }
-  return { sent: true }
+  const product = readBack.data
+  const notApplied: MintsoftContentField[] = []
+  const warnings: string[] = []
+  for (const field of sentFields) {
+    const sent = update[field]!
+    const held = product[MINTSOFT_CONTENT_WIRE[field].wire]
+    const wire = MINTSOFT_CONTENT_WIRE[field].wire
+    const heldText = typeof held === 'string' ? held : ''
+    const equal = field === 'imageUrl' ? heldText.trim() === sent.trim() : normalizeContentForCompare(heldText) === normalizeContentForCompare(sent)
+    if (equal) continue
+    // No change at all: Mintsoft said "Nothing to update/add", or the field is still empty. That is a refusal.
+    if (nothingToUpdate || heldText.trim() === '') { notApplied.push(field); continue }
+    // Mintsoft stored something, but not byte-for-byte what was sent (truncation, re-encoding, rewritten URL). Applied; the operator is told.
+    warnings.push(`${wire} was applied with a difference: Mintsoft holds a different value from the one sent (sent ${sent.length} characters, Mintsoft holds ${heldText.length})`)
+  }
+  if (notApplied.length > 0) {
+    throw new MintsoftContentRefusedError(
+      `Mintsoft answered Success:true${nothingToUpdate ? ' ("Nothing to update/add")' : ''} but the read-back does not show the change for: ${notApplied.map((field) => MINTSOFT_CONTENT_WIRE[field].wire).join(', ')}`,
+      { fields: notApplied, warnings },
+    )
+  }
+  return warnings.length > 0 ? { sent: true, warnings } : { sent: true }
+}
+
+const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+
+/** Both sides of a description comparison: line ends to LF, HTML entities decoded, runs of whitespace collapsed, trimmed, NFC. */
+export function normalizeContentForCompare(value: string): string {
+  return value
+    .replace(/\r\n?/g, '\n')
+    .replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]+));/g, (whole, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
+      if (name) return NAMED_ENTITIES[name.toLowerCase()] ?? whole
+      const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16)
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+    .normalize('NFC')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

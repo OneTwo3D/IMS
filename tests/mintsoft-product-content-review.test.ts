@@ -77,7 +77,7 @@ test('a: an HTTP 200 whose body says Success:false is a rejection, not a send; a
   assert.deepEqual(await updateMintsoftProductContent(IMAGE_UPDATE), { sent: true })
 })
 
-test('a2: Success:true is NOT proof: the write counts only when a read-back shows the value; "Nothing to update/add" with no change is not applied', async () => {
+test('a2: Success:true is NOT proof: the write counts only when a read-back shows the change; "Nothing to update/add" with no change is a refusal', async () => {
   const { updateMintsoftProductContent, isMintsoftContentRefusal } = await loadApi()
   const DESCRIPTION_UPDATE = { externalProductId: '168', sku: 'SKU-1', description: 'A long description' }
   // The live behaviour for an ignored field: Success:true, nothing changed.
@@ -89,22 +89,84 @@ test('a2: Success:true is NOT proof: the write counts only when a read-back show
     (error: unknown) => isMintsoftContentRefusal(error) && /Nothing to update\/add/.test((error as Error).message) && /Description/.test((error as Error).message),
   )
   assert.deepEqual(requests, [{ path: '/api/Product', method: 'POST' }, { path: '/api/Product/168', method: 'GET' }], 'the write is followed by one read-back of that product')
-  // Plain Success:true with a read-back that does not show the value is also not applied.
+  // Plain Success:true with the field still empty on the read-back: no change at all, a refusal.
   nextResponse = { data: { Success: true }, status: 200 }
+  nextReadBack = { data: { Description: null, ImageURL: null }, status: 200 }
   await assert.rejects(() => updateMintsoftProductContent(DESCRIPTION_UPDATE), (error: unknown) => isMintsoftContentRefusal(error))
-  // The picture is read back too.
-  nextReadBack = { data: { Description: 'A long description', ImageURL: 'https://other.example.test/x.jpg' }, status: 200 }
-  await assert.rejects(() => updateMintsoftProductContent({ ...DESCRIPTION_UPDATE, imageUrl: 'https://shop.example.test/p.jpg' }), /ImageURL/)
   // The read-back shows the change: applied.
   nextReadBack = { data: { Description: 'A long description', ImageURL: 'https://shop.example.test/p.jpg' }, status: 200 }
   assert.deepEqual(await updateMintsoftProductContent({ ...DESCRIPTION_UPDATE, imageUrl: 'https://shop.example.test/p.jpg' }), { sent: true })
-  // Mintsoft already holds the value ("Nothing to update/add" is then true): nothing to apply, and the read-back proves it.
+  // Mintsoft already holds the value ("Nothing to update/add" is then true): applied.
   nextResponse = { data: { Success: true, Message: 'Product Successfully Updated! Nothing to update/add' }, status: 200 }
   assert.deepEqual(await updateMintsoftProductContent(DESCRIPTION_UPDATE), { sent: true })
-  // A read-back that cannot be read is a plain error (not a refusal): nothing is recorded as accepted and the field is offered again.
+  console.log('precondition: ignored write refused; empty field refused; matching read-back applied')
+})
+
+test('a3: a lossy but applied write is APPLIED WITH DIFFERENCE (a warning), not a refusal; normalisation covers CRLF, whitespace and HTML entities', async () => {
+  const { updateMintsoftProductContent, normalizeContentForCompare } = await loadApi()
+  nextResponse = { data: { Success: true, Message: 'Product Successfully Updated!' }, status: 200 }
+  // Normalised equal: plain applied, no warning.
+  nextReadBack = { data: { Description: 'Tom &amp; Jerry&#8217;s\r\n  guide ', ImageURL: null }, status: 200 }
+  assert.deepEqual(await updateMintsoftProductContent({ externalProductId: '168', sku: 'S', description: 'Tom & Jerry\u2019s guide' }), { sent: true })
+  assert.equal(normalizeContentForCompare('a\r\nb\rc  d'), 'a b c d')
+  // Truncated by a column limit: stored something different, no "nothing to update": applied with a warning naming the field.
+  nextReadBack = { data: { Description: 'A long desc', ImageURL: null }, status: 200 }
+  const lossy = await updateMintsoftProductContent({ externalProductId: '168', sku: 'S', description: 'A long description that Mintsoft truncated' })
+  assert.equal(lossy.sent, true)
+  assert.match((lossy as { warnings?: string[] }).warnings?.[0] ?? '', /Description was applied with a difference/)
+  // ImageURL is never an exact match: a rewritten URL is applied with a warning, only "unchanged/empty" refuses.
+  nextReadBack = { data: { Description: null, ImageURL: 'https://cdn.example.test/rewritten.jpg' }, status: 200 }
+  const image = await updateMintsoftProductContent({ externalProductId: '168', sku: 'S', imageUrl: 'https://shop.example.test/p.jpg' })
+  assert.match((image as { warnings?: string[] }).warnings?.[0] ?? '', /ImageURL was applied with a difference/)
+  nextResponse = { data: { Success: true, Message: 'Product Successfully Updated! Nothing to update/add' }, status: 200 }
+  await assert.rejects(() => updateMintsoftProductContent({ externalProductId: '168', sku: 'S', imageUrl: 'https://shop.example.test/p.jpg' }), /ImageURL/)
+})
+
+test('a4: an unreadable read-back after a POST is a counted refusal naming every sent field; a mismatch names only the fields that mismatched', async () => {
+  const { updateMintsoftProductContent, isMintsoftContentRefusal } = await loadApi()
+  nextResponse = { data: { Success: true }, status: 200 }
   nextReadBack = { data: null, status: 500, error: 'Mintsoft is down' }
-  await assert.rejects(() => updateMintsoftProductContent(DESCRIPTION_UPDATE), (error: unknown) => !isMintsoftContentRefusal(error) && /could not be verified/.test((error as Error).message))
-  console.log('precondition: Success:true + unchanged read-back rejected 3 ways; matching read-back accepted; unreadable read-back is a plain error')
+  await assert.rejects(
+    () => updateMintsoftProductContent({ externalProductId: '168', sku: 'S', description: 'D', imageUrl: 'https://shop.example.test/p.jpg' }),
+    (error: unknown) => isMintsoftContentRefusal(error) && /could not be verified/.test((error as Error).message) && JSON.stringify((error as { fields?: unknown }).fields) === '["description","imageUrl"]',
+  )
+  nextReadBack = { data: { Description: 'D', ImageURL: null }, status: 200 }
+  await assert.rejects(
+    () => updateMintsoftProductContent({ externalProductId: '168', sku: 'S', description: 'D', imageUrl: 'https://shop.example.test/p.jpg' }),
+    (error: unknown) => JSON.stringify((error as { fields?: unknown }).fields) === '["imageUrl"]',
+  )
+})
+
+test('a5: a read-back refusal naming one field charges only that field, records the other as applied and re-sends nothing; warnings reach the line', async () => {
+  const { syncMintsoftProductContent } = await loadSync()
+  const { MintsoftContentRefusedError } = await loadApi()
+  let calls = 0
+  const connector = { async updateProductContent() { calls += 1; throw new MintsoftContentRefusedError('read-back mismatch', { fields: ['imageUrl'], warnings: ['Description was applied with a difference: x'] }) } }
+  let saved: { refused: Record<string, unknown>; pushed: Record<string, string> } | null = null
+  const line = await syncMintsoftProductContent({
+    product: { id: 'p1', sku: 'SKU-1' }, link: { id: 'link-a5', externalProductId: '168', contentSyncState: { pushed: {}, shadowed: {} } }, content: CONTENT, connector: connector as never,
+    context: LIVE_CONTEXT, saveState: async (_id, next) => { saved = JSON.parse(JSON.stringify(next)) },
+  })
+  assert.equal(calls, 1, 'no per-field re-send')
+  assert.equal(line.kind, 'refused')
+  assert.deepEqual(line.fields, ['imageUrl'])
+  assert.deepEqual(Object.keys(saved!.refused), ['imageUrl'])
+  assert.equal(saved!.pushed.description, contentValueHash(CONTENT.longDescription!), 'the applied field is recorded so it is not re-sent')
+  assert.match(line.reason, /WARNING: Description was applied with a difference/)
+})
+
+test('a6: an applied-with-difference send is recorded as sent with its hash and the warning is on the line', async () => {
+  const { syncMintsoftProductContent } = await loadSync()
+  const connector = { async updateProductContent() { return { sent: true as const, warnings: ['Description was applied with a difference: truncated'] } } }
+  let saved: { pushed: Record<string, string> } | null = null
+  const line = await syncMintsoftProductContent({
+    product: { id: 'p1', sku: 'SKU-1' }, link: { id: 'link-a6', externalProductId: '168', contentSyncState: { pushed: {}, shadowed: {} } }, content: CONTENT, connector: connector as never,
+    context: LIVE_CONTEXT, saveState: async (_id, next) => { saved = JSON.parse(JSON.stringify(next)) },
+  })
+  assert.equal(line.kind, 'sent')
+  assert.equal(saved!.pushed.description, contentValueHash(CONTENT.longDescription!))
+  assert.deepEqual(line.warnings, ['Description was applied with a difference: truncated'])
+  assert.match(line.reason, /WARNING: Description was applied with a difference/)
 })
 
 test('b: a wc/v3 variation carries its picture as a singular `image`; the list form still wins when both exist', () => {
