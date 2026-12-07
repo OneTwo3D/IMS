@@ -1,0 +1,5 @@
+### First load: woo-products.csv for the R14 store side (first-load)
+- `first-load:woo-snapshot` now also writes `woo-products.csv`: one row per SKU the store holds, every product type (simple, variable, grouped, external, ...) plus every variation, columns `sku`, `wooProductId`, `type`, `status`. It is derived from the same complete, twice-walked, read-only (GET only) read, so the existing completeness proof (rows read equal `X-WP-Total`, per-status counts, variation id lists), allowlisted origin and mode-600 credentials file apply unchanged; no extra request is made.
+- The provenance records the file's SHA-256 and `--verify` requires it to be byte-identical to the rows regenerated from the verified snapshot. Snapshots taken before this change (no `woo-products.csv`, none recorded) still verify.
+- The R14 four-way SKU coverage check can now be run from a real store read instead of a hand-made export.
+- Docs: `docs/first-load-input-spec.md` updated (snapshot output files, `woo-products` dataset, where coverage inputs come from).
