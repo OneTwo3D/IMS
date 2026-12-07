@@ -373,4 +373,10 @@ test('pending-first-run is believed only for the optional streams, and the count
   const wrong = json(optional) as { counts: Record<string, number> }
   wrong.counts['pending-first-run'] = 0
   assert.equal(read(wrong).ok, false)
+  // A null pending count is not the same as an absent one: it is unreadable, with or without a pending tally.
+  for (const source of [base, optional]) {
+    const nulled = json(source) as { counts: Record<string, unknown> }
+    nulled.counts['pending-first-run'] = null
+    assert.equal(read(nulled).ok, false)
+  }
 })

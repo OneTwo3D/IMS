@@ -464,7 +464,7 @@ export async function readReadSyncInputs(options: { client?: unknown; crontab?: 
   // the binding a stream needs, the newest binding creation time. Neither is perfect (a re-save of the scheduler can touch
   // the setting), so the most recent of those that exist is taken and the grace stays at most one limit long.
   const anyScheduledRun = async (type: 'RETURNS_SYNC' | 'PRODUCT_VERIFY') => (await db.wmsSyncJob.findFirst({
-    where: { connector: 'mintsoft', type, triggeredBy: 'cron' },
+    where: { connector: 'mintsoft', type, triggeredBy: 'cron', finishedAt: { not: null } },
     select: { id: true },
   })) !== null
   const newestBindingCreatedAt = async (where: Record<string, unknown>) => (await db.externalWmsBinding.findFirst({

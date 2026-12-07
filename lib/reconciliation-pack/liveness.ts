@@ -145,7 +145,9 @@ export function reduceStatusReport(report: unknown): LivenessRead {
   }
   for (const state of ['fresh', 'stale', 'never', 'off']) if (report.counts[state] !== tally[state]) return { ok: false }
   // The pending count is new: a producer from before it may omit it, but one that carries it must carry the tally.
-  if ((report.counts['pending-first-run'] ?? 0) !== tally['pending-first-run']) return { ok: false }
+  // Absent is allowed (old producer); null or any other non-number is not.
+  const pendingCount = (report.counts as Record<string, unknown>)['pending-first-run']
+  if ((pendingCount === undefined ? 0 : pendingCount) !== tally['pending-first-run']) return { ok: false }
   return {
     ok: true,
     entries,
