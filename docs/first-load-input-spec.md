@@ -928,6 +928,7 @@ supplierName,sku,lastUnitCost,currency,supplierSku,leadTimeDays
 - `lastUnitCost` is a plain decimal in the **supplier's currency**, net of VAT, with `.` as the decimal point and at most 6 decimals and 12 integer digits (a comma, a thousands separator, an exponent or more decimals is refused, never rounded).
 - `currency` is stated on every row (no default) and must be an **active** row of the currencies table.
 - Re-running: a (supplier, product) pair is one record. A row that states what is already stored writes nothing; a changed cost or currency updates it; a blank `supplierSku` or `leadTimeDays` leaves the stored value alone. The same pair twice in one file refuses the second row.
+- Permissions: the import and its preview need `purchasing.create` AND `inventory.prices` (a role that cannot see costs cannot write them blind); the export keeps the `lastUnitCost` column but leaves it blank without `inventory.prices`, as the purchase-orders export does.
 - The dry-run preview reports every refusal by row number and writes nothing. The same record is also kept up to date by purchase orders (the last price of each ordered product), so load this file before the first order is created.
 
 ## The report

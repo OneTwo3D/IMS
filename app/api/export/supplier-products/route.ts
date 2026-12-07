@@ -16,12 +16,18 @@ export async function GET(req: NextRequest) {
   if (req.nextUrl.searchParams.get('template')) {
     return csvResponse(buildTemplateCsv(HEADERS, REQUIRED_HEADERS), 'supplier-products-template.csv')
   }
+  // The last unit cost is a cost figure: without inventory.prices (Warehouse, Read-only) the column stays in the file (so the layout lines up) but is blank, and is not read.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
   const rows = await db.supplierProduct.findMany({
     orderBy: [{ supplier: { name: 'asc' } }, { product: { sku: 'asc' } }],
-    include: { supplier: { select: { name: true } }, product: { select: { sku: true } } },
+    select: {
+      ...(canSeeCosts ? { lastUnitCost: true } : {}),
+      currency: true, supplierSku: true, leadTimeDays: true,
+      supplier: { select: { name: true } }, product: { select: { sku: true } },
+    },
   })
   const data = rows.map((r) => ({
-    supplierName: r.supplier.name, sku: r.product.sku, lastUnitCost: r.lastUnitCost.toString(), currency: r.currency,
+    supplierName: r.supplier.name, sku: r.product.sku, lastUnitCost: canSeeCosts && 'lastUnitCost' in r ? String(r.lastUnitCost) : '', currency: r.currency,
     supplierSku: r.supplierSku, leadTimeDays: r.leadTimeDays,
   }))
   return csvResponse(toCsv(data, HEADERS), `supplier-products-${new Date().toISOString().slice(0, 10)}.csv`)

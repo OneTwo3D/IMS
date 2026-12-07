@@ -68,7 +68,18 @@ const fakeDb = {
   },
 }
 mock.module('@/lib/db', { namedExports: { db: fakeDb } })
-mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined, requireInternalUser: async () => ({}) } })
+let role = 'ADMIN'
+mock.module('@/lib/auth/server', {
+  namedExports: {
+    requireApiAuth: async () => ({ user: { id: 'u1', role } }),
+    requireInternalUser: async () => ({}),
+    requirePermission: async (p: string) => {
+      const { hasPermission } = await import('../lib/permissions.ts')
+      if (!hasPermission(role, p as never)) throw new Error(`Forbidden: missing permission ${p}`)
+      return { user: { id: 'u1', role } }
+    },
+  },
+})
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
 
@@ -134,4 +145,38 @@ test('importer: dry run writes nothing and reports; a missing required column re
   assert.equal(bad.success, false)
   assert.match(bad.error ?? '', /Missing required column\(s\): currency/)
   assert.equal(writes.length, 0)
+})
+
+// ---- cost visibility: Warehouse holds purchasing but not inventory.prices -------------------------------------------
+
+test('Warehouse: the export keeps the column but blanks (and does not read) lastUnitCost; the import and its preview are refused', async () => {
+  const { hasPermission } = await import('../lib/permissions.ts')
+  assert.equal(hasPermission('WAREHOUSE', 'purchasing'), true)
+  assert.equal(hasPermission('WAREHOUSE', 'inventory.prices'), false)
+  role = 'WAREHOUSE'
+  const selects: unknown[] = []
+  ;(fakeDb as Record<string, unknown>).supplierProduct = {
+    ...fakeDb.supplierProduct,
+    findMany: async (args: { select: Record<string, unknown> }) => {
+      selects.push(args.select)
+      return [{ ...(args.select.lastUnitCost ? { lastUnitCost: '9.5' } : {}), currency: 'GBP', supplierSku: 'S', leadTimeDays: 3, supplier: { name: 'Acme' }, product: { sku: 'A-1' } }]
+    },
+  }
+  const { GET } = await import('../app/api/export/supplier-products/route.ts')
+  const { NextRequest } = await import('next/server')
+  const text = await (await GET(new NextRequest('http://localhost/api/export/supplier-products'))).text()
+  assert.match(text, /supplierName,sku,lastUnitCost,currency,supplierSku,leadTimeDays/)
+  assert.match(text, /Acme,A-1,,GBP,S,3/)
+  assert.ok(!text.includes('9.5'))
+  assert.equal((selects[0] as Record<string, unknown>).lastUnitCost, undefined)
+
+  const { importSupplierProductsCsv } = await import('../app/actions/suppliers.ts')
+  writes.length = 0
+  await assert.rejects(() => importSupplierProductsCsv(form(HEAD + 'Acme,A-1,2.5,GBP,,')), /Forbidden: missing permission/)
+  await assert.rejects(() => importSupplierProductsCsv(form(HEAD + 'Acme,A-1,2.5,GBP,,', 'preview')), /Forbidden: missing permission/)
+  assert.equal(writes.length, 0)
+
+  role = 'FINANCE'
+  const ok = await (await GET(new NextRequest('http://localhost/api/export/supplier-products'))).text()
+  assert.match(ok, /Acme,A-1,9\.5,GBP,S,3/)
 })

@@ -515,7 +515,9 @@ export async function importSupplierProductsCsv(formData: FormData): Promise<Csv
 async function importSupplierProductsCsvInner(formData: FormData): Promise<CsvImportActionResult> {
   const mode = getCsvImportMode(formData)
   const preview = isCsvImportDryRunMode(mode)
+  // The file writes cost figures: a role that cannot see them (no inventory.prices: Warehouse, Read-only) must not write them blind, so previewing needs both.
   await requirePermission('purchasing.create')
+  await requirePermission('inventory.prices')
   const refuse = (error: string, errors: string[] = [error]): CsvImportActionResult => preview
     ? createCsvImportPreviewResult({ totalRows: 0, created: 0, updated: 0, errorCount: errors.length, errors, error })
     : createCsvImportExecutionResult({ created: 0, updated: 0, skipped: 0, errors, error, success: false })

@@ -28,6 +28,8 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type Props = {
   initialSuppliers: SupplierRow[]
+  /** purchasing.create and inventory.prices: the product costs file writes cost figures (enforced again on the server). */
+  canImportCosts: boolean
   taxRates: TaxRateRow[]
   currencies: CurrencyRow[]
 }
@@ -364,7 +366,7 @@ function SupplierFormDialog({
   )
 }
 
-export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Props) {
+export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImportCosts }: Props) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -413,7 +415,7 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
         </Link>
         <div className="flex flex-wrap items-center gap-2">
           <CsvBar exportUrl="/api/export/suppliers" templateUrl="/api/export/suppliers?template=1" importAction={importSuppliersCsv} />
-          <CsvBar exportUrl="/api/export/supplier-products" templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />
+          {canImportCosts && <CsvBar exportUrl="/api/export/supplier-products" templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />}
           <Button size="sm" onClick={() => setEditing(null)}>
             <Plus className="h-4 w-4 mr-1" />New Supplier
           </Button>
