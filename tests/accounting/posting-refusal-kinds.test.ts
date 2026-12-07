@@ -362,7 +362,8 @@ const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
   manufacturing_journal: { 'app/actions/manufacturing.ts': 1 },
   manufacturing_reclass: { 'app/actions/manufacturing.ts': 1 },
   purchase_fx_variance: { 'lib/domain/purchasing/purchase-bill-fx.ts': 1 },
-  allocation_reversal: { 'lib/domain/sales/allocation-service.ts': 1 },
+  // 2: the second site (recordShadowedOrphanReversal) only RECORDS a shadow where the hold shadows it; it queues nothing live, so IMS retries nothing from it.
+  allocation_reversal: { 'lib/domain/sales/allocation-service.ts': 2 },
 }
 
 function producerCounts(sites: EnqueueSite[], type: string, referenceType: string): Record<string, number> {

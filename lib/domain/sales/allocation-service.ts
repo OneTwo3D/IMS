@@ -1273,8 +1273,8 @@ async function recordShadowedOrphanReversal(
   const known = async () => (await findDurableShadowRecords(tx as never, 'xero', [{ subjectType: 'SalesOrder', exactIds: [input.orderId], operations: [target.operation], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }])).length
   const before = await known()
   const outcome: { outcome?: AccountingEnqueueOutcome } = {}
-  // Built apart from the call: the one ALLOCATION_REVERSAL enqueue a refused reversal's recording is pinned on is the live path's above.
-  const shadowRequest = {
+  // `as const` on the type: the live path's recording of a refusal (assertAllocationReversalQueued, pinned on the plain literal) belongs to that call alone.
+  const enqueueReturned = await queueAccountingSyncTx(tx, {
     type: 'ALLOCATION_REVERSAL' as const,
     connector: input.activeConnector,
     chartConnector: input.settings.connector,
@@ -1289,8 +1289,8 @@ async function recordShadowedOrphanReversal(
         { accountCode: input.settings.allocatedInventoryAccount, description: `Allocation reversal: ${input.orderRef}`, credit: amount },
       ],
     },
-  }
-  const enqueueReturned = await queueAccountingSyncTx(tx, { ...shadowRequest, reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported } })
+    reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported },
+  })
   // ONLY A SHADOWED ANSWER COUNTS. The verdict above and the enqueue's own are two reads: if the hold moved between them the enqueue may have
   // written a LIVE row for a debit the incumbent owns, and committing it would post that to the ledger. Throwing rolls the transaction back.
   // Only a row actually written counts: a queued answer that names a reason (handled-by-hand, already-queued) wrote nothing and falls through.
