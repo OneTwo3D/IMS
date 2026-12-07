@@ -4,21 +4,40 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-# IMS_SKIP_ENV_FILE=1 leaves the caller's environment alone. The fresh-install rehearsal
-# (scripts/rehearse-first-install.ts) sets it: it must reach its own throwaway cluster, and sourcing
-# a checkout's .env.local / .env here REPLACES the DATABASE_URL it was handed.
+# PRECEDENCE: a variable already set (non-empty) in the caller's environment ALWAYS wins. The env
+# files only fill variables the caller left unset, so an explicit DATABASE_URL (a rehearsal, a
+# scratch database) is never silently replaced by the checkout's .env.local / .env.
+# IMS_SKIP_ENV_FILE=1 skips the env files altogether (the fresh-install rehearsal sets it).
+declare -A _caller_env=()
+for _name in $(compgen -e); do
+  if [[ -n "${!_name:-}" ]]; then _caller_env["${_name}"]="${!_name}"; fi
+done
+_url_source="environment"
+_env_file=""
 if [[ "${IMS_SKIP_ENV_FILE:-}" == "1" ]]; then
   :
 elif [[ -f ".env.local" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source ".env.local"
-  set +a
+  _env_file=".env.local"
 elif [[ -f ".env" ]]; then
+  _env_file=".env"
+fi
+if [[ -n "${_env_file}" ]]; then
   set -a
-  # shellcheck disable=SC1091
-  source ".env"
+  # shellcheck disable=SC1090
+  source "${_env_file}"
   set +a
+  for _name in "${!_caller_env[@]}"; do
+    export "${_name}=${_caller_env[${_name}]}" 2>/dev/null || true
+  done
+  if [[ -z "${_caller_env[DATABASE_URL]:-}" ]]; then _url_source="${_env_file}"; fi
+fi
+
+# Name the database this run will use, host and database only: never the credentials.
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  _target="${DATABASE_URL#*://}"
+  _target="${_target##*@}"
+  _target="${_target%%\?*}"
+  echo "prisma-dev-db: DATABASE_URL from ${_url_source}: ${_target}" >&2
 fi
 
 if [[ -z "${DATABASE_URL:-}" ]]; then
@@ -50,6 +69,23 @@ case "${command}" in
     exec npx prisma db pull --print "$@"
     ;;
   generate)
+    # IMS_GENERATE_OUTPUT_DIR=<dir> generates the client into <dir> instead of app/generated, through a
+    # temporary copy of the schema whose generator output points there. The generation still runs and
+    # still fails on a bad schema, but the shared app/generated tree is left alone (a test run that
+    # imports it must not see it rewritten mid-run).
+    if [[ -n "${IMS_GENERATE_OUTPUT_DIR:-}" ]]; then
+      _tmp_schema_dir="$(mktemp -d)"
+      trap 'rm -rf "${_tmp_schema_dir}"' EXIT
+      mkdir -p "${IMS_GENERATE_OUTPUT_DIR}"
+      _out="$(cd "${IMS_GENERATE_OUTPUT_DIR}" && pwd)"
+      sed -E "s|^([[:space:]]*output[[:space:]]*=[[:space:]]*)\"[^\"]*\"|\1\"${_out}\"|" prisma/schema.prisma > "${_tmp_schema_dir}/schema.prisma"
+      if ! grep -qF "\"${_out}\"" "${_tmp_schema_dir}/schema.prisma"; then
+        echo "IMS_GENERATE_OUTPUT_DIR: could not rewrite the generator output in prisma/schema.prisma" >&2
+        exit 1
+      fi
+      npx prisma generate --schema "${_tmp_schema_dir}/schema.prisma" "$@"
+      exit $?
+    fi
     exec npx prisma generate "$@"
     ;;
   *)

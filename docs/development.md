@@ -750,7 +750,7 @@ bash scripts/prisma-dev-db.sh diff
 node scripts/check-prisma-drift.mjs
 ```
 
-The helper script loads `DATABASE_URL` from `.env.local` or `.env` and uses the repo's `prisma.config.ts` setup consistently.
+The helper script fills any variable you have not set from `.env.local` (or `.env` when there is no `.env.local`) and uses the repo's `prisma.config.ts` setup consistently. A variable already set in your environment always wins, so `DATABASE_URL=<scratch url> npm run db:migrate:deploy` runs against the scratch database; the script prints where the URL came from (environment or the env file) as host/database only, never the password. `IMS_SKIP_ENV_FILE=1` skips the env files entirely. `IMS_GENERATE_OUTPUT_DIR=<dir>` makes `generate` write the client into `<dir>` instead of `app/generated`.
 
 ## Stock Quantity Constraint Preflight
 

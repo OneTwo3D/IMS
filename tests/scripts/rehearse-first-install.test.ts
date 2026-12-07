@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, linkSync, renameSync, writeFileSync, chmodSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, linkSync, renameSync, writeFileSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { type TestContext, test } from 'node:test'
 import { pgBinDir, startCluster } from './real-postgres-cluster.ts'
@@ -235,27 +235,6 @@ test('processesNaming finds a live process by what its command line names, and o
   assert.deepEqual(processesNaming(marker), [])
 })
 
-test('IMS_SKIP_ENV_FILE=1 keeps scripts/prisma-dev-db.sh from sourcing .env over the caller DATABASE_URL (and without it, it does)', (t) => {
-  const dir = mkdtempSync(join(SCRATCH_PARENT, 'ims-rehearsal-test-envfile-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  mkdirSync(join(dir, 'scripts'))
-  mkdirSync(join(dir, 'fakebin'))
-  copyFileSync(join(REPO, 'scripts/prisma-dev-db.sh'), join(dir, 'scripts/prisma-dev-db.sh'))
-  writeFileSync(join(dir, '.env'), 'DATABASE_URL=postgresql://env:file@127.0.0.1:1/from_dot_env\n')
-  writeFileSync(join(dir, 'fakebin/npx'), '#!/bin/sh\necho "DATABASE_URL=$DATABASE_URL"\n')
-  chmodSync(join(dir, 'fakebin/npx'), 0o755)
-  const callerUrl = 'postgresql://caller:pw@127.0.0.1:1/from_caller'
-  const run = (skip: boolean) => execFileSync('bash', [join(dir, 'scripts/prisma-dev-db.sh'), 'status'], {
-    encoding: 'utf8',
-    env: { PATH: `${join(dir, 'fakebin')}:${process.env.PATH}`, DATABASE_URL: callerUrl, ...(skip ? { IMS_SKIP_ENV_FILE: '1' } : {}) } as unknown as NodeJS.ProcessEnv,
-  }).trim()
-  const without = run(false)
-  const withSkip = run(true)
-  console.log(`# without the flag: ${without}; with the flag: ${withSkip}`)
-  assert.equal(without, 'DATABASE_URL=postgresql://env:file@127.0.0.1:1/from_dot_env', 'precondition: the script DOES source .env when not told otherwise')
-  assert.equal(withSkip, `DATABASE_URL=${callerUrl}`)
-})
-
 test('shredFile removes a mode-600 file that holds a secret, and reports a file that is already gone as gone', (t) => {
   const dir = mkdtempSync(join(SCRATCH_PARENT, 'ims-rehearsal-test-shred-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -355,16 +334,14 @@ function assertTornDown(parent: string, outcome: Awaited<ReturnType<typeof rehea
 }
 
 /**
- * EVERY STEP BUT validate-db. `npm run validate:db` ends in `prisma generate`, which rewrites the
- * generated client under app/generated in the SHARED tree while sibling test files of the same
- * `test:unit` run are importing it; inside a test that is a flake waiting for a bad moment. The step
- * stays in the catalogue and in every real run (the report sample in the PR comes from one), and the
- * property that matters about it here, that it is told not to source a checkout .env, is asserted
- * below through the env file and the prisma-dev-db.sh test above.
+ * EVERY STEP, validate-db included. `npm run validate:db` ends in `prisma generate`; the rehearsal sets
+ * IMS_GENERATE_OUTPUT_DIR so that generation goes to a directory inside the run directory instead of
+ * the shared app/generated that sibling test files import. The generation still runs and still fails
+ * on a bad schema; only where it writes differs.
  */
-const ALL_BUT_VALIDATE_DB: ReadonlySet<StepId> = new Set(STEP_CATALOGUE.map((s) => s.id).filter((id) => id !== 'validate-db'))
+const ALL_STEPS: ReadonlySet<StepId> = new Set(STEP_CATALOGUE.map((s) => s.id))
 
-test('EVERY STEP BUT validate-db: all pass on a fresh cluster, secrets never reach argv, the report is written and the teardown is clean', { timeout: TIMEOUT }, async (t) => {
+test('EVERY STEP: all pass on a fresh cluster, secrets never reach argv, the report is written and the teardown is clean', { timeout: TIMEOUT }, async (t) => {
   const seen: { mode?: number; passwordInArgv?: number; scanned?: number; control?: number; skipEnvFile?: string; tmpdir?: string; dotenvPath?: string; dotenvBytes?: number } = {}
   const parent = scratchParent(t)
   const hooks: RehearsalHooks = {
@@ -408,7 +385,10 @@ test('EVERY STEP BUT validate-db: all pass on a fresh cluster, secrets never rea
       seen.control = controlHits
     },
   }
-  const outcome = await runRehearsal({ parentDir: parent, reportDir: join(parent, 'reports'), log: () => undefined, hooks, only: ALL_BUT_VALIDATE_DB })
+  const generatedMarker = join(REPO, 'app/generated/prisma/client.ts')
+  const generatedBefore = existsSync(generatedMarker) ? statSync(generatedMarker).mtimeMs : null
+  const outcome = await runRehearsal({ parentDir: parent, reportDir: join(parent, 'reports'), log: () => undefined, hooks, only: ALL_STEPS })
+  assert.equal(existsSync(generatedMarker) ? statSync(generatedMarker).mtimeMs : null, generatedBefore, 'validate-db generated into the run directory: the shared app/generated was not rewritten')
   assert.ok(outcome.report, `the rehearsal produced a report (refusal: ${outcome.refusal})`)
   const report = outcome.report
   console.log(`# env file mode ${seen.mode?.toString(8)}; scanned ${seen.scanned} command lines, secrets found in argv: ${seen.passwordInArgv}; positive control found: ${seen.control}`)
@@ -424,7 +404,7 @@ test('EVERY STEP BUT validate-db: all pass on a fresh cluster, secrets never rea
   assert.deepEqual(failed.map((s) => `${s.id}: ${s.reason}`), [])
   assert.equal(report.verdict, 'GREEN')
   assert.equal(outcome.exitCode, REHEARSAL_EXIT.OK)
-  assert.deepEqual(report.steps.map((s) => s.id), [...ALL_BUT_VALIDATE_DB], 'every selected catalogued step is in the report, in order')
+  assert.deepEqual(report.steps.map((s) => s.id), [...ALL_STEPS], 'every selected catalogued step is in the report, in order')
 
   const deploy = byId(report.steps, 'migrate-deploy').detail as { migrationsOnDisk: number; migrationsApplied: number }
   const onDisk = readdirSync(join(REPO, 'prisma/migrations')).filter((n) => existsSync(join(REPO, 'prisma/migrations', n, 'migration.sql'))).length
