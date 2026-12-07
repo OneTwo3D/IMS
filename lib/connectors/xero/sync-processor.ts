@@ -104,6 +104,7 @@ import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterErr
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_FALLBACK_ACTION } from '@/lib/domain/accounting/store-credit-settlement'
 import { prepareStoreCreditSettlement, settleStoreCreditAllocations } from './store-credit-settlement'
+import { clearStoreCreditAllocationPending, markStoreCreditAllocationPending } from './store-credit-allocation-pending'
 import { liveStoreCreditSettlementDeps } from './store-credit-settlement-live'
 import { getXeroSettings } from './settings'
 import {
@@ -7798,6 +7799,12 @@ export async function processClaimedEntry(
       const storeCreditPrep = await prepareStoreCreditForPost({ plan: settlementPlan, payload, contact: postContact, customerId, entryId, draft: postingMode === 'draft' })
       if (!storeCreditPrep.ok) return { success: false, error: storeCreditPrep.error }
       const { settlement: storeCreditSettlement, deps: storeCreditDeps } = storeCreditPrep
+      // The allocation is still owed after the post: write the durable marker on this row BEFORE the invoice is sent (a worker that dies between the post and the allocation leaves it set,
+      // and the nightly check flags it even once an operator has settled the row by hand). A marker that cannot be written refuses the post: nothing is sent.
+      if (storeCreditSettlement && storeCreditSettlement.allocations.length > 0) {
+        const marked = await markStoreCreditAllocationPending(entryId)
+        if (!marked.ok) return { success: false, error: marked.error }
+      }
       const fence = await lease.fenceBeforeRemoteWrite('sales-invoice')
       if (!fence.ok) return fence.result
       const invoiceResult = await pushSalesInvoice({
@@ -7838,6 +7845,8 @@ export async function processClaimedEntry(
           storeCreditAllocationFence(lease),
         )
         if (storeCreditSettlement.allocations.length > 0 && outcomes.every((o) => o.ok)) {
+          // Confirmed: nothing is pending any more (cleared before the outcome entry, so the nightly check never sees an outcome without a cleared marker).
+          await clearStoreCreditAllocationPending(entryId)
           const recorded = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: referenceId, action: STORE_CREDIT_ALLOCATED_ACTION, tag: 'accounting', level: 'INFO', description: `Sales invoice ${String(payload.invoiceNumber ?? '')}: ${outcomes.map((o) => `${o.creditNoteNumber} ${o.amount.toFixed(2)}`).join(', ')} applied to it.`, resolveUser: false })
           // The outcome is recorded durably or it is said so: the nightly check reads these entries, so a lost one must not read as a lost allocation.
           if (!recorded) await recordStoreCreditOutcomeFallback(referenceId, String(payload.invoiceNumber ?? ''))
