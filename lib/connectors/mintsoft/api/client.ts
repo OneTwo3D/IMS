@@ -302,16 +302,45 @@ export async function fetchMintsoftProductBySku(sku: string): Promise<WmsProduct
   return product
 }
 
-export async function fetchMintsoftReturns(since: Date): Promise<WmsReturnRecord[]> {
-  const query = new URLSearchParams({ since: since.toISOString() })
-  const result = await mintsoftRequest<unknown>(`/api/Returns?${query.toString()}`)
-  if (result.error) {
-    throw new Error(result.error)
-  }
+/** Page size and page cap for the returns read. Mintsoft's list endpoints cap Limit at 100 (live: 400 "Limit must be less than or equal to 100"). */
+export const MINTSOFT_RETURNS_PAGE_LIMIT = 100
+export const MINTSOFT_RETURNS_MAX_PAGES = 50
 
-  return extractMintsoftArrayPayload(result.data)
-    .map((item) => normalizeMintsoftReturn(item))
-    .filter((item): item is WmsReturnRecord => Boolean(item))
+type MintsoftReturnsRequest = (path: string) => Promise<{ data?: unknown; error?: string | null }>
+
+/**
+ * Reads returns one page at a time (PageNo / Limit, like the other Mintsoft list calls) until a short page. A page longer than the
+ * page size means the endpoint ignored paging and sent everything in one response: that is taken as the whole answer. A page that
+ * repeats the previous page's first record also means paging is ignored: stop instead of looping. Hitting the page cap logs a
+ * warning, because later returns are then not read in this run.
+ */
+export async function readMintsoftReturnsPaged(request: MintsoftReturnsRequest, since: Date): Promise<WmsReturnRecord[]> {
+  const out: WmsReturnRecord[] = []
+  const seen = new Set<string>()
+  let previousFirstId: string | null = null
+  for (let pageNo = 1; pageNo <= MINTSOFT_RETURNS_MAX_PAGES; pageNo += 1) {
+    const query = new URLSearchParams({ since: since.toISOString(), PageNo: String(pageNo), Limit: String(MINTSOFT_RETURNS_PAGE_LIMIT) })
+    const result = await request(`/api/Returns?${query.toString()}`)
+    if (result.error) throw new Error(result.error)
+    const page = extractMintsoftArrayPayload(result.data)
+      .map((item) => normalizeMintsoftReturn(item))
+      .filter((item): item is WmsReturnRecord => Boolean(item))
+    const firstId = page[0]?.externalReturnId ?? null
+    if (pageNo > 1 && firstId !== null && firstId === previousFirstId) return out
+    previousFirstId = firstId
+    for (const record of page) {
+      if (seen.has(record.externalReturnId)) continue
+      seen.add(record.externalReturnId)
+      out.push(record)
+    }
+    if (page.length !== MINTSOFT_RETURNS_PAGE_LIMIT) return out
+  }
+  console.warn(`[mintsoft returns] page cap reached (${MINTSOFT_RETURNS_MAX_PAGES} pages of ${MINTSOFT_RETURNS_PAGE_LIMIT}): returns beyond ${out.length} were not read this run`)
+  return out
+}
+
+export async function fetchMintsoftReturns(since: Date): Promise<WmsReturnRecord[]> {
+  return readMintsoftReturnsPaged((path) => mintsoftRequest<unknown>(path), since)
 }
 
 /**

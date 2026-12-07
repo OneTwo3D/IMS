@@ -2,6 +2,7 @@ import { RETURN_ID_KEYS, RETURN_ORDER_REFERENCE_KEYS } from '@/lib/connectors/wm
 import type { WmsAsnLineRef, WmsAsnRef, WmsBundleComponent, WmsBundleRef, WmsProductRef, WmsReturnRecord, WmsStockLine, WmsWarehouseRef } from '@/lib/connectors/wms/types'
 import { readMintsoftAsnItemExpectedQty, readMintsoftAsnItemReceipt } from './asn-quantities'
 import { readMintsoftAsnWireStatusField } from './asn-status'
+import { parseMintsoftTimestamp } from './london-time'
 import { clampCustomsDescription } from '@/lib/trade/customs-description'
 import { classifyIdentifierCodes, type IdentifierCodes } from '@/lib/domain/products/identifiers'
 
@@ -65,8 +66,8 @@ function getFirstDate(record: Record<string, unknown>, keys: readonly string[]):
       if (Number.isFinite(date.getTime())) return date.toISOString()
     }
     if (typeof value === 'string' && value.trim()) {
-      const date = new Date(value)
-      if (Number.isFinite(date.getTime())) return date.toISOString()
+      const date = parseMintsoftTimestamp(value)
+      if (date) return date.toISOString()
     }
   }
   return null

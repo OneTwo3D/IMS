@@ -8,6 +8,7 @@ Mintsoft is the first WMS connector behind the connector-agnostic WMS boundary (
 - Warehouse-level behavior is controlled by `ExternalWmsBinding`.
 - `WmsStockSyncMode` decides whether a warehouse is notification-only or allowed to align IMS quantities to Mintsoft.
 - `WmsReturnsMode` controls returns polling/webhook behavior per warehouse.
+- **Returns poll paging and time zone.** The returns read requests `/api/Returns` with `PageNo` and `Limit=100` and continues until a short page (at most 50 pages; reaching the cap logs a warning). A response longer than the page size is taken as the whole unpaged answer, and a page that repeats the previous page's first record ends the read. A return timestamp with no offset is read as Europe/London time (BST or GMT by date), not the IMS server's zone; a London time that does not exist or occurs twice at a clock change is treated as unknown. A timestamp with an offset or `Z` is read as given. Live check (2026-12-07, read-only): the tenant answers 404 for `/api/Returns` but serves `GET /api/Return/List` with `PageNo`/`Limit` (Limit above 100 is refused with 400) and `SinceLastUpdated`.
 
 ### Authentication mode
 
