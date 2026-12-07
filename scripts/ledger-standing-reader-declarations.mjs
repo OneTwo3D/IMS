@@ -220,6 +220,6 @@ export const SHADOW_READER_DECLARATIONS = [
     reason: "Re-reads only the PENDING registration row ids this call requested to supersede, to refuse if one moved; a shadow is CANCELLED from creation so it is never among them, and the answer never rests on the absence of a row." },
   { key: "lib/domain/accounting/deferred-trueup.ts::UNEARNED_REVERSAL_NETTING_WHERE::UNPROVEN_CANCELLED_WHERE", class: "EXEMPT",
     reason: "Report-only (o3d-3la07 D3): it widens the read so the true-up run SAYS which rows may have posted; it changes no arithmetic and deletes nothing." },
-  { key: "app/actions/sales.ts::readPaymentRegistrations::UNPROVEN_CANCELLED_WHERE", class: "PENDING_CONVERSION:o3d-zjsb5.26.10",
-    reason: "Reads INVOICE_PAYMENT rows by the payload's paymentId to decide whether a local payment may be retracted. The shadow record stores a payload digest only, so it cannot be matched to a payment today; after retention a shadowed payment reads as unregistered. Owned by o3d-zjsb5.26.10." },
+  { key: "app/actions/sales.ts::readPaymentRegistrations::UNPROVEN_CANCELLED_WHERE", class: "DURABLE_SHADOW",
+    reason: "Reads INVOICE_PAYMENT rows by the payload's paymentId to decide whether a local payment may be retracted. A shadow's sync row expires with retention, so the function also asks findDurableShadowRecords (the shadow summary carries the non-secret payment id) and reads a recorded shadow as the same undecided registration." },
 ]

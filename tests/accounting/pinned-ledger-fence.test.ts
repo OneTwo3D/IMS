@@ -154,8 +154,8 @@ function transactionDouble() {
       }
       return 1
     },
-    $queryRaw: async (query: TemplateStringsArray) => {
-      const sql = query.raw.join(' ')
+    $queryRaw: async (query: TemplateStringsArray | { strings: readonly string[] }) => {
+      const sql = ('raw' in query ? query.raw : query.strings).join(' ')
       if (/from settings/i.test(sql) && /for update/i.test(sql)) {
         trace.push('locked-plugin-read')
         return [...settingsTable].map(([key, value]) => ({ key, value }))

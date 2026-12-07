@@ -481,7 +481,7 @@ test('[durable shadow census] an undeclared destructive reader, a DURABLE_SHADOW
   assert.match(reconcileShadowReaders([consulting], [{ key, class: 'BOGUS', reason: 'a long enough reason here' }]).join('\n'), /unknown class/)
 })
 
-test('[durable shadow census] the real tree: the scan reaches its subject, every use is declared, and the three destructive readers consult', () => {
+test('[durable shadow census] the real tree: the scan reaches its subject, every use is declared, and the four destructive readers consult', () => {
   const configPath = ts.findConfigFile(process.cwd(), ts.sys.fileExists, 'tsconfig.json')!
   const parsed = ts.parseJsonConfigFileContent(ts.readConfigFile(configPath, ts.sys.readFile).config, ts.sys, process.cwd())
   const program = ts.createProgram(parsed.fileNames, { ...parsed.options, noEmit: true })
@@ -492,5 +492,5 @@ test('[durable shadow census] the real tree: the scan reaches its subject, every
   assert.ok(keys.size >= 7, 'PRECONDITION: the known sites are reached')
   assert.deepEqual(reconcileShadowReaders(uses, SHADOW_READER_DECLARATIONS), [])
   const consulting = SHADOW_READER_DECLARATIONS.filter((d: { class: string }) => d.class === 'DURABLE_SHADOW')
-  assert.equal(consulting.length, 3)
+  assert.equal(consulting.length, 4)
 })

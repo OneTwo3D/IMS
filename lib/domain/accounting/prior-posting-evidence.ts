@@ -1,3 +1,4 @@
+import { shadowNoticeOccupies } from '@/lib/security/producer-disposition-constants'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
@@ -6,6 +7,7 @@ import {
   WORK_SLOT_STATUSES,
   workSlotStanding,
   ledgerStanding,
+  isShadowedObligation,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
 
@@ -98,7 +100,7 @@ export const PRIOR_ATTEMPT_LIVE_STATUSES = WORK_SLOT_STATUSES
  * the whole {@link LedgerStandingRow} is REQUIRED, so a caller that did not load `settlementBasis`
  * fails `tsc` rather than reading an operator's assertion as a connector's answer.
  */
-export type PriorAttemptRow = LedgerStandingRow & { id: string }
+export type PriorAttemptRow = LedgerStandingRow & { id: string; /** The shadow notice, which says why it was shadowed; absent reads as occupying. */ errorMessage?: string | null }
 
 export type PriorAttemptVerdict =
   /** No row for this key. The enqueue may write one. */
@@ -116,6 +118,13 @@ export type PriorAttemptVerdict =
    * automatic re-post.
    */
   | { kind: 'blocked'; syncLogId: string }
+  /**
+   * A SHADOW OCCUPIES THE SLOT (parallel run). The only prior attempt is a CANCELLED / HELD_SHADOW row: IMS recorded the posting instead of
+   * sending it because another writer (the incumbent) owns it. That writer has most likely posted it, so a live row beside the shadow would
+   * post it twice. The enqueue may SHADOW AGAIN while the hold still says shadow (a repeat counts an occurrence and writes nothing), and
+   * REFUSES, with nothing sent, once the seam would send. There is no operator action that releases a shadow into a live posting.
+   */
+  | { kind: 'held_shadow'; syncLogId: string }
   /** A FAILED row, or a CANCELLED one with no proof, and no document id: nothing can say whether its attempt landed. */
   | { kind: 'unresolved'; syncLogId: string }
 
@@ -178,6 +187,11 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
   const unresolved = rows.find((row) => ledgerStanding(row) === 'UNKNOWN')
   if (unresolved) return { kind: 'unresolved', syncLogId: unresolved.id }
 
+  // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
+  // AFTER `unresolved`, on purpose: a failed or possibly-landed IMS attempt is the more useful thing to name and keeps the posting owed.
+  const shadow = rows.find((row) => isShadowedObligation(row) && shadowNoticeOccupies(row.errorMessage))
+  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
+
   return { kind: 'none' }
 }
 
@@ -205,7 +219,7 @@ export function priorAttemptsWhere(scope: {
 }
 
 /** The columns {@link classifyPriorAttempts} reads, as a Prisma `select`. */
-export const PRIOR_ATTEMPT_SELECT = { id: true, ...LEDGER_STANDING_SELECT } as const
+export const PRIOR_ATTEMPT_SELECT = { id: true, errorMessage: true, ...LEDGER_STANDING_SELECT } as const
 
 /**
  * "A COUNTERPART FOR THIS POSTING EXISTS OR WILL", as a Prisma predicate — the `live` and `posted`
@@ -321,4 +335,20 @@ export function isIdempotencyKeyIndexCollision(error: unknown): boolean {
   if (!names) return false
   return names.some((name) =>
     name.includes('_idempotencyKey') || name === 'accounting_sync_logs_idempotency_key_uq')
+}
+
+/**
+ * What an operator is told when an enqueue is refused because the only prior attempt is a shadow: the posting belongs to the system that
+ * owned it while IMS was held, and creating it live now would post it twice.
+ */
+export function describeHeldShadowOccupied(params: {
+  type: string
+  referenceType: string
+  referenceId: string
+  syncLogId: string
+}): string {
+  return `NOTHING WAS SENT. This ${params.type} for ${params.referenceType} ${params.referenceId} was held during the parallel run `
+    + `(shadow sync row ${params.syncLogId}): the incumbent system owns this posting. Reconcile it against the accounting system, `
+    + 'do not re-post it from IMS. IMS will not queue it live beside the shadow, because the incumbent has most likely posted it already '
+    + 'and a second document would double-count it.'
 }

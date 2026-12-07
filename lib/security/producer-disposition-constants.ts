@@ -121,6 +121,32 @@ export const PRODUCER_REASON_TEXT: Record<ProducerReason, string> = {
   unreadable: 'the decision could not be evaluated',
 }
 
+/**
+ * THE SHADOW REASONS THAT MEAN ANOTHER WRITER OWNS THE WORK. A shadow occupies its posting (IMS must not create it live later) only for these.
+ * The configuration-failure reasons (no_grant, unreadable_grant, no_cutoff, unreadable_cutoff, attestation_missing, invalid_input, unreadable)
+ * say IMS's own writes were held, not that anybody else posted: once the configuration is repaired the posting goes through, as it always did.
+ */
+export const SHADOW_OCCUPYING_REASONS: readonly ProducerReason[] = [
+  'before_cutoff', 'not_ims_owned', 'owner_unknown', 'unreadable_obligation', 'obligation_time_required', 'obligation_before_cutoff',
+]
+
+export function shadowReasonOccupies(reason: string): boolean {
+  return (SHADOW_OCCUPYING_REASONS as readonly string[]).includes(reason)
+}
+
+/**
+ * The same question asked of a shadow sync ROW, which stores the notice sentence rather than the reason code: a notice that carries the text of a
+ * configuration-failure reason does not occupy. A missing or unrecognised message occupies (the conservative answer).
+ */
+export function shadowNoticeOccupies(message: string | null | undefined): boolean {
+  if (typeof message !== 'string' || message === '') return true
+  for (const reason of PRODUCER_REASONS) {
+    if (reason === 'live' || shadowReasonOccupies(reason)) continue
+    if (message.includes(PRODUCER_REASON_TEXT[reason])) return false
+  }
+  return true
+}
+
 /** How an operator reads an owner in a sentence. */
 export const WRITER_OWNER_LABEL: Record<WriterOwner, string> = {
   IMS: 'IMS',

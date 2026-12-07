@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { gateAccountingPayloadContact } from '@/lib/domain/erasure/contact-gate'
 import { reportUnrecordedShadow } from '@/lib/domain/outbound-shadow/unrecorded'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -6,8 +7,8 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
-import { payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
-import { attachShadowSyncLog, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
+import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import {
   HandPostDeferralUnrecordableError,
@@ -48,6 +49,18 @@ export class DateUnknownPayloadNotShadowedError extends Error {
   constructor(public readonly type: string, public readonly verdict: 'live' | 'legacy') {
     super(`The ${type} was refused: its document date is unknown (today's date stood in for it) and it would be SENT (${verdict}), which would re-date the posted document in the ledger. Nothing was queued. Only a recorded shadow may carry an unknown date.`)
     this.name = 'DateUnknownPayloadNotShadowedError'
+  }
+}
+
+/**
+ * The posting already has a shadow (the caller read it as a HELD_SHADOW prior attempt) and the producer seam would now SEND, not shadow:
+ * a live row beside the shadow would double-post what the incumbent owns. Thrown BEFORE anything is written, so the caller's
+ * transaction is intact; the two enqueues turn it into a refusal with nothing sent.
+ */
+export class HeldShadowOccupiedError extends Error {
+  constructor(public readonly priorShadowSyncLogId: string, public readonly verdict: 'live' | 'legacy') {
+    super(`A shadow (sync row ${priorShadowSyncLogId}) already holds this posting and the hold no longer shadows it (${verdict}). Nothing was queued.`)
+    this.name = 'HeldShadowOccupiedError'
   }
 }
 
@@ -100,6 +113,11 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
      * it (the in-transaction enqueue does). The clear always runs in its own.
      */
     createInSavepoint?: boolean
+    /**
+     * The caller's prior-attempt read found this HELD_SHADOW row. A repeat shadow is still recorded (the hold is on);
+     * a verdict that would SEND throws {@link HeldShadowOccupiedError} before any write.
+     */
+    priorShadowSyncLogId?: string
   },
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
@@ -178,6 +196,27 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // A payload that says its document date is unknown (today's date stands in for it) may only be RECORDED as a shadow: queued live, today's date would re-date a posted invoice in the ledger.
   // Refused whatever the writer map says, so a later ownership change cannot turn the flag into a send. Nothing is written; the caller's transaction rolls back.
   if (verdict.kind !== 'shadow' && payloadDateIsUnknown(data.payload)) throw new DateUnknownPayloadNotShadowedError(String(data.type), verdict.kind)
+  if (verdict.kind !== 'shadow' && options?.priorShadowSyncLogId) throw new HeldShadowOccupiedError(options.priorShadowSyncLogId, verdict.kind)
+  // THE DURABLE HALF, FOR EVERY CREATOR: when the seam would SEND, a recorded shadow of exactly this work occupies the posting, whether or not the caller
+  // looked, and whether or not the shadow's sync row still exists. Covers the follow-up enqueue, which has its own live-row check and never read shadows.
+  // EXCEPT the daily batches (subject DailyBatch): their shadows are a deliberate held state with their own rules (the rows a shadowed batch was built
+  // from stay unconsumed and the batch is rebuilt when the hold lifts; the recreate verdict refuses over a stamped shadow batch), so they are not occupied here.
+  // A client that cannot be asked THROWS inside findShadowOfWork: "could not ask" is never "none recorded". Only a test run (which sets
+  // IMS_TEST_STRUCTURAL_DOUBLES in tests/no-outbound-network.cjs) may skip a structural double that has no `$queryRaw`; production never does.
+  const canAsk = typeof (client as { $queryRaw?: unknown }).$queryRaw === 'function' || process.env.IMS_TEST_STRUCTURAL_DOUBLES !== '1'
+  if (verdict.kind !== 'shadow' && String(data.connector) === 'xero' && String(data.referenceType) !== 'DailyBatch' && canAsk) {
+    const target = destinationAndOperationForSyncType(String(data.type))
+    const eventKey = (data.payload as { _idempotencyKey?: unknown } | null | undefined)?._idempotencyKey
+    const found = await findShadowOfWork(client, {
+      destination: target?.destination ?? 'xero',
+      operations: target ? [target.operation] : [`unmapped:${String(data.type)}`],
+      subjectType: String(data.referenceType),
+      subjectId: String(data.referenceId),
+      payload: { type: String(data.type), payload: data.payload },
+      ...(typeof eventKey === 'string' && eventKey !== '' ? { idempotencyKey: eventKey } : {}),
+    })
+    if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(the sync row has expired; shadow record ${found.id})`, verdict.kind)
+  }
   let rowData = data
   let shadow: PreparedShadow | null = null
   if (verdict.kind === 'shadow') {
@@ -243,7 +282,7 @@ async function prepareShadow(
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
       payload: { type: String(data.type), payload: data.payload },
-      summary: { type: String(data.type), connector: String(data.connector) },
+      summary: shadowSummary(data),
       decision: verdict.decision,
     }))
   } catch (error) {
@@ -261,6 +300,22 @@ async function prepareShadow(
     recordId: recorded?.id ?? null,
     existingSyncLogId: recorded?.accountingSyncLogId ?? null,
   }
+}
+
+/**
+ * The non-secret summary stored with a shadow. An invoice payment's subject is its ORDER, so the payment id is added: without it nothing
+ * can say which payment of the order was shadowed once the sync row has expired (the payload itself is stored only as a digest).
+ */
+export function shadowSummary(data: Prisma.AccountingSyncLogUncheckedCreateInput): Record<string, string> {
+  const summary: Record<string, string> = { type: String(data.type), connector: String(data.connector) }
+  // The event identity the payload digest does not carry (the digest drops every underscore-prefixed key, the idempotency key included).
+  const key = (data.payload as { _idempotencyKey?: unknown } | null | undefined)?._idempotencyKey
+  if (typeof key === 'string' && key !== '') summary.keyDigest = createHash('sha256').update(key).digest('hex')
+  if (data.type === 'INVOICE_PAYMENT') {
+    const payload = data.payload as { paymentId?: unknown } | null | undefined
+    if (typeof payload?.paymentId === 'string' && payload.paymentId !== '') summary.paymentId = payload.paymentId
+  }
+  return summary
 }
 
 async function linkShadow(client: SyncLogRowClient, recordId: string | null, syncLogId: string): Promise<void> {

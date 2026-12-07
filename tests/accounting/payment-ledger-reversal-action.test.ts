@@ -90,6 +90,10 @@ const state = {
   /** An `ok` response listing no invoice at all. */
   xeroInvoiceMissing: false,
   xeroCalls: [] as string[],
+  /** The durable shadow records (outbound_shadow_writes) the fake `$queryRaw` answers with, whatever was asked. */
+  durableShadows: [] as Array<{ id: string }>,
+  /** The values every durable-shadow query bound, to assert the question named this order and this payment. */
+  durableQueryValues: [] as unknown[][],
   /**
    * o3d-h9pb: a RAW response body for the Payments/{id} or Invoices/{id} GET, served exactly as given
    * (including null and non-objects). `served` counts how many times one was handed out, so an arm can
@@ -177,7 +181,15 @@ function makeClient() {
       },
     },
     $executeRaw: async () => 1,
-    $queryRaw: async () => [{ id: state.order.id }],
+    // The order lock answers with the order id; findDurableShadowRecords (outbound_shadow_writes) answers with the configured shadow records
+    // (the SQL filter itself is proved in tests/db).
+    $queryRaw: async (query?: { sql?: string; values?: unknown[] }) => {
+      if (typeof query?.sql === 'string' && query.sql.includes('outbound_shadow_writes')) {
+        state.durableQueryValues.push([...(query.values ?? [])])
+        return state.durableShadows.map((record) => ({ id: record.id, operation: 'sales.payment', subject_type: 'SalesOrder', subject_id: 'order-1', occurrences: 1 }))
+      }
+      return [{ id: state.order.id }]
+    },
   }
 }
 
@@ -368,6 +380,8 @@ test.beforeEach(() => {
   state.xeroInvoiceError = null
   state.xeroInvoiceMissing = false
   state.xeroCalls = []
+  state.durableShadows = []
+  state.durableQueryValues = []
   state.xeroRaw = {}
   state.xeroRawServed = 0
   state.mutateUnderLock = null
@@ -442,6 +456,27 @@ test('a CANCELLED registration carrying the pre-call stamp still lets the receip
   // without the stamp (before the writers stamped it) prove nothing and now read UNDECIDED.
   const { deletePayment } = await loadActions()
   state.syncRows = [syncRow({ status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true })]
+  const result = await deletePayment('pay-1', 'order-1')
+  assert.equal(result.success, true)
+  assert.ok(!paymentStillThere())
+})
+
+test('a shadowed payment whose sync row has EXPIRED still refuses the delete: the durable shadow is read as an undecided registration', async () => {
+  const { deletePayment } = await loadActions()
+  state.syncRows = []
+  state.durableShadows = [{ id: 'shadow-1' }]
+  const result = await deletePayment('pay-1', 'order-1')
+  assert.equal(result.success, false)
+  assert.equal(result.code, 'registration_attempt_undecided')
+  assert.ok(paymentStillThere(), 'the receipt must survive: the incumbent may have registered it')
+  // The question named this order and this payment, so another payment of the order is not blocked by it.
+  const asked = state.durableQueryValues.flat()
+  assert.ok(asked.includes('order-1') && asked.includes('pay-1') && asked.includes('INVOICE_PAYMENT'), `durable query values: ${JSON.stringify(asked)}`)
+})
+
+test('no durable shadow and no sync row: the receipt goes (isolating arm of the durable-shadow case)', async () => {
+  const { deletePayment } = await loadActions()
+  state.syncRows = []
   const result = await deletePayment('pay-1', 'order-1')
   assert.equal(result.success, true)
   assert.ok(!paymentStillThere())

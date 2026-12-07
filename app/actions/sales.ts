@@ -1,5 +1,7 @@
 'use server'
 
+import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
+import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { businessDateYmd } from '@/lib/business-date'
 import { creditNoteDocumentDay, originalSalesInvoiceDay, readCreditNoteDocumentDay, salesInvoiceUpdateDateDecision } from '@/lib/domain/accounting/document-date'
 import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoice-date'
@@ -62,7 +64,7 @@ import {
 } from '@/lib/domain/accounting/payment-ledger-hold'
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { ATTEMPT_PROVEN_NEVER_MADE_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
-import { UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE, isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
 import {
   queueAccountingSync,
   queueAccountingSyncTxWithOutcome,
@@ -5825,7 +5827,7 @@ class PaymentTransactionRefusal extends Error {
  * payment is nobody's to retract (Codex, PR #582 round 2).
  */
 async function readPaymentRegistrations(
-  client: Pick<typeof db, 'accountingSyncLog'>,
+  client: Pick<typeof db, 'accountingSyncLog' | '$queryRaw'>,
   orderId: string,
   paymentId: string,
 ): Promise<PaymentRegistrationRow[]> {
@@ -5859,11 +5861,36 @@ async function readPaymentRegistrations(
       abandonedBeforeRemoteCall: true, attemptRevision: true, remoteAttemptedAt: true, attemptStampingCustodyAt: true, payload: true,
     },
   })
-  return rows
+  const registrations = rows
     .filter((row) => payloadPaymentId(row.payload) === paymentId)
     .map(({ id, connector, status, externalTransactionId, settlementBasis, abandonedBeforeRemoteCall, attemptRevision, remoteAttemptedAt, attemptStampingCustodyAt }) => (
       { id, connector, status, externalTransactionId, settlementBasis, abandonedBeforeRemoteCall, attemptRevision, remoteAttemptedAt, attemptStampingCustodyAt }
     ))
+  // THE DURABLE SHADOW. A shadowed payment leaves a CANCELLED / HELD_SHADOW sync row that retention deletes, and the record in
+  // `outbound_shadow_writes` outlives it. The incumbent that owns the registration may have posted it, so the payment must not read as
+  // unregistered once the row is gone: a shadow recorded for this payment is read as the same UNDECIDED registration the row was. Skipped
+  // when a real shadow row for the payment is already present (it blocks on its own account). A client that cannot ask THROWS.
+  if (!registrations.some((row) => isShadowedObligation(row))) {
+    const durable = await findDurableShadowRecords(client, 'xero', [{
+      subjectType: 'SalesOrder',
+      exactIds: [orderId],
+      summaryEquals: { type: PAYMENT_REGISTRATION_TYPE, paymentId },
+    }])
+    for (const record of durable) {
+      registrations.push({
+        id: `shadow:${record.id}`,
+        connector: 'xero',
+        status: 'CANCELLED',
+        externalTransactionId: null,
+        settlementBasis: HELD_SHADOW_SETTLEMENT_BASIS,
+        abandonedBeforeRemoteCall: true,
+        attemptRevision: 0,
+        remoteAttemptedAt: null,
+        attemptStampingCustodyAt: null,
+      })
+    }
+  }
+  return registrations
 }
 
 /**

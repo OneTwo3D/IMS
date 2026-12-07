@@ -13,7 +13,7 @@ import { getRateLimitBackoffMs, isRateLimitError, localBudgetDeferMs, rateLimitD
 import { pendingDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import { isOutboundWriteHeldText } from '@/lib/security/outbound-write-hold-constants'
 import { isOutboundWriteHeldError } from '@/lib/security/outbound-write-grant'
-import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
+import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { isUsableImsRate } from '@/lib/domain/accounting/foreign-currency-rate-guard'
 import { isXeroForeignCurrencyRateError, xeroCurrencyRateOrRefuse } from './fx'
@@ -1748,7 +1748,9 @@ export async function enqueueFollowUpSyncLog(
         })
         return 'done' as const
       }
-      const created = await createAccountingSyncLogRow(tx, {
+      let created: Awaited<ReturnType<typeof createAccountingSyncLogRow>>
+      try {
+      created = await createAccountingSyncLogRow(tx, {
           connector: XERO_CONNECTOR,
           type,
           status: 'PENDING',
@@ -1766,6 +1768,11 @@ export async function enqueueFollowUpSyncLog(
           // money-attempt-provenance.ts. A row created without it is never recycled again.
           ...stampingCustodyOnCreate(),
         })
+      } catch (error) {
+        // The hold no longer shadows this follow-up and a shadow of the same work was recorded under it: refused before anything was written.
+        if (error instanceof HeldShadowOccupiedError) return 'held-shadow' as const
+        throw error
+      }
       // o3d-j625 r7: this follow-up was marked handled — posted by hand — so nothing is owed and nothing
       // was written (the primitive reported it). Done, in the only sense that matters: IMS must not post it.
       /**
@@ -1798,6 +1805,21 @@ export async function enqueueFollowUpSyncLog(
      * parent row on it. The refusal clears itself: the claim ends, IMS may queue the follow-up again, and the
      * refusal row for the posting carries the postponement until then.
      */
+    if (outcome === 'held-shadow') {
+      // TERMINAL AND NOT OWED BY IMS: a shadow of the same work is on record, so the owner of the operation has this posting. Answered as enqueued (the parent
+      // settles, exactly as for a follow-up shadowed under the hold) rather than refused, because a refusal would FAIL the parent and re-run on every pass for a
+      // state that can never clear. The warning names the shadow so the reconciliation is visible.
+      await logActivity({
+        entityType: 'SYSTEM',
+        action: 'accounting_enqueue_refused_held_shadow',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: `NOTHING WAS SENT. This ${type} for ${referenceType} ${referenceId} was held during the parallel run (a shadow of the same work is on record): `
+          + 'the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS.',
+        metadata: { type, referenceType, referenceId, reason: 'held_shadow' },
+      })
+      return FOLLOW_UPS_ENQUEUED
+    }
     if (outcome === 'hand-post-claim-held') {
       const message =
         `An operator is settling ${type} for ${referenceType} ${referenceId} by hand — they took it in the `

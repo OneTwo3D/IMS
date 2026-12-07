@@ -3,7 +3,7 @@
  */
 
 import { handPostStepFor, MARK_REMEDY_TAIL, withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
-import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
+import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import type { AccountingSyncType, Prisma } from '@/app/generated/prisma/client'
 import {
   ACCOUNTING_CONNECTORS,
@@ -25,6 +25,7 @@ import {
   classifyPriorAttempts,
   describeAssertedPriorAttempt,
   describeBlockedPriorAttempt,
+  describeHeldShadowOccupied,
   describeUnresolvedPriorAttempt,
   isIdempotencyKeyIndexCollision,
   PRIOR_ATTEMPT_SELECT,
@@ -1637,6 +1638,7 @@ export async function queueAccountingSyncTx(
     referenceId: params.referenceId,
   })
 
+  let priorShadowSyncLogId: string | undefined
   if (params.idempotencyKey) {
     // o3d-d0pd: EVERY prior attempt for this key, in ANY status. Read through `tx`, so this runs
     // behind the follow-up scope lock taken immediately above and a concurrent enqueue for the same
@@ -1704,6 +1706,9 @@ export async function queueAccountingSyncTx(
         detail: { syncLogId: verdict.syncLogId },
       })
     }
+    // A SHADOW OCCUPIES THE SLOT: remember it. While the hold still says shadow the repeat is recorded as a shadow again (below); if the seam
+    // would now send, the primitive throws HeldShadowOccupiedError before writing and the catch refuses.
+    if (verdict.kind === 'held_shadow') priorShadowSyncLogId = verdict.syncLogId
     if (verdict.kind === 'unresolved') {
       // REFUSED, not decided — the posting is still owed. Written through `tx` so it shares the
       // caller's fate: a refusal recorded against a transaction that then rolls back would be a
@@ -1774,7 +1779,7 @@ export async function queueAccountingSyncTx(
         // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
         // money-attempt-provenance.ts. A row created without it is never recycled again.
         ...stampingCustodyOnCreate(),
-      }, { createInSavepoint: true })
+      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}) })
     // o3d-j625 r7: marked handled — posted by hand. Nothing written; not owed.
     //
     // o3d-j625 r18 (Codex round 17, HIGH 1): and a LIVE CLAIM is the other answer, which is NOT that. The
@@ -1819,6 +1824,25 @@ export async function queueAccountingSyncTx(
     }).then(() => undefined))
     return answer({ queued: true }, context.connector)
   } catch (error) {
+    if (error instanceof HeldShadowOccupiedError) {
+      // REFUSED, not decided: the posting is still owed to nobody in IMS (the incumbent owns it) and NOTHING was written or sent.
+      await tx.activityLog.create({
+        data: {
+          entityType: 'SYSTEM',
+          action: 'accounting_enqueue_refused_held_shadow',
+          tag: 'accounting',
+          level: 'WARNING',
+          description: describeHeldShadowOccupied({ ...params, syncLogId: error.priorShadowSyncLogId }),
+        },
+      })
+      return answer({ queued: false, reason: 'refused' }, context.connector, {
+        reason: 'held_shadow_prior_attempt',
+        remedy:
+          `This posting was held during the parallel run (shadow sync row ${error.priorShadowSyncLogId}): the incumbent system owns it. `
+          + 'Reconcile it against the accounting system; do not re-post it from IMS.',
+        detail: { syncLogId: error.priorShadowSyncLogId },
+      })
+    }
     // A unique-key collision means a concurrent insert already queued this posting,
     // so the GL counterpart exists — treat as queued.
     //

@@ -46,7 +46,7 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promis
 
 type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number }
 
-function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat' } = {}) {
+function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean } = {}) {
   const recorded: Recorded = { creates: [], shadowUpserts: 0 }
   const client = {
     accountingSyncLog: {
@@ -61,6 +61,7 @@ function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | '
     $queryRaw: async (query: { strings?: readonly string[] }) => {
       const text = (query.strings ?? []).join('?')
       if (!text.includes('outbound_shadow_writes')) return []
+      if (text.includes('shadow_of_work')) return options.durableShadow ? [{ id: 'shadow-durable', accounting_sync_log_id: null, shadow_of_work: true }] : []
       recorded.shadowUpserts += 1
       if (options.shadowTable === 'fails') throw new Error('relation "outbound_shadow_writes" does not exist')
       if (options.shadowTable === 'repeat') {
@@ -195,15 +196,111 @@ test('a shadow does not clear an outstanding refusal (it is not a posting): no r
   })
 })
 
-test('A SHADOW NEVER BLOCKS THE LIVE POSTING THAT FOLLOWS IT: the prior-attempt verdict over a shadow row is "none", so a later LIVE enqueue for the same key is queued, not suppressed as already-queued', () => {
+test('A SHADOW OCCUPIES THE SLOT: the prior-attempt verdict over a shadow row is held_shadow, so a later LIVE enqueue for the same key is refused, not created beside it', () => {
   const shadow = { id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW' }
-  assert.equal(workSlotStanding(shadow).slot, 'FREE', 'PRECONDITION: a shadow does not occupy the work slot')
-  assert.deepEqual(classifyPriorAttempts([shadow]), { kind: 'none' })
-  // The control: the same row WITHOUT the basis is an orphan-sweep cancellation and also frees the key, and a real queued row does not.
+  assert.equal(workSlotStanding(shadow).slot, 'FREE', 'PRECONDITION: a shadow does not hold the partial-index work slot; the classifier is what refuses')
+  assert.deepEqual(classifyPriorAttempts([shadow]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
+  // The control: the same row WITHOUT the basis is an orphan-sweep cancellation and frees the key, and a real queued row does not.
   assert.deepEqual(classifyPriorAttempts([{ ...shadow, settlementBasis: null }]), { kind: 'none' })
   assert.equal(classifyPriorAttempts([{ ...shadow, status: 'PENDING', settlementBasis: null, abandonedBeforeRemoteCall: null }]).kind, 'live')
-  // A shadow beside a queued row changes nothing about the queued row's verdict.
+  // A shadow beside a queued row changes nothing about the queued row's verdict; beside a document it is outranked too.
   assert.equal(classifyPriorAttempts([shadow, { id: 'row-live', status: 'PENDING', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }]).kind, 'live')
+  assert.equal(classifyPriorAttempts([shadow, { id: 'row-doc', status: 'FAILED', externalTransactionId: 'DOC-1', abandonedBeforeRemoteCall: null, settlementBasis: null }]).kind, 'posted')
+})
+
+test('a prior shadow with the hold now SENDING refuses before any write; with the hold still shadowing the repeat is shadowed again', async () => {
+  const { HeldShadowOccupiedError } = await import('@/lib/domain/accounting/sync-log-row')
+  const primitive = await import('@/lib/domain/accounting/sync-log-row')
+  // Hold off (legacy: nothing shadows, the write would be live): REFUSED, nothing created.
+  await withEnv({}, async () => {
+    const { client, recorded } = recordingClient()
+    await assert.rejects(
+      () => primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' }),
+      (error: unknown) => error instanceof HeldShadowOccupiedError && error.priorShadowSyncLogId === 'row-shadow' && error.verdict === 'legacy',
+    )
+    assert.equal(recorded.creates.length, 0, 'nothing written')
+    // The control: without the prior shadow the same call writes the live row.
+    const control = recordingClient()
+    const created = await primitive.createAccountingSyncLogRow(control.client as never, row() as never)
+    assert.ok(created.row)
+  })
+  // Hold enforced and still shadowing: a repeat is recorded as a shadow, not refused.
+  await withEnv({ [PRODUCER_HOLD_ENFORCED_ENV]: 'xero' }, async () => {
+    const { client, recorded } = recordingClient({ shadowTable: 'repeat' })
+    const result = await primitive.createAccountingSyncLogRow(client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' })
+    assert.ok(result.shadowed)
+    assert.equal(recorded.creates.length, 0, 'the repeat counts an occurrence and writes no row')
+  })
+})
+
+test('EVERY creator is held to a recorded shadow: with the seam SENDING and a durable shadow of the same work on record, the primitive refuses before any write, with no sync row to read', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  await withEnv({}, async () => {
+    const { client, recorded } = recordingClient({ durableShadow: true })
+    await assert.rejects(
+      // No priorShadowSyncLogId: the caller (a follow-up enqueue) never looked at shadows.
+      () => create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-1', payload: { paymentId: 'p1', paymentDate: '2026-06-01' } }) as never),
+      (error: unknown) => error instanceof HeldShadowOccupiedError && /shadow record shadow-durable/.test(error.priorShadowSyncLogId),
+    )
+    assert.equal(recorded.creates.length, 0)
+    // Control: no durable shadow, same call, writes the live row.
+    const control = recordingClient()
+    assert.ok((await create(control.client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'so-1', payload: { paymentId: 'p1', paymentDate: '2026-06-01' } }) as never)).row)
+  })
+})
+
+test('unresolved OUTRANKS held_shadow: a failed IMS attempt that may have landed is named first, as on development', () => {
+  const shadow = { id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW' }
+  const failed = { id: 'row-failed', status: 'FAILED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: null }
+  assert.deepEqual(classifyPriorAttempts([shadow, failed]), { kind: 'unresolved', syncLogId: 'row-failed' })
+  assert.deepEqual(classifyPriorAttempts([failed, shadow]), { kind: 'unresolved', syncLogId: 'row-failed' })
+})
+
+test('only a shadow whose reason means ANOTHER WRITER owns the work occupies: configuration-failure shadows (no grant, unreadable grant, no cut-off) let the posting through', async () => {
+  const { PRODUCER_REASON_TEXT, PRODUCER_REASONS, shadowReasonOccupies, shadowNoticeOccupies, producerShadowNotice } = await import('@/lib/security/producer-disposition-constants')
+  const occupying = ['before_cutoff', 'not_ims_owned', 'obligation_before_cutoff']
+  const configuration = ['no_grant', 'unreadable_grant', 'no_cutoff', 'unreadable_cutoff', 'attestation_missing', 'invalid_input', 'unreadable']
+  for (const reason of occupying) assert.equal(shadowReasonOccupies(reason), true, reason)
+  for (const reason of configuration) assert.equal(shadowReasonOccupies(reason), false, reason)
+  assert.equal(shadowReasonOccupies('live'), false)
+  // The row stores the notice, not the code: the classifier reads the reason out of it, for every reason the vocabulary has.
+  for (const reason of PRODUCER_REASONS) {
+    if (reason === 'live') continue
+    const notice = producerShadowNotice({ connector: 'xero', reason, owner: 'xeroom' } as never)
+    assert.equal(shadowNoticeOccupies(notice), shadowReasonOccupies(reason), `notice for ${reason}: ${PRODUCER_REASON_TEXT[reason]}`)
+  }
+  const shadow = (errorMessage: string | undefined) => ({ id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(errorMessage === undefined ? {} : { errorMessage }) })
+  const noGrant = producerShadowNotice({ connector: 'xero', reason: 'no_grant', owner: 'qoblex-native' } as never)
+  const beforeCutoff = producerShadowNotice({ connector: 'xero', reason: 'before_cutoff', owner: 'qoblex-native' } as never)
+  assert.deepEqual(classifyPriorAttempts([shadow(noGrant)]), { kind: 'none' }, 'a no_grant shadow lets the posting through, as on development')
+  assert.deepEqual(classifyPriorAttempts([shadow(beforeCutoff)]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
+  assert.deepEqual(classifyPriorAttempts([shadow(undefined)]), { kind: 'held_shadow', syncLogId: 'row-shadow' }, 'no message: conservative')
+})
+
+test('production never skips the durable read: a client that cannot be asked THROWS unless a test run has opted in to structural doubles', async () => {
+  const primitive = await import('@/lib/domain/accounting/sync-log-row')
+  const noQuery = { accountingSyncLog: { create: async () => ({ id: 'x' }) }, accountingPostingRefusal: { findUnique: async () => null }, $executeRaw: async () => 1 }
+  const saved = process.env.IMS_TEST_STRUCTURAL_DOUBLES
+  await withEnv({}, async () => {
+    try {
+      process.env.IMS_TEST_STRUCTURAL_DOUBLES = '1'
+      // The posting-suppression read needs $queryRaw-free doubles to get this far; the durable read is then skipped explicitly.
+      const skipped = await primitive.createAccountingSyncLogRow({ ...noQuery, $queryRaw: undefined } as never, row() as never).catch((e: unknown) => e)
+      assert.ok(!(skipped instanceof Error && /findShadowOfWork needs a client/.test(skipped.message)), 'test opt-in skips')
+      delete process.env.IMS_TEST_STRUCTURAL_DOUBLES
+      const thrown = await primitive.createAccountingSyncLogRow({ ...noQuery, $queryRaw: undefined } as never, row() as never).catch((e: unknown) => e)
+      assert.ok(thrown instanceof Error, 'production path: refuses rather than skipping')
+    } finally {
+      if (saved === undefined) delete process.env.IMS_TEST_STRUCTURAL_DOUBLES; else process.env.IMS_TEST_STRUCTURAL_DOUBLES = saved
+    }
+  })
+})
+
+test('a shadowed INVOICE_PAYMENT carries its non-secret payment id in the shadow summary; other types do not', async () => {
+  const { shadowSummary } = await import('@/lib/domain/accounting/sync-log-row')
+  assert.deepEqual(shadowSummary({ type: 'INVOICE_PAYMENT', connector: 'xero', payload: { paymentId: 'pay-1', amount: 5 } } as never), { type: 'INVOICE_PAYMENT', connector: 'xero', paymentId: 'pay-1' })
+  assert.deepEqual(shadowSummary({ type: 'INVOICE_PAYMENT', connector: 'xero', payload: {} } as never), { type: 'INVOICE_PAYMENT', connector: 'xero' })
+  assert.deepEqual(shadowSummary({ type: 'PURCHASE_INVOICE', connector: 'xero', payload: { paymentId: 'pay-1' } } as never), { type: 'PURCHASE_INVOICE', connector: 'xero' })
 })
 
 // ---- o3d-tqwjt: a payload that says its document date is unknown may only ever be a SHADOW ----

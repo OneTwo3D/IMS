@@ -935,6 +935,7 @@ test('re-run: the decoder is bounded, and a value still decodable at the bound i
 
 /** Environment variables read by the code that a re-run deliberately does NOT carry, each with the reason. */
 const NOT_CARRIED: Record<string, string> = {
+  IMS_TEST_STRUCTURAL_DOUBLES: 'test-harness flag set by tests/no-outbound-network.cjs only; lets the sync-row primitive skip its durable-shadow read for a structural test double with no $queryRaw; never an install setting, and production never sets it',
   WC_ADMISSION_REFUSAL_TTL_DAYS: 'optional tuning knob (days before a status-only WooCommerce admission refusal is retired, default 30); absent = the default, so a drop is harmless and no secret is involved',
   DB_TIER_ROOT: 'test-harness plumbing between scripts/run-db-tier.mjs and its census reporter (repo root to scan); never an install setting',
   DB_TIER_DIR: 'test-harness override of the census directory, used only by tests/scripts/db-tier-census.test.ts fixtures; never an install setting',
