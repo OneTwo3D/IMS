@@ -83,7 +83,7 @@ const tx = {
   activityLog: { create: async () => ({ id: 'activity-1' }) },
   $queryRaw: async (query: unknown) => {
     const text = Array.isArray(query) ? query.join('?') : String((query as { strings?: string[] }).strings?.join('?') ?? '')
-    if (!text.includes('outbound_shadow_writes') || text.includes('shadow_of_work')) return []
+    if (!text.includes('outbound_shadow_writes') || text.includes('shadow_of_work') || text.includes('SELECT id, operation, subject_type')) return [] // the durable-record READ (findDurableShadowRecords): nothing is recorded for the batch family
     shadowUpserts += 1
     return [{ id: `shadow-${shadowUpserts}`, inserted: true, occurrences: 1, accounting_sync_log_id: null, sync_row_exists: false }]
   },

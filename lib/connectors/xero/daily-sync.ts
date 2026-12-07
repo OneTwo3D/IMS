@@ -542,12 +542,10 @@ async function createPendingSyncLog(
   // accounting event. The shadow row's own id is returned (status CANCELLED, never posted by IMS), so the batch stamps
   // the rows it was built from with an id whose status says what happened to it, exactly as for a queued journal.
   if (outcome) outcome.queued = false
-  if (created.shadowed) {
-    if (incumbentShadows.length > 0) {
-      await recordDailyBatchIncumbentEraRefusal(tx as unknown as PostingRefusalClient, { type: params.type, referenceId: params.referenceId }, incumbentShadows, { withSavepoint: <R,>(fn: () => Promise<R>) => withSavepoint(tx as never, fn) })
-    }
-    return created.shadowed.id
+  if (created.row === null && incumbentShadows.length > 0) {
+    await recordDailyBatchIncumbentEraRefusal(tx as unknown as PostingRefusalClient, { type: params.type, referenceId: params.referenceId }, incumbentShadows, { withSavepoint: <R,>(fn: () => Promise<R>) => withSavepoint(tx as never, fn) })
   }
+  if (created.shadowed) return created.shadowed.id
   if (outcome) outcome.queued = true
   const log = created.row
   await scheduleXeroAccountingOutbox(tx, {
