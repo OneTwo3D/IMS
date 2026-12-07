@@ -334,8 +334,9 @@ test('unlinked orders older than 14 days are the ones that raise an operator row
 test('planMintsoftAlignDown holds while ASN creation is shadowed: an ASN made by hand is not in IMS, so zero pending is not "no inbound"', () => {
   const decision = planMintsoftAlignDown(baseInput({ openAsnPendingQty: 0, asnCreateShadowNotice: 'writes to Mintsoft are held' }))
   assert.equal(decision.action, 'hold')
-  assert.match((decision as { reason: string }).reason, /open or recently received IMS purchase-order or transfer receipt/)
+  assert.match((decision as { reason: string }).reason, /part received or was received recently/)
   assert.match((decision as { reason: string }).reason, /writes to Mintsoft are held/)
+  assert.equal((decision as { gate?: string }).gate, 'asn_shadow')
 })
 
 test('planMintsoftAlignDown: the in-flight and unlinked gates (with their records) come BEFORE the ASN-shadow hold', () => {

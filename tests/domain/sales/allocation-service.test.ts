@@ -54,7 +54,7 @@ const accountingSyncRows: WrittenAccountingSync[] = []
  * shape production takes with no connector configured — the call returns, nothing is written, and
  * nothing is thrown.
  */
-let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' = 'writes'
+let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' | 'handled-by-hand' = 'writes'
 
 /**
  * o3d-i0o6: the connector the ALLOCATION_REVERSAL would be raised on, as `@/lib/accounting` reports
@@ -123,6 +123,10 @@ mock.module('@/lib/accounting', {
     queueAccountingSyncTx: async (_tx: unknown, params: QueuedAccountingSync) => {
       queuedAccountingSyncs.push(params)
       if (accountingEnqueueOutcome === 'silent-no-op') return false
+      if (accountingEnqueueOutcome === 'handled-by-hand') {
+        ;(params as { reportOutcome?: (o: unknown) => void }).reportOutcome?.({ queued: true, reason: 'handled-by-hand', connector: params.connector ?? null })
+        return true
+      }
       if (accountingEnqueueOutcome === 'not-configured') {
         ;(params as { reportOutcome?: (o: unknown) => void }).reportOutcome?.({ queued: false, reason: 'not-configured', connector: params.connector ?? null })
         return false
@@ -6095,4 +6099,15 @@ test('if the enqueue QUEUES the shadowed-debit reversal live (the hold moved bet
     () => withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' })),
     /queued LIVE/,
   )
+})
+
+test('a queued answer that WROTE NOTHING (handled-by-hand) does not throw: it is not recorded and falls through to the refusal', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue('shadowed')
+  const original = accountingEnqueueOutcome
+  accountingEnqueueOutcome = 'handled-by-hand' as never
+  void original
+  await withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' }))
+  assert.equal(activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed').length, 0)
+  assert.equal(reversalRefusals().length, 1)
 })

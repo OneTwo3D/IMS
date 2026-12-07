@@ -560,7 +560,7 @@ export function adjustmentPostingWouldBeRefused(params: {
 
 export type MintsoftAlignDownDecision =
   | { action: 'apply'; qty: number }
-  | { action: 'hold'; reason: string; /** The gate that decided, for the gates whose hold rows are logged separately. */ gate?: 'in_flight' | 'unlinked' }
+  | { action: 'hold'; reason: string; /** The gate that decided, for the gates whose hold rows are logged separately. */ gate?: 'in_flight' | 'unlinked' | 'asn_shadow' }
 
 /**
  * Decide whether a NEGATIVE Mintsoft delta (IMS holds more than the WMS — the
@@ -659,7 +659,8 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
   if (input.asnCreateShadowNotice) {
     return {
       action: 'hold',
-      reason: `This product has an open or recently received IMS purchase-order or transfer receipt into this warehouse, and ASN creation is held (${input.asnCreateShadowNotice}): the ASN for it may have been made by hand in the warehouse's system and is not in IMS, so the lower Mintsoft balance may be receipt timing, not shrinkage. Align-down resumes when IMS creates the ASNs itself.`,
+      reason: `This product has an IMS purchase-order or transfer receipt into this warehouse that is part received or was received recently, and ASN creation is held (${input.asnCreateShadowNotice}): the ASN for it may have been made by hand in the warehouse's system and is not in IMS, so the lower Mintsoft balance may be receipt timing, not shrinkage. Align-down resumes when IMS creates the ASNs itself.`,
+      gate: 'asn_shadow',
     }
   }
 

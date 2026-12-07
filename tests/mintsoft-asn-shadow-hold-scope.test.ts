@@ -27,9 +27,11 @@ async function notice() {
   return asnShadowNoticeForProduct('wh-1', 'p-1', new Date('2026-12-07T12:00:00Z'))
 }
 
-test('a product with an open PO line into the warehouse is held', async () => {
+test('a product with a PART-received PO line into the warehouse is held, and only part-received lines are asked for', async () => {
   shadowed = 'ASN creation is held'; poLines = [{ qty: 10, qtyReceived: 4 }]; transferLine = null; recentMovement = null
+  wheres.length = 0
   assert.equal(await notice(), 'ASN creation is held')
+  assert.deepEqual((wheres[0] as { qtyReceived: unknown }).qtyReceived, { gt: 0 }, 'a line with nothing received cannot put IMS ahead')
 })
 test('a product with a transfer in transit, or a receipt within the window, is held', async () => {
   poLines = []; transferLine = { id: 't' }; recentMovement = null
