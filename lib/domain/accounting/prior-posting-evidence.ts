@@ -6,6 +6,7 @@ import {
   WORK_SLOT_STATUSES,
   workSlotStanding,
   ledgerStanding,
+  isShadowedObligation,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
 
@@ -116,6 +117,13 @@ export type PriorAttemptVerdict =
    * automatic re-post.
    */
   | { kind: 'blocked'; syncLogId: string }
+  /**
+   * A SHADOW OCCUPIES THE SLOT (parallel run). The only prior attempt is a CANCELLED / HELD_SHADOW row: IMS recorded the posting instead of
+   * sending it because another writer (the incumbent) owns it. That writer has most likely posted it, so a live row beside the shadow would
+   * post it twice. The enqueue may SHADOW AGAIN while the hold still says shadow (a repeat counts an occurrence and writes nothing), and
+   * REFUSES, with nothing sent, once the seam would send. There is no operator action that releases a shadow into a live posting.
+   */
+  | { kind: 'held_shadow'; syncLogId: string }
   /** A FAILED row, or a CANCELLED one with no proof, and no document id: nothing can say whether its attempt landed. */
   | { kind: 'unresolved'; syncLogId: string }
 
@@ -163,6 +171,10 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
 
   const blocked = standings.find((s) => s.slot.slot === 'BLOCKED')
   if (blocked) return { kind: 'blocked', syncLogId: blocked.row.id }
+
+  // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
+  const shadow = rows.find((row) => isShadowedObligation(row))
+  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
 
   // FAILED, or a CANCELLED row whose standing is UNKNOWN (o3d-f709 / o3d-kj718, Codex HIGH on #724). The
   // partial unique index no longer covers a cancelled row, so nothing else stops a same-key retry
@@ -321,4 +333,20 @@ export function isIdempotencyKeyIndexCollision(error: unknown): boolean {
   if (!names) return false
   return names.some((name) =>
     name.includes('_idempotencyKey') || name === 'accounting_sync_logs_idempotency_key_uq')
+}
+
+/**
+ * What an operator is told when an enqueue is refused because the only prior attempt is a shadow: the posting belongs to the system that
+ * owned it while IMS was held, and creating it live now would post it twice.
+ */
+export function describeHeldShadowOccupied(params: {
+  type: string
+  referenceType: string
+  referenceId: string
+  syncLogId: string
+}): string {
+  return `NOTHING WAS SENT. This ${params.type} for ${params.referenceType} ${params.referenceId} was held during the parallel run `
+    + `(shadow sync row ${params.syncLogId}): the incumbent system owns this posting. Reconcile it against the accounting system, `
+    + 'do not re-post it from IMS. IMS will not queue it live beside the shadow, because the incumbent has most likely posted it already '
+    + 'and a second document would double-count it.'
 }

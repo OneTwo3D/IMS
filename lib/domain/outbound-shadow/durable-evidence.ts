@@ -25,6 +25,11 @@ export type ShadowSubjectQuery = {
   idPrefixes?: readonly string[]
   /** Restrict to these ownership-map operations; omitted means any operation recorded for the subject. */
   operations?: readonly string[]
+  /**
+   * The summary (non-secret, written by the producer) carries these string fields, each equal. For a shadow recorded without a document of
+   * its own, like an invoice payment, whose subject is the order and which only the summary's payment id tells apart.
+   */
+  summaryEquals?: Readonly<Record<string, string>>
 }
 
 export type DurableShadowRecord = {
@@ -65,7 +70,9 @@ export async function findDurableShadowRecords(
     const operation = query.operations && query.operations.length > 0
       ? Prisma.sql` AND operation IN (${Prisma.join([...query.operations])})`
       : Prisma.empty
-    arms.push(Prisma.sql`(subject_type = ${query.subjectType} AND (${Prisma.join(match, ' OR ')})${operation})`)
+    const summaryTerms = Object.entries(query.summaryEquals ?? {}).map(([key, value]) => Prisma.sql`summary ->> ${key} = ${value}`)
+    const summary = summaryTerms.length > 0 ? Prisma.sql` AND ${Prisma.join(summaryTerms, ' AND ')}` : Prisma.empty
+    arms.push(Prisma.sql`(subject_type = ${query.subjectType} AND (${Prisma.join(match, ' OR ')})${operation}${summary})`)
   }
   if (arms.length === 0) return []
   type Row = { id: string; operation: string; subject_type: string; subject_id: string; occurrences: number | bigint }

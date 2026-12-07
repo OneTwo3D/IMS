@@ -52,6 +52,18 @@ export class DateUnknownPayloadNotShadowedError extends Error {
 }
 
 /**
+ * The posting already has a shadow (the caller read it as a HELD_SHADOW prior attempt) and the producer seam would now SEND, not shadow:
+ * a live row beside the shadow would double-post what the incumbent owns. Thrown BEFORE anything is written, so the caller's
+ * transaction is intact; the two enqueues turn it into a refusal with nothing sent.
+ */
+export class HeldShadowOccupiedError extends Error {
+  constructor(public readonly priorShadowSyncLogId: string, public readonly verdict: 'live' | 'legacy') {
+    super(`A shadow (sync row ${priorShadowSyncLogId}) already holds this posting and the hold no longer shadows it (${verdict}). Nothing was queued.`)
+    this.name = 'HeldShadowOccupiedError'
+  }
+}
+
+/**
  * ── o3d-j625 r18 (Codex round 17, HIGH 1) — THE ANSWER IS NO LONGER `T | null` ──
  *
  * r7 returned `null` for "marked handled — posted by hand", and r16 made the SAME `null` also mean "an
@@ -100,6 +112,11 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
      * it (the in-transaction enqueue does). The clear always runs in its own.
      */
     createInSavepoint?: boolean
+    /**
+     * The caller's prior-attempt read found this HELD_SHADOW row. A repeat shadow is still recorded (the hold is on);
+     * a verdict that would SEND throws {@link HeldShadowOccupiedError} before any write.
+     */
+    priorShadowSyncLogId?: string
   },
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
@@ -178,6 +195,7 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // A payload that says its document date is unknown (today's date stands in for it) may only be RECORDED as a shadow: queued live, today's date would re-date a posted invoice in the ledger.
   // Refused whatever the writer map says, so a later ownership change cannot turn the flag into a send. Nothing is written; the caller's transaction rolls back.
   if (verdict.kind !== 'shadow' && payloadDateIsUnknown(data.payload)) throw new DateUnknownPayloadNotShadowedError(String(data.type), verdict.kind)
+  if (verdict.kind !== 'shadow' && options?.priorShadowSyncLogId) throw new HeldShadowOccupiedError(options.priorShadowSyncLogId, verdict.kind)
   let rowData = data
   let shadow: PreparedShadow | null = null
   if (verdict.kind === 'shadow') {
@@ -243,7 +261,7 @@ async function prepareShadow(
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
       payload: { type: String(data.type), payload: data.payload },
-      summary: { type: String(data.type), connector: String(data.connector) },
+      summary: shadowSummary(data),
       decision: verdict.decision,
     }))
   } catch (error) {
@@ -261,6 +279,19 @@ async function prepareShadow(
     recordId: recorded?.id ?? null,
     existingSyncLogId: recorded?.accountingSyncLogId ?? null,
   }
+}
+
+/**
+ * The non-secret summary stored with a shadow. An invoice payment's subject is its ORDER, so the payment id is added: without it nothing
+ * can say which payment of the order was shadowed once the sync row has expired (the payload itself is stored only as a digest).
+ */
+export function shadowSummary(data: Prisma.AccountingSyncLogUncheckedCreateInput): Record<string, string> {
+  const summary: Record<string, string> = { type: String(data.type), connector: String(data.connector) }
+  if (data.type === 'INVOICE_PAYMENT') {
+    const payload = data.payload as { paymentId?: unknown } | null | undefined
+    if (typeof payload?.paymentId === 'string' && payload.paymentId !== '') summary.paymentId = payload.paymentId
+  }
+  return summary
 }
 
 async function linkShadow(client: SyncLogRowClient, recordId: string | null, syncLogId: string): Promise<void> {

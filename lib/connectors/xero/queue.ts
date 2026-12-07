@@ -4,7 +4,7 @@
  */
 
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
-import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
+import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import { db } from '@/lib/db'
 import { activeAccountingIdProvenance } from '@/lib/connectors/accounting-id-provenance'
 import {
@@ -32,6 +32,7 @@ import {
   classifyPriorAttempts,
   describeAssertedPriorAttempt,
   describeBlockedPriorAttempt,
+  describeHeldShadowOccupied,
   describeUnresolvedPriorAttempt,
   isIdempotencyKeyIndexCollision,
   PRIOR_ATTEMPT_SELECT,
@@ -133,6 +134,8 @@ export async function queueXeroSync(params: {
     let shadowed = false
     let staleDiscount: { payloadDiscount: number; liveDiscount: number } | null = null
     let priorVerdict: ReturnType<typeof classifyPriorAttempts> | null = null
+    // A prior HELD_SHADOW row: the repeat may still be recorded as a shadow; a verdict that would send refuses.
+    let priorShadowSyncLogId: string | undefined
     await db.$transaction(async (tx) => {
       // o3d-hrak: join the sales-order delete protocol. The hard delete locks the order and
       // checks for live accounting work; without taking the SAME lock here, a poster holding a
@@ -223,7 +226,8 @@ export async function queueXeroSync(params: {
           select: PRIOR_ATTEMPT_SELECT,
         })
         const verdict = classifyPriorAttempts(priorAttempts)
-        if (verdict.kind !== 'none') {
+        if (verdict.kind === 'held_shadow') priorShadowSyncLogId = verdict.syncLogId
+        else if (verdict.kind !== 'none') {
           // Nothing is written: the answer is given after the transaction, where the logging is
           // best-effort exactly as it was.
           priorVerdict = verdict
@@ -231,7 +235,9 @@ export async function queueXeroSync(params: {
         }
       }
 
-      const created = await createAccountingSyncLogRow(tx, {
+      let created: Awaited<ReturnType<typeof createAccountingSyncLogRow>>
+      try {
+      created = await createAccountingSyncLogRow(tx, {
           connector: 'xero',
           type: params.type,
           status: 'PENDING',
@@ -248,7 +254,13 @@ export async function queueXeroSync(params: {
           // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
           // money-attempt-provenance.ts. A row created without it is never recycled again.
           ...stampingCustodyOnCreate(),
-        })
+        }, priorShadowSyncLogId ? { priorShadowSyncLogId } : undefined)
+      } catch (error) {
+        // Thrown before anything is written: the transaction is intact and commits as a no-op.
+        if (!(error instanceof HeldShadowOccupiedError)) throw error
+        priorVerdict = { kind: 'held_shadow', syncLogId: error.priorShadowSyncLogId }
+        return
+      }
       // o3d-j625 r18 (Codex round 17, HIGH 1): the two suppressions are no longer one answer. A completed
       // hand posting is a counterpart in the ledger; a live CLAIM is an operator typing one, so the posting is
       // still owed and — on a reused posting key — what was declined may be a LATER edit than the one being
@@ -321,6 +333,21 @@ export async function queueXeroSync(params: {
           tag: 'accounting',
           level: 'WARNING',
           description: describeBlockedPriorAttempt({ ...params, syncLogId: verdict.syncLogId }),
+          metadata: {
+            connector: 'xero', type: params.type, referenceType: params.referenceType,
+            referenceId: params.referenceId, blockingSyncLogId: verdict.syncLogId,
+          },
+        }).catch(() => { /* logging must never turn a refusal into a throw */ })
+        return { queued: false, reason: 'refused' }
+      }
+      // A shadow holds this posting and the hold no longer shadows it: REFUSED, nothing sent. The incumbent owns the posting.
+      if (verdict.kind === 'held_shadow') {
+        await logActivity({
+          entityType: 'SYSTEM',
+          action: 'accounting_enqueue_refused_held_shadow',
+          tag: 'accounting',
+          level: 'WARNING',
+          description: describeHeldShadowOccupied({ ...params, syncLogId: verdict.syncLogId }),
           metadata: {
             connector: 'xero', type: params.type, referenceType: params.referenceType,
             referenceId: params.referenceId, blockingSyncLogId: verdict.syncLogId,
