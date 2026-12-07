@@ -8,6 +8,7 @@
  */
 
 import { db } from '@/lib/db'
+import type { BeforeRemoteWrite } from './invoices'
 
 type SyncLogWriter = Pick<typeof db, 'accountingSyncLog'>
 
@@ -29,5 +30,19 @@ export async function clearStoreCreditAllocationPending(entryId: string, client:
   } catch (error) {
     console.error('store-credit allocation-pending marker could not be cleared', entryId, error instanceof Error ? error.message : String(error))
     return false
+  }
+}
+
+/**
+ * Wraps the invoice's last-word check: the marker is written as the LAST step before the request leaves (after every refusal that provably sends nothing: the claim fence, the contact gate, the
+ * number fence, the scheme check), so a row that never reached the wire never carries it. A marker that cannot be written refuses the send.
+ */
+export function withStoreCreditAllocationPendingMarker(check: BeforeRemoteWrite, entryId: string, allocationOwed: boolean, client: SyncLogWriter = db): BeforeRemoteWrite {
+  if (!allocationOwed) return check
+  return async (request) => {
+    const verdict = await check(request)
+    if (!verdict.ok) return verdict
+    const marked = await markStoreCreditAllocationPending(entryId, client)
+    return marked.ok ? { ok: true } : { ok: false, error: marked.error }
   }
 }

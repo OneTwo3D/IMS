@@ -104,7 +104,7 @@ import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterErr
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_FALLBACK_ACTION } from '@/lib/domain/accounting/store-credit-settlement'
 import { prepareStoreCreditSettlement, settleStoreCreditAllocations } from './store-credit-settlement'
-import { clearStoreCreditAllocationPending, markStoreCreditAllocationPending } from './store-credit-allocation-pending'
+import { clearStoreCreditAllocationPending, withStoreCreditAllocationPendingMarker } from './store-credit-allocation-pending'
 import { liveStoreCreditSettlementDeps } from './store-credit-settlement-live'
 import { getXeroSettings } from './settings'
 import {
@@ -403,14 +403,7 @@ async function prepareStoreCreditForPost(input: {
     idempotencyKey: (operation) => buildXeroIdempotencyKey(input.entryId, operation, input.payload),
   })
   const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }>, draft: input.draft }, deps)
-  if (!prepared.ok) return { ok: false, error: prepared.error }
-  // The allocation is still owed after the post: write the durable marker on this row BEFORE the invoice is sent (a worker that dies between the post and the allocation leaves it set, and the
-  // nightly check flags it even once an operator has settled the row by hand). A marker that cannot be written refuses the post: nothing is sent.
-  if (prepared.allocations.length > 0) {
-    const marked = await markStoreCreditAllocationPending(input.entryId)
-    if (!marked.ok) return { ok: false, error: marked.error }
-  }
-  return { ok: true, settlement: prepared, deps }
+  return prepared.ok ? { ok: true, settlement: prepared, deps } : { ok: false, error: prepared.error }
 }
 
 /** The activity entry that evidences an allocation could not be written: say so on the Exceptions inbox instead, so the nightly check (which reads the entries) neither misses a real problem nor raises a false one. */
@@ -7835,7 +7828,7 @@ export async function processClaimedEntry(
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, ...(storeCreditSettlement?.contactId ? { contactId: storeCreditSettlement.contactId } : {}), beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, ...(storeCreditSettlement?.contactId ? { contactId: storeCreditSettlement.contactId } : {}), beforePost: withStoreCreditAllocationPendingMarker(composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), entryId, Boolean(storeCreditSettlement && storeCreditSettlement.allocations.length > 0)), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       // STORE-CREDIT SETTLEMENT, AFTER THE INVOICE STANDS: apply each refund credit note to it. The invoice is posted whatever happens here (a failed allocation raises a review item and
       // leaves the note open, it never fails the posted invoice); the allocation call is idempotent, so a retry never allocates twice.
       if (storeCreditSettlement && storeCreditDeps && invoiceResult.success && invoiceResult.invoiceId) {
