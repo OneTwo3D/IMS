@@ -2263,7 +2263,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           }).catch(() => { /* a report that cannot be written must not change what the batch posts */ })
         }
         // o3d-3la07 (M5, D3): say which rows the netting rests on that are not ledger facts.
-        const unearnedStanding = unearnedReversalStandingReport(reversalStandingRowsByOrder.get(orderId) ?? [])
+        const unearnedStanding = unearnedReversalStandingReport(reversalStandingRowsByOrder.get(orderId) ?? [], shadowedRefundIds)
         const unearnedReport = describeUnearnedReversalReport(
           firstShipment.order.orderNumber ?? firstShipment.order.externalOrderNumber ?? orderId.slice(0, 8),
           unearnedStanding,
