@@ -764,6 +764,9 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
       // scripts/validate-db.sh and prisma-dev-db.sh source .env.local/.env over the environment
       // unless told not to; a rehearsal must reach its own cluster and nothing the checkout names.
       IMS_SKIP_ENV_FILE: '1',
+      // validate:db ends in `prisma generate`; into the run directory it cannot rewrite the checkout's
+      // app/generated under a concurrent test run (the generation itself still runs and can still fail).
+      IMS_GENERATE_OUTPUT_DIR: path.join(root, 'generated-client'),
       // `dotenv/config` (prisma.config.ts, prisma/seed.ts) would otherwise read the checkout's .env
       // for every variable the environment does not already set: an SMTP host, a connector key, a
       // session-lock URL. An empty file in the run directory leaves it nothing to load.
