@@ -1,31 +1,35 @@
 /**
  * MINTSOFT PRODUCT CONTENT: THE WIRE FORMAT AND THE SEND, AND NOTHING ELSE.
  *
- * Product CONTENT (description, short description, picture) is authored in WooCommerce and reaches Mintsoft through
+ * Product CONTENT (description, picture) is authored in WooCommerce and reaches Mintsoft through
  * IMS. This file knows how Mintsoft is told; WHETHER it is told (the producer disposition, change detection, the
  * never-empty rule) is decided by sync/product-content-sync.ts before anything here runs.
  *
  * It is a `POST /api/Product` carrying the product's ID, its SKU and ONLY the changed content fields, so product
  * meta (name, barcode, weight, customs data) is not in the body and cannot be touched by a content update.
  *
- * CONTRACT STATUS (read this before enabling a live write). Mintsoft was not called to write this. What is known:
+ * CONTRACT STATUS (proven live 2026-12-07, controlled owner-approved test on one stage-tenant product, restored afterwards):
+ *   - `Description`: `POST /api/Product {ID, SKU, Description}` answered Success:true and the read-back showed ONLY Description
+ *     changed, applied exactly. The wire name and the partial-body semantics (the other fields are left alone) are VERIFIED.
  *   - `ImageURL` is a field IMS has sent in the product upsert for a long time (VERIFIED in use).
- *   - `Description` and `ShortDescription` are the names the repository's Mintsoft connector plan lists; their exact
- *     wire names and whether a body of ID + SKU + changed fields leaves the other fields alone are NOT verified.
- * An unverified field is therefore never sent: `verified: false` below keeps it a shadow even when the producer
- * disposition says LIVE. Flip it only after a read-only capture of GET /api/Product/{id} shows the field, and a
- * single granted, controlled update confirms a partial body is not a replace.
+ *   - `ShortDescription` is NOT a Mintsoft field. Mintsoft answers Success:true "Product Successfully Updated! Nothing to
+ *     update/add" and changes nothing. It is therefore not in the wire map and IMS does not push the hub's short description
+ *     anywhere (it is kept in the hub only; folding it into Description would overwrite the long description).
+ *
+ * SUCCESS IS NOT PROOF. Because Mintsoft answers Success:true for a body it ignored, a content write counts as applied only
+ * when Success is true AND a read-back (GET /api/Product/{id}) shows the value IMS sent. A "Nothing to update/add" answer
+ * whose read-back does not show the value is not applied.
  */
 
 import type { WmsProductContentResult, WmsProductContentUpdate } from '@/lib/connectors/wms/types'
 import { mintsoftRequest } from './client'
 import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
-export type MintsoftContentField = 'description' | 'shortDescription' | 'imageUrl'
+export type MintsoftContentField = 'description' | 'imageUrl'
 
 export const MINTSOFT_CONTENT_WIRE: Readonly<Record<MintsoftContentField, { wire: string; verified: boolean }>> = {
-  description: { wire: 'Description', verified: false },
-  shortDescription: { wire: 'ShortDescription', verified: false },
+  // VERIFIED 2026-12-07 by a controlled live write + read-back (see the header). No `shortDescription`: Mintsoft has no such field.
+  description: { wire: 'Description', verified: true },
   imageUrl: { wire: 'ImageURL', verified: true },
 }
 
@@ -83,5 +87,28 @@ export async function updateMintsoftProductContent(update: WmsProductContentUpda
     const message = (body as { Message?: unknown }).Message
     throw new MintsoftContentRefusedError(`Mintsoft rejected the content update${typeof message === 'string' && message.trim() ? `: ${describeUpstreamBody(message, { max: 300 })}` : ''}`)
   }
+  // Success:true is not enough (Mintsoft answers it, with "Nothing to update/add", for a body it ignored): read the product back.
+  const message = isRecord(body) && typeof body.Message === 'string' ? body.Message : ''
+  const nothingToUpdate = /nothing to update/i.test(message)
+  const readBack = await mintsoftRequest<unknown>(`/api/Product/${encodeURIComponent(update.externalProductId.trim())}`)
+  if (readBack.error || !isRecord(readBack.data)) {
+    // Not an answer about the value: a plain error, so nothing is recorded as accepted and the field is offered again.
+    throw new Error(`Mintsoft content update could not be verified: ${readBack.error ?? 'the read-back returned no product'}`)
+  }
+  const missing = MINTSOFT_CONTENT_FIELDS.filter((field) => {
+    const sent = update[field]
+    if (sent === undefined) return false
+    const held = readBack.data && (readBack.data as Record<string, unknown>)[MINTSOFT_CONTENT_WIRE[field].wire]
+    return typeof held !== 'string' || held.trim() !== sent.trim()
+  })
+  if (missing.length > 0) {
+    throw new MintsoftContentRefusedError(
+      `Mintsoft answered Success:true${nothingToUpdate ? ' ("Nothing to update/add")' : ''} but the read-back does not show the change for: ${missing.map((field) => MINTSOFT_CONTENT_WIRE[field].wire).join(', ')}`,
+    )
+  }
   return { sent: true }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

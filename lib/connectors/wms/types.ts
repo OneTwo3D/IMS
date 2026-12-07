@@ -340,7 +340,6 @@ export type WmsProductContentUpdate = {
   externalProductId: string
   sku: string
   description?: string
-  shortDescription?: string
   imageUrl?: string
 }
 

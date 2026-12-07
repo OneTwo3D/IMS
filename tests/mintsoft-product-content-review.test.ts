@@ -20,7 +20,18 @@ const LIVE_CONTEXT = { env: { [OUTBOUND_GRANT_ENV.mintsoft]: 'https://api.exampl
 void producerDisposition
 
 let nextResponse: { data: unknown; status: number; error?: string } = { data: null, status: 200 }
-mock.module('@/lib/connectors/mintsoft/api/client', { namedExports: { mintsoftRequest: async () => nextResponse } })
+// A POST answers `nextResponse`; the read-back GET answers `nextReadBack` (what Mintsoft holds after the write). Every request is recorded.
+let nextReadBack: { data: unknown; status: number; error?: string } = { data: { Description: 'A long description', ImageURL: 'https://shop.example.test/p.jpg' }, status: 200 }
+const requests: Array<{ path: string; method: string }> = []
+mock.module('@/lib/connectors/mintsoft/api/client', {
+  namedExports: {
+    mintsoftRequest: async (path: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET'
+      requests.push({ path, method })
+      return method === 'GET' ? nextReadBack : nextResponse
+    },
+  },
+})
 
 type LinkRow = { id: string; contentSyncState: unknown }
 const links = new Map<string, LinkRow>()
@@ -59,10 +70,41 @@ test('a: an HTTP 200 whose body says Success:false is a rejection, not a send; a
   const { updateMintsoftProductContent } = await loadApi()
   nextResponse = { data: { Success: false, Message: 'Product not found' }, status: 200 }
   await assert.rejects(() => updateMintsoftProductContent(IMAGE_UPDATE), /rejected the content update: Product not found/)
+  nextReadBack = { data: { Description: null, ImageURL: 'https://shop.example.test/p.jpg' }, status: 200 }
   nextResponse = { data: { Success: true }, status: 200 }
   assert.deepEqual(await updateMintsoftProductContent(IMAGE_UPDATE), { sent: true })
   nextResponse = { data: null, status: 200 }
   assert.deepEqual(await updateMintsoftProductContent(IMAGE_UPDATE), { sent: true })
+})
+
+test('a2: Success:true is NOT proof: the write counts only when a read-back shows the value; "Nothing to update/add" with no change is not applied', async () => {
+  const { updateMintsoftProductContent, isMintsoftContentRefusal } = await loadApi()
+  const DESCRIPTION_UPDATE = { externalProductId: '168', sku: 'SKU-1', description: 'A long description' }
+  // The live behaviour for an ignored field: Success:true, nothing changed.
+  nextResponse = { data: { Success: true, Message: 'Product Successfully Updated! Nothing to update/add' }, status: 200 }
+  nextReadBack = { data: { Description: 'something else', ImageURL: null }, status: 200 }
+  requests.length = 0
+  await assert.rejects(
+    () => updateMintsoftProductContent(DESCRIPTION_UPDATE),
+    (error: unknown) => isMintsoftContentRefusal(error) && /Nothing to update\/add/.test((error as Error).message) && /Description/.test((error as Error).message),
+  )
+  assert.deepEqual(requests, [{ path: '/api/Product', method: 'POST' }, { path: '/api/Product/168', method: 'GET' }], 'the write is followed by one read-back of that product')
+  // Plain Success:true with a read-back that does not show the value is also not applied.
+  nextResponse = { data: { Success: true }, status: 200 }
+  await assert.rejects(() => updateMintsoftProductContent(DESCRIPTION_UPDATE), (error: unknown) => isMintsoftContentRefusal(error))
+  // The picture is read back too.
+  nextReadBack = { data: { Description: 'A long description', ImageURL: 'https://other.example.test/x.jpg' }, status: 200 }
+  await assert.rejects(() => updateMintsoftProductContent({ ...DESCRIPTION_UPDATE, imageUrl: 'https://shop.example.test/p.jpg' }), /ImageURL/)
+  // The read-back shows the change: applied.
+  nextReadBack = { data: { Description: 'A long description', ImageURL: 'https://shop.example.test/p.jpg' }, status: 200 }
+  assert.deepEqual(await updateMintsoftProductContent({ ...DESCRIPTION_UPDATE, imageUrl: 'https://shop.example.test/p.jpg' }), { sent: true })
+  // Mintsoft already holds the value ("Nothing to update/add" is then true): nothing to apply, and the read-back proves it.
+  nextResponse = { data: { Success: true, Message: 'Product Successfully Updated! Nothing to update/add' }, status: 200 }
+  assert.deepEqual(await updateMintsoftProductContent(DESCRIPTION_UPDATE), { sent: true })
+  // A read-back that cannot be read is a plain error (not a refusal): nothing is recorded as accepted and the field is offered again.
+  nextReadBack = { data: null, status: 500, error: 'Mintsoft is down' }
+  await assert.rejects(() => updateMintsoftProductContent(DESCRIPTION_UPDATE), (error: unknown) => !isMintsoftContentRefusal(error) && /could not be verified/.test((error as Error).message))
+  console.log('precondition: Success:true + unchanged read-back rejected 3 ways; matching read-back accepted; unreadable read-back is a plain error')
 })
 
 test('b: a wc/v3 variation carries its picture as a singular `image`; the list form still wins when both exist', () => {
@@ -77,15 +119,15 @@ test('c: a send names the fields still held back even when their shadow was alre
   const { syncMintsoftProductContent } = await loadSync()
   const sent: unknown[] = []
   const connector = { async updateProductContent(update: unknown) { sent.push(update); return { sent: true as const } } }
-  // The two descriptions were recorded as shadows on an earlier run; only the picture changed now.
-  const state = { pushed: {}, shadowed: { description: contentValueHash(CONTENT.longDescription!), shortDescription: contentValueHash(CONTENT.shortDescription!) } }
+  // The description was recorded as a shadow on an earlier run (here its wire name is treated as unverified); only the picture changed now.
+  const state = { pushed: {}, shadowed: { description: contentValueHash(CONTENT.longDescription!) } }
   const result = await syncMintsoftProductContent({
     product: { id: 'p1', sku: 'SKU-1' }, link: { id: 'link-c', externalProductId: '168', contentSyncState: state }, content: CONTENT, connector,
-    context: LIVE_CONTEXT, saveState: async () => {},
+    context: LIVE_CONTEXT, saveState: async () => {}, wireContract: { description: { verified: false }, imageUrl: { verified: true } },
   })
   assert.equal(result.kind, 'sent')
-  assert.deepEqual(result.shadowedFields.slice().sort(), ['description', 'shortDescription'])
-  assert.match(result.reason, /NOT sent \(recorded only\): description, short description/)
+  assert.deepEqual(result.shadowedFields.slice().sort(), ['description'])
+  assert.match(result.reason, /NOT sent \(recorded only\): description\./)
 })
 
 test('d: the state save is compare-and-swap; when another run moved the state the sent fields lose their hash and are offered again', async () => {

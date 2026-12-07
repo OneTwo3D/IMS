@@ -1,7 +1,7 @@
 /**
  * MINTSOFT PRODUCT CONTENT SYNC: IMS HUB COPY -> MINTSOFT, THROUGH THE PRODUCER DISPOSITION.
  *
- * Content (description, short description, picture) is authored in WooCommerce, held in IMS (the hub) and sent from
+ * Content (description, picture) is authored in WooCommerce, held in IMS (the hub) and sent from
  * here to Mintsoft. One call per product, in this order, and the order is the safety argument:
  *
  *   1. Project the hub copy onto the fields Mintsoft takes. A field that is empty is NOT in the projection, so an
@@ -86,7 +86,6 @@ export type ContentLineResult = {
 
 const FIELD_LABEL: Record<MintsoftContentField, string> = {
   description: 'description',
-  shortDescription: 'short description',
   imageUrl: 'picture',
 }
 
@@ -142,7 +141,7 @@ export function projectContentForMintsoft(content: ProductContentSnapshot | null
   // a whitespace-only value is as empty as ''.
   const present = (value: string | null | undefined): value is string => typeof value === 'string' && value.trim() !== ''
   if (present(content.longDescription)) projection.description = content.longDescription
-  if (present(content.shortDescription)) projection.shortDescription = content.shortDescription
+  // The hub's short description is NOT projected: Mintsoft has no such field (proven live 2026-12-07).
   const primary = content.images[0]?.url
   if (present(primary)) projection.imageUrl = primary
   return projection

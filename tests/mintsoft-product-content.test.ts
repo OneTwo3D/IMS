@@ -38,7 +38,7 @@ const LIVE_ENV = { [OUTBOUND_GRANT_ENV.mintsoft]: GRANT, [PRODUCER_CUTOFF_ENV.mi
 const NOW = new Date('2026-06-01T12:00:00Z')
 const SHADOW_CONTEXT = { env: {}, now: NOW }
 const LIVE_CONTEXT = { env: LIVE_ENV, now: NOW }
-const ALL_VERIFIED = { description: { verified: true }, shortDescription: { verified: true }, imageUrl: { verified: true } }
+const ALL_VERIFIED = { description: { verified: true }, imageUrl: { verified: true } }
 
 const CONTENT: ProductContentSnapshot = {
   longDescription: 'A long description',
@@ -77,13 +77,13 @@ test('SHADOW: the connector is never called, a shadow is recorded, and a repeat 
     product: { id: 'p1', sku: 'SKU-1' }, link: LINK(), content: CONTENT, connector: h.connector, context: SHADOW_CONTEXT,
     saveState: h.saveState, wireContract: ALL_VERIFIED,
   })
-  console.log(`precondition: changed fields=3 disposition=SHADOW; kind=${first.kind} connector calls=${h.calls.length} saves=${h.saves.length}`)
+  console.log(`precondition: changed fields=2 disposition=SHADOW; kind=${first.kind} connector calls=${h.calls.length} saves=${h.saves.length}`)
   assert.equal(first.kind, 'shadow')
-  assert.deepEqual([...first.fields].sort(), ['description', 'imageUrl', 'shortDescription'])
+  assert.deepEqual([...first.fields].sort(), ['description', 'imageUrl'])
   assert.equal(h.calls.length, 0, 'a shadow never reaches the connector')
   assert.equal(h.saves.length, 1)
   assert.deepEqual(h.saves[0]!.pushed, {}, 'a shadow is not recorded as pushed')
-  assert.equal(Object.keys(h.saves[0]!.shadowed).length, 3)
+  assert.equal(Object.keys(h.saves[0]!.shadowed).length, 2)
   assert.match(first.reason, /NOT sent/)
   assert.match(first.reason, /the outbound-write grant for this destination is not set/)
 
@@ -107,34 +107,42 @@ test('LIVE: only the CHANGED fields are sent, and an accepted value is not sent 
   assert.equal(h.calls.length, 1)
   assert.deepEqual(h.calls[0], {
     externalProductId: '168', sku: 'SKU-1',
-    description: 'A long description', shortDescription: 'A short description', imageUrl: 'https://shop.example.test/p.jpg',
+    description: 'A long description', imageUrl: 'https://shop.example.test/p.jpg',
   })
   const accepted = h.saves[0]!
 
   const again = await run(CONTENT, accepted)
-  console.log(`precondition: all 3 fields accepted; rerun kind=${again.kind} total calls=${h.calls.length}`)
+  console.log(`precondition: all 2 fields accepted; rerun kind=${again.kind} total calls=${h.calls.length}`)
   assert.equal(again.kind, 'unchanged')
   assert.equal(h.calls.length, 1, 'an unchanged run makes no call')
 
-  const edited = await run({ ...CONTENT, shortDescription: 'A newer short description' }, accepted)
+  const edited = await run({ ...CONTENT, longDescription: 'A newer long description' }, accepted)
   assert.equal(edited.kind, 'sent')
   assert.equal(h.calls.length, 2)
-  assert.deepEqual(h.calls[1], { externalProductId: '168', sku: 'SKU-1', shortDescription: 'A newer short description' },
+  assert.deepEqual(h.calls[1], { externalProductId: '168', sku: 'SKU-1', description: 'A newer long description' },
     'only the field that changed is in the update')
 })
 
-test('LIVE with the real wire contract: an UNVERIFIED field name is a shadow, the verified picture is sent', async () => {
+test('LIVE with the real wire contract: Description (verified live 2026-12-07) and the picture are both sent; the short description is never projected', async () => {
   const h = harness()
   const result = await syncMintsoftProductContent({
     product: { id: 'p1', sku: 'SKU-1' }, link: LINK(), content: CONTENT, connector: h.connector, context: LIVE_CONTEXT, saveState: h.saveState,
   })
-  console.log(`precondition: wire verified=${JSON.stringify(Object.fromEntries(Object.entries(MINTSOFT_CONTENT_WIRE).map(([k, v]) => [k, v.verified])))}; sent=${JSON.stringify(h.calls)}`)
+  console.log(`precondition: wire=${JSON.stringify(MINTSOFT_CONTENT_WIRE)}; sent=${JSON.stringify(h.calls)}`)
   assert.equal(MINTSOFT_CONTENT_WIRE.imageUrl.verified, true)
-  assert.equal(MINTSOFT_CONTENT_WIRE.description.verified, false)
+  assert.equal(MINTSOFT_CONTENT_WIRE.description.verified, true)
+  assert.equal(MINTSOFT_CONTENT_WIRE.description.wire, 'Description')
   assert.equal(result.kind, 'sent')
-  assert.deepEqual(h.calls, [{ externalProductId: '168', sku: 'SKU-1', imageUrl: 'https://shop.example.test/p.jpg' }])
-  assert.deepEqual(Object.keys(h.saves[0]!.shadowed).sort(), ['description', 'shortDescription'])
-  assert.match(result.reason, /not verified yet/)
+  assert.deepEqual(h.calls, [{ externalProductId: '168', sku: 'SKU-1', description: 'A long description', imageUrl: 'https://shop.example.test/p.jpg' }])
+  assert.deepEqual(h.saves[0]!.shadowed, {})
+})
+
+test('ShortDescription is NOT a Mintsoft field (proven live 2026-12-07): not in the wire map, not projected, never in a body', () => {
+  assert.deepEqual(Object.keys(MINTSOFT_CONTENT_WIRE).sort(), ['description', 'imageUrl'])
+  assert.equal(Object.values(MINTSOFT_CONTENT_WIRE).some((entry) => entry.wire === 'ShortDescription'), false)
+  assert.deepEqual(projectContentForMintsoft({ ...CONTENT, longDescription: null, images: [] }), {}, 'a short description alone projects nothing')
+  assert.equal('shortDescription' in projectContentForMintsoft(CONTENT), false)
+  console.log('precondition: wire fields=' + Object.keys(MINTSOFT_CONTENT_WIRE).join(','))
 })
 
 test('HELD: when the outbound-write hold refuses, the fields stay unaccepted and are offered again', async () => {
@@ -158,7 +166,7 @@ test('NEVER EMPTY: blank content is not in the projection, plans no change and s
     product: { id: 'p1', sku: 'SKU-1' }, link: LINK(), content: blanks, connector: h.connector, context: LIVE_CONTEXT,
     saveState: h.saveState, wireContract: ALL_VERIFIED,
   })
-  console.log(`precondition: 3 blank fields; projection keys=${Object.keys(projection).length} kind=${result.kind} calls=${h.calls.length}`)
+  console.log(`precondition: blank fields; projection keys=${Object.keys(projection).length} kind=${result.kind} calls=${h.calls.length}`)
   assert.deepEqual(projection, {})
   assert.equal(result.kind, 'no_content')
   assert.equal(h.calls.length, 0)
@@ -181,13 +189,13 @@ test('NEVER EMPTY at the wire: the request builder refuses a blank value outrigh
 
 test('the wire body carries ID, SKU and the changed content fields ONLY: product meta is not in it', () => {
   const request = buildMintsoftProductContentRequest({
-    externalProductId: '168', sku: 'SKU-1', description: 'D', shortDescription: 'S', imageUrl: 'https://shop.example.test/p.jpg',
+    externalProductId: '168', sku: 'SKU-1', description: 'D', imageUrl: 'https://shop.example.test/p.jpg',
   })
   const body = JSON.parse(request.body) as Record<string, unknown>
   console.log(`precondition: body keys=${Object.keys(body).join(',')} ${request.method} ${request.path}`)
   assert.equal(request.method, 'POST')
   assert.equal(request.path, '/api/Product')
-  assert.deepEqual(Object.keys(body).sort(), ['Description', 'ID', 'ImageURL', 'SKU', 'ShortDescription'])
+  assert.deepEqual(Object.keys(body).sort(), ['Description', 'ID', 'ImageURL', 'SKU'])
   assert.equal(body.ID, 168)
   for (const meta of ['Name', 'EAN', 'Weight', 'Height', 'Width', 'Depth', 'CustomsDescription', 'CommodityCode', 'CountryOfManufacture']) {
     assert.equal(meta in body, false, `${meta} must not be in a content update`)
