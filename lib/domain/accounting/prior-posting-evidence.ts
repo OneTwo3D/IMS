@@ -1,4 +1,3 @@
-import { shadowNoticeOccupies } from '@/lib/security/producer-disposition-constants'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
@@ -102,9 +101,7 @@ export const PRIOR_ATTEMPT_LIVE_STATUSES = WORK_SLOT_STATUSES
  */
 export type PriorAttemptRow = LedgerStandingRow & {
   id: string
-  /** The shadow notice, which says why it was shadowed; absent reads as an owner hold. */
-  errorMessage?: string | null
-  /** When the row was produced; absent reads as occupying. */
+  /** When the row was produced; the earliest shadow is the one named. */
   createdAt?: Date | null
 }
 
@@ -130,7 +127,7 @@ export type PriorAttemptVerdict =
    * post it twice. The enqueue may SHADOW AGAIN while the hold still says shadow (a repeat counts an occurrence and writes nothing), and
    * REFUSES, with nothing sent, once the seam would send. There is no operator action that releases a shadow into a live posting.
    */
-  | { kind: 'held_shadow'; syncLogId: string; /** The shadow names another writer as owner (occupies whatever the clock says). */ ownerHold: boolean; /** When the shadow row was produced. */ createdAt: Date | null }
+  | { kind: 'held_shadow'; syncLogId: string }
   /** A FAILED row, or a CANCELLED one with no proof, and no document id: nothing can say whether its attempt landed. */
   | { kind: 'unresolved'; syncLogId: string }
 
@@ -195,11 +192,9 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
 
   // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
   // AFTER `unresolved`, on purpose: a failed or possibly-landed IMS attempt is the more useful thing to name and keeps the posting owed.
-  // Whether it OCCUPIES depends on the live-from instant, which is only known when the seam would send: the verdict carries what that decision needs
-  // (an owner hold, and when the shadow was produced), an owner-hold shadow first.
-  const shadows = rows.filter((row) => isShadowedObligation(row))
-  const shadow = shadows.find((row) => shadowNoticeOccupies(row.errorMessage)) ?? shadows[0]
-  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id, ownerHold: shadowNoticeOccupies(shadow.errorMessage), createdAt: shadow.createdAt ?? null }
+  // The EARLIEST shadow is the one named, so the verdict does not depend on the order the rows were read in.
+  const shadows = rows.filter((row) => isShadowedObligation(row)).sort((x, y) => (x.createdAt?.getTime() ?? 0) - (y.createdAt?.getTime() ?? 0))
+  if (shadows[0]) return { kind: 'held_shadow', syncLogId: shadows[0].id }
 
   return { kind: 'none' }
 }
@@ -228,7 +223,7 @@ export function priorAttemptsWhere(scope: {
 }
 
 /** The columns {@link classifyPriorAttempts} reads, as a Prisma `select`. */
-export const PRIOR_ATTEMPT_SELECT = { id: true, errorMessage: true, createdAt: true, ...LEDGER_STANDING_SELECT } as const
+export const PRIOR_ATTEMPT_SELECT = { id: true, createdAt: true, ...LEDGER_STANDING_SELECT } as const
 
 /**
  * "A COUNTERPART FOR THIS POSTING EXISTS OR WILL", as a Prisma predicate — the `live` and `posted`

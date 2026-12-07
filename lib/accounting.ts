@@ -1639,7 +1639,7 @@ export async function queueAccountingSyncTx(
     referenceId: params.referenceId,
   })
 
-  let priorShadow: { syncLogId: string; ownerHold: boolean; createdAt: Date | null } | undefined
+  let priorShadowSyncLogId: string | undefined
   if (params.idempotencyKey) {
     // o3d-d0pd: EVERY prior attempt for this key, in ANY status. Read through `tx`, so this runs
     // behind the follow-up scope lock taken immediately above and a concurrent enqueue for the same
@@ -1709,7 +1709,7 @@ export async function queueAccountingSyncTx(
     }
     // A SHADOW OCCUPIES THE SLOT: remember it. While the hold still says shadow the repeat is recorded as a shadow again (below); if the seam
     // would now send, the primitive throws HeldShadowOccupiedError before writing and the catch refuses.
-    if (verdict.kind === 'held_shadow') priorShadow = { syncLogId: verdict.syncLogId, ownerHold: verdict.ownerHold, createdAt: verdict.createdAt }
+    if (verdict.kind === 'held_shadow') priorShadowSyncLogId = verdict.syncLogId
     if (verdict.kind === 'unresolved') {
       // REFUSED, not decided — the posting is still owed. Written through `tx` so it shares the
       // caller's fate: a refusal recorded against a transaction that then rolls back would be a
@@ -1780,7 +1780,7 @@ export async function queueAccountingSyncTx(
         // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
         // money-attempt-provenance.ts. A row created without it is never recycled again.
         ...stampingCustodyOnCreate(),
-      }, { createInSavepoint: true, ...(priorShadow ? { priorShadow } : {}) })
+      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}) })
     // o3d-j625 r7: marked handled — posted by hand. Nothing written; not owed.
     //
     // o3d-j625 r18 (Codex round 17, HIGH 1): and a LIVE CLAIM is the other answer, which is NOT that. The

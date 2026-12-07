@@ -215,26 +215,26 @@ test('EVERY creator, and RETENTION: with the hold off, a recorded shadow of the 
   })
 })
 
-test('a no_grant shadow made AFTER live-from (a grant lost in P2, nobody else owned it) does not occupy: once the grant is back the same posting goes live, through the enqueue, the facade and the primitive', { skip }, async (t) => {
+test('a no_grant shadow occupies whenever it was made (no live-from, or made after the live-from instant before the grant was set): refused through the enqueue, the facade and the primitive', { skip }, async (t) => {
   const d = await deps()
   const ids = { tx: `HSHAD-cfg-${randomUUID()}`, fac: `HSHAD-cfgf-${randomUUID()}`, prim: `HSHAD-cfgp-${randomUUID()}` }
   t.after(() => cleanup(d.db, Object.values(ids)))
+  const { HeldShadowOccupiedError } = await import('../../lib/domain/accounting/sync-log-row.ts')
   await withSettings(d.db, async () => {
     for (const [id, key] of [[ids.tx, 'cfg-1'], [ids.fac, 'cfg-2']] as const) {
       const first = await withEnv(HELD, () => (id === ids.tx ? enqueueTx(d, id, key) : facade(d, id, key)))
       assert.equal(first.reason, 'shadowed', 'PRECONDITION: shadowed for want of a grant')
+      // NOT backdated: made after LIVE_ENV's live-from instant (2020), the "grant set late with a live-from already past" case.
       const after = await withEnv(LIVE_ENV, () => (id === ids.tx ? enqueueTx(d, id, key) : facade(d, id, key)))
-      assert.equal(after.queued, true, `${id}: the posting goes through, as on development`)
-      assert.deepEqual((await rowsOf(d, id)).map((r) => r.status), ['CANCELLED', 'PENDING'])
+      assert.equal(after.queued, false, `${id}: refused`)
+      assert.deepEqual((await rowsOf(d, id)).map((r) => r.status), ['CANCELLED'])
     }
-    await withEnv(HELD, () => d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
+    const make = () => d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
       connector: 'xero', type: 'INVOICE_PAYMENT', status: 'PENDING', referenceType: 'SalesOrder', referenceId: ids.prim, payload: { paymentId: 'p', paymentDate: '2026-06-01' },
-    })))
+    }))
+    await withEnv(HELD, make)
     await d.db.accountingSyncLog.deleteMany({ where: { referenceId: ids.prim } })
-    const live = await withEnv(LIVE_ENV, () => d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
-      connector: 'xero', type: 'INVOICE_PAYMENT', status: 'PENDING', referenceType: 'SalesOrder', referenceId: ids.prim, payload: { paymentId: 'p', paymentDate: '2026-06-01' },
-    })))
-    assert.ok(live.row, 'the durable no_grant shadow does not occupy either')
+    await withEnv(LIVE_ENV, async () => { await assert.rejects(make, (e: unknown) => e instanceof HeldShadowOccupiedError, 'and from the durable record after retention') })
   })
 })
 
@@ -276,13 +276,8 @@ test('a FOLLOW-UP enqueue over a shadow of the same work, after the hold lifts, 
   assert.equal(await d.db.activityLog.count({ where: { action: 'accounting_enqueue_refused_held_shadow', description: { contains: orderId } } }), 1)
 })
 
-// Backdate a subject's shadows (record and sync row) to before LIVE_ENV's live-from instant (2020-01-01), the state of a shadow made in the parallel run.
-async function backdate(d: Deps, referenceId: string) {
-  await d.db.$executeRaw`UPDATE outbound_shadow_writes SET first_produced_at = '2019-06-01T00:00:00' WHERE subject_id = ${referenceId}`
-  await d.db.$executeRaw`UPDATE accounting_sync_logs SET "createdAt" = '2019-06-01T00:00:00' WHERE "referenceId" = ${referenceId}`
-}
 
-test('THE DOCUMENTED PARALLEL RUN: a shadow made with NO grant and NO live-from (reason no_grant) occupies once the hold lifts, because it was produced before live-from; through the enqueue, the facade and (after retention) the durable record', { skip }, async (t) => {
+test('THE DOCUMENTED PARALLEL RUN: a shadow made with NO grant and NO live-from (reason no_grant) occupies once the hold lifts; through the enqueue, the facade and (after retention) the durable record', { skip }, async (t) => {
   const d = await deps()
   const ids = { tx: `HSHAD-par-${randomUUID()}`, fac: `HSHAD-parf-${randomUUID()}`, prim: `HSHAD-parp-${randomUUID()}` }
   t.after(() => cleanup(d.db, Object.values(ids)))
@@ -293,7 +288,6 @@ test('THE DOCUMENTED PARALLEL RUN: a shadow made with NO grant and NO live-from 
       assert.equal(first.reason, 'shadowed', 'PRECONDITION: shadowed for want of a grant, the agreed parallel-run state')
       const record = await d.db.outboundShadowWrite.findMany({ where: { subjectId: id }, select: { reason: true } })
       assert.deepEqual(record.map((r: { reason: string }) => r.reason), ['no_grant'])
-      await backdate(d, id)
       const after = await withEnv(LIVE_ENV, () => (id === ids.tx ? enqueueTx(d, id, key) : facade(d, id, key)))
       assert.equal(after.queued, false, `${id}: refused, the incumbent owns it`)
       assert.equal(after.reason, 'refused')
@@ -304,7 +298,6 @@ test('THE DOCUMENTED PARALLEL RUN: a shadow made with NO grant and NO live-from 
       connector: 'xero', type: 'INVOICE_PAYMENT', status: 'PENDING', referenceType: 'SalesOrder', referenceId: ids.prim, payload: { paymentId: 'p', paymentDate: '2026-06-01' },
     }))
     await withEnv(HELD, make)
-    await backdate(d, ids.prim)
     await d.db.accountingSyncLog.deleteMany({ where: { referenceId: ids.prim } })
     await withEnv(LIVE_ENV, async () => { await assert.rejects(make, (e: unknown) => e instanceof HeldShadowOccupiedError) })
   })
@@ -333,7 +326,14 @@ test('SUBJECT-LEVEL: once the hold stops shadowing, an EDITED document (new payl
     assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: orderId } }), 1, 'nothing written')
     assert.ok((await document('SALES_INVOICE', 'SalesOrder', otherId, 10)).row, 'CONTROL: another order with the same content is created')
   })
+  // An UPDATE shadow shares the bill's operation but is not a create: it does not occupy one.
+  const updateOnly = `HSHAD-upd-${randomUUID()}`
+  t.after(() => cleanup(d.db, [updateOnly]))
+  await withEnv(OWNED_ELSEWHERE, () => d.db.$transaction(async (tx: Tx) => d.createAccountingSyncLogRow(tx, {
+    connector: 'xero', type: 'PURCHASE_INVOICE_UPDATE', status: 'PENDING', referenceType: 'PurchaseInvoice', referenceId: updateOnly, payload: { date: '2026-06-01', total: 3 },
+  })))
   await withEnv(LIVE_ENV, async () => {
+    assert.ok((await document('PURCHASE_INVOICE', 'PurchaseInvoice', updateOnly, 10)).row, 'an update shadow does not occupy a create')
     await assert.rejects(() => document('PURCHASE_INVOICE', 'PurchaseInvoice', billId, 12), (e: unknown) => e instanceof HeldShadowOccupiedError, 'the edited bill is the same bill')
     assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: billId } }), 1, 'nothing written')
   })
