@@ -57,6 +57,12 @@ export class DateUnknownPayloadNotShadowedError extends Error {
  * a live row beside the shadow would double-post what the incumbent owns. Thrown BEFORE anything is written, so the caller's
  * transaction is intact; the two enqueues turn it into a refusal with nothing sent.
  */
+/**
+ * The sync types that CREATE a document, one per subject: a sales invoice (subject: the sales order), a bill (the purchase invoice), a sales and a
+ * supplier credit note (the refund, the supplier credit note). A shadow of any content for the same subject and operation occupies it.
+ */
+export const SUBJECT_OCCUPIED_SYNC_TYPES: ReadonlySet<string> = new Set(['SALES_INVOICE', 'PURCHASE_INVOICE', 'CREDIT_NOTE', 'PURCHASE_CREDIT_NOTE'])
+
 export class HeldShadowOccupiedError extends Error {
   constructor(public readonly priorShadowSyncLogId: string, public readonly verdict: 'live' | 'legacy') {
     super(`A shadow (sync row ${priorShadowSyncLogId}) already holds this posting and the hold no longer shadows it (${verdict}). Nothing was queued.`)
@@ -213,6 +219,10 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
       payload: { type: String(data.type), payload: data.payload },
+      type: String(data.type),
+      // A document-creating type has ONE document per subject: a shadow of any content for it occupies (the payload-hashed keys of an edited order are new
+      // keys and new digests, so identity by content or key would walk past the shadow and post a second document once the hold stops shadowing).
+      subjectLevel: SUBJECT_OCCUPIED_SYNC_TYPES.has(String(data.type)),
       ...(typeof eventKey === 'string' && eventKey !== '' ? { idempotencyKey: eventKey } : {}),
     })
     if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(the sync row has expired; shadow record ${found.id})`, verdict.kind)

@@ -4,6 +4,9 @@
  */
 
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
+import { recordHeldShadowRefusal } from '@/lib/domain/accounting/held-shadow-refusal'
+import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { accountingPostingKey } from '@/lib/accounting/posting-key'
 import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import { db } from '@/lib/db'
 import { activeAccountingIdProvenance } from '@/lib/connectors/accounting-id-provenance'
@@ -353,6 +356,8 @@ export async function queueXeroSync(params: {
             referenceId: params.referenceId, blockingSyncLogId: verdict.syncLogId,
           },
         }).catch(() => { /* logging must never turn a refusal into a throw */ })
+        // An inbox row for the operator to hand-post against and mark handled (one per posting key).
+        await recordHeldShadowRefusal(db as unknown as PostingRefusalClient, accountingPostingKey(params), verdict.syncLogId)
         return { queued: false, reason: 'refused' }
       }
       // REFUSED, not decided: a failed attempt that may have landed. The posting is still owed and the

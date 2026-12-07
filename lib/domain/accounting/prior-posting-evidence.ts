@@ -1,4 +1,3 @@
-import { shadowNoticeOccupies } from '@/lib/security/producer-disposition-constants'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
@@ -100,7 +99,11 @@ export const PRIOR_ATTEMPT_LIVE_STATUSES = WORK_SLOT_STATUSES
  * the whole {@link LedgerStandingRow} is REQUIRED, so a caller that did not load `settlementBasis`
  * fails `tsc` rather than reading an operator's assertion as a connector's answer.
  */
-export type PriorAttemptRow = LedgerStandingRow & { id: string; /** The shadow notice, which says why it was shadowed; absent reads as occupying. */ errorMessage?: string | null }
+export type PriorAttemptRow = LedgerStandingRow & {
+  id: string
+  /** When the row was produced; the earliest shadow is the one named. */
+  createdAt?: Date | null
+}
 
 export type PriorAttemptVerdict =
   /** No row for this key. The enqueue may write one. */
@@ -189,8 +192,9 @@ export function classifyPriorAttempts(rows: readonly PriorAttemptRow[]): PriorAt
 
   // A shadow is not proof that nothing is in the ledger, and it is not an attempt anyone can resolve: it OCCUPIES the slot (see the verdict).
   // AFTER `unresolved`, on purpose: a failed or possibly-landed IMS attempt is the more useful thing to name and keeps the posting owed.
-  const shadow = rows.find((row) => isShadowedObligation(row) && shadowNoticeOccupies(row.errorMessage))
-  if (shadow) return { kind: 'held_shadow', syncLogId: shadow.id }
+  // The EARLIEST shadow is the one named, so the verdict does not depend on the order the rows were read in.
+  const shadows = rows.filter((row) => isShadowedObligation(row)).sort((x, y) => (x.createdAt?.getTime() ?? 0) - (y.createdAt?.getTime() ?? 0))
+  if (shadows[0]) return { kind: 'held_shadow', syncLogId: shadows[0].id }
 
   return { kind: 'none' }
 }
@@ -219,7 +223,7 @@ export function priorAttemptsWhere(scope: {
 }
 
 /** The columns {@link classifyPriorAttempts} reads, as a Prisma `select`. */
-export const PRIOR_ATTEMPT_SELECT = { id: true, errorMessage: true, ...LEDGER_STANDING_SELECT } as const
+export const PRIOR_ATTEMPT_SELECT = { id: true, createdAt: true, ...LEDGER_STANDING_SELECT } as const
 
 /**
  * "A COUNTERPART FOR THIS POSTING EXISTS OR WILL", as a Prisma predicate — the `live` and `posted`
@@ -350,5 +354,28 @@ export function describeHeldShadowOccupied(params: {
   return `NOTHING WAS SENT. This ${params.type} for ${params.referenceType} ${params.referenceId} was held during the parallel run `
     + `(shadow sync row ${params.syncLogId}): the incumbent system owns this posting. Reconcile it against the accounting system, `
     + 'do not re-post it from IMS. IMS will not queue it live beside the shadow, because the incumbent has most likely posted it already '
-    + 'and a second document would double-count it.'
+    + 'and a second document would double-count it. '
+    + HELD_SHADOW_OPERATOR_NEXT_STEP
+}
+
+/**
+ * What the operator does about a refused posting that sits over a shadow. This also covers the genuinely new posting the rule cannot tell apart from
+ * the shadowed one (a fixed key reused across the go-live instant, a document date edited across it): the refusal is the safe answer and the
+ * ledger is the judge.
+ */
+export const HELD_SHADOW_OPERATOR_NEXT_STEP = withLedgerCheck(
+  'If the document is already there, nothing more is needed. If it is genuinely missing, post it there by hand and mark '
+  + 'the posting handled in IMS; there is no button that sends it from IMS.',
+)
+
+/** The remedy text on the posting refusal for a posting that sits over a shadow (named by its sync row or shadow record). */
+export function heldShadowRemedy(shadowRef: string): string {
+  return `This posting was held during the parallel run (shadow sync row ${shadowRef}): the incumbent system owns it. `
+    + `Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`
+}
+
+/** The activity-log description for a follow-up answered as settled because a shadow of the same work is on record. */
+export function describeHeldShadowFollowUp(params: { type: string; referenceType: string; referenceId: string }): string {
+  return `NOTHING WAS SENT. This ${params.type} for ${params.referenceType} ${params.referenceId} was held during the parallel run (a shadow of the same work is on record): `
+    + `the incumbent system owns this posting. Reconcile it against the accounting system; do not re-post it from IMS. ${HELD_SHADOW_OPERATOR_NEXT_STEP}`
 }

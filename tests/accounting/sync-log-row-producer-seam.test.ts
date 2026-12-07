@@ -44,10 +44,10 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promis
   })
 }
 
-type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number }
+type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number; durableSql: string[]; shadowUpsertSql: string[] }
 
 function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean } = {}) {
-  const recorded: Recorded = { creates: [], shadowUpserts: 0 }
+  const recorded: Recorded = { creates: [], shadowUpserts: 0, durableSql: [], shadowUpsertSql: [] }
   const client = {
     accountingSyncLog: {
       create: async ({ data }: { data: Record<string, unknown> }) => {
@@ -61,6 +61,8 @@ function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | '
     $queryRaw: async (query: { strings?: readonly string[] }) => {
       const text = (query.strings ?? []).join('?')
       if (!text.includes('outbound_shadow_writes')) return []
+      if (text.includes('shadow_of_work')) recorded.durableSql.push(text)
+      else recorded.shadowUpsertSql.push(text)
       if (text.includes('shadow_of_work')) return options.durableShadow ? [{ id: 'shadow-durable', accounting_sync_log_id: null, shadow_of_work: true }] : []
       recorded.shadowUpserts += 1
       if (options.shadowTable === 'fails') throw new Error('relation "outbound_shadow_writes" does not exist')
@@ -256,25 +258,61 @@ test('unresolved OUTRANKS held_shadow: a failed IMS attempt that may have landed
   assert.deepEqual(classifyPriorAttempts([failed, shadow]), { kind: 'unresolved', syncLogId: 'row-failed' })
 })
 
-test('only a shadow whose reason means ANOTHER WRITER owns the work occupies: configuration-failure shadows (no grant, unreadable grant, no cut-off) let the posting through', async () => {
-  const { PRODUCER_REASON_TEXT, PRODUCER_REASONS, shadowReasonOccupies, shadowNoticeOccupies, producerShadowNotice } = await import('@/lib/security/producer-disposition-constants')
-  const occupying = ['before_cutoff', 'not_ims_owned', 'obligation_before_cutoff']
-  const configuration = ['no_grant', 'unreadable_grant', 'no_cutoff', 'unreadable_cutoff', 'attestation_missing', 'invalid_input', 'unreadable']
-  for (const reason of occupying) assert.equal(shadowReasonOccupies(reason), true, reason)
-  for (const reason of configuration) assert.equal(shadowReasonOccupies(reason), false, reason)
-  assert.equal(shadowReasonOccupies('live'), false)
-  // The row stores the notice, not the code: the classifier reads the reason out of it, for every reason the vocabulary has.
-  for (const reason of PRODUCER_REASONS) {
-    if (reason === 'live') continue
-    const notice = producerShadowNotice({ connector: 'xero', reason, owner: 'xeroom' } as never)
-    assert.equal(shadowNoticeOccupies(notice), shadowReasonOccupies(reason), `notice for ${reason}: ${PRODUCER_REASON_TEXT[reason]}`)
-  }
-  const shadow = (errorMessage: string | undefined) => ({ id: 'row-shadow', status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(errorMessage === undefined ? {} : { errorMessage }) })
-  const noGrant = producerShadowNotice({ connector: 'xero', reason: 'no_grant', owner: 'qoblex-native' } as never)
-  const beforeCutoff = producerShadowNotice({ connector: 'xero', reason: 'before_cutoff', owner: 'qoblex-native' } as never)
-  assert.deepEqual(classifyPriorAttempts([shadow(noGrant)]), { kind: 'none' }, 'a no_grant shadow lets the posting through, as on development')
-  assert.deepEqual(classifyPriorAttempts([shadow(beforeCutoff)]), { kind: 'held_shadow', syncLogId: 'row-shadow' })
-  assert.deepEqual(classifyPriorAttempts([shadow(undefined)]), { kind: 'held_shadow', syncLogId: 'row-shadow' }, 'no message: conservative')
+test('EVERY shadow occupies, whatever its reason and whenever it was made; with several, the EARLIEST is named whatever order they were read in', () => {
+  const shadow = (id: string, createdAt?: Date) => ({ id, status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true, settlementBasis: 'HELD_SHADOW', ...(createdAt ? { createdAt } : {}) })
+  const early = shadow('early', new Date('2026-12-01T00:00:00Z'))
+  const late = shadow('late', new Date('2026-12-20T00:00:00Z'))
+  assert.deepEqual(classifyPriorAttempts([late, early]), { kind: 'held_shadow', syncLogId: 'early' })
+  assert.deepEqual(classifyPriorAttempts([early, late]), { kind: 'held_shadow', syncLogId: 'early' })
+})
+
+test('the primitive refuses over a prior shadow however the clock stands: legacy, and live with the live-from instant already past (shadow made after it, no grant yet)', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  const liveEnv = { [PRODUCER_HOLD_ENFORCED_ENV]: 'xero', XERO_WRITE_ALLOWED_TENANT: '4f7f0c6e-1111-4222-8333-944455556666', XERO_WRITES_LIVE_FROM: '2020-01-01T00:00:00Z' }
+  await withEnv({}, async () => {
+    await assert.rejects(() => create(recordingClient().client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' }), (e: unknown) => e instanceof HeldShadowOccupiedError)
+  })
+  await withEnv(liveEnv, async () => {
+    await assert.rejects(() => create(recordingClient().client as never, row() as never, { priorShadowSyncLogId: 'row-shadow' }), (e: unknown) => e instanceof HeldShadowOccupiedError && e.verdict === 'live')
+  })
+})
+
+test('SUBJECT-LEVEL OCCUPANCY: a document-creating type asks for a shadow of ANY content for the subject (an edited order has a new payload key and digest); other types still match by digest and key', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  await withEnv({}, async () => {
+    for (const [type, referenceType] of [['SALES_INVOICE', 'SalesOrder'], ['PURCHASE_INVOICE', 'PurchaseInvoice'], ['CREDIT_NOTE', 'SalesOrderRefund'], ['PURCHASE_CREDIT_NOTE', 'SupplierCreditNote']] as const) {
+      const { client, recorded } = recordingClient({ durableShadow: true })
+      await assert.rejects(
+        () => create(client as never, row({ type, referenceType, referenceId: 'x-1', payload: { date: '2026-06-01', _idempotencyKey: 'sales-invoice:x-1:EDITED-HASH', amount: 99 } }) as never),
+        (error: unknown) => error instanceof HeldShadowOccupiedError, type,
+      )
+      assert.equal(recorded.creates.length, 0, `${type}: nothing written`)
+      assert.equal(recorded.durableSql.length, 1)
+      assert.ok(!/payload_digest/.test(recorded.durableSql[0]!), `${type}: the question names no payload digest`)
+      assert.ok(!/keyDigest/.test(recorded.durableSql[0]!), `${type}: and no key`)
+    }
+    // Control: a non-document type keeps the content-and-key identity.
+    const { client, recorded } = recordingClient()
+    await create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'x-2', payload: { paymentId: 'p', paymentDate: '2026-06-01', _idempotencyKey: 'k' } }) as never)
+    assert.ok(/payload_digest/.test(recorded.durableSql[0]!) && /keyDigest/.test(recorded.durableSql[0]!))
+    // Control: the same edited invoice with no shadow behind it is created.
+    const control = recordingClient()
+    assert.ok((await create(control.client as never, row({ type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'x-3' }) as never)).row)
+  })
+})
+
+test('the durable question carries no clock and no reason filter; subject-level asks for the sync type', async () => {
+  const { createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  const liveEnv = { [PRODUCER_HOLD_ENFORCED_ENV]: 'xero', [OUTBOUND_GRANT_ENV.xero]: TENANT, [PRODUCER_CUTOFF_ENV.xero]: '2020-01-01T00:00:00Z' }
+  await withEnv(liveEnv, async () => {
+    const { client, recorded } = recordingClient()
+    await create(client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'c-1', payload: { paymentId: 'p', paymentDate: '2026-06-01' } }) as never)
+    assert.ok(!/first_produced_at </.test(recorded.durableSql[0]!) && !/reason IN/.test(recorded.durableSql[0]!))
+    assert.ok(!/summary ->> 'type'/.test(recorded.durableSql[0]!), 'content-and-key identity needs no type term')
+    const doc = recordingClient()
+    await create(doc.client as never, row({ type: 'PURCHASE_INVOICE', referenceType: 'PurchaseInvoice', referenceId: 'c-2' }) as never)
+    assert.ok(/summary ->> 'type'/.test(doc.recorded.durableSql[0]!), 'subject-level: the type is compared')
+  })
 })
 
 test('production never skips the durable read: a client that cannot be asked THROWS unless a test run has opted in to structural doubles', async () => {

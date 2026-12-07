@@ -12,6 +12,7 @@ import { wmsConnectorIdsFor } from '@/lib/connectors/wms/producer-seam'
 import { ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS } from '@/lib/domain/integrations/outbox-admin'
 import { INTEGRATION_OUTBOX_STATUS } from '@/lib/domain/integrations/outbox'
 import { outboxInternalOperationsOf } from '@/lib/domain/integrations/outbox-registry'
+import { shadowSummary } from '@/lib/domain/accounting/sync-log-row'
 import { attachShadowSyncLog, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { explainProducerDisposition, parseProducerCutoff, type ProducerDecision } from '@/lib/security/producer-disposition'
 import {
@@ -492,7 +493,7 @@ async function retireXeroSyncLog(tx: Prisma.TransactionClient, item: RetirementI
       subjectType: row.referenceType,
       subjectId: row.referenceId,
       payload: { type: row.type, payload: row.payload },
-      summary: { type: row.type, connector: 'xero', retired: true },
+      summary: { ...shadowSummary({ type: row.type, connector: 'xero', payload: row.payload } as never), retired: true },
       decision: retirementDecision(destination, operation, scope, now),
     })
     await lockOrderForRow(tx, row)
