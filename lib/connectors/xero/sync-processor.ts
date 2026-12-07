@@ -367,6 +367,17 @@ function couponTotalsMismatchHook(orderId: string): CouponTotalsMismatchHook {
   }
 }
 
+/**
+ * The claim fence asked before EACH store-credit allocation is sent (settleStoreCreditAllocations calls it immediately before every allocation request). It lives here, outside
+ * processEntry, because the allocation request itself is made by that function and not inline in the processor's switch.
+ */
+function storeCreditAllocationFence(lease: RemoteWriteLease): () => Promise<{ ok: true } | { ok: false; error: string }> {
+  return async () => {
+    const fence = await lease.fenceBeforeRemoteWrite('sales-invoice-store-credit-allocation')
+    return fence.ok ? { ok: true } : { ok: false, error: fence.result.error ?? 'the claim on this row could not be re-taken' }
+  }
+}
+
 type StoreCreditPrep =
   | { ok: false; error: string }
   | { ok: true; settlement: Extract<Awaited<ReturnType<typeof prepareStoreCreditSettlement>>, { ok: true }> | null; deps: ReturnType<typeof liveStoreCreditSettlementDeps> | null }
@@ -7791,10 +7802,7 @@ export async function processClaimedEntry(
           storeCreditSettlement.allocations,
           { invoiceId: invoiceResult.invoiceId, date: payload.date as string },
           storeCreditDeps,
-          async () => {
-            const allocationFence = await lease.fenceBeforeRemoteWrite('sales-invoice-store-credit-allocation')
-            return allocationFence.ok ? { ok: true as const } : { ok: false as const, error: allocationFence.result.error ?? 'the claim on this row could not be re-taken' }
-          },
+          storeCreditAllocationFence(lease),
         )
         await reportStoreCreditSettlement(referenceId, String(payload.invoiceNumber ?? invoiceResult.invoiceNumber ?? ''), storeCreditSettlement, outcomes)
       }
