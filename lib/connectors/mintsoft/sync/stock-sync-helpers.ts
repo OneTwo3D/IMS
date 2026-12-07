@@ -474,9 +474,10 @@ export type MintsoftAlignDownInput = {
    */
   openAsnPendingQty: number
   /**
-   * Set (the operator sentence) while ASN creation from IMS is shadowed by the producer-side hold: ASNs are then made by hand in the warehouse's
-   * system and IMS holds no map of them, so `openAsnPendingQty` reads zero whether or not stock is inbound. Absence of an ASN is not evidence of
-   * none: the plan holds rather than writing off what may be receipt timing. Absent / null = ASNs are created by IMS and the map is complete.
+   * Set (the operator sentence) only for a product with an open or recently received IMS-side purchase-order / transfer receipt into this warehouse
+   * WHILE ASN creation from IMS is shadowed by the producer-side hold. ASNs are then made by hand and IMS holds no map of them, so
+   * `openAsnPendingQty` reads zero whether or not stock is inbound; for such a product that is not evidence of none, and the plan holds (after the
+   * in-flight and unlinked gates, so their records are still written). Every other product aligns as without the hold. Absent / null = no hold.
    */
   asnCreateShadowNotice?: string | null
   /**
@@ -632,13 +633,6 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
     }
   }
 
-  if (input.asnCreateShadowNotice) {
-    return {
-      action: 'hold',
-      reason: `Inbound ASNs for this product cannot be known while ASN creation is held (${input.asnCreateShadowNotice}): an ASN made by hand in the warehouse's system is not in IMS, so the lower Mintsoft balance may be receipt timing, not shrinkage. Align-down resumes when IMS creates the ASNs itself.`,
-    }
-  }
-
   if (input.openAsnPendingQty > 0) {
     return {
       action: 'hold',
@@ -659,6 +653,13 @@ export function planMintsoftAlignDown(input: MintsoftAlignDownInput): MintsoftAl
       action: 'hold',
       reason: `${input.unlinkedOrderQty} unit(s) of this product are allocated to open orders with no IMS push link to Mintsoft (an order the woo-mintsoft bridge sent may already be despatched at the WMS but not yet recorded as shipped in IMS). Align-down resumes once those orders are shipped, cancelled or linked.`,
       gate: 'unlinked',
+    }
+  }
+
+  if (input.asnCreateShadowNotice) {
+    return {
+      action: 'hold',
+      reason: `This product has an open or recently received IMS purchase-order or transfer receipt into this warehouse, and ASN creation is held (${input.asnCreateShadowNotice}): the ASN for it may have been made by hand in the warehouse's system and is not in IMS, so the lower Mintsoft balance may be receipt timing, not shrinkage. Align-down resumes when IMS creates the ASNs itself.`,
     }
   }
 

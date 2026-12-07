@@ -1211,7 +1211,7 @@ function recordedAmountOf(value: unknown): number | null {
  */
 type AccountingSettingsChart = Awaited<ReturnType<typeof import('@/lib/accounting').getAccountingSettingsFor>>['connector']
 
-async function shadowedA2JournalIds(
+export async function shadowedA2JournalIds(
   tx: Prisma.TransactionClient,
   order: { allocationBatchAmount?: unknown; allocationBatchPasses?: unknown } | null,
   activeConnector: string,
@@ -1290,8 +1290,13 @@ async function recordShadowedOrphanReversal(
       ],
     },
   }
-  await queueAccountingSyncTx(tx, { ...shadowRequest, reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported } })
-  const recorded = (await known()) > 0 || before > 0
+  const enqueueReturned = await queueAccountingSyncTx(tx, { ...shadowRequest, reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported } })
+  // ONLY A SHADOWED ANSWER COUNTS. The verdict above and the enqueue's own are two reads: if the hold moved between them the enqueue may have
+  // written a LIVE row for a debit the incumbent owns, and committing it would post that to the ledger. Throwing rolls the transaction back.
+  if (outcome.outcome?.queued === true || (outcome.outcome === undefined && enqueueReturned === true)) {
+    throw new Error(`Allocation reversal for order ${input.orderRef} was queued LIVE although the order's A2 debit is the incumbent's (the producer hold changed during the call); the change is rolled back, retry it`)
+  }
+  const recorded = outcome.outcome?.reason === 'shadowed' && ((await known()) > 0 || before > 0)
   await tx.activityLog.create({
     data: {
       entityType: 'SALES_ORDER',

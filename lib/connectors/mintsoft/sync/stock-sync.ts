@@ -2549,6 +2549,42 @@ async function getOpenAsnPendingQty(binding: SyncBinding, productId: string): Pr
 }
 
 /**
+ * How far back an IMS-side receipt still counts as "recent" for the ASN-creation hold (days). Conservative: it covers the window in which the
+ * warehouse's own book-in for a hand-made ASN can still lag an operator's receipt in IMS (the receipt-timing gap align-down must not write off).
+ */
+export const ASN_SHADOW_RECENT_RECEIPT_DAYS = 14
+
+/**
+ * While ASN creation is shadowed, IMS cannot see the ASNs made by hand. The only way IMS on-hand runs ahead of the warehouse through receipt timing is
+ * an IMS-side receipt (purchase order or transfer) into this warehouse that the warehouse has not booked in: a purchase-order line still open
+ * (not fully received, order not cancelled or closed) with this warehouse as destination, a transfer line still in transit to it, or a receipt movement
+ * into it within ASN_SHADOW_RECENT_RECEIPT_DAYS. Returns the shadow notice for such a product and null otherwise (including when ASN creation is live),
+ * so every other product aligns down exactly as it does without the hold.
+ */
+export async function asnShadowNoticeForProduct(warehouseId: string, productId: string, now = new Date()): Promise<string | null> {
+  const notice = mintsoftAsnCreateShadowNotice()
+  if (!notice) return null
+  const since = new Date(now.getTime() - ASN_SHADOW_RECENT_RECEIPT_DAYS * 24 * 60 * 60 * 1000)
+  const [poLines, transferLine, recent] = await Promise.all([
+    db.purchaseOrderLine.findMany({
+      where: { productId, po: { destinationWarehouseId: warehouseId, status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'] } } },
+      select: { qty: true, qtyReceived: true },
+      take: 200,
+    }),
+    db.stockTransferLine.findFirst({
+      where: { productId, transfer: { toWarehouseId: warehouseId, status: 'IN_TRANSIT' } },
+      select: { id: true },
+    }),
+    db.stockMovement.findFirst({
+      where: { productId, toWarehouseId: warehouseId, type: { in: ['PURCHASE_RECEIPT', 'TRANSFER_IN'] }, createdAt: { gte: since } },
+      select: { id: true },
+    }),
+  ])
+  const openPo = poLines.some((line) => Number(line.qtyReceived) < Number(line.qty))
+  return openPo || transferLine || recent ? notice : null
+}
+
+/**
  * 6oyu.1: auto-correct a NEGATIVE Mintsoft delta (IMS holds more than the WMS)
  * by posting a downward stock adjustment against the binding's align-down
  * adjustment reason. All safety gates live in planMintsoftAlignDown; the write
@@ -2666,7 +2702,7 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
     ...(reasonState.inventoryAccountMissing ? { inventoryAccountMissing: true } : {}),
     thresholds: parseMintsoftThresholds(params.binding.discrepancyThresholds),
     openAsnPendingQty,
-    asnCreateShadowNotice: mintsoftAsnCreateShadowNotice(),
+    asnCreateShadowNotice: await asnShadowNoticeForProduct(params.binding.warehouseId, params.productId),
     inFlightDispatchQty: inFlightDispatch.qty,
     unlinkedOrderQty: inFlightDispatch.unlinkedQty,
     ignoredDiscrepancy: ignoredDiscrepancy != null,

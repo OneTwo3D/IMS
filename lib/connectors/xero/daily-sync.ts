@@ -3198,7 +3198,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           ],
         },
         select: {
-          id: true, orderNumber: true, externalOrderNumber: true, status: true, noRefundClosedAt: true, allocationBatchAmount: true, allocationReversalAmount: true,
+          id: true, orderNumber: true, externalOrderNumber: true, status: true, noRefundClosedAt: true, allocationBatchAmount: true, allocationBatchPasses: true, allocationReversalAmount: true,
           shipments: { select: { allocatedReliefAmount: true } },
           refunds: { select: { allocatedReliefAmount: true } },
         },
@@ -3225,6 +3225,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           shadowedReversalOrderIds = new Set((await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrder', exactIds: openCandidates.map((order) => order.id), operations: [destinationAndOperationForSyncType('ALLOCATION_REVERSAL')?.operation ?? 'inventory.journals'], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }], { onePerSubject: true })).map((record) => record.subjectId))
         } catch (e) {
           result.errors.push(`Group A1 Allocated reversal retry: the shadow record of the orders' reversals could not be read (${String(e)}); every open order is retried as before`)
+        }
+      }
+      // ...and only where the WHOLE A2 debit is the incumbent's (every journal durably shadowed): a debit IMS posted itself keeps being retried.
+      if (shadowedReversalOrderIds.size > 0) {
+        const { shadowedA2JournalIds } = await import('@/lib/domain/sales/allocation-service')
+        for (const order of openCandidates) {
+          if (!shadowedReversalOrderIds.has(order.id)) continue
+          if (!(await shadowedA2JournalIds(db as never, order, 'xero'))) shadowedReversalOrderIds.delete(order.id)
         }
       }
       const open = openCandidates.filter((order) => !shadowedReversalOrderIds.has(order.id))

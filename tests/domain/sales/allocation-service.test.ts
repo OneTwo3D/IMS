@@ -6087,3 +6087,12 @@ test('control: with the hold not enforced the reversal is not recorded as a shad
   assert.match(String(refused[0].description), /incumbent accounting system owns that debit and the reversal of it/)
   assert.doesNotMatch(String(refused[0].description), /by hand if the debit is real/)
 })
+
+test('if the enqueue QUEUES the shadowed-debit reversal live (the hold moved between the verdict and the enqueue) the change is rolled back, not committed', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue('writes')
+  await assert.rejects(
+    () => withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' })),
+    /queued LIVE/,
+  )
+})
