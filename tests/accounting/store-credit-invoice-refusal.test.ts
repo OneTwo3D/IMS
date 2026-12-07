@@ -4,9 +4,13 @@ import test, { mock } from 'node:test'
 
 import { LEDGER_CHECK_PREAMBLE } from '@/lib/domain/accounting/hand-post-instruction'
 import { claimHeldFrom } from '@/lib/domain/accounting/sync-claim-fence'
+import { toDecimal } from '@/lib/domain/math/decimal'
 import {
   orderCarriesStoreCredit,
   storeCreditCreditNotePosterError,
+  storeCreditFollowUpPosterError,
+  storeCreditSettlementPlanMismatchError,
+  storeCreditSettlementPlanMissingError,
   storeCreditInvoicePosterError,
   storeCreditInvoiceQueuedNotice,
   storeCreditInvoiceRefusalReason,
@@ -19,8 +23,8 @@ import {
  */
 
 type Row = { customerId: string | null; status: string; storeCreditForeign: unknown; storeCreditAssessment?: unknown }
-const state: { row: Row | null; refundRow: { order: { storeCreditForeign: unknown; storeCreditAssessment?: unknown } } | null | 'throw'; retired: number } = {
-  row: null, refundRow: null, retired: 0,
+const state: { row: Row | null; refundRow: { order: { storeCreditForeign: unknown; storeCreditAssessment?: unknown } } | null | 'throw'; retired: number; settings: Record<string, string> } = {
+  row: null, refundRow: null, retired: 0, settings: {},
 }
 
 mock.module('@/lib/db', {
@@ -29,6 +33,7 @@ mock.module('@/lib/db', {
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
         fn({
           $queryRaw: async () => [],
+          setting: { findUnique: async ({ where }: { where: { key: string } }) => (where.key in state.settings ? { value: state.settings[where.key] } : null) },
           salesOrder: { findUnique: async ({ where }: { where: { id: string } }) => (where.id === 'order-of-refund' ? (state.refundRow as { order: unknown }).order : state.row) },
           salesOrderRefund: {
             findUnique: async () => {
@@ -60,6 +65,7 @@ test.beforeEach(() => {
   state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '0.0000' }
   state.refundRow = null
   state.retired = 0
+  state.settings = {}
 })
 
 test('CONTROL: an order with NO store credit posts (the rig can say yes)', async () => {
@@ -181,4 +187,87 @@ test('operator text is single-sourced, conditional, and states nothing the evide
   for (const text of [reason, storeCreditCreditNotePosterError()]) {
     assert.ok(text.includes(LEDGER_CHECK_PREAMBLE), 'the ledger-check preamble is in front of the hand-post instruction')
   }
+})
+
+/* ---------------------------------------------------------------------------------------------------------------------------------------
+ * STORE-CREDIT SETTLEMENT (switch `xero_store_credit_settlement_enabled`). OFF = every test above, byte for byte. ON lifts exactly the three refusals
+ * and the payment gate for an order that CARRIES credit and arrives with the plan that accounts for it; nothing else.
+ * ------------------------------------------------------------------------------------------------------------------------------------- */
+
+
+const SWITCH = 'xero_store_credit_settlement_enabled'
+const CREDIT_ROW: Row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '12.0000' }
+
+test('SETTLEMENT OFF: a plan on the payload does not lift the refusal, and the text is the unchanged one (parity)', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.row = CREDIT_ROW
+  for (const settings of [{}, { [SWITCH]: 'false' }, { [SWITCH]: 'TRUE' }, { [SWITCH]: '1' }] as Array<Record<string, string>>) {
+    state.settings = settings
+    const result = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12') })
+    assert.equal(result.post, false, JSON.stringify(settings))
+    assert.equal(result.post === false && result.result.error, storeCreditInvoicePosterError(), JSON.stringify(settings))
+  }
+})
+
+test('SETTLEMENT ON: an order that carries credit posts when its plan accounts for exactly that credit', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.settings = { [SWITCH]: 'true' }
+  state.row = CREDIT_ROW
+  const result = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12') })
+  assert.equal(result.post, true)
+  assert.equal(result.post === true && result.customerId, 'cust-1')
+  // The same to the penny, in another spelling.
+  assert.equal((await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12.00') })).post, true)
+})
+
+test('SETTLEMENT ON: no plan, or a plan for a different amount, or a plan for credit the order does not carry, is refused with NOTHING SENT', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.settings = { [SWITCH]: 'true' }
+  state.row = CREDIT_ROW
+  const noPlan = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: null })
+  assert.equal(noPlan.post === false && noPlan.result.error, storeCreditSettlementPlanMissingError())
+  const different = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('11.00') })
+  assert.equal(different.post === false && different.result.error, storeCreditSettlementPlanMismatchError())
+  state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '0.0000' }
+  const phantom = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12') })
+  assert.equal(phantom.post === false && phantom.result.error, storeCreditSettlementPlanMismatchError(), 'a plan for credit the order does not carry would book a liability that is not owed')
+  assert.match(storeCreditSettlementPlanMissingError(), /^BEFORE acting on this: [\s\S]*NOTHING WAS SENT/)
+  assert.equal(state.retired, 0)
+})
+
+test('SETTLEMENT ON: an UPDATE of a credit order is still refused (it passes no plan), and a REVIEW hold is refused even with a plan', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.settings = { [SWITCH]: 'true' }
+  state.row = CREDIT_ROW
+  const update = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD)
+  assert.equal(update.post === false && update.result.error, storeCreditInvoicePosterError())
+  state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '12.0000', storeCreditAssessment: 'REVIEW_REQUIRED' }
+  const review = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12') })
+  assert.equal(review.post === false && review.result.error, storeCreditInvoicePosterError('REVIEW'))
+  // An unreadable credit amount stays a refusal (it fails closed on the plan comparison, never reads as "no credit").
+  state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: 'garbage' }
+  const garbage = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: toDecimal('12') }).then((r) => r.post, () => 'threw')
+  assert.notEqual(garbage, true)
+})
+
+test('SETTLEMENT ON: the refund credit note of a credit order is no longer refused (it is the refund amount); review holds and OFF still are', async () => {
+  const { guardStoreCreditCreditNote } = await processor()
+  state.refundRow = { order: { storeCreditForeign: '12.0000' } }
+  assert.equal((await guardStoreCreditCreditNote('SalesOrderRefund', 'refund-1'))?.error, storeCreditCreditNotePosterError(), 'OFF: refused as before')
+  state.settings = { [SWITCH]: 'true' }
+  assert.equal(await guardStoreCreditCreditNote('SalesOrderRefund', 'refund-1'), null, 'ON: posts')
+  state.refundRow = { order: { storeCreditForeign: '0.0000', storeCreditAssessment: 'REVIEW_REQUIRED' } }
+  assert.equal((await guardStoreCreditCreditNote('SalesOrderRefund', 'refund-1'))?.error, storeCreditCreditNotePosterError('REVIEW'), 'ON: a review hold is still refused')
+})
+
+test('SETTLEMENT ON: the customer payment registers for a credit order; the invoice email and the WooCommerce note stay refused; a review hold refuses the payment', async () => {
+  const { guardStoreCreditFollowUp } = await processor()
+  state.row = CREDIT_ROW
+  assert.equal((await guardStoreCreditFollowUp('order-1', 'payment registration'))?.error, storeCreditFollowUpPosterError('payment registration'), 'OFF: refused as before')
+  state.settings = { [SWITCH]: 'true' }
+  assert.equal(await guardStoreCreditFollowUp('order-1', 'payment registration'), null, 'ON: the payment is registered')
+  assert.equal((await guardStoreCreditFollowUp('order-1', 'invoice email'))?.error, storeCreditFollowUpPosterError('invoice email'))
+  assert.equal((await guardStoreCreditFollowUp('order-1', 'WooCommerce invoice note'))?.error, storeCreditFollowUpPosterError('WooCommerce invoice note'))
+  state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '0.0000', storeCreditAssessment: 'REVIEW_REQUIRED' }
+  assert.equal((await guardStoreCreditFollowUp('order-1', 'payment registration'))?.error, storeCreditFollowUpPosterError('payment registration', 'REVIEW'))
 })

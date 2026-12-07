@@ -68,6 +68,9 @@ export type AccountingSettings = {
   euVatIossAccount: string
   euVatDdpAccount: string
   euFeeAccount: string
+  /** Store-credit settlement (switch `xero_store_credit_settlement_enabled`): the liability accounts a marked store-credit line posts to. Empty = not configured; the switch refuses to turn on, and the poster refuses, while a needed one is empty. */
+  storeCreditIssuedAccount?: string
+  storeCreditSoldAccount?: string
   /** The account a rounding difference on an EU-treated sales invoice posts to ("Rounding", 860 in the OneTwo3D chart; the Xero setting `xero_rounding_difference_account`). Empty = not configured. */
   roundingDifferenceAccount: string
   paymentAccountMap: string
@@ -2008,6 +2011,8 @@ export async function getAccountingSettingsFor(
         euVatIossAccount: xs.xero_eu_vat_ioss_account,
         euVatDdpAccount: xs.xero_eu_vat_ddp_account,
         euFeeAccount: xs.xero_eu_fee_account,
+        storeCreditIssuedAccount: xs.xero_store_credit_issued_account,
+        storeCreditSoldAccount: xs.xero_store_credit_sold_account,
         roundingDifferenceAccount: xs.xero_rounding_difference_account,
         paymentAccountMap: paymentMapSetting?.value ?? '{}',
         invoiceUrlTemplate: invoiceUrlSetting?.value ?? '',

@@ -42,8 +42,10 @@ export const NO_TAX_TYPE = 'NONE'
  *   - `rounding-difference`: the line that carries a rounding difference between the EU-treated document and the
  *     order total, on the rounding account (860). Bounded by the treatment (a few minor units), never a way to absorb
  *     a real difference.
+ *   - `store-credit-no-tax`: a marked store-credit liability line (813 issued credit, 816 gift card) or the exchange-difference line carried with an allocated credit note
+ *     (lib/domain/accounting/store-credit-settlement.ts). The credit settles an invoice that already carries the VAT on the goods, so the line carries none.
  */
-export const SALES_NO_TAX_LINE_KINDS = ['fee-no-tax', 'eu-vat-recovery', 'rounding-difference'] as const
+export const SALES_NO_TAX_LINE_KINDS = ['fee-no-tax', 'eu-vat-recovery', 'rounding-difference', 'store-credit-no-tax'] as const
 export type SalesNoTaxLineKind = (typeof SALES_NO_TAX_LINE_KINDS)[number]
 
 export function isSalesNoTaxLineKind(value: unknown): value is SalesNoTaxLineKind {

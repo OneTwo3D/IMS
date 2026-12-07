@@ -44,8 +44,17 @@ export const PURCHASE_FX_REQUIRED_ACCOUNTS: Array<{ key: keyof XeroSettings; lab
   { key: 'xero_purchase_price_variance_account', label: 'Purchase Price Variance' },
 ]
 
+/**
+ * WHILE `xero_store_credit_settlement_enabled` IS ON these two liability accounts are REQUIRED: a store-credit invoice is refused (nothing sent) while the account its credit clears
+ * is unmapped, so a sync that is "ready" without them is ready to refuse. The switch cannot be turned on while either is blank (lib/domain/settings/system-switches.ts).
+ */
+export const STORE_CREDIT_REQUIRED_ACCOUNTS: Array<{ key: keyof XeroSettings; label: string }> = [
+  { key: 'xero_store_credit_issued_account', label: 'Customer Credits (store credit issued)' },
+  { key: 'xero_store_credit_sold_account', label: 'Gift Card Sales (gift cards sold)' },
+]
+
 /** The pure split, exported so a test pins which mappings block `ready` and which are only reported. */
-export function xeroMissingAccountMappings(settings: XeroSettings, options: { purchaseEventFxEnabled?: boolean } = {}): {
+export function xeroMissingAccountMappings(settings: XeroSettings, options: { purchaseEventFxEnabled?: boolean; storeCreditSettlementEnabled?: boolean; /** Sales invoices are posted as DRAFT (xero_sync_sales_invoice): store-credit settlement cannot allocate a credit note to a draft. */ salesInvoiceDraft?: boolean } = {}): {
   missingAccounts: Array<{ key: string; label: string }>
   reportOnlyMissingAccounts: Array<{ key: string; label: string }>
 } {
@@ -53,8 +62,12 @@ export function xeroMissingAccountMappings(settings: XeroSettings, options: { pu
     .filter(a => !settings[a.key])
     .map(a => ({ key: a.key as string, label: a.label }))
   const purchaseFx = options.purchaseEventFxEnabled === true
-  const required = purchaseFx ? [...REQUIRED_ACCOUNTS, ...PURCHASE_FX_REQUIRED_ACCOUNTS] : REQUIRED_ACCOUNTS
+  const storeCredit = options.storeCreditSettlementEnabled === true
+  const required = [...REQUIRED_ACCOUNTS, ...(purchaseFx ? PURCHASE_FX_REQUIRED_ACCOUNTS : []), ...(storeCredit ? STORE_CREDIT_REQUIRED_ACCOUNTS : [])]
   const requiredKeys = new Set<string>(required.map((a) => a.key as string))
   const reportOnly = REPORT_ONLY_ACCOUNTS.filter((a) => !requiredKeys.has(a.key as string))
-  return { missingAccounts: missing(required), reportOnlyMissingAccounts: missing(reportOnly) }
+  const missingAccounts = missing(required)
+  // Not an account, but a blocker of the same kind while settlement is on: listed with the others so the readiness check says what to change.
+  if (storeCredit && options.salesInvoiceDraft === true) missingAccounts.push({ key: 'xero_sync_sales_invoice', label: 'Sales Invoices must not post as drafts while store-credit settlement is on (Xero does not apply a credit note to a draft)' })
+  return { missingAccounts, reportOnlyMissingAccounts: missing(reportOnly) }
 }

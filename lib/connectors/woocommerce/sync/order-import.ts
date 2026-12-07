@@ -49,6 +49,10 @@ import {
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
+import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { buildWcStoreCreditSettlementPlan, wcCouponPostReader } from './store-credit-origin'
+import { isStoreCreditSettlementEnabled, STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/store-credit-settlement'
 import { STORE_CREDIT_INVOICE_WITHHELD_ACTION, STORE_CREDIT_REVIEW_ACTION, storeCreditInvoiceQueuedNotice } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { countSalesInvoiceRowsThatMayHavePosted, decideStoredInvoiceNumberUpdate, resolveWcAccountingInvoiceNumber } from './invoice-number'
 import {
@@ -2124,7 +2128,13 @@ function reconcileWcDocumentWithOrder(
  * shipping and the order-level discount (amount, account, type), the amount basis, the payment legs and the not-reconciled stamp. The import wraps it with identity and timing (contact, dates, reference, receipt ids), and a held invoice is compared
  * with a FRESH call of it on the current order before it is released, so what is compared is what would be sent, not a list of facts someone remembered to check.
  */
-function buildWcInvoiceCore(p: {
+/** Is there a cash part to register: the WooCommerce order total (which already excludes the store credit) is a positive amount. */
+function settledCashPart(wcOrder: Pick<WcFullOrder, 'total'>): boolean {
+  const total = Number(wcOrder.total)
+  return Number.isFinite(total) && total > 0
+}
+
+export function buildWcInvoiceCore(p: {
   wcOrder: WcFullOrder
   mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>
   lineRateIds: ReadonlyArray<string | null | undefined>
@@ -2136,6 +2146,8 @@ function buildWcInvoiceCore(p: {
   amounts: { lineAmountsIncludeTax: boolean; shippingAmount: number | undefined; orderLevelDiscountAmount: number | undefined }
   documentTotalsToTheOrder: boolean
   hasStoreCredit: boolean
+  /** Store-credit settlement is ON and the order's credit is settled by the poster (lib/domain/accounting/store-credit-settlement.ts): the payment for the order total (the cash part) is then registered. Absent = a credit order registers none, as ever. */
+  storeCreditSettled?: boolean
   unreconciledReason: string | null
   /** The coupon-discount switch is ON and its effective date reached, read by the CALLER (this function is pure). Absent = the netted shape. Never set for the fresh build a held invoice is compared with: the shape is not compared (see held-invoice-verification.ts). */
   couponDiscountToAccount?: boolean
@@ -2209,8 +2221,9 @@ function buildWcInvoiceCore(p: {
     // A store-credit order's document is at the FULL goods value, so it does not total to
     // `wcOrder.total` either: no payment is registered for it (the invoice is refused anyway; see
     // lib/domain/accounting/store-credit-invoice-refusal.ts).
-    _registerPayment: !!wcOrder.date_paid_gmt && documentTotalsToTheOrder && !hasStoreCredit,
-    _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: documentTotalsToTheOrder && !hasStoreCredit }),
+    // A credit order that is settled registers the cash part only, and an order paid ENTIRELY by credit has no cash part: no payment at all (a zero total would otherwise let the follow-up derive one from the lines).
+    _registerPayment: !!wcOrder.date_paid_gmt && documentTotalsToTheOrder && (!hasStoreCredit || (p.storeCreditSettled === true && settledCashPart(wcOrder))),
+    _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: documentTotalsToTheOrder && (!hasStoreCredit || (p.storeCreditSettled === true && settledCashPart(wcOrder))) }),
     // o3d-cyn r3: the stamp that stops this document at the poster. Present ONLY when the
     // document will not total to the order — an ordinary order's payload is byte-for-byte what
     // it was. The row is still queued deliberately: a refusal that leaves a FAILED sync row
@@ -4215,7 +4228,23 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       // posts just as immediately, and it is paid later — at which point the fault is already in the
       // ledger and nothing was ever logged about it.
       const hasStoreCredit = storeCreditForeign.gt(0)
-      if (hasStoreCredit) {
+      // STORE-CREDIT SETTLEMENT (switch on): the origin of each credit coupon is read NOW, while the coupon still exists, and recorded on the payload as the plan the poster settles it by.
+      // Off: nothing below runs and the order is withheld exactly as before.
+      const settlementSwitchOn = hasStoreCredit && await isStoreCreditSettlementEnabled(db)
+      // A credit order whose invoice number is not yet assigned would be PARKED, and a parked credit invoice cannot be released (its re-check refuses an order that carries credit), so it is not
+      // settled: it is withheld exactly as with the switch off, and an Exceptions row says what to do.
+      const storeCreditSettlementPlan = settlementSwitchOn && heldReason === null
+        ? await buildWcStoreCreditSettlementPlan(wcOrder, wcCouponPostReader((path) => wcFetch(path)))
+        : null
+      // Once per order and gate: a re-import or a redelivery must not reopen a row the operator closed.
+      if (settlementSwitchOn && heldReason !== null && !(await db.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: so.id, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_HELD_INVOICE_NOT_RELEASABLE' }, select: { id: true } }))) {
+        await recordRefusedAction(db, {
+          entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: so.id, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_HELD_INVOICE_NOT_RELEASABLE', permanence: 'PERMANENT', severity: 'MEDIUM',
+          detail: withLedgerCheck(`WooCommerce order ${String(wcOrder.number)} carries store credit and its invoice is parked for a missing invoice number. IMS does not release a parked invoice for an order that carries store credit, even with settlement on. `
+            + 'Post this invoice by hand in Xero once the number exists, with the credit settled, and mark the sync row handled on Sync > Sync exceptions.'),
+        }).catch((error) => console.error('store-credit held-invoice exceptions row could not be written', error instanceof Error ? error.message : String(error)))
+      }
+      if (hasStoreCredit && storeCreditSettlementPlan === null) {
         await logActivity({
           entityType: 'SALES_ORDER',
           entityId: so.id,
@@ -4278,6 +4307,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       const invoiceCore = buildWcInvoiceCore({
             wcOrder, mappedLines, lineRateIds: lineData.map((l) => l.taxRateId), ratesNow, invoiceTaxTypes, shippingRateId: shippingTax.taxRateId, orderDefaultTaxRateId, settings,
             amounts: { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount }, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason,
+            ...(storeCreditSettlementPlan !== null ? { storeCreditSettled: true } : {}),
             couponDiscountToAccount: await readCouponDiscountShapeEffective(db),
       })
       // The key order the importer has always built (the core's payment legs and stamp sit AFTER the posting mode, method and date, around the receipt's own keys).
@@ -4303,6 +4333,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           ...(importedReceiptRef.id ? { _paymentId: importedReceiptRef.id } : {}),
           _paymentAmount,
           ...(unreconciledStamp === undefined ? {} : { [UNRECONCILED_TAX_PAYLOAD_KEY]: unreconciledStamp }),
+          // How the credit is settled, by the origin of each credit coupon (read above). Only ever present while the switch was on; the poster reads it, never the setting alone.
+          ...(storeCreditSettlementPlan !== null ? { [STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY]: storeCreditSettlementPlan } : {}),
       }
 
       // THE EU IOSS / VOEC / DDP TREATMENT (lib/domain/accounting/eu-vat-treatment.ts), applied to the finished payload BEFORE it is queued or parked for a missing invoice number, so a
@@ -4317,6 +4349,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         taxBindingDeps: { reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType, invoiceTypes: invoiceTaxTypes },
         accounts: { ioss: settings.euVatIossAccount, ddp: settings.euVatDdpAccount, fee: settings.euFeeAccount, rounding: settings.roundingDifferenceAccount },
         storeCreditForeign,
+        ...(storeCreditSettlementPlan !== null ? { settledCreditForeign: storeCreditForeign } : {}),
         now: new Date(),
       })
       // What is queued, or parked, from here on: `accountingPayload` as built, or the treated copy of it (or the refused one).

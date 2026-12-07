@@ -623,3 +623,36 @@ test('every caller that runs the scheduled check with its writers silenced also 
     assert.ok(text.includes('commitWarningBaseline: async () => ({ applied: false'), `${file} must also silence the warning baseline`)
   }
 })
+
+test('the store-credit Exceptions rows are raised ONLY when the caller asks (the cron route); the default, the readiness gate and the preflight write nothing', async () => {
+  const { readFileSync } = await import('node:fs')
+  const base = {
+    createRunId: () => 'run-sc',
+    now: () => new Date('2026-01-01T00:00:00.000Z'),
+    runInventoryReport: async () => inventoryReport(),
+    runAccountingReport: async () => accountingReport(),
+    runSalesReport: async () => cleanSalesReport(),
+    writeActivityLog: async () => undefined,
+    notifyAdmins: async () => undefined,
+    getPreviousCriticalFindingsHash: async () => null,
+    setCriticalFindingsHash: async () => undefined,
+    commitWarningBaseline: async () => ({ applied: false, increases: [] }),
+  }
+  let writes = 0
+  const raise = async () => { writes += 1 }
+  await runScheduledInvariantCheck({ ...base, raiseLostStoreCreditAllocations: raise })
+  await runScheduledInvariantCheck({ ...base, raiseStoreCreditRows: false, raiseLostStoreCreditAllocations: raise })
+  assert.equal(writes, 0, 'the default issues no writes')
+  // The preflight's own path (no injected report either) is read only: the writer is not on its dependency list.
+  const preflight = readFileSync('lib/cron/invariant-check-preflight.ts', 'utf8')
+  assert.ok(!preflight.includes('raiseStoreCreditRows') && !preflight.includes('raiseLostStoreCreditAllocations'))
+  const pack = readFileSync('scripts/reconciliation-pack.ts', 'utf8')
+  assert.ok(!pack.includes('raiseStoreCreditRows'))
+  await runScheduledInvariantCheck({ ...base, raiseStoreCreditRows: true, raiseLostStoreCreditAllocations: raise })
+  assert.equal(writes, 1, 'the explicit flag is the only way to write')
+  const route = readFileSync('app/api/cron/invariant-check/route.ts', 'utf8')
+  assert.ok(route.includes('raiseStoreCreditRows: true'), 'only the cron route passes it')
+  // A failure of the writer is reported in the run, never thrown.
+  const failed = await runScheduledInvariantCheck({ ...base, raiseStoreCreditRows: true, raiseLostStoreCreditAllocations: async () => { throw new Error('boom') } })
+  assert.ok(failed.errors.some((e) => /store-credit allocation rows: boom/.test(e.message)))
+})

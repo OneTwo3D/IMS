@@ -1589,6 +1589,26 @@ export async function runAccountingInvariantReport(options: {
   )
   const findings = evaluateAccountingInvariantRows(rows)
 
+  // Store-credit settlement: a posted credit invoice whose refund-credit allocation left no record (the worker stopped between the post and the allocation). Real database only
+  // (a caller-supplied client is a test double), and a failure of this one check is reported as its own finding and must not take the nightly report down.
+  if (options.client === undefined) {
+    try {
+      // READ ONLY: this report runs inside the reconciliation pack's read-only snapshot and from the admin GET route. The Exceptions rows are raised by the scheduled cron (lib/cron/invariant-check.ts).
+      const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+      const lost = await findLostStoreCreditAllocations()
+      if (lost.length > 0) {
+        findings.push({
+          severity: 'warning',
+          code: 'store_credit_allocation_unrecorded',
+          message: `${lost.length} posted store-credit invoice(s) have a refund credit note whose allocation left no record; the scheduled check raises a row on Sync > Exceptions for each`,
+          details: { orders: lost.slice(0, 50).map((l) => ({ orderId: l.orderId, invoiceNumber: l.invoiceNumber, refundIds: l.refundIds })) },
+        })
+      }
+    } catch (error) {
+      findings.push({ severity: 'warning', code: 'store_credit_allocation_check_failed', message: 'the store-credit allocation check could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
+    }
+  }
+
   // scjz.74/.60c: reconcile the GL inventory balance to the 6dp cost-layer
   // subledger. Only a gap beyond the rounding-scale sweep limit is a real
   // discrepancy worth a finding; rounding-scale residue is left for the
