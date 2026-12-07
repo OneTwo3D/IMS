@@ -1,7 +1,7 @@
 /**
  * MINTSOFT PRODUCT CONTENT SYNC: IMS HUB COPY -> MINTSOFT, THROUGH THE PRODUCER DISPOSITION.
  *
- * Content (description, short description, picture) is authored in WooCommerce, held in IMS (the hub) and sent from
+ * Content (description, picture) is authored in WooCommerce, held in IMS (the hub) and sent from
  * here to Mintsoft. One call per product, in this order, and the order is the safety argument:
  *
  *   1. Project the hub copy onto the fields Mintsoft takes. A field that is empty is NOT in the projection, so an
@@ -35,7 +35,7 @@ export type ContentSyncState = {
   /** Field -> hash of the value last recorded as a shadow, so an unchanged shadow is not recorded again every run. */
   shadowed: Partial<Record<MintsoftContentField, string>>
   /**
-   * Field -> the value Mintsoft ANSWERED "no" to (`Success: false`): its hash, how many times it refused that same value, and when it last did.
+   * Field -> the value Mintsoft refused, or did not apply (`Success: false`, or `Success: true` with a read-back that does not show the change): its hash, how many times it refused that same value, and when it last did.
    * The record is what stops IMS re-POSTing a refused value to Mintsoft on every run: it is retried with a growing back-off and then not at all.
    * A different value for the field starts again.
    */
@@ -78,6 +78,8 @@ export type ContentLineResult = {
   /** Operator text, from `describeContentOutcome` only. */
   reason: string
   payload: Prisma.InputJsonValue
+  /** Fields applied with a difference (Mintsoft holds a slightly different value than was sent): shown to the operator on the line and in the payload. */
+  warnings?: string[]
   /** Fields whose refusal cap is spent: the caller raises the operator discrepancy for them. */
   capReachedFields?: MintsoftContentField[]
   /** True when a stored refusal record was dropped this run (the value changed or was accepted): the caller may resolve the discrepancy. */
@@ -86,7 +88,6 @@ export type ContentLineResult = {
 
 const FIELD_LABEL: Record<MintsoftContentField, string> = {
   description: 'description',
-  shortDescription: 'short description',
   imageUrl: 'picture',
 }
 
@@ -142,7 +143,7 @@ export function projectContentForMintsoft(content: ProductContentSnapshot | null
   // a whitespace-only value is as empty as ''.
   const present = (value: string | null | undefined): value is string => typeof value === 'string' && value.trim() !== ''
   if (present(content.longDescription)) projection.description = content.longDescription
-  if (present(content.shortDescription)) projection.shortDescription = content.shortDescription
+  // The hub's short description is NOT projected: Mintsoft has no such field (proven live 2026-12-07).
   const primary = content.images[0]?.url
   if (present(primary)) projection.imageUrl = primary
   return projection
@@ -177,7 +178,7 @@ export function describeContentOutcome(
     case 'sent': return `Content sent to Mintsoft: ${labelList(fields)}. ${detail ?? ''}`.trim()
     case 'shadow': return `Content NOT sent (recorded only): ${labelList(fields)}. ${detail ?? ''}`.trim()
     case 'shadow_repeat': return `Content still not sent: ${labelList(fields)} (already recorded). ${detail ?? ''}`.trim()
-    case 'refused': return `Content NOT accepted by Mintsoft (it answered Success:false): ${labelList(fields)}. ${detail ?? ''}`.trim()
+    case 'refused': return `Content NOT accepted by Mintsoft (refused, or the read-back does not show the change): ${labelList(fields)}. ${detail ?? ''}`.trim()
     case 'refused_wait': return `Content not re-sent: Mintsoft refused ${labelList(fields)} and IMS is waiting before trying again, or has stopped trying. ${detail ?? ''}`.trim()
     case 'held': return `Content NOT sent: ${labelList(fields)}. The outbound-write hold refused the request before it left IMS. ${detail ?? ''}`.trim()
   }
@@ -302,6 +303,7 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
     payload: { kind, fields, ...extra } as Prisma.InputJsonValue,
     shadowedFields: [],
   })
+  const warn = (line: ContentLineResult): ContentLineResult => (warnings.length === 0 ? line : { ...line, warnings: [...warnings], reason: `${line.reason} WARNING: ${warnings.join('; ')}.`, payload: { ...(line.payload as Record<string, unknown>), warnings } as Prisma.InputJsonValue })
 
   const projection = projectContentForMintsoft(input.content)
   if (Object.keys(projection).length === 0) return result('no_content', [])
@@ -353,10 +355,11 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
   let heldMessage = ''
   let refusedFields: MintsoftContentField[] = []
   let refusalMessage: string | undefined
+  const warnings: string[] = []
   let failure: { error: unknown } | null = null
   if (sendable.length > 0 && cleared !== null) {
     const seamAnswer = cleared
-    type Attempt = { kind: 'sent' } | { kind: 'held'; message: string } | { kind: 'refused'; message: string | undefined }
+    type Attempt = { kind: 'sent'; warnings: readonly string[] } | { kind: 'held'; message: string } | { kind: 'refused'; message: string | undefined } | { kind: 'partial'; refused: readonly MintsoftContentField[]; message: string | undefined; warnings: readonly string[] }
     const attempt = async (fields: readonly MintsoftContentField[]): Promise<Attempt> => {
       const update: Parameters<NonNullable<ContentSyncInput['connector']['updateProductContent']>>[0] = {
         externalProductId: input.link!.externalProductId,
@@ -365,16 +368,26 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
       for (const field of fields) update[field] = projection[field]
       try {
         const sent = await input.connector.updateProductContent!(update, seamAnswer.clearance)
-        return sent.sent ? { kind: 'sent' } : { kind: 'held', message: sent.message }
+        return sent.sent ? { kind: 'sent', warnings: sent.warnings ?? [] } : { kind: 'held', message: sent.message }
       } catch (error) {
         if (!isMintsoftContentRefusal(error)) throw error
+        // The refusal names the fields it is about (a read-back mismatch): only those are charged, the others were applied.
+        const named = (error as { fields?: readonly MintsoftContentField[] }).fields?.filter((field) => fields.includes(field)) ?? []
+        if (named.length > 0) return { kind: 'partial', refused: named, message: error instanceof Error ? error.message : undefined, warnings: (error as { warnings?: readonly string[] }).warnings ?? [] }
         // Mintsoft ANSWERED no.
         return { kind: 'refused', message: error instanceof Error ? error.message : undefined }
       }
     }
     // The first attempt sends every sendable field in ONE call, as before; an error other than an answered refusal propagates with no state change.
     const first = await attempt(sendable)
-    if (first.kind === 'sent') sentFields = sendable
+    const applyPartial = (attempted: readonly MintsoftContentField[], one: Extract<Attempt, { kind: 'partial' }>) => {
+      refusedFields.push(...one.refused)
+      sentFields.push(...attempted.filter((field) => !one.refused.includes(field)))
+      refusalMessage = one.message
+      warnings.push(...one.warnings)
+    }
+    if (first.kind === 'sent') { sentFields = [...sendable]; warnings.push(...first.warnings) }
+    else if (first.kind === 'partial') applyPartial(sendable, first)
     else if (first.kind === 'held') { heldFields = sendable; heldMessage = first.message }
     else if (sendable.length === 1) { refusedFields = sendable; refusalMessage = first.message }
     else {
@@ -385,7 +398,8 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
       for (const field of sendable) {
         let one: Attempt
         try { one = await attempt([field]) } catch (error) { failure = { error }; break }
-        if (one.kind === 'sent') sentFields.push(field)
+        if (one.kind === 'sent') { sentFields.push(field); warnings.push(...one.warnings) }
+        else if (one.kind === 'partial') applyPartial([field], one)
         else if (one.kind === 'held') { heldFields.push(field); heldMessage = one.message }
         else { refusedFields.push(field); refusalMessage = one.message }
       }
@@ -419,12 +433,12 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
 
   if (refusedFields.length > 0) {
     // `refusalCleared` rides on the refused line too: a capped value that changed and was refused anew still ends the old cap's discrepancy.
-    return {
+    return warn({
       ...result('refused', refusedFields, { refused: refusedFields, sent: sentFields, refusalCounts: Object.fromEntries(refusedFields.map((field) => [field, state.refused[field]!.count])) }, refusalMessage),
       shadowedFields: toShadow,
       capReachedFields,
       refusalCleared,
-    }
+    })
   }
   // One result per product: a send beats a shadow beats a hold in what the line says; the payload carries all of it.
   const extra = {
@@ -436,7 +450,7 @@ export async function syncMintsoftProductContent(input: ContentSyncInput): Promi
     wouldSend: Object.fromEntries(toShadow.concat(heldFields).map((field) => [MINTSOFT_CONTENT_WIRE[field].wire, preview(projection[field]!)])),
   }
   // A send never hides what was NOT sent: every field still a shadow is named on the line, whether or not it was recorded this run.
-  const withShadow = (line: ContentLineResult): ContentLineResult => ({ ...line, shadowedFields: toShadow, capReachedFields, refusalCleared })
+  const withShadow = (line: ContentLineResult): ContentLineResult => warn({ ...line, shadowedFields: toShadow, capReachedFields, refusalCleared })
   if (sentFields.length > 0) {
     return withShadow(result('sent', sentFields, extra, toShadow.length > 0 ? describeContentOutcome('shadow', toShadow, shadowDetail) : undefined))
   }

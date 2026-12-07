@@ -46,7 +46,7 @@ const loadApi = () => import('../lib/connectors/mintsoft/api/product-content.ts'
 const IMG = 'https://shop.example.test/p.jpg'
 const CONTENT: ProductContentSnapshot = { longDescription: 'A long description', shortDescription: 'A short description', images: normalizeImageRefs([{ id: 1, src: IMG }]) }
 const imageOnly: ProductContentSnapshot = { longDescription: '', shortDescription: '', images: CONTENT.images }
-const ALL_VERIFIED = { description: { verified: true }, shortDescription: { verified: true }, imageUrl: { verified: true } } as const
+const ALL_VERIFIED = { description: { verified: true }, imageUrl: { verified: true } } as const
 
 async function refusing(calls: unknown[]) {
   const { MintsoftContentRefusedError } = await loadApi()
@@ -98,7 +98,7 @@ test('2: the operator reset forgets every refusal record (and nothing else), so 
   const { resetContentRefusals, syncMintsoftProductContent, CONTENT_REFUSAL_MAX_ATTEMPTS } = await loadSync()
   const at = new Date('2026-06-01T12:00:00Z')
   const capped = { hash: contentValueHash(IMG), count: CONTENT_REFUSAL_MAX_ATTEMPTS, at: at.toISOString() }
-  links.set('link-of-p2', { id: 'link-of-p2', contentSyncState: { pushed: { description: 'h-d' }, shadowed: { shortDescription: 'h-s' }, refused: { imageUrl: capped } } })
+  links.set('link-of-p2', { id: 'link-of-p2', contentSyncState: { pushed: { description: 'h-d' }, shadowed: { description: 'h-s' }, refused: { imageUrl: capped } } })
   const calls: unknown[] = []
   const probe = { updateProductContent: async (update: unknown) => { calls.push(update); return { sent: true as const } } }
   const before = await syncMintsoftProductContent({ product: { id: 'p2', sku: 'SKU-2' }, link: { id: 'link-of-p2', externalProductId: '1', contentSyncState: links.get('link-of-p2')!.contentSyncState }, content: imageOnly, connector: probe, context: LIVE_CONTEXT, now: new Date(at.getTime() + 60_000), saveState: async () => {} })
@@ -108,7 +108,7 @@ test('2: the operator reset forgets every refusal record (and nothing else), so 
   const stored = links.get('link-of-p2')!.contentSyncState as { pushed: unknown; shadowed: unknown; refused: unknown }
   assert.deepEqual(stored.refused, {})
   assert.deepEqual(stored.pushed, { description: 'h-d' })
-  assert.deepEqual(stored.shadowed, { shortDescription: 'h-s' })
+  assert.deepEqual(stored.shadowed, { description: 'h-s' })
   const after = await syncMintsoftProductContent({ product: { id: 'p2', sku: 'SKU-2' }, link: { id: 'link-of-p2', externalProductId: '1', contentSyncState: stored }, content: imageOnly, connector: probe, context: LIVE_CONTEXT, now: new Date(at.getTime() + 60_000), saveState: async () => {} })
   assert.equal(after.kind, 'sent')
   assert.equal(calls.length, 1, 'offered again immediately')
@@ -130,15 +130,15 @@ test('3: a refused multi-field send is re-sent per field; only the field Mintsof
   let saved: { refused: Record<string, { count: number }>; pushed: Record<string, string> } | null = null
   const line = await syncMintsoftProductContent({
     product: { id: 'p3', sku: 'SKU-3' }, link: { id: 'l3', externalProductId: '1', contentSyncState: { pushed: {}, shadowed: {} } },
-    content: { ...CONTENT, images: [] }, connector: connector as never, context: LIVE_CONTEXT, wireContract: ALL_VERIFIED, now: new Date('2026-06-01T12:00:00Z'),
+    content: CONTENT, connector: connector as never, context: LIVE_CONTEXT, wireContract: ALL_VERIFIED, now: new Date('2026-06-01T12:00:00Z'),
     saveState: async (_id, next) => { saved = JSON.parse(JSON.stringify(next)) },
   })
-  assert.deepEqual(calls.map((call) => Object.keys(call).filter((key) => key === 'description' || key === 'shortDescription')), [['description', 'shortDescription'], ['description'], ['shortDescription']])
+  assert.deepEqual(calls.map((call) => Object.keys(call).filter((key) => key === 'description' || key === 'imageUrl')), [['description', 'imageUrl'], ['description'], ['imageUrl']])
   assert.equal(line.kind, 'refused')
   assert.deepEqual(line.fields, ['description'], 'the line names only the field that was refused')
   assert.deepEqual(Object.keys(saved!.refused), ['description'], 'the good field is not charged')
   assert.equal(saved!.refused.description!.count, 1)
-  assert.equal(saved!.pushed.shortDescription, contentValueHash(CONTENT.shortDescription!), 'the good field is recorded as accepted')
+  assert.equal(saved!.pushed.imageUrl, contentValueHash(IMG), 'the good field is recorded as accepted')
   assert.equal(saved!.pushed.description, undefined)
 })
 
@@ -150,7 +150,7 @@ test('3b: a non-refusal failure while splitting still saves what was learned, th
   let saved: { refused: Record<string, unknown> } | null = null
   await assert.rejects(() => syncMintsoftProductContent({
     product: { id: 'p3', sku: 'SKU-3' }, link: { id: 'l3', externalProductId: '1', contentSyncState: { pushed: {}, shadowed: {} } },
-    content: { ...CONTENT, images: [] }, connector: connector as never, context: LIVE_CONTEXT, wireContract: ALL_VERIFIED,
+    content: CONTENT, connector: connector as never, context: LIVE_CONTEXT, wireContract: ALL_VERIFIED,
     saveState: async (_id, next) => { saved = JSON.parse(JSON.stringify(next)) },
   }), /network down/)
   assert.deepEqual(Object.keys(saved!.refused), ['description'])
