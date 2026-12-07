@@ -1492,8 +1492,8 @@ export function describeWcCouponPreCutoffRows(input: {
   return (
     `NOT CORRECTED, and not waiting on a drain: ${input.combined ? `${total} ` : ''}${kinds} were created before the writer-side cut-off, so IMS never ` +
     'delivers them, but they still hold a snapshot of the OLD amount and would post it if the cut-off were lowered or removed. ' +
-    'The system that owned the period holds that document: check it and correct it by hand there if it is wrong. Then retire the stale queue ' +
-    'row(s) (`npm run retire:held-backlog` lists them in its dry run; applying it is for a scratch or development database only) and re-run.'
+    'The system that owned the period holds that document, so check it there before acting. The stale queue ' +
+    'row(s) are listed by the dry run of `npm run retire:held-backlog` (applying it is for a scratch or development database only); once they are retired, re-run.'
   )
 }
 
