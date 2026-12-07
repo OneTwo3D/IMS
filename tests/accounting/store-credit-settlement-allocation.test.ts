@@ -58,7 +58,7 @@ const INVOICE = { invoiceId: 'inv-1', date: '2026-11-29' }
 
 async function liveDeps() {
   const { liveStoreCreditSettlementDeps } = await import('@/lib/connectors/xero/store-credit-settlement-live')
-  return liveStoreCreditSettlementDeps({ contact: { name: 'C' }, accounts: { issued: '813', sold: '816', fx: null }, idempotencyKey: (op) => `key-${op}` })
+  return liveStoreCreditSettlementDeps({ contact: { name: 'C' }, accounts: { issued: '813', sold: '816' }, idempotencyKey: (op) => `key-${op}` })
 }
 
 test('the allocation is sent once, for the gross credit, to the posted invoice, with a stable idempotency key', async () => {

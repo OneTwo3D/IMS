@@ -21,7 +21,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
  * and what is raised for a person. The real Xero reads and the idempotent allocation call are exercised in store-credit-settlement-allocation.test.ts.
  */
 
-const ACCOUNTS = { issued: '813', sold: '816', fx: '460' }
+const ACCOUNTS = { issued: '813', sold: '816' }
 const CN = (over: Partial<CreditNoteFacts> = {}): CreditNoteFacts => ({
   creditNoteId: 'cn-181546', number: 'SC-181546', type: 'ACCRECCREDIT', status: 'AUTHORISED', currency: 'GBP', contactId: 'contact-1',
   total: toDecimal('62.47'), remaining: toDecimal('62.47'), allocated: toDecimal('0'), ...over,
@@ -67,20 +67,28 @@ test('(a) refund-origin credit: the credit note is allocated for the gross credi
   assert.deepEqual(calls.allocations, [{ creditNoteId: 'cn-181546', invoiceId: 'inv-1', amount: 62.47, date: '2026-11-29', operation: 'sc-alloc-181546' }])
 })
 
-test('(a) a tiny exchange difference is carried on one marked line on the FX account and the whole note is applied (the live pattern)', async () => {
-  const { deps } = fakeDeps({ notes: { 'SC-181546': CN({ total: toDecimal('62.40'), remaining: toDecimal('62.40') }) } })
+test('(a) a partial redemption allocates exactly the gross redeemed (the rest of the note stays open) and the invoice carries no line; the posted contact is the one checked', async () => {
+  const { deps } = fakeDeps({ notes: { 'SC-181546': CN({ total: toDecimal('80'), remaining: toDecimal('80') }) } })
   const prepared = await prepareStoreCreditSettlement(plan(['c', '62.47', { origin: 'refund', refundId: 181546 }]), context, deps)
   assert.ok(prepared.ok)
   if (!prepared.ok) return
-  assert.equal(prepared.allocations[0].amount, 62.4)
-  assert.deepEqual(prepared.extraLines.map((l) => [l.accountCode, l.unitAmount, l.taxType, l.noTaxKind]), [['460', -0.07, 'NONE', 'store-credit-no-tax']])
+  assert.equal(prepared.allocations[0].amount, 62.47)
+  assert.deepEqual(prepared.extraLines, [])
+  assert.equal(prepared.contactId, 'contact-1', 'the invoice is posted to the contact the note was checked against')
+})
+
+test('a DRAFT invoice with a credit note to allocate is refused with nothing sent; one with only liability lines is not', async () => {
+  const refused = await prepareStoreCreditSettlement(plan(['c', '62.47', { origin: 'refund', refundId: 181546 }]), { ...context, draft: true }, fakeDeps().deps)
+  assert.ok(!refused.ok && /NOTHING WAS SENT\.[\s\S]*DRAFT/.test(refused.error))
+  const lines = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'issued' }]), { ...context, draft: true }, fakeDeps().deps)
+  assert.ok(lines.ok)
 })
 
 test('(b) allocation impossible: a marked 813 No-VAT line instead, and the fallback is reported for review (credit note missing, used up, wrong amount, wrong contact)', async () => {
   const cases: Array<[string, Parameters<typeof fakeDeps>[0]]> = [
     ['missing', { notes: { 'SC-181546': null } }],
     ['already allocated elsewhere', { notes: { 'SC-181546': CN({ remaining: toDecimal('0'), allocated: toDecimal('62.47') }) } }],
-    ['amount mismatch beyond tolerance', { notes: { 'SC-181546': CN({ total: toDecimal('80'), remaining: toDecimal('80') }) } }],
+    ['note holds less than redeemed', { notes: { 'SC-181546': CN({ total: toDecimal('62.00'), remaining: toDecimal('62.00') }) } }],
     ['another contact', { contact: 'someone-else' }],
     ['not approved', { notes: { 'SC-181546': CN({ status: 'DRAFT' }) } }],
     ['no contact in Xero', { contact: null }],
@@ -145,7 +153,7 @@ test('(e) origin unknown: the invoice is REFUSED with NOTHING SENT, even when ot
   const prepared = await prepareStoreCreditSettlement(plan(['ok', '5', { origin: 'issued' }], ['mystery', '3', { origin: 'unknown', why: 'the coupon no longer exists in WooCommerce and the order records no origin for it' }]), context, deps)
   assert.ok(!prepared.ok)
   if (prepared.ok) return
-  assert.match(prepared.error, /^NOTHING WAS SENT\./)
+  assert.match(prepared.error, /NOTHING WAS SENT\./)
   assert.match(prepared.error, /mystery \(the coupon no longer exists/)
   assert.deepEqual([calls.notesRead, calls.contactReads, calls.allocations], [[], 0, []])
 })
@@ -155,16 +163,16 @@ test('an unreadable ledger is not "no credit note": nothing is sent and the row 
   assert.ok(!unreadable.ok && /^NOTHING WAS SENT\..*could not be read from Xero.*HTTP 503/.test(unreadable.error))
   const contact = await prepareStoreCreditSettlement(plan(['c', '62.47', { origin: 'refund', refundId: 181546 }]), context, fakeDeps({ contactError: 'HTTP 500' }).deps)
   assert.ok(!contact.ok && /^NOTHING WAS SENT\..*contact could not be read/.test(contact.error))
-  const unmapped = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'sold' }]), context, fakeDeps({ accounts: { issued: '813', sold: '', fx: null } }).deps)
+  const unmapped = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'sold' }]), context, fakeDeps({ accounts: { issued: '813', sold: '' } }).deps)
   assert.ok(!unmapped.ok && /^NOTHING WAS SENT\..*gift-card liability account is not mapped/.test(unmapped.error))
-  const same = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'sold' }]), context, fakeDeps({ accounts: { issued: '813', sold: '813', fx: null } }).deps)
+  const same = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'sold' }]), context, fakeDeps({ accounts: { issued: '813', sold: '813' } }).deps)
   assert.ok(!same.ok && /must be different accounts/.test(same.error))
 })
 
 test('a marked line already on the payload is refused: only the settlement writes the marker, so a credit is never cleared twice', async () => {
   const { deps } = fakeDeps()
   const refused = await prepareStoreCreditSettlement(plan(['c', '10', { origin: 'issued' }]), { currency: 'GBP', existingLines: [{ description: 'Store credit [o3d-store-credit]' }] }, deps)
-  assert.ok(!refused.ok && /^NOTHING WAS SENT\./.test(refused.error))
+  assert.ok(!refused.ok && /NOTHING WAS SENT\./.test(refused.error))
 })
 
 test('a failed allocation never throws and is reported per credit note, so the posted invoice stands and a review item is raised', async () => {

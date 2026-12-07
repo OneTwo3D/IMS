@@ -6,8 +6,8 @@
  *
  *   refund   credit that a refund issued (the store-credit refund plugin stamps `_o3d_origin_refund_id` on the coupon and `_o3d_credit_refund` on the order's
  *            coupon item): the refund already raised credit note `SC-<refund id>` against the original sale, so that note is ALLOCATED to the invoice for the
- *            gross credit. No liability line. A tiny rounding / exchange difference is carried on one marked line on the realised FX account.
- *            If the note cannot be allocated (missing, not approved, another currency or contact, used up, an amount that does not match) the credit is booked
+ *            gross credit REDEEMED ON THIS ORDER, and never more: a note redeemed in parts is normal, the rest of it stays open. A same-currency shortfall of at most 0.01
+ *            (rounding) is absorbed. No liability line. If the note cannot be allocated (missing, not approved, another currency or contact, too little credit left) the credit is booked
  *            on the issued-credit account as a marked No-VAT negative line AND an operator-visible review item is raised.
  *   issued   credit with no refund behind it (goodwill, a manual grant): one marked No-VAT negative line on the issued-credit account (813).
  *   sold     a gift card someone paid for: one marked No-VAT negative line on the gift-card account (816).
@@ -23,6 +23,7 @@
  * recorded in the invoice payload under `STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY`, and used by the poster.
  */
 
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { addMoney, currencyMinorUnits, roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 export const STORE_CREDIT_SETTLEMENT_SWITCH_KEY = 'xero_store_credit_settlement_enabled'
@@ -30,18 +31,19 @@ export const STORE_CREDIT_SETTLEMENT_SWITCH_KEY = 'xero_store_credit_settlement_
 export const STORE_CREDIT_ISSUED_ACCOUNT_KEY = 'xero_store_credit_issued_account'
 /** Account role setting: the sold-gift-card liability ("Gift Card Sales", 816 in the OneTwo3D chart). */
 export const STORE_CREDIT_SOLD_ACCOUNT_KEY = 'xero_store_credit_sold_account'
-/** The realised FX account is where a small exchange difference on an allocated credit note is carried. */
-export const STORE_CREDIT_FX_ACCOUNT_KEY = 'xero_realised_fx_gain_loss_account'
 
 /** The key under which the importer records the settlement plan on the invoice payload. */
 export const STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY = '_storeCreditSettlement'
 
 /** Reserved marker in the description of every line this module writes: the only thing that makes a liability line ours. */
 export const STORE_CREDIT_LINE_MARKER = '[o3d-store-credit]'
-/** Marker of the exchange-difference line carried with an allocated credit note. */
-export const STORE_CREDIT_FX_MARKER = '[o3d-credit-fx]'
 /** The sales no-tax line kind of the lines above (lib/domain/accounting/sales-document-tax-types.ts). */
 export const STORE_CREDIT_NO_TAX_KIND = 'store-credit-no-tax' as const
+
+/** ActivityLog actions written once a posted store-credit invoice's credit has been dealt with: all allocated, or fallen back to the 813 line, or failed (the last two also raise an Exceptions row). A posted credit invoice with a refund credit and none of them is one whose allocation was lost (the worker died between the post and the allocation): the nightly check raises it. */
+export const STORE_CREDIT_ALLOCATED_ACTION = 'xero_store_credit_allocated'
+export const STORE_CREDIT_FALLBACK_ACTION = 'xero_store_credit_fallback_line'
+export const STORE_CREDIT_ALLOCATION_FAILED_ACTION = 'xero_store_credit_allocation_failed'
 
 /** Credit notes the refund plugin's credit comes from are numbered like this (lib/domain/sales/refund-cn-parity.ts). */
 export const STORE_CREDIT_NOTE_NUMBER_PREFIX = 'SC-'
@@ -49,10 +51,8 @@ export function storeCreditNoteNumber(refundId: number | string): string {
   return `${STORE_CREDIT_NOTE_NUMBER_PREFIX}${refundId}`
 }
 
-/** The largest difference, as a share of the redeemed amount, that is booked as an exchange difference. Anything larger is not a rate movement. */
-export const STORE_CREDIT_FX_TOLERANCE_SHARE = toDecimal('0.10')
-/** The least the tolerance can be, so that a rounding penny on a small credit is still carried. */
-export const STORE_CREDIT_FX_TOLERANCE_FLOOR = toDecimal('0.05')
+/** The most a credit note may hold LESS than the credit redeemed and still be allocated (a rounding penny). Anything larger falls back to the 813 line and a review item. */
+export const STORE_CREDIT_ROUNDING_TOLERANCE = toDecimal('0.01')
 
 type SettingReader = { setting: { findUnique(args: { where: { key: string } }): Promise<{ value: string } | null> } }
 
@@ -71,8 +71,11 @@ export type CreditMeta = ReadonlyArray<{ key?: unknown; value?: unknown }>
 /** Meta keys Smart Coupons has used to link a generated coupon to the order that bought it (the key changed across plugin versions). */
 export const SOLD_LINKAGE_META_KEYS: readonly string[] = ['generated_from_order_id', 'sc_generated_from_order', '_sc_order_id', 'wc_sc_generated_from_order']
 
-/** Meta Smart Coupons writes on a credit CREATED directly (coupon editor, bulk generate), and the refund plugin writes on a credit issued for a return. Never on a gift card sold on an order. */
-export const ISSUED_MARKER_META_KEYS: readonly string[] = ['auto_generate_coupon', 'sc_coupon_validity', 'sc_is_visible_storewide', '_o3d_origin_order_id', '_o3d_origin_none']
+/**
+ * Meta Smart Coupons writes on a credit CREATED directly (coupon editor, bulk generate), and the explicit no-refund marker. Never on a gift card sold on an order.
+ * `_o3d_origin_order_id` is deliberately NOT here: the refund plugin writes it beside `_o3d_origin_refund_id`, so on its own it means a refund credit whose refund link is missing, which is not evidence of issued credit.
+ */
+export const ISSUED_MARKER_META_KEYS: readonly string[] = ['auto_generate_coupon', 'sc_coupon_validity', 'sc_is_visible_storewide', '_o3d_origin_none']
 
 /** The refund that created the credit, on the coupon post and stamped on the order's coupon item. */
 export const COUPON_ORIGIN_REFUND_META_KEY = '_o3d_origin_refund_id'
@@ -216,9 +219,11 @@ export function readSettlementPlan(payload: Record<string, unknown>): StoreCredi
 export function storeCreditUnknownOriginRefusal(plan: StoreCreditSettlementPlan): string {
   const unknown = plan.credits.filter((c) => c.origin === 'unknown')
   const which = unknown.map((c) => `${c.code} (${c.why ?? 'origin not established'})`).join('; ')
-  return 'NOTHING WAS SENT. IMS cannot tell where the store credit on this order came from, so it cannot tell which liability it clears '
+  // The remedy is the real one: a re-import does NOT rebuild an invoice that is already queued, and IMS has no re-plan action, so the invoice is raised by hand.
+  return withLedgerCheck('NOTHING WAS SENT. IMS cannot tell where the store credit on this order came from, so it cannot tell which liability it clears '
     + `(813 Customer Credits for credit that was issued, 816 Gift Card Sales for a gift card that was paid for) and will not guess: ${which}. `
-    + 'Establish the origin of each coupon named (the coupon in WooCommerce, or the order’s coupon item), then re-import the order.'
+    + 'Establish from WooCommerce which liability each coupon named clears, then post this invoice by hand in Xero with that credit settled, and mark the sync row handled on Sync > Sync exceptions. '
+    + 'IMS cannot rebuild it: a re-import does not change an invoice that is already queued.')
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -240,27 +245,25 @@ export type CreditNoteFacts = {
 }
 
 export type CreditNoteAllocationPlan =
-  | { kind: 'allocate'; creditNoteId: string; creditNoteNumber: string; /** What is allocated to the invoice. */ amount: Decimal; /** The exchange difference line (signed; positive raises the invoice), when the note holds slightly more or less than the credit redeemed. */ fxDifference: Decimal | null }
+  | { kind: 'allocate'; creditNoteId: string; creditNoteNumber: string; /** What is allocated to the invoice: the credit redeemed on this order, never more. */ amount: Decimal }
   | { kind: 'fallback'; reason: string }
 
 /**
  * CAN THE REFUND'S CREDIT NOTE SETTLE THIS CREDIT, AND FOR HOW MUCH? Pure.
  *
- * Every condition that is not met is a fallback with its own reason, never a guess: the note has to be an approved customer credit note in the invoice's
- * currency and contact with credit left. If it holds exactly the gross credit (to a minor unit's tenth) it is allocated for that amount. If it differs, the
- * difference is an exchange difference only when conversion can be the explanation: the note is whole (nothing applied or refunded from it yet), the
- * difference is within `max(0.05, 10 %)` of the credit and a realised FX account is mapped. The whole note is then applied and the difference carried on one
- * marked line on that account, so the invoice nets to exactly the cash paid. Anything else is somebody's money and is left for a person.
+ * Every condition that is not met is a fallback with its own reason, never a guess: the note has to be an approved customer credit note in the invoice's currency and
+ * contact with credit left. The amount allocated is EXACTLY the gross credit redeemed on this order and never more: a note redeemed in parts is normal, the rest of it
+ * stays open for the next redemption. When the note holds less than that, a shortfall of at most 0.01 (rounding) is absorbed by allocating what it holds; any larger
+ * shortfall is somebody's money and falls back to the 813 line and a review item. There is no exchange-difference handling: a currency difference is a fallback.
  */
 export function planCreditNoteAllocation(input: {
   gross: Decimal
   currency: string
   invoiceContactId: string | null
   creditNote: CreditNoteFacts | null
-  fxAccount: string | null
 }): CreditNoteAllocationPlan {
   const { gross, currency, creditNote: cn } = input
-  const minor = toDecimal(10).pow(-currencyMinorUnits(currency))
+  const digits = currencyMinorUnits(currency)
   const fallback = (reason: string): CreditNoteAllocationPlan => ({ kind: 'fallback', reason })
   if (cn === null) return fallback('Xero holds no such credit note, or holds more than one approved note under that number')
   if (cn.type !== 'ACCRECCREDIT') return fallback(`Xero does not hold ${cn.number} as a customer credit note (${cn.type || 'no type'})`)
@@ -270,26 +273,11 @@ export function planCreditNoteAllocation(input: {
     return fallback(`${cn.number} belongs to a different Xero contact than the invoice, or its contact could not be established, so it cannot be applied to it`)
   }
   if (cn.remaining.lte(0)) return fallback(`Xero shows no credit left on ${cn.number}`)
-  const difference = roundMoney(cn.remaining.sub(gross), currency)
-  if (difference.abs().lt(minor.div(2))) {
-    return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: roundMoney(gross, currency), fxDifference: null }
-  }
-  const tolerance = maxDecimal(STORE_CREDIT_FX_TOLERANCE_FLOOR, gross.mul(STORE_CREDIT_FX_TOLERANCE_SHARE))
-  const whole = cn.allocated.lt(minor.div(2)) && cn.total.sub(cn.remaining).abs().lt(minor.div(2))
-  if (!whole) {
-    return fallback(`${cn.number} holds ${cn.remaining.toFixed(currencyMinorUnits(currency))} ${currency} and ${gross.toFixed(currencyMinorUnits(currency))} was redeemed; part of it has already been used, so the difference is not an exchange difference`)
-  }
-  if (difference.abs().gt(tolerance)) {
-    return fallback(`${cn.number} holds ${cn.remaining.toFixed(currencyMinorUnits(currency))} ${currency} and ${gross.toFixed(currencyMinorUnits(currency))} was redeemed, a difference larger than an exchange or rounding difference`)
-  }
-  if (!input.fxAccount || input.fxAccount.trim() === '') {
-    return fallback(`${cn.number} differs from the credit redeemed by ${difference.toFixed(currencyMinorUnits(currency))} ${currency} (an exchange difference) and no realised FX account is mapped to carry it`)
-  }
-  return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: roundMoney(cn.remaining, currency), fxDifference: difference }
-}
-
-function maxDecimal(a: Decimal, b: Decimal): Decimal {
-  return a.gte(b) ? a : b
+  const wanted = roundMoney(gross, currency)
+  if (cn.remaining.gte(wanted)) return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: wanted }
+  const shortfall = roundMoney(wanted.sub(cn.remaining), currency)
+  if (shortfall.lte(STORE_CREDIT_ROUNDING_TOLERANCE)) return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: roundMoney(cn.remaining, currency) }
+  return fallback(`${cn.number} has ${cn.remaining.toFixed(digits)} ${currency} left and ${wanted.toFixed(digits)} was redeemed, so the credit note cannot cover it`)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -324,9 +312,6 @@ export function buildStoreCreditLines(input: {
   currency: string
   issuedAccount: string | null | undefined
   soldAccount: string | null | undefined
-  /** Exchange differences carried with allocated credit notes (signed, summed). */
-  fxDifference?: Decimal
-  fxAccount?: string | null
 }): StoreCreditLinesResult {
   const issuedAccount = (input.issuedAccount ?? '').trim()
   const soldAccount = (input.soldAccount ?? '').trim()
@@ -342,18 +327,12 @@ export function buildStoreCreditLines(input: {
     if (soldAccount === '') return { ok: false, error: `the gift-card liability account is not mapped (${STORE_CREDIT_SOLD_ACCOUNT_KEY})` }
     lines.push(creditLine(`Gift card ${STORE_CREDIT_LINE_MARKER}`, soldAccount, input.sold.neg(), input.currency))
   }
-  const fx = input.fxDifference ?? toDecimal(0)
-  if (!fx.isZero()) {
-    const fxAccount = (input.fxAccount ?? '').trim()
-    if (fxAccount === '') return { ok: false, error: `the realised FX account is not mapped (${STORE_CREDIT_FX_ACCOUNT_KEY}), which an exchange difference on a credit note needs` }
-    lines.push(creditLine(`Store credit exchange difference ${STORE_CREDIT_FX_MARKER}`, fxAccount, fx, input.currency))
-  }
   return { ok: true, lines }
 }
 
 /** Does an invoice line (already on a payload) carry this module's marker? Used to refuse a payload that arrives with a marked line it did not get from here. */
 export function isMarkedStoreCreditLine(line: { description?: unknown }): boolean {
-  return typeof line.description === 'string' && (line.description.includes(STORE_CREDIT_LINE_MARKER) || line.description.includes(STORE_CREDIT_FX_MARKER))
+  return typeof line.description === 'string' && line.description.includes(STORE_CREDIT_LINE_MARKER)
 }
 
 export type StoreCreditSplit = {

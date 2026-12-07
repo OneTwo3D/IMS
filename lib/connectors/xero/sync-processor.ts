@@ -102,7 +102,7 @@ import { payloadHasCouponDiscountShape, couponShapePostingRefusal, couponShapePo
 import { salesDocumentTaxTypeRefusal, type SalesDocumentTaxTypeInput, type SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
 import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterError, storeCreditFollowUpPosterError, storeCreditInvoicePosterError, storeCreditSettlementPlanMissingError, storeCreditSettlementPlanMismatchError } from '@/lib/domain/accounting/store-credit-invoice-refusal'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_FX_ACCOUNT_KEY } from '@/lib/domain/accounting/store-credit-settlement'
+import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_FALLBACK_ACTION } from '@/lib/domain/accounting/store-credit-settlement'
 import { prepareStoreCreditSettlement, settleStoreCreditAllocations } from './store-credit-settlement'
 import { liveStoreCreditSettlementDeps } from './store-credit-settlement-live'
 import { getXeroSettings } from './settings'
@@ -392,15 +392,16 @@ async function prepareStoreCreditForPost(input: {
   contact: { contactName: string; contactEmail: string | undefined }
   customerId: string | undefined
   entryId: string
+  draft: boolean
 }): Promise<StoreCreditPrep> {
   if (!input.plan) return { ok: true, settlement: null, deps: null }
   const xeroSettings = await getXeroSettings()
   const deps = liveStoreCreditSettlementDeps({
     contact: { name: input.contact.contactName, email: input.contact.contactEmail, customerId: input.customerId },
-    accounts: { issued: xeroSettings.xero_store_credit_issued_account, sold: xeroSettings.xero_store_credit_sold_account, fx: xeroSettings[STORE_CREDIT_FX_ACCOUNT_KEY] },
+    accounts: { issued: xeroSettings.xero_store_credit_issued_account, sold: xeroSettings.xero_store_credit_sold_account },
     idempotencyKey: (operation) => buildXeroIdempotencyKey(input.entryId, operation, input.payload),
   })
-  const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }> }, deps)
+  const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }>, draft: input.draft }, deps)
   return prepared.ok ? { ok: true, settlement: prepared, deps } : { ok: false, error: prepared.error }
 }
 
@@ -420,14 +421,14 @@ async function reportStoreCreditSettlement(
     if (settlement.fallbacks.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber}: store credit from refund credit note(s) could not be applied to the invoice, so it was booked on the issued-credit liability (813) as a marked No-VAT line instead. `
         + settlement.fallbacks.map((f) => f.reason).join('; ') + '. Check the credit note(s) in the ledger: they stay open and are netted by the monthly liability true-up, or apply them by hand.')
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'xero_store_credit_fallback_line', tag: 'accounting', level: 'WARNING', description: detail, resolveUser: false })
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_FALLBACK_ACTION, tag: 'accounting', level: 'WARNING', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_CREDIT_NOTE_NOT_ALLOCATABLE', permanence: 'PERMANENT', severity: 'MEDIUM', detail })
     }
     if (failed.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
         + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
         + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice.')
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'xero_store_credit_allocation_failed', tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
+      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail })
     }
   } catch (error) {
@@ -7762,7 +7763,7 @@ export async function processClaimedEntry(
       const postContact = await resolveSalesPostContact(referenceType, referenceId, payload)
       if (!postContact.ok) return { success: false, error: postContact.error }
       // Store-credit settlement, decided BEFORE anything is sent (a refusal sends nothing); only an invoice that carries a plan comes through here.
-      const storeCreditPrep = await prepareStoreCreditForPost({ plan: settlementPlan, payload, contact: postContact, customerId, entryId })
+      const storeCreditPrep = await prepareStoreCreditForPost({ plan: settlementPlan, payload, contact: postContact, customerId, entryId, draft: postingMode === 'draft' })
       if (!storeCreditPrep.ok) return { success: false, error: storeCreditPrep.error }
       const { settlement: storeCreditSettlement, deps: storeCreditDeps } = storeCreditPrep
       const fence = await lease.fenceBeforeRemoteWrite('sales-invoice')
@@ -7794,7 +7795,7 @@ export async function processClaimedEntry(
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, ...(storeCreditSettlement?.contactId ? { contactId: storeCreditSettlement.contactId } : {}), beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       // STORE-CREDIT SETTLEMENT, AFTER THE INVOICE STANDS: apply each refund credit note to it. The invoice is posted whatever happens here (a failed allocation raises a review item and
       // leaves the note open, it never fails the posted invoice); the allocation call is idempotent, so a retry never allocates twice.
       if (storeCreditSettlement && storeCreditDeps && invoiceResult.success && invoiceResult.invoiceId) {
@@ -7804,6 +7805,9 @@ export async function processClaimedEntry(
           storeCreditDeps,
           storeCreditAllocationFence(lease),
         )
+        if (storeCreditSettlement.allocations.length > 0 && outcomes.every((o) => o.ok)) {
+          await logActivity({ entityType: 'SALES_ORDER', entityId: referenceId, action: STORE_CREDIT_ALLOCATED_ACTION, tag: 'accounting', level: 'INFO', description: `Sales invoice ${String(payload.invoiceNumber ?? '')}: ${outcomes.map((o) => `${o.creditNoteNumber} ${o.amount.toFixed(2)}`).join(', ')} applied to it.`, resolveUser: false })
+        }
         await reportStoreCreditSettlement(referenceId, String(payload.invoiceNumber ?? invoiceResult.invoiceNumber ?? ''), storeCreditSettlement, outcomes)
       }
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }

@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/connectors/xero/store-credit-settlement-sweep.ts::findLostStoreCreditAllocations::where-admits-synced#1", class: "DISPLAY",
+    reason: "The nightly check for a lost store-credit allocation: SYNCED sales-invoice rows that carry a store-credit settlement plan, to find the ones whose refund credit note has no recorded allocation. It only raises a Sync > Exceptions row for a person; it posts and settles nothing, and the allocation call itself is idempotent." },
   { key: "lib/domain/accounting/coupon-discount-shape.ts::resolveOrderCouponShape::cmp-cancelled#1", class: "GUARD",
     reason: "Which shape an order's sales invoice stands in: a SALES_INVOICE create that is CANCELLED and names no ledger document is abandoned or superseded work and is ignored, so a stamped create that was cancelled (and rebuilt netted, or never posted) does not block the order's refunds, credit notes and updates for ever. Every other row is first asked of ledgerStanding (a proven-not-posted, shadowed or operator-settled-as-not-posted row is ignored too); a cancelled row that names a document still counts. The shape is then a guard on what may be raised, never a money figure." },
   { key: "lib/domain/accounting/verify-absent.ts::assessVerifyAbsentRow::cmp-cancelled#1", class: "GUARD",

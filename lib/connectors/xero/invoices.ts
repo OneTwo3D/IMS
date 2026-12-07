@@ -291,7 +291,7 @@ export type ContactGate = () => Promise<{ ok: true; contactName: string; contact
 async function prepareSalesInvoicePayload(
   data: InvoiceData,
   status: string,
-  opts?: { customerId?: string; contactGate?: ContactGate },
+  opts?: { customerId?: string; contactId?: string; contactGate?: ContactGate },
 ): Promise<{ success: true; invoice: Record<string, unknown> } | { success: false; error: string }> {
   // BEFORE every round trip, and before the base-currency read: a line with no decided tax type leaves no trace in Xero.
   const taxTypeRefusal = salesDocumentTaxTypeRefusal(`Sales invoice ${data.invoiceNumber ?? '(no number)'}`, data)
@@ -330,7 +330,7 @@ async function prepareSalesInvoicePayload(
     contactName = gated.contactName
     contactEmail = gated.contactEmail
   }
-  const contactResult = await findOrCreateContact(contactName, contactEmail, false, { customerId: opts?.customerId })
+  const contactResult = opts?.contactId ? { success: true, contactId: opts.contactId } : await findOrCreateContact(contactName, contactEmail, false, { customerId: opts?.customerId })
   if (!contactResult.success || !contactResult.contactId) {
     return { success: false, error: `Contact error: ${contactResult.error}` }
   }
@@ -387,7 +387,7 @@ async function prepareSalesInvoicePayload(
 export async function pushSalesInvoice(
   data: InvoiceData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
+  opts?: { idempotencyKey?: string; customerId?: string; /** The Xero contact to post to, when the caller already resolved it (store-credit settlement checked a credit note against THIS contact), so the invoice and the check cannot disagree. */ contactId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; invoiceId?: string; invoiceNumber?: string; total?: number; externalRevisionAt?: Date | null; error?: string }> {
   const prepared = await prepareSalesInvoicePayload(data, status, opts)
   if (!prepared.success) return prepared
@@ -423,7 +423,7 @@ export async function updateSalesInvoice(
   accountingInvoiceId: string,
   data: InvoiceData,
   status: string = 'AUTHORISED',
-  opts?: { idempotencyKey?: string; customerId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
+  opts?: { idempotencyKey?: string; customerId?: string; /** The Xero contact to post to, when the caller already resolved it (store-credit settlement checked a credit note against THIS contact), so the invoice and the check cannot disagree. */ contactId?: string; beforePost?: BeforeRemoteWrite; contactGate?: ContactGate; onCouponTotalsMismatch?: CouponTotalsMismatchHook },
 ): Promise<{ success: boolean; invoiceId?: string; invoiceNumber?: string; total?: number; externalRevisionAt?: Date | null; error?: string }> {
   const prepared = await prepareSalesInvoicePayload(data, status, opts)
   if (!prepared.success) return prepared

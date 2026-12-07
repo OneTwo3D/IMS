@@ -135,10 +135,11 @@ export function assertNoStoreCreditInvoiceDocument(order: { storeCreditForeign?:
  */
 export function storeCreditSettlementPlanMissingError(): string {
   return withLedgerCheck('NOTHING WAS SENT. This order carries store credit and store-credit settlement is on, but this invoice was queued without the plan that says how the credit is settled '
-    + '(it was queued before settlement was switched on, or by a path that does not build one), so IMS does not post it. Re-import the order from WooCommerce so the invoice is built with its settlement plan.')
+    + '(it was queued before settlement was switched on, or by a path that does not build one), so IMS does not post it. A re-import does not rebuild an invoice that is already queued, and IMS has no re-plan action: '
+    + 'post this invoice by hand in Xero with the credit settled, and mark the sync row handled on Sync > Sync exceptions.')
 }
 
 export function storeCreditSettlementPlanMismatchError(): string {
   return withLedgerCheck('NOTHING WAS SENT. The settlement plan on this invoice does not account for exactly the store credit the order carries now, so IMS does not post it. '
-    + 'Re-import the order from WooCommerce so the invoice is built from the order as it is.')
+    + 'A re-import does not rebuild an invoice that is already queued: post this invoice by hand in Xero with the credit settled, and mark the sync row handled on Sync > Sync exceptions.')
 }

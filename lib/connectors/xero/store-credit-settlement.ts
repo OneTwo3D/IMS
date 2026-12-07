@@ -20,6 +20,7 @@ import {
   type StoreCreditInvoiceLine,
   type StoreCreditSettlementPlan,
 } from '@/lib/domain/accounting/store-credit-settlement'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { addMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 export type StoreCreditSettlementDeps = {
@@ -29,7 +30,7 @@ export type StoreCreditSettlementDeps = {
   readInvoiceContact(): Promise<{ ok: true; contactId: string | null } | { ok: false; error: string }>
   /** Allocates (idempotently) a credit note to the invoice. */
   allocate(params: { creditNoteId: string; invoiceId: string; amount: number; date: string; operation: string }): Promise<{ success: boolean; allocatedAmount?: number; error?: string }>
-  accounts: { issued: string | null | undefined; sold: string | null | undefined; fx: string | null | undefined }
+  accounts: { issued: string | null | undefined; sold: string | null | undefined }
 }
 
 export type PlannedAllocation = {
@@ -44,11 +45,11 @@ export type StoreCreditFallback = { refundId: number; codes: string[]; gross: De
 
 export type PreparedStoreCreditSettlement =
   | { ok: false; error: string }
-  | { ok: true; extraLines: StoreCreditInvoiceLine[]; allocations: PlannedAllocation[]; fallbacks: StoreCreditFallback[] }
+  | { ok: true; extraLines: StoreCreditInvoiceLine[]; allocations: PlannedAllocation[]; fallbacks: StoreCreditFallback[]; /** The Xero contact the credit notes were checked against; the invoice is posted to THIS contact. Null when no refund credit was checked. */ contactId: string | null }
 
 export async function prepareStoreCreditSettlement(
   plan: StoreCreditSettlementPlan,
-  context: { currency: string; existingLines: ReadonlyArray<{ description?: unknown }> },
+  context: { currency: string; existingLines: ReadonlyArray<{ description?: unknown }>; /** The invoice is a DRAFT: Xero does not allocate a credit note to a draft, so a plan with an allocation is refused. */ draft?: boolean },
   deps: StoreCreditSettlementDeps,
 ): Promise<PreparedStoreCreditSettlement> {
   // A marked line already on the payload did not come from here: two writers of one liability line is exactly how a credit is cleared twice.
@@ -68,22 +69,22 @@ export async function prepareStoreCreditSettlement(
   }
 
   let issued = split.issued
-  let fxDifference = toDecimal(0)
+  let contactId: string | null = null
   const allocations: PlannedAllocation[] = []
   const fallbacks: StoreCreditFallback[] = []
 
   if (byRefund.size > 0) {
     const contact = await deps.readInvoiceContact()
     // Unanswered is not "no contact": nothing is posted on a guess. A retry asks again.
+    if (contact.ok) contactId = contact.contactId
     if (!contact.ok) return { ok: false, error: `NOTHING WAS SENT. The invoice's Xero contact could not be read, so whether the refund credit note can be applied to it is unknown (${contact.error}). The row is retried.` }
     for (const [refundId, entry] of byRefund) {
       const number = storeCreditNoteNumber(refundId)
       const read = await deps.readCreditNote(number)
       if (!read.ok) return { ok: false, error: `NOTHING WAS SENT. Credit note ${number} could not be read from Xero, so whether it can be applied to the invoice is unknown (${read.error}). The row is retried.` }
-      const decision = planCreditNoteAllocation({ gross: entry.gross, currency: context.currency, invoiceContactId: contact.contactId, creditNote: read.facts, fxAccount: deps.accounts.fx ?? null })
+      const decision = planCreditNoteAllocation({ gross: entry.gross, currency: context.currency, invoiceContactId: contact.contactId, creditNote: read.facts })
       if (decision.kind === 'allocate') {
         allocations.push({ refundId, creditNoteId: decision.creditNoteId, creditNoteNumber: decision.creditNoteNumber, amount: decision.amount.toNumber(), codes: entry.codes })
-        if (decision.fxDifference !== null) fxDifference = addMoney(fxDifference, decision.fxDifference)
       } else {
         fallbacks.push({ refundId, codes: entry.codes, gross: entry.gross, reason: `credit note ${number}: ${decision.reason}` })
         issued = addMoney(issued, entry.gross)
@@ -91,9 +92,12 @@ export async function prepareStoreCreditSettlement(
     }
   }
 
-  const built = buildStoreCreditLines({ issued, sold: split.sold, currency: context.currency, issuedAccount: deps.accounts.issued, soldAccount: deps.accounts.sold, fxDifference, fxAccount: deps.accounts.fx })
+  const built = buildStoreCreditLines({ issued, sold: split.sold, currency: context.currency, issuedAccount: deps.accounts.issued, soldAccount: deps.accounts.sold })
   if (!built.ok) return { ok: false, error: `NOTHING WAS SENT. Store credit cannot be settled on this invoice: ${built.error}.` }
-  return { ok: true, extraLines: built.lines, allocations, fallbacks }
+  if (context.draft === true && allocations.length > 0) {
+    return { ok: false, error: withLedgerCheck('NOTHING WAS SENT. This invoice would be posted as a DRAFT, and Xero does not apply a credit note to a draft invoice, so the refund credit note could not be applied. Post sales invoices as submitted (Sync settings) before a store-credit invoice is posted, or post this one by hand in Xero and mark the sync row handled.') }
+  }
+  return { ok: true, extraLines: built.lines, allocations, fallbacks, contactId }
 }
 
 export type StoreCreditAllocationOutcome = { creditNoteNumber: string; amount: number; ok: boolean; error?: string }

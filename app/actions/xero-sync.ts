@@ -1182,7 +1182,7 @@ export async function getXeroSyncReadiness(): Promise<XeroSyncReadiness> {
     getGrantedScopes(),
   ])
 
-  const { missingAccounts, reportOnlyMissingAccounts } = xeroMissingAccountMappings(settings, { purchaseEventFxEnabled: await isPurchaseEventFxEnabled(db), storeCreditSettlementEnabled: await isStoreCreditSettlementEnabled(db) })
+  const { missingAccounts, reportOnlyMissingAccounts } = xeroMissingAccountMappings(settings, { purchaseEventFxEnabled: await isPurchaseEventFxEnabled(db), storeCreditSettlementEnabled: await isStoreCreditSettlementEnabled(db), salesInvoiceDraft: settings.xero_sync_sales_invoice === 'draft' })
 
   const missingTaxTypes = taxRates
     .filter(r => !r.accountingTaxType)

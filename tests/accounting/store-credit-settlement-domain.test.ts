@@ -10,7 +10,6 @@ import {
   positiveWholeNumber,
   readSettlementPlan,
   splitSettlementPlan,
-  STORE_CREDIT_FX_ACCOUNT_KEY,
   STORE_CREDIT_ISSUED_ACCOUNT_KEY,
   STORE_CREDIT_LINE_MARKER,
   STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY,
@@ -49,7 +48,7 @@ test('origin (a): credit from a refund, from the order item stamp, or from the c
 
 test('origin (c): issued credit with no refund behind it', () => {
   assert.deepEqual(decideCreditOrigin({ itemMeta: meta({ _o3d_credit_origin: 'issued' }), couponPost: 'gone' }), { origin: 'issued' })
-  for (const marker of ['auto_generate_coupon', 'sc_coupon_validity', 'sc_is_visible_storewide', '_o3d_origin_order_id', '_o3d_origin_none']) {
+  for (const marker of ['auto_generate_coupon', 'sc_coupon_validity', 'sc_is_visible_storewide', '_o3d_origin_none']) {
     assert.deepEqual(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ [marker]: 'yes' }) } }), { origin: 'issued' }, marker)
   }
 })
@@ -69,6 +68,9 @@ test('origin (e): unknown when the coupon is gone or unreadable with no stamp, c
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: 'gone' }).origin, 'unknown')
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: null }).origin, 'unknown')
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: [] } }).origin, 'unknown')
+  // The refund plugin's order id on its own (the refund link is missing) is NOT evidence of issued credit: it is a refund credit whose link is gone.
+  assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952' }) } }).origin, 'unknown')
+  assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952', auto_generate_coupon: 'yes' }) } }).origin, 'issued', 'with a Smart Coupons creation marker beside it, the stronger evidence decides')
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_refund_id: '12', generated_from_order_id: '99' }) } }).origin, 'unknown', 'refund and sale at once')
   assert.equal(decideCreditOrigin({ itemMeta: meta({ _o3d_credit_refund: '12', _o3d_credit_origin: 'sold' }), couponPost: null }).origin, 'unknown')
   assert.equal(decideCreditOrigin({ itemMeta: meta({ _o3d_credit_refund: 'abc' }), couponPost: null }).origin, 'unknown', 'a refund stamp that is not an id')
@@ -116,7 +118,7 @@ test('an unknown origin is split out so the poster refuses; the rest splits by o
   const withUnknown = buildSettlementPlan([{ code: 'x', gross: toDecimal('1'), decision: { origin: 'unknown', why: 'the coupon no longer exists' } }, { code: 'i1', gross: toDecimal('10'), decision: { origin: 'issued' } }])
   const refused = splitSettlementPlan(withUnknown)
   assert.ok('unknown' in refused && refused.unknown.length === 1)
-  assert.match(storeCreditUnknownOriginRefusal(withUnknown), /^NOTHING WAS SENT\..*x \(the coupon no longer exists\)/)
+  assert.match(storeCreditUnknownOriginRefusal(withUnknown), /NOTHING WAS SENT\..*x \(the coupon no longer exists\)/)
 })
 
 /* --------------------------------------------------------------------------------------------- allocation of the refund's credit note */
@@ -125,10 +127,10 @@ const CN: CreditNoteFacts = {
   creditNoteId: 'cn-1', number: 'SC-181546', type: 'ACCRECCREDIT', status: 'AUTHORISED', currency: 'GBP', contactId: 'C-1',
   total: toDecimal('62.47'), remaining: toDecimal('62.47'), allocated: toDecimal('0'),
 }
-const planFor = (overrides: Partial<CreditNoteFacts> | null, extra: { gross?: string; currency?: string; contact?: string | null; fx?: string | null } = {}) =>
+const planFor = (overrides: Partial<CreditNoteFacts> | null, extra: { gross?: string; currency?: string; contact?: string | null } = {}) =>
   planCreditNoteAllocation({
     gross: toDecimal(extra.gross ?? '62.47'), currency: extra.currency ?? 'GBP', invoiceContactId: extra.contact === undefined ? 'c-1' : extra.contact,
-    creditNote: overrides === null ? null : { ...CN, ...overrides }, fxAccount: extra.fx === undefined ? null : extra.fx,
+    creditNote: overrides === null ? null : { ...CN, ...overrides },
   })
 
 test('allocation: the note holds exactly the gross credit, so that amount is allocated and nothing else is on the invoice (the live 181547 pattern)', () => {
@@ -136,10 +138,23 @@ test('allocation: the note holds exactly the gross credit, so that amount is all
   assert.equal(plan.kind, 'allocate')
   if (plan.kind === 'allocate') {
     assert.equal(plan.amount.toString(), '62.47')
-    assert.equal(plan.fxDifference, null)
     assert.equal(plan.creditNoteNumber, 'SC-181546')
   }
   assert.equal(storeCreditNoteNumber(181546), 'SC-181546')
+})
+
+test('allocation: a PARTIAL redemption allocates exactly the gross redeemed and never more; the rest of the note stays open', () => {
+  // A 50 note, 47 redeemed (3 stays on the coupon): allocate 47, not 50, with no other line.
+  const small = planFor({ total: toDecimal('50'), remaining: toDecimal('50') }, { gross: '47' })
+  assert.ok(small.kind === 'allocate' && small.amount.toString() === '47')
+  // A 50 note redeemed 20 at a time: every redemption allocates its own gross.
+  const first = planFor({ total: toDecimal('50'), remaining: toDecimal('50') }, { gross: '20' })
+  const second = planFor({ total: toDecimal('50'), remaining: toDecimal('30'), allocated: toDecimal('20') }, { gross: '20' })
+  assert.ok(first.kind === 'allocate' && first.amount.toString() === '20')
+  assert.ok(second.kind === 'allocate' && second.amount.toString() === '20')
+  // Larger than any rounding difference the other way is never an "exchange gain".
+  const much = planFor({ total: toDecimal('80'), remaining: toDecimal('80') })
+  assert.ok(much.kind === 'allocate' && much.amount.toString() === '62.47')
 })
 
 test('allocation: every condition that is not met is a fallback with its own reason', () => {
@@ -152,28 +167,15 @@ test('allocation: every condition that is not met is a fallback with its own rea
   assert.match(fb(planFor({ contactId: 'C-2' })), /different Xero contact/)
   assert.match(fb(planFor({}, { contact: null })), /different Xero contact|could not be established/)
   assert.match(fb(planFor({ remaining: toDecimal('0') })), /shows no credit left on SC-181546/)
-  // Used up elsewhere: the note holds less than redeemed and part of it is already allocated, so it is not an exchange difference.
-  assert.match(fb(planFor({ remaining: toDecimal('20'), allocated: toDecimal('42.47') }, { fx: '860' })), /already been used/)
-  // Larger than any rounding / exchange difference.
-  assert.match(fb(planFor({ total: toDecimal('80'), remaining: toDecimal('80') }, { fx: '860' })), /larger than an exchange or rounding difference/)
-  // A small exchange difference with no account to carry it.
-  assert.match(fb(planFor({ total: toDecimal('62.00'), remaining: toDecimal('62.00') }, { fx: null })), /no realised FX account is mapped/)
-  assert.match(fb(planFor({ total: toDecimal('62.00'), remaining: toDecimal('62.00') }, { fx: '  ' })), /no realised FX account is mapped/)
+  // Used up elsewhere: the note holds less than redeemed, by more than a rounding penny.
+  assert.match(fb(planFor({ remaining: toDecimal('20'), allocated: toDecimal('42.47') })), /cannot cover it/)
+  assert.match(fb(planFor({ total: toDecimal('62.00'), remaining: toDecimal('62.00') })), /cannot cover it/, 'a 0.47 shortfall is not rounding')
 })
 
-test('allocation: a small exchange / rounding difference applies the whole note and carries the difference on one marked line (the live [o3d-credit-fx] pattern)', () => {
-  const lower = planFor({ total: toDecimal('62.40'), remaining: toDecimal('62.40') }, { fx: '460' })
-  assert.equal(lower.kind, 'allocate')
-  if (lower.kind === 'allocate') {
-    assert.equal(lower.amount.toString(), '62.4', 'the note is applied in full')
-    assert.equal(lower.fxDifference?.toString(), '-0.07', 'the note holds less than redeemed: the invoice is reduced by the difference so it nets to the cash paid')
-  }
-  const higher = planFor({ total: toDecimal('62.50'), remaining: toDecimal('62.50') }, { fx: '460' })
-  assert.equal(higher.kind, 'allocate')
-  if (higher.kind === 'allocate') {
-    assert.equal(higher.amount.toString(), '62.5')
-    assert.equal(higher.fxDifference?.toString(), '0.03')
-  }
+test('allocation: a same-currency shortfall of at most 0.01 is absorbed (the whole note is applied); 0.02 is not', () => {
+  const penny = planFor({ total: toDecimal('62.46'), remaining: toDecimal('62.46') })
+  assert.ok(penny.kind === 'allocate' && penny.amount.toString() === '62.46')
+  assert.equal(planFor({ total: toDecimal('62.45'), remaining: toDecimal('62.45') }).kind, 'fallback')
 })
 
 /* --------------------------------------------------------------------------------------------- the lines */
@@ -199,10 +201,6 @@ test('lines: refuses, never guesses, when a needed account is unmapped or the tw
   assert.ok(!unmappedSold.ok && /gift-card liability account is not mapped/.test(unmappedSold.error))
   const same = buildStoreCreditLines({ issued: toDecimal('1'), sold: toDecimal('1'), currency: 'GBP', issuedAccount: '813', soldAccount: '813' })
   assert.ok(!same.ok && /must be different accounts/.test(same.error))
-  const noFx = buildStoreCreditLines({ issued: toDecimal('0'), sold: toDecimal('0'), currency: 'GBP', issuedAccount: '813', soldAccount: '816', fxDifference: toDecimal('0.03'), fxAccount: '' })
-  assert.ok(!noFx.ok && /realised FX account is not mapped/.test(noFx.error))
-  const fx = buildStoreCreditLines({ issued: toDecimal('0'), sold: toDecimal('0'), currency: 'GBP', issuedAccount: '813', soldAccount: '816', fxDifference: toDecimal('-0.07'), fxAccount: '460' })
-  assert.ok(fx.ok && fx.lines.length === 1 && fx.lines[0].unitAmount === -0.07 && fx.lines[0].accountCode === '460' && /\[o3d-credit-fx\]/.test(fx.lines[0].description))
 })
 
 test('an unmarked line is not ours: only the reserved marker identifies a settlement line', () => {
@@ -218,7 +216,6 @@ test('the switch, the two account roles and the no-tax line kind are registered,
   assert.equal(REGISTRY_ISSUED_KEY, STORE_CREDIT_ISSUED_ACCOUNT_KEY)
   assert.equal(REGISTRY_SOLD_KEY, STORE_CREDIT_SOLD_ACCOUNT_KEY)
   assert.equal(STORE_CREDIT_SETTLEMENT_SWITCH_KEY, 'xero_store_credit_settlement_enabled')
-  assert.equal(STORE_CREDIT_FX_ACCOUNT_KEY, 'xero_realised_fx_gain_loss_account')
   assert.ok(SYSTEM_SWITCHES.some((s) => s.key === STORE_CREDIT_SETTLEMENT_SWITCH_KEY))
   assert.ok((SALES_NO_TAX_LINE_KINDS as readonly string[]).includes('store-credit-no-tax'))
   for (const key of [STORE_CREDIT_ISSUED_ACCOUNT_KEY, STORE_CREDIT_SOLD_ACCOUNT_KEY]) {
@@ -256,4 +253,16 @@ test('readiness: while the switch is on, an unmapped liability account blocks re
   assert.deepEqual(xeroMissingAccountMappings(settings, {}).missingAccounts, [])
   assert.deepEqual(xeroMissingAccountMappings(settings, { storeCreditSettlementEnabled: false }).missingAccounts, [])
   assert.deepEqual(xeroMissingAccountMappings(settings, { storeCreditSettlementEnabled: true }).missingAccounts.map((a) => a.key), ['xero_store_credit_issued_account', 'xero_store_credit_sold_account'])
+})
+
+test('turning the switch on is refused while sales invoices post as drafts (Xero does not apply a credit note to a draft); readiness says so too', async () => {
+  const def = findSwitch(STORE_CREDIT_SETTLEMENT_SWITCH_KEY)!
+  const rows = new Map<string, string>([[STORE_CREDIT_ISSUED_ACCOUNT_KEY, '813'], [STORE_CREDIT_SOLD_ACCOUNT_KEY, '816'], ['xero_sync_sales_invoice', 'draft']])
+  const client = { setting: { findUnique: async ({ where }: { where: { key: string } }) => (rows.has(where.key) ? { value: rows.get(where.key)! } : null) } }
+  assert.match((await crossKeyRefusal(client, def, 'true')) ?? '', /cannot be turned on while xero_sync_sales_invoice is draft/)
+  rows.set('xero_sync_sales_invoice', 'submitted')
+  assert.equal(await crossKeyRefusal(client, def, 'true'), null)
+  const settings = Object.fromEntries(XERO_SETTING_KEYS.map((k) => [k, 'x'])) as never
+  assert.deepEqual(xeroMissingAccountMappings(settings, { storeCreditSettlementEnabled: true, salesInvoiceDraft: true }).missingAccounts.map((a) => a.key), ['xero_sync_sales_invoice'])
+  assert.deepEqual(xeroMissingAccountMappings(settings, { storeCreditSettlementEnabled: false, salesInvoiceDraft: true }).missingAccounts, [], 'switch off: draft posting is not this feature\u2019s business')
 })

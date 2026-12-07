@@ -132,3 +132,25 @@ test('the EU VAT treatment: a credit order is skipped as ever while settlement i
   assert.match(src, /params\.storeCreditForeign\.gt\(0\) && params\.settledCreditForeign === undefined\) return \{ kind: 'skipped', why: 'store_credit' \}/, 'the import skip is lifted only for settled credit')
   assert.match(src, /previewTreatedSalesInvoice[\s\S]*if \(params\.storeCreditForeign\.gt\(0\)\) return \{ kind: 'skipped', why: 'store_credit' \}/, 'the held-invoice preview still skips a credit order')
 })
+
+test('an order paid ENTIRELY by credit (a zero total) registers no payment at all, even though WooCommerce stamps it paid', () => {
+  const free = buildWcInvoiceCore({
+    wcOrder: { total: '0.00', date_paid_gmt: '2026-11-24T10:00:00', coupon_lines: [], meta_data: [], fee_lines: [] } as never,
+    mappedLines: [{ productId: null, sku: 'A', qty: 1, unitPriceForeign: '31.34', description: 'Goods', discountAmount: 0, isFeeLine: false }] as never,
+    lineRateIds: [null], ratesNow: new Map() as never,
+    invoiceTaxTypes: { lines: [{ rateId: null, source: 'mapped', type: 'OUTPUT2' }], shipping: { rateId: null, type: 'OUTPUT2' }, discount: { rateId: null, source: 'default', type: 'OUTPUT2' } } as never,
+    shippingRateId: null, orderDefaultTaxRateId: null, settings: { salesAccount: '200' },
+    amounts: { lineAmountsIncludeTax: false, shippingAmount: undefined, orderLevelDiscountAmount: undefined },
+    documentTotalsToTheOrder: true, hasStoreCredit: true, storeCreditSettled: true, unreconciledReason: null,
+  })
+  assert.equal(free._registerPayment, false)
+  assert.equal(free._paymentAmount, undefined)
+})
+
+test('a credit order that would be parked for a missing invoice number is not settled: it is withheld, with an Exceptions row and the real remedy', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('lib/connectors/woocommerce/sync/order-import.ts', 'utf8')
+  assert.match(src, /settlementSwitchOn && heldReason === null\s*\?\s*await buildWcStoreCreditSettlementPlan/, 'no plan (and so no settled payment) for a parked invoice')
+  assert.match(src, /gate: 'SC_HELD_INVOICE_NOT_RELEASABLE'/)
+  assert.match(src, /Post this invoice by hand in Xero once the number exists/)
+})

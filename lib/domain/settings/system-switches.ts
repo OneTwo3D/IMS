@@ -48,6 +48,8 @@ export type SwitchDefinition = {
    * Turning ON is refused while `whenKey` is `whenValue` and any of `settings` is blank (unset or only spaces). Settings rows only, so it is checked here,
    * in the dry run and again inside the write transaction.
    */
+  /** Turning ON is refused while the setting holds this value (store-credit settlement: Xero does not apply a credit note to a DRAFT invoice, so it cannot be switched on while sales invoices post as drafts). */
+  readonly refusedWhileSetting?: { key: string; value: string; why: string }
   readonly requiresMappedSettings?: { /** Absent = the settings are required whatever any other setting says (store-credit settlement: it refuses to post without them, so it must not be switched on without them). */ whenKey?: string; whenValue?: string; settings: ReadonlyArray<{ key: string; label: string }>; why: string }
   /**
    * Turning ON is refused until the code the switch depends on is installed (`installed` is a constant in this file that the last step of the work flips to
@@ -233,6 +235,7 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // note is the refund's own amount, and the EU VAT treatment applies to such an order. OFF: such an order is refused exactly as before. Refused until BOTH liability accounts are mapped, whatever Xero sync says.
   {
     ...booleanSwitch(STORE_CREDIT_SETTLEMENT_SWITCH_KEY, undefined, true),
+    refusedWhileSetting: { key: 'xero_sync_sales_invoice', value: 'draft', why: 'Xero does not apply a credit note to a draft invoice, so every refund credit note allocation would fail and the credit would be left unsettled' },
     requiresMappedSettings: {
       settings: [
         { key: STORE_CREDIT_ISSUED_ACCOUNT_KEY, label: 'Customer Credits (store credit issued)' },
@@ -355,6 +358,10 @@ export async function crossKeyRefusal(client: ReadClient, def: SwitchDefinition,
   if (isOn(def, proposed)) {
     if (def.turnOnBlockedUntil && !def.turnOnBlockedUntil.installed) {
       return `${def.key} cannot be turned on yet: ${def.turnOnBlockedUntil.why}. ${def.turnOnBlockedUntil.hint ?? 'It stays off until that step is installed (PURCHASE_EVENT_FX_STEPS_COMPLETE in lib/domain/settings/system-switches.ts).'}`
+    }
+    if (def.refusedWhileSetting) {
+      const row = await client.setting.findUnique({ where: { key: def.refusedWhileSetting.key } })
+      if (row?.value === def.refusedWhileSetting.value) return `${def.key} cannot be turned on while ${def.refusedWhileSetting.key} is ${def.refusedWhileSetting.value}: ${def.refusedWhileSetting.why}. Change that setting first.`
     }
     const mapped = def.requiresMappedSettings
     if (mapped) {
