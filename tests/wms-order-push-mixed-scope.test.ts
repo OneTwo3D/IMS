@@ -246,7 +246,7 @@ test('amend: a connector refusal before any write is an operator row when a retr
   } finally { console.error = original }
 })
 
-test('amend: a repeated operator-visible connector refusal keeps its standing row OPEN (never closed before the connector call); it closes when the connector answers', async () => {
+test('amend: a standing connector-side row stays OPEN across a repeated refusal and a transient failure; only an applied, not-due or partially applied amendment closes it', async () => {
   const { WmsAmendmentNotSentError } = await import('../lib/connectors/wms/courier-form.ts')
   const original = console.error
   console.error = () => {}
@@ -255,10 +255,125 @@ test('amend: a repeated operator-visible connector refusal keeps its standing ro
     await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: recipe', true) } }), 'mintsoft', refused.port, { now: NOW })
     assert.ok(refused.refusals.some((x) => x.gate === 'WMS_AMEND_UNBUILDABLE'))
     assert.equal(refused.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 0, 'the row must not be closed and re-opened')
-    // A transient (not operator-visible) failure of the connector: the order built, so the row is closed.
-    const transient = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
-    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsAmendmentNotSentError('Not amended: read failed', false) } }), 'mintsoft', transient.port, { now: NOW })
-    assert.equal(transient.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 1)
+    // A transient failure (not operator-visible, or any plain error) leaves the standing row exactly as it is: its age must not restart.
+    for (const failure of [new WmsAmendmentNotSentError('Not amended: read failed', false), new Error('Mintsoft request failed with status 503')]) {
+      const transient = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw failure } }), 'mintsoft', transient.port, { now: NOW })
+      assert.equal(transient.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 0, 'a transient failure must not close the standing row')
+    }
+    // A definitive outcome closes it: the amendment is applied, or the connector answers that it is no longer due (updated:false).
+    for (const answer of [{ updated: true, status: 'NEW' }, { updated: false, status: 'NOT_NEW' }] as const) {
+      const answered = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ ...answer }) }), 'mintsoft', answered.port, { now: NOW })
+      assert.ok(answered.resolves.some((x) => x.action === 'WMS_ORDER_AMEND'), `an answer of ${answer.status} closes the standing row`)
+    }
+    // A partially applied amendment (the connector wrote) closes it.
+    const { WmsOrderUpdatePartialError } = await import('../lib/connectors/wms/courier-form.ts')
+    const partial = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    await runWmsOrderPushSweepCore(connector({ updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}, []) } }), 'mintsoft', partial.port, { now: NOW })
+    assert.equal(partial.resolves.filter((x) => x.gate === 'WMS_AMEND_UNBUILDABLE').length, 1)
+  } finally { console.error = original }
+})
+
+test('amend: a header-only answer that held the items back keeps the link DUE for the items (not stamped pushed), records the header revision, and keeps the standing row in place', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    const { port, refusals, updates, recorded, resolves } = makePort({ updatable: [dueLink()], loadMixedScope: async () => MIXED })
+    const reason = 'Mintsoft product 322271 linked to kit K is not a bundle in Mintsoft (yet): create the bundle in Mintsoft or link the kit to its Mintsoft bundle.'
+    const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ updated: true, status: 'NEW', itemsNotApplied: reason }) }), 'mintsoft', port, { now: NOW })
+    assert.equal(r.updated, 1)
+    assert.equal(r.failed, 0)
+    const row = refusals.find((x) => x.gate === 'WMS_AMEND_UNBUILDABLE')
+    assert.ok(row, 'the standing row is raised')
+    assert.match(String(row!.detail), /not a bundle in Mintsoft/)
+    assert.equal(recorded.length, 0, 'no line scope is recorded as sent')
+    const link = updates.find((u) => 'headerAppliedDigest' in u.data)
+    assert.ok(link)
+    assert.equal('pushedAt' in link!.data, false, 'the link is not stamped pushed: the items stay due')
+    assert.equal(link!.data.headerAppliedDigest, null, 'no digest from a connector that reports none')
+    assert.equal(link!.data.lastError, reason, 'the held items are visible on the link even if the row write failed')
+    assert.equal('sentLineSkus' in link!.data, false)
+    const blanket = resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)
+    assert.equal(blanket?.exceptGate, 'WMS_AMEND_UNBUILDABLE', 'the standing row is not closed and re-opened (its age is kept)')
+  } finally { console.error = original }
+})
+
+/** A connector double that models the digest contract: the header it builds is `header`; an identical one the link already holds is not posted again. */
+function digestConnector(state: { header: string; held: boolean; posts: number; seenDigests: Array<string | undefined> }) {
+  return connector({
+    updateOrder: async (_id: string, input: WmsOrderPushInput): Promise<WmsOrderUpdateResult> => {
+      state.seenDigests.push(input.skipHeaderIfDigest)
+      const skip = input.headerOnly !== true && input.skipHeaderIfDigest === state.header
+      if (!skip) state.posts += 1
+      return { updated: true, status: 'NEW', headerDigest: state.header, headerPosted: !skip, ...(state.held ? { itemsNotApplied: 'not a bundle (yet)' } : { itemsReconciled: true }) }
+    },
+  })
+}
+
+test('amend: a later sweep with an IDENTICAL header sends the items only (no header re-post) while held; a CHANGED header (same order revision, e.g. a scope change) is posted once, then items-only again; applied items advance the link and clear the digest', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    const state = { header: 'H1', held: true, posts: 0, seenDigests: [] as Array<string | undefined> }
+    const sweep = async (digest: string | null) => {
+      const made = makePort({ updatable: [dueLink({ headerAppliedDigest: digest })], loadMixedScope: async () => MIXED })
+      const r = await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', made.port, { now: NOW })
+      return { r, made }
+    }
+    // first pass: header posted, digest stored, link not stamped pushed
+    const first = await sweep(null)
+    assert.equal(state.posts, 1)
+    assert.equal(first.r.updated, 1)
+    const stored = first.made.updates.find((u) => 'headerAppliedDigest' in u.data)
+    assert.equal(stored!.data.headerAppliedDigest, 'H1')
+    assert.equal('pushedAt' in stored!.data, false)
+    // same header, still held, twice: no post, nothing counted, link not stamped
+    for (let i = 0; i < 2; i += 1) {
+      const later = await sweep('H1')
+      assert.equal(later.r.updated, 0)
+      assert.equal(later.made.updates.some((u) => 'pushedAt' in u.data), false)
+    }
+    assert.equal(state.posts, 1, 'unchanged header: items-only, no header re-post')
+    // the header changes with the revision unchanged (an allocation move re-apportions the totals): posted once, the new digest stored
+    state.header = 'H2'
+    const changed = await sweep('H1')
+    assert.equal(state.posts, 2)
+    assert.equal(changed.r.updated, 1)
+    assert.equal(changed.made.updates.find((u) => 'headerAppliedDigest' in u.data)!.data.headerAppliedDigest, 'H2')
+    const again = await sweep('H2')
+    assert.equal(state.posts, 2)
+    assert.equal(again.r.updated, 0)
+    // the bundle now exists: the items apply (header still not re-posted), the link advances and the digest is cleared
+    state.held = false
+    const applied = await sweep('H2')
+    assert.equal(state.posts, 2)
+    const done = applied.made.updates.find((u) => 'pushedAt' in u.data)
+    assert.ok(done)
+    assert.equal(done!.data.headerAppliedDigest, null)
+  } finally { console.error = original }
+})
+
+test('amend: scope HOLD/REFUSED + a kit not yet a bundle: the header goes once; the next sweeps are items-only (no header re-post) and the scope row is never closed by the held-items path', async () => {
+  const original = console.error
+  console.error = () => {}
+  try {
+    for (const scope of [HOLD, { mode: 'REFUSED', code: 'SPLIT_KIT', lineIds: ['l1'], reason: 'kit split' } as MixedScope]) {
+      const state = { header: 'HX', held: true, posts: 0, seenDigests: [] as Array<string | undefined> }
+      const first = makePort({ updatable: [dueLink()], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+      await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', first.port, { now: NOW })
+      const marker = first.updates.find((u) => 'headerAppliedDigest' in u.data)
+      assert.equal(marker!.data.headerAppliedDigest, 'HX')
+      assert.equal('pushedAt' in marker!.data, false)
+      assert.deepEqual(first.resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)?.exceptGate, ['WMS_AMEND_UNBUILDABLE', 'WMS_SCOPE_UNSENDABLE'], 'neither the scope row nor the unbuildable row is closed')
+      for (let sweep = 0; sweep < 2; sweep += 1) {
+        const later = makePort({ updatable: [dueLink({ headerAppliedDigest: 'HX' })], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+        const r = await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', later.port, { now: NOW })
+        assert.equal(r.updated, 0)
+        assert.equal(later.updates.some((u) => 'pushedAt' in u.data), false)
+      }
+      assert.equal(state.posts, 1, 'the header is sent at most once')
+    }
   } finally { console.error = original }
 })
 
@@ -450,7 +565,7 @@ function makePort(seed: Seed) {
   const validationFailures: Array<{ orderId: string; error: string }> = []
   const recorded: Array<{ orderId: string; scope: MixedScope; readAt: Date }> = []
   const refusals: RefusedActionInput[] = []
-  const resolves: Array<{ orderId: string; action: string; gate?: string }> = []
+  const resolves: Array<{ orderId: string; action: string; gate?: string; exceptGate?: string }> = []
   const freezes: Array<{ orderId: string; readAt: Date }> = []
   const taskPort = recordingTaskPort()
   const port: WmsOrderPushPort = {
@@ -472,7 +587,7 @@ function makePort(seed: Seed) {
     countOpenOperatorTasks: taskPort.countOpenOperatorTasks,
     recordEvent: async () => {},
     recordRefusedAction: async (input) => { refusals.push(input) },
-    resolveRefusedActions: async (orderId: string, action: string, gate?: string) => { resolves.push({ orderId, action, gate }) },
+    resolveRefusedActions: async (orderId: string, action: string, gate?: string, exceptGate?: string) => { resolves.push({ orderId, action, gate, exceptGate }) },
     freezeMixedScope: async (orderId: string, readAt: Date) => { freezes.push({ orderId, readAt }) },
     ...(seed.loadRecordedMixedScope ? { loadRecordedMixedScope: seed.loadRecordedMixedScope } : {}),
     ...(seed.loadMixedScope ? { loadMixedScope: seed.loadMixedScope, recordMixedScope: async (orderId: string, scope: MixedScope, readAt: Date) => { recorded.push({ orderId, scope, readAt }) } } : {}),
