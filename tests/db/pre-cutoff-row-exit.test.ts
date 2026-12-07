@@ -54,7 +54,7 @@ async function seed(l: Loaded) {
 }
 
 async function cleanup(l: Loaded, fx: { orderId: string; batchRef: string }) {
-  const ids = (await l.db.accountingSyncLog.findMany({ where: { OR: [{ referenceId: fx.orderId }, { referenceId: fx.batchRef }] }, select: { id: true } })).map((r: { id: string }) => r.id)
+  const ids = (await l.db.accountingSyncLog.findMany({ where: { OR: [{ referenceId: { startsWith: fx.orderId } }, { referenceId: fx.batchRef }] }, select: { id: true } })).map((r: { id: string }) => r.id)
   await l.db.activityLog.deleteMany({ where: { entityId: { in: ids } } })
   await l.db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: [fx.orderId, fx.batchRef] } } }).catch(() => undefined)
   await l.db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } })
