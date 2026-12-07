@@ -10,6 +10,109 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.4.0 - 2026-12-07
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migrations, then start the new build.** This release adds no migrations since 5.3.0, so the migrate step is a no-op; the order is kept so no old (pre-5.4.0) worker, cron runner or second instance runs against the database during the swap.
+- **Every new switch ships OFF and stays off until the owner decides otherwise.** `xero_store_credit_settlement_enabled` (ADMIN, default off) is new. Before turning it on: map the two account settings `xero_store_credit_issued_account` (Customer Credits, 813) and `xero_store_credit_sold_account` (Gift Card Sales, 816) on Sync > Accounting settings (the switch cannot be turned on while either is blank); set sales invoices to post as authorised, not draft (the switch cannot be turned on while `xero_sync_sales_invoice` is `draft`); and, after turning it on with `npm run settings:set ... --yes --confirm-admin`, check the first live redemption (the invoice, the allocation of the refund credit note, and any Sync > Exceptions review item) before relying on it. With it off, store-credit orders are refused exactly as before.
+- **Parallel run: a shadow another writer owns now blocks a live posting.** A posting held as a shadow because the incumbent system owns the work (live-from date not reached, or the work predates it) makes any later IMS send of the same work refuse with nothing sent (`accounting_enqueue_refused_held_shadow`): reconcile instead of re-posting. There is no release path from a shadow to a live posting.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### Refund coupon shares wait for the per-order lock (sales)
+
+- The transaction that fixes a refund's coupon-discount shares now has explicit bounds (start wait just above the connection-pool bound, 30 s body) instead of Prisma's 2 s / 5 s defaults, so a second attempt for the same order waits for the first rather than failing on a slow lock holder or a busy pool. Behaviour is unchanged when it does run out: nothing is stored, the credit note is not queued without its shares, and the refund is flagged for the accounting retry.
+- Adds a real-database test of two concurrent attempts on one order. The `xero_coupon_discount_account_enabled` switch stays off.
+
+Docs: none — internal transaction bounds only, no operator-visible behaviour change.
+
+### Read-sync: grace for optional feeds never yet run, and an empty product verify records a run (operations)
+
+- An optional read feed (the Mintsoft returns sync and product verification) for which no scheduled run (of any outcome) has ever been recorded no longer reads never at once after it is switched on: for one limit after the switch-on it shows as `pending-first-run`. That state gives exit code 0, raises no alarm, the go/no-go gate lists it as awaiting a first run (not fresh, not failing), and the reconciliation pack reads it as not fresh for items that depend on it. A feed that has had any scheduled run gets no grace (once a finished run exists a later settings write or new binding cannot renew it; before that they can); switched back on after a long time it reads stale until its next success (accepted). Required feeds are unchanged.
+- Only a SUCCEEDED returns-sync run counts as a success; a PARTIAL run (one return keeps failing) lets the feed read stale after its limit. This is documented.
+- Product verification with no eligible product now records a SUCCEEDED run with zero items instead of writing no run.
+- The 6 h and 36 h limits stay fixed (not derived from the editable schedule); this is documented.
+
+Docs: docs/installation.md (read-sync liveness blocks, go/no-go gate), help-docs/settings.md.
+
+### Mintsoft returns sync: several failing returns no longer move the cursor past them (operations)
+
+- When two or more returns failed in the same run, the sync cursor moved to the run's start time and the failed returns were never polled again. The cursor now stays at the earliest failed return (or at the previous cursor if a failed return has no usable received time), so all of them are retried on the next run. Re-reading an already-imported return never rewrites a restocked return (it is left exactly as booked; the log shows a no-op and no audit event is written). A return in any other status is refreshed from the warehouse exactly as before, keeping its status. The sync books no stock. The cursor also never moves earlier than where it was.
+- A return that fails on every run keeps the cursor pinned; the run reads PARTIAL and each failure is in the sync log until it is fixed. Later returns in the window are re-read each run (a log row and audit event each time, except restocked returns).
+
+Docs: help-docs/troubleshooting.md.
+
+### Mintsoft: amending a kit order works on the kit's component rows; a refused item write now stops the deletes (warehouse)
+
+- Mintsoft explodes a kit into component rows on create and refuses a bare kit SKU on an existing order (HTTP 200, `Success: false`, "Invalid ProductId!"), which was silently accepted, so the amendment deleted the component rows and left the order without the kit's goods. Even with the kit's ProductId the add is not idempotent. IMS now never sends a kit SKU to an existing order: it diffs the kit's component rows like plain lines (repeating converges). A linked kit uses Mintsoft's own recipe (read-only `GET Product/{id}/Bundle`, read before any write); an unlinked kit uses the pinned IMS recipe; with neither usable the amendment is refused before any write and shown as an "order change not applied" row (a transient read failure is a plain retry). A linked product that Mintsoft says is not a bundle falls back to the pinned IMS recipe. Component adds carry the Mintsoft ProductId read from the bundle. Duplicate rows of a SKU that already add up to the wanted total are not touched.
+- The same applies on the mixed-warehouse HOLD/REFUSED path, which still reconciled the lines.
+- **Intended change from development:** writes go updates, adds, then deletes (by the row ids read first), and an add, update or delete answered `Success: false` (as well as a non-2xx or transport failure) now stops the pass: no delete follows a failed add/update, and the failure is recorded as the partial-amendment error and the order stays due (development ignored a `Success: false` and continued). Refund, reduction and mixed-scope handling are otherwise unchanged.
+
+Docs: docs/mintsoft.md, help-docs/warehouse.md.
+
+### Mintsoft kit amendments: a refused kit change keeps its Exceptions row age; a linked kit that is not a bundle is refused (warehouse)
+
+- The "order change not applied" row raised when a kit amendment is refused before any write is no longer closed and re-opened on every sweep: it stays open while the same refusal repeats, so its age grows and it escalates. It closes when the amendment is applied, fails some other way, or is no longer due.
+- A kit linked to a Mintsoft product that Mintsoft answers 404 or empty for (not a bundle) is now refused before any write ("Mintsoft product <id> linked to kit <sku> is not a bundle in Mintsoft: set it up as a bundle in Mintsoft, or link the kit to its Mintsoft bundle.") instead of applying IMS's pinned recipe, which could rewrite the warehouse's rows. The pinned recipe is used only for a kit with no linked product.
+
+Docs: docs/mintsoft.md, help-docs/warehouse.md.
+
+### Read-sync: first scheduled run in progress no longer reads never
+
+- An optional read feed (Mintsoft returns sync, product verification) whose first scheduled run is still in progress stays `pending-first-run` for the rest of its grace instead of reading never (exit 2, gate fail, alarm); only a finished scheduled run (any outcome) ends the grace.
+- The documentation now says a later settings write or a new binding cannot renew the grace only once a finished scheduled run exists; switching a feed on by its binding alone still gets no grace (documented limit).
+- The reconciliation pack no longer accepts a `pending-first-run` count of null; an absent count from an older producer is still accepted.
+
+### Mintsoft returns sync: reads returns in pages and reads timestamps as London time (warehouse)
+
+- The returns poll now requests Mintsoft returns page by page (100 at a time, up to 50 pages) instead of one unpaged request, and logs a warning if the page cap is reached.
+- A return timestamp Mintsoft sends with no offset is now read as Europe/London time (BST in summer, GMT in winter) instead of the IMS server's zone, so a summer return is no longer an hour late.
+
+Docs: docs/mintsoft.md.
+
+### Dev tooling: ESLint 10 (internal)
+
+- Upgraded the lint toolchain from ESLint 9 to ESLint 10 (`eslint` 10.16, `eslint-config-next` 16.5.0). Dev dependencies only: no runtime dependency changes, no rule changes, and lint output is identical to before (0 errors, same warnings).
+
+Docs: none (no behaviour change).
+
+### Purchasing: supplier product costs CSV import
+
+- The Suppliers page has a new **Product costs CSV** menu (template, export, import) for supplier product costs (last unit cost, currency, optional supplier SKU and lead time). Suppliers and products are matched by name and SKU and are never created; the currency must be an active currency; a dry run reports refused rows; re-importing the same file changes nothing. The first-load input spec documents the file format.
+
+Docs: help-docs/purchasing.md, docs/first-load-input-spec.md.
+
+### Database helper scripts keep an explicitly set DATABASE_URL (development tooling)
+
+- `npm run db:migrate:status|deploy`, `db:schema:diff`, `db:pull`, `db:generate` (and `validate:db`) used to read `.env.local` / `.env` OVER a `DATABASE_URL` already exported by the caller, so a rehearsal or scratch database could be silently replaced by the checkout's own database. A variable already set in the environment now always wins; the env files only fill variables that are unset. The script prints where the URL came from (environment or the env file) with host and database name only, never the password.
+- `IMS_GENERATE_OUTPUT_DIR=<dir>` makes `db:generate` write the client into that directory instead of `app/generated`. The fresh-install rehearsal uses it, so its `validate:db` step runs inside the rehearsal test without rewriting the shared client mid-run.
+
+Docs: `docs/development.md` and `docs/installation.md` updated.
+
+### Mintsoft product content: verified field names, no short description, read-back (internal)
+
+- The Mintsoft `Description` wire name is now marked verified after a controlled live test; `ShortDescription` does not exist in Mintsoft (it answers "Nothing to update/add" and changes nothing), so it is removed from the content wire map and the hub's short description is no longer projected for Mintsoft.
+- A content write now counts as applied only when Mintsoft answers `Success: true` AND a read-back of the product shows the value; otherwise it is handled as a refusal (back-off, discrepancy after the cap). No live content write switch is enabled.
+- A write that Mintsoft stored with a small difference (truncation, re-encoding, a rewritten picture URL) is recorded as applied with a warning on the product's content line instead of a refusal; an unreadable read-back is counted with the usual back-off.
+
+Docs: docs/mintsoft.md ("Product Content To Mintsoft").
+
+### Xero: store-credit orders are settled instead of refused, behind a new switch that ships off (accounting)
+
+- New system switch `xero_store_credit_settlement_enabled` (ADMIN, **off by default**) and two new account settings, `xero_store_credit_issued_account` (Customer Credits, 813) and `xero_store_credit_sold_account` (Gift Card Sales, 816), blank by default. The switch cannot be turned on while either account is blank. **With the switch off, store-credit orders are refused exactly as before.**
+- With it on, a sales invoice for an order that carries Smart Coupons store credit is posted at the full goods value with its normal VAT (ordinary coupons stay discounts; only `smart_coupon` counts as credit, at its gross amount). Each credit coupon is settled by its origin, read at import while the coupon still exists: credit from a refund has its `SC-<refund id>` credit note allocated to the invoice for exactly the credit redeemed (a partly used note keeps the rest open; only a 0.01 same-currency shortfall is carried on a marked line on the rounding account, else the 813 fallback); if the note cannot be allocated, the credit is booked on a marked No VAT 813 line and a review item is raised on Sync > Exceptions; issued credit is a marked 813 line; a gift card someone paid for is a marked 816 line; an unknown origin refuses with nothing sent. The allocation is idempotent, so a retry never allocates twice, and the nightly invariants report finds (read only) and the scheduled cron raises an Exceptions row for a posted credit invoice whose allocation left no record. The switch cannot be turned on while sales invoices post as drafts.
+- With it on, the customer's payment is registered for the WooCommerce order total only (no Xero payment is ever posted to 813 or 816), a refund's credit note is the refund's own amount, and the EU IOSS/VOEC/DDP treatment applies to a credit order (checked against the order total plus the credit). Still refused with it on: an order held for store-credit review, an update of an invoice that carries credit, an invoice queued without a settlement plan, and the invoice e-mail and WooCommerce note for such an order.
+- Restored credit (Smart Coupons returning credit to a coupon on a refund) stays with the external `restored_credit.py` job.
+
+Docs: help-docs/xero-sync.md (Store credit: settled, not refused), help-docs/woocommerce.md, docs/installation.md (the switch and its settings).
+
+### Parallel run: a new posting is never created live beside a shadow another writer owns (Xero)
+
+- A posting IMS held as a shadow during the parallel run, because another writer owns the work (live-from date not reached, or the work predates it), now counts as occupied. Whenever IMS would send the same work after the hold is lifted, it refuses with nothing sent and logs `accounting_enqueue_refused_held_shadow` ("held during the parallel run; the incumbent system owns this posting: reconcile, do not re-post"). Every new row is covered, follow-ups included (answered as settled so the parent is not failed or retried), and the check reads the persistent shadow record, so it holds after the sync row has expired. A shadow caused only by a missing or unreadable grant or live-from setting does not block: the posting goes through once the setting is repaired. A failed or possibly-landed IMS attempt for the same key is still reported first. Retries of IMS's own failed attempts and the daily batches keep their own rules. While the hold still stands a repeat is counted on the shadow as before. There is no release path from a shadow to a live posting; this is documented.
+- A shadowed invoice payment records its payment id (and every shadow records a digest of its idempotency key), and deleting a payment receipt also reads the persistent shadow record. (Payment registrations are never deleted by retention, so this is a second line of defence; shadows written before this change carry no payment id.)
+
+Docs: help-docs/xero-sync.md (Sync Log, shadow entry); docs/installation.md.
+
 ## 5.3.0 - 2026-12-06
 
 ### Operator actions (breaking)

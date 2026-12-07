@@ -1,5 +1,0 @@
-### Mintsoft returns sync: several failing returns no longer move the cursor past them (operations)
-- When two or more returns failed in the same run, the sync cursor moved to the run's start time and the failed returns were never polled again. The cursor now stays at the earliest failed return (or at the previous cursor if a failed return has no usable received time), so all of them are retried on the next run. Re-reading an already-imported return never rewrites a restocked return (it is left exactly as booked; the log shows a no-op and no audit event is written). A return in any other status is refreshed from the warehouse exactly as before, keeping its status. The sync books no stock. The cursor also never moves earlier than where it was.
-- A return that fails on every run keeps the cursor pinned; the run reads PARTIAL and each failure is in the sync log until it is fixed. Later returns in the window are re-read each run (a log row and audit event each time, except restocked returns).
-
-Docs: help-docs/troubleshooting.md.

@@ -14,6 +14,32 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.4.0',
+    date: '2026-12-07',
+    title: 'Xero store-credit settlement (built, switched off), parallel-run shadow protection, Mintsoft kit amendment and returns sync fixes, read-sync grace for optional feeds, and a supplier product costs CSV import',
+    summary: 'Release with operator actions: stop the service, run the migrations (none since 5.3.0, so a no-op), then start the new build. Every new switch ships off; xero_store_credit_settlement_enabled needs the 813 and 816 account settings, sales invoices not posting as drafts, and a check of the first live redemption before it is enabled. No new pre-deploy query.',
+    userMessage: 'IMS 5.4 adds a Product costs CSV import on the Suppliers page, makes Mintsoft kit order amendments and the returns sync more reliable, and builds (switched off) the Xero settlement of orders paid with store credit. Administrators: deploy by stopping the service, running the migrations (none are new) and starting the new build.',
+    userHighlights: [
+      'Purchasing: a Product costs CSV menu on the Suppliers page (template, export, import) for supplier product costs, with a dry run.',
+      'Warehouse: amending a kit order on Mintsoft works on the kit component rows, a refused kit change keeps its Exceptions row age, and the returns sync reads in pages, reads London time and no longer skips failing returns.',
+      'Xero: store-credit orders can be settled instead of refused (built, switched off).',
+      'Operations: the read-sync status gives optional feeds a grace for their first run.',
+    ],
+    technicalHighlights: [
+      'Migrations: none since 5.3.0.',
+      'Xero: xero_store_credit_settlement_enabled with xero_store_credit_issued_account (813) and xero_store_credit_sold_account (816); invoice at full goods value, credit coupons settled by origin, idempotent credit note allocation.',
+      'Parallel run: a held shadow counts as occupied, so IMS refuses to create the same posting live (accounting_enqueue_refused_held_shadow); a shadowed payment records its payment id.',
+      'Mintsoft: kit amendments diff component rows (updates, adds, then deletes; a Success:false write stops the pass), kit link not a bundle refused, content write verified by read-back, ShortDescription removed, returns paged with offsetless timestamps read as Europe/London, cursor pinned at the earliest failed return.',
+      'Refund coupon-share transaction has explicit bounds and a concurrency test; ESLint 10 (dev only); db helper scripts keep an exported DATABASE_URL.',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migrations, then start the new build. This release adds no migrations since 5.3.0, so the migrate step is a no-op; the order is kept so no old (pre-5.4.0) worker, cron runner or second instance runs against the database during the swap.',
+      'Every new switch ships OFF and stays off until the owner decides otherwise: xero_store_credit_settlement_enabled (ADMIN, default off) is new. Before turning it on, map xero_store_credit_issued_account (813) and xero_store_credit_sold_account (816), make sure sales invoices do not post as drafts, and after turning it on check the first live redemption (the invoice, the credit note allocation and any Sync > Exceptions review item). With it off, store-credit orders are refused exactly as before.',
+      'Parallel run: a posting held as a shadow because the incumbent system owns the work now blocks any later live IMS posting of the same work (accounting_enqueue_refused_held_shadow); reconcile instead of re-posting. There is no release path from a shadow to a live posting.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.3.0',
     date: '2026-12-06',
     title: 'Coupon discounts on the Discounts Given account (refunds, credit notes, EU-scheme credit notes, exact refund shares), warehouse order adoption that records what the warehouse holds, and completed-order release fixes',
