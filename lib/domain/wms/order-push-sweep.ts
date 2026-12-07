@@ -1249,8 +1249,8 @@ type LinkWrite = {
   lineSnapshotToken?: string | null
   amendLeaseOwner?: string | null
   amendLeaseExpiresAt?: Date | null
-  /** The order revision whose header the warehouse order already took while its items were held back (see WmsOrderPushLink.headerAppliedFor). */
-  headerAppliedFor?: Date | null
+  /** Digest of the header the warehouse order already took while its items were held back (see WmsOrderPushLink.headerAppliedDigest). */
+  headerAppliedDigest?: string | null
   /** Mixed-warehouse scope bookkeeping (see WmsOrderPushLink). */
   scopeDirtyAt?: Date | null
   scopeCheckedAt?: Date | null
@@ -1302,7 +1302,7 @@ export const HELD_CREATE_CURSOR_KEY = 'wms_order_push_held_create_cursor'
 const toRemovalNoteItem = (item: Pick<WmsOrderItemRef, 'externalItemId' | 'sku' | 'quantity'>): RemovalNoteItem => ({ externalItemId: item.externalItemId, sku: item.sku, quantity: item.quantity })
 
 export type WmsPushCandidate = OrderForPush & { shipFromWarehouseId: string | null; pushAttempts: number; /** dispatchedCallFloor of the order's existing link (0 when none). Optional so a test double need not set it. */ pushDispatchedCallFloor?: number }
-export type WmsPushUpdateLink = { id: string; externalOrderId: string | null; headerAppliedFor?: Date | null; pushWarehouseId?: string | null; scopeMode?: 'FULL' | 'MIXED' | null; scopeHash?: string | null; scopeDirtyAt?: Date | null; scopeFrozenAt?: Date | null; scopeFrozenReason?: string | null; courierTaskService?: string | null; courierTaskEpisode?: Date | null; pushedAt?: Date | null; courierForm?: string | null; courierFormName?: string | null; amendNoticeAt?: Date | null; order: OrderForPush & { shipFromWarehouseId: string | null; status?: string } }
+export type WmsPushUpdateLink = { id: string; externalOrderId: string | null; headerAppliedDigest?: string | null; pushWarehouseId?: string | null; scopeMode?: 'FULL' | 'MIXED' | null; scopeHash?: string | null; scopeDirtyAt?: Date | null; scopeFrozenAt?: Date | null; scopeFrozenReason?: string | null; courierTaskService?: string | null; courierTaskEpisode?: Date | null; pushedAt?: Date | null; courierForm?: string | null; courierFormName?: string | null; amendNoticeAt?: Date | null; order: OrderForPush & { shipFromWarehouseId: string | null; status?: string } }
 /**
  * o3d-92fu: a VALIDATION_FAILED link plus the order data the payload is rebuilt from.
  * `lastError` is carried so a re-run that fails for the SAME reason can re-stamp the
@@ -4310,12 +4310,10 @@ export async function runWmsOrderPushSweepCore(
         // closing it here and raising it again would restart its age every sweep, so it would never escalate.
         amendmentBuilt = !lineGateError
         input = await resolveConnectorPushInput(connector, input)
-        // The header of THIS order revision is already on the warehouse order (an earlier pass applied it and held the items back): only the items are retried, the
-        // header is not posted again. A newer order change is a new revision, so both are sent again.
-        const revision = (amendOrder as { updatedAt?: Date | null }).updatedAt ?? link.order.updatedAt ?? null
-        // Decided from what the connector will do (`input.headerOnly`), not the local flag: the scope HOLD/REFUSED path sets the local flag but still sends the real line set.
-        const itemsOnly = input.headerOnly !== true && !lineGateError && !!link.headerAppliedFor && !!revision && link.headerAppliedFor.getTime() === revision.getTime()
-        if (itemsOnly) input = { ...input, itemsOnly: true }
+        // The header the warehouse order already took (an earlier pass applied it and held the items back) is not posted again when the header built NOW is identical (the connector compares
+        // digests of the built header: scope totals, courier settings, address and notes all count); anything different posts it again, once. Decided from what the connector will do
+        // (`input.headerOnly`), not the local flag: the scope HOLD/REFUSED path sets the local flag but still sends the real line set.
+        if (input.headerOnly !== true && !lineGateError && link.headerAppliedDigest) input = { ...input, skipHeaderIfDigest: link.headerAppliedDigest }
         // FAIL CLOSED: the recorded line ids are marked untrustworthy BEFORE anything is sent. They are trusted again only when a verified
         // fresh snapshot is stored below (replaceOrderItems clears the mark) or the amendment provably changed nothing. A crash, a partial
         // amendment or a failed cleanup therefore always leaves them untrusted. If the mark cannot be written, nothing is sent.
@@ -4339,7 +4337,7 @@ export async function runWmsOrderPushSweepCore(
         // THE COURIER TASK IS DUE BEFORE THE CALL: the marker (the service being applied) is persisted first, so a fallback the amendment applies can never
         // be lost to a failed task insert followed by a failed link write. It is cleared once the task is recorded, or in the normal write when no fallback
         // was applied. If it cannot be written nothing is sent. (An existing marker is left as it is.)
-        if (!itemsOnly && (link.courierTaskService == null || earlierCourierTaskRecorded) && port.setCourierTaskDue) courierMarkerSetHere = await port.setCourierTaskDue(link.order.id, amendService ?? '—', amendEpisode)
+        if ((link.courierTaskService == null || earlierCourierTaskRecorded) && port.setCourierTaskDue) courierMarkerSetHere = await port.setCourierTaskDue(link.order.id, amendService ?? '—', amendEpisode)
         update = await connector.updateOrder(link.externalOrderId, input, amendSeam.clearance)
         // The connector answered (it did not refuse the same way): the unbuildable row, if any, is no longer true. Whatever the outcome, its own row or gate takes over.
         // (A header-only answer that held the ITEMS back raises its own row again below, so the standing row is left alone here.)
@@ -4438,8 +4436,8 @@ export async function runWmsOrderPushSweepCore(
         // a non-NEW WMS order can no longer be amended (inbound webhooks aside).
         await port.updateLink(link.id, {
           lastAttemptAt: ts,
-          // Items held back by the warehouse: the link is NOT stamped as pushed, so every sweep retries the items (the header of this revision is not posted again: headerAppliedFor).
-          ...(itemsHeldByConnector ? { headerAppliedFor: revision } : { pushedAt: ts, ...(update.updated && link.headerAppliedFor ? { headerAppliedFor: null } : {}) }),
+          // Items held back by the warehouse: the link is NOT stamped as pushed, so every sweep retries the items (an identical header is not posted again: headerAppliedDigest).
+          ...(itemsHeldByConnector ? { headerAppliedDigest: update.headerDigest ?? link.headerAppliedDigest ?? null } : { pushedAt: ts, ...(update.updated && link.headerAppliedDigest ? { headerAppliedDigest: null } : {}) }),
           ...(update.updated && link.amendNoticeAt ? { amendNoticeAt: null } : {}),
           // The accepted header POST carried WarehouseId, so the warehouse order now lives in the warehouse IMS built the amendment for:
           // stamped in the same write that records the outcome, or a despatch from it would read as foreign.
@@ -4450,7 +4448,7 @@ export async function runWmsOrderPushSweepCore(
           lastError: settled.retryable ? 'Courier-fallback operator task not recorded; will retry' : itemsHeldByConnector ? scrubWmsError(update.itemsNotApplied, 'The order items were not changed in the warehouse') : update.updated ? null : `Amendment not propagated (WMS status ${update.status})`,
           ...settled.linkFields,
         })
-        if (update.updated && !(itemsHeldByConnector && itemsOnly)) result.updated += 1
+        if (update.updated && !(itemsHeldByConnector && update.headerPosted === false)) result.updated += 1
         // A scope change the warehouse refused because its order is past NEW (Q5, and only that status: NOT_FOUND and the rest are not a freeze): frozen and
         // escalated by the refused amendment recorded above. The scope on record stays what the warehouse holds.
         if (!update.updated && scopeChanged && update.status === 'NOT_NEW') {
@@ -4460,7 +4458,7 @@ export async function runWmsOrderPushSweepCore(
           await port.recordMixedScope(link.order.id, scope, scopeReadAt).catch((e) => console.error(`[wms-order-push] could not record the scope sent for ${link.order.id}: ${scrubWmsError(e, 'write failed')}`))
         }
         // A repeated items-only retry that is still held back changed nothing: it is not audited again each sweep.
-        if (!(itemsHeldByConnector && itemsOnly)) await audit({
+        if (!(itemsHeldByConnector && update.headerPosted === false)) await audit({
           action: 'order_update', outcome: update.updated ? 'SUCCEEDED' : 'FAILED', entityType: 'SALES_ORDER', entityId: link.order.id, externalId: link.externalOrderId,
           summary: update.updated
             ? `Order ${link.order.orderNumber ?? link.order.id} amendment propagated to WMS`
@@ -5445,7 +5443,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       if (!dueIds.length) return []
       const links = await db.wmsOrderPushLink.findMany({
         where: { id: { in: dueIds } },
-        select: { id: true, externalOrderId: true, courierTaskService: true, courierTaskEpisode: true, pushedAt: true, courierForm: true, courierFormName: true, amendNoticeAt: true, headerAppliedFor: true, pushWarehouseId: true, sentLineSkus: true, scopeMode: true, scopeHash: true, scopeDirtyAt: true, scopeFrozenAt: true, scopeFrozenReason: true, order: { select: { ...ORDER_PUSH_SELECT, shipFromWarehouseId: true, updatedAt: true, status: true } } },
+        select: { id: true, externalOrderId: true, courierTaskService: true, courierTaskEpisode: true, pushedAt: true, courierForm: true, courierFormName: true, amendNoticeAt: true, headerAppliedDigest: true, pushWarehouseId: true, sentLineSkus: true, scopeMode: true, scopeHash: true, scopeDirtyAt: true, scopeFrozenAt: true, scopeFrozenReason: true, order: { select: { ...ORDER_PUSH_SELECT, shipFromWarehouseId: true, updatedAt: true, status: true } } },
       })
       // A mixed-warehouse amendment is sent to the link's push warehouse, which is the warehouse whose rename row holds it.
       const sentTo = new Map(links.map((link) => [link.order.id, link.scopeMode === 'MIXED' ? (link.pushWarehouseId ?? link.order.shipFromWarehouseId) : link.order.shipFromWarehouseId]))

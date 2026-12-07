@@ -121,24 +121,37 @@ test('a linked kit is diffed at component level against MINTSOFT\'s own recipe (
   assert.deepEqual(writes, [])
 })
 
-test('an ITEMS-ONLY pass (the header is already applied for this revision) posts no header: still unbundled it writes nothing; once the bundle exists it applies the items', async () => {
+test('an identical header (same digest) is not posted again: still unbundled it writes nothing; a CHANGED header is posted again once; once the bundle exists the items apply with no header re-post', async () => {
   const original = bundleAnswer
   try {
     bundleAnswer = { status: 404, error: 'Mintsoft request failed with status 404' }
-    headerPosts = 0
     itemRows = [{ ID: 13, SKU: 'GONE', Quantity: 1 }]
     writes = []
+    headerPosts = 0
     const { updateMintsoftOrder } = await import('@/lib/connectors/mintsoft/api/order-push')
-    const held = await updateMintsoftOrder('900', { ...input([KIT_ID]), itemsOnly: true })
-    assert.equal(held.updated, true)
-    assert.match(String(held.itemsNotApplied), /not a bundle in Mintsoft/)
-    assert.equal(headerPosts, 0, 'no header re-post')
+    const first = await updateMintsoftOrder('900', input([KIT_ID]))
+    assert.equal(headerPosts, 1)
+    assert.equal(first.headerPosted, true)
+    const digest = first.headerDigest
+    assert.match(String(digest), /^[0-9a-f]{64}$/)
     assert.deepEqual(writes, [])
+    const held = await updateMintsoftOrder('900', { ...input([KIT_ID]), skipHeaderIfDigest: digest })
+    assert.equal(held.headerPosted, false)
+    assert.match(String(held.itemsNotApplied), /not a bundle in Mintsoft/)
+    assert.equal(headerPosts, 1, 'no header re-post')
+    assert.deepEqual(writes, [])
+    // a different header (the address changed): posted again, with a new digest
+    const edited = { ...input([KIT_ID]), shippingAddress: { ...input([KIT_ID]).shippingAddress, address1: '2 Other St' }, skipHeaderIfDigest: digest }
+    const changed = await updateMintsoftOrder('900', edited)
+    assert.equal(changed.headerPosted, true)
+    assert.equal(headerPosts, 2)
+    assert.notEqual(changed.headerDigest, digest)
     bundleAnswer = original
     writes = []
-    const applied = await updateMintsoftOrder('900', { ...input([KIT_ID]), itemsOnly: true })
+    const applied = await updateMintsoftOrder('900', { ...input([KIT_ID]), skipHeaderIfDigest: digest })
     assert.equal(applied.itemsNotApplied, undefined)
-    assert.equal(headerPosts, 0, 'still no header re-post')
+    assert.equal(applied.headerPosted, false)
+    assert.equal(headerPosts, 2, 'still no header re-post')
     assert.deepEqual(writes.map((w) => `${w.method} ${w.body?.SKU ?? w.path.split('/').pop()}`), ['PUT A', 'PUT B', 'DELETE 13'])
   } finally { bundleAnswer = original }
 })

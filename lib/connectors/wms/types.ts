@@ -566,9 +566,10 @@ export type WmsOrderPushInput = {
    */
   headerOnly?: boolean
   /**
-   * Set on an AMENDMENT whose header change the warehouse order already took (same order revision): the connector must not post the header again and only reconciles the items.
+   * Set on an AMENDMENT whose header the warehouse order already took while its items were held back: the digest returned then as `headerDigest`. A connector that supports it posts no
+   * header when the header it builds now has the same digest (it only reconciles the items); any other header is posted again.
    */
-  itemsOnly?: boolean
+  skipHeaderIfDigest?: string
   totalVat: number
   shippingExVat: number
   shippingVat: number
@@ -712,6 +713,10 @@ export type WmsOrderUpdateResult = {
   itemsReconciled?: boolean
   /** Set (with `updated: true`) when the header change was applied but the order's ITEMS were deliberately left untouched because the warehouse cannot take them yet; the reason, for the operator. */
   itemsNotApplied?: string
+  /** Digest of the header this amendment built (see `WmsOrderPushInput.skipHeaderIfDigest`). */
+  headerDigest?: string
+  /** False when the header was NOT posted because it matched `skipHeaderIfDigest`; absent or true otherwise. */
+  headerPosted?: boolean
 }
 
 /**

@@ -288,10 +288,10 @@ test('amend: a header-only answer that held the items back keeps the link DUE fo
     assert.ok(row, 'the standing row is raised')
     assert.match(String(row!.detail), /not a bundle in Mintsoft/)
     assert.equal(recorded.length, 0, 'no line scope is recorded as sent')
-    const link = updates.find((u) => 'headerAppliedFor' in u.data)
+    const link = updates.find((u) => 'headerAppliedDigest' in u.data)
     assert.ok(link)
     assert.equal('pushedAt' in link!.data, false, 'the link is not stamped pushed: the items stay due')
-    assert.equal((link!.data.headerAppliedFor as Date).toISOString(), '2026-11-18T09:45:00.000Z')
+    assert.equal(link!.data.headerAppliedDigest, null, 'no digest from a connector that reports none')
     assert.equal(link!.data.lastError, reason, 'the held items are visible on the link even if the row write failed')
     assert.equal('sentLineSkus' in link!.data, false)
     const blanket = resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)
@@ -299,57 +299,80 @@ test('amend: a header-only answer that held the items back keeps the link DUE fo
   } finally { console.error = original }
 })
 
-test('amend: a later sweep for the SAME order revision sends the items only (no header re-post, no courier marker) while still held; once the items apply the marker is cleared and the link advances', async () => {
+/** A connector double that models the digest contract: the header it builds is `header`; an identical one the link already holds is not posted again. */
+function digestConnector(state: { header: string; held: boolean; posts: number; seenDigests: Array<string | undefined> }) {
+  return connector({
+    updateOrder: async (_id: string, input: WmsOrderPushInput): Promise<WmsOrderUpdateResult> => {
+      state.seenDigests.push(input.skipHeaderIfDigest)
+      const skip = input.headerOnly !== true && input.skipHeaderIfDigest === state.header
+      if (!skip) state.posts += 1
+      return { updated: true, status: 'NEW', headerDigest: state.header, headerPosted: !skip, ...(state.held ? { itemsNotApplied: 'not a bundle (yet)' } : { itemsReconciled: true }) }
+    },
+  })
+}
+
+test('amend: a later sweep with an IDENTICAL header sends the items only (no header re-post) while held; a CHANGED header (same order revision, e.g. a scope change) is posted once, then items-only again; applied items advance the link and clear the digest', async () => {
   const original = console.error
   console.error = () => {}
   try {
-    const revision = new Date('2026-11-18T09:45:00.000Z')
-    const seen: boolean[] = []
-    const reason = 'not a bundle (yet)'
-    // still unbundled, twice: items only, nothing audited or counted as updated again, the link still not stamped pushed
-    for (let sweep = 0; sweep < 2; sweep += 1) {
-      const held = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => MIXED })
-      const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW', itemsNotApplied: reason } } }), 'mintsoft', held.port, { now: NOW })
-      assert.equal(r.updated, 0)
-      assert.equal(held.updates.some((u) => 'pushedAt' in u.data), false)
+    const state = { header: 'H1', held: true, posts: 0, seenDigests: [] as Array<string | undefined> }
+    const sweep = async (digest: string | null) => {
+      const made = makePort({ updatable: [dueLink({ headerAppliedDigest: digest })], loadMixedScope: async () => MIXED })
+      const r = await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', made.port, { now: NOW })
+      return { r, made }
     }
-    assert.deepEqual(seen, [true, true])
-    // the bundle now exists: the items apply, the link advances and the marker is cleared
-    const applied = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => MIXED })
-    await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW', itemsReconciled: true } } }), 'mintsoft', applied.port, { now: NOW })
-    assert.equal(seen[2], true)
-    const done = applied.updates.find((u) => 'pushedAt' in u.data)
+    // first pass: header posted, digest stored, link not stamped pushed
+    const first = await sweep(null)
+    assert.equal(state.posts, 1)
+    assert.equal(first.r.updated, 1)
+    const stored = first.made.updates.find((u) => 'headerAppliedDigest' in u.data)
+    assert.equal(stored!.data.headerAppliedDigest, 'H1')
+    assert.equal('pushedAt' in stored!.data, false)
+    // same header, still held, twice: no post, nothing counted, link not stamped
+    for (let i = 0; i < 2; i += 1) {
+      const later = await sweep('H1')
+      assert.equal(later.r.updated, 0)
+      assert.equal(later.made.updates.some((u) => 'pushedAt' in u.data), false)
+    }
+    assert.equal(state.posts, 1, 'unchanged header: items-only, no header re-post')
+    // the header changes with the revision unchanged (an allocation move re-apportions the totals): posted once, the new digest stored
+    state.header = 'H2'
+    const changed = await sweep('H1')
+    assert.equal(state.posts, 2)
+    assert.equal(changed.r.updated, 1)
+    assert.equal(changed.made.updates.find((u) => 'headerAppliedDigest' in u.data)!.data.headerAppliedDigest, 'H2')
+    const again = await sweep('H2')
+    assert.equal(state.posts, 2)
+    assert.equal(again.r.updated, 0)
+    // the bundle now exists: the items apply (header still not re-posted), the link advances and the digest is cleared
+    state.held = false
+    const applied = await sweep('H2')
+    assert.equal(state.posts, 2)
+    const done = applied.made.updates.find((u) => 'pushedAt' in u.data)
     assert.ok(done)
-    assert.equal(done!.data.headerAppliedFor, null)
-    // a NEWER order change is a new revision: the header goes again
-    const newer = makePort({ updatable: [dueLink({ headerAppliedFor: new Date('2026-11-17T00:00:00.000Z') })], loadMixedScope: async () => MIXED })
-    await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id: string, input: WmsOrderPushInput) => { seen.push(input.itemsOnly === true); return { updated: true, status: 'NEW' } } }), 'mintsoft', newer.port, { now: NOW })
-    assert.equal(seen[3], false)
+    assert.equal(done!.data.headerAppliedDigest, null)
   } finally { console.error = original }
 })
 
-test('amend: scope HOLD/REFUSED + a kit not yet a bundle: the header goes once; the next sweep is items-only (no header re-post) and the scope row is never closed by the held-items path', async () => {
+test('amend: scope HOLD/REFUSED + a kit not yet a bundle: the header goes once; the next sweeps are items-only (no header re-post) and the scope row is never closed by the held-items path', async () => {
   const original = console.error
   console.error = () => {}
   try {
-    const revision = new Date('2026-11-18T09:45:00.000Z')
     for (const scope of [HOLD, { mode: 'REFUSED', code: 'SPLIT_KIT', lineIds: ['l1'], reason: 'kit split' } as MixedScope]) {
-      const sent: Array<{ itemsOnly: boolean; headerOnly: boolean }> = []
-      const answer = async (_id: string, input: WmsOrderPushInput) => { sent.push({ itemsOnly: input.itemsOnly === true, headerOnly: input.headerOnly === true }); return { updated: true, status: 'NEW', itemsNotApplied: 'not a bundle (yet)' } as WmsOrderUpdateResult }
+      const state = { header: 'HX', held: true, posts: 0, seenDigests: [] as Array<string | undefined> }
       const first = makePort({ updatable: [dueLink()], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
-      await runWmsOrderPushSweepCore(connector({ updateOrder: answer }), 'mintsoft', first.port, { now: NOW })
-      const marker = first.updates.find((u) => 'headerAppliedFor' in u.data)
-      assert.equal((marker!.data.headerAppliedFor as Date).toISOString(), revision.toISOString())
+      await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', first.port, { now: NOW })
+      const marker = first.updates.find((u) => 'headerAppliedDigest' in u.data)
+      assert.equal(marker!.data.headerAppliedDigest, 'HX')
       assert.equal('pushedAt' in marker!.data, false)
       assert.deepEqual(first.resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)?.exceptGate, ['WMS_AMEND_UNBUILDABLE', 'WMS_SCOPE_UNSENDABLE'], 'neither the scope row nor the unbuildable row is closed')
       for (let sweep = 0; sweep < 2; sweep += 1) {
-        const later = makePort({ updatable: [dueLink({ headerAppliedFor: revision })], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
-        const r = await runWmsOrderPushSweepCore(connector({ updateOrder: answer }), 'mintsoft', later.port, { now: NOW })
+        const later = makePort({ updatable: [dueLink({ headerAppliedDigest: 'HX' })], loadMixedScope: async () => scope, loadRecordedMixedScope: async () => MIXED })
+        const r = await runWmsOrderPushSweepCore(digestConnector(state), 'mintsoft', later.port, { now: NOW })
         assert.equal(r.updated, 0)
-        assert.equal(later.updates.some((u) => 'pushedAt' in u.data && u.data.pushedAt !== undefined && !('headerAppliedFor' in u.data)), false)
+        assert.equal(later.updates.some((u) => 'pushedAt' in u.data), false)
       }
-      assert.deepEqual(sent.map((x) => x.itemsOnly), [false, true, true], 'the header is sent at most once')
-      assert.ok(sent.every((x) => !x.headerOnly))
+      assert.equal(state.posts, 1, 'the header is sent at most once')
     }
   } finally { console.error = original }
 })

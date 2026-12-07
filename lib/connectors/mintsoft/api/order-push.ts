@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isOutboundMaybeSentRefusalText, isOutboundWriteHeldText, outboundTextAfterEarlierSend } from '@/lib/security/outbound-write-hold-constants'
 import type {
   WmsAmbiguousCreateResolution,
@@ -791,6 +792,16 @@ function explodeKitLine(line: WmsOrderPushLine): WmsOrderPushLine[] {
   })
 }
 
+/** Canonical JSON (keys sorted at every depth) of a header body, hashed: equal headers have equal digests whatever the key order. */
+function digestOfHeaderBody(body: unknown): string {
+  const canonical = (value: unknown): unknown => Array.isArray(value)
+    ? value.map(canonical)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, canonical(v)]))
+      : value
+  return createHash('sha256').update(JSON.stringify(canonical(body))).digest('hex')
+}
+
 /** Why an amendment is refused before any write when a linked kit has no usable recipe (fixed wording, SKUs only). */
 function mintsoftRecipeUnreadableReason(sku: string, why: string): string {
   return `Not amended: the Mintsoft recipe of kit ${sku} could not be used (${why}), and IMS never sends a kit SKU to an existing order. Nothing was sent.`
@@ -1140,6 +1151,8 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
   // A linked kit that is not a bundle in Mintsoft (yet) holds the amendment's ITEMS back: the header change still goes (as before kit amendments), but no item
   // add, update or delete is sent for the order in this pass (never a partial item diff), and the result says so, so the caller keeps the standing row.
   let itemsNotApplied: string | undefined
+  // Whether the CALLER asked for a header-only amendment (the kit hold below forces it too, which must not stop an identical header being skipped).
+  const callerHeaderOnly = input.headerOnly === true
   if (input.headerOnly !== true) {
     const resolved = await resolveMintsoftKitLines(input.lines)
     input = { ...input, lines: resolved.lines }
@@ -1166,9 +1179,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     : input.courierService ? { kind: 'name' }
     : defaultId != null ? { kind: 'defaultId', courierServiceId: defaultId }
     : null
-  // An items-only pass (the header was already applied for this order revision) posts no header, so it needs no courier.
-  const itemsOnly = input.itemsOnly === true
-  if (!firstCourier && !itemsOnly) {
+  if (!firstCourier) {
     throw new Error(input.courierPlaceholder
       ? 'Mintsoft order amendment not sent: the order was created on the placeholder courier but no default CourierServiceId is configured now; set one or choose the courier in Mintsoft'
       : 'Mintsoft order amendment not sent: the order has no courier service name and no default CourierServiceId is configured; refusing to amend without a courier')
@@ -1191,11 +1202,17 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     const raw = result.data
     return { refusal: null, data: Array.isArray(raw) ? ((raw[0] as RawOrder) ?? null) : (extractMintsoftObjectPayload(raw) as RawOrder | null) }
   }
+  // THE HEADER THIS AMENDMENT WOULD POST, and its digest (canonical JSON of the body as built now). When the caller names the digest of a header the warehouse order
+  // already took (its items were held back then), an identical header is not posted again: only the items are retried. Any difference (scope totals, courier
+  // settings, address, notes) posts it again, once.
+  const headerBody = buildPushPayload(input, firstCourier, false)
+  const headerDigest = digestOfHeaderBody(headerBody)
+  const itemsOnly = !callerHeaderOnly && !!input.skipHeaderIfDigest && input.skipHeaderIfDigest === headerDigest
   const courierFormName = input.courierService
   let form: 'NAME' | 'LEGACY' | 'PLACEHOLDER' = input.courierPlaceholder || firstCourier?.kind === 'defaultId' ? 'PLACEHOLDER' : 'NAME'
   // Each header POST below is preceded by its own identity read (see `post`). The earlier read above only decides NOT_FOUND / NOT_NEW and
   // the first refusal.
-  const firstPost: GatedPost = itemsOnly ? { refusal: null, data: { Success: true } as RawOrder } : await post(buildPushPayload(input, firstCourier as CourierOption, false))
+  const firstPost: GatedPost = itemsOnly ? { refusal: null, data: { Success: true } as RawOrder } : await post(headerBody)
   if (firstPost.refusal) return firstPost.refusal
   let data = firstPost.data
   // The same rule as the create (one shared helper). An order the create already moved to the legacy form arrives with no
@@ -1240,7 +1257,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     const lateRefusal = await identityRefusalBeforeWrite(externalOrderId, clientId, input.orderNumber)
     if (lateRefusal) return lateRefusal
     // A header-only amendment leaves the warehouse order's items alone (and has no item snapshot to refresh).
-    if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied, ...(itemsNotApplied ? { itemsNotApplied } : {}) }
+    if (input.headerOnly === true) return { updated: true, status: 'NEW', ...applied, ...(itemsNotApplied ? { itemsNotApplied, headerDigest, headerPosted: !itemsOnly } : {}) }
     let itemsReconciled = false
     try {
       itemsReconciled = await reconcileMintsoftOrderItems(externalOrderId, input, clientId)
@@ -1249,7 +1266,7 @@ export async function updateMintsoftOrder(externalOrderId: string, input: WmsOrd
     }
     // The amendment may have deleted, added or consolidated lines (new ids), so the stored line ids are re-read.
     const items = await snapshotMintsoftOrderItems(externalOrderId, clientId, input.lines.flatMap((line) => (line.kit?.components?.length && line.quantity > 0 ? explodeKitLine(line) : [line])), 'bySku')
-    return { updated: true, status: 'NEW', ...applied, itemsReconciled, ...(items ? { items } : {}) }
+    return { updated: true, status: 'NEW', ...applied, ...(itemsOnly ? { headerPosted: false } : {}), itemsReconciled, ...(items ? { items } : {}) }
   }
   throw new Error(toStr(data?.Message) ?? 'Mintsoft order update failed')
 }
