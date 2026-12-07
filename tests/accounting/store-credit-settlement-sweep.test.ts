@@ -11,12 +11,12 @@ mock.module('@/lib/db', { namedExports: { db: {} } })
 const plan = (credits: unknown[]) => ({ _storeCreditSettlement: { version: 1, credits }, invoiceNumber: 'INV-1' })
 const refund = { code: 'a', gross: '10', origin: 'refund', refundId: 7 }
 
-function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlementBasis?: string | null }>, recorded: Set<string>, seen: Set<string> = new Set()) {
+function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlementBasis?: string | null; storeCreditAllocationPendingAt?: Date | null }>, recorded: Set<string>, seen: Set<string> = new Set()) {
   const asked: unknown[] = []
   return {
     asked,
     client: {
-      accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, ...r })) } },
+      accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, storeCreditAllocationPendingAt: null, ...r })) } },
       refusedAction: { findFirst: async ({ where }: { where: { entityId: string } }) => (seen.has(where.entityId) ? { id: 'r' } : null) },
       activityLog: { findFirst: async ({ where }: { where: { entityId: string } }) => (recorded.has(where.entityId) ? { id: 'x' } : null) },
     } as never,
@@ -59,7 +59,28 @@ test('an invoice posted or settled BY HAND (marked handled), and an order whose 
     { referenceId: 'lost', payload: plan([refund]) },
   ], new Set(), new Set(['seen']))
   assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['lost'])
-  assert.equal((asked[0] as { where: Record<string, unknown> }).where.settlementBasis, null, 'only connector-confirmed rows are asked for')
+  assert.deepEqual((asked[0] as { where: { OR: unknown } }).where.OR, [{ storeCreditAllocationPendingAt: { not: null } }, { settlementBasis: null }], 'connector-confirmed rows, and any row still carrying the pending marker, are asked for')
+})
+
+test('a hand-settled row that still carries the allocation-pending marker IS flagged (the worker died between the post and the allocation); once the marker is cleared it is not', async () => {
+  const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const pending = new Date('2026-12-01T00:00:00Z')
+  const { client } = fakeClient([
+    { referenceId: 'byHandPending', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTION', storeCreditAllocationPendingAt: pending },
+    { referenceId: 'byHandCleared', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTION', storeCreditAllocationPendingAt: null },
+    { referenceId: 'byHandPendingSeen', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTION', storeCreditAllocationPendingAt: pending },
+  ], new Set(), new Set(['byHandPendingSeen']))
+  assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['byHandPending'])
+})
+
+test('the raised row tells the operator the same remedy as the other refusals: do it by hand, then mark the row handled', async () => {
+  const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const raised: unknown[] = []
+  const { client } = fakeClient([{ referenceId: 'lost', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTION', storeCreditAllocationPendingAt: new Date() }], new Set())
+  ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...values: unknown[]) => { raised.push(values); return [{ id: 'r1', attempts: 1 }] }
+  await raiseLostStoreCreditAllocations(client)
+  const text = (raised[0] as unknown[]).map(String).join('|')
+  assert.match(text, /by hand, then mark this row handled/)
 })
 
 test('the finding is READ ONLY: it touches nothing but the two reads, and the report itself never raises rows', async () => {

@@ -3578,6 +3578,10 @@ model AccountingSyncLog {
   /// Xero will accept a payment for less than the invoice as a PART payment, so a matching pair of
   /// local numbers is not evidence of anything on an asserted row. Readers must fail closed on it.
   settlementBasis       String?              @map("settlement_basis")
+  /// Store-credit settlement: set (to the instant) just BEFORE a sales invoice that still has a refund credit note to allocate is sent, in the same row that records the invoice as posted, and
+  /// cleared only when every allocation is confirmed. A worker that dies between the invoice post and the allocation leaves it set, and the nightly lost-allocation check flags any row that
+  /// still carries it, whatever the row's settlementBasis (an operator who settles the row by hand does not apply the credit note). NULL is the ordinary case: nothing is owed.
+  storeCreditAllocationPendingAt DateTime? @map("store_credit_allocation_pending_at")
   processingStartedAt   DateTime?
   syncedAt              DateTime?
   // o3d-clxw r5 finding 1: the same instant as `syncedAt`, written by the same statement from a

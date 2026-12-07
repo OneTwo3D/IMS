@@ -104,6 +104,7 @@ import { storeCreditBlock, type StoreCreditBlock, storeCreditCreditNotePosterErr
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { isStoreCreditSettlementEnabled, readSettlementPlan, STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_FALLBACK_ACTION } from '@/lib/domain/accounting/store-credit-settlement'
 import { prepareStoreCreditSettlement, settleStoreCreditAllocations } from './store-credit-settlement'
+import { clearStoreCreditAllocationPending, withStoreCreditAllocationPendingMarker } from './store-credit-allocation-pending'
 import { liveStoreCreditSettlementDeps } from './store-credit-settlement-live'
 import { getXeroSettings } from './settings'
 import {
@@ -7827,7 +7828,7 @@ export async function processClaimedEntry(
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
-      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, ...(storeCreditSettlement?.contactId ? { contactId: storeCreditSettlement.contactId } : {}), beforePost: composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
+      }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, ...(storeCreditSettlement?.contactId ? { contactId: storeCreditSettlement.contactId } : {}), beforePost: withStoreCreditAllocationPendingMarker(composeFinalBeforePost(numberFence.beforePost, payload as Record<string, unknown>, 'create'), entryId, Boolean(storeCreditSettlement && storeCreditSettlement.allocations.length > 0)), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       // STORE-CREDIT SETTLEMENT, AFTER THE INVOICE STANDS: apply each refund credit note to it. The invoice is posted whatever happens here (a failed allocation raises a review item and
       // leaves the note open, it never fails the posted invoice); the allocation call is idempotent, so a retry never allocates twice.
       if (storeCreditSettlement && storeCreditDeps && invoiceResult.success && invoiceResult.invoiceId) {
@@ -7838,6 +7839,8 @@ export async function processClaimedEntry(
           storeCreditAllocationFence(lease),
         )
         if (storeCreditSettlement.allocations.length > 0 && outcomes.every((o) => o.ok)) {
+          // Confirmed: nothing is pending any more (cleared before the outcome entry, so the nightly check never sees an outcome without a cleared marker).
+          await clearStoreCreditAllocationPending(entryId)
           const recorded = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: referenceId, action: STORE_CREDIT_ALLOCATED_ACTION, tag: 'accounting', level: 'INFO', description: `Sales invoice ${String(payload.invoiceNumber ?? '')}: ${outcomes.map((o) => `${o.creditNoteNumber} ${o.amount.toFixed(2)}`).join(', ')} applied to it.`, resolveUser: false })
           // The outcome is recorded durably or it is said so: the nightly check reads these entries, so a lost one must not read as a lost allocation.
           if (!recorded) await recordStoreCreditOutcomeFallback(referenceId, String(payload.invoiceNumber ?? ''))

@@ -1681,7 +1681,7 @@ test('[eu vat] a number fence that REFUSES is returned as is, and the final chec
 
 test('[eu vat] the final check is the LAST statement before the return in both callbacks, and both posting cases use it', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
-  assert.match(src, /beforePost: composeFinalBeforePost\(numberFence\.beforePost, payload as Record<string, unknown>, 'create'\)/)
+  assert.match(src, /beforePost: withStoreCreditAllocationPendingMarker\(composeFinalBeforePost\(numberFence\.beforePost, payload as Record<string, unknown>, 'create'\), /)
   assert.match(src, /beforePost: composeFinalBeforePost\(null, payload as Record<string, unknown>, 'update'\)/)
   const check = readFileSync('lib/connectors/xero/scheme-posting-check.ts', 'utf8')
   // The composition: the number fence is awaited first; the final check is the returned statement, nothing awaited after it.

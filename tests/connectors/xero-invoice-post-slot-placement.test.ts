@@ -438,7 +438,7 @@ test('the SALES_INVOICE create is wired to the number fence’s pre-post check',
   // The create hands the fence's check to pushSalesInvoice THROUGH composeFinalBeforePost (the regime-policy and scheme-type final check runs after it): the number fence's check is the first argument, and the composed callback is what the HTTP client runs at the wire.
   assert.match(
     body,
-    /beforePost:\s*composeFinalBeforePost\(\s*numberFence\.beforePost\s*,\s*payload as Record<string, unknown>\s*,\s*'create'\s*\)/,
+    /beforePost:\s*withStoreCreditAllocationPendingMarker\(\s*composeFinalBeforePost\(\s*numberFence\.beforePost\s*,\s*payload as Record<string, unknown>\s*,\s*'create'\s*\)\s*,/,
     'the create must hand the fence’s check to pushSalesInvoice (inside composeFinalBeforePost), or the slot is taken before preparation again',
   )
   assert.doesNotMatch(body, /beforePost:\s*numberFence\.beforePost\s*[,}]/, 'the bare fence check is no longer what is handed over: it is composed, never dropped')
