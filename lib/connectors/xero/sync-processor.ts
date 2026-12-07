@@ -80,6 +80,7 @@ import { judgeBillPaymentAgainstLedger } from '@/lib/domain/accounting/bill-paym
 import { creditNoteCreateDuplicates, isCreditNoteDuplicateCheckEnabled, creditNotePayloadGrossCents, describeCreditNote, duplicateVerdict, readNotDuplicateAcks, readOrderCreditNoteKeys, readOrderCreditNotesFromXero, type DuplicateContext } from './order-credit-notes'
 import { accountingBankAccountBelongsTo, accountingPostingKey, lookupPaymentAccount, getPaymentAccountMap } from '@/lib/accounting'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
+import { recordHeldShadowRefusal } from '@/lib/domain/accounting/held-shadow-refusal'
 import { parsePaymentAccountMap } from '@/lib/accounting/payment-account-map'
 import { recordAccountingPostingRefusal, type PostingRefusalClient, type RefusalRecordOutcome } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { withSavepoint } from '@/lib/db/savepoint'
@@ -1818,6 +1819,8 @@ export async function enqueueFollowUpSyncLog(
         description: describeHeldShadowFollowUp({ type, referenceType, referenceId }),
         metadata: { type, referenceType, referenceId, reason: 'held_shadow' },
       })
+      // An inbox row for the operator to hand-post against and mark handled (one per posting key); the parent still settles.
+      await recordHeldShadowRefusal(db as unknown as PostingRefusalClient, accountingPostingKeyForRow({ type, referenceType, referenceId, payload: plan.payload as Record<string, unknown> }), '(a shadow record of the same work)')
       return FOLLOW_UPS_ENQUEUED
     }
     if (outcome === 'hand-post-claim-held') {

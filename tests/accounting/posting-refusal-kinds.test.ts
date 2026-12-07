@@ -203,7 +203,7 @@ function refusalWriteKinds(files: Array<[string, string]>): Array<{ at: string; 
   const out: Array<{ at: string; kind: string | null }> = []
   for (const [file, source] of files) {
     if (file === 'lib/domain/accounting/posting-refusal-inbox.ts' || file === 'lib/domain/accounting/enqueue-outcome.ts'
-      || file === 'lib/accounting.ts') continue // the writers themselves; lib/accounting.ts derives the default
+      || file === 'lib/accounting.ts' || file === 'lib/domain/accounting/held-shadow-refusal.ts') continue // the writers themselves; these two derive the default kind
     const code = blankNonCode(source)
     for (const { open, name } of callOpens(code, ['reportPostingNotQueued', 'recordAccountingPostingRefusal', 'recordPostingRefusal'])) {
       const args = balancedFrom(code, open)

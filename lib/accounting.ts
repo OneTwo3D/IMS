@@ -1836,7 +1836,19 @@ export async function queueAccountingSyncTx(
           description: describeHeldShadowOccupied({ ...params, syncLogId: error.priorShadowSyncLogId }),
         },
       })
-      return answer({ queued: false, reason: 'refused' }, context.connector, {
+      // The operator is told to hand-post and mark the posting handled, so there must be an inbox row to mark: recorded whether or not the caller asked
+      // for outstanding refusals (one row per posting key).
+      const heldClient = refusalClient ?? { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) }
+      const activeNow = await getActiveAccountingConnectorId().catch(() => null)
+      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, posting, refusalClient: heldClient, decidedAt }, {
+        chartConnector: params.chartConnector,
+        activeConnector: activeNow,
+        reason: 'held_shadow_prior_attempt',
+        committed: 'the change that raised this posting is committed in IMS',
+        remedy: heldShadowRemedy(error.priorShadowSyncLogId),
+        detail: { syncLogId: error.priorShadowSyncLogId },
+      })
+      return answer({ queued: false, reason: 'refused', activeConnector: activeNow, refusalRecorded: recorded }, context.connector, {
         reason: 'held_shadow_prior_attempt',
         remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },

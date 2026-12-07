@@ -338,3 +338,30 @@ test('SUBJECT-LEVEL: once the hold stops shadowing, an EDITED document (new payl
     assert.equal(await d.db.accountingSyncLog.count({ where: { referenceId: billId } }), 1, 'nothing written')
   })
 })
+
+test('EVERY held-shadow refusal leaves ONE exception-inbox entry the operator can mark handled: the Xero queue (facade), the in-transaction enqueue (not asked for outstanding refusals), a follow-up; repeats do not add rows', { skip }, async (t) => {
+  const d = await deps()
+  const ids = { fac: `HSHAD-ibx-${randomUUID()}`, tx: `HSHAD-ibxt-${randomUUID()}`, fu: `HSHAD-ibxf-${randomUUID()}` }
+  t.after(async () => { await cleanup(d.db, Object.values(ids)); await d.db.accountingPostingRefusal.deleteMany({ where: { referenceId: { in: Object.values(ids) } } }) })
+  const { enqueueFollowUpSyncLog } = await import('../../lib/connectors/xero/sync-processor.ts')
+  await withSettings(d.db, async () => {
+    await withEnv(OWNED_ELSEWHERE, async () => { await facade(d, ids.fac, 'ibx-1'); await enqueueTx(d, ids.tx, 'ibx-2') })
+    await withEnv(LIVE_ENV, async () => {
+      for (let i = 0; i < 2; i += 1) {
+        assert.equal((await facade(d, ids.fac, 'ibx-1')).queued, false)
+        assert.equal((await enqueueTx(d, ids.tx, 'ibx-2')).queued, false)
+      }
+    })
+    for (const id of [ids.fac, ids.tx]) {
+      const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: id }, select: { reason: true } })
+      assert.deepEqual(rows.map((r: { reason: string }) => r.reason), ['held_shadow_prior_attempt'], `${id}: one inbox entry after two refusals`)
+    }
+    const run = () => enqueueFollowUpSyncLog('INVOICE_PAYMENT', 'SalesOrder', ids.fu,
+      { paymentId: 'pay-I', paymentDate: '2026-06-01', amount: 10 } as never,
+      { from: 'postedRow', record: { payload: { paymentId: 'pay-I' }, connectionProvenance: null } } as never)
+    await withEnv(OWNED_ELSEWHERE, run)
+    await withEnv(LIVE_ENV, async () => { await run(); await run() })
+    const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: ids.fu }, select: { reason: true } })
+    assert.deepEqual(rows.map((r: { reason: string }) => r.reason), ['held_shadow_prior_attempt'], 'follow-up: one inbox entry')
+  })
+})
