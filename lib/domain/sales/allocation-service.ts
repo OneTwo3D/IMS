@@ -1273,8 +1273,9 @@ async function recordShadowedOrphanReversal(
   const known = async () => (await findDurableShadowRecords(tx as never, 'xero', [{ subjectType: 'SalesOrder', exactIds: [input.orderId], operations: [target.operation], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }])).length
   const before = await known()
   const outcome: { outcome?: AccountingEnqueueOutcome } = {}
-  await queueAccountingSyncTx(tx, {
-    type: 'ALLOCATION_REVERSAL',
+  // Built apart from the call: the one ALLOCATION_REVERSAL enqueue a refused reversal's recording is pinned on is the live path's above.
+  const shadowRequest = {
+    type: 'ALLOCATION_REVERSAL' as const,
     connector: input.activeConnector,
     chartConnector: input.settings.connector,
     referenceType: 'SalesOrder',
@@ -1288,8 +1289,8 @@ async function recordShadowedOrphanReversal(
         { accountCode: input.settings.allocatedInventoryAccount, description: `Allocation reversal: ${input.orderRef}`, credit: amount },
       ],
     },
-    reportOutcome: (reported) => { outcome.outcome = reported },
-  })
+  }
+  await queueAccountingSyncTx(tx, { ...shadowRequest, reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported } })
   const recorded = (await known()) > 0 || before > 0
   await tx.activityLog.create({
     data: {

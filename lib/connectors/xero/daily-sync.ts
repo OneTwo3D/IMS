@@ -3223,7 +3223,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       if (openCandidates.length > 0) {
         try {
           shadowedReversalOrderIds = new Set((await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrder', exactIds: openCandidates.map((order) => order.id), operations: [destinationAndOperationForSyncType('ALLOCATION_REVERSAL')?.operation ?? 'inventory.journals'], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }], { onePerSubject: true })).map((record) => record.subjectId))
-        } catch { /* ask again tomorrow */ }
+        } catch (e) {
+          result.errors.push(`Group A1 Allocated reversal retry: the shadow record of the orders' reversals could not be read (${String(e)}); every open order is retried as before`)
+        }
       }
       const open = openCandidates.filter((order) => !shadowedReversalOrderIds.has(order.id))
       // An order that fails the open-debit pre-filter (relieved by shipments, refunds or earlier reversals) never reaches the reversal, so its
