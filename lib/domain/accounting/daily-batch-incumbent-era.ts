@@ -1,5 +1,6 @@
 import { findDurableShadowRecords, type DurableShadowRecord, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { recordHeldShadowRefusal } from '@/lib/domain/accounting/held-shadow-refusal'
+import { producerOperationCutoffFloor, readProducerEnforcement } from '@/lib/security/producer-seam'
 import { accountingPostingKey } from '@/lib/accounting/posting-key'
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 
@@ -12,8 +13,12 @@ import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refus
  * shadow record does not. So every path that could post a batch once the hold lifts asks the durable record, never the sync row:
  *
  *   - the recreate sweep and the reconciliation sweeps (`dailyBatchRecreateVerdict`) block a batch a shadow record names, with the sync row gone;
- *   - the GR/IR reclass, whose source movements stay unconsumed while shadowed, refuses a day a shadow record names, consumes the movements
- *     terminally (`INCUMBENT-SHADOW:<record id>`) and raises an exception-inbox entry.
+ *   - a fresh A1/A2/B batch for a day a record names is recorded as a shadow (never queued) with an exception-inbox entry;
+ *   - the GR/IR reclass, whose source movements stay unconsumed while shadowed, refuses a day a record names PER ORDER (an order that IMS already
+ *     reclassed under a real journal is exempt), consumes the movements terminally (`INCUMBENT-SHADOW:<record id>`) and raises an inbox entry.
+ *
+ * Only the incumbent's era counts (see dailyBatchIncumbentEraScope): after the live-from instant a shadow made while the grant was missing is IMS's own held
+ * work and is never treated as the incumbent's.
  *
  * Reads `outbound_shadow_writes` only. A client that cannot be asked THROWS (findDurableShadowRecords): "could not ask" is never "none recorded".
  */
@@ -24,27 +29,30 @@ const DAILY_BATCH_DESTINATION = 'xero'
 /** The terminal `xeroBatchRef` prefix of a GR/IR movement refused because a shadow record names its day: consumed without a journal. */
 export const GRIR_INCUMBENT_SHADOW_MARKER = 'INCUMBENT-SHADOW'
 
-/** Thrown by a daily-batch creator that would SEND while a durable shadow record names the batch. Nothing was written. */
-export class DailyBatchIncumbentEraError extends Error {
-  constructor(
-    readonly batchType: string,
-    readonly referenceId: string,
-    readonly shadow: Pick<DurableShadowRecord, 'id' | 'subjectId'>,
-  ) {
-    super(`Daily batch ${batchType} ${referenceId} was not posted: the parallel-run shadow record ${shadow.id} (batch ${shadow.subjectId}) shows the incumbent writer owned this work.`)
-    this.name = 'DailyBatchIncumbentEraError'
-  }
+/**
+ * WHICH DURABLE RECORDS ARE THE INCUMBENT'S ERA, from the producer environment alone.
+ *
+ *   hold not enforced   the guard does not apply at all (legacy behaviour, byte for byte).
+ *   enforced, not live  (no grant, no live-from instant, or it is not reached): nothing can post, every record counts (`before: null`).
+ *   enforced and live   only records made before the live-from instant (or for an event dated before it) are the incumbent's: a record made at or after
+ *                       it while the grant was missing is IMS's own held work, which posts as it always did.
+ */
+export function dailyBatchIncumbentEraScope(): { applies: false } | { applies: true; before: Date | null } {
+  const enforcement = readProducerEnforcement(process.env)
+  if (!enforcement.enforced || !enforcement.destinations.has('xero')) return { applies: false }
+  return { applies: true, before: producerOperationCutoffFloor('xero', 'daily-batch') }
 }
 
-/** The durable shadow records (subject DailyBatch) whose batch reference equals one of `exactIds` or starts with one of `idPrefixes`. */
+/** The incumbent-era durable shadow records (subject DailyBatch) whose batch reference equals one of `exactIds` or starts with one of `idPrefixes`. */
 export async function findDailyBatchShadowRecords(
   client: ShadowEvidenceClient,
   refs: { exactIds?: readonly string[]; idPrefixes?: readonly string[] },
+  scope: { before: Date | null } = { before: null },
 ): Promise<DurableShadowRecord[]> {
   const exactIds = [...new Set(refs.exactIds ?? [])].filter((id) => id !== '')
   const idPrefixes = [...new Set(refs.idPrefixes ?? [])].filter((id) => id !== '')
   if (exactIds.length === 0 && idPrefixes.length === 0) return []
-  return findDurableShadowRecords(client, DAILY_BATCH_DESTINATION, [{ subjectType: 'DailyBatch', exactIds, idPrefixes, operations: ['daily-batch'] }])
+  return findDurableShadowRecords(client, DAILY_BATCH_DESTINATION, [{ subjectType: 'DailyBatch', exactIds, idPrefixes, operations: ['daily-batch'], ...(scope.before ? { eraBefore: scope.before } : {}) }])
 }
 
 /**

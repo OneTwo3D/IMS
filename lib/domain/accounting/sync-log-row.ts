@@ -7,7 +7,7 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
-import type { ProducerDecision } from '@/lib/security/producer-disposition'
+import { ownershipRowFor } from '@/lib/security/writer-ownership-map'
 import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
@@ -205,19 +205,15 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
     payload: data.payload,
     obligationAt: await xeroResolveObligationAt(client, { type: String(data.type), payload: data.payload, connector: String(data.connector), referenceType: String(data.referenceType), referenceId: String(data.referenceId) }),
   })
-  if (options?.forceShadow && verdict.kind !== 'shadow') {
-    const target = destinationAndOperationForSyncType(String(data.type))
-    if (target) {
-      const base: ProducerDecision = verdict.kind === 'live'
-        ? verdict.decision
-        : { disposition: 'SHADOW', reason: 'obligation_before_cutoff', owner: 'unknown', phase: 'P1', cutoff: null, grant: 'absent' }
-      verdict = {
-        kind: 'shadow',
-        destination: target.destination,
-        operation: target.operation,
-        decision: { ...base, disposition: 'SHADOW', reason: 'obligation_before_cutoff' },
-        notice: options.forceShadow.notice,
-      }
+  // Only a LIVE verdict is converted: a hold that is not enforced (legacy) is never turned into a shadow, and a shadow stays what the seam said.
+  if (options?.forceShadow && verdict.kind === 'live') {
+    verdict = {
+      kind: 'shadow',
+      destination: verdict.destination,
+      operation: verdict.operation,
+      // The REAL phase, cut-off and grant of the decision; only the reason says why this one is a shadow, and the owner is the one the operation had before.
+      decision: { ...verdict.decision, disposition: 'SHADOW', reason: 'incumbent_era_record', owner: ownershipRowFor(verdict.destination, verdict.operation)?.owners.P1 ?? 'unknown' },
+      notice: options.forceShadow.notice,
     }
   }
   // A payload that says its document date is unknown (today's date stands in for it) may only be RECORDED as a shadow: queued live, today's date would re-date a posted invoice in the ledger.

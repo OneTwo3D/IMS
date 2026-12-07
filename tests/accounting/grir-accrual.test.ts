@@ -367,8 +367,18 @@ async function seedChart(accounts: Array<{ id: string; code: string; name: strin
   await s.db.accountingAccount.deleteMany({ where: { connector: 'xero' } })
   for (const a of accounts) await s.db.accountingAccount.create({ data: { connector: 'xero', externalAccountId: a.id, code: a.code, name: a.name, type: a.type, active: a.active ?? true } })
 }
-const grirLogs = () => s.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' }, select: { id: true, status: true, referenceId: true, payload: true } })
+const grirLogs = () => s.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, referenceId: true, payload: true } })
 const unconsumed = () => s.db.grirSubledgerMovement.count({ where: { xeroBatchRef: null, sourceType: { not: 'BILL_PRICE_VARIANCE' } } })
+
+/** The installation in its live phase: the hold enforced, the grant set, and the live-from instant in the past (2026-06-01). Restored afterwards. */
+async function withLivePhase<T>(fn: () => Promise<T>): Promise<T> {
+  const keys = ['PRODUCER_HOLD_ENFORCED_DESTINATIONS', 'XERO_WRITE_ALLOWED_TENANT', 'XERO_WRITES_LIVE_FROM'] as const
+  const saved = keys.map((key) => [key, process.env[key]] as const)
+  Object.assign(process.env, { PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero', XERO_WRITE_ALLOWED_TENANT: '4f7f0c6e-1111-4222-8333-944455556666', XERO_WRITES_LIVE_FROM: '2026-06-01T00:00:00Z' })
+  try { return await fn() } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value } }
+}
+/** Make every DailyBatch shadow record of the GR/IR reclass a record of the parallel run (made before the live-from instant above). */
+const backdateGrirShadows = () => s.db.$executeRawUnsafe("UPDATE outbound_shadow_writes SET first_produced_at = '2026-05-01T00:00:00Z' WHERE subject_type = 'DailyBatch' AND subject_id LIKE 'GRIR-%'")
 
 // [mutation: read the setting with the wrong default, or stage before checking it]
 test('with GR/IR posting OFF (the default) the daily batch posts nothing and stamps nothing, while the sub-ledger keeps accruing', async () => {
@@ -462,7 +472,8 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   assert.ok(await unconsumed() > pendingRows, 'PRECONDITION: the bill movement is unconsumed')
   const shadowRecords = await s.db.outboundShadowWrite.findMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } }, select: { id: true, subjectId: true } })
   assert.ok(shadowRecords.length >= 1, 'PRECONDITION: the shadow left a durable record')
-  const lifted = await runDailyBatchSync()
+  await backdateGrirShadows()
+  const lifted = await withLivePhase(() => runDailyBatchSync())
   assert.equal(lifted.errors.length, 0, lifted.errors.join('; '))
   assert.equal(lifted.grirReclassJournals, 0, 'NOT queued after the hold lifts: the incumbent owned this day')
   assert.equal(lifted.grirIncumbentEra?.groups, 1)
@@ -477,7 +488,7 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 2, 'BOTH halves (receipt and bill) are marked: neither posts alone')
   // A movement written for that order LATER (a second bill) is marked the same way on the next run, never posted alone.
   assert.equal((await bill(po, 3, 7)).success, true)
-  const again = await runDailyBatchSync()
+  const again = await withLivePhase(() => runDailyBatchSync())
   assert.equal(again.grirIncumbentEra, undefined)
   assert.equal(again.grirReclassJournals, 0)
   assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 3, 'the later bill is marked too')
@@ -487,11 +498,62 @@ test('with GR/IR posting ON and the Xero hold enforced, the journal is shadowed:
   await s.db.outboundShadowWrite.deleteMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } } })
   const po2 = await seedPo(10, 9)
   assert.equal((await receive(po2, 10)).success, true)
-  const control = await runDailyBatchSync()
+  const control = await withLivePhase(() => runDailyBatchSync())
   assert.equal(control.errors.length, 0, control.errors.join('; '))
   assert.ok((control.grirReclassJournals ?? 0) >= 1, 'CONTROL: queued when no shadow record names the day')
   assert.equal(await unconsumed(), 0)
   assert.equal((await grirLogs()).slice(logsBefore).filter((l) => l.status === 'PENDING').length, control.grirReclassJournals)
+})
+
+// [mutation: drop the already-reclassed exemption, or treat every shadow as the incumbent's]
+test('after the lift, an order IMS already reclassed under a real GRIR- journal is NEVER marked (its back-dated bill on a shadowed day posts, keeping the order whole); and a shadow made AFTER the live-from instant (a grant that was missing) is IMS\'s own held work, not the incumbent\'s, so its day posts', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const po = await seedPo(10, 5)
+  assert.equal((await receive(po, 10)).success, true)
+  const first = await runDailyBatchSync() // the hold is off: the receipt's day is reclassed under a real journal
+  assert.equal(first.errors.length, 0, first.errors.join('; '))
+  assert.ok((await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'GRIR-' } } })) >= 1, 'PRECONDITION: IMS posted the receipt half')
+  // The bill is dated 2026-11-10, a day the parallel run shadowed (a record of the parallel run names it).
+  await s.db.outboundShadowWrite.create({ data: { destination: 'xero', operation: 'daily-batch', subjectType: 'DailyBatch', subjectId: 'GRIR-2026-11-10-abcdef12', payloadDigest: 'e'.repeat(64), reason: 'no_grant', owner: 'qoblex-native', phase: 'P1', grantState: 'absent', firstProducedAt: new Date('2026-05-01T00:00:00Z') } as never })
+  assert.equal((await bill(po, 10, 5)).success, true)
+  const refusalsBefore = await s.db.accountingPostingRefusal.count({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' } })
+  const run = await withLivePhase(() => runDailyBatchSync())
+  assert.equal(run.errors.length, 0, run.errors.join('; '))
+  assert.equal(run.grirIncumbentEra, undefined, 'nothing refused: the order was reclassed by IMS')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 0)
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'GRIR-' } } }), 2, 'BOTH halves posted under real journals: the order nets to zero')
+  assert.equal(await s.db.accountingPostingRefusal.count({ where: { type: 'DAILY_BATCH_GRIR_RECLASS' } }), refusalsBefore)
+  // A record made after the live-from instant (a missing grant): not the incumbent's, so the day posts.
+  const po2 = await seedPo(10, 6)
+  assert.equal((await receive(po2, 10)).success, true)
+  await s.db.outboundShadowWrite.create({ data: { destination: 'xero', operation: 'daily-batch', subjectType: 'DailyBatch', subjectId: `GRIR-${new Date().toISOString().slice(0, 10)}-abcdef34`, payloadDigest: 'f'.repeat(64), reason: 'no_grant', owner: 'qoblex-native', phase: 'P1', grantState: 'absent' } as never })
+  const lost = await withLivePhase(() => runDailyBatchSync())
+  assert.equal(lost.errors.length, 0, lost.errors.join('; '))
+  assert.equal(lost.grirIncumbentEra, undefined)
+  assert.ok((lost.grirReclassJournals ?? 0) >= 1, 'posted as before')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po2.id, xeroBatchRef: { startsWith: 'GRIR-' } } }), 1)
+  await s.db.outboundShadowWrite.deleteMany({ where: { destination: 'xero', subjectType: 'DailyBatch', subjectId: { startsWith: 'GRIR-' } } })
+})
+
+// [mutation: let the suppressed posting key throw out of the GR/IR stage]
+test('a GR/IR batch whose posting key an operator marked handled is consumed as posted by hand, never a nightly failure; a hand-post claim leaves the movements for later', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const { buildGrirReclassReferenceId } = await import('@/lib/domain/accounting/grir-reclass-journal')
+  const po = await seedPo(10, 4)
+  assert.equal((await receive(po, 10)).success, true)
+  const pending = await s.db.grirSubledgerMovement.findMany({ where: { poId: po.id, xeroBatchRef: null }, select: { id: true, journalDate: true } })
+  const day = pending[0]!.journalDate.toISOString().slice(0, 10)
+  // The batch of exactly these rows (and any other unconsumed ones of the day).
+  const all = await s.db.grirSubledgerMovement.findMany({ where: { xeroBatchRef: null, sourceType: { not: 'BILL_PRICE_VARIANCE' } }, select: { id: true } })
+  const referenceId = buildGrirReclassReferenceId(day, all.map((row) => row.id))
+  await s.db.accountingPostingRefusal.create({
+    data: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', referenceId, scope: '', kind: 'daily_batch_grir_reclass_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', suppressedAt: new Date(), resolvedAt: new Date(), resolvedBy: 'operator', resolution: 'handled_manually' } as never,
+  })
+  const run = await runDailyBatchSync()
+  assert.equal(run.errors.filter((e) => /GR\/IR/.test(e)).length, 0, run.errors.join('; '))
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: referenceId } }), all.length, 'consumed as posted by hand')
+  assert.equal((await grirLogs()).filter((l) => l.referenceId === referenceId).length, 0, 'nothing queued')
+  assert.equal(await unconsumed(), 0, 'and nothing is left behind for a later test')
 })
 
 // [mutation: stage with the GR/IR account unmapped]

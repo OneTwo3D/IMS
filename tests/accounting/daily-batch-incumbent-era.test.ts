@@ -35,7 +35,11 @@ test('the reader asks the DailyBatch subject of the xero daily-batch operation b
   const found = await findDailyBatchShadowRecords(client as never, { exactIds: ['A1-2026-12-01-abcd1234'], idPrefixes: ['GRIR-2026-12-01-'] })
   assert.deepEqual(found, [{ id: 'sh1', operation: 'daily-batch', subjectType: 'DailyBatch', subjectId: 'A1-2026-12-01-abcd1234', occurrences: 2 }])
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0]!.values.filter((v) => typeof v === 'string' || typeof v === 'number'), ['xero', 'DailyBatch', 'A1-2026-12-01-abcd1234', 16, 'GRIR-2026-12-01-', 'daily-batch'])
+  const bound = calls[0]!.values.filter((v) => typeof v === 'string' || typeof v === 'number')
+  for (const expected of ['xero', 'DailyBatch', 'A1-2026-12-01-abcd1234', 'GRIR-2026-12-01-', 'daily-batch']) assert.ok(bound.includes(expected), `binds ${expected}`)
+  assert.equal(calls[0]!.sql.includes("reason = 'obligation_before_cutoff'"), false, 'no era filter unless asked')
+  await findDailyBatchShadowRecords(client as never, { exactIds: ['A1-x'] }, { before: new Date('2026-06-01T00:00:00Z') })
+  assert.ok(calls[1]!.sql.includes("reason = 'obligation_before_cutoff'"), 'the era filter is applied when a live-from instant is given')
 })
 
 test('a reader that cannot be asked THROWS: "could not ask" is never "none recorded"', async () => {
@@ -54,8 +58,15 @@ test('every daily-batch type has a refusal kind that clears as "cancelled" (the 
 })
 
 let s: Scratch
-before(async () => { s = await startScratch('dbie') })
-after(async () => { await s?.stop() })
+const LIVE = { XERO_WRITE_ALLOWED_TENANT: '4f7f0c6e-1111-4222-8333-944455556666', XERO_WRITES_LIVE_FROM: '2026-06-01T00:00:00Z' }
+const PARALLEL_RUN = new Date('2026-05-01T00:00:00Z') // before the live-from instant above
+/** The live phase (grant set, live-from 2026-06-01) for the hold enforced on xero. The suite default is the hold enforced with no grant (the parallel run). */
+async function withLive<T>(fn: () => Promise<T>): Promise<T> {
+  Object.assign(process.env, LIVE)
+  try { return await fn() } finally { for (const key of Object.keys(LIVE)) delete process.env[key] }
+}
+before(async () => { s = await startScratch('dbie'); process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero' })
+after(async () => { delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS; await s?.stop() })
 
 let seq = 0
 async function shadow(subjectId: string, extra: Record<string, unknown> = {}) {
@@ -122,13 +133,13 @@ test('the REAL recreate sweep over a Group A1 order stamped with a batch whose s
   })
   const settings = { xero_sales_account: '200', xero_unearned_revenue_account: '820' }
   const pendingFor = () => s.db.accountingSyncLog.count({ where: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: ref } })
-  const record = await shadow(ref)
-  const refusals = await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  const record = await shadow(ref, { firstProducedAt: PARALLEL_RUN })
+  const refusals = await withLive(() => recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null))
   assert.deepEqual(refusals, [], 'quiet: the shadow is a deliberate held state, not an error')
   assert.equal(await pendingFor(), 0, 'NOT rebuilt over the incumbent\'s era')
   assert.equal((await inbox('DAILY_BATCH_REVENUE_DEFERRAL', ref)).length, 1, 'and the operator can see it')
   await s.db.outboundShadowWrite.delete({ where: { id: record.id } })
-  await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  await withLive(() => recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null))
   assert.equal(await pendingFor(), 1, 'CONTROL: with no record the orphan batch is rebuilt exactly as before')
 })
 
@@ -136,22 +147,34 @@ test('the REAL recreate sweep over a Group A1 order stamped with a batch whose s
 // Fresh batches (not rebuilds): after the hold lifts, a batch for a day a durable shadow record names is RECORDED AS A SHADOW, never queued.
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-test('the sync-log primitive records a batch of ANY group as a shadow when told to (forceShadow): CANCELLED, HELD_SHADOW, a durable record, no outbox job; without it the same batch queues', async () => {
+test('the sync-log primitive records a LIVE batch of any group as a shadow when told to (forceShadow), with a truthful reason: CANCELLED, HELD_SHADOW, a durable record, no outbox job; without it the same batch queues; with the hold not enforced the instruction is ignored', async () => {
   const { createAccountingSyncLogRow } = await import('@/lib/domain/accounting/sync-log-row')
-  for (const [group, type] of [['A1', 'DAILY_BATCH_REVENUE_DEFERRAL'], ['A2', 'DAILY_BATCH_INVENTORY_ALLOC'], ['B', 'DAILY_BATCH_GROUP_B']] as const) {
-    const data = (referenceId: string) => ({ connector: 'xero', type, status: 'PENDING', referenceType: 'DailyBatch', referenceId, payload: { date: '2099-01-01', lines: [], _postingMode: 'submitted' } }) as never
-    const forced = await createAccountingSyncLogRow(s.db as never, data(`${group}-2099-01-01-0a0a0a0a`), { forceShadow: { notice: 'forced' } })
-    assert.ok(forced.shadowed, `${group}: recorded as a shadow`)
-    const row = await s.db.accountingSyncLog.findUniqueOrThrow({ where: { id: (forced.shadowed as { id: string }).id } })
-    assert.deepEqual([row.status, row.settlementBasis], ['CANCELLED', 'HELD_SHADOW'])
-    assert.equal(await s.db.outboundShadowWrite.count({ where: { subjectType: 'DailyBatch', subjectId: `${group}-2099-01-01-0a0a0a0a`, operation: 'daily-batch' } }), 1)
-    const control = await createAccountingSyncLogRow(s.db as never, data(`${group}-2099-01-02-0b0b0b0b`))
-    assert.equal(control.shadowed, undefined, `${group} CONTROL: with no instruction the same batch is a live row (legacy seam)`)
-    assert.equal(control.row === null ? null : (control.row as unknown as { status: string }).status, 'PENDING')
-  }
+  await withLive(async () => {
+    for (const [group, type] of [['A1', 'DAILY_BATCH_REVENUE_DEFERRAL'], ['A2', 'DAILY_BATCH_INVENTORY_ALLOC'], ['B', 'DAILY_BATCH_GROUP_B']] as const) {
+      const data = (referenceId: string) => ({ connector: 'xero', type, status: 'PENDING', referenceType: 'DailyBatch', referenceId, payload: { date: '2099-01-01', lines: [], _postingMode: 'submitted' } }) as never
+      const forced = await createAccountingSyncLogRow(s.db as never, data(`${group}-2099-01-01-0a0a0a0a`), { forceShadow: { notice: 'forced' } })
+      assert.ok(forced.shadowed, `${group}: recorded as a shadow`)
+      const row = await s.db.accountingSyncLog.findUniqueOrThrow({ where: { id: (forced.shadowed as { id: string }).id } })
+      assert.deepEqual([row.status, row.settlementBasis], ['CANCELLED', 'HELD_SHADOW'])
+      const record = await s.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectType: 'DailyBatch', subjectId: `${group}-2099-01-01-0a0a0a0a`, operation: 'daily-batch' } })
+      assert.equal(record.reason, 'incumbent_era_record', 'a truthful reason, not a fabricated producer decision')
+      assert.equal(record.phase, 'P2', 'the REAL phase of the decision')
+      assert.ok(record.cutoff, 'the real live-from instant is kept')
+      const control = await createAccountingSyncLogRow(s.db as never, data(`${group}-2099-01-02-0b0b0b0b`))
+      assert.equal(control.shadowed, undefined, `${group} CONTROL: with no instruction the same batch is live`)
+      assert.equal(control.row === null ? null : (control.row as unknown as { status: string }).status, 'PENDING')
+    }
+  })
+  // The hold not enforced (legacy): the instruction is ignored, the row is a live row exactly as before.
+  const saved = process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+  delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+  try {
+    const legacy = await createAccountingSyncLogRow(s.db as never, { connector: 'xero', type: 'DAILY_BATCH_GROUP_B', status: 'PENDING', referenceType: 'DailyBatch', referenceId: 'B-2099-01-03-0c0c0c0c', payload: { date: '2099-01-03', lines: [], _postingMode: 'submitted' } } as never, { forceShadow: { notice: 'forced' } })
+    assert.equal(legacy.shadowed, undefined)
+  } finally { process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = saved }
 })
 
-test('every fresh-batch creator in the daily sync asks for the incumbent-era shadow, the GR/IR reclass asks for the refusal, and the rebuild and reconciliation creators ask for neither (the verdict judges those)', async () => {
+test('every fresh-batch creator in the daily sync asks for the incumbent-era shadow, and the GR/IR reclass, rebuild, reconciliation, unwind and re-deferral creators do not', async () => {
   const { readFileSync } = await import('node:fs')
   const source = readFileSync('lib/connectors/xero/daily-sync.ts', 'utf8')
   const calls = [...source.matchAll(/createPendingSyncLog\(tx, \{/g)].map((match) => {
@@ -162,17 +185,17 @@ test('every fresh-batch creator in the daily sync asks for the incumbent-era sha
       if (source[i] === '(') depth += 1
       else if (source[i] === ')' && (depth -= 1) === 0) break
     }
-    return source.slice(start, i + 1)
+    return source.slice(start, i + 1) + '\n/*context*/' + source.slice(Math.max(0, start - 500), start)
   })
-  const kinds = { shadow: 0, refuse: 0, none: 0 }
+  const kinds = { shadow: 0, none: 0 }
   for (const call of calls) {
-    const mode = /'shadow'\)$/.test(call) ? 'shadow' : /'refuse'\)$/.test(call) ? 'refuse' : 'none'
+    const mode = /'shadow'\)\n\/\*context\*\//.test(call) ? 'shadow' : 'none'
     kinds[mode] += 1
-    if (call.includes('DAILY_BATCH_GRIR_RECLASS')) assert.equal(mode, 'refuse')
-    else if (call.includes('_recreatedFromStage') || call.includes('RECONCILIATION')) assert.equal(mode, 'none', 'rebuilds and reconciliation sweeps are judged by dailyBatchRecreateVerdict')
+    if (call.includes('DAILY_BATCH_GRIR_RECLASS') || call.includes('_recreatedFromStage') || call.includes('RECONCILIATION')) assert.equal(mode, 'none', 'GR/IR (its own per-order pre-pass), rebuilds and reconciliation sweeps (the verdict) are judged elsewhere')
+    else if (call.includes('deferral-unwind:') || call.includes('re-deferral:')) assert.equal(mode, 'none', 'an unwind or re-deferral reverses a journal IMS itself posted: never shadowed')
     else assert.equal(mode, 'shadow', `a fresh batch creator without the guard: ${call.slice(0, 120)}`)
   }
-  assert.deepEqual(kinds, { shadow: 6, refuse: 1, none: 7 }, 'PRECONDITION: the creators were found (A1 x4, A2, B; GR/IR; recreate x4, reconciliation x3)')
+  assert.deepEqual(kinds, { shadow: 4, none: 10 }, 'PRECONDITION: the creators were found (A1 adjustment + A1 x1, A2, B guarded; GR/IR, recreate x4, reconciliation x3, unwind and re-deferral not)')
 })
 
 test('the REAL daily batch, Group A1: an order paid on a day a durable shadow record names is stamped with a SHADOW batch (nothing queued, one inbox entry) once the hold has lifted; with no record the same kind of order queues its deferral', async () => {
@@ -191,9 +214,9 @@ test('the REAL daily batch, Group A1: an order paid on a day a durable shadow re
     },
     select: { id: true, orderNumber: true },
   })
-  const incumbentDay = await shadow(`A1-${day}-feedface`)
+  const incumbentDay = await shadow(`A1-${day}-feedface`, { firstProducedAt: PARALLEL_RUN })
   const shadowed = await mkOrder('S')
-  const first = await runDailyBatchSync()
+  const first = await withLive(() => runDailyBatchSync())
   assert.equal(first.errors.filter((e) => /Group A1/.test(e)).length, 0, first.errors.join('; '))
   const stamped = await s.db.salesOrder.findUniqueOrThrow({ where: { id: shadowed.id }, select: { revenueDeferredDate: true, revenueDeferredBatchRef: true } })
   assert.ok(stamped.revenueDeferredDate && stamped.revenueDeferredBatchRef, 'the order left the window (stamped), so it is never re-batched')
@@ -205,7 +228,7 @@ test('the REAL daily batch, Group A1: an order paid on a day a durable shadow re
   assert.ok(incumbentDay.id)
   await s.db.outboundShadowWrite.deleteMany({ where: { subjectType: 'DailyBatch', subjectId: { startsWith: `A1-${day}-` } } })
   const live = await mkOrder('L')
-  const second = await runDailyBatchSync()
+  const second = await withLive(() => runDailyBatchSync())
   assert.equal(second.errors.filter((e) => /Group A1/.test(e)).length, 0, second.errors.join('; '))
   const liveStamp = await s.db.salesOrder.findUniqueOrThrow({ where: { id: live.id }, select: { revenueDeferredBatchRef: true } })
   assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: liveStamp.revenueDeferredBatchRef!, status: 'PENDING' } }), 1, 'CONTROL: queued as before')

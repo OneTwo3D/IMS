@@ -182,7 +182,7 @@ export const POSTING_REFUSAL_KINDS = {
   },
   daily_batch_grir_reclass_incumbent_era: {
     type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', clearing: 'cancelled',
-    how: 'IMS did not post the GR/IR reclass for work of the parallel run: a shadow record of the same batch shows IMS held it while the incumbent writer owned the work, so it may already be in the accounting system. IMS does not retry it: check the accounting system for the journal before anything is done about it.',
+    how: 'IMS did not send this GR/IR reclass: its day was held as a shadow while the incumbent writer owned the work, so the purchase orders it covers began in the incumbent\'s era. The incumbent posts no GR/IR reclass, so nothing in Xero offsets it. IMS leaves each of those orders WHOLE on Stock in Transit (its other movements, including later ones, are marked too and never posted). Leave it unsent: a hand entry of one half of an order would leave a residual. The only way back is the documented undo of an incumbent-era marking (the installation guide).',
   },
   daily_batch_inventory_reconciliation_incumbent_era: {
     type: 'DAILY_BATCH_INVENTORY_RECONCILIATION', referenceType: 'DailyBatch', clearing: 'cancelled',
