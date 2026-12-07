@@ -11,12 +11,13 @@ mock.module('@/lib/db', { namedExports: { db: {} } })
 const plan = (credits: unknown[]) => ({ _storeCreditSettlement: { version: 1, credits }, invoiceNumber: 'INV-1' })
 const refund = { code: 'a', gross: '10', origin: 'refund', refundId: 7 }
 
-function fakeClient(rows: Array<{ referenceId: string; payload: unknown }>, recorded: Set<string>) {
+function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlementBasis?: string | null }>, recorded: Set<string>, seen: Set<string> = new Set()) {
   const asked: unknown[] = []
   return {
     asked,
     client: {
-      accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows } },
+      accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, ...r })) } },
+      refusedAction: { findFirst: async ({ where }: { where: { entityId: string } }) => (seen.has(where.entityId) ? { id: 'r' } : null) },
       activityLog: { findFirst: async ({ where }: { where: { entityId: string } }) => (recorded.has(where.entityId) ? { id: 'x' } : null) },
     } as never,
   }
@@ -48,4 +49,33 @@ test('it raises one HIGH Exceptions row per lost order and writes nothing else',
   const values = (raised[0] as unknown[]).map(String).join('|')
   assert.match(values, /SALES_ORDER\|lost\|XERO_STORE_CREDIT_SETTLEMENT\|SC_ALLOCATION_UNRECORDED\|PERMANENT\|HIGH/)
   assert.match(values, /SC-7/)
+})
+
+test('an invoice posted or settled BY HAND (marked handled), and an order whose Exceptions row was already seen (resolved or not), are never raised again', async () => {
+  const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const { client, asked } = fakeClient([
+    { referenceId: 'byHand', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTED' },
+    { referenceId: 'seen', payload: plan([refund]) },
+    { referenceId: 'lost', payload: plan([refund]) },
+  ], new Set(), new Set(['seen']))
+  assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['lost'])
+  assert.equal((asked[0] as { where: Record<string, unknown> }).where.settlementBasis, null, 'only connector-confirmed rows are asked for')
+})
+
+test('the finding is READ ONLY: it touches nothing but the two reads, and the report itself never raises rows', async () => {
+  const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const reads: string[] = []
+  const readOnly = new Proxy({}, { get: (_t, table: string) => new Proxy({}, { get: (_u, method: string) => {
+    if (method !== 'findMany' && method !== 'findFirst') throw new Error(`WRITE ATTEMPTED: ${table}.${method}`)
+    reads.push(`${table}.${method}`)
+    return async () => (table === 'accountingSyncLog' ? [{ referenceId: 'lost', payload: plan([refund]), settlementBasis: null }] : null)
+  } }) }) as never
+  assert.equal((await findLostStoreCreditAllocations(readOnly)).length, 1)
+  assert.ok(reads.length >= 3)
+  const { readFileSync } = await import('node:fs')
+  const report = readFileSync('lib/domain/accounting/invariants.ts', 'utf8')
+  assert.ok(!report.includes('raiseLostStoreCreditAllocations'), 'the read-only report (run inside the reconciliation pack snapshot) must not write')
+  assert.ok(report.includes('findLostStoreCreditAllocations'))
+  const cron = readFileSync('lib/cron/invariant-check.ts', 'utf8')
+  assert.ok(cron.includes('raiseLostStoreCreditAllocations'), 'the scheduled cron is the writer')
 })

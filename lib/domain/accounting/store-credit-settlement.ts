@@ -155,6 +155,8 @@ export function decideCreditOrigin(evidence: CreditOriginEvidence): CreditOrigin
     if (distinct.length !== 1) return { origin: 'unknown', why: 'the coupon names more than one refund as its origin' }
     return { origin: 'refund', refundId: distinct[0] }
   }
+  // The refund plugin's own provenance key without the refund it came from is a refund credit whose link is gone: it overrules every generic marker, sold linkage included.
+  if (metaValues(meta, '_o3d_origin_order_id').some(nonEmpty)) return { origin: 'unknown', why: 'the coupon carries the refund plugin\u2019s order id but not the refund it came from, so it cannot be told from a gift card or issued credit' }
   if (soldLinked) return { origin: 'sold' }
   if (ISSUED_MARKER_META_KEYS.some((key) => metaValues(meta, key).some(nonEmpty))) return { origin: 'issued' }
   return { origin: 'unknown', why: 'the coupon carries neither a purchase linkage nor any marker of having been issued, so IMS cannot tell a gift card from issued credit' }
@@ -245,7 +247,7 @@ export type CreditNoteFacts = {
 }
 
 export type CreditNoteAllocationPlan =
-  | { kind: 'allocate'; creditNoteId: string; creditNoteNumber: string; /** What is allocated to the invoice: the credit redeemed on this order, never more. */ amount: Decimal }
+  | { kind: 'allocate'; creditNoteId: string; creditNoteNumber: string; /** What is allocated to the invoice: the credit redeemed on this order, never more. */ amount: Decimal; /** A shortfall of at most 0.01 the note could not cover: carried on one marked line on the rounding account (the live pattern, 860), so the invoice nets to the cash paid. Null = none. */ roundingShortfall: Decimal | null }
   | { kind: 'fallback'; reason: string }
 
 /**
@@ -253,7 +255,8 @@ export type CreditNoteAllocationPlan =
  *
  * Every condition that is not met is a fallback with its own reason, never a guess: the note has to be an approved customer credit note in the invoice's currency and
  * contact with credit left. The amount allocated is EXACTLY the gross credit redeemed on this order and never more: a note redeemed in parts is normal, the rest of it
- * stays open for the next redemption. When the note holds less than that, a shortfall of at most 0.01 (rounding) is absorbed by allocating what it holds; any larger
+ * stays open for the next redemption. When the note holds less than that, a shortfall of at most 0.01 is allocated as what it holds PLUS one marked negative line of the shortfall on the rounding account (as live did on 860), so
+ * the invoice nets to the cash paid; with no rounding account mapped it falls back; any larger
  * shortfall is somebody's money and falls back to the 813 line and a review item. There is no exchange-difference handling: a currency difference is a fallback.
  */
 export function planCreditNoteAllocation(input: {
@@ -261,6 +264,8 @@ export function planCreditNoteAllocation(input: {
   currency: string
   invoiceContactId: string | null
   creditNote: CreditNoteFacts | null
+  /** The mapped rounding account (xero_rounding_difference_account). A shortfall is absorbed only when one is mapped; without it the credit falls back to the 813 line. */
+  roundingAccount?: string | null
 }): CreditNoteAllocationPlan {
   const { gross, currency, creditNote: cn } = input
   const digits = currencyMinorUnits(currency)
@@ -274,9 +279,12 @@ export function planCreditNoteAllocation(input: {
   }
   if (cn.remaining.lte(0)) return fallback(`Xero shows no credit left on ${cn.number}`)
   const wanted = roundMoney(gross, currency)
-  if (cn.remaining.gte(wanted)) return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: wanted }
+  if (cn.remaining.gte(wanted)) return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: wanted, roundingShortfall: null }
   const shortfall = roundMoney(wanted.sub(cn.remaining), currency)
-  if (shortfall.lte(STORE_CREDIT_ROUNDING_TOLERANCE)) return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: roundMoney(cn.remaining, currency) }
+  if (shortfall.lte(STORE_CREDIT_ROUNDING_TOLERANCE)) {
+    if (!input.roundingAccount || input.roundingAccount.trim() === '') return fallback(`${cn.number} has ${cn.remaining.toFixed(digits)} ${currency} left and ${wanted.toFixed(digits)} was redeemed, and no rounding account is mapped to carry the ${shortfall.toFixed(digits)} difference`)
+    return { kind: 'allocate', creditNoteId: cn.creditNoteId, creditNoteNumber: cn.number, amount: roundMoney(cn.remaining, currency), roundingShortfall: shortfall }
+  }
   return fallback(`${cn.number} has ${cn.remaining.toFixed(digits)} ${currency} left and ${wanted.toFixed(digits)} was redeemed, so the credit note cannot cover it`)
 }
 
@@ -312,6 +320,9 @@ export function buildStoreCreditLines(input: {
   currency: string
   issuedAccount: string | null | undefined
   soldAccount: string | null | undefined
+  /** The rounding shortfalls carried with allocated credit notes (summed, positive), and the rounding account they post to. */
+  rounding?: Decimal
+  roundingAccount?: string | null
 }): StoreCreditLinesResult {
   const issuedAccount = (input.issuedAccount ?? '').trim()
   const soldAccount = (input.soldAccount ?? '').trim()
@@ -326,6 +337,12 @@ export function buildStoreCreditLines(input: {
   if (input.sold.gt(0)) {
     if (soldAccount === '') return { ok: false, error: `the gift-card liability account is not mapped (${STORE_CREDIT_SOLD_ACCOUNT_KEY})` }
     lines.push(creditLine(`Gift card ${STORE_CREDIT_LINE_MARKER}`, soldAccount, input.sold.neg(), input.currency))
+  }
+  const rounding = input.rounding ?? toDecimal(0)
+  if (rounding.gt(0)) {
+    const roundingAccount = (input.roundingAccount ?? '').trim()
+    if (roundingAccount === '') return { ok: false, error: 'the rounding account is not mapped (xero_rounding_difference_account), which a rounding shortfall on a credit note needs' }
+    lines.push(creditLine(`Store credit rounding ${STORE_CREDIT_LINE_MARKER}`, roundingAccount, rounding.neg(), input.currency))
   }
   return { ok: true, lines }
 }

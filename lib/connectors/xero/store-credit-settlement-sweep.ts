@@ -24,11 +24,11 @@ import {
 export type LostAllocation = { orderId: string; invoiceNumber: string; refundIds: number[] }
 
 /** Posted sales invoices of the last `days` days carrying a settlement plan with a refund-origin credit, and no record of what became of the allocation. */
-export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'accountingSyncLog' | 'activityLog'> = db, options: { days?: number; limit?: number; now?: Date } = {}): Promise<LostAllocation[]> {
+export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'accountingSyncLog' | 'activityLog' | 'refusedAction'> = db, options: { days?: number; limit?: number; now?: Date } = {}): Promise<LostAllocation[]> {
   const since = new Date((options.now ?? new Date()).getTime() - (options.days ?? 60) * 86_400_000)
   const rows = await client.accountingSyncLog.findMany({
-    where: { connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', status: 'SYNCED', createdAt: { gte: since }, payload: { path: [STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY, 'version'], equals: 1 } },
-    select: { referenceId: true, payload: true },
+    where: { connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', status: 'SYNCED', settlementBasis: null, createdAt: { gte: since }, payload: { path: [STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY, 'version'], equals: 1 } },
+    select: { referenceId: true, payload: true, settlementBasis: true },
     orderBy: { createdAt: 'desc' },
     take: options.limit ?? 200,
   })
@@ -39,6 +39,11 @@ export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'ac
     const plan = readSettlementPlan(payload as Record<string, unknown>)
     const refundIds = [...new Set((plan?.credits ?? []).filter((c) => c.origin === 'refund').map((c) => c.refundId!))]
     if (refundIds.length === 0) continue
+    // A row with a settlement basis was posted or asserted BY HAND (marked handled): its credit was settled by whoever did that, never by this entry.
+    if (row.settlementBasis !== null) continue
+    // An order that already has ANY settlement row on the Exceptions inbox, resolved or not, was seen: never raise (or reopen) it again for the same invoice.
+    const seen = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.referenceId, action: 'XERO_STORE_CREDIT_SETTLEMENT' }, select: { id: true } })
+    if (seen) continue
     const recorded = await client.activityLog.findFirst({
       where: { entityType: 'SALES_ORDER', entityId: row.referenceId, action: { in: [STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_FALLBACK_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION] } },
       select: { id: true },
@@ -49,14 +54,14 @@ export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'ac
   return lost
 }
 
-/** Finds them and raises one HIGH Exceptions row per order. Returns what it found. */
+/** Finds them and raises one HIGH Exceptions row per order. WRITES: called only from the scheduled invariant-check cron, never from the read-only report. Returns what it found. */
 export async function raiseLostStoreCreditAllocations(client: typeof db = db): Promise<LostAllocation[]> {
   const lost = await findLostStoreCreditAllocations(client)
   for (const l of lost) {
     await recordRefusedAction(client, {
       entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: l.orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'HIGH',
       detail: withLedgerCheck(`Sales invoice ${l.invoiceNumber} is posted, but nothing records what became of applying the credit note(s) ${l.refundIds.map((r) => `SC-${r}`).join(', ')} to it (the worker probably stopped between the post and the allocation). `
-        + 'Check in Xero whether the credit note is applied to the invoice, and apply it by hand if it is not.'),
+        + `Check in Xero whether the credit was applied to the invoice; if not, apply credit note ${l.refundIds.map((r) => `SC-${r}`).join(', ')} to invoice ${l.invoiceNumber}. If the invoice was posted by hand with the credit booked on a liability line, do nothing: applying the note as well would settle it twice.`),
     })
   }
   return lost

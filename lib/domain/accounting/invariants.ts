@@ -1593,13 +1593,14 @@ export async function runAccountingInvariantReport(options: {
   // (a caller-supplied client is a test double), and a failure of this one check is reported as its own finding and must not take the nightly report down.
   if (options.client === undefined) {
     try {
-      const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
-      const lost = await raiseLostStoreCreditAllocations()
+      // READ ONLY: this report runs inside the reconciliation pack's read-only snapshot and from the admin GET route. The Exceptions rows are raised by the scheduled cron (lib/cron/invariant-check.ts).
+      const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+      const lost = await findLostStoreCreditAllocations()
       if (lost.length > 0) {
         findings.push({
           severity: 'warning',
           code: 'store_credit_allocation_unrecorded',
-          message: `${lost.length} posted store-credit invoice(s) have a refund credit note whose allocation left no record; each has a row on Sync > Exceptions`,
+          message: `${lost.length} posted store-credit invoice(s) have a refund credit note whose allocation left no record; the scheduled check raises a row on Sync > Exceptions for each`,
           details: { orders: lost.slice(0, 50).map((l) => ({ orderId: l.orderId, invoiceNumber: l.invoiceNumber, refundIds: l.refundIds })) },
         })
       }

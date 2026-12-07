@@ -30,7 +30,7 @@ export type StoreCreditSettlementDeps = {
   readInvoiceContact(): Promise<{ ok: true; contactId: string | null } | { ok: false; error: string }>
   /** Allocates (idempotently) a credit note to the invoice. */
   allocate(params: { creditNoteId: string; invoiceId: string; amount: number; date: string; operation: string }): Promise<{ success: boolean; allocatedAmount?: number; error?: string }>
-  accounts: { issued: string | null | undefined; sold: string | null | undefined }
+  accounts: { issued: string | null | undefined; sold: string | null | undefined; rounding?: string | null | undefined }
 }
 
 export type PlannedAllocation = {
@@ -70,6 +70,7 @@ export async function prepareStoreCreditSettlement(
 
   let issued = split.issued
   let contactId: string | null = null
+  let rounding = toDecimal(0)
   const allocations: PlannedAllocation[] = []
   const fallbacks: StoreCreditFallback[] = []
 
@@ -82,8 +83,9 @@ export async function prepareStoreCreditSettlement(
       const number = storeCreditNoteNumber(refundId)
       const read = await deps.readCreditNote(number)
       if (!read.ok) return { ok: false, error: `NOTHING WAS SENT. Credit note ${number} could not be read from Xero, so whether it can be applied to the invoice is unknown (${read.error}). The row is retried.` }
-      const decision = planCreditNoteAllocation({ gross: entry.gross, currency: context.currency, invoiceContactId: contact.contactId, creditNote: read.facts })
+      const decision = planCreditNoteAllocation({ gross: entry.gross, currency: context.currency, invoiceContactId: contact.contactId, creditNote: read.facts, roundingAccount: deps.accounts.rounding ?? null })
       if (decision.kind === 'allocate') {
+        if (decision.roundingShortfall !== null) rounding = addMoney(rounding, decision.roundingShortfall)
         allocations.push({ refundId, creditNoteId: decision.creditNoteId, creditNoteNumber: decision.creditNoteNumber, amount: decision.amount.toNumber(), codes: entry.codes })
       } else {
         fallbacks.push({ refundId, codes: entry.codes, gross: entry.gross, reason: `credit note ${number}: ${decision.reason}` })
@@ -92,7 +94,7 @@ export async function prepareStoreCreditSettlement(
     }
   }
 
-  const built = buildStoreCreditLines({ issued, sold: split.sold, currency: context.currency, issuedAccount: deps.accounts.issued, soldAccount: deps.accounts.sold })
+  const built = buildStoreCreditLines({ issued, sold: split.sold, currency: context.currency, issuedAccount: deps.accounts.issued, soldAccount: deps.accounts.sold, rounding, roundingAccount: deps.accounts.rounding })
   if (!built.ok) return { ok: false, error: `NOTHING WAS SENT. Store credit cannot be settled on this invoice: ${built.error}.` }
   if (context.draft === true && allocations.length > 0) {
     return { ok: false, error: withLedgerCheck('NOTHING WAS SENT. This invoice would be posted as a DRAFT, and Xero does not apply a credit note to a draft invoice, so the refund credit note could not be applied. Post sales invoices as submitted (Sync settings) before a store-credit invoice is posted, or post this one by hand in Xero and mark the sync row handled.') }

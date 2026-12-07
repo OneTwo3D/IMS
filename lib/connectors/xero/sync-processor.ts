@@ -398,11 +398,21 @@ async function prepareStoreCreditForPost(input: {
   const xeroSettings = await getXeroSettings()
   const deps = liveStoreCreditSettlementDeps({
     contact: { name: input.contact.contactName, email: input.contact.contactEmail, customerId: input.customerId },
-    accounts: { issued: xeroSettings.xero_store_credit_issued_account, sold: xeroSettings.xero_store_credit_sold_account },
+    accounts: { issued: xeroSettings.xero_store_credit_issued_account, sold: xeroSettings.xero_store_credit_sold_account, rounding: xeroSettings.xero_rounding_difference_account },
     idempotencyKey: (operation) => buildXeroIdempotencyKey(input.entryId, operation, input.payload),
   })
   const prepared = await prepareStoreCreditSettlement(input.plan, { currency: input.payload.currency as string, existingLines: (input.payload.lines ?? []) as Array<{ description?: unknown }>, draft: input.draft }, deps)
   return prepared.ok ? { ok: true, settlement: prepared, deps } : { ok: false, error: prepared.error }
+}
+
+/** The activity entry that evidences an allocation could not be written: say so on the Exceptions inbox instead, so the nightly check (which reads the entries) neither misses a real problem nor raises a false one. */
+async function recordStoreCreditOutcomeFallback(orderId: string, invoiceNumber: string): Promise<void> {
+  try {
+    await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'LOW',
+      detail: `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.` })
+  } catch (error) {
+    console.error('store-credit outcome record could not be written', orderId, error instanceof Error ? error.message : String(error))
+  }
 }
 
 /**
@@ -421,14 +431,14 @@ async function reportStoreCreditSettlement(
     if (settlement.fallbacks.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber}: store credit from refund credit note(s) could not be applied to the invoice, so it was booked on the issued-credit liability (813) as a marked No-VAT line instead. `
         + settlement.fallbacks.map((f) => f.reason).join('; ') + '. Check the credit note(s) in the ledger: they stay open and are netted by the monthly liability true-up, or apply them by hand.')
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_FALLBACK_ACTION, tag: 'accounting', level: 'WARNING', description: detail, resolveUser: false })
+      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_FALLBACK_ACTION, tag: 'accounting', level: 'WARNING', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_CREDIT_NOTE_NOT_ALLOCATABLE', permanence: 'PERMANENT', severity: 'MEDIUM', detail })
     }
     if (failed.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
         + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
         + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice.')
-      await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
+      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail })
     }
   } catch (error) {
@@ -7806,7 +7816,9 @@ export async function processClaimedEntry(
           storeCreditAllocationFence(lease),
         )
         if (storeCreditSettlement.allocations.length > 0 && outcomes.every((o) => o.ok)) {
-          await logActivity({ entityType: 'SALES_ORDER', entityId: referenceId, action: STORE_CREDIT_ALLOCATED_ACTION, tag: 'accounting', level: 'INFO', description: `Sales invoice ${String(payload.invoiceNumber ?? '')}: ${outcomes.map((o) => `${o.creditNoteNumber} ${o.amount.toFixed(2)}`).join(', ')} applied to it.`, resolveUser: false })
+          const recorded = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: referenceId, action: STORE_CREDIT_ALLOCATED_ACTION, tag: 'accounting', level: 'INFO', description: `Sales invoice ${String(payload.invoiceNumber ?? '')}: ${outcomes.map((o) => `${o.creditNoteNumber} ${o.amount.toFixed(2)}`).join(', ')} applied to it.`, resolveUser: false })
+          // The outcome is recorded durably or it is said so: the nightly check reads these entries, so a lost one must not read as a lost allocation.
+          if (!recorded) await recordStoreCreditOutcomeFallback(referenceId, String(payload.invoiceNumber ?? ''))
         }
         await reportStoreCreditSettlement(referenceId, String(payload.invoiceNumber ?? invoiceResult.invoiceNumber ?? ''), storeCreditSettlement, outcomes)
       }

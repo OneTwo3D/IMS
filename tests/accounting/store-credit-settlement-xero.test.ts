@@ -21,7 +21,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
  * and what is raised for a person. The real Xero reads and the idempotent allocation call are exercised in store-credit-settlement-allocation.test.ts.
  */
 
-const ACCOUNTS = { issued: '813', sold: '816' }
+const ACCOUNTS = { issued: '813', sold: '816', rounding: '860' }
 const CN = (over: Partial<CreditNoteFacts> = {}): CreditNoteFacts => ({
   creditNoteId: 'cn-181546', number: 'SC-181546', type: 'ACCRECCREDIT', status: 'AUTHORISED', currency: 'GBP', contactId: 'contact-1',
   total: toDecimal('62.47'), remaining: toDecimal('62.47'), allocated: toDecimal('0'), ...over,
@@ -75,6 +75,23 @@ test('(a) a partial redemption allocates exactly the gross redeemed (the rest of
   assert.equal(prepared.allocations[0].amount, 62.47)
   assert.deepEqual(prepared.extraLines, [])
   assert.equal(prepared.contactId, 'contact-1', 'the invoice is posted to the contact the note was checked against')
+})
+
+test('(a) a one-penny shortfall: the note is applied in full and the invoice carries one marked -0.01 line on the rounding account, so total - allocation - cash is exactly 0; unmapped falls back to 813 with a review item', async () => {
+  const short = { notes: { 'SC-181546': CN({ total: toDecimal('62.46'), remaining: toDecimal('62.46') }) } }
+  const mapped = await prepareStoreCreditSettlement(plan(['c', '62.47', { origin: 'refund', refundId: 181546 }]), context, fakeDeps(short).deps)
+  assert.ok(mapped.ok)
+  if (mapped.ok) {
+    assert.equal(mapped.allocations[0].amount, 62.46)
+    assert.deepEqual(mapped.extraLines.map((l) => [l.accountCode, l.unitAmount, l.taxType, l.noTaxKind]), [['860', -0.01, 'NONE', 'store-credit-no-tax']])
+  }
+  const unmapped = await prepareStoreCreditSettlement(plan(['c', '62.47', { origin: 'refund', refundId: 181546 }]), context, fakeDeps({ ...short, accounts: { issued: '813', sold: '816' } }).deps)
+  assert.ok(unmapped.ok)
+  if (unmapped.ok) {
+    assert.deepEqual(unmapped.allocations, [])
+    assert.deepEqual(unmapped.extraLines.map((l) => [l.accountCode, l.unitAmount]), [['813', -62.47]])
+    assert.equal(unmapped.fallbacks.length, 1)
+  }
 })
 
 test('a DRAFT invoice with a credit note to allocate is refused with nothing sent; one with only liability lines is not', async () => {

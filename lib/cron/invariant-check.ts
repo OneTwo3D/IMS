@@ -441,6 +441,10 @@ export async function runScheduledInvariantCheck(
     runAccountingReport(),
     runSalesReport(),
   ])
+  // The scheduled WRITER of the lost store-credit allocation rows (the report itself is read only). Only on a real run: a test that injects its own accounting report gets no database call.
+  const storeCreditRaiseError: string | null = dependencies.runAccountingReport === undefined
+    ? await import('@/lib/connectors/xero/store-credit-settlement-sweep').then((m) => m.raiseLostStoreCreditAllocations()).then(() => null, (error: unknown) => normalizeError(error))
+    : null
   const inventory = inventoryResult.status === 'fulfilled' ? inventoryResult.value : null
   const accounting = accountingResult.status === 'fulfilled' ? accountingResult.value : null
   const sales = salesResult.status === 'fulfilled' ? salesResult.value : null
@@ -454,6 +458,7 @@ export async function runScheduledInvariantCheck(
     ...(salesResult.status === 'rejected'
       ? [{ domain: 'sales' as const, message: normalizeError(salesResult.reason) }]
       : []),
+    ...(storeCreditRaiseError !== null ? [{ domain: 'accounting' as const, message: `store-credit allocation rows: ${storeCreditRaiseError}` }] : []),
   ]
   const inventorySummary = inventory?.summary ?? EMPTY_SUMMARY
   const accountingSummary = accounting?.summary ?? EMPTY_SUMMARY

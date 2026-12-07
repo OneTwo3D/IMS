@@ -70,7 +70,10 @@ test('origin (e): unknown when the coupon is gone or unreadable with no stamp, c
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: [] } }).origin, 'unknown')
   // The refund plugin's order id on its own (the refund link is missing) is NOT evidence of issued credit: it is a refund credit whose link is gone.
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952' }) } }).origin, 'unknown')
-  assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952', auto_generate_coupon: 'yes' }) } }).origin, 'issued', 'with a Smart Coupons creation marker beside it, the stronger evidence decides')
+  for (const marker of ['auto_generate_coupon', 'sc_coupon_validity', 'sc_is_visible_storewide', '_o3d_origin_none']) {
+    assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952', [marker]: 'yes' }) } }).origin, 'unknown', `the plugin's own provenance key overrules ${marker}`)
+  }
+  assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_order_id: '165952', generated_from_order_id: '9' }) } }).origin, 'unknown')
   assert.equal(decideCreditOrigin({ itemMeta: [], couponPost: { meta: meta({ _o3d_origin_refund_id: '12', generated_from_order_id: '99' }) } }).origin, 'unknown', 'refund and sale at once')
   assert.equal(decideCreditOrigin({ itemMeta: meta({ _o3d_credit_refund: '12', _o3d_credit_origin: 'sold' }), couponPost: null }).origin, 'unknown')
   assert.equal(decideCreditOrigin({ itemMeta: meta({ _o3d_credit_refund: 'abc' }), couponPost: null }).origin, 'unknown', 'a refund stamp that is not an id')
@@ -172,10 +175,16 @@ test('allocation: every condition that is not met is a fallback with its own rea
   assert.match(fb(planFor({ total: toDecimal('62.00'), remaining: toDecimal('62.00') })), /cannot cover it/, 'a 0.47 shortfall is not rounding')
 })
 
-test('allocation: a same-currency shortfall of at most 0.01 is absorbed (the whole note is applied); 0.02 is not', () => {
-  const penny = planFor({ total: toDecimal('62.46'), remaining: toDecimal('62.46') })
-  assert.ok(penny.kind === 'allocate' && penny.amount.toString() === '62.46')
-  assert.equal(planFor({ total: toDecimal('62.45'), remaining: toDecimal('62.45') }).kind, 'fallback')
+test('allocation: a same-currency shortfall of at most 0.01 allocates what the note holds and carries the penny on the rounding account; with none mapped it falls back; 0.02 always falls back', () => {
+  const planWith = (remaining: string, roundingAccount: string | null) => planCreditNoteAllocation({ gross: toDecimal('62.47'), currency: 'GBP', invoiceContactId: 'c-1', creditNote: { ...CN, total: toDecimal(remaining), remaining: toDecimal(remaining) }, roundingAccount })
+  const penny = planWith('62.46', '860')
+  assert.ok(penny.kind === 'allocate' && penny.amount.toString() === '62.46' && penny.roundingShortfall?.toString() === '0.01')
+  const exact = planWith('62.47', '860')
+  assert.ok(exact.kind === 'allocate' && exact.roundingShortfall === null)
+  const noAccount = planWith('62.46', null)
+  assert.ok(noAccount.kind === 'fallback' && /no rounding account is mapped/.test(noAccount.reason))
+  assert.equal(planWith('62.46', '  ').kind, 'fallback')
+  assert.equal(planWith('62.45', '860').kind, 'fallback')
 })
 
 /* --------------------------------------------------------------------------------------------- the lines */
@@ -201,6 +210,13 @@ test('lines: refuses, never guesses, when a needed account is unmapped or the tw
   assert.ok(!unmappedSold.ok && /gift-card liability account is not mapped/.test(unmappedSold.error))
   const same = buildStoreCreditLines({ issued: toDecimal('1'), sold: toDecimal('1'), currency: 'GBP', issuedAccount: '813', soldAccount: '813' })
   assert.ok(!same.ok && /must be different accounts/.test(same.error))
+})
+
+test('lines: a rounding shortfall is one marked negative No-VAT line on the rounding account; unmapped refuses', () => {
+  const ok = buildStoreCreditLines({ issued: toDecimal('0'), sold: toDecimal('0'), currency: 'GBP', issuedAccount: '813', soldAccount: '816', rounding: toDecimal('0.01'), roundingAccount: '860' })
+  assert.ok(ok.ok && ok.lines.length === 1 && ok.lines[0].unitAmount === -0.01 && ok.lines[0].accountCode === '860' && ok.lines[0].taxType === 'NONE' && isMarkedStoreCreditLine(ok.lines[0]))
+  const bad = buildStoreCreditLines({ issued: toDecimal('0'), sold: toDecimal('0'), currency: 'GBP', issuedAccount: '813', soldAccount: '816', rounding: toDecimal('0.01'), roundingAccount: '' })
+  assert.ok(!bad.ok && /rounding account is not mapped/.test(bad.error))
 })
 
 test('an unmarked line is not ours: only the reserved marker identifies a settlement line', () => {

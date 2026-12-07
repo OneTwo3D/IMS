@@ -4236,7 +4236,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       const storeCreditSettlementPlan = settlementSwitchOn && heldReason === null
         ? await buildWcStoreCreditSettlementPlan(wcOrder, wcCouponPostReader((path) => wcFetch(path)))
         : null
-      if (settlementSwitchOn && heldReason !== null) {
+      // Once per order and gate: a re-import or a redelivery must not reopen a row the operator closed.
+      if (settlementSwitchOn && heldReason !== null && !(await db.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: so.id, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_HELD_INVOICE_NOT_RELEASABLE' }, select: { id: true } }))) {
         await recordRefusedAction(db, {
           entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: so.id, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_HELD_INVOICE_NOT_RELEASABLE', permanence: 'PERMANENT', severity: 'MEDIUM',
           detail: withLedgerCheck(`WooCommerce order ${String(wcOrder.number)} carries store credit and its invoice is parked for a missing invoice number. IMS does not release a parked invoice for an order that carries store credit, even with settlement on. `
