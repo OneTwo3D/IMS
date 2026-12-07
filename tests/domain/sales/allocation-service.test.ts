@@ -54,7 +54,7 @@ const accountingSyncRows: WrittenAccountingSync[] = []
  * shape production takes with no connector configured — the call returns, nothing is written, and
  * nothing is thrown.
  */
-let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' = 'writes'
+let accountingEnqueueOutcome: 'writes' | 'silent-no-op' | 'shadowed' | 'asserted-only' | 'not-configured' | 'handled-by-hand' = 'writes'
 
 /**
  * o3d-i0o6: the connector the ALLOCATION_REVERSAL would be raised on, as `@/lib/accounting` reports
@@ -123,6 +123,10 @@ mock.module('@/lib/accounting', {
     queueAccountingSyncTx: async (_tx: unknown, params: QueuedAccountingSync) => {
       queuedAccountingSyncs.push(params)
       if (accountingEnqueueOutcome === 'silent-no-op') return false
+      if (accountingEnqueueOutcome === 'handled-by-hand') {
+        ;(params as { reportOutcome?: (o: unknown) => void }).reportOutcome?.({ queued: true, reason: 'handled-by-hand', connector: params.connector ?? null })
+        return true
+      }
       if (accountingEnqueueOutcome === 'not-configured') {
         ;(params as { reportOutcome?: (o: unknown) => void }).reportOutcome?.({ queued: false, reason: 'not-configured', connector: params.connector ?? null })
         return false
@@ -6006,4 +6010,104 @@ test('an OPERATOR-ASSERTED row (the work slot occupied on a typed id) is not rel
   assert.equal(accountingSyncRows.length, 1, 'PRECONDITION: a row carrying the token exists')
   assert.equal(state.order.allocationReversalAmount ?? null, null)
   assert.equal(activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_unqueued').length, 1)
+})
+
+// ---------------------------------------------------------------------------------------------
+// PARALLEL RUN: THE A2 DEBIT WAS A SHADOW (the incumbent accounting system owns it). The proof refuses (nothing is credited) and the
+// refusal must not tell the operator to post the reversal by hand: the reversal is the incumbent's too, and IMS records it as a shadow.
+// A shadow counts as held only with the durable shadow record that names the A2 journal.
+// ---------------------------------------------------------------------------------------------
+
+type ShadowRecordWorld = { a2JournalRecorded: boolean; unreadable?: boolean }
+
+/** A client whose `outbound_shadow_writes` reads answer from the scenario: the A2 journal's record, and a reversal record once the double's enqueue shadowed one. */
+function withShadowRecords(client: AllocationServiceClient, world: ShadowRecordWorld): AllocationServiceClient {
+  const inner = (client as unknown as { $queryRaw: (...args: unknown[]) => Promise<unknown> }).$queryRaw
+  ;(client as unknown as { $queryRaw: unknown }).$queryRaw = async (...args: unknown[]) => {
+    const first = args[0] as { sql?: unknown; strings?: string[] } | string[] | undefined
+    const text = first && typeof first === 'object' && !Array.isArray(first) && 'sql' in first ? String(first.sql) : Array.isArray(first) ? first.join(' ') : String(first)
+    if (text.includes('outbound_shadow_writes')) {
+      if (world.unreadable) throw new Error('cannot read')
+      if (text.includes('accounting_sync_log_id')) return world.a2JournalRecorded ? [{ id: 'shadow-a2' }] : []
+      return accountingSyncRows.some((row) => row.settlementBasis === 'HELD_SHADOW' && row.type === 'ALLOCATION_REVERSAL')
+        ? [{ id: 'shadow-rev', operation: 'inventory.journals', subject_type: 'SalesOrder', subject_id: 'order-1', occurrences: 1 }]
+        : []
+    }
+    return inner(...args)
+  }
+  return client
+}
+
+async function withHold<T>(fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+  process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero'
+  try { return await fn() } finally {
+    if (saved === undefined) delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+    else process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = saved
+  }
+}
+
+function shadowedA2State(): ReturnType<typeof baseState> {
+  const state = withA2Journal(shrunkState({ lineQty: 6, record: POSTED_TEN_AT_FOUR }), { status: 'CANCELLED' })
+  ;(state.accountingSyncLogs?.[0] as Record<string, unknown>).settlementBasis = 'HELD_SHADOW'
+  return state
+}
+
+test('a shadowed A2 journal with its durable record: the reversal is recorded as a SHADOW, no hand-post is advised, no relief and no live credit', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue('shadowed')
+  const world: ShadowRecordWorld = { a2JournalRecorded: true }
+  await withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), world), { orderId: 'order-1' }))
+
+  assert.equal(accountingSyncRows.length, 1, 'the reversal went through the enqueue, where the hold records it as a shadow')
+  assert.equal(accountingSyncRows[0].settlementBasis, 'HELD_SHADOW')
+  assert.equal(accountingSyncRows.filter((row) => row.status === 'PENDING').length, 0, 'nothing is queued live')
+  assert.equal(state.order.allocationReversalAmount ?? null, null, 'IMS reversed nothing, so it records no relief')
+  assert.deepEqual(reversalRefusals(), [], 'no "post it by hand" refusal')
+  const shadowed = activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed') as Array<{ description: string }>
+  assert.equal(shadowed.length, 1)
+  assert.match(shadowed[0].description, /incumbent accounting system owns that debit/)
+  assert.doesNotMatch(shadowed[0].description, /Post (CR|DR)/)
+})
+
+test('a shadowed A2 journal WITHOUT a durable record, or one that cannot be read, keeps the ordinary refusal and records no shadow', async () => {
+  for (const world of [{ a2JournalRecorded: false }, { a2JournalRecorded: true, unreadable: true }] as ShadowRecordWorld[]) {
+    const state = shadowedA2State()
+    resetAccountingQueue('shadowed')
+    await withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), world), { orderId: 'order-1' }))
+    assert.deepEqual(accountingSyncRows, [], 'no shadow of the reversal without the durable record of the A2 journal')
+    assert.equal(reversalRefusals().length, 1, JSON.stringify(world))
+    assert.equal(activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed').length, 0)
+  }
+})
+
+test('control: with the hold not enforced the reversal is not recorded as a shadow even for a shadowed A2 journal, and the refusal says the incumbent owns the debit', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue()
+  await allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' })
+  assert.deepEqual(queuedAccountingSyncs, [], 'nothing is raised: the A2 debit is not proved to be IMS\'s')
+  const refused = reversalRefusals()
+  assert.equal(refused.length, 1)
+  assert.match(String(refused[0].description), /incumbent accounting system owns that debit and the reversal of it/)
+  assert.doesNotMatch(String(refused[0].description), /by hand if the debit is real/)
+})
+
+test('if the enqueue QUEUES the shadowed-debit reversal live (the hold moved between the verdict and the enqueue) the change is rolled back, not committed', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue('writes')
+  await assert.rejects(
+    () => withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' })),
+    /queued LIVE/,
+  )
+})
+
+test('a queued answer that WROTE NOTHING (handled-by-hand) does not throw: it is not recorded and falls through to the refusal', async () => {
+  const state = shadowedA2State()
+  resetAccountingQueue('shadowed')
+  const original = accountingEnqueueOutcome
+  accountingEnqueueOutcome = 'handled-by-hand' as never
+  void original
+  await withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' }))
+  assert.equal(activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed').length, 0)
+  assert.equal(reversalRefusals().length, 1)
 })

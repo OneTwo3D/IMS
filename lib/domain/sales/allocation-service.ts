@@ -86,6 +86,9 @@ import {
   type SerializedCostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
 import { businessDateYmd } from '@/lib/business-date'
+import { parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
+import { destinationAndOperationForSyncType, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 
 export const ALLOCATION_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 
@@ -1086,6 +1089,13 @@ const LATER_REVERSAL_WARNING =
   'Any later cancel, close without refund, refund or revenue-deferral unwind of this order reverses the whole open debit, so a manual journal for the same debit '
   + 'would be reversed a second time.'
 /** The same, for an order whose revenue was deferred from its invoice: no hand-post at all (the owner ruling). */
+/**
+ * Parallel run: every journal of the order's Group A2 debit was held as a shadow (IMS did not send it, the incumbent accounting system owns it).
+ * The debit, and the reversal of it, are that system's: IMS must not tell the operator to post anything by hand from here.
+ */
+export const INCUMBENT_OWNS_A2_DEBIT_NOTE =
+  'The Group A2 journal(s) for this order were held as a shadow: IMS did not send them, so the incumbent accounting system owns that debit and the reversal of it. '
+  + 'Do NOT post a reversal by hand from IMS; whether the incumbent system needs one is for its owner to decide there.'
 const TRIM_NO_HAND_POST =
   'Do NOT post this reversal by hand: this order\'s revenue was deferred from its invoice, and the whole open debit, this included, is reversed by '
   + 'the order\'s cancel, close without refund, refund or revenue-deferral unwind, or, once the order is completed, by the nightly run, which retries it '
@@ -1187,6 +1197,123 @@ export async function reverseOrphanedAllocationPosting(
   return result
 }
 
+function recordedAmountOf(value: unknown): number | null {
+  if (value === null || value === undefined) return null
+  const parsed = Number((value as { toString(): string }).toString())
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/**
+ * The A2 journals of this order when EVERY one of them was held as a shadow (IMS did not send it; the incumbent accounting system owns the debit),
+ * otherwise null. A shadow counts only with the durable shadow record that names the journal's sync row (it outlives the row's retention), and the
+ * passes must account for the whole recorded debit, each naming a journal and each on the Xero destination: a debit that is partly IMS's own journal
+ * is not the incumbent's to reverse. A client that cannot read the record answers null ("could not ask" is never "shadowed").
+ */
+type AccountingSettingsChart = Awaited<ReturnType<typeof import('@/lib/accounting').getAccountingSettingsFor>>['connector']
+
+export async function shadowedA2JournalIds(
+  tx: Prisma.TransactionClient,
+  order: { allocationBatchAmount?: unknown; allocationBatchPasses?: unknown } | null,
+  activeConnector: string,
+): Promise<string[] | null> {
+  if (!order || activeConnector !== 'xero') return null
+  const recorded = recordedAmountOf(order.allocationBatchAmount)
+  const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
+  if (recorded === null || recorded <= 0 || !passes) return null
+  const contributing = passes.filter((pass) => Math.abs(pass.amount) > 0.005)
+  if (contributing.length === 0 || Math.abs(sumAllocationDebitPasses(contributing) - recorded) > 0.005) return null
+  if (contributing.some((pass) => !pass.syncLogId || pass.amount < 0 || (pass.connector && pass.connector !== 'xero'))) return null
+  const ids = [...new Set(contributing.map((pass) => pass.syncLogId as string))]
+  try {
+    for (const id of ids) if (!(await shadowRecordNamesSyncLog(tx as never, id))) return null
+  } catch {
+    return null
+  }
+  return ids
+}
+
+/**
+ * The order's A2 debit is the incumbent's, so IMS credits nothing. Where the producer hold would shadow the reversal, it is raised through the
+ * ordinary enqueue (which records the shadow instead of queuing) and verified by the durable record; no relief is recorded (IMS reversed nothing).
+ * Answers `nothing_open` once the shadow is recorded (the incumbent system owns the reversal: nothing is owed by IMS), or null to fall through to
+ * the refusal (the hold would not shadow it, the open balance is not readable, or the record could not be confirmed).
+ */
+async function recordShadowedOrphanReversal(
+  tx: Prisma.TransactionClient,
+  input: {
+    orderId: string
+    orderRef: string
+    orphaned: CostLayerSnapshotEntry[]
+    snapshotAmount: number
+    wholeOpenDebit: boolean
+    settings: { connector: AccountingSettingsChart; inventoryAccount: string; allocatedInventoryAccount: string }
+    /** Always 'xero': the only destination a shadow record exists for (see shadowedA2JournalIds). */
+    activeConnector: 'xero'
+    recordedDebit: number | null
+    reversalAmount: unknown
+    journalIds: readonly string[]
+  },
+): Promise<OrphanedReversalResult | null> {
+  const target = destinationAndOperationForSyncType('ALLOCATION_REVERSAL')
+  if (!target || input.recordedDebit === null) return null
+  const date = businessDateYmd(new Date())
+  if (xeroProducerSeamVerdict({ connector: input.activeConnector, type: 'ALLOCATION_REVERSAL', payload: { date } }).kind !== 'shadow') return null
+  const { queueAccountingSyncTx } = await import('@/lib/accounting')
+  const relief = await recordedAllocatedRelief(tx, input.orderId)
+  // A relief that cannot be read leaves the figure unknown: the shadow would record a made-up amount, so the plain refusal stands.
+  if (relief.unreadable && input.wholeOpenDebit) return null
+  const open = allocationOpenBalanceFromSources({
+    recordedDebit: input.recordedDebit,
+    groupBRelief: relief.groupB,
+    refundRelief: relief.refunds,
+    reversalRelief: input.reversalAmount as number,
+  })
+  if (open <= 0) return 'nothing_open'
+  const amount = Math.min(input.snapshotAmount, open)
+  const known = async () => (await findDurableShadowRecords(tx as never, 'xero', [{ subjectType: 'SalesOrder', exactIds: [input.orderId], operations: [target.operation], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }])).length
+  const before = await known()
+  const outcome: { outcome?: AccountingEnqueueOutcome } = {}
+  // `as const` on the type: the live path's recording of a refusal (assertAllocationReversalQueued, pinned on the plain literal) belongs to that call alone.
+  const enqueueReturned = await queueAccountingSyncTx(tx, {
+    type: 'ALLOCATION_REVERSAL' as const,
+    connector: input.activeConnector,
+    chartConnector: input.settings.connector,
+    referenceType: 'SalesOrder',
+    referenceId: input.orderId,
+    payload: {
+      date,
+      reference: `Allocation reversal: ${input.orderRef}`,
+      narration: `Allocation reversal (incumbent-owned A2 debit): order ${input.orderRef}`,
+      lines: [
+        { accountCode: input.settings.inventoryAccount, description: `Allocation reversal: ${input.orderRef}`, debit: amount },
+        { accountCode: input.settings.allocatedInventoryAccount, description: `Allocation reversal: ${input.orderRef}`, credit: amount },
+      ],
+    },
+    reportOutcome: (reported: AccountingEnqueueOutcome) => { outcome.outcome = reported },
+  })
+  // ONLY A SHADOWED ANSWER COUNTS. The verdict above and the enqueue's own are two reads: if the hold moved between them the enqueue may have
+  // written a LIVE row for a debit the incumbent owns, and committing it would post that to the ledger. Throwing rolls the transaction back.
+  // Only a row actually written counts: a queued answer that names a reason (handled-by-hand, already-queued) wrote nothing and falls through.
+  if ((outcome.outcome?.queued === true && !outcome.outcome.reason) || (outcome.outcome === undefined && enqueueReturned === true)) {
+    throw new Error(`Allocation reversal for order ${input.orderRef} was queued LIVE although the order's A2 debit is the incumbent's (the producer hold changed during the call); the change is rolled back, retry it`)
+  }
+  const recorded = outcome.outcome?.reason === 'shadowed' && ((await known()) > 0 || before > 0)
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER',
+      entityId: input.orderId,
+      action: recorded ? 'allocation_reversal_shadowed' : 'allocation_reversal_unqueued',
+      tag: 'accounting',
+      level: recorded ? 'INFO' : 'ERROR',
+      description: recorded
+        ? `Order ${input.orderRef}: ${sumCostLayerSnapshotQty(input.orphaned).toString()} recorded unit(s) left the order, and the £${amount.toFixed(2)} Allocated Inventory reversal was recorded as a SHADOW: IMS sent nothing. ${INCUMBENT_OWNS_A2_DEBIT_NOTE}`
+        : `Order ${input.orderRef}: the Allocated Inventory reversal of £${amount.toFixed(2)} could not be recorded as a shadow (${outcome.outcome?.reason ?? 'no reason reported'}). ${INCUMBENT_OWNS_A2_DEBIT_NOTE}`,
+      metadata: { amount, journalIds: [...input.journalIds], enqueueReason: outcome.outcome?.reason ?? null },
+    },
+  })
+  return recorded ? 'nothing_open' : null
+}
+
 async function reverseOrphanedAllocationPostingInner(
   tx: Prisma.TransactionClient,
   orderId: string,
@@ -1212,7 +1339,11 @@ async function reverseOrphanedAllocationPostingInner(
   // post is ruled out for it even where nothing retries this particular reversal (a re-allocation trim). Every other order: the hand-post stays, warned.
   const invoiceBasis = !retriedByUnwind
     && (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { revenueDeferralBasis: true } }))?.revenueDeferralBasis === 'INVOICE'
-  const refusalAdvice = (handPost: string): string => (retriedByUnwind
+  // Set once the order's A2 debit is found to be the incumbent's (see shadowedA2JournalIds): every advice below then says so.
+  let incumbentOwnsA2 = false
+  const refusalAdvice = (handPost: string): string => (incumbentOwnsA2
+    ? INCUMBENT_OWNS_A2_DEBIT_NOTE
+    : retriedByUnwind
     ? UNWIND_RETRIES_REVERSAL_NOTE
     : invoiceBasis ? TRIM_NO_HAND_POST : `${handPost} ${LATER_REVERSAL_WARNING}`)
 
@@ -1348,6 +1479,21 @@ async function reverseOrphanedAllocationPostingInner(
     allocationBatchConnector: null,
     allocationBatchAccountCode: null,
   }, { activeConnector, allocatedInventoryAccount: settings.allocatedInventoryAccount })
+
+  // PARALLEL RUN: when the whole A2 debit was held as a shadow (the incumbent owns it), the refusal below is the right outcome but its advice is
+  // not "post it by hand": the reversal is the incumbent's too. The shadow of the reversal is recorded (when the producer hold shadows it) so it
+  // is not lost, and nothing is credited by IMS.
+  if (proof.kind === 'refused') {
+    const shadowedJournals = await shadowedA2JournalIds(tx, order, activeConnector)
+    if (shadowedJournals) {
+      incumbentOwnsA2 = true
+      const shadowResult = await recordShadowedOrphanReversal(tx, {
+        orderId, orderRef, orphaned, snapshotAmount, wholeOpenDebit: !!wholeOpenDebit, settings: { ...settings, connector: settings.connector, inventoryAccount: settings.inventoryAccount, allocatedInventoryAccount: settings.allocatedInventoryAccount }, activeConnector: activeConnector as 'xero',
+        recordedDebit: recordedAmountOf(order?.allocationBatchAmount), reversalAmount: order?.allocationReversalAmount ?? 0, journalIds: shadowedJournals,
+      })
+      if (shadowResult) return shadowResult
+    }
+  }
 
   // A REFUSAL IS THE GOOD OUTCOME HERE, not a degraded one. Every branch below is a case where the
   // units really did leave the order but the pounds standing against them cannot be established, or

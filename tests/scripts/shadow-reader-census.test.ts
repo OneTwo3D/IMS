@@ -112,7 +112,7 @@ test('EVERY NEUTRAL DECLARATION NAMES A CLOSED FORM; THE CLASSES ARE COUNTED', (
 
 test('THE OPEN FINDINGS ARE PINNED AND DOCUMENTED: closing or adding one moves this number and the documentation', () => {
   const open = DECLARATIONS.filter((d) => d.class === 'OPEN_FINDING')
-  assert.equal(open.length, 3, open.map((d) => d.key).join('\n'))
+  assert.equal(open.length, 0, open.map((d) => d.key).join('\n'))
   const docs = readFileSync('docs/installation.md', 'utf8')
   assert.match(docs, /### Readers of sync rows under a shadow/)
   assert.match(docs, /npm run check:shadow-readers/)
