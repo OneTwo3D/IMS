@@ -492,6 +492,7 @@ export const SNAPSHOT_FILE_NAMES = {
   variantParents: 'variant-parents.csv',
   variantParentsInspection: 'variant-parents.inspect.csv',
   productStatus: 'woo-product-status.csv',
+  wooProducts: 'woo-products.csv',
   partial: 'woo-snapshot.partial.json',
 } as const
 

@@ -94,7 +94,7 @@ test('arm (a): a complete walk over several pages writes the snapshot, its prove
     precondition(t, 'requests served', r.server.requests.length)
     precondition(t, 'product pages walked', r.server.requests.filter((q) => q.path.endsWith('/products')).length)
     assert.ok(r.server.requests.filter((q) => q.path.endsWith('/products')).length >= 2, 'the store granted 2 rows a page, so the walk must page')
-    assert.deepEqual(listFiles(r.out), [SNAPSHOT_FILE_NAMES.provenance, SNAPSHOT_FILE_NAMES.snapshot, SNAPSHOT_FILE_NAMES.variantParents, SNAPSHOT_FILE_NAMES.variantParentsInspection, SNAPSHOT_FILE_NAMES.productStatus].sort())
+    assert.deepEqual(listFiles(r.out), [SNAPSHOT_FILE_NAMES.provenance, SNAPSHOT_FILE_NAMES.snapshot, SNAPSHOT_FILE_NAMES.variantParents, SNAPSHOT_FILE_NAMES.variantParentsInspection, SNAPSHOT_FILE_NAMES.productStatus, SNAPSHOT_FILE_NAMES.wooProducts].sort())
     const parsed = parseSnapshotFile(readFileSync(path.join(r.out, SNAPSHOT_FILE_NAMES.snapshot), 'utf8'))
     assert.ok(parsed.ok)
     if (!parsed.ok) return
@@ -401,7 +401,7 @@ test('arm (j): a walk that failed part-way resumes without asking for a finished
     const resumed = await snapshot(r, ['--resume'])
     assert.equal(resumed.code, SNAPSHOT_EXIT_CODES.OK, resumed.stderr)
     assert.equal(requestsTo(r.server, '/products', 1), page1Before + 1, 'page 1 was not requested again by the resumed walk; the one extra request is the verifying second walk')
-    assert.deepEqual(listFiles(r.out), [SNAPSHOT_FILE_NAMES.provenance, SNAPSHOT_FILE_NAMES.snapshot, SNAPSHOT_FILE_NAMES.variantParents, SNAPSHOT_FILE_NAMES.variantParentsInspection, SNAPSHOT_FILE_NAMES.productStatus].sort(), 'the partial walk is removed once the snapshot is complete')
+    assert.deepEqual(listFiles(r.out), [SNAPSHOT_FILE_NAMES.provenance, SNAPSHOT_FILE_NAMES.snapshot, SNAPSHOT_FILE_NAMES.variantParents, SNAPSHOT_FILE_NAMES.variantParentsInspection, SNAPSHOT_FILE_NAMES.productStatus, SNAPSHOT_FILE_NAMES.wooProducts].sort(), 'the partial walk is removed once the snapshot is complete')
     for (const name of [SNAPSHOT_FILE_NAMES.snapshot, SNAPSHOT_FILE_NAMES.variantParents]) {
       assert.equal(readFileSync(path.join(r.out, name), 'utf8'), readFileSync(path.join(clean.out, name), 'utf8'), name)
     }
@@ -846,4 +846,126 @@ test('#1119 R2 (f): the fake store honours _fields as WordPress does, so the wal
     await honoured.server.close()
     await ignoring.server.close()
   }
+})
+
+// ---------------------------------------------------------------------------
+// woo-products.csv: every SKU of every product type and every variation (the R14 store side)
+// ---------------------------------------------------------------------------
+
+const OTHER_PRODUCTS = [
+  { id: 500, sku: 'SIMPLE-1', name: 'Simple one', type: 'simple', status: 'publish' },
+  { id: 501, sku: 'SIMPLE-DRAFT', name: 'Simple draft', type: 'simple', status: 'draft' },
+  { id: 502, sku: 'GROUP-1', name: 'Grouped', type: 'grouped', status: 'publish' },
+  { id: 503, sku: 'EXT-1', name: 'External', type: 'external', status: 'private' },
+  { id: 504, sku: '', name: 'No SKU simple', type: 'simple', status: 'publish' },
+]
+
+test('woo-products: every product type with a SKU and every variation with a SKU is written, with the canonical layout and a recorded hash', async (t) => {
+  const r = await rig({ pageSizeCap: 3, products: OTHER_PRODUCTS })
+  try {
+    const ran = await snapshot(r)
+    assert.equal(ran.code, SNAPSHOT_EXIT_CODES.OK, ran.stderr)
+    const csv = readFileSync(path.join(r.out, SNAPSHOT_FILE_NAMES.wooProducts), 'utf8')
+    const lines = csv.split('\r\n').filter(Boolean)
+    precondition(t, 'woo-products rows', lines.length - 1)
+    assert.equal(lines[0], 'sku,wooProductId,type,status')
+    const rows = lines.slice(1).map((l) => l.split(','))
+    const bySku = Object.fromEntries(rows.map((c) => [c[0], c]))
+    // 4 variable parents + 4 non-variable with a SKU + 9 variations with a SKU; the product and the variation without a SKU are not listed.
+    assert.equal(rows.length, 4 + 4 + 9)
+    assert.deepEqual(bySku['SIMPLE-1'], ['SIMPLE-1', '500', 'simple', 'publish'])
+    assert.deepEqual(bySku['SIMPLE-DRAFT'], ['SIMPLE-DRAFT', '501', 'simple', 'draft'])
+    assert.equal(bySku['GROUP-1'][2], 'grouped')
+    assert.equal(bySku['EXT-1'][2], 'external')
+    assert.equal(bySku['EXT-1'][3], 'private')
+    assert.deepEqual(bySku['W-03'], ['W-03', '1003', 'variation', 'private'])
+    assert.equal(bySku.WIDGET[2], 'variable')
+    assert.ok(!rows.some((c) => c[0] === ''))
+    const provenance = JSON.parse(readFileSync(path.join(r.out, SNAPSHOT_FILE_NAMES.provenance), 'utf8'))
+    assert.equal(provenance.wooProductsFile.rows, rows.length)
+    assert.match(provenance.wooProductsFile.sha256, /^[0-9a-f]{64}$/)
+    assert.equal(provenance.proof.allProducts.rowsRead, provenance.proof.allProducts.totalHeader, 'the completeness proof covers every type')
+    assert.equal(provenance.proof.allProducts.rowsRead, 4 + 5)
+    assert.ok(r.server.writeViolations().length === 0 && r.server.requests.every((q) => q.method === 'GET'))
+  } finally { await r.server.close() }
+})
+
+test('woo-products: a short read of the product list (a page the store did not serve) writes no woo-products.csv or anything else', async (t) => {
+  let dropped = 0
+  const r = await rig({
+    pageSizeCap: 2, products: OTHER_PRODUCTS,
+    intercept: (c, res) => {
+      if (!c.probe && c.route === 'products' && c.page === 3) { dropped++; return { ...res, body: [] } }
+      return res
+    },
+  })
+  try {
+    const ran = await snapshot(r)
+    precondition(t, 'pages the fake emptied', dropped)
+    assert.equal(ran.code, SNAPSHOT_EXIT_CODES.INCONSISTENT, ran.stderr)
+    assert.match(ran.stderr, /were read but the store's X-WP-Total says 9/)
+    assert.deepEqual(listFiles(r.out), [])
+  } finally { await r.server.close() }
+})
+
+test('woo-products: --verify refuses an edited woo-products.csv and one missing though the provenance records it; an old snapshot without one still verifies', async (t) => {
+  const r = await rig({ products: OTHER_PRODUCTS })
+  try {
+    assert.equal((await snapshot(r)).code, SNAPSHOT_EXIT_CODES.OK)
+    const file = path.join(r.out, SNAPSHOT_FILE_NAMES.snapshot)
+    const attest = fresh('attest.json')
+    writeFileSync(attest, JSON.stringify({ allProducts: { publish: 5, draft: 2, private: 2, pending: 0 }, products: { publish: 2, draft: 1, private: 1, pending: 0 }, variations: { publish: 9, draft: 0, private: 1, pending: 0 } }))
+    const verify = (f: string) => snapshot(r, [], {}, ['--verify', f, '--expect-origin', r.server.origin, '--expect-visibility', attest])
+    const good = await verify(file)
+    assert.equal(good.code, SNAPSHOT_EXIT_CODES.OK, good.stderr)
+    const target = path.join(r.out, SNAPSHOT_FILE_NAMES.wooProducts)
+    const original = readFileSync(target, 'utf8')
+    writeFileSync(target, original.replace('SIMPLE-1', 'SIMPLE-X'))
+    const edited = await verify(file)
+    precondition(t, 'verifications', 3)
+    assert.equal(edited.code, SNAPSHOT_EXIT_CODES.INCONSISTENT)
+    assert.match(edited.stderr, /woo-products\.csv/)
+    rmSync(target)
+    const missing = await verify(file)
+    assert.equal(missing.code, SNAPSHOT_EXIT_CODES.INCONSISTENT)
+    assert.match(missing.stderr, /woo-products\.csv could not be read although the provenance records it/)
+    // An old bundle: no file and no record in the provenance.
+    const provFile = path.join(r.out, SNAPSHOT_FILE_NAMES.provenance)
+    const prov = JSON.parse(readFileSync(provFile, 'utf8'))
+    delete prov.wooProductsFile
+    writeFileSync(provFile, JSON.stringify(prov))
+    assert.equal((await verify(file)).code, SNAPSHOT_EXIT_CODES.OK)
+    // A file present but unrecorded is refused.
+    writeFileSync(target, original)
+    const unrecorded = await verify(file)
+    assert.equal(unrecorded.code, SNAPSHOT_EXIT_CODES.INCONSISTENT)
+    assert.match(unrecorded.stderr, /provenance records no SHA-256 for it/)
+  } finally { await r.server.close() }
+})
+
+test('woo-products: the written file feeds R14 as the woo-products dataset: a store SKU that is not loaded blocks, a loaded or excluded one does not', async (t) => {
+  const r = await rig({ products: OTHER_PRODUCTS })
+  try {
+    assert.equal((await snapshot(r)).code, SNAPSHOT_EXIT_CODES.OK)
+    const dir = fresh('r14')
+    mkdirSync(dir)
+    writeFileSync(path.join(dir, 'products.csv'), 'sku,name,type\nSIMPLE-1,Qoblex simple,SIMPLE\nWIDGET,Qoblex widget,SIMPLE\n')
+    writeFileSync(path.join(dir, 'woo-products.csv'), readFileSync(path.join(r.out, SNAPSHOT_FILE_NAMES.wooProducts)))
+    const wooOnly = ['SIMPLE-DRAFT', 'GROUP-1', 'W-01', 'W-02', 'W-03', 'G-01', 'B-01', 'B-02', 'B-03', 'B-04', 'B-05', 'GADGET', 'EMPTY', 'BIG']
+    writeFileSync(path.join(dir, 'exclusions.csv'), `sku,reason\n${wooOnly.map((s) => `${s},not loaded at first`).join('\n')}\n`)
+    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ formatVersion: 1, baseCurrency: 'GBP', inputs: [
+      { dataset: 'products', file: 'products.csv' }, { dataset: 'woo-products', file: 'woo-products.csv' }, { dataset: 'sku-exclusions', file: 'exclusions.csv' },
+    ] }))
+    let stdout = ''
+    let stderr = ''
+    const outDir = fresh('r14-out')
+    const code = await runPrepare(['--manifest', path.join(dir, 'manifest.json'), '--out', outDir], { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) })
+    precondition(t, 'store SKUs subject to coverage', 18)
+    // EXT-1 is the one Woo-only SKU neither loaded nor excluded: it must be the only R14 finding.
+    assert.notEqual(code, 0, 'a store SKU that is not loaded blocks')
+    const report = JSON.parse(readFileSync(path.join(outDir, 'validation-report.json'), 'utf8'))
+    const finding = report.findings.find((f: { code: string }) => f.code === 'R14_SKU_NOT_LOADED')
+    assert.ok(finding, stdout + stderr)
+    assert.deepEqual(finding.keys, ['EXT-1 (W)'])
+  } finally { await r.server.close() }
 })

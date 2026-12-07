@@ -15,7 +15,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { SNAPSHOT_EXIT_CODES, SNAPSHOT_EXIT_CODE_TABLE, SNAPSHOT_FILE_NAMES } from '../spec'
-import { SNAPSHOT_FORMAT_VERSION, formulaLeadingCells, parseSnapshotFile, parseVisibilityAttestation, productStatusFormulaLeadingCells, renderProductStatusCsv, renderSnapshotFile, renderVariantParentsCsv, renderVariantParentsInspectionCsv, sha256Hex, verifyWooSnapshotBundle, type VisibilityAttestation } from '../snapshot'
+import { SNAPSHOT_FORMAT_VERSION, formulaLeadingCells, parseSnapshotFile, parseVisibilityAttestation, productStatusFormulaLeadingCells, renderProductStatusCsv, renderSnapshotFile, renderWooProductsCsv, wooProductsFormulaLeadingCells, renderVariantParentsCsv, renderVariantParentsInspectionCsv, sha256Hex, verifyWooSnapshotBundle, type VisibilityAttestation } from '../snapshot'
 import { WALK_MAX_ATTEMPTS, SnapshotFetchError, SnapshotInconsistentError, freshState, walkStore, type PageResult, type WalkState } from './walk'
 
 export interface CliIo {
@@ -47,7 +47,7 @@ export function usageText(): string {
     'Usage: first-load-woo-snapshot --env-file <credentials> --out <dir> (--allow-origin <origin> ... | --allow-any-origin) [--resume] [--min-interval-ms <n>]',
     '       first-load-woo-snapshot --verify <woo-snapshot.json> --expect-origin <origin> --expect-visibility <counts.json>',
     '',
-    'Reads a WooCommerce store\'s products (every type and status, with stock) and the variations of its variable products (GET requests only) and writes the snapshot, its provenance, variant-parents.csv and woo-product-status.csv.',
+    'Reads a WooCommerce store\'s products (every type and status, with stock) and the variations of its variable products (GET requests only) and writes the snapshot, its provenance, variant-parents.csv, woo-product-status.csv and woo-products.csv (every SKU, products and variations).',
     '',
     `  --env-file <file>      credentials: ${ENV_KEYS.url}, ${ENV_KEYS.key}, ${ENV_KEYS.secret} (a READ-ONLY REST key), optionally ${ENV_KEYS.allowedOrigins}.`,
     '                         The file must be readable by its owner only (mode 600). Credentials are never accepted on the command line.',
@@ -216,6 +216,7 @@ function runVerify(file: string, expectOrigin: string | null, attestation: Visib
     provenanceBytes: readBytesOrNull(path.join(dir, SNAPSHOT_FILE_NAMES.provenance)),
     csvBytes: readBytesOrNull(path.join(dir, SNAPSHOT_FILE_NAMES.variantParents)),
     productStatusBytes: readBytesOrNull(path.join(dir, SNAPSHOT_FILE_NAMES.productStatus)),
+    wooProductsBytes: readBytesOrNull(path.join(dir, SNAPSHOT_FILE_NAMES.wooProducts)),
     inspectionBytes: readBytesOrNull(path.join(dir, SNAPSHOT_FILE_NAMES.variantParentsInspection)),
     requireInspection: true,
     expectedOrigin: expectOrigin,
@@ -380,6 +381,7 @@ export async function runSnapshotCli(argv: string[], rawIo: CliIo, deps: Snapsho
   const csv = renderVariantParentsCsv(reread.payload)
   const inspection = renderVariantParentsInspectionCsv(reread.payload)
   const productStatus = renderProductStatusCsv(reread.payload)
+  const wooProducts = renderWooProductsCsv(reread.payload)
   const provenance = {
     formatVersion: SNAPSHOT_FORMAT_VERSION,
     source: 'woocommerce',
@@ -393,6 +395,8 @@ export async function runSnapshotCli(argv: string[], rawIo: CliIo, deps: Snapsho
     snapshotFile: { name: SNAPSHOT_FILE_NAMES.snapshot, sha256: sha256Hex(snapshotText), bytes: Buffer.byteLength(snapshotText, 'utf8'), payloadSha256: reread.payloadSha256 },
     formulaLeadingCells: formulaLeadingCells(reread.payload),
     productStatusFormulaLeadingCells: productStatusFormulaLeadingCells(reread.payload),
+    wooProductsFormulaLeadingCells: wooProductsFormulaLeadingCells(reread.payload),
+    wooProductsFile: { name: SNAPSHOT_FILE_NAMES.wooProducts, sha256: sha256Hex(wooProducts), rows: wooProducts.split('\r\n').filter((l) => l !== '').length - 1 },
     variantParentsFile: { name: SNAPSHOT_FILE_NAMES.variantParents, sha256: sha256Hex(csv), rows: csv.split('\r\n').filter((l) => l !== '').length - 1 },
     variantParentsInspectionFile: { name: SNAPSHOT_FILE_NAMES.variantParentsInspection, sha256: sha256Hex(inspection) },
     productStatusFile: { name: SNAPSHOT_FILE_NAMES.productStatus, sha256: sha256Hex(productStatus), rows: productStatus.split('\r\n').filter((l) => l !== '').length - 1 },
@@ -405,6 +409,7 @@ export async function runSnapshotCli(argv: string[], rawIo: CliIo, deps: Snapsho
       [SNAPSHOT_FILE_NAMES.variantParents, csv],
       [SNAPSHOT_FILE_NAMES.variantParentsInspection, inspection],
       [SNAPSHOT_FILE_NAMES.productStatus, productStatus],
+      [SNAPSHOT_FILE_NAMES.wooProducts, wooProducts],
     ] as const) {
       const target = path.join(outDir, name)
       writeFileSync(target, content, { flag: 'wx', encoding: 'utf8', mode: 0o600 })
@@ -421,6 +426,7 @@ export async function runSnapshotCli(argv: string[], rawIo: CliIo, deps: Snapsho
   io.stdout([
     `Snapshot of ${origin} written to ${args.out}${resumed ? ' (resumed)' : ''}.`,
     `  products (every type): ${p.allProducts.rowsRead} read = ${p.allProducts.totalHeader} (X-WP-Total) in ${p.allProducts.pages} page(s); by type ${statusLine(p.allProducts.byType)}; without a SKU (not in ${SNAPSHOT_FILE_NAMES.productStatus}): ${p.allProducts.withoutSku}`,
+    `  ${SNAPSHOT_FILE_NAMES.wooProducts} (every SKU the store holds, for the R14 coverage check): ${wooProducts.split('\r\n').filter((l) => l !== '').length - 1} row(s) = products with a SKU plus variations with a SKU`,
     `  variable products: ${p.parents.rowsRead} read = ${p.parents.totalHeader} (X-WP-Total of the variable filter)`,
     `  variations: ${p.variations.rowsRead} read = ${p.variations.totalHeaderSum} (sum of X-WP-Total over ${p.variations.parentsWithVariations} product(s)) and equal to the ids the products list`,
     `  by status (compare with the shop's own admin counts): all products ${statusLine(p.allProducts.statusTotals)}; variable products ${statusLine(p.parents.statusTotals)}; variations ${statusLine(p.variations.statusTotals)}`,

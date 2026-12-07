@@ -383,6 +383,32 @@ export function productStatusFormulaLeadingCells(payload: SnapshotPayload): numb
 }
 
 // ---------------------------------------------------------------------------
+// The woo-products dataset (the store side of the four-way SKU coverage check)
+// ---------------------------------------------------------------------------
+
+/**
+ * One row per SKU the store holds, whatever it is: every product of any type (simple, variable, grouped, external, ...) that has a SKU, and every
+ * variation that has a SKU (type `variation`). Sorted by SKU. Rows without a SKU cannot be matched and are counted in the provenance instead. The rows
+ * come from the same complete, twice-walked read as the rest of the snapshot, so the same completeness proof (rows read = X-WP-Total) stands behind them.
+ */
+export function wooProductsRows(payload: SnapshotPayload): string[][] {
+  const rows = [
+    ...payload.products.filter((p) => p.sku !== '').map((p) => [p.sku, String(p.id), p.type, p.status]),
+    ...payload.variations.filter((v) => v.sku !== '').map((v) => [v.sku, String(v.id), 'variation', v.status]),
+  ]
+  return rows.sort((a, b) => cmp(skuKey(a[0]), skuKey(b[0])) || cmp(a[0], b[0]) || cmp(a[1], b[1]))
+}
+
+export function renderWooProductsCsv(payload: SnapshotPayload): string {
+  return serializeCsv(DATASETS['woo-products'].columns, wooProductsRows(payload))
+}
+
+/** The cells of woo-products.csv that a spreadsheet would read as a formula (a SKU is untrusted text; the file is data, never altered). */
+export function wooProductsFormulaLeadingCells(payload: SnapshotPayload): number {
+  return wooProductsRows(payload).reduce((n, row) => n + row.filter((cell) => FORMULA_LEADING.test(cell)).length, 0)
+}
+
+// ---------------------------------------------------------------------------
 // The binding between the verified snapshot and the files derived from it
 // ---------------------------------------------------------------------------
 
@@ -480,6 +506,12 @@ export function verifyWooSnapshotBundle(input: {
   csvBytes?: Uint8Array | null
   /** woo-product-status.csv; same convention as `csvBytes`. */
   productStatusBytes?: Uint8Array | null
+  /**
+   * woo-products.csv (the R14 store-side coverage file). `undefined` = not checked; `null` = the file is absent: that is accepted only when the provenance
+   * records none (a snapshot taken before this file existed); a provenance that records one with the file missing is a problem. A file present is always
+   * regenerated from the verified snapshot and must be byte-identical.
+   */
+  wooProductsBytes?: Uint8Array | null
   /** Offline `--verify` also checks the inspection copy; `first-load:prepare` does not read it. */
   inspectionBytes?: Uint8Array | null
   requireInspection?: boolean
@@ -581,6 +613,20 @@ export function verifyWooSnapshotBundle(input: {
   else if (input.productStatusBytes !== undefined) {
     statusSha = sha256Hex(input.productStatusBytes)
     if (statusRec.sha256 !== null && statusRec.sha256 !== statusSha) problems.push(`woo-product-status.csv (SHA-256 ${hex12(statusSha)}...) is not the file the provenance recorded (${hex12(statusRec.sha256)}...)`)
+  }
+  if (input.wooProductsBytes !== undefined) {
+    const entry = provenance?.wooProductsFile
+    const recordedSha = typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>).sha256 === 'string' ? ((entry as Record<string, string>).sha256) : null
+    if (input.wooProductsBytes === null) {
+      if (provenance !== null && entry !== undefined) problems.push('woo-products.csv could not be read although the provenance records it')
+    } else {
+      if (provenance !== null && recordedSha === null) problems.push('woo-products.csv is present but the provenance records no SHA-256 for it')
+      else if (recordedSha !== null && recordedSha !== sha256Hex(input.wooProductsBytes)) problems.push(`woo-products.csv (SHA-256 ${hex12(sha256Hex(input.wooProductsBytes))}...) is not the file the provenance recorded (${hex12(recordedSha)}...)`)
+      if (parsed?.ok) {
+        const expected = Buffer.from(renderWooProductsCsv(parsed.payload), 'utf8')
+        if (!expected.equals(Buffer.from(input.wooProductsBytes))) problems.push(`woo-products.csv is not the rows regenerated from the verified snapshot (${expected.length} byte(s) expected, ${input.wooProductsBytes.length} found): it is stale, edited or from another snapshot`)
+      }
+    }
   }
   if (parsed?.ok) {
     if (input.productStatusBytes != null) {
