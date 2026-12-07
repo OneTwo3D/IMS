@@ -116,6 +116,6 @@ export async function findShadowOfWork(
     LIMIT 1
   `)
   // The statement always returns `shadow_of_work`; a row without it is not an answer to this question.
-  const row = rows.find((candidate) => candidate?.shadow_of_work === true)
+  const row = Array.isArray(rows) ? rows.find((candidate) => candidate?.shadow_of_work === true) : undefined
   return row ? { id: row.id, accountingSyncLogId: row.accounting_sync_log_id } : null
 }
