@@ -303,6 +303,7 @@ function heldRows(durable: string[] | undefined, over: Record<string, unknown> =
     shipments: [],
     revenueDeferredBatchRef: 'A1-2026-12-01',
     inventoryAllocatedBatchRef: 'A2-2026-12-01',
+    allocationBatchPasses: [{ amount: 30, syncLogId: null, connector: 'xero', accountCode: '1', batchRef: 'A2-2026-12-01', at: '2026-12-01T00:00:00.000Z' }],
     ...over,
   }
   rows.postedShipments = []
@@ -325,6 +326,26 @@ test('the held downgrade needs the durable record for EVERY posting leg', () => 
   }
   const noRef = evaluateAccountingInvariantRows(heldRows(['A1-2026-12-01', 'A2-2026-12-01'], { revenueDeferredBatchRef: null })).find((f) => f.code === 'revenue_posted_without_payment')
   assert.equal(noRef?.severity, 'critical')
+})
+
+test('an EARLIER live A2 pass keeps the finding critical; so does a missing or unreadable pass history', () => {
+  const pass = (batchRef: string | null, amount = 30) => ({ amount, syncLogId: null, connector: 'xero', accountCode: '1', batchRef, at: '2026-11-30T00:00:00.000Z' })
+  const durable = ['A1-2026-12-01', 'A2-2026-12-01']
+  const sev = (over: Record<string, unknown>) => evaluateAccountingInvariantRows(heldRows(durable, over)).find((f) => f.code === 'revenue_posted_without_payment')?.severity
+  assert.equal(sev({ allocationBatchPasses: [pass('A2-2026-11-30'), pass('A2-2026-12-01')] }), 'critical')
+  assert.equal(sev({ allocationBatchPasses: undefined }), 'critical')
+  assert.equal(sev({ allocationBatchPasses: 'garbage' }), 'critical')
+  assert.equal(sev({ allocationBatchPasses: [pass(null)] }), 'critical')
+  // Every pass shadowed: held.
+  const all = evaluateAccountingInvariantRows(heldRows([...durable, 'A2-2026-11-30'], { allocationBatchPasses: [pass('A2-2026-11-30'), pass('A2-2026-12-01')] })).find((f) => f.code === 'revenue_posted_without_payment')
+  assert.equal(all?.severity, 'warning')
+})
+
+test('an inventory-costed shipment with a posted journal keeps the finding critical', () => {
+  const rows = heldRows(['A1-2026-12-01', 'A2-2026-12-01'])
+  const shipment = { id: 's1', status: 'SHIPPED', shipmentJournalDate: B_DATE, revenueRecognizedAmount: 0, cogsBatchAmount: 5, cogsRelievedFromInventoryAt: B_DATE }
+  rows.salesOrders[0] = { ...rows.salesOrders[0], shipments: [shipment] }
+  assert.equal(evaluateAccountingInvariantRows(rows).find((f) => f.code === 'revenue_posted_without_payment')?.severity, 'critical')
 })
 
 test('a shipment journal resting on the order keeps the finding critical even when the batches are shadowed', () => {
@@ -828,7 +849,7 @@ test('accounting row collection selects staged orders, posted shipments, and syn
 })
 
 test('the collector asks the durable shadow record only for the unpaid orders batches, and a failed read proves nothing', async () => {
-  const order = { id: 'o1', paidAt: null, revenueDeferredBatchRef: 'A1-x', inventoryAllocatedBatchRef: ' A2-x ' }
+  const order = { id: 'o1', paidAt: null, revenueDeferredBatchRef: 'A1-x', inventoryAllocatedBatchRef: ' A2-x ', allocationBatchPasses: [{ amount: 1, syncLogId: null, connector: 'xero', accountCode: '1', batchRef: 'A2-old', at: 'x' }] }
   const paid = { id: 'o2', paidAt: new Date(), revenueDeferredBatchRef: 'A1-paid', inventoryAllocatedBatchRef: null }
   const make = (queryRaw?: (...args: unknown[]) => Promise<unknown>) => ({
     salesOrder: { findMany: async () => [order, paid] },
@@ -843,7 +864,8 @@ test('the collector asks the durable shadow record only for the unpaid orders ba
     return [{ id: 'w1', operation: 'inventory.journals', subject_type: 'DailyBatch', subject_id: 'A1-x', occurrences: 1 }]
   }), { syncLogRetentionMonths: 6 })
   assert.deepEqual(ok.durablyShadowedBatchRefs, ['A1-x'])
-  assert.ok(sql.includes('A1-x') && sql.includes('A2-x') && !sql.includes('A1-paid'))
+  assert.ok(sql.includes('A1-x') && sql.includes('A2-x') && sql.includes('A2-old') && !sql.includes('A1-paid'))
+  assert.ok(sql.includes('inventory.journals'), 'the read carries the operation filter')
   const failed = await collectAccountingInvariantRows(make(async () => { throw new Error('no table') }), { syncLogRetentionMonths: 6 })
   assert.deepEqual(failed.durablyShadowedBatchRefs, [])
   const none = await collectAccountingInvariantRows(make(), { syncLogRetentionMonths: 6 })

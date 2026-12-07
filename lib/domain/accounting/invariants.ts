@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
-import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign } from '@/lib/domain/accounting/allocation-debit-passes'
+import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 import { SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
@@ -13,6 +13,25 @@ import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { reversalRecordVerdict } from '@/lib/domain/sales/refund-reversal-record'
 import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
+
+/**
+ * Every A2 batch ref an order's allocation debit rests on: the latest stamp plus every recorded pass. The stamp is REPLACED by each
+ * pass, so it says nothing of an earlier pass that may have posted live. null = the history is absent or unreadable (or a pass
+ * with money names no batch), which proves nothing, so a caller deciding "held" must read it as NOT held.
+ */
+export function allocationBatchRefsForHold(order: { inventoryAllocatedBatchRef?: string | null; allocationBatchPasses?: unknown }): string[] | null {
+  const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
+  if (passes === null) return null
+  const refs = new Set<string>()
+  const latest = order.inventoryAllocatedBatchRef?.trim()
+  if (latest) refs.add(latest)
+  for (const pass of passes) {
+    const ref = pass.batchRef?.trim()
+    if (ref) refs.add(ref)
+    else if (pass.amount !== 0) return null
+  }
+  return refs.size > 0 ? [...refs] : null
+}
 
 export type AccountingInvariantSeverity = 'info' | 'warning' | 'critical'
 
@@ -766,10 +785,12 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       const batchRef = (value: string | null | undefined) => (value?.trim() ? value.trim() : null)
       const a1Ref = batchRef(order.revenueDeferredBatchRef)
       const a2Ref = batchRef(order.inventoryAllocatedBatchRef)
-      const heldByParallelRun = stagedPostedShipments.length === 0
+      // EVERY A2 pass counts (the stamp is only the latest): an earlier pass may have posted live before a later one was shadowed.
+      const a2Refs = hasA2 ? allocationBatchRefsForHold(order) : []
+      const heldByParallelRun = postedShipments.length === 0
         && (hasA1 || hasA2)
         && (!hasA1 || (a1Ref !== null && shadowedBatchRefs.has(a1Ref)))
-        && (!hasA2 || (a2Ref !== null && shadowedBatchRefs.has(a2Ref)))
+        && (!hasA2 || (a2Ref !== null && a2Refs !== null && a2Refs.includes(a2Ref) && a2Refs.every((ref) => shadowedBatchRefs.has(ref))))
       findings.push({
         severity: heldByParallelRun ? 'warning' : 'critical',
         code: 'revenue_posted_without_payment',
@@ -1564,7 +1585,7 @@ export async function collectAccountingInvariantRows(
   const unpaidBatchRefs = [...new Set(
     salesOrders
       .filter((order) => order.paidAt === null)
-      .flatMap((order) => [order.revenueDeferredBatchRef, order.inventoryAllocatedBatchRef])
+      .flatMap((order) => [order.revenueDeferredBatchRef, order.inventoryAllocatedBatchRef, ...(allocationBatchRefsForHold(order) ?? [])])
       .map((ref) => ref?.trim())
       .filter((ref): ref is string => !!ref),
   )]
@@ -1573,7 +1594,7 @@ export async function collectAccountingInvariantRows(
     try {
       const evidenceClient = client as unknown as ShadowEvidenceClient
       for (let i = 0; i < unpaidBatchRefs.length; i += 200) {
-        const records = await findDurableShadowRecords(evidenceClient, 'xero', [{ subjectType: 'DailyBatch', exactIds: unpaidBatchRefs.slice(i, i + 200) }], { onePerSubject: true })
+        const records = await findDurableShadowRecords(evidenceClient, 'xero', [{ subjectType: 'DailyBatch', exactIds: unpaidBatchRefs.slice(i, i + 200), operations: ['inventory.journals'] }], { onePerSubject: true })
         durablyShadowedBatchRefs.push(...records.map((record) => record.subjectId))
       }
     } catch {
