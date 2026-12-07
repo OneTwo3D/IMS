@@ -110,6 +110,7 @@ import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floo
 import type { FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { businessDateYmd } from '@/lib/business-date'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
+import { mintsoftAsnCreateShadowNotice } from '@/lib/connectors/mintsoft/producer-seam'
 
 /**
  * Codex P2 (6oyu.1): an applied alignment changes IMS on-hand, so the storefront
@@ -2548,6 +2549,42 @@ async function getOpenAsnPendingQty(binding: SyncBinding, productId: string): Pr
 }
 
 /**
+ * How far back an IMS-side receipt still counts as "recent" for the ASN-creation hold (days). Conservative: it covers the window in which the
+ * warehouse's own book-in for a hand-made ASN can still lag an operator's receipt in IMS (the receipt-timing gap align-down must not write off).
+ */
+export const ASN_SHADOW_RECENT_RECEIPT_DAYS = 14
+
+/**
+ * While ASN creation is shadowed, IMS cannot see the ASNs made by hand. The only way IMS on-hand runs ahead of the warehouse through receipt timing is
+ * an IMS-side receipt (purchase order or transfer) into this warehouse that the warehouse has not booked in: a purchase-order line PART received
+ * (0 < received < ordered, order not cancelled or closed) with this warehouse as destination, a transfer line in transit to it with something received, or a receipt movement
+ * into it within ASN_SHADOW_RECENT_RECEIPT_DAYS. Returns the shadow notice for such a product and null otherwise (including when ASN creation is live),
+ * so every other product aligns down exactly as it does without the hold.
+ */
+export async function asnShadowNoticeForProduct(warehouseId: string, productId: string, now = new Date()): Promise<string | null> {
+  const notice = mintsoftAsnCreateShadowNotice()
+  if (!notice) return null
+  const since = new Date(now.getTime() - ASN_SHADOW_RECENT_RECEIPT_DAYS * 24 * 60 * 60 * 1000)
+  const [poLines, transferLine, recent] = await Promise.all([
+    db.purchaseOrderLine.findMany({
+      where: { productId, qtyReceived: { gt: 0 }, po: { destinationWarehouseId: warehouseId, status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'] } } },
+      select: { qty: true, qtyReceived: true },
+      take: 200,
+    }),
+    db.stockTransferLine.findFirst({
+      where: { productId, qtyReceived: { gt: 0 }, transfer: { toWarehouseId: warehouseId, status: 'IN_TRANSIT' } },
+      select: { id: true },
+    }),
+    db.stockMovement.findFirst({
+      where: { productId, toWarehouseId: warehouseId, type: { in: ['PURCHASE_RECEIPT', 'TRANSFER_IN'] }, createdAt: { gte: since } },
+      select: { id: true },
+    }),
+  ])
+  const openPo = poLines.some((line) => Number(line.qtyReceived) < Number(line.qty))
+  return openPo || transferLine || recent ? notice : null
+}
+
+/**
  * 6oyu.1: auto-correct a NEGATIVE Mintsoft delta (IMS holds more than the WMS)
  * by posting a downward stock adjustment against the binding's align-down
  * adjustment reason. All safety gates live in planMintsoftAlignDown; the write
@@ -2575,10 +2612,12 @@ type AlignDownParams = {
 type AlignDownRunMemo = {
   settings?: ReturnType<typeof getAccountingSettings>
   verdicts: Map<string, ReturnType<typeof accountingPostingVerdictForChart>>
+  /** (warehouse:product) -> the ASN-creation hold's notice for it, or null: asked once per run. */
+  asnExposure: Map<string, Promise<string | null>>
 }
 
 function newAlignDownRunMemo(): AlignDownRunMemo {
-  return { verdicts: new Map() }
+  return { verdicts: new Map(), asnExposure: new Map() }
 }
 
 /**
@@ -2656,7 +2695,7 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
     adjustmentWouldBeRefused,
   })
 
-  const decision = planMintsoftAlignDown({
+  const planInput = {
     delta: params.delta,
     imsQty: params.imsQty,
     wmsQty: params.wmsQty,
@@ -2677,7 +2716,22 @@ async function evaluateMintsoftAlignDown(params: AlignDownParams) {
         }
       : null,
     runStartedAt: params.runStartedAt,
-  })
+  }
+  // The ASN-creation hold's queries run only when the plan actually reaches that gate (a product an earlier gate holds costs none), and once per
+  // (run, warehouse, product): the breaker pre-pass and the apply share the answer. A probe notice makes the plan stop at the gate; no exposure re-plans without it.
+  const probe = mintsoftAsnCreateShadowNotice()
+  let decision = planMintsoftAlignDown({ ...planInput, asnCreateShadowNotice: probe })
+  if (decision.action === 'hold' && decision.gate === 'asn_shadow') {
+    const key = `${params.binding.warehouseId}:${params.productId}`
+    let exposure = params.runMemo.asnExposure.get(key)
+    if (!exposure) {
+      exposure = asnShadowNoticeForProduct(params.binding.warehouseId, params.productId)
+      params.runMemo.asnExposure.set(key, exposure)
+      const pending = exposure
+      pending.catch(() => { if (params.runMemo.asnExposure.get(key) === pending) params.runMemo.asnExposure.delete(key) })
+    }
+    if (!(await exposure)) decision = planMintsoftAlignDown({ ...planInput, asnCreateShadowNotice: null })
+  }
   return { decision, inFlightDispatch }
 }
 

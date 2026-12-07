@@ -5,6 +5,7 @@ import {
   type WmsInboundEventProcessingStatus,
 } from '@/lib/domain/wms/inbound-event-status'
 import { logActivity } from '@/lib/activity-log'
+import { mintsoftAsnCreateShadowNotice } from '@/lib/connectors/mintsoft/producer-seam'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
 import type { WmsAsnRef } from '@/lib/connectors/wms/types'
 import { recreateTransferCostLayersFromSnapshotSlice } from '@/lib/domain/inventory/transfer-cost-layer-recreation'
@@ -205,6 +206,24 @@ async function markEventLoginRefused(eventId: string, message: string, now = new
     data: {
       processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
       nextRetryAt: new Date(now.getTime() + LOGIN_REFUSED_RETRY_DELAY_MS),
+      deadLetteredAt: null,
+      lastError: message,
+    },
+  })
+}
+
+/** Marks the wait of an unmapped ASN while ASN creation from IMS is held. */
+export const HELD_UNKNOWN_ASN_MARKER = 'ASN UNKNOWN WHILE CREATION HELD:'
+
+/** How long an event for an unknown ASN waits (creation held) before the sweeper looks again. It spends none of the retry ladder. */
+export const HELD_UNKNOWN_ASN_RETRY_DELAY_MS = 6 * 60 * 60 * 1000
+
+async function markEventUnknownAsnHeld(eventId: string, message: string, now = new Date()): Promise<void> {
+  await db.wmsInboundReceiptEvent.update({
+    where: { id: eventId },
+    data: {
+      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
+      nextRetryAt: new Date(now.getTime() + HELD_UNKNOWN_ASN_RETRY_DELAY_MS),
       deadLetteredAt: null,
       lastError: message,
     },
@@ -569,6 +588,19 @@ export async function processBookedInEvent(
       })
 
       if (!asnMap) {
+        // While ASN creation is held (shadowed) the ASNs are made by hand in the warehouse's system and IMS never maps them: waiting for
+        // "finalization" would run the retry ladder out and dead-letter a receipt that is perfectly real. An unmapped ASN is then reported as
+        // unknown while held and waits without spending the ladder.
+        const heldNotice = mintsoftAsnCreateShadowNotice()
+        if (heldNotice) {
+          return {
+            duplicate: false,
+            pending: true,
+            heldUnknownAsn: true,
+            pendingReason: normalizePendingReason(`${HELD_UNKNOWN_ASN_MARKER} ASN ${lockedEvent.externalAsnId} is not known to IMS and ASN creation from IMS is held (${heldNotice}), so it may have been made by hand in the warehouse's system. Its receipt is NOT processed and the event is not dead-lettered; it waits, and is re-read when ASN creation is live or the ASN is mapped.`),
+            productIds: [] as string[],
+          }
+        }
         return {
           duplicate: false,
           pending: true,
@@ -2002,6 +2034,25 @@ export async function processBookedInEvent(
     if (processed.pending) {
       const pendingReason = normalizePendingReason(processed.pendingReason ?? `ASN ${event.externalAsnId ?? 'unknown'} is not mapped yet`)
       await endFxWaitEpisode(event.id)
+      if (processed.heldUnknownAsn) {
+        await markEventUnknownAsnHeld(event.id, pendingReason)
+        if (shouldEmitWarning(`mintsoft-booked-in-unknown-asn-held:${event.id}`)) await logActivity({
+          entityType: 'SYNC',
+          entityId: event.id,
+          tag: 'sync',
+          action: 'mintsoft_booked_in_unknown_asn_held',
+          level: 'WARNING',
+          description: `Mintsoft booked-in webhook for ASN ${event.externalAsnId}: the ASN is not known to IMS while ASN creation is held, so it may have been made by hand in the warehouse's system. The receipt is not processed and the event waits (it is not dead-lettered).`,
+          metadata: { externalAsnId: event.externalAsnId },
+          resolveUser: false,
+        })
+        return {
+          status: 'pending',
+          eventId: event.id,
+          externalAsnId: event.externalAsnId,
+          reason: pendingReason,
+        }
+      }
       await markEventPending(event.id, pendingReason)
       return {
         status: 'pending',
