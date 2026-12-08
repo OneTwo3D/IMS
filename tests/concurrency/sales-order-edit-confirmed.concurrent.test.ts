@@ -808,8 +808,10 @@ test('WooCommerce drift stays visible after an IMS line edit: the edit itself ra
     for (const l of lines) await db.salesOrderLine.update({ where: { id: l.id }, data: { externalLineItemId: (l.productId === w.p1.id ? 100 : 200) + n } })
     return { id, l1: 100 + n, l2: 200 + n, sku1: w.p1.sku, sku2: w.p2.sku, lines }
   }
+  // Each delivery is one step newer than the last (an open row is fenced by the store's modification time).
+  let tick = 0
   const payload = (o: { l1: number; l2: number; sku1: string; sku2: string }, q1: number, q2: number, total: string) => ({
-    id: 1, total, line_items: [{ id: o.l1, quantity: q1, sku: o.sku1 }, { id: o.l2, quantity: q2, sku: o.sku2 }],
+    id: 1, total, date_modified_gmt: new Date(Date.UTC(2026, 10, 16, 10, 0, ++tick)).toISOString().slice(0, 19), line_items: [{ id: o.l1, quantity: q1, sku: o.sku1 }, { id: o.l2, quantity: q2, sku: o.sku2 }],
   }) as never
   const rows = (id: string) => db.shoppingSyncLog.count({ where: { ...wcOrderEditDriftWhere(), entityId: id } })
   const totalBefore = async (id: string) => Number((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { totalForeign: true } })).totalForeign).toFixed(2)

@@ -42,6 +42,8 @@ const tx = {
   },
 }
 mock.module('@/lib/db', { namedExports: { db: { $transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(tx) } } })
+// The edit-drift surfacing has its own tests; here it would read the order inside the same mocked transaction and skew the read and lock counts this file asserts.
+mock.module('@/lib/connectors/woocommerce/sync/order-edit-drift', { namedExports: { surfaceWcOrderEditDrift: async () => {} } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (e: Record<string, unknown>) => { state.activity.push(e) } } })
 
 function order(coupons: WcFullOrder['coupon_lines'], meta: WcFullOrder['meta_data'] = []): WcFullOrder {
