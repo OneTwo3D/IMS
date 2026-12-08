@@ -10,6 +10,30 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.6.0 - 2026-12-08
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migrations, then start the new build.** No old (pre-5.6.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 1 migration since 5.5.0.
+- **The migration is NOT purely additive: it widens a constraint.** `20261208120000_wms_receipt_event_discarded_status` replaces the CHECK constraint `wms_inbound_receipt_events_processing_status_check` so that `processingStatus` also allows the new value `DISCARDED` (an operator closed a held unknown-ASN booked-in event without applying it). It adds the new constraint NOT VALID and then VALIDATEs it; the new set is a strict superset of the old one, so every existing row stays valid. No column or table is added.
+- **Rollback: the schema is safe to leave as it is, but check for discarded events first.** An older build ignores the wider constraint and never writes `DISCARDED`, but it does not know the value either, so it would treat or reopen a discarded event as unprocessed. Before rolling back run `select count(*) from wms_inbound_receipt_events where "processingStatus"='DISCARDED'`. Do not revert the migration: re-narrowing the constraint fails while any `DISCARDED` row exists.
+- **Every new switch ships OFF and stays off until the owner decides otherwise.** This release adds no new switch.
+- **Parallel run: a booked-in event for an ASN IMS does not know, while ASN creation is held, is now listed in Integrations > Exceptions, and an Admin can discard it.** Discarding is audited, applies nothing to stock and writes nothing to Mintsoft. A discarded event is not retried, is not dead-lettered when ASN creation goes live, and a redelivery of it is a duplicate.
+- **Warehouse: the automatic align-down hold for a part-received purchase order while ASN creation is held now keys on the warehouse chosen on each receipt line** (and the quantity received there), not on the order's destination warehouse or a status list.
+- **Accounting parallel run: every posting refused because a shadow holds it now leaves a Sync exceptions entry** you can take for hand posting and mark handled (follow-ups such as bill attachments, invoice PDFs and emails, deletes and voids included). A later report from the screen that raised the posting no longer replaces that entry's reason and advice.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### Held-shadow refusals: every entry can be handled, a later report no longer overwrites it (accounting)
+
+Accounting parallel run: every posting refused because a shadow holds it now leaves a Sync exceptions entry you can take for hand posting and mark handled (follow-ups such as bill attachments, invoice PDFs and emails, deletes and voids included). A later report from the screen that raised the posting no longer replaces that entry's reason and advice with "enter it by hand". An edited invoice, bill or credit note is now also held when only the shadow's sync row exists (its persistent record could not be written).
+
+### Parallel-run ASN follow-ups (Mintsoft, accounting)
+
+- The align-down hold for a part-received purchase order while ASN creation is held now keys on the warehouse chosen on each receipt line (and the quantity received there), not on the order's destination warehouse or a status list.
+- A booked-in event for an ASN IMS does not know while ASN creation is held is now listed in Integrations > Exceptions, and an Admin can discard it (audited; nothing is applied to stock and nothing is written to Mintsoft). A discarded event is not retried, not dead-lettered when ASN creation goes live, and a redelivery of it is a duplicate.
+- Docs: docs/mintsoft.md (align-down gate for held ASN creation; the "ASN UNKNOWN WHILE CREATION HELD" state and its discard) and help-docs/warehouse.md.
+- Database: one migration widens the processing-status CHECK on `wms_inbound_receipt_events` to also allow `DISCARDED` (a strict superset of the old set, so not purely additive; an older build never writes the new value).
+
 ## 5.5.0 - 2026-12-08
 
 ### Operator actions (breaking)
