@@ -37,9 +37,9 @@ test('the reader asks the DailyBatch subject of the xero daily-batch operation b
   assert.equal(calls.length, 1)
   const bound = calls[0]!.values.filter((v) => typeof v === 'string' || typeof v === 'number')
   for (const expected of ['xero', 'DailyBatch', 'A1-2026-12-01-abcd1234', 'GRIR-2026-12-01-', 'daily-batch']) assert.ok(bound.includes(expected), `binds ${expected}`)
-  assert.equal(calls[0]!.sql.includes("reason = 'obligation_before_cutoff'"), false, 'no era filter unless asked')
+  assert.equal(calls[0]!.sql.includes("'obligation_before_cutoff'"), false, 'no era filter unless asked')
   await findDailyBatchShadowRecords(client as never, { exactIds: ['A1-x'] }, { before: new Date('2026-06-01T00:00:00Z') })
-  assert.ok(calls[1]!.sql.includes("reason = 'obligation_before_cutoff'"), 'the era filter is applied when a live-from instant is given')
+  assert.ok(calls[1]!.sql.includes("'obligation_before_cutoff'") && calls[1]!.sql.includes("'incumbent_era_record'"), 'the era filter (obligation_before_cutoff and incumbent_era_record) is applied when a live-from instant is given')
 })
 
 test('a reader that cannot be asked THROWS: "could not ask" is never "none recorded"', async () => {
@@ -141,6 +141,46 @@ test('the REAL recreate sweep over a Group A1 order stamped with a batch whose s
   await s.db.outboundShadowWrite.delete({ where: { id: record.id } })
   await withLive(() => recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null))
   assert.equal(await pendingFor(), 1, 'CONTROL: with no record the orphan batch is rebuilt exactly as before')
+})
+
+test('a batch IMS forced into a shadow (reason incumbent_era_record, produced AFTER the live-from instant) is itself incumbent-era evidence: its persisted reference is blocked on recreate; a no_grant shadow made at the same time is not', async () => {
+  const { dailyBatchRecreateVerdict } = await import('@/lib/connectors/xero/daily-sync')
+  const forcedRef = `A1-2026-07-01-${String(++seq).padStart(8, 'f')}`
+  const ownRef = `A1-2026-07-02-${String(++seq).padStart(8, 'e')}`
+  await shadow(forcedRef, { reason: 'incumbent_era_record', firstProducedAt: new Date('2026-07-15T00:00:00Z') })
+  await shadow(ownRef, { reason: 'no_grant', firstProducedAt: new Date('2026-07-15T00:00:00Z') })
+  const blocked = await withLive(() => dailyBatchRecreateVerdict('DAILY_BATCH_REVENUE_DEFERRAL', { exact: [forcedRef], derived: [] }))
+  assert.deepEqual(blocked, { blocked: true, refusal: null })
+  const control = await withLive(() => dailyBatchRecreateVerdict('DAILY_BATCH_REVENUE_DEFERRAL', { exact: [ownRef], derived: [] }))
+  assert.deepEqual(control, { blocked: false, refusal: null }, 'CONTROL: IMS\'s own held work (no_grant, after live-from) still rebuilds')
+})
+
+test('the recreate sweep: a batch whose posting key an operator marked handled is reported and skipped, the other batches are still rebuilt, and nothing throws out of the sweep', async () => {
+  const { recreateMissingDailyBatchLogs } = await import('@/lib/connectors/xero/daily-sync')
+  const day = new Date().toISOString().slice(0, 10)
+  const handledRef = `A1-${day}-bad0bad0`
+  const okRef = `A1-${day}-900d900d`
+  const mkOrder = (ref: string, n: number) => s.db.salesOrder.create({
+    data: {
+      orderNumber: `DBIE-SUP-${n}-${Date.now()}`, status: 'ALLOCATED', paidAt: new Date(), revenueDeferredDate: new Date(`${day}T06:00:00Z`), revenueDeferredBatchRef: ref, unearnedRevenueAmount: 100,
+      customerName: 'Pat Example', customerEmail: 'pat@example.com', currency: 'GBP',
+      shippingAddress: { line1: '1 Test Street', city: 'Leeds', postcode: 'LS1 1AA', country: 'GB' },
+      subtotalForeign: 100, totalForeign: 100, subtotalBase: 100, totalBase: 100,
+      lines: { create: [{ description: 'Widget', sku: `DBIE-SUP-${n}`, qty: 1, unitPriceForeign: 100, unitPriceBase: 100, totalForeign: 100, totalBase: 100 }] },
+    },
+    select: { id: true },
+  })
+  await mkOrder(handledRef, 1)
+  await mkOrder(okRef, 2)
+  await s.db.accountingPostingRefusal.create({
+    data: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceType: 'DailyBatch', referenceId: handledRef, scope: '', kind: 'daily_batch_revenue_deferral_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', suppressedAt: new Date(), resolvedAt: new Date(), resolvedBy: 'operator', resolution: 'handled_manually' } as never,
+  })
+  const settings = { xero_sales_account: '200', xero_unearned_revenue_account: '820' }
+  const count = (referenceId: string) => s.db.accountingSyncLog.count({ where: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId } })
+  const errors = await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  assert.ok(errors.some((e) => e.includes(handledRef) && /handled by hand/.test(e)), `the handled batch is reported: ${errors.join('; ')}`)
+  assert.equal(await count(handledRef), 0, 'the handled batch is not rebuilt')
+  assert.equal(await count(okRef), 1, 'the rest of the sweep carried on')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------

@@ -536,7 +536,7 @@ test('after the lift, an order IMS already reclassed under a real GRIR- journal 
 })
 
 // [mutation: let the suppressed posting key throw out of the GR/IR stage]
-test('a GR/IR batch whose posting key an operator marked handled is consumed as posted by hand, never a nightly failure; a hand-post claim leaves the movements for later', async () => {
+test('a GR/IR batch whose posting key an operator marked handled is left UNSENT (consumed under the INCUMBENT-SHADOW marker, never a GRIR- reference, no transit leg), never a nightly failure', async () => {
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const { buildGrirReclassReferenceId } = await import('@/lib/domain/accounting/grir-reclass-journal')
   const po = await seedPo(10, 4)
@@ -549,11 +549,54 @@ test('a GR/IR batch whose posting key an operator marked handled is consumed as 
   await s.db.accountingPostingRefusal.create({
     data: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', referenceId, scope: '', kind: 'daily_batch_grir_reclass_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', suppressedAt: new Date(), resolvedAt: new Date(), resolvedBy: 'operator', resolution: 'handled_manually' } as never,
   })
+  const transitBefore = await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } })
   const run = await runDailyBatchSync()
   assert.equal(run.errors.filter((e) => /GR\/IR/.test(e)).length, 0, run.errors.join('; '))
-  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: referenceId } }), all.length, 'consumed as posted by hand')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: `INCUMBENT-SHADOW:handled:${referenceId}` } }), all.length, 'consumed under the incumbent-shadow marker')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: { startsWith: 'GRIR-' } } }), 0, 'never stamped with a GRIR- reference (the order must not count as reclassed)')
+  assert.equal(await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } }), transitBefore, 'no transit leg for a journal that does not exist')
   assert.equal((await grirLogs()).filter((l) => l.referenceId === referenceId).length, 0, 'nothing queued')
   assert.equal(await unconsumed(), 0, 'and nothing is left behind for a later test')
+})
+
+// [mutation: mark a handled key's order without the already-reclassed exclusion, or decide it after earlier groups posted]
+test('a handled GR/IR key never marks an order that already has a real GRIR- movement (reported, rows stay unconsumed); on an unreclassed order the marker is whole-order and a later movement is propagated from the handled: marker', async () => {
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  const { buildGrirReclassReferenceId } = await import('@/lib/domain/accounting/grir-reclass-journal')
+  const handle = async () => {
+    const all = await s.db.grirSubledgerMovement.findMany({ where: { xeroBatchRef: null, sourceType: { not: 'BILL_PRICE_VARIANCE' } }, select: { id: true, journalDate: true } })
+    const day = all[0]!.journalDate.toISOString().slice(0, 10)
+    const referenceId = buildGrirReclassReferenceId(day, all.map((row) => row.id))
+    await s.db.accountingPostingRefusal.create({
+      data: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', referenceId, scope: '', kind: 'daily_batch_grir_reclass_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', suppressedAt: new Date(), resolvedAt: new Date(), resolvedBy: 'operator', resolution: 'handled_manually' } as never,
+    })
+    return { ids: all.map((row) => row.id), referenceId }
+  }
+  // A: the order was already reclassed under a real journal; its later (billed) half is under a handled key.
+  const po = await seedPo(10, 5)
+  assert.equal((await receive(po, 10)).success, true)
+  const first = await runDailyBatchSync()
+  assert.equal(first.errors.length, 0, first.errors.join('; '))
+  assert.ok((await s.db.grirSubledgerMovement.count({ where: { poId: po.id, xeroBatchRef: { startsWith: 'GRIR-' } } })) >= 1, 'PRECONDITION: reclassed')
+  assert.equal((await bill(po, 10, 5)).success, true)
+  const a = await handle()
+  const runA = await runDailyBatchSync()
+  assert.ok(runA.errors.some((e) => e.includes(a.referenceId) && /already have a movement under a real GR\/IR journal/.test(e)), runA.errors.join('; '))
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: a.ids }, xeroBatchRef: { startsWith: 'INCUMBENT-SHADOW:' } } }), 0, 'never marked')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: a.ids }, xeroBatchRef: null } }), a.ids.length, 'left unconsumed')
+  await s.db.grirSubledgerMovement.updateMany({ where: { id: { in: a.ids } }, data: { xeroBatchRef: 'TEST-CLEANUP' } })
+  // B: an order with no real journal: whole-order marker, and a later movement follows it.
+  const po2 = await seedPo(10, 6)
+  assert.equal((await receive(po2, 10)).success, true)
+  const b = await handle()
+  const runB = await runDailyBatchSync()
+  assert.equal(runB.errors.filter((e) => /GR\/IR/.test(e)).length, 0, runB.errors.join('; '))
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po2.id, xeroBatchRef: `INCUMBENT-SHADOW:handled:${b.referenceId}` } }), 1)
+  assert.equal((await bill(po2, 10, 6)).success, true)
+  await runDailyBatchSync()
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po2.id, xeroBatchRef: `INCUMBENT-SHADOW:handled:${b.referenceId}` } }), 2, 'the later bill is propagated from the handled marker')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { poId: po2.id, xeroBatchRef: { startsWith: 'GRIR-' } } }), 0)
+  assert.equal(await unconsumed(), 0)
 })
 
 // [mutation: stage with the GR/IR account unmapped]
