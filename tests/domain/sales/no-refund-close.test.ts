@@ -100,6 +100,19 @@ test('the nightly unwind reverses the Allocated debit for a cancelled or no-refu
   assert.equal(unwindRefusalAllocatedDebitNote({ status: 'ALLOCATED' }), '')
 })
 
+test('warehouseScopeOpen: an unsafe snapshot from a create (no token, no lease) is ignored only once the whole sent scope is despatched', () => {
+  const now = new Date('2026-12-01T10:00:00Z')
+  const base = { scopeMode: null, scopeDirtyAt: null, scopeFrozenAt: null, amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: now, lineSnapshotToken: null }
+  assert.equal(warehouseScopeOpen(base, now, true), false)
+  assert.equal(warehouseScopeOpen(base, now, false), true, 'partial or unproven despatch')
+  assert.equal(warehouseScopeOpen(base, now), true, 'default is not despatched')
+  assert.equal(warehouseScopeOpen({ ...base, lineSnapshotToken: 't' }, now, true), true, 'amend of unknown outcome')
+  assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() + 1000) }, now, true), true, 'live lease')
+  assert.equal(warehouseScopeOpen({ ...base, amendLeaseOwner: 'x', amendLeaseExpiresAt: new Date(now.getTime() - 1000) }, now, true), true, 'expired lease keeps counting')
+  assert.equal(warehouseScopeOpen({ ...base, scopeFrozenAt: now }, now, true), true, 'frozen')
+  assert.equal(warehouseScopeOpen({ ...base, scopeMode: 'MIXED', scopeDirtyAt: now }, now, true), true, 'mixed dirty')
+})
+
 test('warehouseScopeOpen: dirty counts only for a MIXED link; frozen, a live amend lease and an unsafe snapshot always count', () => {
   const now = new Date('2026-12-06T12:00:00Z')
   const base = { scopeMode: null, scopeDirtyAt: null, scopeFrozenAt: null, amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: null }

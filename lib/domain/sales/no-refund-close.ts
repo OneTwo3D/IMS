@@ -57,14 +57,24 @@ export function createNeverDispatched(link: Pick<NoRefundCloseWmsLink, 'external
  * shipment writer (a despatch included) sets it, and only the amend pass clears it, which with the mixed-warehouse switch off, or once the order is out of
  * the statuses the pass selects, never happens for a whole-order link, so there it is permanently set after a despatch and says nothing about what the
  * warehouse holds. (Whether everything sent was despatched is judged separately, from the despatch records.)
+ *
+ * An unsafe line snapshot normally counts, but NOT for the one that a create or adoption leaves behind (no trusted read-back of the warehouse's line ids,
+ * `lineSnapshotToken` null, no live lease) once `sentScopeDespatched` proves the warehouse despatched everything that was sent: the mark only says the
+ * recorded warehouse line ids cannot be trusted, nothing is left at the warehouse to pick, and nothing else ever clears it after a despatch, so counting it
+ * would refuse the order for good. An amend of unknown outcome keeps a token (its quantities may differ from what IMS recorded) and always counts; so does a
+ * live lease, a frozen scope, and everything when `sentScopeDespatched` is false (partial or unproven despatch).
  */
 export function warehouseScopeOpen(
-  link: { scopeMode: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null; amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null },
+  link: { scopeMode: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null; amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null; lineSnapshotToken?: string | null },
   now: Date = new Date(),
+  sentScopeDespatched = false,
 ): boolean {
+  const leaseLive = link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now
+  const unsafeSnapshotBlocks = link.lineSnapshotUnsafeAt !== null
+    && !(sentScopeDespatched && !leaseLive && link.lineSnapshotToken === null && link.amendLeaseExpiresAt === null)
   return link.scopeFrozenAt !== null
-    || link.lineSnapshotUnsafeAt !== null
-    || (link.amendLeaseOwner !== null && link.amendLeaseExpiresAt !== null && link.amendLeaseExpiresAt > now)
+    || unsafeSnapshotBlocks
+    || leaseLive
     || (link.scopeMode === 'MIXED' && link.scopeDirtyAt !== null)
 }
 
