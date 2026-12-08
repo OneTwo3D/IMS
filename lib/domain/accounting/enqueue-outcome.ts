@@ -70,6 +70,8 @@ export type EnqueueOutcomeLike = {
   activeConnector?: string | null
   /** True when the enqueue already wrote the outstanding row — this report then MERGES (review M-5). */
   refusalRecorded?: boolean
+  /** True when the refusal is because a shadow occupies the posting: the enqueue's own inbox row is authoritative and this report must not overwrite it. */
+  heldShadow?: boolean
 }
 
 /**
@@ -117,6 +119,9 @@ export function isShadowedOutcome(outcome: { queued: boolean; reason?: string | 
 export function enqueueNeedsNoFurtherAction(outcome: EnqueueOutcomeLike): boolean {
   return outcome.queued || isShadowedOutcome(outcome)
 }
+
+/** What the activity-log report says for a refusal over a shadow: the site's own "enter it by hand" text would misstate it (the incumbent most likely posted it). */
+const HELD_SHADOW_REPORT_REMEDY = 'A shadow record shows another writer owned this work; whether that writer posted it is not known here. The exception inbox entry carries the remedy.'
 
 /**
  * Report a posting that IMS owes the ledger and did not queue, next to the local state that stands
@@ -167,7 +172,7 @@ export async function reportPostingNotQueued(params: {
     level: 'ERROR',
     description:
       `NOTHING WAS QUEUED for ${params.posting}, but ${params.committed}. The accounting connector was `
-      + `not told, nothing retries this on its own, and the ledger and IMS now disagree. ${withHandPostSafety(params.remedy)}`,
+      + `not told, nothing retries this on its own, and the ledger and IMS now disagree. ${params.outcome.heldShadow === true ? HELD_SHADOW_REPORT_REMEDY : withHandPostSafety(params.remedy)}`,
     metadata: {
       ...params.metadata,
       enqueueQueued: params.outcome.queued,
@@ -197,6 +202,10 @@ export async function reportPostingNotQueued(params: {
     }).catch(() => { /* nothing else to try */ })
     return
   }
+  // A refusal over a SHADOW already has its inbox row, written by the enqueue with the held-shadow reason and remedy (check the accounting system first; the
+  // incumbent most likely posted it). This site's generic "not in the ledger, enter it by hand" text would replace that remedy, and (pooled path) the reason
+  // and count, so the report stays in the activity log only.
+  if (params.outcome.heldShadow === true) return
   const client = params.inTransaction?.client ?? (await import('@/lib/db')).db as unknown as PostingRefusalClient
   await recordAccountingPostingRefusal(
     client,

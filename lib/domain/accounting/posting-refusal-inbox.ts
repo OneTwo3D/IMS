@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
-import { SITE_NAMED_ONLY_KINDS } from '@/lib/domain/accounting/posting-refusal-kinds'
+import { FORBIDS_HAND_POST_KINDS } from '@/lib/domain/accounting/posting-refusal-kinds'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivity } from '@/lib/activity-log'
 import { withSavepoint } from '@/lib/db/savepoint'
@@ -582,7 +582,7 @@ export async function recordAccountingPostingRefusal(
   // Codex round 16: THE SINK GUARD. Every refusing site's remedy passes through here, so a hand-post / re-post / re-save instruction never reaches the
   // exception inbox without the claim-and-ledger-check preamble in front of it.
   // A site-named kind whose remedy FORBIDS the hand-post (the nightly unwind's Allocated reversal) is not preceded by the claim-and-check preamble: it would invite the very thing the remedy rules out.
-  const forbidsHandPost = (SITE_NAMED_ONLY_KINDS as readonly string[]).includes(rawRecord.kind as string)
+  const forbidsHandPost = (FORBIDS_HAND_POST_KINDS as readonly string[]).includes(rawRecord.kind as string)
   const record: AccountingPostingRefusalRecord = { ...rawRecord, remedy: forbidsHandPost ? rawRecord.remedy : withHandPostSafety(rawRecord.remedy) }
   const now = new Date()
   const decidedAt = options?.decidedAt ?? now

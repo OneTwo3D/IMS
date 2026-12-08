@@ -11,6 +11,7 @@ import {
   postingRefusalClearing,
   postingRefusalMarkable,
   SITE_NAMED_ONLY_KINDS,
+  FORBIDS_HAND_POST_KINDS,
   type KindSpec,
   type PostingRefusalKind,
 } from '@/lib/domain/accounting/posting-refusal-kinds'
@@ -379,7 +380,8 @@ const nonZero = (counts: Record<string, number>) => Object.fromEntries(Object.en
 test('[o3d-j625 r6/r7 H4] every MANUAL kind\'s posting is raised only by the call sites that refused it', () => {
   const sites = enqueueSites()
   console.log(`[o3d-j625 r7] producing call sites read: ${sites.length}; dynamic: ${sites.filter((s) => s.type === '(dynamic)').length}`)
-  const manualKinds = (Object.keys(POSTING_REFUSAL_KINDS) as PostingRefusalKind[]).filter((k) => POSTING_REFUSAL_KINDS[k].clearing === 'manual')
+  // `held_shadow_prior_attempt` is the held-shadow writers' fallback (no posting type is `HELD_SHADOW`, nothing is raised under it); its census is the held-shadow one below.
+  const manualKinds = (Object.keys(POSTING_REFUSAL_KINDS) as PostingRefusalKind[]).filter((k) => POSTING_REFUSAL_KINDS[k].clearing === 'manual' && k !== 'held_shadow_prior_attempt')
   assert.deepEqual(manualKinds.filter((k) => !(k in MANUAL_PRODUCERS)), [], 'MANUAL kinds with no producer list')
   for (const kind of manualKinds) {
     const spec = POSTING_REFUSAL_KINDS[kind]
@@ -440,7 +442,8 @@ test('[o3d-j625 r7] help-docs/xero-sync.md carries exactly the classification th
 test('the nightly unwind\'s Allocated reversal kind is AUTO, never markable (marking it handled would record a hand-post the retry reverses again), and never the enqueue default', () => {
   assert.equal(postingRefusalClearing('allocation_reversal_unwind'), 'auto')
   assert.equal(postingRefusalMarkable('allocation_reversal_unwind'), false, 'no Mark as handled button, and the server refuses it')
-  assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim'])
+  assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim', 'held_shadow_prior_attempt'])
+  assert.deepEqual([...FORBIDS_HAND_POST_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim'], 'only these forbid the hand post (no preamble)')
   assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the default stays the manual kind for every other trim')
   assert.equal(postingRefusalMarkable('allocation_reversal'), true)
 })
@@ -451,4 +454,33 @@ test('an INVOICE-basis re-allocation trim\'s refused reversal has its own site-n
   assert.equal(POSTING_REFUSAL_KINDS.allocation_reversal_trim.type, 'ALLOCATION_REVERSAL')
   assert.equal(POSTING_REFUSAL_KINDS.allocation_reversal_trim.referenceType, 'SalesOrder')
   assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the enqueue default stays the manual kind for a non-INVOICE-basis trim')
+})
+
+// ---------------------------------------------------------------------------------------------------
+// HELD-SHADOW ROWS: every writer resolves to a kind the mark-handled path accepts.
+// ---------------------------------------------------------------------------------------------------
+test('CENSUS: every sync type the seam can shadow resolves, for any reference type, to a markable held-shadow kind; the writers of a held-shadow row all go through the resolver', async () => {
+  const { AccountingSyncType } = await import('@/app/generated/prisma/client')
+  const { heldShadowRefusalKind, postingRefusalMarkable } = await import('@/lib/domain/accounting/posting-refusal-kinds')
+  const types = Object.values(AccountingSyncType) as string[]
+  assert.ok(types.length > 30, 'PRECONDITION: the sync types were read')
+  for (const type of types) {
+    for (const referenceType of ['SalesOrder', 'PurchaseInvoice', 'DailyBatch', 'NoSuchReference']) {
+      assert.equal(postingRefusalMarkable(heldShadowRefusalKind(type, referenceType)), true, `${type}/${referenceType}`)
+    }
+  }
+  // A posting that has a markable kind of its own keeps it; one with an AUTO-only kind falls back (a row that clears itself would hide a held shadow).
+  assert.equal(heldShadowRefusalKind('STOCK_RECEIPT', 'PurchaseOrder'), 'stock_receipt_journal')
+  assert.equal(heldShadowRefusalKind('TAX_RATE_SYNC', 'TaxRate'), 'held_shadow_prior_attempt')
+  // Every production file that writes a row with the held-shadow reason does so through the resolver (a literal or the default kind would leave null kinds).
+  const writers = productionSources().filter(([, source]) => /held_shadow_prior_attempt|HELD_SHADOW_REFUSAL_REASON/.test(source) && /recordAccountingPostingRefusal|recordRefusalIfAsked|recordHeldShadowRefusal/.test(source))
+  assert.ok(writers.length >= 2, `PRECONDITION: the writers were found (${writers.map(([file]) => file).join(', ')})`)
+  for (const [file, source] of writers) {
+    if (file === 'lib/domain/accounting/posting-refusal-kinds.ts') continue
+    if (file === 'lib/domain/accounting/held-shadow-refusal.ts' || file === 'lib/accounting.ts') {
+      assert.match(source, /heldShadowRefusalKind\(/, `${file} resolves the kind through heldShadowRefusalKind`)
+    } else {
+      assert.match(source, /recordHeldShadowRefusal\(|recordDailyBatchIncumbentEraRefusal\(/, `${file} writes through the shared held-shadow writer`)
+    }
+  }
 })

@@ -357,8 +357,10 @@ export async function queueXeroSync(params: {
           },
         }).catch(() => { /* logging must never turn a refusal into a throw */ })
         // An inbox row for the operator to hand-post against and mark handled (one per posting key).
-        await recordHeldShadowRefusal(db as unknown as PostingRefusalClient, accountingPostingKey(params), verdict.syncLogId)
-        return { queued: false, reason: 'refused' }
+        const heldRow = await recordHeldShadowRefusal(db as unknown as PostingRefusalClient, accountingPostingKey(params), verdict.syncLogId)
+        // heldShadow: a site that reports this refusal keeps the row written above (its remedy and reason) instead of overwriting it, but only when that row was
+        // actually written; otherwise the site writes its own, as before.
+        return heldRow?.recorded ? { queued: false, reason: 'refused', heldShadow: true } : { queued: false, reason: 'refused' }
       }
       // REFUSED, not decided: a failed attempt that may have landed. The posting is still owed and the
       // caller must not read this as success.

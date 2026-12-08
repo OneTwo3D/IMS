@@ -196,12 +196,22 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'DAILY_BATCH_TRANSIT_RECONCILIATION', referenceType: 'DailyBatch', clearing: 'cancelled',
     how: 'IMS did not post the Stock in Transit reconciliation sweep for work of the parallel run: a shadow record of the same batch shows IMS held it while the incumbent writer owned the work, so it may already be in the accounting system. IMS does not retry it: check the accounting system for the journal before anything is done about it.',
   },
+  // ── manual, held shadow: the fallback for a posting refused over a shadow that has no kind of its own ──────────────────────────────────
+  // Named by its refusing SITE only (the held-shadow refusal writers pass it through `heldShadowRefusalKind`); no posting type is `HELD_SHADOW`, so the
+  // enqueue's default never returns it. It exists so EVERY held-shadow inbox row can be taken and marked handled, whatever its posting type.
+  held_shadow_prior_attempt: {
+    type: 'HELD_SHADOW', referenceType: '*', clearing: 'manual',
+    how: 'The posting was refused because a shadow record shows IMS held the same work while the incumbent writer owned it, so it may already be in the accounting system, and nothing in IMS raises it again. Taking it for hand posting and marking it handled (which also stops IMS ever posting it) is for the case where the accounting system proves to lack it and it was posted by hand.',
+  },
 } as const satisfies Record<string, KindSpec>
 
 export type PostingRefusalKind = keyof typeof POSTING_REFUSAL_KINDS
 
 /** Kinds only a refusing SITE names (through `refusalKindOverride`); `defaultPostingRefusalKind` never returns them, so they may share a posting with a markable kind. */
-export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim']
+export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim', 'held_shadow_prior_attempt']
+
+/** Kinds whose remedy FORBIDS a hand post, so the inbox sink does not put the take-and-check preamble in front of it (held_shadow_prior_attempt's remedy invites a hand post, so it keeps the preamble). */
+export const FORBIDS_HAND_POST_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim']
 
 /**
  * The kind a row recorded by the ENQUEUE ITSELF gets (the facade's chart/document refusal, and the
@@ -230,6 +240,16 @@ export function defaultPostingRefusalKind(
   // kind; every such site reports or records one (tests/accounting/posting-refusal-kinds.test.ts).
   const markable = matches.filter(([, spec]) => spec.clearing !== 'auto')
   return markable.length > 0 ? markable[0]![0] : null
+}
+
+/**
+ * The kind of an exception-inbox row written because a SHADOW occupies the posting: the posting's own default kind where it has a markable one, else the
+ * dedicated `held_shadow_prior_attempt` kind. Never null and never AUTO, so the operator can always take the row for hand posting and mark it handled
+ * (the refusal's own remedy tells them to), whatever the posting type (a follow-up, a delete, a void, a stock allocation...).
+ */
+export function heldShadowRefusalKind(type: string, referenceType: string): PostingRefusalKind {
+  const byDefault = defaultPostingRefusalKind(type, referenceType)
+  return byDefault !== null && postingRefusalMarkable(byDefault) ? byDefault : 'held_shadow_prior_attempt'
 }
 
 /** How a row clears. `null` (an unclassified or legacy row) is never markable — fail closed. */
