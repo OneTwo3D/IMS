@@ -1011,12 +1011,14 @@ export async function pushStockToWc(options?: PushStockOptions): Promise<StockSy
     completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY))),
     dirtyRows.map((r) => ({ wcOrderId: r.wcOrderId, snapshot: parseDirtySnapshot(r.lines, r.lineStatus), deletedConfirmed: r.deletedConfirmedAt !== null })),
   )
-  if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0)) {
+  if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0 || held.deletedFlagClearedDirty.length > 0 || held.byIdAskedDirty.length > 0)) {
     await commitDirtyOrderOutcome(db, syncVersion, {
       tokenOf: new Map(dirtyRows.map((r) => [r.wcOrderId, r.token])),
       settled: held.settledDirtyWcOrderIds,
       refreshed: held.refreshedDirty,
       deletedConfirmed: held.deletedConfirmedDirty,
+      deletedFlagCleared: held.deletedFlagClearedDirty,
+      byIdAsked: held.byIdAskedDirty,
     }).catch(() => false)
   }
   if (held.ok && held.completedHistoryCoveredAtMs !== null) {

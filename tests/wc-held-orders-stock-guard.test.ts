@@ -589,3 +589,19 @@ test('only the explicit order-id 404 counts as "no such order"', () => {
   assert.equal(isWcOrderNotFoundError('WC API error: 500 Internal'), false)
   assert.equal(isWcOrderNotFoundError('WC fetch threw: TimeoutError'), false)
 })
+
+test('a flagged entry WooCommerce returns live is reported so its flag is cleared; a by-id answer that is not a 404 is reported as asked (budget rotation)', async () => {
+  const live = await loadWcHeldUnitsByProduct(dirtyDeps({ dirty: { '9': heldOrder(9, 'processing', [11, 0, 3]) } }).d, BOUND, [{ wcOrderId: '9', snapshot: null, deletedConfirmed: true }])
+  assert.ok(live.ok)
+  assert.deepEqual(live.deletedFlagClearedDirty, ['9'])
+  const trashed = await loadWcHeldUnitsByProduct({ ...dirtyDeps({ dirty: {} }).d, fetchOrderById: async () => ({ data: { status: 'trash' } }) }, BOUND, fresh('9'))
+  assert.ok(trashed.ok)
+  assert.deepEqual(trashed.byIdAskedDirty, ['9'])
+  assert.deepEqual(trashed.deletedConfirmedDirty, [])
+})
+
+test('the units acknowledgement is needed for every status the guard charges and for an unknown one, not for a status WooCommerce already restored', async () => {
+  const { dirtyOrderNeedsUnitsAcknowledgement } = await import('@/lib/connectors/woocommerce/sync/stock-dirty-orders')
+  for (const s of ['completed', 'processing', 'on-hold', null]) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), true, String(s))
+  for (const s of ['cancelled', 'refunded', 'failed', 'pending']) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), false, s)
+})

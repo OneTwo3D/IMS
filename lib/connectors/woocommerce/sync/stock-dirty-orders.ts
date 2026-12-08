@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { Prisma } from '@/app/generated/prisma/client'
 import type { db } from '@/lib/db'
 import { WC_SETTINGS_VERSION_KEY, WC_SYNC_ADVISORY_LOCK_KEY } from '../sync-lock'
-import type { DirtyOrderSnapshot, HeldLine } from './stock-held-orders'
+import { WC_HELD_STATUS_SET, type DirtyOrderSnapshot, type HeldLine } from './stock-held-orders'
 
 /**
  * THE DIRTY-ORDER RECORD. The covered-history boundary (stock-held-orders.ts) lets the stock guard omit an old completed order because IMS
@@ -67,7 +67,7 @@ export async function loadDirtyOrdersForGuard(database: Pick<typeof db, 'wcStock
 export async function commitDirtyOrderOutcome(
   database: DirtyDb,
   syncVersion: string,
-  outcome: { tokenOf: ReadonlyMap<string, string>; settled: readonly string[]; refreshed: readonly DirtyOrderSnapshot[]; deletedConfirmed?: readonly string[] },
+  outcome: { tokenOf: ReadonlyMap<string, string>; settled: readonly string[]; refreshed: readonly DirtyOrderSnapshot[]; deletedConfirmed?: readonly string[]; deletedFlagCleared?: readonly string[]; byIdAsked?: readonly string[] },
 ): Promise<boolean> {
   return database.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
@@ -94,8 +94,29 @@ export async function commitDirtyOrderOutcome(
       if (token === undefined) continue
       await tx.wcStockDirtyOrder.updateMany({ where: { wcOrderId, token, syncVersion, deletedConfirmedAt: null }, data: { deletedConfirmedAt: now } })
     }
+    // WooCommerce returned a flagged order live after all: it exists, so the flag goes (token CAS).
+    for (const wcOrderId of outcome.deletedFlagCleared ?? []) {
+      const token = outcome.tokenOf.get(wcOrderId)
+      if (token === undefined) continue
+      await tx.wcStockDirtyOrder.updateMany({ where: { wcOrderId, token, syncVersion }, data: { deletedConfirmedAt: null } })
+    }
+    // Asked by id without a confirmed 404 (a trashed order, a failed read): stamp it checked so the by-id budget rotates to the others.
+    for (const wcOrderId of outcome.byIdAsked ?? []) {
+      const token = outcome.tokenOf.get(wcOrderId)
+      if (token === undefined) continue
+      await tx.wcStockDirtyOrder.updateMany({ where: { wcOrderId, token, syncVersion, deletedConfirmedAt: null }, data: { checkedAt: now } })
+    }
     return true
   })
+}
+
+/**
+ * Whether clearing an entry needs the operator's units acknowledgement. A snapshot's status is one the guard charges (on-hold, processing,
+ * completed: WooCommerce took the units off and deleting the order does not give them back), and a never-read entry's status is unknown, so both
+ * need it. Only a status the guard does not charge (WooCommerce already restored the stock) clears on the single confirm.
+ */
+export function dirtyOrderNeedsUnitsAcknowledgement(status: string | null): boolean {
+  return status === null || WC_HELD_STATUS_SET.has(status)
 }
 
 export type ConfirmDeletedResult = { ok: true; wcOrderId: string; orderId: string } | { ok: false; error: string }
@@ -108,15 +129,22 @@ export type ConfirmDeletedResult = { ok: true; wcOrderId: string; orderId: strin
  */
 export async function confirmWcDirtyOrderDeleted(
   database: DirtyDb,
-  input: { id: string; actor: { id: string; role: string } },
+  input: { id: string; actor: { id: string; role: string }; /** The operator's second acknowledgement: the units are physically back in stock or IMS stock was corrected by an adjustment. */ acknowledgedUnitsBack?: boolean },
 ): Promise<ConfirmDeletedResult> {
   if (input.actor.role !== 'ADMIN') return { ok: false, error: 'Only an administrator can confirm that a WooCommerce order was deleted.' }
   const { logActivityInTransaction } = await import('@/lib/activity-log')
   return database.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
     const row = await tx.wcStockDirtyOrder.findUnique({ where: { id: input.id } })
+    const currentVersion = (await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY }, select: { value: true } }))?.value ?? '0'
+    if (row && row.syncVersion !== currentVersion) return { ok: false as const, error: 'This entry belongs to a previous WooCommerce connection and no longer charges anything. Reload the page.' }
     if (!row) return { ok: false as const, error: 'This entry no longer exists (it may already have been confirmed).' }
     if (row.deletedConfirmedAt === null) return { ok: false as const, error: 'IMS has not confirmed that WooCommerce answers "no such order" for this entry, so it cannot be cleared here.' }
+    const snapshot = parseDirtySnapshot(row.lines, row.lineStatus)
+    const ackRequired = dirtyOrderNeedsUnitsAcknowledgement(snapshot?.status ?? null)
+    if (ackRequired && input.acknowledgedUnitsBack !== true) {
+      return { ok: false as const, error: `WooCommerce last showed this order as ${snapshot?.status ?? 'unknown (never read)'}: its units are not given back by deleting it. Confirm that the units are physically back in stock, or that IMS stock was corrected by a stock adjustment, before clearing it.` }
+    }
     const removed = await tx.wcStockDirtyOrder.deleteMany({ where: { id: row.id, token: row.token, deletedConfirmedAt: { not: null } } })
     if (removed.count !== 1) return { ok: false as const, error: 'This entry changed while you were confirming it. Reload the page and check it again.' }
     await logActivityInTransaction(tx, {
@@ -127,7 +155,7 @@ export async function confirmWcDirtyOrderDeleted(
       tag: 'sync',
       level: 'WARNING',
       description: `Operator confirmed WooCommerce order ${row.wcOrderId} (IMS order ${row.orderId}) is deleted in WooCommerce; its stock-guard hold was cleared and positive stock pushes no longer wait on it`,
-      metadata: { wcOrderId: row.wcOrderId, orderId: row.orderId, releasedAt: row.releasedAt.toISOString(), deletedConfirmedAt: row.deletedConfirmedAt.toISOString() },
+      metadata: { snapshotStatus: snapshot?.status ?? null, snapshotLines: snapshot?.lines.map((l) => ({ sku: l.sku, productId: l.productId, variationId: l.variationId, quantity: l.quantity })) ?? null, unitsAcknowledgedBack: ackRequired ? true : null, acknowledgementRequired: ackRequired, wcOrderId: row.wcOrderId, orderId: row.orderId, releasedAt: row.releasedAt.toISOString(), deletedConfirmedAt: row.deletedConfirmedAt.toISOString() },
     })
     return { ok: true as const, wcOrderId: row.wcOrderId, orderId: row.orderId }
   })

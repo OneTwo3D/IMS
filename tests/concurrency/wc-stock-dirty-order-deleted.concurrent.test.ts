@@ -112,7 +112,9 @@ test('404 flags the row and the exception is visible, pushes stay held; operator
       assert.equal(second.deletedConfirmedDirty.length, 0, 'a flagged row is not asked again')
       assert.ok(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: seeded.id } }), 'nothing cleared automatically')
 
-      const done = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: ADMIN(userId) })
+      const noAck = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: ADMIN(userId) })
+      assert.equal(noAck.ok, false, 'a never-read (unknown status) entry needs the units acknowledgement')
+      const done = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: ADMIN(userId), acknowledgedUnitsBack: true })
       assert.equal(done.ok, true)
       assert.equal(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: seeded.id } }), null, 'row cleared')
       const audit = await rig.db.activityLog.findFirst({ where: { action: 'wc_stock_dirty_order_confirmed_deleted', entityId: seeded.wcOrderId } })
@@ -144,7 +146,7 @@ test('a 5xx or timeout on the by-id read leaves the row unflagged and behaving a
       const timeout = await guardRun(rig, { error: 'WC fetch threw: TimeoutError: timed out' })
       assert.equal(timeout.incomplete, true)
       assert.equal((await rig.db.wcStockDirtyOrder.findUnique({ where: { id: seeded.id } }))?.deletedConfirmedAt, null)
-      const refused = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: ADMIN('x') })
+      const refused = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: ADMIN('x'), acknowledgedUnitsBack: true })
       assert.equal(refused.ok, false, 'an unconfirmed row cannot be cleared by hand')
       assert.ok(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: seeded.id } }))
     })
@@ -164,7 +166,7 @@ test('a non-admin cannot confirm; a re-release of the order resets the flag', { 
       rowId = seeded.id
       await guardRun(rig, NOT_FOUND)
       for (const role of ['MANAGER', 'WAREHOUSE', 'FINANCE', 'READONLY', '']) {
-        const refused = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: { id: 'u', role } })
+        const refused = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: seeded.id, actor: { id: 'u', role }, acknowledgedUnitsBack: true })
         assert.equal(refused.ok, false)
       }
       assert.ok(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: seeded.id } }), 'the row is untouched')
@@ -194,6 +196,64 @@ test('a non-admin cannot confirm; a re-release of the order resets the flag', { 
     })
   } finally {
     if (rowId) await rig.db.wcStockDirtyOrder.deleteMany({ where: { id: rowId } })
+    await rig.db.$disconnect()
+    await rig.pool.end()
+  }
+})
+
+test('a completed snapshot needs the units acknowledgement (recorded in the audit); a cancelled one clears on the single confirm; the wrong generation and a live-returned order are handled', { skip }, async () => {
+  const rig = await openRig()
+  const ids: string[] = []
+  let userId: string | undefined
+  try {
+    await withVersion(rig, async () => {
+      userId = await seedUser(rig, 'ADMIN')
+      const lines = [{ productId: 11, variationId: 0, sku: 'SKU-A', quantity: 3 }]
+      const mk = async (status: string, version = VERSION) => {
+        const wcOrderId = `8${Math.floor(Math.random() * 1e9)}`
+        const row = await rig.db.wcStockDirtyOrder.create({ data: { wcOrderId, orderId: randomUUID(), token: randomUUID(), syncVersion: version, lines, lineStatus: status, deletedConfirmedAt: new Date() } })
+        ids.push(row.id)
+        return { id: row.id, wcOrderId }
+      }
+      const completed = await mk('completed')
+      const refused = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: completed.id, actor: ADMIN(userId) })
+      assert.equal(refused.ok, false)
+      assert.match(refused.ok ? '' : refused.error, /not given back/)
+      assert.ok(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: completed.id } }), 'row kept')
+      const ok = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: completed.id, actor: ADMIN(userId), acknowledgedUnitsBack: true })
+      assert.equal(ok.ok, true)
+      const audit = await rig.db.activityLog.findFirst({ where: { action: 'wc_stock_dirty_order_confirmed_deleted', entityId: completed.wcOrderId } })
+      const meta = audit?.metadata as Record<string, unknown>
+      assert.equal(meta.snapshotStatus, 'completed')
+      assert.equal(meta.unitsAcknowledgedBack, true)
+      assert.deepEqual((meta.snapshotLines as Array<{ sku: string; quantity: number }>).map((l) => [l.sku, l.quantity]), [['SKU-A', 3]])
+
+      const cancelled = await mk('cancelled')
+      assert.equal((await rig.confirmWcDirtyOrderDeleted(rig.db, { id: cancelled.id, actor: ADMIN(userId) })).ok, true, 'single confirm where WooCommerce gave the stock back')
+
+      const old = await mk('cancelled', 'some-old-generation')
+      const wrong = await rig.confirmWcDirtyOrderDeleted(rig.db, { id: old.id, actor: ADMIN(userId), acknowledgedUnitsBack: true })
+      assert.equal(wrong.ok, false, 'an old-generation entry is refused')
+      assert.ok(await rig.db.wcStockDirtyOrder.findUnique({ where: { id: old.id } }))
+
+      // WooCommerce returns a flagged order live: the flag goes.
+      const live = await mk('processing')
+      const rows = await rig.loadDirtyOrdersForGuard(rig.db, VERSION)
+      const liveRow = rows.find((r) => r.wcOrderId === live.wcOrderId)!
+      const returned = await rig.loadWcHeldUnitsByProduct(
+        { ...storeDeps(rig, NOT_FOUND), findProducts: async () => [{ id: 'p1', sku: 'SKU-A', type: 'SIMPLE', externalProductId: 11, components: [] }], fetchOrdersPage: async (p) => ('include' in p ? { data: [{ id: Number(live.wcOrderId), status: 'processing', line_items: [{ product_id: 11, variation_id: 0, quantity: 3, sku: 'SKU-A' }] }], totalItems: null } : { data: [], totalItems: 0 }) },
+        BOUND, [{ wcOrderId: live.wcOrderId, snapshot: null, deletedConfirmed: true }],
+      )
+      assert.ok(returned.ok)
+      await rig.commitDirtyOrderOutcome(rig.db, VERSION, { tokenOf: new Map([[liveRow.wcOrderId, liveRow.token]]), settled: returned.settledDirtyWcOrderIds, refreshed: returned.refreshedDirty, deletedFlagCleared: returned.deletedFlagClearedDirty, byIdAsked: returned.byIdAskedDirty })
+      const kept = await rig.db.wcStockDirtyOrder.findUnique({ where: { id: live.id } })
+      assert.ok(kept, 'a live held order stays on the list')
+      assert.equal(kept.deletedConfirmedAt, null, 'flag cleared when Woo returns the order')
+      await rig.db.activityLog.deleteMany({ where: { entityId: { in: [completed.wcOrderId, cancelled.wcOrderId] } } })
+    })
+  } finally {
+    await rig.db.wcStockDirtyOrder.deleteMany({ where: { id: { in: ids } } })
+    if (userId) await rig.db.user.deleteMany({ where: { id: userId } }).catch(() => {})
     await rig.db.$disconnect()
     await rig.pool.end()
   }

@@ -208,6 +208,10 @@ export type WcHeldUnitsResult =
        * on the entry so an operator can confirm the deletion; the entry is NOT settled and keeps holding positive pushes until they do.
        */
       deletedConfirmedDirty: string[]
+      /** Flagged entries WooCommerce returned live this run: the caller clears the flag (the order exists after all). */
+      deletedFlagClearedDirty: string[]
+      /** Entries asked by id this run without a confirmed 404 (trashed, failed read): the caller stamps them checked so the budget rotates. */
+      byIdAskedDirty: string[]
     }
   | { ok: false; reason: string }
 
@@ -391,6 +395,8 @@ async function walkOrders(deps: WcHeldUnitsDeps, label: string, filter: Record<s
 }
 
 const HOLDING_OR_COMPLETED = new Set<string>([...WC_STOCK_HOLDING_ORDER_STATUSES, 'completed'])
+/** The statuses the dirty-order guard charges (units taken off by WooCommerce that deleting the order does not give back). */
+export const WC_HELD_STATUS_SET: ReadonlySet<string> = HOLDING_OR_COMPLETED
 
 const pseudoOrder = (id: string, snapshot: { status: string; lines: HeldLine[] }): WcFullOrder => ({
   id: Number(id),
@@ -412,6 +418,8 @@ async function recheckDirtyOrders(
   refreshed: DirtyOrderSnapshot[],
   reasons: string[],
   deletedConfirmed: string[],
+  flagCleared: string[],
+  byIdAsked: string[],
 ): Promise<void> {
   const seen = new Set<string>()
   const entries = dirtyInput.filter((e) => e.wcOrderId !== '' && !seen.has(e.wcOrderId) && seen.add(e.wcOrderId))
@@ -458,6 +466,7 @@ async function recheckDirtyOrders(
           try {
             const byId = await deps.fetchOrderById(e.wcOrderId)
             if (byId.notFound === true) deletedConfirmed.push(e.wcOrderId)
+            else byIdAsked.push(e.wcOrderId)
           } catch { /* a failed confirmation is a fetch failure: the entry behaves as it always did */ }
         }
         fromSnapshot(e)
@@ -467,6 +476,7 @@ async function recheckDirtyOrders(
         settled.add(e.wcOrderId)
         continue
       }
+      if (e.deletedConfirmed) flagCleared.push(e.wcOrderId)
       pending.add(e.wcOrderId)
       const lines = toLines(order)
       if (lines !== null) refreshed.push({ wcOrderId: e.wcOrderId, status: String(order.status), lines })
@@ -499,7 +509,9 @@ export async function loadWcHeldUnitsByProduct(
   const pendingDirty = new Set<string>()
   const refreshedDirty: DirtyOrderSnapshot[] = []
   const deletedConfirmedDirty: string[] = []
-  await recheckDirtyOrders(deps, dirtyOrders, orders, settledDirty, pendingDirty, refreshedDirty, incompleteReasons, deletedConfirmedDirty)
+  const deletedFlagClearedDirty: string[] = []
+  const byIdAskedDirty: string[] = []
+  await recheckDirtyOrders(deps, dirtyOrders, orders, settledDirty, pendingDirty, refreshedDirty, incompleteReasons, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty)
   const truncated = incompleteReasons.length > 0
   const completedIds = new Set(completed.orders.map((o) => String(o?.id ?? '')))
   let completedSettled = true
@@ -520,7 +532,7 @@ export async function loadWcHeldUnitsByProduct(
   const blockedProductIds = new Set<string>()
   if (allLines.length === 0) {
     for (const id of pendingDirty) settledDirty.add(id) // held but nothing on it: nothing to charge
-    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty }
+    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
   }
 
   const externalIds = [...new Set(allLines.flatMap((l) => [l.variationId, l.productId]).filter((n) => n > 0))]
@@ -541,5 +553,5 @@ export async function loadWcHeldUnitsByProduct(
   if (unresolvedParents.size > 0) {
     for (const id of await deps.findVariationIdsByParentExternalId([...unresolvedParents])) blockedProductIds.add(id)
   }
-  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty }
+  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
 }
