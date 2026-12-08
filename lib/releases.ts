@@ -14,6 +14,33 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.6.0',
+    date: '2026-12-08',
+    title: 'Parallel-run follow-ups: held unknown-ASN booked-in events can be discarded, the align-down hold keys on receipt-line warehouses, and every held-shadow refusal leaves a handleable exception',
+    summary: 'Release with operator actions: stop the service, run the 1 migration, then start the new build. The migration is not purely additive: it widens the CHECK constraint on wms_inbound_receipt_events.processingStatus to also allow DISCARDED (every existing row stays valid). Every new switch ships off. No new pre-deploy query.',
+    userMessage: 'IMS 5.6 follows up the parallel run: a booked-in event for an ASN IMS does not know, while ASN creation is held, is listed in Integrations > Exceptions and an Admin can discard it, and every accounting posting refused because a shadow holds it leaves an exception you can mark handled. Administrators: deploy by stopping the service, running the migration (1, it widens a database constraint) and starting the new build.',
+    userHighlights: [
+      'Warehouse: a booked-in event for an unknown ASN while ASN creation is held shows in Integrations > Exceptions, and an Admin can discard it (audited; nothing is applied to stock or written to Mintsoft).',
+      'Warehouse: the align-down hold for a part-received purchase order while ASN creation is held follows the warehouse chosen on each receipt line.',
+      'Accounting: every posting refused because a shadow holds it leaves a Sync exceptions entry you can mark handled, and a later report no longer overwrites its reason.',
+    ],
+    technicalHighlights: [
+      'Migration: 20261208120000_wms_receipt_event_discarded_status widens wms_inbound_receipt_events_processing_status_check to allow DISCARDED (NOT VALID then VALIDATE; a strict superset, so not purely additive).',
+      'DISCARDED is terminal: no retry, no dead-letter, a redelivery is a duplicate; booked-in event writes are compare-and-set on status not DISCARDED.',
+      'Held-shadow refusals record an exception-inbox entry for every refused kind, follow-ups included; an edited invoice, bill or credit note is held when only the shadow sync row exists.',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migrations, then start the new build. This release adds 1 migration since 5.5.0.',
+      'The migration is NOT purely additive: 20261208120000_wms_receipt_event_discarded_status widens the CHECK constraint wms_inbound_receipt_events_processing_status_check to also allow the new processingStatus value DISCARDED (NOT VALID, then VALIDATE; every existing row stays valid).',
+      'Rollback: the schema is safe to leave as it is, but an older build does not know DISCARDED and would treat or reopen a discarded event as unprocessed. Before a rollback run: select count(*) from wms_inbound_receipt_events where "processingStatus"=\'DISCARDED\'. Do not revert the migration: re-narrowing the constraint fails while any DISCARDED row exists.',
+      'Every new switch ships OFF and stays off until the owner decides otherwise. This release adds no new switch.',
+      'Parallel run: a booked-in event for an ASN IMS does not know, while ASN creation is held, is listed in Integrations > Exceptions and an Admin can discard it (audited; nothing is applied to stock or written to Mintsoft; not retried, not dead-lettered when ASN creation goes live).',
+      'Warehouse: the align-down hold for a part-received purchase order while ASN creation is held now keys on the warehouse chosen on each receipt line.',
+      'Accounting parallel run: every posting refused because a shadow holds it leaves a Sync exceptions entry to take for hand posting and mark handled.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.5.0',
     date: '2026-12-08',
     title: 'Parallel-run shadow occupancy for every shadow and the daily-batch guard, a live operator exit for rows queued before the cut-off, Mintsoft kit amendment follow-ups, store-credit allocation marker, and first-load snapshot and rehearsal restore improvements',
