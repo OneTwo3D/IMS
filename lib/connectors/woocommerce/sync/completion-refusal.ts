@@ -109,15 +109,20 @@ export async function resolveWcCompletionRefusal(orderId: string): Promise<numbe
  */
 export async function resolveWcCompletionRefusalIfNewer(orderId: string, eventAt: Date | null): Promise<number> {
   if (!eventAt) return 0
-  const row = await db.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: orderId }, select: { id: true, payload: true } })
-  if (!row) return 0
-  const parked = row.payload as { refusedEventAt?: string | null; refusal?: string } | null
-  // A reopen the retry parked for an OPERATOR is never settled by a later store event: the goods are still recorded as having left, and only the operator may release the fence.
-  if (parked?.refusal === WC_REOPENED_OPERATOR_DECISION_REFUSAL) return 0
-  const refused = parked?.refusedEventAt
-  if (refused && !(eventAt > new Date(refused))) return 0
-  const result = await db.shoppingSyncLog.updateMany({ where: { id: row.id, ...openWcCompletionRefusalWhere() }, data: { status: 'SYNCED', syncedAt: new Date() } })
-  return result.count
+  // Read, compare and close under the SAME order row lock the raise path takes: a newer refusing event cannot refresh the row between the read
+  // and the close (it waits for this transaction, then re-reads the row's current state), so an older settling event never drops a live refusal.
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+    const row = await tx.shoppingSyncLog.findFirst({ where: { ...openWcCompletionRefusalWhere(), entityId: orderId }, select: { id: true, payload: true } })
+    if (!row) return 0
+    const parked = row.payload as { refusedEventAt?: string | null; refusal?: string } | null
+    // A reopen the retry parked for an OPERATOR is never settled by a later store event: the goods are still recorded as having left, and only the operator may release the fence.
+    if (parked?.refusal === WC_REOPENED_OPERATOR_DECISION_REFUSAL) return 0
+    const refused = parked?.refusedEventAt
+    if (refused && !(eventAt > new Date(refused))) return 0
+    const result = await tx.shoppingSyncLog.updateMany({ where: { id: row.id, ...openWcCompletionRefusalWhere() }, data: { status: 'SYNCED', syncedAt: new Date() } })
+    return result.count
+  })
 }
 
 export type OpenWcCompletionRefusal = {
