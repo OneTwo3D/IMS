@@ -181,6 +181,44 @@ test('the recreate sweep: a batch whose posting key an operator marked handled i
   assert.ok(errors.some((e) => e.includes(handledRef) && /handled by hand/.test(e)), `the handled batch is reported: ${errors.join('; ')}`)
   assert.equal(await count(handledRef), 0, 'the handled batch is not rebuilt')
   assert.equal(await count(okRef), 1, 'the rest of the sweep carried on')
+  // [mutation: drop the once-per-key marker] A SECOND nightly run is quiet about the same handled batch: no error line, no second marker, still not rebuilt.
+  const second = await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  assert.equal(second.filter((e) => e.includes(handledRef)).length, 0, `the handled batch is not re-reported: ${second.join('; ')}`)
+  assert.equal(await s.db.activityLog.count({ where: { action: 'daily_batch_recreate_suppressed_handled_by_hand', entityId: handledRef } }), 1, 'reported once')
+  assert.equal(await count(handledRef), 0, 'and still not rebuilt')
+})
+
+test('the recreate sweep: a hand-post claim keeps its postponement record (it is no longer rolled back), the batch is offered again every night but reported once, and ending the claim lets it rebuild', async () => {
+  const { recreateMissingDailyBatchLogs } = await import('@/lib/connectors/xero/daily-sync')
+  const day = new Date().toISOString().slice(0, 10)
+  const claimedRef = `A1-${day}-c1a1c1a1`
+  await s.db.salesOrder.create({
+    data: {
+      orderNumber: `DBIE-CLM-${Date.now()}`, status: 'ALLOCATED', paidAt: new Date(), revenueDeferredDate: new Date(`${day}T06:00:00Z`), revenueDeferredBatchRef: claimedRef, unearnedRevenueAmount: 100,
+      customerName: 'Pat Example', customerEmail: 'pat@example.com', currency: 'GBP',
+      shippingAddress: { line1: '1 Test Street', city: 'Leeds', postcode: 'LS1 1AA', country: 'GB' },
+      subtotalForeign: 100, totalForeign: 100, subtotalBase: 100, totalBase: 100,
+      lines: { create: [{ description: 'Widget', sku: 'DBIE-CLM-1', qty: 1, unitPriceForeign: 100, unitPriceBase: 100, totalForeign: 100, totalBase: 100 }] },
+    },
+    select: { id: true },
+  })
+  const key = { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceType: 'DailyBatch', referenceId: claimedRef, scope: '' }
+  await s.db.accountingPostingRefusal.create({
+    data: { ...key, kind: 'daily_batch_revenue_deferral_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', handPostClaimedAt: new Date(), handPostClaimedBy: 'operator' } as never,
+  })
+  const settings = { xero_sales_account: '200', xero_unearned_revenue_account: '820' }
+  const count = () => s.db.accountingSyncLog.count({ where: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: claimedRef } })
+  const deferred = async () => (await s.db.accountingPostingRefusal.findFirstOrThrow({ where: { referenceId: claimedRef }, select: { handPostDeferredCount: true } })).handPostDeferredCount
+  const first = await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  assert.ok(first.some((e) => e.includes(claimedRef) && /hand-post claim/.test(e)), first.join('; '))
+  assert.equal(await deferred(), 1, 'the postponement record committed (it used to roll back with the sweep transaction)')
+  const second = await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  assert.equal(second.filter((e) => e.includes(claimedRef)).length, 0, 'reported once')
+  assert.equal(await deferred(), 2, 'but every night\'s postponement is still recorded')
+  assert.equal(await count(), 0, 'nothing rebuilt while the claim is held')
+  await s.db.accountingPostingRefusal.updateMany({ where: { referenceId: claimedRef }, data: { handPostClaimedAt: null, handPostClaimedBy: null } })
+  await recreateMissingDailyBatchLogs(settings as never, 'GBP', [], null)
+  assert.equal(await count(), 1, 'once the claim ends the batch is rebuilt')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
