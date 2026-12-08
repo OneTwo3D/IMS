@@ -1571,6 +1571,35 @@ test('no-refund close M-B (mixed scope): a scope the application\'s shipments co
   }
 })
 
+test('no-refund close: an unsafe line snapshot (create with no trusted read-back) blocks only until the whole sent scope is despatched; partial despatch and a live amend lease still refuse', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    const shipment = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, status: 'SHIPPED' }, select: { id: true, warehouseId: true } })
+    const link = await rig.db.wmsOrderPushLink.create({
+      data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'MS-U', state: 'SYNCED', attempts: 1, pushedAt: new Date(), scopeMode: 'MIXED', scopeVersion: 1, pushWarehouseId: shipment.warehouseId, despatchSettledAt: new Date(), lineSnapshotUnsafeAt: new Date() },
+    })
+    // Partial: the warehouse was sent 4 units, 2 despatched -> still refused with the unsafe mark.
+    await rig.db.wmsOrderPushScopeLine.create({ data: { linkId: link.id, scopeVersion: 1, orderLineId: fx.lineId, sku: 'x', quantity: 4 } })
+    await recordWmsDespatch(rig, link.id, 1, [shipment.id], `${link.id}:1`)
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    // Full sent scope despatched, but an amend lease is live -> refused.
+    await rig.db.wmsOrderPushScopeLine.updateMany({ where: { linkId: link.id }, data: { quantity: 2 } })
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: 'amend-1', amendLeaseExpiresAt: new Date(Date.now() + 600_000), lineSnapshotToken: 'amend-1' } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    // An amend of unknown outcome (token kept, lease expired) still refuses.
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseExpiresAt: new Date(Date.now() - 600_000) } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
+    // The create's mark only (no token, no lease), everything sent despatched -> allowed.
+    await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotToken: null } })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 /** A partly shipped order with a SECOND line the warehouse was never sent and IMS never shipped; line 1 (4 units) is fully shipped across two shipments, both journaled. */
 async function fullScopePartlySent(rig: Rig, fixtures: Fixture[]) {
   const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
@@ -1600,7 +1629,7 @@ test('no-refund close MED-1: a whole-order (FULL scope) link, partly sent, with 
   }
 })
 
-test('no-refund close: scope-dirty on a whole-order link (every despatch sets it) does not refuse a close the despatch records support; a frozen scope, a live amend lease or an unsafe snapshot still does; on a MIXED link dirty still refuses', { skip }, async () => {
+test('no-refund close: scope-dirty on a whole-order link (every despatch sets it) does not refuse a close the despatch records support; a frozen scope, a live amend lease or an unsafe snapshot left by an amend of unknown outcome still does; on a MIXED link dirty still refuses', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
   try {
@@ -1612,9 +1641,10 @@ test('no-refund close: scope-dirty on a whole-order link (every despatch sets it
     // Frozen scope (a change the warehouse refused): refused even with everything despatched.
     await set({ scopeDirtyAt: dirty, scopeFrozenAt: dirty, scopeFrozenReason: 'NOT_NEW' })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
-    await set({ scopeFrozenAt: null, scopeFrozenReason: null, lineSnapshotUnsafeAt: dirty })
+    // Unsafe snapshot of an amend of unknown outcome (it keeps its token): refused. (The create's own mark, no token, is covered by its own test.)
+    await set({ scopeFrozenAt: null, scopeFrozenReason: null, lineSnapshotUnsafeAt: dirty, lineSnapshotToken: 'amend-unknown' })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
-    await set({ lineSnapshotUnsafeAt: null, amendLeaseOwner: 'amend-pass', amendLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) })
+    await set({ lineSnapshotUnsafeAt: null, lineSnapshotToken: null, amendLeaseOwner: 'amend-pass', amendLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) })
     await assert.rejects(closeOrder(rig, fx.orderId), /Check with the warehouse first/)
     // A MIXED link keeps the rule: the amend pass still examines it, so dirty means the part sent may be stale.
     await set({ amendLeaseOwner: null, amendLeaseExpiresAt: null, scopeMode: 'MIXED' })
@@ -2573,11 +2603,11 @@ test('completed-order release action: a SYNCED link dirtied by a REAL despatch i
       assert.match(refused.error ?? '', /could still pick goods/)
       assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'nothing changed')
       // An amend of unknown outcome.
-      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: new Date() } })
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: new Date(), lineSnapshotToken: 'tok' } })
       refused = await releaseWithFreshPlan(actions, fx.orderId, 'amend unknown')
       assert.equal(refused.success, false)
       // Nothing pending: the dirty mark left by the despatch means nothing on a completed, non-mixed link.
-      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: null } })
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: null, lineSnapshotToken: null } })
       const done = await releaseWithFreshPlan(actions, fx.orderId, 'warehouse order fully despatched')
       assert.equal(done.success, true, JSON.stringify(done))
       assert.equal(done.discardedDraftCount, 1)

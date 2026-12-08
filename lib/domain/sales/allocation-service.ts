@@ -3230,7 +3230,7 @@ export const NO_REFUND_CLOSE_ORDER_SELECT = {
     select: {
       id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
-      amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true,
+      amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true, lineSnapshotToken: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
     },
   },
@@ -3346,7 +3346,7 @@ export function noRefundCloseFacts(order: {
   wmsOrderPush: {
     state: string; externalOrderId: string | null; dispatchedCallFloor: number; pushedAt: Date | null; despatchSettledAt: Date | null
     scopeMode: string | null; scopeDirtyAt: Date | null; scopeFrozenAt: Date | null
-    amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null
+    amendLeaseOwner: string | null; amendLeaseExpiresAt: Date | null; lineSnapshotUnsafeAt: Date | null; lineSnapshotToken?: string | null
   } | null
 }, sentScopeDespatched: boolean): NoRefundCloseFacts {
   const link = order.wmsOrderPush
@@ -3363,7 +3363,7 @@ export function noRefundCloseFacts(order: {
         dispatchedCallFloor: link.dispatchedCallFloor,
         pushedAt: link.pushedAt,
         despatchSettledAt: link.despatchSettledAt,
-        scopeOpen: warehouseScopeOpen(link),
+        scopeOpen: warehouseScopeOpen(link, new Date(), sentScopeDespatched),
         sentScopeDespatched,
       }
       : null,

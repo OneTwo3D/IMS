@@ -36,7 +36,7 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
     select: {
       id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
       scopeMode: true, scopeVersion: true, pushWarehouseId: true, scopeDirtyAt: true, scopeFrozenAt: true,
-      amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true,
+      amendLeaseOwner: true, amendLeaseExpiresAt: true, lineSnapshotUnsafeAt: true, lineSnapshotToken: true,
       scopeLines: { select: { scopeVersion: true, orderLineId: true, quantity: true } },
     },
   })
@@ -63,7 +63,7 @@ export async function warehouseMayStillPickRefusal(client: Prisma.TransactionCli
     dispatchedCallFloor: link.dispatchedCallFloor,
     pushedAt: link.pushedAt,
     despatchSettledAt: link.despatchSettledAt,
-    scopeOpen: warehouseScopeOpen(link, now),
+    scopeOpen: warehouseScopeOpen(link, now, sentScopeDespatched),
     sentScopeDespatched,
   }, THEN_DO)
   return verdict.eligible ? null : { acknowledgeable: false, refusal: `The warehouse could still pick goods for this order, so nothing was changed. ${verdict.reason}` }
