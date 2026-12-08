@@ -1225,6 +1225,8 @@ type LinkWrite = {
   externalOrderId?: string | null
   externalOrderNumber?: string | null
   state?: PushState
+  /** Null on every repoint to MERGED: that merge's double-postage check is due. */
+  doublePostageCheckedAt?: Date | null
   attempts?: number
   /** A floor on create calls that may have been dispatched (see WmsOrderPushLink.dispatchedCallFloor). Never a retry count. */
   dispatchedCallFloor?: number
@@ -2355,7 +2357,7 @@ export async function runWmsOrderPushSweepCore(
    */
   const handleMergedSurvivorFound = async (link: WmsPushLinkRef, intent: 'HOLD' | 'CANCEL', number: string | undefined, ts: Date) => {
     if (!link.externalOrderId) return
-    const repoint = { state: 'MERGED' as const, ...(number ? { externalOrderNumber: number } : {}), ...RESET_DISPATCH_FAILURES }
+    const repoint = { state: 'MERGED' as const, doublePostageCheckedAt: null, ...(number ? { externalOrderNumber: number } : {}), ...RESET_DISPATCH_FAILURES }
     const moved = port.updateLinkIfLinked
       ? await port.updateLinkIfLinked(link.id, { state: link.state ?? 'SYNCED', externalOrderId: link.externalOrderId }, repoint)
       : (await port.updateLink(link.id, repoint), true)
@@ -2450,7 +2452,7 @@ export async function runWmsOrderPushSweepCore(
     }
     if (survivor && survivor.externalOrderId !== link.externalOrderId && link.externalOrderId) {
       const repoint = {
-        state: 'MERGED' as const, externalOrderId: survivor.externalOrderId, externalOrderNumber: survivor.externalOrderNumber,
+        state: 'MERGED' as const, doublePostageCheckedAt: null, externalOrderId: survivor.externalOrderId, externalOrderNumber: survivor.externalOrderNumber,
         ...RESET_DISPATCH_FAILURES,
       }
       const moved = port.updateLinkIfLinked
@@ -4391,8 +4393,8 @@ export async function runWmsOrderPushSweepCore(
         // order): nothing was written. The link is re-pointed as MERGED so no later pass amends it, and the change is left for a person.
         if (update.status === 'MERGED_SURVIVOR') {
           const moved = port.updateLinkIfLinked
-            ? await port.updateLinkIfLinked(link.id, { state: 'SYNCED', externalOrderId: link.externalOrderId }, { state: 'MERGED', amendNoticeAt: ts, ...(update.mergedSurvivorNumber ? { externalOrderNumber: update.mergedSurvivorNumber } : {}), ...RESET_DISPATCH_FAILURES, lastAttemptAt: ts, lastError: 'This order\'s change was NOT sent to the WMS: the WMS order is a MERGED order that also holds other orders\' goods, so IMS did not amend it. Apply the change in the WMS by hand.' })
-            : (await port.updateLink(link.id, { state: 'MERGED', amendNoticeAt: ts, ...RESET_DISPATCH_FAILURES, lastAttemptAt: ts, lastError: 'This order\'s change was NOT sent to the WMS: the WMS order is a MERGED order that also holds other orders\' goods, so IMS did not amend it. Apply the change in the WMS by hand.' }), true)
+            ? await port.updateLinkIfLinked(link.id, { state: 'SYNCED', externalOrderId: link.externalOrderId }, { state: 'MERGED', doublePostageCheckedAt: null, amendNoticeAt: ts, ...(update.mergedSurvivorNumber ? { externalOrderNumber: update.mergedSurvivorNumber } : {}), ...RESET_DISPATCH_FAILURES, lastAttemptAt: ts, lastError: 'This order\'s change was NOT sent to the WMS: the WMS order is a MERGED order that also holds other orders\' goods, so IMS did not amend it. Apply the change in the WMS by hand.' })
+            : (await port.updateLink(link.id, { state: 'MERGED', doublePostageCheckedAt: null, amendNoticeAt: ts, ...RESET_DISPATCH_FAILURES, lastAttemptAt: ts, lastError: 'This order\'s change was NOT sent to the WMS: the WMS order is a MERGED order that also holds other orders\' goods, so IMS did not amend it. Apply the change in the WMS by hand.' }), true)
           // o3d-zvec.14: the link was just marked MERGED, as in the other merge paths: flag a possible double postage (best effort, never throws).
           if (moved) await (port.flagDoublePostage ?? flagDoublePostageForMergedLink)(link.id)
           await audit({

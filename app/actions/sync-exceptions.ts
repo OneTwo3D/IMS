@@ -4913,6 +4913,8 @@ export async function clearDoublePostageFlag(orderId: string): Promise<MutationR
         data: { doublePostageAt: null, doublePostageDetail: null },
       })
       if (updated.count === 0) return false
+      // Belt and braces: the operator's judgement closes the check, so nothing can re-evaluate this merge and raise the flag again.
+      await tx.wmsOrderPushLink.updateMany({ where: { orderId, doublePostageCheckedAt: null }, data: { doublePostageCheckedAt: new Date() } })
       await logActivityInTransaction(tx, {
         userId: session.user.id,
         entityType: 'SALES_ORDER',

@@ -4790,6 +4790,10 @@ model WmsOrderPushLink {
   /// (sets both columns back to null; the clear is audited). `doublePostageDetail` is the sentence the operator reads: order numbers and amounts only.
   doublePostageAt       DateTime? @map("double_postage_at")
   doublePostageDetail   String?   @map("double_postage_detail")
+  /// When the double-postage check for this link's CURRENT merge completed (a flag raised, or the check decided there is nothing to raise). Null on a MERGED
+  /// link means the check is still DUE: the repoint that makes a link MERGED clears it, a failed evaluation leaves it null, and the WMS dispatch sweep re-evaluates
+  /// due links. A completed check is never repeated, and clearing a flag by hand does not make it due again. Existing MERGED links were stamped by the migration.
+  doublePostageCheckedAt DateTime? @map("double_postage_checked_at")
   /// The IMS warehouse the warehouse order was created for (the order's ship-from warehouse at create time). A despatch is evidence about
   /// this warehouse only. Null on links created before this column existed (the despatch then falls back to the order's ship-from).
   pushWarehouseId       String?   @map("push_warehouse_id")
@@ -4846,6 +4850,7 @@ model WmsOrderPushLink {
   order               SalesOrder        @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
   @@index([connector, state])
+  @@index([state, doublePostageCheckedAt])
   @@index([dispatchDeadLetteredAt])
   /// o3d-bjc: supports the dispatch reconcile-pass rotation ordering.
   @@index([connector, dispatchReconcileCheckedAt])

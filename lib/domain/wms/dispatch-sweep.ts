@@ -45,7 +45,7 @@ import { isWmsDespatchDateEnabled, isWmsDespatchQuantityCheckEnabled } from '@/l
 import { recordRefusedAction, resolveRefusedActions, REFUSED_ACTION_ENTITY_SALES_ORDER, type RefusedActionInput } from '@/lib/domain/refused-actions'
 import { recordWmsMutationEvent } from './mutation-audit'
 import { proveMergeLineage, type MergeLineageProof } from './merge-lineage'
-import { flagDoublePostageForMergedLink } from './double-postage'
+import { flagDoublePostageForMergedLink, retryDueDoublePostageChecks } from './double-postage'
 
 /**
  * Connector-agnostic WMS dispatch sweep (q66in.1.1/1.5 + G2, hoisted to the generic
@@ -3420,6 +3420,8 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
           externalOrderId: to.externalOrderId,
           externalOrderNumber: to.externalOrderNumber,
           state: 'MERGED',
+          // A new merge: its double-postage check is due again (see double-postage.ts).
+          doublePostageCheckedAt: null,
           dispatchFailureCount: 0,
           dispatchLastError: null,
           dispatchDeadLetteredAt: null,
@@ -3969,6 +3971,9 @@ async function runWmsDispatchSweepLocked(
   try {
     const core = await runWmsDispatchSweepCore(deps, coreOptions)
     counters = core.counters
+    // A merge whose double-postage check failed after the repoint is evaluated again here (bounded, never throws, IMS rows only).
+    const doublePostageRetry = await retryDueDoublePostageChecks(connectorId)
+    if (doublePostageRetry.failed > 0) console.error(`[wms-dispatch-sweep] ${doublePostageRetry.failed} double-postage check(s) failed again and stay due for the next pass`)
     const {
       logs, deltaError, unresolved, deltaWindowTruncated, deltaCoverageIncomplete,
       deltaPreloadServed, deltaAuthoritativeRereads, deltaRowCount,

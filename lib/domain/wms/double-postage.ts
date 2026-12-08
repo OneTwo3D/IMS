@@ -14,6 +14,11 @@
  * (shippingForeign above zero), and at least one OTHER live, non-cancelled order of the group charged it too. It is raised
  * at most once per link (a flag already standing is kept) and is best-effort: a failure is logged, never thrown, so the
  * dispatch and push sweeps are never blocked by it.
+ *
+ * A FAILURE IS NOT A COMPLETED CHECK. The link carries `doublePostageCheckedAt`: the repoint clears it (the check is due), and it is stamped only when the
+ * evaluation COMPLETES (flag raised, or decided not to raise). A database error leaves it null, and `retryDueDoublePostageChecks` (run by the WMS dispatch
+ * sweep) re-evaluates MERGED links whose check is still due, a bounded number per pass. Both writes are compare-and-set, so concurrent evaluations raise
+ * one flag. Only IMS rows are written.
  */
 
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -59,6 +64,9 @@ export function decideDoublePostage(
 /** The slice of a Prisma client (the shared one, or a transaction's) the flag needs. */
 export type DoublePostageClient = Pick<Prisma.TransactionClient, 'wmsOrderPushLink' | 'salesOrder'>
 
+/** Per-pass bound on the recovery sweep. */
+export const DOUBLE_POSTAGE_RETRY_BATCH = 50
+
 /**
  * The flag evaluation on the GIVEN client, THROWING on a database error: a caller inside a transaction wants the failure to abort the write, not to
  * be swallowed after the write committed. Returns whether a flag was raised.
@@ -66,9 +74,21 @@ export type DoublePostageClient = Pick<Prisma.TransactionClient, 'wmsOrderPushLi
 export async function raiseDoublePostageForMergedLink(client: DoublePostageClient, linkId: string): Promise<boolean> {
   const link = await client.wmsOrderPushLink.findUnique({
     where: { id: linkId },
-    select: { id: true, orderId: true, connector: true, externalOrderId: true, externalOrderNumber: true, doublePostageAt: true },
+    select: { id: true, orderId: true, connector: true, state: true, externalOrderId: true, externalOrderNumber: true, doublePostageAt: true },
   })
-  if (!link || !link.externalOrderId || link.doublePostageAt) return false
+  // Only a link that is MERGED is evaluated, and nothing is stamped for any other state: a requeued / released link has no merge to judge.
+  if (!link || link.state !== 'MERGED') return false
+  /**
+   * Every write is bound to the merge instance that was evaluated: still MERGED, still on the warehouse order id read, check still due. A link
+   * re-pointed or requeued meanwhile is untouched by a stale evaluation (its own repoint cleared the marker, so ITS check stays due).
+   */
+  const due = { id: link.id, state: 'MERGED' as const, externalOrderId: link.externalOrderId, doublePostageCheckedAt: null }
+  /** The evaluation completed with nothing to raise: stamp it. */
+  const completedWithoutFlag = async (): Promise<boolean> => {
+    await client.wmsOrderPushLink.updateMany({ where: due, data: { doublePostageCheckedAt: new Date() } })
+    return false
+  }
+  if (!link.externalOrderId || link.doublePostageAt) return completedWithoutFlag()
   const siblings = await client.wmsOrderPushLink.findMany({
     where: { connector: link.connector, externalOrderId: link.externalOrderId, state: { in: ['SYNCED', 'MERGED'] } },
     select: { orderId: true },
@@ -79,12 +99,15 @@ export async function raiseDoublePostageForMergedLink(client: DoublePostageClien
     select: { id: true, orderNumber: true, externalOrderNumber: true, currency: true, shippingForeign: true, status: true },
   })
   const self = orders.find((order) => order.id === link.orderId)
-  if (!self) return false
+  if (!self) return completedWithoutFlag()
   const decision = decideDoublePostage(self, orders, link.externalOrderNumber)
-  if (!decision.raise) return false
+  if (!decision.raise) return completedWithoutFlag()
+  // ONE statement writes the flag AND the stamp: a flag never stands with the check still due, so a flag an operator clears can never be raised again by the
+  // recovery sweep. Compare-and-set on both, so concurrent evaluations raise one flag.
+  const now = new Date()
   const written = await client.wmsOrderPushLink.updateMany({
-    where: { id: link.id, doublePostageAt: null },
-    data: { doublePostageAt: new Date(), doublePostageDetail: decision.detail },
+    where: { ...due, doublePostageAt: null },
+    data: { doublePostageAt: now, doublePostageDetail: decision.detail, doublePostageCheckedAt: now },
   })
   return written.count > 0
 }
@@ -97,4 +120,39 @@ export async function flagDoublePostageForMergedLink(linkId: string): Promise<bo
     console.error(`[wms-double-postage] could not evaluate the double-postage flag for link ${linkId}`, error)
     return false
   }
+}
+
+/**
+ * Recovery: re-evaluate MERGED links of `connector` whose double-postage check is still due (the first evaluation failed after the repoint, or the process
+ * died between the two). Oldest first, at most `limit` per pass. An error on one link is logged and leaves it due for the next pass; it never stops the rest
+ * and never throws. Returns how many links were evaluated to completion and how many flags were raised.
+ */
+export async function retryDueDoublePostageChecks(
+  connector: string,
+  limit: number = DOUBLE_POSTAGE_RETRY_BATCH,
+  client: DoublePostageClient = db,
+): Promise<{ evaluated: number; raised: number; failed: number }> {
+  const result = { evaluated: 0, raised: 0, failed: 0 }
+  let due: Array<{ id: string }>
+  try {
+    due = await client.wmsOrderPushLink.findMany({
+      where: { connector, state: 'MERGED', doublePostageCheckedAt: null },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+      select: { id: true },
+    })
+  } catch (error) {
+    console.error('[wms-double-postage] could not list the links whose double-postage check is due', error)
+    return result
+  }
+  for (const { id } of due) {
+    try {
+      if (await raiseDoublePostageForMergedLink(client, id)) result.raised += 1
+      result.evaluated += 1
+    } catch (error) {
+      result.failed += 1
+      console.error(`[wms-double-postage] retry of the double-postage check failed for link ${id}; it stays due`, error)
+    }
+  }
+  return result
 }
