@@ -20,9 +20,13 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import type { WcFullOrder } from './types'
+import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { WC_ORDER_EDIT_DRIFT_ENTITY_TYPE, WC_ORDER_EDIT_DRIFT_RECORD_KIND } from '@/lib/domain/sales/wc-sync-row-families'
 
 export { WC_ORDER_EDIT_DRIFT_RECORD_KIND, WC_ORDER_EDIT_DRIFT_ENTITY_TYPE }
+/** The order lock can be held by an allocation, posting or paid-transition writer: wait for it (Prisma's 2 s / 5 s defaults are too short for that). */
+const DRIFT_LOCK_WAIT_MS = 15_000
+const DRIFT_TX_TIMEOUT_MS = 20_000
 export const WC_ORDER_EDIT_DRIFT_ACTION = 'wc_order_edited_after_import'
 
 export type WcLineBaseline = { totalForeign: number; lines: Array<{ externalLineItemId: number | null; qty: number; sku: string | null }> }
@@ -110,28 +114,45 @@ export function detectWcOrderEditDrift(wcOrder: Pick<WcFullOrder, 'line_items' |
 /** `ignoreTotal`: the total (and currency) disagreement of a paid delivery is already carried by the paid-block obligation row; lines are still compared. */
 export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOrder, options: { ignoreTotal?: boolean } = {}): Promise<void> {
   try {
-    const stored = await db.salesOrder.findUnique({
-      where: { id: orderId },
-      select: { currency: true, totalForeign: true, externalOrderNumber: true, wcLineBaseline: true, lines: { select: { externalLineItemId: true, qty: true, sku: true } } },
-    })
-    if (!stored) return
+    const incomingAt = parseWcGmtInstant(wcOrder.date_modified_gmt)
     const rowWhere = { ...wcOrderEditDriftWhere(), entityId: orderId }
-    // An order whose LINES an operator edited in IMS (owner-ruled desync) is expected to differ from WooCommerce's copy, so it is compared against the baseline taken at that edit (what the store held), not against the edited lines:
-    // the IMS edit raises nothing, and a later change made in WooCommerce still does. An order with no baseline (never line-edited, including an address or notes edit) is compared with its lines as before.
-    const baseline = parseWcLineBaseline(stored.wcLineBaseline)
-    const differences = detectWcOrderEditDrift(wcOrder, baseline ? { currency: stored.currency, totalForeign: baseline.totalForeign, lines: baseline.lines } : stored, options)
-    if (differences.length === 0) {
-      await db.shoppingSyncLog.deleteMany({ where: rowWhere })
-      return
-    }
-    const fingerprint = JSON.stringify(differences)
-    const existing = await db.shoppingSyncLog.findFirst({ where: rowWhere, select: { id: true, payload: true } })
-    if (existing && (existing.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) {
-      await db.shoppingSyncLog.update({ where: { id: existing.id }, data: { createdAt: new Date() } })
-      return
-    }
-    const summary = `Edited in WooCommerce after import: ${differences.join('; ')}`
-    await db.$transaction(async (tx) => {
+    // Read, compare and write under the order row lock (the same lock the completion-refusal raise and settle paths take), so two deliveries of one order cannot interleave
+    // between reading the open row and replacing or clearing it.
+    const attempt = () => db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+      const stored = await tx.salesOrder.findUnique({
+        where: { id: orderId },
+        select: { currency: true, totalForeign: true, externalOrderNumber: true, wcLineBaseline: true, lines: { select: { externalLineItemId: true, qty: true, sku: true } } },
+      })
+      if (!stored) return null
+      // An order whose LINES an operator edited in IMS (owner-ruled desync) is expected to differ from WooCommerce's copy, so it is compared against the baseline taken at that edit (what the store held), not against the edited lines:
+      // the IMS edit raises nothing, and a later change made in WooCommerce still does. An order with no baseline (never line-edited, including an address or notes edit) is compared with its lines as before.
+      const baseline = parseWcLineBaseline(stored.wcLineBaseline)
+      const differences = detectWcOrderEditDrift(wcOrder, baseline ? { currency: stored.currency, totalForeign: baseline.totalForeign, lines: baseline.lines } : stored, options)
+      const existing = await tx.shoppingSyncLog.findFirst({ where: rowWhere, select: { id: true, payload: true } })
+      // FENCED by the store's modification time: an open row carries the time of the payload that raised it, and only a payload at least that new may replace or clear it
+      // (an inbox retry of an OLDER event must not undo what a NEWER edit raised). A payload with no readable time never replaces or clears a row that is there (fail closed);
+      // a legacy row with no stored time is replaced or cleared by any dated payload, as before.
+      const existingAtRaw = (existing?.payload as { wcModifiedAt?: unknown } | null)?.wcModifiedAt
+      const existingAt = typeof existingAtRaw === 'string' ? parseWcGmtInstant(existingAtRaw) : null
+      if (existing) {
+        if (existingAt && (!incomingAt || incomingAt < existingAt)) return null
+        // date_modified_gmt has one-second precision: an AGREEING payload from the very second the row was raised may be the older of two saves in that second, so only a strictly newer one clears.
+        if (existingAt && differences.length === 0 && incomingAt && incomingAt.getTime() === existingAt.getTime()) return null
+        if (!existingAt && differences.length === 0 && !incomingAt) return null
+      }
+      if (differences.length === 0) {
+        if (existing) await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
+        return null
+      }
+      const fingerprint = JSON.stringify(differences)
+      if (existing && (existing.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) {
+        // Same difference: refresh the age and, if this payload is newer than the stored time, the time too.
+        const keepAt = incomingAt && (!existingAt || incomingAt > existingAt) ? incomingAt : existingAt
+        await tx.shoppingSyncLog.update({ where: { id: existing.id }, data: { createdAt: new Date(), payload: { fingerprint, differences, ...(keepAt ? { wcModifiedAt: keepAt.toISOString() } : {}) } } })
+        return null
+      }
+      const summary = `Edited in WooCommerce after import: ${differences.join('; ')}`
       await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
       await tx.shoppingSyncLog.create({
         data: {
@@ -143,10 +164,18 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
           entityId: orderId,
           externalId: String(wcOrder.id),
           errorMessage: summary,
-          payload: { fingerprint, differences },
+          payload: { fingerprint, differences, ...(incomingAt ? { wcModifiedAt: incomingAt.toISOString() } : {}) },
         },
       })
+      return { summary, differences }
+    }, { maxWait: DRIFT_LOCK_WAIT_MS, timeout: DRIFT_TX_TIMEOUT_MS })
+    // One retry: the usual failure is the order lock held by another writer past the wait, which a second try mostly clears.
+    const recorded = await attempt().catch(async (first) => {
+      console.error('wc_order_edit_drift: transaction failed, retrying once', { orderId, error: first instanceof Error ? first.constructor.name : typeof first })
+      return attempt()
     })
+    if (!recorded) return
+    const { summary, differences } = recorded
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
@@ -158,6 +187,7 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
       resolveUser: false,
     })
   } catch (e) {
-    console.error('wc_order_edit_drift: could not record', e instanceof Error ? e.constructor.name : typeof e)
+    // Best effort by design (the delivery's real work already committed, and the caller has no retry channel for this step): never silent, so an unsurfaced edit is traceable to its order.
+    console.error('wc_order_edit_drift: could not record; the edit is not surfaced until a later delivery of this order', { orderId, error: e instanceof Error ? e.constructor.name : typeof e })
   }
 }

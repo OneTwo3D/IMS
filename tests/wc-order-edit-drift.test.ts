@@ -55,3 +55,4 @@ test('against a baseline (taken at the first IMS line edit) the store\'s unchang
   assert.equal(parseWcLineBaseline(null), null)
   assert.equal(parseWcLineBaseline({ totalForeign: 'x', lines: [] }), null, 'an unreadable baseline never silences: the lines are compared instead')
 })
+
