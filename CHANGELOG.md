@@ -10,6 +10,103 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.5.0 - 2026-12-08
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migrations, then start the new build.** No old (pre-5.5.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 2 migrations since 5.4.0.
+- **Both migrations are additive and nullable, and harmless to an older build** (it ignores the columns, so a rollback needs no script): `20261207120000_accounting_sync_log_store_credit_allocation_pending` adds `accounting_sync_logs.store_credit_allocation_pending_at`, and `20261207150000_wms_push_link_header_applied_for` adds `wms_order_push_links.header_applied_digest` (TEXT).
+- **Every new switch ships OFF and stays off until the owner decides otherwise.** This release adds no new switch; the store-credit allocation marker only applies with `xero_store_credit_settlement_enabled` on (off by default).
+- **Parallel run: shadow occupancy now covers every shadow.** Whatever its reason and whenever it was made, a shadow occupies its posting, and for invoices, bills and credit notes the check is by subject (the same order, purchase invoice, refund or supplier credit note and type). Once IMS would send the same work it is refused with nothing sent, and every refusal records one exception-inbox entry: check Xero, post by hand only if the document is missing, and mark the posting handled. There is still no button that sends a shadow from IMS.
+- **Parallel run: daily-batch guard.** Daily batches of the incumbent's era never post after the lift: a batch the durable shadow record names is never rebuilt, and the GR/IR reclass is refused per order (never post a GR/IR reclass by hand: leave it unsent and mark it handled). **`XERO_WRITES_LIVE_FROM` must not be earlier than the incumbent's last daily-batch posting.**
+- **New live operator CLI `npm run retire:pre-cutoff-row -- --order <id> [--include-batch] | --row <id>`** closes a Xero row queued before the writer-side cut-off as CANCELLED so it can never be delivered. It is a dry run by default; `--apply --yes --by <name> --note <why>` applies it. It closes only a row it can prove never left IMS, makes no Xero call, and writes a WARNING activity-log entry. See "Closing a row queued before the cut-off" in docs/installation.md.
+- **Warehouse: the automatic align-down of a lower Mintsoft balance is held** (with a reason) for a product with a part-received purchase-order line, an in-transit transfer into the warehouse or an IMS receipt within 14 days, while ASN creation is shadowed (held). With ASN creation live it behaves as before.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### Xero: a lost store-credit allocation is flagged even after the row is settled by hand
+- A store-credit sales invoice that still has a refund credit note to allocate now records that on its sync row before the invoice is sent, and clears it only once the allocation is confirmed. If the worker stops between the post and the allocation and an operator then settles the row by hand, the nightly check still raises its Sync > Exceptions row (it used to skip every hand-settled row). The row's remedy reads: apply the credit note by hand (or, if the credit was booked on a liability line, do nothing), then mark the row handled. Only applies with the store-credit settlement switch on (off by default).
+
+Docs: help-docs/xero-sync.md.
+
+### Parallel run: shadow occupancy now covers the whole parallel run, and an edited document (Xero)
+
+- Every shadow now occupies its posting, whatever its reason and whenever it was made. This covers the documented parallel-run state (no write grant and no live-from date: reason "the outbound-write grant for this destination is not set"), a shadow made after a live-from date that was already past when the grant was set, and a grant lost later (the operator posts that one by hand). Once IMS would send the same work it is refused with nothing sent. Previously only the short window between setting the grant and the live-from date was covered.
+- For invoices, bills and credit notes the check is by subject: a shadow of any content for the same order, purchase invoice, refund or supplier credit note and the same type occupies it, so an order edited after it was shadowed (new content, new payload-hashed key) no longer posts a second document once the hold stops shadowing.
+- Every refusal over a shadow, on every enqueue path (including the Xero queue, the durable-record refusal and follow-ups), now also records an exception-inbox entry (one per posting) so the operator has something to mark handled.
+- The refusal now says what to do: check Xero; if the document is missing there, post it by hand and mark the posting handled (there is still no button that sends a shadow from IMS). This also covers a genuinely new posting the rule cannot tell apart (a fixed key or a document date edited across the live-from date).
+- Shadows made by retiring the held backlog now carry their key digest (and payment id) like other shadows.
+
+Docs: help-docs/xero-sync.md (Sync Log, shadow entry); docs/installation.md (producer-side hold).
+
+### First load: woo-products.csv for the R14 store side (first-load)
+- `first-load:woo-snapshot` now also writes `woo-products.csv`: one row per SKU the store holds, every product type (simple, variable, grouped, external, ...) plus every variation, columns `sku`, `wooProductId`, `type`, `status`. It is derived from the same complete, twice-walked, read-only (GET only) read, so the existing completeness proof (rows read equal `X-WP-Total`, per-status counts, variation id lists), allowlisted origin and mode-600 credentials file apply unchanged; no extra request is made.
+- The provenance records the file's SHA-256 and `--verify` requires it to be byte-identical to the rows regenerated from the verified snapshot. Snapshots taken before this change (no `woo-products.csv`, none recorded) still verify.
+- The R14 four-way SKU coverage check can now be run from a real store read instead of a hand-made export.
+- Docs: `docs/first-load-input-spec.md` updated (snapshot output files, `woo-products` dataset, where coverage inputs come from).
+
+### Fresh-install rehearsal: the restore drill now checks sequences, the schema, other schemas and extensions
+- The restore drill (step 9 of `npm run rehearse:first-install`) used to compare only row counts and content digests of the `public` tables. It now also fails on any difference in sequence positions (`last_value` and `is_called`), on any difference between the source and restored schema (tables, columns, constraints, indexes, enums, triggers, views, functions, sequence definitions), and on a schema or extension that is missing, invented or at another version. A non-public schema that holds tables is listed as a warning because its rows are not compared. Read only on the source database.
+
+Docs: docs/installation.md (rehearsal step 9).
+
+### Coupon back-fill reads a shadowed deferral batch as a shadow (Xero parallel run)
+
+- The WooCommerce coupon back-fill (`applyWcCouponCorrection`, the ledger hand-off and `scripts/backfill-wc-coupon-order-discount.ts` report) no longer reads a revenue-deferral batch that was held as a shadow during the parallel run as a posted IMS journal. It is reported, and written to the activity log, as held as a shadow with the incumbent accounting system owning the journal, and it does not by itself raise a ledger hand-off. "Held" needs the batch's surviving rows to be all shadows and the durable shadow record to exist; otherwise it reads as before.
+- A queued invoice or deferral row created before the writer-side cut-off (which IMS never sends and which never drains) still stops the order being corrected, but the outcome is now terminal and named (`PRE_CUTOFF_QUEUED`) with the remedy, instead of "re-run once the queue drains". Nothing is corrected past such a row.
+- Nothing new is sent to Xero; no queue row is created, changed or cancelled.
+
+Docs: docs/installation.md (readers of sync rows under a shadow: the finding is closed; pre-cutoff outcome and remedy).
+
+### Mintsoft kit amendments: a transient failure no longer resets the "order change not applied" row; a kit not yet a bundle no longer blocks the header (warehouse)
+- A temporary failure (a failed Mintsoft read, a 5xx, a timeout) on a later sweep no longer closes the standing "order change not applied" row, so its age is kept and it still escalates. It closes only when the change is applied (or partly applied), or Mintsoft says the order can no longer be amended.
+- A kit linked to a Mintsoft product that is not a bundle yet no longer refuses the whole order change: the header change (address, service, notes) is sent again, as before kit amendments, while the order's items are left untouched (no item is added, updated or deleted for that order in that pass). The order stays due for its items: each sweep retries only the items (the header is not posted again) until the bundle exists, and the standing row keeps its age across order changes.
+
+Docs: docs/mintsoft.md, help-docs/warehouse.md.
+
+### Held-by-parallel-run wording for the deferred-revenue true-up warning and the reversed-payment invariant (Xero parallel run)
+
+- The daily batch preview and the Group B run no longer say a shadowed unearned-revenue reversal is "cancelled but may have reached the ledger". When the refund has the durable shadow record, the per-order warning says the reversal is a shadow held by the parallel run (IMS sent nothing; the incumbent system owns it) and is not counted. It is still a warning and no true-up arithmetic changes; any other shadow keeps the old wording.
+- The `revenue_posted_without_payment` invariant is a warning, not a critical, for an unpaid order whose every stamped batch (Group A1 and every Group A2 pass in the recorded history) the durable shadow record proves was held as a shadow and which has no shipment journal (a shadowed chargeback credit note never sets a credit-note id, so the critical used to stand for as long as the hold did). With no durable record, a failed read, or any live leg it stays critical as before.
+- Nothing is sent to Xero; no queue row is created or changed. The invariants run issues one extra read of the shadow record for the unpaid orders' batch refs.
+
+Docs: docs/installation.md (readers of sync rows under a shadow: two open findings closed).
+
+### Parallel run: orphaned-allocation reversal and hand-made ASNs no longer misread a shadow
+
+- When every Group A2 journal of an order was held as a shadow (the incumbent accounting system owns that debit, shown by the durable shadow record), the Allocated Inventory reversal raised for units that left the order (re-allocation, cancel, close, deferral unwind) no longer tells the operator to post it by hand. The refusal says the incumbent system owns the debit and its reversal; where the hold shadows the reversal it is recorded as a shadow (activity `allocation_reversal_shadowed`). IMS credits nothing and records no relief. A debit that is partly IMS's own journal keeps the original refusal.
+- The nightly Allocated reversal retry skips an order whose whole A2 debit is the incumbent's and whose reversal is already recorded as a shadow, so it is not re-shadowed every night or allowed to crowd out orders IMS owes.
+- While ASN creation is held, ASNs are made by hand in the warehouse's system and IMS holds no map of them. The automatic align-down of a lower Mintsoft balance now holds (with a reason) for a product with a part-received purchase-order line or in-transit transfer into the warehouse or an IMS receipt within 14 days, instead of reading "no ASN known" as "nothing inbound"; other products align down as before, and a booked-in callback for an ASN IMS does not know is reported as unknown while creation is held, waits (re-read every six hours) and is not dead-lettered. With ASN creation live both behave as before.
+- Nothing new is sent to Mintsoft or Xero.
+
+Docs: docs/installation.md (readers of sync rows under a shadow: the three findings are closed).
+
+### Parallel run: daily batches never post work of the incumbent's era (xero)
+
+- The rebuild verdict of the Xero daily batches (the recreate sweep and the three reconciliation sweeps) now reads the durable shadow record of a batch (`outbound_shadow_writes`, subject `DailyBatch`) instead of relying only on its retention-bound sync row: a batch the record names is never rebuilt after the hold lifts, and one exception-inbox entry is raised.
+- The GR/IR reclass no longer posts, after the hold lifts, a day that a durable shadow record names. Its movements are consumed terminally (`INCUMBENT-SHADOW:<record id>`), nothing is queued, and one inbox entry is raised. Days with no shadow on record post exactly as before.
+- A fresh A1/A2/B batch for a day a durable record names is recorded as a shadow after the hold lifts (never queued); the GR/IR refusal is per order, so a purchase order straddling the lift is never posted by halves.
+- Only the incumbent's era counts: records made before the live-from instant (or for an event dated before it). A shadow made after it while the grant was missing is IMS's own held work and posts as before; with the hold not enforced the guard does not apply. An order IMS already reclassed under a real GR/IR journal is never marked. A GR/IR posting key marked handled means left unsent (see the follow-up fragment): it is consumed under the incumbent-shadow marker, never a nightly failure.
+- New refusal kinds `daily_batch_<group>_incumbent_era` (check Xero, post by hand only if missing, mark handled; EXCEPT the GR/IR kind: never post it by hand, leave it unsent and mark it handled). Batch keys and amounts of IMS-era work are unchanged.
+- Docs: `docs/installation.md` (parallel-run daily-batch guard, per-group table) and `help-docs/xero-sync.md` (daily batches during the parallel run, GR/IR section, refusal kinds table) updated.
+
+### Daily-batch parallel-run guard follow-ups (xero)
+
+- A batch IMS itself forced into a shadow (reason `incumbent_era_record`) now counts as incumbent-era evidence, so a later rebuild of its persisted reference is blocked instead of posting the incumbent's work or throwing.
+- A batch whose posting key an operator marked handled (or holds a claim on) no longer aborts the nightly run from the recreate sweep: it is reported in the run's errors and the other batches carry on.
+- GR/IR: marking a refused reclass handled means "left unsent", never "posted by hand". Its movements (and the rest of their orders) are consumed under the incumbent-shadow marker, not a `GRIR-` reference, so the order does not count as reclassed and no transit leg is written. The `daily_batch_grir_reclass_incumbent_era` kind is the one exception to "post by hand only if missing": never post it by hand.
+- Run-start incumbent-shadow propagation only reads orders that still have unconsumed movements.
+- GR/IR handled is decided before any group posts in the run and never marks an order that already has a real `GRIR-` movement (it is reported in the run's errors instead).
+- Docs: `help-docs/xero-sync.md` (era rule, meaning of handled), `docs/installation.md` (switchover: the live-from instant must not be earlier than the incumbent's last daily-batch posting; incumbent-era undo wording).
+
+### Live operator exit for accounting rows queued before the writer-side cut-off (Xero, coupon back-fill)
+
+- New `npm run retire:pre-cutoff-row -- --order <id> [--include-batch] | --row <id>`: a dry run by default; `--apply --yes --by <name> --note <why>` closes a Xero row created before the cut-off as CANCELLED with the operator-assertion basis ("the incumbent system owns this period"), so it can never be delivered even if the cut-off later moves, and the WooCommerce coupon back-fill no longer counts it as live work. It closes only a row it can PROVE never left IMS (a never-claimed PENDING row in attempt-stamping custody, or a money row in custody with no remote attempt); a FAILED or stale PROCESSING row that is not so proven, or that carries a document id, dispatch marker, remote-attempt stamp or attempted invoice number, is refused and pointed at the existing settlement action. It makes no Xero call and writes a WARNING activity-log entry (with the row's earlier error, retry count, attempt revision and claim time) in the same transaction.
+- A batch-level deferral row releases every order stamped with the batch, so `--order` needs `--include-batch` for it and the dry run counts the orders. The coupon back-fill, its hand-off and the activity log now read such a closed batch as "closed by an operator, never posted by IMS" (no IMS journal to adjust), and the accounting invariant check counts the closed row as evidence for the batch stamp.
+- The coupon back-fill `PRE_CUTOFF_QUEUED` remedy names this command (and says `retire:held-backlog` is scratch/development only and parks a claimed row as FAILED, which still blocks); the `LIVE_*` declines point at it and at the settlement action while a cut-off is in force.
+- The shadow-reader census reasons for `readLiveInvoiceEvidence` and `readWcCouponShadowedDeferralBatches` now state the durable-record condition.
+
+Docs: `docs/installation.md` (new section "Closing a row queued before the cut-off", open-findings text).
+
 ## 5.4.0 - 2026-12-07
 
 ### Operator actions (breaking)
