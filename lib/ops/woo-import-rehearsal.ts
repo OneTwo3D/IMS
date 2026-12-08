@@ -561,7 +561,7 @@ export type WooImportReport = {
   durationMs: number
   host: { node: string; postgresServer: string | null }
   cluster: { root: string; port: number | null; role: string | null; scramVerified: boolean; database: string }
-  store: { kind: 'synthetic-fake'; bind: string; ordersTotal: number; ordersByStatus: Record<string, number> }
+  store: { kind: 'synthetic-fake' | 'recorded-replay'; bind: string; ordersTotal: number; ordersByStatus: Record<string, number> }
   statuses: { resolved: string[]; decided: string[]; abandoned: string[] }
   tallies: {
     fetchedFromStore: number | null
@@ -601,7 +601,20 @@ export type WooImportReport = {
   teardown: TeardownResult | null
   notes: string[]
   interrupted: string | null
+  /** Recorded-store mode only: the answer to each point the synthetic rehearsal could not verify, with counts and no personal data. */
+  recorded?: RecordedEvidence | null
 }
+
+export type EvidenceFacts = Record<string, number | string | boolean | null | Record<string, number> | string[]>
+export type RecordedEvidencePoint = {
+  point: number
+  title: string
+  /** `verified`: the recorded store answered it. `partly`: answered for what was recorded, with a stated limit. `not-verifiable-here`: the replay cannot reach it (said, never a pass). */
+  verdict: 'verified' | 'partly' | 'not-verifiable-here'
+  facts: EvidenceFacts
+  note: string
+}
+export type RecordedEvidence = { recordedAt: string; method: string; points: RecordedEvidencePoint[] }
 
 export function wooImportExitCode(steps: readonly StepResult[], teardown: TeardownResult | null, interrupted: string | null = null): RehearsalExitCode {
   if (teardown !== null && teardownIncomplete(teardown)) return WOO_IMPORT_EXIT.TEARDOWN_INCOMPLETE
@@ -631,6 +644,10 @@ export function renderWooImportMarkdown(report: WooImportReport): string {
   lines.push('')
   lines.push(`> ${REHEARSAL_NOT_PROVEN_STATEMENT}`)
   lines.push('')
+  if (report.recorded) {
+    lines.push('> This run REPLAYED a recording of the real store (not the synthetic fixtures): the Recorded-store evidence section says, point by point, what that settles and what it does not.')
+    lines.push('')
+  }
   lines.push(`> ${REHEARSAL_STAMP_STATEMENT}`)
   lines.push('')
   lines.push('## Steps')
@@ -723,6 +740,20 @@ export function renderWooImportMarkdown(report: WooImportReport): string {
     lines.push(`Receipts: ${e.paidOrders} paid order(s), ${e.receiptsCreated} local receipt(s) written, ${e.paidOrdersWithoutReceipt} paid order(s) with none.`)
     lines.push(`Receipts: ${e.paidOrders} paid order(s), ${e.receiptsCreated} local receipt(s) written, ${e.paidOrdersWithoutReceipt} paid order(s) with none.`)
     lines.push('')
+  }
+  if (report.recorded) {
+    lines.push('## Recorded-store evidence (the points the synthetic rehearsal left UNVERIFIED)')
+    lines.push('')
+    lines.push(`Recorded ${report.recorded.recordedAt} by ${report.recorded.method}. Counts only; no personal data is stored or printed.`)
+    lines.push('')
+    for (const point of report.recorded.points) {
+      lines.push(`### ${point.point}. ${point.title}: ${point.verdict.toUpperCase()}`)
+      lines.push('')
+      lines.push(point.note)
+      lines.push('')
+      for (const [key, value] of Object.entries(point.facts)) lines.push(`- ${key}: ${typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}`)
+      lines.push('')
+    }
   }
   lines.push('## Stamp')
   lines.push('')

@@ -43,6 +43,7 @@ import {
   lstatSync,
   constants as fsConstants,
   existsSync,
+  readFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -86,6 +87,7 @@ import {
   type OrderRow,
   type PassFacts,
   type R4Result,
+  type RecordedEvidencePoint,
   type SideEffects,
   type R9Result,
   type StampFacts,
@@ -132,6 +134,7 @@ import {
   withClient,
   writeExclusive,
 } from './rehearse-first-install.ts'
+import { type WooRecording, censusRecording, recordedPastEnd, validateRecording } from '../lib/ops/woo-recording.ts'
 import { startFakeWooCommerce, type FakeWooCommerce } from '../tests/helpers/fake-woocommerce.ts'
 import { SKU_STOCKED, SKU_UNSTOCKED, SKU_PLENTY, wooFixtureOrders, type FixtureOrder } from '../tests/fixtures/woo-import/orders.ts'
 import { freePort, pgBinDir, startCluster } from '../tests/scripts/real-postgres-cluster.ts'
@@ -171,6 +174,10 @@ export type WooRehearsalOptions = {
   reportDir?: string
   /** The store's orders. Default: the synthetic fixtures. */
   orders?: readonly FixtureOrder[]
+  /** REPLAY a recording of the real store (scripts/record-woo-store.ts) instead of the synthetic fixtures: its orders, its catalogue as the IMS products, and its page-past-the-end answer. */
+  recording?: WooRecording
+  /** Recorded mode only: switch this accounting connector on in the throwaway database (a setting; nothing is sent) to see what the import queues. */
+  accounting?: 'xero'
   /** Fake-store fault injection (a test models a store that fails a page). */
   /** Seed a GBP-to-USD rate (default true). A dedicated arm leaves it out: the USD order then cannot import. */
   seedUsdRate?: boolean
@@ -229,13 +236,31 @@ function need<T>(value: T | undefined | null, name: string): T {
   return value
 }
 
+/** A recorded order as a fixture: its own statement of what a correct run does with it comes from its status alone. */
+function recordedFixtures(recording: WooRecording): FixtureOrder[] {
+  const decided = DECIDED_IMPORT_STATUSES as readonly string[]
+  return recording.orders.map((order) => ({
+    order,
+    expectation: decided.includes(order.status) ? ('imports' as const) : ('abandoned-by-status' as const),
+    note: 'Recorded from the real store (personal data replaced).',
+  }))
+}
+
+/** What the store itself stamped on a recorded order: GBP per unit of the order currency (1 for GBP). Seeded as the rate IMS holds, so R9 measures the import's arithmetic. */
+function recordedFxPerGbp(order: WooRecording['orders'][number]): number {
+  if (order.currency === 'GBP') return 1
+  const stamped = Number(String(order.meta_data.find((m) => m.key === '_base_currency_exchange_rate')?.value ?? ''))
+  return Number.isFinite(stamped) && stamped > 0 ? 1 / stamped : Number.NaN
+}
+
 export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): Promise<WooRehearsalOutcome> {
   const repoRoot = options.repoRoot ?? REPO_ROOT
   const parentDir = path.resolve(options.parentDir ?? DEFAULT_PARENT)
   const reportDir = path.resolve(options.reportDir ?? DEFAULT_REPORT_DIR)
   const hooks = options.hooks ?? {}
   const log = options.log ?? ((line: string) => console.error(line))
-  const fixtures = options.orders ?? wooFixtureOrders()
+  const recording = options.recording ?? null
+  const fixtures = options.orders ?? (recording ? recordedFixtures(recording) : wooFixtureOrders())
 
   // ---- Refusals: nothing has been created yet. ----
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
@@ -310,7 +335,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
     status: order.status,
     currency: order.currency,
     total: order.total,
-    fxPerGbp: order.currency === 'EUR' ? 1.25 : order.currency === 'USD' ? 1.3 : 1,
+    fxPerGbp: recording ? recordedFxPerGbp(order) : order.currency === 'EUR' ? 1.25 : order.currency === 'USD' ? 1.3 : 1,
     expectation,
   }))
   let firstPass = null as (PassFacts & { stampBefore: StampFacts; stampAfter: StampFacts; stamped: boolean }) | null
@@ -331,6 +356,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
   let stillShort = null as StillShortResult | null
   let deployment: DeploymentStatusCheck = { state: 'not-checked', resolved: null, reason: DEPLOYMENT_STATUSES_NOT_CHECKED_REASON }
   let abortedRows: OrderRow[] = []
+  let recordedPoints: RecordedEvidencePoint[] | null = null
 
   let interrupted: string | null = null
   const onSignal = (signal: NodeJS.Signals) => {
@@ -380,7 +406,13 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
     const sourceUrl = databaseUrl(role, password, port, DATABASE)
 
     // ---- The fake store: loopback, ephemeral port, nothing else. ----
-    fake = await startFakeWooCommerce({ orders: fixtures.map((f) => f.order), key: storeKey, secret: storeSecret, ...options.storeFaults })
+    fake = await startFakeWooCommerce({
+      orders: fixtures.map((f) => f.order),
+      key: storeKey,
+      secret: storeSecret,
+      ...(recording ? { pastEndReplay: recordedPastEnd(recording) ?? undefined } : {}),
+      ...options.storeFaults,
+    })
     if (!fake.url.startsWith('http://127.0.0.1:')) throw new Error(`the fake store is not on loopback: ${fake.url}`)
     log(`[woo-rehearsal] fake WooCommerce on ${fake.url} serving ${fixtures.length} order(s)`)
     await hooks.onFakeStore?.(fake)
@@ -425,6 +457,15 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
       REHEARSAL_SEED_USD_RATE: options.seedUsdRate === false ? '0' : '1',
     }
     writeFileSync(path.join(root, 'empty.env'), '', { flag: 'wx' })
+    if (recording) {
+      // The driver reads the recording from here (inside the run directory, mode 600, removed with it).
+      const recordingFile = path.join(root, 'recording.json')
+      writeFileSync(recordingFile, JSON.stringify(recording), { flag: 'wx', mode: 0o600 })
+      envEntries.REHEARSAL_RECORDING = recordingFile
+      const skus = [...new Set(recording.catalogue.map((entry) => entry.sku).filter((sku) => sku !== ''))].sort()
+      envEntries.REHEARSAL_LANDING = JSON.stringify(skus.map((sku) => ({ sku, qty: 50, unitCost: 5 })))
+      if (options.accounting) envEntries.REHEARSAL_ACCOUNTING = options.accounting
+    }
     {
       const fd = openSync(state.envFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
       try {
@@ -606,6 +647,73 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
           }
         })
         fetchedFirstPass = fake!.requests.filter((r) => r.path.endsWith('/orders')).reduce((sum, r) => sum + (r.returned ?? 0), 0)
+        if (recording) {
+          const census = censusRecording(recording)
+          const effects = sideEffects!
+          const walk = fake!.requests.filter((r) => r.path.endsWith('/orders') && r.method === 'GET').slice(0, 20).map((r) => ({ page: Number(r.query.page ?? 1), status: r.status, returned: r.returned ?? 0 }))
+          const firstWalkEnd = walk.findIndex((w) => w.returned === 0 || w.status !== 200)
+          const pastEnd = recordedPastEnd(recording)
+          const lineFacts = await db((client) => client.query(`
+            select count(*) filter (where "productId" is not null)::int as linked,
+                   count(*) filter (where "productId" is null)::int as unlinked,
+                   count(*)::int as total from sales_order_lines`).then((r) => r.rows[0]))
+          const taxByRate = await db((client) => client.query(`
+            select coalesce(tr.name, '(no rate)') as name, count(*)::int as n
+              from sales_order_lines sol left join tax_rates tr on tr.id = sol."taxRateId" group by 1 order by 1`).then((r) => Object.fromEntries(r.rows.map((row) => [String(row.name), num(row.n)]))))
+          const taxCharged = await db((client) => client.query(`
+            select count(*) filter (where sol."taxForeign" > 0)::int as "linesWithTax",
+                   count(*) filter (where sol."taxForeign" > 0 and (tr.id is null or tr.rate = 0))::int as "linesWithTaxAtZeroOrNoRate"
+              from sales_order_lines sol left join tax_rates tr on tr.id = sol."taxRateId"`).then((r) => r.rows[0]))
+          let recordedRatesWithAnImsTwin = 0
+          for (const rate of recording.taxRates) {
+            const pct = Number(rate.rate) / 100
+            const twin = await db((client) => client.query(`select count(*)::int as n from tax_rates where active and "countryCode" = $1 and rate = $2::numeric`, [rate.country, pct.toFixed(4)]).then((r) => num(r.rows[0].n)))
+            if (twin > 0) recordedRatesWithAnImsTwin += 1
+          }
+          const taxActivity = await db((client) => client.query(`select action, count(*)::int as n from activity_logs where action ilike '%tax%' group by 1 order by 1`).then((r) => Object.fromEntries(r.rows.map((row) => [String(row.action), num(row.n)]))))
+          const mappedRows = await db((client) => client.query(`select count(*)::int as n from shopping_tax_rate_mappings where connector = 'woocommerce'`).then((r) => num(r.rows[0].n)))
+          const decided = DECIDED_IMPORT_STATUSES as readonly string[]
+          const selected = firstPass!.statuses
+          const inSelection = recording.orders.filter((o) => selected.includes(o.status)).length
+          const inDefault = recording.orders.filter((o) => o.status === 'processing').length
+          recordedPoints = [
+            {
+              point: 1, title: 'How the real store answers a page past the last one', verdict: 'verified',
+              note: pastEnd && pastEnd.status === 200 ? 'The real store answered HTTP 200 with an EMPTY list for the first page past the last, so the walk (which ends on an empty page) ends correctly. The replay served the same answer and the pass completed.' : `The real store answered HTTP ${pastEnd?.status ?? 'n/a'}${pastEnd?.errorCode ? ` (${pastEnd.errorCode})` : ''} for the first page past the last. The replay served the same answer; see the pass outcome for what the walk did with it.`,
+              facts: { recordedPastEndStatus: pastEnd?.status ?? null, recordedPastEndErrorCode: pastEnd?.errorCode ?? null, recordedPages: recording.pages.map((p) => `${p.page}:${p.status}:${p.returned}`), replayWalk: walk.map((w) => `${w.page}:${w.status}:${w.returned}`), walkEndedOnEmptyPageAtRequest: firstWalkEnd < 0 ? null : firstWalkEnd + 1, firstPassOutcome: firstPass!.outcome, paginationHeadersOnRecordedPages: recording.pages.every((p) => p.totalHeader !== null && p.totalPagesHeader !== null) },
+            },
+            {
+              point: 2, title: 'Real payload quirks', verdict: 'partly',
+              note: 'Census of the recorded payloads, and what the import did with each order. The recording holds the open orders only (no refunds, bundles or composites were present in it), so those shapes stay unobserved.',
+              facts: { ...(census as unknown as Record<string, never>), ordersImported: importedFacts.length, firstPassErrors: firstPass!.errors.length },
+            },
+            {
+              point: 3, title: 'Which Customer rows the import creates', verdict: 'verified',
+              note: 'Guest orders (customer_id 0) with a billing email create a Customer; the number of Customer rows is compared with the distinct buyers in the recording.',
+              facts: { orders: census.orders, guestOrders: census.guestOrders, guestOrdersWithEmail: census.guestOrdersWithEmail, distinctBuyerEmails: census.distinctBuyerEmails, distinctWooCustomerIds: census.distinctCustomerIds, customersCreated: effects.customersCreated, linksToWooCustomerIds: effects.customerLinksCreated, ordersWithoutCustomer: effects.ordersWithoutCustomer },
+            },
+            {
+              point: 4, title: 'Product-link resolution by SKU against the real catalogue', verdict: 'partly',
+              note: 'IMS was given one product per recorded catalogue SKU (what a first load of the real catalogue would hold). Resolution is by line SKU: variation lines carry the variation SKU. A line with no WooCommerce product (product_id 0, no SKU) has no link. This proves the resolution RULE on the recorded catalogue, not that the real first load will hold every SKU.',
+              facts: { recordedGoodsLines: census.lines, recordedFeeLines: census.feeLines, imsLinesTotal: num(lineFacts.total), imsLinesLinkedToProduct: num(lineFacts.linked), imsLinesWithoutProduct: num(lineFacts.unlinked), recordedLinesWithoutSku: census.linesWithoutSku, recordedLinesWithoutProductId: census.linesWithoutProductId, recordedVariationLines: census.variationLines, recordedLinesSkuNotInCatalogue: census.linesSkuNotInCatalogue, catalogueEntries: recording.catalogue.length },
+            },
+            {
+              point: 5, title: 'Tax-rate mapping of real WooCommerce rate ids', verdict: 'partly',
+              note: 'No rate was mapped by hand: a real rate id with no mapping row falls to IMS\'s default rate. copy-tax-rates copies IMS rates between IMS databases and is not a WooCommerce rate copy; the WooCommerce rate writer (woo:tax-plan) writes to the store and was NOT run (read-only approval). Only the import side of the mapping is observed here.',
+              facts: { recordedTaxRatesInStore: recording.taxRates.length, rateIdsOnTheRecordedOrders: census.taxRateIdsOnOrders.map(String), rateIdsNotInTheRecordedTable: census.taxRateIdsNotInRecordedTable.map(String), wooRateMappingsInIms: mappedRows, recordedRatesWithASameCountrySamePercentageImsRate: recordedRatesWithAnImsTwin, ordersThatLoggedTheDefaultRateFallback: effects.ordersWithTaxRateFallback, linesByImsTaxRate: taxByRate, taxRelatedActivityLogRows: taxActivity, linesThatCarryTax: num(taxCharged.linesWithTax), linesThatCarryTaxButWereRecordedAtZeroOrNoRate: num(taxCharged.linesWithTaxAtZeroOrNoRate) },
+            },
+            {
+              point: 6, title: 'Accounting queue for PROCESSING orders at import', verdict: options.accounting ? 'partly' : 'not-verifiable-here',
+              note: options.accounting ? `The ${options.accounting} connector was switched on in the throwaway database as settings only (no credentials, no network); this is the queue the import wrote, never sent. Whether the real deployment's connector has the same settings is not shown.` : 'No accounting connector was switched on, so the queue is empty by construction. Re-run with --accounting xero to see what the import queues.',
+              facts: { connectorEnabledInRehearsal: options.accounting ?? 'none', accountingQueueByTypeStatus: effects.accountingQueue, ordersWhoseInvoiceTaxDoesNotReconcile: taxActivity.wc_invoice_tax_does_not_reconcile ?? 0, ordersWithAnUnmappedWooRate: taxActivity.wc_tax_rate_unmapped ?? 0, processingOrdersImported: importedFacts.filter((f) => f.status === 'PROCESSING' || f.status === 'ALLOCATED').length },
+            },
+            {
+              point: 7, title: 'The D7 status selection', verdict: 'verified',
+              note: 'The resolved list in this run comes from the rehearsal\'s own setting, so it proves the importer honours a selection, not what the deployment holds (the deployment check is separate). What the recording shows is how many open orders the default selection (processing alone) would leave out.',
+              facts: { decided: [...decided], resolvedInRehearsal: selected, recordedOrdersByStatus: census.byStatus, ordersInDecidedSelection: inSelection, ordersInDefaultSelection: inDefault, openOrdersLeftOutByTheDefault: inSelection - inDefault },
+            },
+          ]
+        }
         const dbOrders = importedFacts.length
         return { status: 'passed', detail: { outcome: parsed.outcome, imported: parsed.imported, skipped: parsed.skipped, errors: parsed.errors.length, ordersInIms: dbOrders, requestsSoFar: fake!.requests.length } }
       },
@@ -814,7 +922,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
     finishedAt: new Date().toISOString(),
     host: { node: process.version, postgresServer },
     cluster: { root, port, role: state.role, scramVerified, database: DATABASE },
-    store: { kind: 'synthetic-fake', bind: fake ? fake.url : '(never started)', ordersTotal: storeFacts.length, ordersByStatus },
+    store: { kind: recording ? 'recorded-replay' : 'synthetic-fake', bind: fake ? fake.url : '(never started)', ordersTotal: storeFacts.length, ordersByStatus },
     statuses: { resolved: importedFirst?.statuses ?? [], decided: [...DECIDED_IMPORT_STATUSES], abandoned: [...ABANDONED_STATUSES] },
     tallies: {
       fetchedFromStore: fetchedFirstPass,
@@ -828,6 +936,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
     r9: r9Final ? { expectedCount: r9Final.expectedCount, importedCount: r9Final.importedCount, missing: r9Final.missing, missingWithRetryRow: r9Final.missingWithRetryRow, maxValueDiffForeign: r9Final.maxValueDiffForeign, maxValueDiffBase: r9Final.maxValueDiffBase, maxComponentsDiff: r9Final.maxComponentsDiff, tolerance: R9_VALUE_TOLERANCE } : null,
     r4: r4Final ? { rowsChecked: r4Final.rowsChecked, rowsWithReservations: r4Final.rowsWithReservations, worstDiff: r4Final.worstDiff, tolerance: R4_QUANTITY_TOLERANCE, afterLanding: r4AfterLanding ? { rowsChecked: r4AfterLanding.rowsChecked, worstDiff: r4AfterLanding.worstDiff } : null } : null,
     orders: r9Final ? r9Final.rows : abortedRows,
+    recorded: recording && recordedPoints ? { recordedAt: recording.recordedAt, method: recording.method, points: recordedPoints } : null,
     skippedWithReason: (r9Final ? r9Final.rows : []).filter((row) => row.outcome === 'not-imported').map((row) => ({ externalOrderId: row.externalOrderId, reason: row.reason ?? '' })),
     unallocatable,
     sideEffects,
@@ -910,7 +1019,13 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
 // Command line.
 // ---------------------------------------------------------------------------------------------
 
-export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>]
+export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>] [--recorded <recording.json> [--accounting xero]]
+
+  --recorded <file>   REPLAY a recording of the real store (made read-only by npm run record:woo-store, personal data already
+                      replaced) instead of the synthetic fixtures. The report then answers the points the synthetic run left
+                      UNVERIFIED, with counts only. The file must be mode 600 and outside the repository.
+  --accounting xero   with --recorded: switch that connector on in the throwaway database (a setting; nothing is sent) to
+                      see what the import queues.
 
   --check-deployment-statuses <env file>  a mode-600 file holding DATABASE_URL=... of the DEPLOYMENT to check. Its
                       wc_sync_order_statuses is READ (one read-only transaction, nothing written) and judged against the
@@ -952,17 +1067,21 @@ export async function readDeploymentStatusSetting(databaseUrl: string): Promise<
   })
 }
 
-export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; help: boolean } | { error: string } {
-  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; help: boolean } = { help: false }
+export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; help: boolean } | { error: string } {
+  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; help: boolean } = { help: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') out.help = true
-    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses') {
+    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses' || arg === '--recorded' || arg === '--accounting') {
       const value = argv[i + 1]
       if (!value || value.startsWith('--')) return { error: `${arg} needs a value` }
       if (arg === '--root') out.root = value
       else if (arg === '--report-dir') out.reportDir = value
-      else out.checkDeploymentStatuses = value
+      else if (arg === '--recorded') out.recorded = value
+      else if (arg === '--accounting') {
+        if (value !== 'xero') return { error: '--accounting supports only xero' }
+        out.accounting = 'xero'
+      } else out.checkDeploymentStatuses = value
       i += 1
     } else return { error: `unknown argument ${arg}` }
   }
@@ -994,7 +1113,25 @@ async function main(): Promise<number> {
     }
     deploymentStatuses = { read: () => readDeploymentStatusSetting(url!) }
   }
-  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses })
+  let recording: WooRecording | undefined
+  if (parsed.recorded !== undefined) {
+    const file = path.resolve(parsed.recorded)
+    try {
+      const info = statSync(file)
+      if (!info.isFile() || (info.mode & 0o077) !== 0) throw new Error('it must be a regular file readable by this account only (mode 600)')
+      const rel = path.relative(REPO_ROOT, file)
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) throw new Error('a recording of the real store must stay outside the repository checkout')
+      recording = validateRecording(JSON.parse(readFileSync(file, 'utf8')))
+    } catch (error) {
+      console.error(`Refused: --recorded ${file}: ${error instanceof Error ? error.message : String(error)}`)
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+  }
+  if (parsed.accounting && !recording) {
+    console.error('Refused: --accounting needs --recorded')
+    return WOO_IMPORT_EXIT.REFUSED
+  }
+  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses, recording, accounting: parsed.accounting })
   if (outcome.report === null) {
     console.error(`Refused: ${outcome.refusal}`)
     return outcome.exitCode

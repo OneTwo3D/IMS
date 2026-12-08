@@ -17,6 +17,8 @@
  * It never contacts anything but the fake store: the connector reads its URL and credentials from the
  * settings this script wrote, exactly as it does in production.
  */
+import { readFileSync } from 'node:fs'
+
 import { db } from '@/lib/db'
 import { upsertStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
 import { serializeSettingValue } from '@/lib/settings-store'
@@ -31,6 +33,35 @@ const FIXTURE_SKUS = {
 const OPENING_STOCK: Record<string, { qty: number; unitCost: number }> = {
   [FIXTURE_SKUS.stocked]: { qty: 6, unitCost: 4 },
   [FIXTURE_SKUS.plenty]: { qty: 100, unitCost: 5 },
+}
+
+/**
+ * RECORDED-STORE MODE (REHEARSAL_RECORDING names a sanitised recording of the real store, scripts/record-woo-store.ts). The IMS side is then
+ * built FROM the recording instead of the synthetic fixtures: one IMS product per recorded catalogue SKU (the catalogue the first load would
+ * hold), stock for each, one FX rate per recorded order at that order's own rate, and NO hand-made tax mapping: the real WooCommerce rate ids
+ * resolve through IMS's own resolver, which is what the report then counts.
+ */
+type RecordedOrderForDriver = { status: string; currency: string; date_created_gmt: string; meta_data: Array<{ key: string; value: unknown }> }
+type RecordingForDriver = { orders: RecordedOrderForDriver[]; catalogue: Array<{ sku: string }> }
+
+function loadRecording(): RecordingForDriver | null {
+  const file = process.env.REHEARSAL_RECORDING
+  return file ? (JSON.parse(readFileSync(file, 'utf8')) as RecordingForDriver) : null
+}
+
+/** The distinct, non-empty SKUs of the recorded catalogue. */
+export function recordedSkus(recording: RecordingForDriver): string[] {
+  return [...new Set(recording.catalogue.map((entry) => entry.sku).filter((sku) => sku !== ''))].sort()
+}
+
+const RECORDED_OPENING_QTY = 1000
+
+/** The accounting connector to switch on in the throwaway database (a DATABASE SETTING only: nothing is sent, the outbound hold refuses any send). */
+async function enableAccounting(connector: string): Promise<void> {
+  if (connector !== 'xero') throw new Error(`REHEARSAL_ACCOUNTING=${connector} is not supported`)
+  const { INTEGRATION_PLUGIN_SETTING_KEYS } = await import('@/lib/integration-plugin-keys')
+  await upsertSetting(INTEGRATION_PLUGIN_SETTING_KEYS.xero, 'true')
+  await upsertSetting('xero_sync_enabled', 'true')
 }
 
 function emit(payload: unknown): void {
@@ -59,34 +90,63 @@ async function prepare(): Promise<void> {
   const warehouse = await db.warehouse.findFirstOrThrow({ where: { isDefault: true } })
   await db.warehouse.update({ where: { id: warehouse.id }, data: { syncToStore: true } })
 
+  const recording = loadRecording()
   const products: Record<string, string> = {}
-  for (const sku of Object.values(FIXTURE_SKUS)) {
+  if (recording) {
+    for (const sku of recordedSkus(recording)) {
+      const product = await db.product.upsert({ where: { sku }, create: { sku, name: `Recorded ${sku}` }, update: {} })
+      products[sku] = product.id
+    }
+  }
+  for (const sku of recording ? [] : Object.values(FIXTURE_SKUS)) {
     const product = await db.product.upsert({ where: { sku }, create: { sku, name: `Rehearsal ${sku}` }, update: {} })
     products[sku] = product.id
   }
 
   const { applyOpeningStock } = await import('@/lib/domain/inventory/opening-stock')
   const { lockStockLevelRow } = await import('@/lib/cost-layers')
-  for (const [sku, stock] of Object.entries(OPENING_STOCK)) {
+  // A recorded catalogue gets stock on every other SKU (sorted) and a zero stock row on the rest, so some imported orders allocate and some wait, as in a real opening position.
+  const openingStock: Record<string, { qty: number; unitCost: number }> = recording ? Object.fromEntries(Object.keys(products).sort().filter((_, index) => index % 2 === 0).map((sku) => [sku, { qty: RECORDED_OPENING_QTY, unitCost: 5 }])) : OPENING_STOCK
+  for (const [sku, stock] of Object.entries(openingStock)) {
     await db.$transaction(async (tx) => {
       await lockStockLevelRow(tx, products[sku]!, warehouse.id)
       await applyOpeningStock({ tx, productId: products[sku]!, warehouseId: warehouse.id, qty: stock.qty, unitCostBase: stock.unitCost, note: 'rehearsal opening stock' })
     })
   }
   // The unstocked SKU exists with a zero stock row, as a product that sold out would.
-  await db.$transaction(async (tx) => { await lockStockLevelRow(tx, products[FIXTURE_SKUS.unstocked]!, warehouse.id) })
+  for (const sku of recording ? Object.keys(products).filter((sku) => !(sku in openingStock)) : [FIXTURE_SKUS.unstocked]) {
+    await db.$transaction(async (tx) => { await lockStockLevelRow(tx, products[sku]!, warehouse.id) })
+  }
 
-  // WooCommerce tax-rate ids 1 and 2 are mapped; 99 deliberately is not.
+  // WooCommerce tax-rate ids 1 and 2 are mapped; 99 deliberately is not. A recorded store maps NOTHING: its real rate ids resolve through IMS itself.
+  if (!recording) {
   const standard = await db.taxRate.findFirstOrThrow({ where: { name: 'UK Standard Rate (20%)' } })
   const reduced = await db.taxRate.findFirstOrThrow({ where: { name: 'UK Reduced Rate (5%)' } })
   for (const [externalId, name, pct, taxRateId] of [['1', 'VAT', '20', standard.id], ['2', 'Reduced rate VAT', '5', reduced.id]] as const) {
     // Through the one writer that ends an ownership stamp the row no longer earns (lib/tax/storefront-mapping-write.ts).
     await db.$transaction((tx) => upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: externalId }, { externalName: name, externalCountry: 'GB', externalRatePct: pct, externalClass: null, taxRateId }))
   }
+  }
 
   // 1 GBP = 1.25 EUR and 1.30 USD, dated before every fixture order. The USD rate can be left out (a dedicated arm models an installation without it).
+  if (recording) {
+    // One rate per recorded order, dated an hour before it and equal to the rate the store itself stamped on the order (GBP per unit of the order's currency), so
+    // the base-currency comparison measures the import's arithmetic and not a difference between two rate tables.
+    const seen = new Set<string>()
+    for (const order of recording.orders) {
+      if (order.currency === 'GBP') continue
+      const gbpPerUnit = Number(String(order.meta_data.find((m) => m.key === '_base_currency_exchange_rate')?.value ?? ''))
+      if (!Number.isFinite(gbpPerUnit) || gbpPerUnit <= 0) throw new Error(`a recorded ${order.currency} order carries no usable _base_currency_exchange_rate`)
+      const fetchedAt = new Date(Date.parse(`${order.date_created_gmt}Z`) - 3_600_000)
+      const key = `${order.currency}@${fetchedAt.toISOString()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: order.currency, rate: (1 / gbpPerUnit).toFixed(8), fetchedAt, source: 'manual', manualOverride: true } })
+    }
+  } else {
   await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'EUR', rate: '1.25', fetchedAt: new Date('2026-08-01T00:00:00Z'), source: 'manual', manualOverride: true } })
-  if (process.env.REHEARSAL_SEED_USD_RATE !== '0') {
+  }
+  if (!recording && process.env.REHEARSAL_SEED_USD_RATE !== '0') {
     await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'USD', rate: '1.30', fetchedAt: new Date('2026-08-01T00:00:00Z'), source: 'manual', manualOverride: true } })
   }
 
@@ -95,7 +155,9 @@ async function prepare(): Promise<void> {
   await upsertSetting('wc_consumer_secret', secret)
   await upsertSetting('wc_sync_order_statuses', JSON.stringify(statuses))
 
-  emit({ phase: 'prepare', warehouseId: warehouse.id, products, openingStock: OPENING_STOCK })
+  if (process.env.REHEARSAL_ACCOUNTING) await enableAccounting(process.env.REHEARSAL_ACCOUNTING)
+
+  emit({ phase: 'prepare', warehouseId: warehouse.id, products, openingStock })
 }
 
 async function readStamp(): Promise<{ completed: string | null; cursor: string | null }> {
