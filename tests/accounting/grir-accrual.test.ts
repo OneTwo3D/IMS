@@ -536,7 +536,7 @@ test('after the lift, an order IMS already reclassed under a real GRIR- journal 
 })
 
 // [mutation: let the suppressed posting key throw out of the GR/IR stage]
-test('a GR/IR batch whose posting key an operator marked handled is consumed as posted by hand, never a nightly failure; a hand-post claim leaves the movements for later', async () => {
+test('a GR/IR batch whose posting key an operator marked handled is left UNSENT (consumed under the INCUMBENT-SHADOW marker, never a GRIR- reference, no transit leg), never a nightly failure', async () => {
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const { buildGrirReclassReferenceId } = await import('@/lib/domain/accounting/grir-reclass-journal')
   const po = await seedPo(10, 4)
@@ -549,9 +549,12 @@ test('a GR/IR batch whose posting key an operator marked handled is consumed as 
   await s.db.accountingPostingRefusal.create({
     data: { type: 'DAILY_BATCH_GRIR_RECLASS', referenceType: 'DailyBatch', referenceId, scope: '', kind: 'daily_batch_grir_reclass_incumbent_era', reason: 'held_shadow_prior_attempt', committed: 'x', remedy: 'x', suppressedAt: new Date(), resolvedAt: new Date(), resolvedBy: 'operator', resolution: 'handled_manually' } as never,
   })
+  const transitBefore = await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } })
   const run = await runDailyBatchSync()
   assert.equal(run.errors.filter((e) => /GR\/IR/.test(e)).length, 0, run.errors.join('; '))
-  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: referenceId } }), all.length, 'consumed as posted by hand')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: `INCUMBENT-SHADOW:handled:${referenceId}` } }), all.length, 'consumed under the incumbent-shadow marker')
+  assert.equal(await s.db.grirSubledgerMovement.count({ where: { id: { in: all.map((row) => row.id) }, xeroBatchRef: { startsWith: 'GRIR-' } } }), 0, 'never stamped with a GRIR- reference (the order must not count as reclassed)')
+  assert.equal(await s.db.transitSubledgerMovement.count({ where: { sourceType: 'GRIR_RECLASS' } }), transitBefore, 'no transit leg for a journal that does not exist')
   assert.equal((await grirLogs()).filter((l) => l.referenceId === referenceId).length, 0, 'nothing queued')
   assert.equal(await unconsumed(), 0, 'and nothing is left behind for a later test')
 })

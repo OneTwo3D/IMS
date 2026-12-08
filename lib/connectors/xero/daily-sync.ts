@@ -1064,6 +1064,18 @@ export async function recreateMissingDailyBatchLogs(
   lockDate: string | null = null,
 ): Promise<string[]> {
   const refusals: string[] = []
+  // A rebuild whose reference an operator marked handled by hand, or holds a claim on, is not this sweep's to post: it is reported (into the run's errors)
+  // and the sweep carries on with the other batches. Never a throw out of the nightly run.
+  const rebuildOrReport = async (referenceId: string, rebuild: () => Promise<unknown>): Promise<void> => {
+    try {
+      await rebuild()
+    } catch (error) {
+      if (!(error instanceof DailyBatchSuppressedError)) throw error
+      refusals.push(error.suppressed === 'handled_by_hand'
+        ? `Daily batch ${referenceId} was not rebuilt: its posting key is marked handled by hand, so it counts as posted. Nothing was queued.`
+        : `Daily batch ${referenceId} was not rebuilt: an operator holds a hand-post claim on its posting key. It is offered again once the claim ends.`)
+    }
+  }
   // scjz.36: only recreate within the sync-log retention window — beyond it, SYNCED
   // daily-batch logs are pruned by data-retention, so a "missing" log can't be told
   // apart from one that already posted, and rebuilding would double-post the journal.
@@ -1229,7 +1241,7 @@ export async function recreateMissingDailyBatchLogs(
       if (verdict.refusal) refusals.push(verdict.refusal)
       continue
     }
-    await db.$transaction(async (tx) => {
+    await rebuildOrReport(referenceId, () => db.$transaction(async (tx) => {
       await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_REVENUE_DEFERRAL',
         referenceId,
@@ -1246,7 +1258,7 @@ export async function recreateMissingDailyBatchLogs(
           _recreatedFromStage: true,
         },
       })
-    })
+    }))
   }
 
   for (const { referenceId, date, summary, ...batch } of adjustmentBatches.values()) {
@@ -1257,7 +1269,7 @@ export async function recreateMissingDailyBatchLogs(
       if (verdict.refusal) refusals.push(verdict.refusal)
       continue
     }
-    await db.$transaction(async (tx) => {
+    await rebuildOrReport(referenceId, () => db.$transaction(async (tx) => {
       await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_REVENUE_DEFERRAL',
         referenceId,
@@ -1274,7 +1286,7 @@ export async function recreateMissingDailyBatchLogs(
           _recreatedFromStage: true,
         },
       })
-    })
+    }))
   }
 
   // o3d-i0o6 r6 (Codex round 5, HIGH 1) — WHO, IF ANYONE, IS COMING FOR THE OTHER LEDGER'S POUNDS.
@@ -1343,7 +1355,7 @@ export async function recreateMissingDailyBatchLogs(
       continue
     }
     if (round2(summary.total) <= 0) continue
-    await db.$transaction(async (tx) => {
+    await rebuildOrReport(referenceId, () => db.$transaction(async (tx) => {
       const recreatedLogId = await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_INVENTORY_ALLOC',
         referenceId,
@@ -1388,7 +1400,7 @@ export async function recreateMissingDailyBatchLogs(
           },
         })
       }
-    })
+    }))
   }
 
   for (const { referenceId, date, summary, ...batch } of bBatches.values()) {
@@ -1444,7 +1456,7 @@ export async function recreateMissingDailyBatchLogs(
       if (allocatedCredit > 0) lines.push({ accountCode: settings.xero_allocated_inventory_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, credit: allocatedCredit })
       if (inventoryCredit > 0) lines.push({ accountCode: settings.xero_inventory_account, description: `COGS shipped before payment — ${summary.shipmentCount} shipment(s)`, credit: inventoryCredit })
     }
-    await db.$transaction(async (tx) => {
+    await rebuildOrReport(referenceId, () => db.$transaction(async (tx) => {
       await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_GROUP_B',
         referenceId,
@@ -1475,7 +1487,7 @@ export async function recreateMissingDailyBatchLogs(
           journalDate: date,
         })
       }
-    })
+    }))
   }
 
   return refusals
@@ -1797,8 +1809,14 @@ async function stageGrirReclassJournals(
         select: { poId: true },
         distinct: ['poId'],
       })).map((row) => row.poId))
-      const incumbentMarked = await tx.grirSubledgerMovement.findMany({
-        where: { xeroBatchRef: { startsWith: `${GRIR_INCUMBENT_SHADOW_MARKER}:` } },
+      // Bounded by what is still open: only orders that have an unconsumed movement are looked at, so the read does not grow with every marked order ever.
+      const openOrderIds = (await tx.grirSubledgerMovement.findMany({
+        where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null },
+        select: { poId: true },
+        distinct: ['poId'],
+      })).map((row) => row.poId)
+      const incumbentMarked = openOrderIds.length === 0 ? [] : await tx.grirSubledgerMovement.findMany({
+        where: { xeroBatchRef: { startsWith: `${GRIR_INCUMBENT_SHADOW_MARKER}:` }, poId: { in: openOrderIds } },
         select: { poId: true, xeroBatchRef: true },
         distinct: ['poId'],
       })
@@ -1884,10 +1902,22 @@ async function stageGrirReclassJournals(
           }, staged)
           } catch (error) {
             if (!(error instanceof DailyBatchSuppressedError)) throw error
-            // An operator marked this batch's posting key handled (a journal posted by hand: its movements are consumed under the batch reference, as
-            // posted) or holds a hand-post claim on it (nothing is consumed: the group is offered again once the claim ends). Never a nightly failure.
+            // An operator marked this batch's posting key handled or holds a hand-post claim on it. Never a nightly failure.
+            // "Handled" means "left unsent", NOT "posted by hand": a GR/IR reclass is never posted by hand (a hand entry would cover one half of an order), so
+            // the group is consumed under the INCUMBENT-SHADOW marker, never under a `GRIR-` reference (which would make its order count as reclassed, let its
+            // other movements post alone and write a transit leg for a journal that does not exist). The whole order is marked, so it stays whole on Stock in
+            // Transit. A claim consumes nothing: the group is offered again once the claim ends.
             if (error.suppressed === 'handled_by_hand') {
-              await tx.grirSubledgerMovement.updateMany({ where: { id: { in: group.rows.map((row) => row.id) }, xeroBatchRef: null }, data: { xeroBatchRef: referenceId } })
+              const poIds = [...new Set(group.rows.map((row) => row.poId))]
+              const unconsumedOfOrders = await tx.grirSubledgerMovement.findMany({
+                where: { sourceType: { in: [...GRIR_BALANCE_SOURCE_TYPES] }, xeroBatchRef: null, poId: { in: poIds } },
+                select: { id: true },
+              })
+              await tx.grirSubledgerMovement.updateMany({
+                where: { id: { in: unconsumedOfOrders.map((row) => row.id) }, xeroBatchRef: null },
+                data: { xeroBatchRef: `${GRIR_INCUMBENT_SHADOW_MARKER}:handled:${referenceId}` },
+              })
+              for (const row of unconsumedOfOrders) consumedHere.add(row.id)
             }
             suppressedGroups.push({ referenceId, date: group.date, suppressed: error.suppressed, count: group.rows.length })
             continue
@@ -1930,7 +1960,7 @@ async function stageGrirReclassJournals(
       await logActivity({
         entityType: 'SYSTEM', action: 'grir_reclass_group_suppressed', tag: 'sync', level: 'WARNING',
         description: group.suppressed === 'handled_by_hand'
-          ? `GR/IR reclass ${group.referenceId} (${group.date}): an operator marked this posting handled, so its ${group.count} movement(s) are consumed as posted by hand and nothing was queued.`
+          ? `GR/IR reclass ${group.referenceId} (${group.date}): an operator marked this posting handled, which means left unsent (a GR/IR reclass is never posted by hand): its ${group.count} movement(s), and the rest of their orders, are consumed under the incumbent-shadow marker and nothing was queued.`
           : `GR/IR reclass ${group.referenceId} (${group.date}): an operator is settling this posting (a claim is held), so its ${group.count} movement(s) wait until the claim ends.`,
         metadata: group, resolveUser: false,
       }).catch(() => { /* a report that cannot be written must not change what the batch did */ })

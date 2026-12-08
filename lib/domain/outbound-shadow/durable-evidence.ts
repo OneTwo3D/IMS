@@ -79,7 +79,7 @@ export async function findDurableShadowRecords(
     const summaryTerms = Object.entries(query.summaryEquals ?? {}).map(([key, value]) => Prisma.sql`summary ->> ${key} = ${value}`)
     const summary = summaryTerms.length > 0 ? Prisma.sql` AND ${Prisma.join(summaryTerms, ' AND ')}` : Prisma.empty
     const era = query.eraBefore
-      ? Prisma.sql` AND (reason = 'obligation_before_cutoff' OR first_produced_at < (${query.eraBefore.toISOString()}::timestamptz AT TIME ZONE 'UTC'))`
+      ? Prisma.sql` AND (reason IN ('obligation_before_cutoff', 'incumbent_era_record') OR first_produced_at < (${query.eraBefore.toISOString()}::timestamptz AT TIME ZONE 'UTC'))`
       : Prisma.empty
     arms.push(Prisma.sql`(subject_type = ${query.subjectType} AND (${Prisma.join(match, ' OR ')})${operation}${summary}${era})`)
   }
