@@ -93,7 +93,6 @@ import {
   DEAD_RECEIPT_EVENT_STATUS,
   buildDeadReceiptEventReplayData,
   buildDeadReceiptEventReplayWhere,
-  buildHeldUnknownAsnEventDiscardData,
   buildHeldUnknownAsnEventWhere,
 } from '@/lib/domain/wms/exception-inbox'
 import { syncRefundsForOrder } from '@/lib/connectors/woocommerce/sync/refund-sync'
