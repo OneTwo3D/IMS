@@ -22,7 +22,7 @@ export const RELEASES: AppRelease[] = [
     userHighlights: [
       'Sync > Exceptions: "WooCommerce orders that no longer exist" lists stock-guard entries for orders hard-deleted in WooCommerce; an Admin confirms the deletion to resume stock pushes.',
       'Accounting: a credit-note refund payment posts from the account mapped to the unanimously recorded refund method; the settlement sweep reaches every owed refund.',
-      'Warehouse: a possible double postage on a merged order is retried after a transient error, held kit amendments no longer starve the amend batch, and the cancelled-in-warehouse exception closes on any part despatch.',
+      'Warehouse: a possible double postage on a merged order is retried after a transient error, held kit amendments no longer starve the amend batch, and the cancelled-in-warehouse exception closes on any part despatch. An older retried WooCommerce webhook no longer clears a newer edit-drift exception.',
     ],
     technicalHighlights: [
       'Migrations: 20261208130000_wc_stock_dirty_order_deleted_confirmed (wc_stock_dirty_orders.deleted_confirmed_at) and 20261208140000_wms_push_link_double_postage_checked_at (wms_order_push_links.double_postage_checked_at, backfilled for MERGED links); both additive nullable columns.',
