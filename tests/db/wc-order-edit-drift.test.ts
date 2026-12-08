@@ -96,7 +96,7 @@ async function fixture() {
 const AGREES = [{ id: 11, quantity: 2, sku: 'RED-M' }]
 const DRIFTS = [{ id: 11, quantity: 3, sku: 'RED-M' }]
 
-test('edit drift fence: an older agreeing payload does not clear a newer exception; an equal or newer one does', { skip }, async (t) => {
+test('edit drift fence: an older or same-second agreeing payload does not clear a newer exception; a strictly newer one does', { skip }, async (t) => {
   const { mod, cleanup, open, order, wcId } = await fixture()
   t.after(cleanup)
   await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, DRIFTS, '36.00', '2026-11-16T12:00:00'))
@@ -113,7 +113,13 @@ test('edit drift fence: an older agreeing payload does not clear a newer excepti
   assert.equal(still[0].id, raised[0].id, 'an older differing payload does not replace it either')
 
   await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, AGREES, '24.00', '2026-11-16T12:00:00'))
-  assert.equal((await open()).length, 0, 'an equally new agreeing payload clears it')
+  assert.equal((await open()).length, 1, 'an agreeing payload from the SAME second may be the older save of that second: it does not clear')
+
+  await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, [{ id: 11, quantity: 4, sku: 'RED-M' }], '48.00', '2026-11-16T12:00:00'))
+  assert.equal((await open()).length, 1, 'an equal-time differing payload replaces it')
+
+  await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, AGREES, '24.00', '2026-11-16T12:00:01'))
+  assert.equal((await open()).length, 0, 'a strictly newer agreeing payload clears it')
 })
 
 test('edit drift fence: a newer agreeing payload clears; a payload without a timestamp does not', { skip }, async (t) => {
@@ -163,4 +169,35 @@ test('edit drift fence: concurrent deliveries of an older agreeing and a newer d
   const rows = await open()
   assert.equal(rows.length, 1)
   assert.equal((rows[0].payload as { wcModifiedAt?: string }).wcModifiedAt, '2026-11-16T12:00:00.000Z')
+})
+
+test('edit drift: a failing transaction is retried once and logged with the order id; a second failure is logged, never thrown', { skip }, async (t) => {
+  const { db, mod, cleanup, open, order, wcId } = await fixture()
+  t.after(cleanup)
+  const real = db.$transaction.bind(db)
+  const logged: unknown[][] = []
+  const origError = console.error
+  console.error = (...args: unknown[]) => { logged.push(args) }
+  let calls = 0
+  let failFirst = 1
+  ;(db as unknown as { $transaction: unknown }).$transaction = (...args: unknown[]) => {
+    calls += 1
+    if (failFirst > 0) { failFirst -= 1; return Promise.reject(new Error('lock wait timeout')) }
+    return (real as (...a: unknown[]) => Promise<unknown>)(...args)
+  }
+  try {
+    await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, DRIFTS, '36.00', '2026-11-16T12:00:00'))
+    assert.equal(calls, 2, 'retried once')
+    assert.equal((await open()).length, 1, 'the retry recorded the exception')
+    assert.ok(logged.some((a) => JSON.stringify(a).includes(order.id)), 'the first failure is logged with the order id')
+
+    logged.length = 0; calls = 0; failFirst = 2
+    await mod.surfaceWcOrderEditDrift(order.id, payload(wcId, AGREES, '24.00', '2026-11-16T13:00:00'))
+    assert.equal(calls, 2)
+    assert.equal((await open()).length, 1, 'unchanged when both attempts fail')
+    assert.ok(logged.some((a) => String(a[0]).includes('could not record') && JSON.stringify(a).includes(order.id)), 'the final failure is logged with the order id')
+  } finally {
+    console.error = origError
+    ;(db as unknown as { $transaction: unknown }).$transaction = real
+  }
 })

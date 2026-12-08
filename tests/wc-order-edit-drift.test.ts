@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { detectWcOrderEditDrift, parseWcModifiedAt } from '@/lib/connectors/woocommerce/sync/order-edit-drift'
+import { detectWcOrderEditDrift } from '@/lib/connectors/woocommerce/sync/order-edit-drift'
 
 /** o3d-hqvrp.84: the comparison that surfaces an edit made in WooCommerce after import. */
 const stored = { currency: 'GBP', totalForeign: '24.0000', lines: [{ externalLineItemId: 11, qty: '2.0000', sku: 'RED-M' }, { externalLineItemId: null, qty: '1.0000', sku: null }] }
@@ -56,11 +56,3 @@ test('against a baseline (taken at the first IMS line edit) the store\'s unchang
   assert.equal(parseWcLineBaseline({ totalForeign: 'x', lines: [] }), null, 'an unreadable baseline never silences: the lines are compared instead')
 })
 
-test('WooCommerce date_modified_gmt is read as UTC; absent or unreadable is null', () => {
-  assert.equal(parseWcModifiedAt('2026-11-16T10:00:00')?.toISOString(), '2026-11-16T10:00:00.000Z')
-  assert.equal(parseWcModifiedAt('2026-11-16T10:00:00Z')?.toISOString(), '2026-11-16T10:00:00.000Z')
-  assert.equal(parseWcModifiedAt('2026-11-16T10:00:00+01:00')?.toISOString(), '2026-11-16T09:00:00.000Z')
-  assert.equal(parseWcModifiedAt(undefined), null)
-  assert.equal(parseWcModifiedAt(''), null)
-  assert.equal(parseWcModifiedAt('garbage'), null)
-})

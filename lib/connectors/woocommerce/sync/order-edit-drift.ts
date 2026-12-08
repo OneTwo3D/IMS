@@ -20,9 +20,13 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import type { WcFullOrder } from './types'
+import { parseWcGmtInstant } from './pre-cutover-order-read'
 import { WC_ORDER_EDIT_DRIFT_ENTITY_TYPE, WC_ORDER_EDIT_DRIFT_RECORD_KIND } from '@/lib/domain/sales/wc-sync-row-families'
 
 export { WC_ORDER_EDIT_DRIFT_RECORD_KIND, WC_ORDER_EDIT_DRIFT_ENTITY_TYPE }
+/** The order lock can be held by an allocation, posting or paid-transition writer: wait for it (Prisma's 2 s / 5 s defaults are too short for that). */
+const DRIFT_LOCK_WAIT_MS = 15_000
+const DRIFT_TX_TIMEOUT_MS = 20_000
 export const WC_ORDER_EDIT_DRIFT_ACTION = 'wc_order_edited_after_import'
 
 export type WcLineBaseline = { totalForeign: number; lines: Array<{ externalLineItemId: number | null; qty: number; sku: string | null }> }
@@ -102,14 +106,6 @@ export function detectWcOrderEditDrift(wcOrder: Pick<WcFullOrder, 'line_items' |
   return differences
 }
 
-/** The WooCommerce `date_modified_gmt` ("2026-11-16T10:00:00", no zone) read as UTC; null when absent or unreadable. */
-export function parseWcModifiedAt(value: unknown): Date | null {
-  if (typeof value !== 'string' || value.trim() === '') return null
-  const v = value.trim()
-  const d = new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(v) ? v : `${v}Z`)
-  return Number.isNaN(d.getTime()) ? null : d
-}
-
 /**
  * Compare and record. Idempotent: the same difference seen on a redelivery refreshes the row's age (so retention does not
  * expire a live exception) and writes nothing else; a changed difference replaces the row and notes it once; agreement clears it.
@@ -118,11 +114,11 @@ export function parseWcModifiedAt(value: unknown): Date | null {
 /** `ignoreTotal`: the total (and currency) disagreement of a paid delivery is already carried by the paid-block obligation row; lines are still compared. */
 export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOrder, options: { ignoreTotal?: boolean } = {}): Promise<void> {
   try {
-    const incomingAt = parseWcModifiedAt(wcOrder.date_modified_gmt)
+    const incomingAt = parseWcGmtInstant(wcOrder.date_modified_gmt)
     const rowWhere = { ...wcOrderEditDriftWhere(), entityId: orderId }
     // Read, compare and write under the order row lock (the same lock the completion-refusal raise and settle paths take), so two deliveries of one order cannot interleave
     // between reading the open row and replacing or clearing it.
-    const recorded = await db.$transaction(async (tx) => {
+    const attempt = () => db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
       const stored = await tx.salesOrder.findUnique({
         where: { id: orderId },
@@ -138,9 +134,11 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
       // (an inbox retry of an OLDER event must not undo what a NEWER edit raised). A payload with no readable time never replaces or clears a row that is there (fail closed);
       // a legacy row with no stored time is replaced or cleared by any dated payload, as before.
       const existingAtRaw = (existing?.payload as { wcModifiedAt?: unknown } | null)?.wcModifiedAt
-      const existingAt = typeof existingAtRaw === 'string' ? parseWcModifiedAt(existingAtRaw) : null
+      const existingAt = typeof existingAtRaw === 'string' ? parseWcGmtInstant(existingAtRaw) : null
       if (existing) {
         if (existingAt && (!incomingAt || incomingAt < existingAt)) return null
+        // date_modified_gmt has one-second precision: an AGREEING payload from the very second the row was raised may be the older of two saves in that second, so only a strictly newer one clears.
+        if (existingAt && differences.length === 0 && incomingAt && incomingAt.getTime() === existingAt.getTime()) return null
         if (!existingAt && differences.length === 0 && !incomingAt) return null
       }
       if (differences.length === 0) {
@@ -170,6 +168,11 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
         },
       })
       return { summary, differences }
+    }, { maxWait: DRIFT_LOCK_WAIT_MS, timeout: DRIFT_TX_TIMEOUT_MS })
+    // One retry: the usual failure is the order lock held by another writer past the wait, which a second try mostly clears.
+    const recorded = await attempt().catch(async (first) => {
+      console.error('wc_order_edit_drift: transaction failed, retrying once', { orderId, error: first instanceof Error ? first.constructor.name : typeof first })
+      return attempt()
     })
     if (!recorded) return
     const { summary, differences } = recorded
@@ -184,6 +187,7 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
       resolveUser: false,
     })
   } catch (e) {
-    console.error('wc_order_edit_drift: could not record', e instanceof Error ? e.constructor.name : typeof e)
+    // Best effort by design (the delivery's real work already committed, and the caller has no retry channel for this step): never silent, so an unsurfaced edit is traceable to its order.
+    console.error('wc_order_edit_drift: could not record; the edit is not surfaced until a later delivery of this order', { orderId, error: e instanceof Error ? e.constructor.name : typeof e })
   }
 }
