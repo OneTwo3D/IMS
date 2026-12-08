@@ -5429,12 +5429,12 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         SELECT l.id, o."updatedAt" AS o_updated,
           -- HELD = the last attempt ended in the clean items-held outcome (see HELD_ITEMS_ERROR_PREFIX) and nothing has changed since it: the order not edited after
           -- that attempt, and no scope mark written after it. A held link with a newer change is an ordinary amendment and is not backed off or queued behind.
-          (l.header_applied_digest IS NOT NULL
+          COALESCE(l.header_applied_digest IS NOT NULL
             AND l."lastAttemptAt" IS NOT NULL
             AND left(l."lastError", ${HELD_ITEMS_ERROR_PREFIX.length}::int) = ${HELD_ITEMS_ERROR_PREFIX}
             AND o."updatedAt" <= l."lastAttemptAt"
             AND NOT ((${scopeOn}::boolean OR l.scope_mode::text = 'MIXED') AND l.scope_dirty_at IS NOT NULL AND COALESCE(l.scope_frozen_reason, '') <> 'NOT_NEW' AND l.scope_dirty_at > l."lastAttemptAt")
-          ) AS held,
+          ), false) AS held,
           l."lastAttemptAt" AS last_attempt
         FROM wms_order_push_links l
         JOIN sales_orders o ON o.id = l."orderId"

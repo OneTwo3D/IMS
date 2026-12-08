@@ -85,4 +85,9 @@ test('30 held links + 1 normal due amendment: the normal one is in the first 25;
   assert.ok(!(await port.updatableLinks(connector, 50)).some((l) => l.id === h14))
   const later = new Date(Date.now() + HELD_AMEND_BACKOFF_MS + 60_000)
   assert.ok((await port.updatableLinks(connector, 50, undefined, later)).some((l) => l.id === h14), 'with a later injected clock the backoff has expired')
+
+  // A digest with NO lastError (and no scope mark) is not held (the held test is three-valued: NULL must read as not held): selected immediately.
+  const h20 = held[20]!.linkId
+  await db.wmsOrderPushLink.update({ where: { id: h20 }, data: { lastAttemptAt: new Date(), lastError: null } })
+  assert.ok((await port.updatableLinks(connector, 50)).some((l) => l.id === h20), 'digest set but lastError NULL: selected immediately')
 })
