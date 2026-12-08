@@ -19,7 +19,7 @@ function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlem
     asked,
     client: {
       accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, storeCreditAllocationPendingAt: null, ...r })) } },
-      refusedAction: { findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(seen, where.entityId, 'detail') },
+      refusedAction: { findFirst: async () => null, findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(seen, where.entityId, 'detail') },
       activityLog: { findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(recorded, where.entityId, 'description'), create: async () => ({}) },
     } as never,
   }
@@ -98,6 +98,40 @@ test('the raiser writes a flagged-allocation entry naming the invoice, so a seco
   assert.equal(created[0].data.action, 'xero_store_credit_allocation_flagged')
   assert.match(created[0].data.description, /INV-1/)
   assert.equal(created[0].data.entityId, 'lost')
+})
+
+test('an invoice number is matched only as "Sales invoice <number>" followed by ":" or a space: a numeric number never matches an amount or an account code', async () => {
+  const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const numeric = (n: string) => ({ _storeCreditSettlement: { version: 1, credits: [refund] }, invoiceNumber: n })
+  const { client } = fakeClient([
+    { referenceId: 'amount', payload: numeric('12') },
+    { referenceId: 'account', payload: numeric('813') },
+    { referenceId: 'own', payload: numeric('12') },
+  ], new Set(['amount|Sales invoice 99: SC-55 12.00 applied to it.', 'own|Sales invoice 12: SC-55 5.00 applied to it.']), new Set(['account|Sales invoice 77: booked on the issued-credit liability (813) instead']))
+  assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['amount', 'account'])
+})
+
+test('a later flag on an order with an open row lists every unhandled invoice, and carries a note the open row held; a handled row starts clean', async () => {
+  const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const mk = (open: { detail: string; firstSeenAt: Date } | null, flagged: string[]) => {
+    const { client } = fakeClient([{ referenceId: 'o', payload: { ...plan([refund]), invoiceNumber: 'INV-2' } }], new Set())
+    const c = client as unknown as { refusedAction: { findFirst: unknown }; activityLog: { findMany: unknown } }
+    c.refusedAction.findFirst = async () => open
+    c.activityLog.findMany = async ({ where }: { where: { action?: unknown } }) => (typeof where.action === 'string' ? flagged.map((description) => ({ description })) : [])
+    const raised: unknown[][] = []
+    ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...v: unknown[]) => { raised.push(v); return [{ id: 'r', attempts: 1 }] }
+    return { client, raised }
+  }
+  const text = (raised: unknown[][]) => raised[0].map(String).join('|')
+  const a = mk({ detail: 'Sales invoice INV-1: the credit note was applied, but the record of it could not be written.', firstSeenAt: new Date('2026-12-01') }, ['Sales invoice INV-0: no record of applying credit note(s) SC-3 to it; flagged on the Exceptions inbox.'])
+  await (await import('@/lib/connectors/xero/store-credit-settlement-sweep')).raiseLostStoreCreditAllocations(a.client)
+  assert.match(text(a.raised), /Sales invoice INV-0 is posted[^|]*SC-3/)
+  assert.match(text(a.raised), /Sales invoice INV-2 is posted[^|]*SC-7/)
+  assert.match(text(a.raised), /Earlier note on this row: Sales invoice INV-1: the credit note was applied/)
+  const b = mk(null, [])
+  await raiseLostStoreCreditAllocations(b.client)
+  assert.doesNotMatch(text(b.raised), /INV-0|Earlier note/)
+  assert.match(text(b.raised), /INV-2/)
 })
 
 test('the raised row tells the operator the same remedy as the other refusals: do it by hand, then mark the row handled', async () => {

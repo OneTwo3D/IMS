@@ -69,3 +69,31 @@ test('[db] a lost second allocation on an order whose first allocation settled i
   assert.deepEqual(mine(await raiseLostStoreCreditAllocations(db)), [])
   assert.notEqual((await db.refusedAction.findFirstOrThrow({ where: { entityId: mixed, gate: 'SC_ALLOCATION_UNRECORDED' } })).resolvedAt, null)
 })
+
+test('[db] two lost invoices on one order found on two nights: the open row names both; a handled row is not reopened for either', { skip }, async (t) => {
+  const { db, raiseLostStoreCreditAllocations } = await load()
+  const run = randomUUID().slice(0, 8)
+  const order = `so-two-${run}`
+  const ids: string[] = []
+  const mk = async (invoiceNumber: string, refundId: number) => {
+    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: order, payload: payloadFor(invoiceNumber, refundId) } as never, select: { id: true } })
+    ids.push(row.id)
+  }
+  t.after(async () => {
+    await db.refusedAction.deleteMany({ where: { entityId: order } }).catch(() => {})
+    await db.activityLog.deleteMany({ where: { entityId: order } }).catch(() => {})
+    await db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } }).catch(() => {})
+  })
+  const mine = (list: Array<{ orderId: string }>) => list.filter((l) => l.orderId === order)
+  await mk(`INV-${run}-A`, 1)
+  assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 1)
+  await mk(`INV-${run}-B`, 2)
+  assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 1, 'night two flags only the new invoice')
+  const row = await db.refusedAction.findFirstOrThrow({ where: { entityId: order, gate: 'SC_ALLOCATION_UNRECORDED' } })
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice INV-${run}-A is posted`))
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice INV-${run}-B is posted`))
+  assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 0)
+  await db.refusedAction.updateMany({ where: { entityId: order }, data: { resolvedAt: new Date(), resolution: 'handled' } })
+  assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 0, 'handled: neither is raised again')
+  assert.notEqual((await db.refusedAction.findFirstOrThrow({ where: { entityId: order } })).resolvedAt, null)
+})
