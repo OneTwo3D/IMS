@@ -83,7 +83,7 @@ export async function closeAsnShort(
     where: {
       connector: input.connector,
       externalAsnId: input.externalAsnId,
-      processingStatus: { not: WMS_INBOUND_EVENT_PROCESSING_STATUS.processed },
+      processingStatus: { notIn: [WMS_INBOUND_EVENT_PROCESSING_STATUS.processed, WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded] },
     },
   })
   if (unprocessed > 0) {

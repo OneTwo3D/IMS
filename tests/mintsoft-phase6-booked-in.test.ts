@@ -396,6 +396,7 @@ test('buildMintsoftWebhookReplayForAsnWhere includes dead-lettered unprocessed e
       connector: 'mintsoft',
       externalAsnId: 'asn-123',
       processedAt: null,
+      processingStatus: { not: 'DISCARDED' },
     },
   )
 })

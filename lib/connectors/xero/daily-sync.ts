@@ -3422,24 +3422,16 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         return remaining
       }
       const openCandidates = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && openAmount(order).greaterThan(0))
-      // An order whose A2 debit was a shadow (the incumbent owns it) already has the reversal recorded as a shadow by the reversal itself, and
-      // it never records relief, so it would be retried (and shadowed again) every night and crowd out the orders IMS owes. A client that cannot
-      // read the record leaves the order in the retry.
-      let shadowedReversalOrderIds = new Set<string>()
-      if (openCandidates.length > 0) {
-        try {
-          shadowedReversalOrderIds = new Set((await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrder', exactIds: openCandidates.map((order) => order.id), operations: [destinationAndOperationForSyncType('ALLOCATION_REVERSAL')?.operation ?? 'inventory.journals'], summaryEquals: { type: 'ALLOCATION_REVERSAL' } }], { onePerSubject: true })).map((record) => record.subjectId))
-        } catch (e) {
-          result.errors.push(`Group A1 Allocated reversal retry: the shadow record of the orders' reversals could not be read (${String(e)}); every open order is retried as before`)
-        }
-      }
-      // ...and only where the WHOLE A2 debit is the incumbent's (every journal durably shadowed): a debit IMS posted itself keeps being retried.
+      // An order whose WHOLE A2 debit is the incumbent's (every journal durably shadowed, whatever phase it was raised in: P1 shadowed it, and after the
+      // cut-over the incumbent still owns it) owes nothing from IMS: its reversal is either already recorded as a shadow (and never records relief, so it
+      // would be retried and shadowed again every night) or was never raised and would be refused every night. Neither belongs in the retry, where it would
+      // crowd out the orders IMS owes. A client that cannot read the shadow record leaves the order in the retry (shadowedA2JournalIds answers null).
+      const { shadowedA2DebitOrderIds } = await import('@/lib/domain/sales/allocation-service')
+      const shadowedReversalOrderIds = openCandidates.length > 0 ? await shadowedA2DebitOrderIds(db as never, openCandidates, 'xero') : new Set<string>()
       if (shadowedReversalOrderIds.size > 0) {
-        const { shadowedA2JournalIds } = await import('@/lib/domain/sales/allocation-service')
-        for (const order of openCandidates) {
-          if (!shadowedReversalOrderIds.has(order.id)) continue
-          if (!(await shadowedA2JournalIds(db as never, order, 'xero'))) shadowedReversalOrderIds.delete(order.id)
-        }
+        // One report for the page, not one line per order per night.
+        const skipped = openCandidates.filter((order) => shadowedReversalOrderIds.has(order.id)).map((order) => order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8))
+        result.errors.push(`Group A1 Allocated reversal retry: ${skipped.length} order(s) skipped: the whole A2 debit is the incumbent accounting system's (shadowed), so IMS reverses nothing (${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ', ...' : ''})`)
       }
       const open = openCandidates.filter((order) => !shadowedReversalOrderIds.has(order.id))
       // An order that fails the open-debit pre-filter (relieved by shipments, refunds or earlier reversals) never reaches the reversal, so its

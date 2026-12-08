@@ -1,4 +1,4 @@
-import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
+import { HELD_UNKNOWN_ASN_MARKER, WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
 
 // q66in.4.2: pure builders for the exception-inbox replay transitions, exported
 // so the compare-and-set semantics are unit-testable without a database.
@@ -117,4 +117,30 @@ export function mergeStuckDispatchRows(links: StuckDispatchLink[], limit: number
         withdrawalStanding: false,
       }
     })
+}
+
+/**
+ * A booked-in event for an ASN IMS does not know, while ASN creation from IMS is held: it waits (6 hours between looks, none of the retry ladder spent)
+ * because the ASN may have been made by hand in the warehouse's system. Such an event is PENDING_RETRY, unprocessed, with the marker at the start of its
+ * last error; the marker is how the processor labels the state, so the inbox lists exactly those.
+ */
+export function buildHeldUnknownAsnEventWhere(id?: string) {
+  return {
+    ...(id ? { id } : {}),
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
+    processedAt: null,
+    lastError: { startsWith: HELD_UNKNOWN_ASN_MARKER },
+  }
+}
+
+/**
+ * Discard (acknowledge) a held unknown-ASN event: terminal DISCARDED, off the retry schedule, never dead-lettered. The receipt is NOT applied to IMS stock;
+ * the payload and the idempotency key stay, so a redelivery is a duplicate. Compare-and-set on the held shape (buildHeldUnknownAsnEventWhere).
+ */
+export function buildHeldUnknownAsnEventDiscardData() {
+  return {
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded,
+    nextRetryAt: null,
+    deadLetteredAt: null,
+  }
 }

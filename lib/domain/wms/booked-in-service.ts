@@ -213,7 +213,8 @@ async function markEventLoginRefused(eventId: string, message: string, now = new
 }
 
 /** Marks the wait of an unmapped ASN while ASN creation from IMS is held. */
-export const HELD_UNKNOWN_ASN_MARKER = 'ASN UNKNOWN WHILE CREATION HELD:'
+import { HELD_UNKNOWN_ASN_MARKER } from '@/lib/domain/wms/inbound-event-status'
+export { HELD_UNKNOWN_ASN_MARKER }
 
 /** How long an event for an unknown ASN waits (creation held) before the sweeper looks again. It spends none of the retry ladder. */
 export const HELD_UNKNOWN_ASN_RETRY_DELAY_MS = 6 * 60 * 60 * 1000
@@ -376,6 +377,8 @@ export function buildMintsoftWebhookReplayForAsnWhere(externalAsnId: string) {
     connector: 'mintsoft',
     externalAsnId,
     processedAt: null,
+    // An event an operator discarded is closed for good: no re-check re-drives it.
+    processingStatus: { not: WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded },
   }
 }
 
@@ -407,6 +410,7 @@ export async function processBookedInEvent(
       id: true,
       externalAsnId: true,
       processedAt: true,
+      processingStatus: true,
     },
   })
 
@@ -419,7 +423,8 @@ export async function processBookedInEvent(
     }
   }
 
-  if (event.processedAt) {
+  // A discarded event (an operator closed it without applying it) is never worked again, whatever path reaches it.
+  if (event.processedAt || event.processingStatus === WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded) {
     return {
       status: 'duplicate',
       eventId: event.id,

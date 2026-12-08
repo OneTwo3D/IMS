@@ -11,7 +11,7 @@ const logs: Array<{ action: string; level?: string; description: string }> = []
 let held: string | null = 'ASN creation is held on this installation'
 const attempts = 1000
 
-const eventRow = { id: 'e1', externalAsnId: 'ASN-9', processedAt: null }
+const eventRow: { id: string; externalAsnId: string; processedAt: null; processingStatus?: string } = { id: 'e1', externalAsnId: 'ASN-9', processedAt: null }
 const known = {
   wmsInboundReceiptEvent: {
     findUnique: async (args: { select: Record<string, boolean> }) => (args.select.processedAt ? eventRow : { processingAttempts: attempts }),
@@ -58,4 +58,17 @@ test('control: with creation live an unmapped ASN follows the ordinary ladder an
   assert.equal(updates[0]!.processingAttempts, 1001)
   assert.ok(updates[0]!.deadLetteredAt instanceof Date)
   assert.equal(logs.find((l) => l.action === 'mintsoft_booked_in_unknown_asn_held'), undefined)
+})
+
+test('an event an operator DISCARDED is never worked again: not held, not laddered, not dead-lettered at the later step', async () => {
+  updates.length = 0; logs.length = 0
+  for (const notice of [held = 'ASN creation is held on this installation', held = null] as Array<string | null>) {
+    held = notice
+    eventRow.processingStatus = 'DISCARDED'
+    const { processBookedInEvent } = await import('../lib/domain/wms/booked-in-service')
+    const result = await processBookedInEvent('e1', options)
+    assert.equal(result.status, 'duplicate')
+    assert.equal(updates.length, 0, 'nothing is written for it')
+  }
+  delete eventRow.processingStatus
 })
