@@ -317,3 +317,57 @@ test('.110 R2: once any part of a cancelled split order is despatched the false 
   assert.deepEqual(recorded, [])
   assert.deepEqual(cleared, ['o1'])
 })
+
+test('.373 a split order with a NON-terminal order-level status and one part despatched closes the earlier exception', async () => {
+  const cleared: string[] = []
+  let partReads = 0
+  await runWmsDispatchSweepCore(dispatchDeps({
+    fetchOrderStatus: async () => wmsStatus({ status: 'PICKING', statusLabel: 'Picking', isSplit: true, partCount: 2 }),
+    fetchOrderParts: async () => { partReads += 1; return [{ externalId: 'M-1', partNumber: 1, status: 'DESPATCHED', dispatched: true, tracking: [] }, { externalId: 'M-2', partNumber: 2, status: 'PICKING', dispatched: false, tracking: [] }] },
+    clearWmsTerminalNonDespatch: async (orderId) => { cleared.push(orderId) },
+  }))
+  assert.deepEqual(cleared, ['o1'])
+  assert.equal(partReads, 1, 'the parts are read once: reconcileSplitOrder\'s read is reused')
+})
+
+test('.373 a split order with a non-terminal status and NO part despatched leaves the exception open', async () => {
+  const cleared: string[] = []
+  await runWmsDispatchSweepCore(dispatchDeps({
+    fetchOrderStatus: async () => wmsStatus({ status: 'PICKING', statusLabel: 'Picking', isSplit: true, partCount: 2 }),
+    fetchOrderParts: async () => [{ externalId: 'M-1', partNumber: 1, status: 'PICKING', dispatched: false, tracking: [] }, { externalId: 'M-2', partNumber: 2, status: 'PICKING', dispatched: false, tracking: [] }],
+    clearWmsTerminalNonDespatch: async (orderId) => { cleared.push(orderId) },
+  }))
+  assert.deepEqual(cleared, [])
+})
+
+test('.373 a split order with no part rows visible does not clear', async () => {
+  const cleared: string[] = []
+  await runWmsDispatchSweepCore(dispatchDeps({
+    fetchOrderStatus: async () => wmsStatus({ status: 'PICKING', statusLabel: 'Picking', isSplit: true, partCount: 2 }),
+    fetchOrderParts: async () => [],
+    clearWmsTerminalNonDespatch: async (orderId) => { cleared.push(orderId) },
+  }))
+  assert.deepEqual(cleared, [])
+})
+
+test('.373 a MERGED survivor with another order\'s part despatched does not close this order\'s exception', async () => {
+  const cleared: string[] = []
+  await runWmsDispatchSweepCore(dispatchDeps({
+    fetchOrderStatus: async () => wmsStatus({ status: 'PICKING', statusLabel: 'Picking', isSplit: true, partCount: 2, isMerged: true, mergedOrderNumbers: ['WC-1', 'WC-2'] }),
+    fetchOrderParts: async () => [{ externalId: 'M-1', partNumber: 1, status: 'DESPATCHED', dispatched: true, tracking: [] }, { externalId: 'M-2', partNumber: 2, status: 'PICKING', dispatched: false, tracking: [] }],
+    clearWmsTerminalNonDespatch: async (orderId) => { cleared.push(orderId) },
+  }))
+  assert.deepEqual(cleared, [])
+})
+
+test('.373 an error outcome (cancel intent after a part despatched) does not close the exception', async () => {
+  const cleared: string[] = []
+  await runWmsDispatchSweepCore(dispatchDeps({
+    fetchOrderStatus: async () => wmsStatus({ status: 'PICKING', statusLabel: 'Picking', isSplit: true, partCount: 2 }),
+    fetchOrderParts: async () => [{ externalId: 'M-1', partNumber: 1, status: 'DESPATCHED', dispatched: true, tracking: [] }, { externalId: 'M-2', partNumber: 2, status: 'PICKING', dispatched: false, tracking: [] }],
+    fetchPartItems: async () => [{ sku: 'A', qty: 1 }],
+    pushPartialShipment: async () => ({ ok: false, error: 'storefront down' }),
+    clearWmsTerminalNonDespatch: async (orderId) => { cleared.push(orderId) },
+  }))
+  assert.deepEqual(cleared, [])
+})
