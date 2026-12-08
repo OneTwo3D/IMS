@@ -1,3 +1,4 @@
+import { isOperatorClosedPreCutoffRow } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
@@ -437,7 +438,8 @@ function buildLiveSyncLogIndex(syncLogs: AccountingSyncLogRow[]): LiveSyncLogInd
     // A shadow (the producer-side hold recorded it instead of queuing the posting) is evidence that the obligation was
     // seen and deliberately not produced: the batch it belongs to is not "stamped with nothing behind it". It is not a
     // live row and is indexed for this question only.
-    if (!rowHoldsWorkSlot(log) && !isShadowedObligation(log)) continue
+    // A row an operator closed through the pre-cut-off exit (proven never sent) explains the stamp the same way a shadow does.
+    if (!rowHoldsWorkSlot(log) && !isShadowedObligation(log) && !isOperatorClosedPreCutoffRow(log)) continue
     const key = liveSyncLogIndexKey(log.type, log.referenceId, log.referenceType)
     exact.add(key)
     digestBridged.add(key)

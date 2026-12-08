@@ -108,6 +108,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
 import { liveDailyBatchDeferralWhere } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { isOperatorClosedPreCutoffRow } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { PRE_CUTOFF_EXIT_COMMAND } from '@/lib/domain/accounting/pre-cutoff-row-exit-command'
 import { buildDiscountRestatement } from '@/lib/domain/accounting/discount-restatement'
 import {
@@ -784,6 +785,8 @@ export type WcCouponBackfillRow = {
    * written to the reviewed file, never compared. Absent = false.
    */
   deferralBatchShadowed?: boolean
+  /** With `deferralBatchShadowed`: the batch was closed by an operator through the pre-cut-off exit (proven never sent) rather than held as a shadow. */
+  deferralBatchOperatorClosed?: boolean
   /**
    * WHAT HAS ALREADY BEEN CREDITED BACK (o3d-y14 r6 finding 1).
    *
@@ -1198,6 +1201,8 @@ export type WcCouponPostedEvidence = {
    * set but IMS posted no journal. LABEL ONLY, read live, never persisted in the reviewed file, never compared.
    */
   deferralBatchShadowed?: boolean
+  /** With `deferralBatchShadowed`: the batch was closed by an operator through the pre-cut-off exit (proven never sent) rather than held as a shadow. */
+  deferralBatchOperatorClosed?: boolean
   /**
    * What has already been credited back against this order (o3d-y14 r6 finding 1). Read under the
    * SAME lock as everything else here, because the handoff derived from it decides whether an
@@ -1341,11 +1346,19 @@ async function readLiveInvoiceEvidence(
       order.unearnedRevenueAmount === null || order.unearnedRevenueAmount === undefined
         ? null
         : money(order.unearnedRevenueAmount as DecimalInput),
-    ...(order.revenueDeferredBatchRef &&
-    (await readWcCouponShadowedDeferralBatches(tx, [order.revenueDeferredBatchRef])).has(order.revenueDeferredBatchRef)
-      ? { deferralBatchShadowed: true }
-      : {}),
+    ...(await noJournalBatchEvidence(tx, order.revenueDeferredBatchRef)),
   }
+}
+
+/** The evidence flags for a batch IMS posted no journal for: `deferralBatchShadowed` for both kinds (no IMS journal to adjust), plus the kind for the wording. */
+async function noJournalBatchEvidence(
+  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
+  batchRef: string | null,
+): Promise<{ deferralBatchShadowed?: true; deferralBatchOperatorClosed?: true }> {
+  if (!batchRef) return {}
+  const kind = (await readWcCouponShadowedDeferralBatches(tx, [batchRef])).get(batchRef)
+  if (!kind) return {}
+  return kind === 'OPERATOR_CLOSED' ? { deferralBatchShadowed: true, deferralBatchOperatorClosed: true } : { deferralBatchShadowed: true }
 }
 
 /**
@@ -1474,7 +1487,7 @@ export const WC_COUPON_REFUND_PARK_WHERE = {
  * be false. The system that owned the period holds the document (check it, and correct by hand there if it is wrong),
  * and the stale queue row is closed with the live operator exit `npm run retire:pre-cutoff-row` (a dry run by default;
  * `--apply --yes` closes it as an operator assertion that the incumbent system owns the period, sends nothing, and refuses
- * any row with a sign it may have been sent). `retire:held-backlog` is NOT that exit: its apply is for scratch or development
+ * any row it cannot prove was never sent). `retire:held-backlog` is NOT that exit: its apply is for scratch or development
  * only, and it parks a row that was ever claimed as FAILED, which still blocks. Until the row is closed this order is left
  * uncorrected on purpose: correcting past it could let a later change to the cut-off post the old amount with no hand-off.
  */
@@ -1498,14 +1511,14 @@ export function describeWcCouponPreCutoffRows(input: {
     `NOT CORRECTED, and not waiting on a drain: ${input.combined ? `${total} ` : ''}${kinds} were created before the writer-side cut-off, so IMS never ` +
     'delivers them, but they still hold a snapshot of the OLD amount and would post it if the cut-off were lowered or removed. ' +
     'The system that owned the period holds that document, so check it there before acting. To release the order, close the stale row(s) ' +
-    `with \`${PRE_CUTOFF_EXIT_COMMAND} -- --order ${input.orderId ?? '<order id>'}\` (a dry run lists them; \`--apply --yes --by <name> --note <why>\` closes them as your ` +
-    'assertion that the incumbent system owns the period; nothing is sent to Xero), then re-run. Do not use `retire:held-backlog` for this on a live installation.'
+    `with \`${PRE_CUTOFF_EXIT_COMMAND} -- --order ${input.orderId ?? '<order id>'}\` (a dry run lists them; \`--apply --yes --by <name> --note <why>\` closes the ones it can prove were never sent, as your ` +
+    'assertion that the incumbent system owns the period; nothing is sent to Xero; add `--include-batch` for a batch-level deferral row, which releases every order in its batch), then re-run. Do not use `retire:held-backlog` for this on a live installation.'
   )
 }
 
 /** Appended to a LIVE_* decline while a cut-off is in force: a FAILED or stale PROCESSING row created before it is not live work either. */
 export const WC_COUPON_PRE_CUTOFF_LIVE_NOTE =
-  ` If the row(s) were created before the writer-side cut-off (a FAILED or stale PROCESSING one never drains either), \`${PRE_CUTOFF_EXIT_COMMAND}\` lists and closes them.`
+  ` If the row(s) were created before the writer-side cut-off, \`${PRE_CUTOFF_EXIT_COMMAND}\` lists them and closes the ones it can PROVE were never sent; a FAILED or stale PROCESSING row it cannot prove is settled with the existing settlement action on the sync log, after you have checked the accounting system.`
 
 /**
  * Is this daily-batch deferral a SHADOW: a posting IMS held instead of queuing during the parallel run?
@@ -1522,12 +1535,26 @@ export function isWcCouponDeferralBatchShadowed(rows: readonly LedgerStandingRow
   return rows.every((row) => isShadowedObligation(row) || !mayHaveReachedLedger(row))
 }
 
-/** The batch references (of those given) whose deferral rows are all shadows. One query per chunk; nothing is written. */
+/**
+ * Is this deferral batch closed by an operator through the pre-cut-off exit: at least one row is such a close, and every row is a close, a shadow
+ * or proven never to have reached the ledger? Then IMS posted no journal for it, exactly as for a shadow, and the back-fill says so in its own words.
+ */
+export function isWcCouponDeferralBatchOperatorClosed(rows: readonly LedgerStandingRow[]): boolean {
+  if (!rows.some((row) => isOperatorClosedPreCutoffRow(row))) return false
+  return rows.every((row) => isOperatorClosedPreCutoffRow(row) || isShadowedObligation(row) || !mayHaveReachedLedger(row))
+}
+
+export type WcCouponNoJournalBatchKind = 'SHADOW' | 'OPERATOR_CLOSED'
+
+/**
+ * The batch references (of those given) for which IMS posted NO journal, with why: `SHADOW` (all rows are shadows and a durable shadow record exists) or
+ * `OPERATOR_CLOSED` (closed through the pre-cut-off exit, which proved each row never left IMS). One query per chunk; nothing is written.
+ */
 export async function readWcCouponShadowedDeferralBatches(
   client: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
   batchRefs: readonly string[],
-): Promise<Set<string>> {
-  const shadowed = new Set<string>()
+): Promise<Map<string, WcCouponNoJournalBatchKind>> {
+  const found = new Map<string, WcCouponNoJournalBatchKind>()
   for (const chunk of chunkWcCouponIds([...new Set(batchRefs)])) {
     const rows = await client.accountingSyncLog.findMany({
       where: { referenceType: 'DailyBatch', referenceId: { in: chunk }, type: 'DAILY_BATCH_REVENUE_DEFERRAL' },
@@ -1535,7 +1562,8 @@ export async function readWcCouponShadowedDeferralBatches(
     })
     const byRef = new Map<string, LedgerStandingRow[]>()
     for (const row of rows) byRef.set(row.referenceId, [...(byRef.get(row.referenceId) ?? []), row])
-    const candidates = [...byRef].filter(([, group]) => isWcCouponDeferralBatchShadowed(group)).map(([ref]) => ref)
+    for (const [ref, group] of byRef) if (isWcCouponDeferralBatchOperatorClosed(group)) found.set(ref, 'OPERATOR_CLOSED')
+    const candidates = [...byRef].filter(([ref, group]) => !found.has(ref) && isWcCouponDeferralBatchShadowed(group)).map(([ref]) => ref)
     if (candidates.length === 0) continue
     // The surviving rows alone cannot say a posted attempt was never there (SYNCED rows are pruned by retention), so
     // "held" also needs the durable shadow record of the batch. A client that cannot read it, or no record, is NOT a
@@ -1548,9 +1576,9 @@ export async function readWcCouponShadowedDeferralBatches(
     } catch {
       continue
     }
-    for (const ref of candidates) if (recorded.has(ref)) shadowed.add(ref)
+    for (const ref of candidates) if (recorded.has(ref)) found.set(ref, 'SHADOW')
   }
-  return shadowed
+  return found
 }
 
 /**
@@ -1944,8 +1972,11 @@ export async function applyWcCouponCorrection(
         // A SHADOWED batch is not a journal IMS posted, so it is not "recorded against this order" above; it is
         // stated on its own, as what it is, whether or not another document produced a handoff.
         (posted.revenueDeferredBatchRef && posted.deferralBatchShadowed
-          ? ` Revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount} was held as a shadow: ` +
-            'IMS posted no journal for it and the incumbent accounting system owns it.'
+          ? posted.deferralBatchOperatorClosed
+            ? ` Revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount} was closed by an operator, never posted by IMS: ` +
+              'there is no IMS journal to adjust and the incumbent accounting system owns it.'
+            : ` Revenue deferral ${posted.revenueDeferredBatchRef} of ${posted.unearnedRevenueAmount} was held as a shadow: ` +
+              'IMS posted no journal for it and the incumbent accounting system owns it.'
           : '') +
         '',
       metadata: {
@@ -1966,6 +1997,7 @@ export async function applyWcCouponCorrection(
         unearnedRevenueAmount: posted.unearnedRevenueAmount,
         // True when the batch above was held as a shadow: the stamp is set but IMS posted no journal.
         ...(posted.deferralBatchShadowed ? { deferralBatchShadowed: true } : {}),
+        ...(posted.deferralBatchOperatorClosed ? { deferralBatchOperatorClosed: true } : {}),
         // The DERIVED classification, kept as a field so the handoff can be re-read from the log
         // without re-parsing English.
         ledgerCase: handoff ? handoff.invoice.case : null,

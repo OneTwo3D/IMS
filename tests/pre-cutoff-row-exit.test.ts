@@ -17,7 +17,8 @@ const FLOOR = new Date('2026-12-01T00:00:00Z')
 const NOW = new Date('2026-12-07T12:00:00Z')
 const row = (over: Partial<PreCutoffExitRow> = {}): PreCutoffExitRow => ({
   connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', createdAt: new Date('2026-11-20T00:00:00Z'),
-  externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null, attemptRevision: 0, claimStartedAt: null, ...over,
+  externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null, attemptRevision: 0, retryCount: 0, attemptStampingCustodyAt: new Date('2026-11-20T00:00:00Z'),
+  attemptedInvoiceNumber: null, attemptedInvoiceNumberAt: null, abandonedBeforeRemoteCall: null, claimStartedAt: null, ...over,
 })
 const refused = (over: Partial<PreCutoffExitRow>, floor: Date | null = FLOOR) => {
   const verdict = classifyPreCutoffRow(row(over), floor, NOW)
@@ -25,17 +26,35 @@ const refused = (over: Partial<PreCutoffExitRow>, floor: Date | null = FLOOR) =>
   return verdict.eligible ? '' : verdict.reason
 }
 
-test('a never-sent PENDING, FAILED or stale PROCESSING row created before the cut-off is eligible', () => {
-  for (const status of ['PENDING', 'FAILED', 'PROCESSING']) {
-    assert.equal(classifyPreCutoffRow(row({ status, attemptRevision: status === 'PENDING' ? 0 : 2, claimStartedAt: status === 'PROCESSING' ? new Date('2026-11-25T00:00:00Z') : null }), FLOOR, NOW).eligible, true, status)
-  }
+test('only a row PROVEN never sent is eligible: a never-claimed PENDING in custody, a row abandoned before the remote call, a money row in custody with no remote attempt', () => {
+  assert.equal(classifyPreCutoffRow(row(), FLOOR, NOW).eligible, true)
   assert.equal(classifyPreCutoffRow(row({ type: 'DAILY_BATCH_REVENUE_DEFERRAL' }), FLOOR, NOW).eligible, true)
+  assert.equal(classifyPreCutoffRow(row({ status: 'FAILED', attemptRevision: 2, retryCount: 3, abandonedBeforeRemoteCall: true }), FLOOR, NOW).eligible, true)
+  assert.equal(classifyPreCutoffRow(row({ type: 'INVOICE_PAYMENT', status: 'FAILED', attemptRevision: 1 }), FLOOR, NOW).eligible, true, 'a money row in custody with no remote-attempt stamp: the fence vouches for it')
 })
 
-test('any sign it may have been sent is refused', () => {
-  assert.match(refused({ externalTransactionId: 'INV-1' }), /document id/)
-  assert.match(refused({ createDispatchedAt: new Date('2026-11-21T00:00:00Z') }), /dispatched/)
-  assert.match(refused({ status: 'FAILED', remoteAttemptedAt: new Date('2026-11-21T00:00:00Z') }), /remote attempt/)
+test('a FAILED or stale PROCESSING row that is not proven is refused with a pointer to the settlement action, for every type', () => {
+  for (const type of ['SALES_INVOICE', 'SALES_INVOICE_UPDATE', 'DAILY_BATCH_REVENUE_DEFERRAL', 'CREDIT_NOTE', 'PURCHASE_INVOICE', 'STOCK_RECEIPT']) {
+    for (const status of ['FAILED', 'PROCESSING']) {
+      const reason = refused({ type, status, attemptRevision: 2, retryCount: 1, claimStartedAt: status === 'PROCESSING' ? new Date('2026-11-25T00:00:00Z') : null })
+      assert.match(reason, /does not prove that IMS never sent it/, `${type} ${status}`)
+      assert.match(reason, /settlement action/, `${type} ${status}`)
+    }
+  }
+})
+
+test('a sales invoice with an attempted invoice number is refused even when PENDING-shaped, and a PENDING row that was claimed, retried or queued outside custody is refused', () => {
+  assert.match(refused({ status: 'FAILED', attemptedInvoiceNumber: 'INV-0042', abandonedBeforeRemoteCall: true }), /invoice number was recorded as attempted/)
+  assert.match(refused({ attemptedInvoiceNumberAt: new Date('2026-11-21T00:00:00Z') }), /invoice number was recorded as attempted/)
+  assert.match(refused({ attemptRevision: 1 }), /does not prove/)
+  assert.match(refused({ retryCount: 1 }), /does not prove/)
+  assert.match(refused({ attemptStampingCustodyAt: null }), /does not prove/)
+  assert.match(refused({ type: 'INVOICE_PAYMENT', status: 'FAILED', attemptStampingCustodyAt: null }), /does not prove/)
+  assert.match(refused({ status: 'FAILED', abandonedBeforeRemoteCall: true, attemptStampingCustodyAt: null }), /does not prove/)
+})
+
+test('a PROCESSING row with no recorded claim time is refused, not treated as stale', () => {
+  assert.match(refused({ status: 'PROCESSING', attemptRevision: 1, claimStartedAt: null }), /no recorded claim time/)
 })
 
 test('refused: not before the cut-off, no cut-off, terminal status, settled basis, recent claim, other connector, other destination', () => {
@@ -45,7 +64,7 @@ test('refused: not before the cut-off, no cut-off, terminal status, settled basi
   assert.match(refused({ status: 'SYNCED' }), /already SYNCED/)
   assert.match(refused({ status: 'CANCELLED' }), /already CANCELLED/)
   assert.match(refused({ settlementBasis: 'OPERATOR_ASSERTION' }), /settlement basis/)
-  assert.match(refused({ status: 'PROCESSING', claimStartedAt: new Date(NOW.getTime() - 60_000) }), /recently/)
+  assert.match(refused({ status: 'PROCESSING', attemptRevision: 1, claimStartedAt: new Date(NOW.getTime() - 60_000) }), /recently/)
   assert.match(refused({ connector: 'quickbooks' }), /not Xero/)
   assert.match(refused({ type: 'INVOICE_PDF' }), /not judged by the Xero cut-off/)
   assert.match(refused({ type: 'TAX_RATE_SYNC' }), /not judged by the Xero cut-off/)
@@ -114,5 +133,6 @@ test('the back-fill remedy names the live exit and the exact order, and does not
   assert.match(text, /npm run retire:pre-cutoff-row -- --order ord-9/)
   assert.match(text, /--apply --yes/)
   assert.match(text, /Do not use `retire:held-backlog`/)
+  assert.match(text, /--include-batch/)
   assert.doesNotMatch(text, /once they are retired/)
 })

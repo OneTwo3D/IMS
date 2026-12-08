@@ -329,6 +329,8 @@ export type WcCouponLedgerEvidence = {
    * incumbent system owns it. LABEL ONLY, read live, never persisted in a reviewed file, never compared.
    */
   deferralBatchShadowed?: boolean
+  /** With `deferralBatchShadowed`: closed by an operator through the pre-cut-off exit, not held as a shadow. */
+  deferralBatchOperatorClosed?: boolean
   /**
    * REQUIRED, never defaulted. An optional field would let a caller that simply forgot to read the
    * refunds assert on the operator's behalf that there are none — about the one class of order
@@ -2145,7 +2147,17 @@ export function wcCouponDeferralHandoffLines(deferral: {
   unearnedRevenueAmount: number | null
   /** The batch was held as a shadow: IMS posted no journal, the incumbent system owns it. */
   shadowed?: boolean
+  /** The batch row was closed by an operator through the pre-cut-off exit: IMS never posted it. */
+  operatorClosed?: boolean
 }): string[] {
+  if (deferral.shadowed && deferral.operatorClosed) {
+    return [
+      `revenue-deferral batch ${deferral.batchRef} was closed by an operator and never posted by IMS: it was queued before the writer-side cut-off and proven never sent ` +
+        `(${deferral.unearnedRevenueAmount ?? 'an unrecorded amount'} (base currency) is stamped on this order, computed from ` +
+        'the pre-correction order-level discount), and the incumbent accounting system owns that journal.',
+      'There is NO IMS journal to adjust. Whether the incumbent system needs a correction is for its owner to decide; IMS will not post one for it.',
+    ]
+  }
   if (deferral.shadowed) {
     return [
       `revenue-deferral batch ${deferral.batchRef} was held as a shadow: IMS posted no journal for it ` +
@@ -2200,6 +2212,7 @@ export async function buildWcCouponLedgerHandoff(
         batchRef: input.evidence.revenueDeferredBatchRef,
         unearnedRevenueAmount: input.evidence.unearnedRevenueAmount ?? null,
         ...(input.evidence.deferralBatchShadowed ? { shadowed: true } : {}),
+        ...(input.evidence.deferralBatchOperatorClosed ? { operatorClosed: true } : {}),
       }
     : null
 

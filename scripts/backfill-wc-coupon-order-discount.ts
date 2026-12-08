@@ -708,6 +708,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
         (neverSentCounts.get(order.id) ?? 0) +
         (order.revenueDeferredBatchRef ? (neverSentBatchCounts.get(order.revenueDeferredBatchRef) ?? 0) : 0),
       deferralBatchShadowed: !!order.revenueDeferredBatchRef && shadowedBatchRefs.has(order.revenueDeferredBatchRef),
+      deferralBatchOperatorClosed: !!order.revenueDeferredBatchRef && shadowedBatchRefs.get(order.revenueDeferredBatchRef) === 'OPERATOR_CLOSED',
       refunds: {
         ...sortedWcCouponRefundEvidence({
         disposition: normalizeWcCouponRefundDisposition(order.refundStatus),
@@ -821,6 +822,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
           unconfirmedInvoiceDocuments: row.unconfirmedInvoiceDocuments,
           revenueDeferredBatchRef: row.revenueDeferredBatchRef,
           deferralBatchShadowed: row.deferralBatchShadowed,
+          deferralBatchOperatorClosed: row.deferralBatchOperatorClosed,
           // o3d-y14 r6 finding 1. Passed, never defaulted: the handoff prescribes a DIFFERENT job
           // for a refunded order, and an omitted refund position here would print the unrefunded
           // remedy — the instruction that bills an already-refunded customer a second time.
@@ -845,7 +847,7 @@ async function report(importedBefore: Date | null, csvPath: string | null, allow
         'There is no IMS journal to adjust for these; they are not treated as posted:',
     )
     for (const { row } of shadowedDeferrals) {
-      console.log(`${LOG}   ${row.orderNumber || row.orderId}: batch ${row.revenueDeferredBatchRef}`)
+      console.log(`${LOG}   ${row.orderNumber || row.orderId}: batch ${row.revenueDeferredBatchRef}${row.deferralBatchOperatorClosed ? ' (closed by an operator through the pre-cut-off exit, never posted by IMS)' : ''}`)
     }
   }
   if (nearCutoff.length) {

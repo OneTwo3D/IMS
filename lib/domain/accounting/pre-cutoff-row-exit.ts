@@ -2,12 +2,12 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { ATTEMPT_SETTLED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
 import { updateMirroredAccountingEventStatus } from '@/lib/domain/accounting/accounting-event-mirror'
-import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
+import { REVISION_BUMPING_CONNECTOR_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
 import { OPERATOR_ASSERTION_SETTLEMENT_BASIS, settlementMirrorGuard } from '@/lib/domain/accounting/sync-row-settlement'
 import { floorDestinationsForType, RETIRED_WRITER_SYNC_TYPES, xeroCutoffFloor } from '@/lib/domain/accounting/xero-producer-seam'
 import { lockOrderForRow, recomputeInvoicingStateForRow } from '@/lib/domain/sales/invoicing-state-sites'
 import { ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS } from '@/lib/domain/integrations/outbox-admin'
-import { mirrorBlockedBySibling } from '@/lib/domain/outbound-shadow/retire-held-backlog'
+import { classifyXeroSyncRow, mirrorBlockedBySibling } from '@/lib/domain/outbound-shadow/retire-held-backlog'
 
 /**
  * THE LIVE OPERATOR EXIT FOR AN ACCOUNTING ROW THAT PREDATES THE WRITER-SIDE CUT-OFF.
@@ -23,9 +23,15 @@ import { mirrorBlockedBySibling } from '@/lib/domain/outbound-shadow/retire-held
  * no claim, retry or re-queue touches, whatever the cut-off later does. It is an ASSERTION and is recorded as one (the row reads as
  * ASSERTED_NOT_POSTED, never as proof that nothing reached the ledger). No Xero call is made, and no document is created or reversed.
  *
- * WHAT IT REFUSES, row by row: a row with any evidence that something may have been sent (a document id, a create-dispatch marker, a
- * remote-attempt stamp), a row not created before the cut-off, a row of a type the Xero cut-off does not judge, a row already settled, and
- * a PROCESSING row whose claim is recent (a worker may be sending it now).
+ * IT CLOSES ONLY A ROW IT CAN PROVE NEVER LEFT IMS, by the same classifier the retirement uses (`classifyXeroSyncRow`: a PENDING row that
+ * was never claimed or retried, queued in attempt-stamping custody; or a money row in custody with no remote attempt) or by the
+ * `abandonedBeforeRemoteCall` record. A FAILED or stale PROCESSING row that is not so proven (a sales invoice has no remote-attempt stamp, only an
+ * attempted-invoice-number record) may be in the accounting system already: it is REFUSED and pointed at the existing settlement action
+ * (app/actions/accounting-settlement.ts), where an operator who looked in the ledger settles it with the evidence.
+ *
+ * WHAT ELSE IT REFUSES, row by row: a document id, a create-dispatch marker, a remote-attempt stamp, an attempted invoice number, a row not
+ * created before the cut-off, a row of a type the Xero cut-off does not judge, a row already settled, a PROCESSING row whose claim is recent
+ * or unrecorded.
  *
  * The decision is pure (`classifyPreCutoffRow`); the apply re-reads and re-classifies under the order and row locks and compare-and-sets
  * on what it observed, so a row that moved since the plan is left alone and reported.
@@ -46,6 +52,11 @@ export type PreCutoffExitRow = {
   remoteAttemptedAt: Date | null
   settlementBasis: string | null
   attemptRevision: number
+  retryCount: number
+  attemptStampingCustodyAt: Date | null
+  attemptedInvoiceNumber: string | null
+  attemptedInvoiceNumberAt: Date | null
+  abandonedBeforeRemoteCall: boolean | null
   /** When the row was last claimed (the sync log's own claim-time column, renamed so this module never spells a claim-time write). */
   claimStartedAt: Date | null
 }
@@ -69,16 +80,31 @@ export function classifyPreCutoffRow(row: PreCutoffExitRow, floor: Date | null, 
   if (row.createDispatchedAt) return { eligible: false, reason: 'a create request was recorded as dispatched for it, so IMS may have sent it' }
   if (row.remoteAttemptedAt) return { eligible: false, reason: 'a remote attempt was recorded for it, so IMS may have sent it' }
   if (row.settlementBasis !== null) return { eligible: false, reason: `it already carries the settlement basis ${row.settlementBasis}` }
-  if (row.status === 'PROCESSING' && row.claimStartedAt && now.getTime() - row.claimStartedAt.getTime() < ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS) {
-    return { eligible: false, reason: 'a worker claimed it recently and may be sending it now; run this again once it has settled' }
+  if (row.attemptedInvoiceNumber || row.attemptedInvoiceNumberAt) {
+    return { eligible: false, reason: `an invoice number was recorded as attempted for it, so a document may exist in the accounting system. ${SETTLE_POINTER}` }
+  }
+  if (row.status === 'PROCESSING') {
+    if (!row.claimStartedAt) return { eligible: false, reason: `it is PROCESSING with no recorded claim time, so whether a worker holds it is unknown. ${SETTLE_POINTER}` }
+    if (now.getTime() - row.claimStartedAt.getTime() < ADMIN_OUTBOX_STALE_PROCESSING_LOCK_MS) {
+      return { eligible: false, reason: 'a worker claimed it recently and may be sending it now; run this again once it has settled' }
+    }
+  }
+  const proof = classifyXeroSyncRow({
+    type: row.type, status: row.status, externalTransactionId: row.externalTransactionId, createDispatchedAt: row.createDispatchedAt,
+    attemptRevision: row.attemptRevision, retryCount: row.retryCount, remoteAttemptedAt: row.remoteAttemptedAt,
+    attemptStampingCustodyAt: row.attemptStampingCustodyAt, claimStartedAt: row.claimStartedAt,
+  }, now)
+  if (proof.disposition === 'SHADOW') return { eligible: true, note: `proven never sent: ${proof.reason}` }
+  if (row.abandonedBeforeRemoteCall === true && row.attemptStampingCustodyAt != null) {
+    return { eligible: true, note: 'proven never sent: it was recorded as abandoned before any remote call, in attempt-stamping custody' }
   }
   return {
-    eligible: true,
-    note: row.status === 'PENDING' && row.attemptRevision === UNCLAIMED_ATTEMPT_REVISION
-      ? 'queued before the cut-off and never claimed'
-      : `${row.status} before the cut-off, with no document id, dispatch marker or remote-attempt record`,
+    eligible: false,
+    reason: `its record does not prove that IMS never sent it (${proof.reason}). ${SETTLE_POINTER}`,
   }
 }
+
+const SETTLE_POINTER = 'If you have checked the accounting system, settle it with the existing settlement action on the sync log (it records your assertion for a FAILED or stale PROCESSING row with its evidence).'
 
 /** The sentence written onto the row: an operator's claim about the OUTSIDE world, never IMS's own proof. */
 export function preCutoffExitNote(by: string, reason: string): string {
@@ -86,7 +112,8 @@ export function preCutoffExitNote(by: string, reason: string): string {
     + `An operator's assertion; IMS did not check the accounting system and sent nothing. Reason: ${reason}`
 }
 
-export type PreCutoffExitSelector = { rowId: string } | { orderId: string }
+/** `includeBatch`: with --order, also offer the batch-level deferral row(s), which carry the deferral of EVERY order stamped with the batch. */
+export type PreCutoffExitSelector = { rowId: string } | { orderId: string; includeBatch?: boolean }
 
 export type PreCutoffExitItem = {
   id: string
@@ -99,6 +126,7 @@ export type PreCutoffExitItem = {
 const ROW_SELECT = {
   id: true, connector: true, type: true, status: true, referenceType: true, referenceId: true, payload: true, createdAt: true,
   externalTransactionId: true, createDispatchedAt: true, remoteAttemptedAt: true, settlementBasis: true, attemptRevision: true, processingStartedAt: true,
+  retryCount: true, attemptStampingCustodyAt: true, attemptedInvoiceNumber: true, attemptedInvoiceNumberAt: true, abandonedBeforeRemoteCall: true, errorMessage: true,
 } as const
 
 function exitRowOf(row: Omit<PreCutoffExitRow, 'claimStartedAt'> & Record<'processingStartedAt', Date | null>): PreCutoffExitRow {
@@ -113,14 +141,15 @@ async function selectRows(client: Pick<Prisma.TransactionClient, 'accountingSync
   }
   const order = await client.salesOrder.findUnique({ where: { id: selector.orderId }, select: { revenueDeferredBatchRef: true } })
   if (!order) return []
+  const batchRef = selector.includeBatch ? order.revenueDeferredBatchRef : null
   return client.accountingSyncLog.findMany({
     where: {
       connector: 'xero',
       status: { in: ['PENDING', 'FAILED', 'PROCESSING'] },
       OR: [
         { referenceType: 'SalesOrder', referenceId: selector.orderId, type: { in: ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] as never } },
-        ...(order.revenueDeferredBatchRef
-          ? [{ referenceType: 'DailyBatch', referenceId: order.revenueDeferredBatchRef, type: 'DAILY_BATCH_REVENUE_DEFERRAL' as never }]
+        ...(batchRef
+          ? [{ referenceType: 'DailyBatch', referenceId: batchRef, type: 'DAILY_BATCH_REVENUE_DEFERRAL' as never }]
           : []),
       ],
     },
@@ -137,13 +166,18 @@ export async function planPreCutoffExit(
   const now = options.now ?? new Date()
   const floor = options.floor === undefined ? xeroCutoffFloor() : options.floor
   const rows = await selectRows(client, selector)
-  return {
-    floor,
-    items: rows.map((row) => ({
-      id: row.id, subject: `${row.type} ${row.referenceType} ${row.referenceId}`, status: row.status, createdAt: row.createdAt,
-      verdict: classifyPreCutoffRow(exitRowOf(row), floor, now),
-    })),
+  const items: PreCutoffExitItem[] = []
+  for (const row of rows) {
+    const verdict = classifyPreCutoffRow(exitRowOf(row), floor, now)
+    let subject = `${row.type} ${row.referenceType} ${row.referenceId}`
+    if (row.referenceType === 'DailyBatch') {
+      // A batch-level row carries the deferral of every order stamped with the batch: say how many it releases.
+      const orders = await client.salesOrder.count({ where: { revenueDeferredBatchRef: row.referenceId } })
+      subject += ` [batch-level: closing it releases the coupon back-fill for ${orders} order(s) stamped with this batch]`
+    }
+    items.push({ id: row.id, subject, status: row.status, createdAt: row.createdAt, verdict })
   }
+  return { floor, items }
 }
 
 export type PreCutoffExitOutcome = { id: string; result: 'closed' | 'refused' | 'changed_since_plan'; detail: string }
@@ -200,12 +234,18 @@ async function closeOne(
   const updated = await tx.accountingSyncLog.updateMany({
     where: {
       id, connector: 'xero', status: { in: ['PENDING', 'FAILED', 'PROCESSING'] }, createdAt: row.createdAt, attemptRevision: row.attemptRevision,
-      externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null,
+      retryCount: row.retryCount, externalTransactionId: null, createDispatchedAt: null, remoteAttemptedAt: null, settlementBasis: null,
+      attemptedInvoiceNumber: null, attemptedInvoiceNumberAt: null,
+      // The abandoned-before-remote-call stamp is written only for a connector whose processor fences its attempts.
+      AND: [REVISION_BUMPING_CONNECTOR_WHERE],
     },
     data: {
       status: 'CANCELLED',
       settlementBasis: OPERATOR_ASSERTION_SETTLEMENT_BASIS,
-      errorMessage: note,
+      // The machine-readable half of "closed by the operator, never sent by IMS" (see pre-cutoff-closed-row.ts): the row proved it never left IMS.
+      abandonedBeforeRemoteCall: true,
+      // The note is APPENDED to the failure text, never replacing it: for a FAILED row that text is often the only record of why it failed.
+      errorMessage: row.errorMessage ? `${note} Prior error: ${row.errorMessage}`.slice(0, 2000) : note,
       processingStartedAt: null,
       attemptRevision: { increment: 1 },
     },
@@ -230,6 +270,8 @@ async function closeOne(
     description: `Operator ${by} closed xero ${row.type} for ${row.referenceType} ${row.referenceId} from ${row.status} as owned by the incumbent system. ${note}${mirrorNote ? ` ${mirrorNote}.` : ''}`,
     metadata: {
       syncLogId: id, type: row.type, referenceType: row.referenceType, referenceId: row.referenceId, priorStatus: row.status,
+      priorErrorMessage: row.errorMessage, priorRetryCount: row.retryCount, priorAttemptRevision: row.attemptRevision,
+      priorClaimStartedAt: row.processingStartedAt?.toISOString() ?? null, priorAttemptStampingCustodyAt: row.attemptStampingCustodyAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString(), cutoff: floor?.toISOString() ?? null, by, reason, basis: OPERATOR_ASSERTION_SETTLEMENT_BASIS, proof: verdict.note,
     },
   })

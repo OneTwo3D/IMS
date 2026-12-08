@@ -47,7 +47,7 @@ async function seed(l: Loaded) {
     select: { id: true },
   })
   const row = (data: Record<string, unknown>) => l.db.accountingSyncLog.create({
-    data: { connector: 'xero', referenceType: 'SalesOrder', referenceId: order.id, payload: { date: '2026-11-01', lines: [] }, createdAt: BEFORE, ...data } as never,
+    data: { connector: 'xero', referenceType: 'SalesOrder', referenceId: order.id, payload: { date: '2026-11-01', lines: [] }, createdAt: BEFORE, attemptStampingCustodyAt: BEFORE, ...data } as never,
     select: { id: true },
   })
   return { run, batchRef, orderId: order.id, row }
@@ -61,48 +61,61 @@ async function cleanup(l: Loaded, fx: { orderId: string; batchRef: string }) {
   await l.db.salesOrder.deleteMany({ where: { id: fx.orderId } })
 }
 
-test('[db] closing: PENDING, FAILED and stale PROCESSING pre-cut-off rows (invoice and batch deferral) become CANCELLED / OPERATOR_ASSERTION with an audit entry; everything with send evidence or live is left', { skip }, async (t) => {
+test('[db] closing: only rows PROVEN never sent are closed (PENDING never claimed, FAILED abandoned before the remote call; the batch row only with --include-batch), with the prior failure evidence kept in the audit; everything else is refused', { skip }, async (t) => {
   const l = await load()
   const fx = await seed(l)
   t.after(() => cleanup(l, fx))
   const pending = await fx.row({ type: 'SALES_INVOICE', status: 'PENDING' })
-  const failed = await fx.row({ type: 'SALES_INVOICE_UPDATE', status: 'FAILED', attemptRevision: 2, retryCount: 3 })
+  const abandoned = await fx.row({ type: 'SALES_INVOICE_UPDATE', status: 'FAILED', attemptRevision: 2, retryCount: 3, abandonedBeforeRemoteCall: true, errorMessage: 'timeout talking to Xero' })
   const batch = await l.db.accountingSyncLog.create({
-    data: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'PROCESSING', referenceType: 'DailyBatch', referenceId: fx.batchRef, payload: { date: '2026-11-01', lines: [] }, createdAt: BEFORE, attemptRevision: 1, processingStartedAt: STALE } as never,
+    data: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'PENDING', referenceType: 'DailyBatch', referenceId: fx.batchRef, payload: { date: '2026-11-01', lines: [] }, createdAt: BEFORE, attemptStampingCustodyAt: BEFORE } as never,
     select: { id: true },
   })
-  const posted = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', externalTransactionId: `INV-${fx.run}`, referenceId: `${fx.orderId}-x` })
-  const dispatched = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', remoteAttemptedAt: BEFORE, referenceId: `${fx.orderId}-y` })
-  const fresh = await fx.row({ type: 'SALES_INVOICE', status: 'PENDING', createdAt: AFTER, referenceId: `${fx.orderId}-z` })
+  const unproven = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', attemptRevision: 2, retryCount: 3, errorMessage: 'number fence' })
+  const numbered = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', attemptRevision: 1, attemptedInvoiceNumber: 'INV-0042', abandonedBeforeRemoteCall: true })
+  const posted = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', externalTransactionId: `INV-${fx.run}` })
+  const fresh = await fx.row({ type: 'SALES_INVOICE', status: 'PENDING', createdAt: AFTER })
 
-  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId }, { floor: FLOOR })
-  assert.deepEqual(plan.items.map((i: { id: string }) => i.id).sort(), [pending.id, failed.id, batch.id].sort(), 'the order selector reads its invoice rows and its deferral batch, nothing else')
-  assert.ok(plan.items.every((i: { verdict: { eligible: boolean } }) => i.verdict.eligible))
+  const plain = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId }, { floor: FLOOR })
+  assert.ok(!plain.items.some((i: { id: string }) => i.id === batch.id), 'the batch-level row is not offered from --order without --include-batch')
+  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId, includeBatch: true }, { floor: FLOOR })
+  const verdict = (id: string) => plan.items.find((i: { id: string }) => i.id === id)?.verdict.eligible
+  assert.equal(verdict(pending.id), true)
+  assert.equal(verdict(abandoned.id), true)
+  assert.equal(verdict(batch.id), true)
+  for (const id of [unproven.id, numbered.id, posted.id, fresh.id]) assert.equal(verdict(id), false, id)
+  assert.match(plan.items.find((i: { id: string }) => i.id === batch.id)!.subject, /batch-level: closing it releases the coupon back-fill for 1 order\(s\)/)
 
   const outcomes = await l.mod.applyPreCutoffExit(l.db, plan, { by: 'Jan', reason: 'incumbent owns November', floor: FLOOR })
-  assert.deepEqual(outcomes.map((o: { result: string }) => o.result), ['closed', 'closed', 'closed'])
+  const byId = new Map(outcomes.map((o: { id: string; result: string }) => [o.id, o.result]))
+  for (const id of [pending.id, abandoned.id, batch.id]) assert.equal(byId.get(id), 'closed')
+  for (const id of [unproven.id, numbered.id, posted.id, fresh.id]) assert.equal(byId.get(id), 'refused')
 
-  for (const id of [pending.id, failed.id, batch.id]) {
+  for (const id of [pending.id, abandoned.id, batch.id]) {
     const after = await l.db.accountingSyncLog.findUniqueOrThrow({ where: { id } })
     assert.equal(after.status, 'CANCELLED')
     assert.equal(after.settlementBasis, 'OPERATOR_ASSERTION')
+    assert.equal(after.abandonedBeforeRemoteCall, true)
     assert.equal(after.externalTransactionId, null)
     assert.match(after.errorMessage ?? '', /Closed by operator Jan[\s\S]*incumbent owns November/)
-    const audit = await l.db.activityLog.findMany({ where: { entityId: id, action: 'accounting_sync_row_pre_cutoff_closed' } })
-    assert.equal(audit.length, 1, 'one audit entry, written with the change')
+    assert.equal((await l.db.activityLog.findMany({ where: { entityId: id, action: 'accounting_sync_row_pre_cutoff_closed' } })).length, 1)
   }
-  assert.equal((await l.db.accountingSyncLog.findUniqueOrThrow({ where: { id: failed.id } })).attemptRevision, 3, 'the attempt identity moved, so a stale decision about attempt 2 cannot land')
-  for (const untouched of [posted.id, dispatched.id, fresh.id]) {
+  const afterAbandoned = await l.db.accountingSyncLog.findUniqueOrThrow({ where: { id: abandoned.id } })
+  assert.match(afterAbandoned.errorMessage ?? '', /Prior error: timeout talking to Xero/, 'the failure text is kept on the row')
+  const audit = await l.db.activityLog.findFirstOrThrow({ where: { entityId: abandoned.id, action: 'accounting_sync_row_pre_cutoff_closed' } })
+  const meta = audit.metadata as Record<string, unknown>
+  assert.equal(meta.priorErrorMessage, 'timeout talking to Xero')
+  assert.equal(meta.priorRetryCount, 3)
+  assert.equal(meta.priorAttemptRevision, 2)
+  assert.equal(meta.priorStatus, 'FAILED')
+  assert.equal((afterAbandoned.attemptRevision), 3, 'the attempt identity moved')
+  for (const untouched of [unproven.id, numbered.id, posted.id, fresh.id]) {
     assert.notEqual((await l.db.accountingSyncLog.findUniqueOrThrow({ where: { id: untouched } })).status, 'CANCELLED')
   }
 
-  // The back-fill's live-work reading (postable statuses) no longer sees the order's rows.
-  const stillLive = await l.db.accountingSyncLog.count({
-    where: { status: { in: ['PENDING', 'PROCESSING', 'FAILED'] }, OR: [{ referenceType: 'SalesOrder', referenceId: fx.orderId }, { referenceType: 'DailyBatch', referenceId: fx.batchRef }] },
-  })
-  assert.equal(stillLive, 0)
-  const again = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId }, { floor: FLOOR })
-  assert.equal(again.items.length, 0, 're-running finds nothing to close')
+  // The back-fill reads the closed batch as one IMS never posted, from the real rows.
+  const { readWcCouponShadowedDeferralBatches } = await import('../../lib/connectors/woocommerce/sync/coupon-discount-backfill.ts')
+  assert.equal((await readWcCouponShadowedDeferralBatches(l.db, [fx.batchRef])).get(fx.batchRef), 'OPERATOR_CLOSED')
 })
 
 test('[db] refusals by row: a document id, a remote attempt and no cut-off at all each leave the row untouched (the create-dispatch marker cannot be seeded: a trigger strips it on insert; the unit test covers it)', { skip }, async (t) => {
@@ -116,7 +129,7 @@ test('[db] refusals by row: a document id, a remote attempt and no cut-off at al
   const remote = await l.db.accountingSyncLog.create({
     data: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'FAILED', referenceType: 'DailyBatch', referenceId: fx.batchRef, payload: {}, createdAt: BEFORE, remoteAttemptedAt: BEFORE } as never, select: { id: true },
   })
-  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId }, { floor: FLOOR })
+  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId, includeBatch: true }, { floor: FLOOR })
   assert.equal(plan.items.length, 3)
   assert.ok(plan.items.every((i: { verdict: { eligible: boolean } }) => !i.verdict.eligible))
   const outcomes = await l.mod.applyPreCutoffExit(l.db, plan, { by: 'Jan', reason: 'why', floor: FLOOR })
@@ -134,11 +147,11 @@ test('[db] a row that gains a document id AFTER the plan is refused at apply (th
   const l = await load()
   const fx = await seed(l)
   t.after(() => cleanup(l, fx))
-  const racing = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', attemptRevision: 1 })
+  const racing = await fx.row({ type: 'SALES_INVOICE', status: 'FAILED', attemptRevision: 1, abandonedBeforeRemoteCall: true })
   const claimed = await l.db.accountingSyncLog.create({
     data: { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', status: 'PROCESSING', referenceType: 'DailyBatch', referenceId: fx.batchRef, payload: {}, createdAt: BEFORE, attemptRevision: 1, processingStartedAt: new Date() } as never, select: { id: true },
   })
-  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId }, { floor: FLOOR })
+  const plan = await l.mod.planPreCutoffExit(l.db, { orderId: fx.orderId, includeBatch: true }, { floor: FLOOR })
   assert.equal(plan.items.find((i: { id: string }) => i.id === racing.id)?.verdict.eligible, true)
   assert.equal(plan.items.find((i: { id: string }) => i.id === claimed.id)?.verdict.eligible, false)
   await l.db.accountingSyncLog.update({ where: { id: racing.id }, data: { externalTransactionId: `INV-${fx.run}` } })

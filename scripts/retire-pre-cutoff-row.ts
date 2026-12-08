@@ -11,7 +11,7 @@ import {
 import { PRE_CUTOFF_EXIT_COMMAND } from '@/lib/domain/accounting/pre-cutoff-row-exit-command'
 
 /**
- * `npm run retire:pre-cutoff-row -- --order <salesOrderId> | --row <syncRowId> [--apply --yes --by <name> --note <why>]`
+ * `npm run retire:pre-cutoff-row -- --order <salesOrderId> [--include-batch] | --row <syncRowId> [--apply --yes --by <name> --note <why>]`
  *
  * The live operator exit for a Xero accounting row queued before the writer-side cut-off (see lib/domain/accounting/pre-cutoff-row-exit.ts).
  * DRY RUN BY DEFAULT: it prints each row and whether it may be closed, changing nothing. `--apply --yes` closes the eligible rows as
@@ -35,17 +35,19 @@ export async function runPreCutoffExitCli(options: PreCutoffExitCliOptions = {})
   const stdout = options.stdout ?? console
   const stderr = options.stderr ?? console
   const args = options.argv ?? process.argv.slice(2)
-  const usage = `Usage: ${PRE_CUTOFF_EXIT_COMMAND} -- --order <salesOrderId> | --row <syncRowId> [--apply --yes --by <name> --note <why>]`
+  const usage = `Usage: ${PRE_CUTOFF_EXIT_COMMAND} -- --order <salesOrderId> [--include-batch] | --row <syncRowId> [--apply --yes --by <name> --note <why>]`
   let orderId: string | undefined
   let rowId: string | undefined
   let by = ''
   let note = ''
   let apply = false
+  let includeBatch = false
   let yes = false
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]
     if (arg === '--apply') apply = true
     else if (arg === '--yes') yes = true
+    else if (arg === '--include-batch') includeBatch = true
     else if (arg === '--order' || arg === '--row' || arg === '--by' || arg === '--note') {
       const value = args[i + 1]
       if (value === undefined || value.startsWith('--')) { stderr.error(`${arg} needs a value. ${usage}`); return PRE_CUTOFF_EXIT_CODES.usage }
@@ -63,7 +65,8 @@ export async function runPreCutoffExitCli(options: PreCutoffExitCliOptions = {})
     stderr.error(`--apply needs --by (who is asserting) and --note (why, at most ${PRE_CUTOFF_EXIT_NOTE_MAX} characters). ${usage}`)
     return PRE_CUTOFF_EXIT_CODES.usage
   }
-  const selector: PreCutoffExitSelector = rowId !== undefined ? { rowId } : { orderId: orderId! }
+  if (includeBatch && orderId === undefined) { stderr.error(`--include-batch only goes with --order (a --row names the batch row itself). ${usage}`); return PRE_CUTOFF_EXIT_CODES.usage }
+  const selector: PreCutoffExitSelector = rowId !== undefined ? { rowId } : { orderId: orderId!, includeBatch }
 
   try {
     const lazy = async () => (await import('@/lib/db')).db
