@@ -9,6 +9,7 @@ import { type TestContext, test } from 'node:test'
 import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, type WooStepId } from '@/lib/ops/woo-import-rehearsal'
 import { processIsAlive, processesNaming, verifyPublishedReport } from '@/scripts/rehearse-first-install'
 import { parseWooImportArgs, readDeploymentStatusSetting, runWooImportRehearsal, type WooRehearsalHooks, type WooRehearsalOptions } from '@/scripts/rehearse-woo-import'
+import { validateRecording } from '@/lib/ops/woo-recording'
 import { wooFixtureOrders, BULK_PROCESSING_ORDERS } from '@/tests/fixtures/woo-import/orders'
 import type { FakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 
@@ -34,7 +35,7 @@ function scratchParent(t: TestContext): string {
 
 const runDirsIn = (parent: string): string[] => readdirSync(parent).filter((name) => name.startsWith('ims-rehearsal-'))
 
-async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses'] } = {}) {
+async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses']; recording?: WooRehearsalOptions['recording']; accounting?: WooRehearsalOptions['accounting'] } = {}) {
   const parent = scratchParent(t)
   const outcome = await runWooImportRehearsal({ parentDir: parent, reportDir: join(parent, 'reports'), log: () => undefined, ...options })
   assert.ok(outcome.report, `the rehearsal produced a report (refusal: ${outcome.refusal})`)
@@ -329,6 +330,52 @@ test('ARM (store answers 400 for a page past the end): the pass fails closed, an
   assert.match(step(report, 'pass-complete').reason ?? '', /the pass ended failed, not complete/)
 })
 
+// RECORDED STORE (REPLAY). The committed fixture is a hand-reduced, personal-data-free recording of the real store's open orders (tests/fixtures/woo-import/recorded-open-orders.json).
+const recordedFixture = () => validateRecording(JSON.parse(readFileSync(join(REPO_CWD, 'tests/fixtures/woo-import/recorded-open-orders.json'), 'utf8')))
+
+test('RECORDED: replaying the recorded store is GREEN, answers the seven points with counts, and queues invoices only when the connector is on', { timeout: TIMEOUT }, async (t) => {
+  const { report, parent, outcome } = await rehearse(t, { recording: recordedFixture(), accounting: 'xero' })
+  assert.deepEqual(redSteps(report), [], 'every required step passes on the recorded store')
+  assert.equal(report.store.kind, 'recorded-replay')
+  assert.equal(report.tallies.fetchedFromStore, 6)
+  assert.equal(report.tallies.ordersInIms, 6)
+  assert.equal(report.tallies.importedSecondPass, 0)
+  const points = new Map((report.recorded?.points ?? []).map((p) => [p.point, p]))
+  assert.equal(points.size, 7)
+  // 1: the real store answered an empty page with HTTP 200, and the walk ended on it.
+  assert.equal(points.get(1)!.facts.recordedPastEndStatus, 200)
+  assert.deepEqual(points.get(1)!.facts.replayWalk, ['1:200:6', '2:200:0'])
+  assert.equal(points.get(1)!.facts.firstPassOutcome, 'complete')
+  // 3: one Customer per distinct buyer e-mail (the guest order included), five linked to a WooCommerce customer id.
+  assert.equal(points.get(3)!.facts.customersCreated, 6)
+  assert.equal(points.get(3)!.facts.linksToWooCustomerIds, 5)
+  assert.equal(points.get(3)!.facts.ordersWithoutCustomer, 0)
+  // 4: goods lines resolve by SKU (variations by their own SKU); the line with no product has no link.
+  assert.equal(points.get(4)!.facts.recordedLinesWithoutProductId, 1)
+  // 5: no mapping was made, so the real rate ids are unmapped and logged.
+  assert.equal(points.get(5)!.facts.wooRateMappingsInIms, 0)
+  // 6: with the connector on, a SALES_INVOICE row is queued for each PROCESSING order (not for the pending-payment one).
+  assert.deepEqual(points.get(6)!.facts.accountingQueueByTypeStatus, { 'SALES_INVOICE/PENDING': 5 })
+  // 7: the default selection (processing alone) would leave the pending order out.
+  assert.equal(points.get(7)!.facts.openOrdersLeftOutByTheDefault, 1)
+  assertTornDown(parent, outcome)
+})
+
+test('RECORDED: without --accounting the queue is empty and point 6 says it cannot be verified (never a pass)', { timeout: TIMEOUT }, async (t) => {
+  const { report } = await rehearse(t, { recording: recordedFixture(), only: new Set<WooStepId>([...PREREQS, 'rehearsal-import']) })
+  const six = report.recorded!.points.find((p) => p.point === 6)!
+  assert.equal(six.verdict, 'not-verifiable-here')
+  assert.deepEqual(six.facts.accountingQueueByTypeStatus, {})
+})
+
+test('ARM (recorded store answered 400 past the end): the replayed 400 fails the pass closed', { timeout: TIMEOUT }, async (t) => {
+  const recording = recordedFixture()
+  recording.pages = recording.pages.map((p) => (p.returned === 0 ? { ...p, status: 400, errorCode: 'rest_post_invalid_page_number' } : p))
+  const { report } = await rehearse(t, { recording, only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'pass-complete']) })
+  assert.deepEqual(redSteps(report), ['pass-complete'])
+  assert.match(step(report, 'pass-complete').reason ?? '', /the pass ended failed, not complete/)
+})
+
 // ARM (guards). A grant, or a connector credential, in the environment of a child is refused before anything is spawned.
 test('ARM (grant in the environment): a write grant is refused before a process is spawned, and nothing reaches the store', { timeout: TIMEOUT }, async (t) => {
   const holder: { fake?: FakeWooCommerce } = {}
@@ -369,6 +416,8 @@ test('a RAM-backed --root is refused before anything is created', async () => {
 })
 
 test('parseWooImportArgs', () => {
+  assert.deepEqual(parseWooImportArgs(['--recorded', '/x/r.json', '--accounting', 'xero']), { help: false, recorded: '/x/r.json', accounting: 'xero' })
+  assert.ok('error' in parseWooImportArgs(['--accounting', 'sage']))
   assert.deepEqual(parseWooImportArgs([]), { help: false })
   assert.deepEqual(parseWooImportArgs(['--root', '/x', '--report-dir', '/y']), { help: false, root: '/x', reportDir: '/y' })
   assert.deepEqual(parseWooImportArgs(['--help']), { help: true })

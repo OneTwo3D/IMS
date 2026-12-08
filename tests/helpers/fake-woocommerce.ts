@@ -42,6 +42,8 @@ export type FakeWooCommerceOptions = {
   secret: string
   /** What a page past the last one does. Default 'empty' (HTTP 200, `[]`). */
   pastEnd?: 'empty' | 'error'
+  /** Replay what a REAL store was recorded answering for the first page past the last (scripts/record-woo-store.ts): its HTTP status and WooCommerce error code. Overrides `pastEnd`. */
+  pastEndReplay?: { status: number; errorCode?: string }
   /** Send no `X-WP-Total` / `X-WP-TotalPages` headers. */
   omitPaginationHeaders?: boolean
   /** Answer HTTP 500 for these pages of `/orders` (every attempt), to model a store that fails mid-walk. */
@@ -132,7 +134,12 @@ export async function startFakeWooCommerce(options: FakeWooCommerceOptions): Pro
         wcError(res, 500, 'internal_server_error', 'The fake store was told to fail this page.')
         return
       }
-      if (page > totalPages && options.pastEnd === 'error') {
+      if (page > totalPages && options.pastEndReplay && options.pastEndReplay.status !== 200) {
+        finish(options.pastEndReplay.status)
+        wcError(res, options.pastEndReplay.status, options.pastEndReplay.errorCode ?? 'rest_post_invalid_page_number', 'Replayed from a recording of the real store.')
+        return
+      }
+      if (page > totalPages && !options.pastEndReplay && options.pastEnd === 'error') {
         finish(400)
         wcError(res, 400, 'rest_post_invalid_page_number', 'The page number requested is larger than the number of pages available.')
         return

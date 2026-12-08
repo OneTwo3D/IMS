@@ -46,6 +46,7 @@
     "invariant-check:preflight": "tsx scripts/invariant-check-preflight.ts",
     "rehearse:first-install": "tsx scripts/rehearse-first-install.ts",
     "rehearse:woo-import": "tsx scripts/rehearse-woo-import.ts",
+    "record:woo-store": "tsx scripts/record-woo-store.ts",
     "outbound:status": "tsx scripts/outbound-status.ts",
     "retire:held-backlog": "tsx scripts/retire-held-backlog.ts",
     "retire:pre-cutoff-row": "tsx scripts/retire-pre-cutoff-row.ts",

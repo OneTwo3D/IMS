@@ -968,6 +968,11 @@ const NOT_CARRIED: Record<string, string> = {
   IMS_VERIFY_COVERAGE_STRICT: 'CI strictness flag of the verification runner', IMS_CHOWN_TREE_ROOT: 'test seam of the installer helper',
   RUN_DB_CONCURRENCY_TESTS: 'test switch', E2E_BASE_URL: 'test', E2E_CRON_RATE_LIMIT_MAX: 'test', E2E_ROUTE_SECRET: 'test', E2E_TEST_MODE: 'test (must never be on in production)',
   REHEARSAL_SEED_USD_RATE: 'rehearsal tooling',
+  REHEARSAL_RECORDING: 'rehearsal tooling',
+  REHEARSAL_ACCOUNTING: 'rehearsal tooling',
+  WOO_URL: 'recorder tooling (scripts/record-woo-store.ts reads its own mode-600 env file, never the process environment of a deployment)',
+  WOO_CONSUMER_KEY: 'recorder tooling (see WOO_URL)',
+  WOO_CONSUMER_SECRET: 'recorder tooling (see WOO_URL)',
   // cutover tooling paths: written by the cutover scripts, not by an operator
   OTI_CRONTAB_LOCK_PATH: 'cutover tooling path', OTI_CRONTAB_LOCK_WAIT_MS: 'cutover tooling', OTI_CRON_LOG_PATH: 'cutover tooling path', OTI_CUTOVER_STATE_ROOT: 'cutover tooling path',
   // loosening settings whose absence TIGHTENS: dropping is fail-closed, the value stays in the backup

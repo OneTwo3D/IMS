@@ -2456,8 +2456,9 @@ Rows are written for the organisation's enabled foreign currencies (or `--curren
 # and `npx prisma generate` already run:
 npm run rehearse:woo-import
 # Optional: --root <dir> (parent of the throwaway cluster, default /var/tmp),
-#           --report-dir <dir> (default /var/tmp/ims-rehearsal-reports) and
-#           --check-deployment-statuses <env file> (read-only check of a deployment's actual status selection).
+#           --report-dir <dir> (default /var/tmp/ims-rehearsal-reports),
+#           --check-deployment-statuses <env file> (read-only check of a deployment's actual status selection) and
+#           --recorded <recording.json> [--accounting xero] (replay a recording of the real store; see below).
 ```
 
 A measured run takes well under a minute. It uses the same cluster helper, environment whitelist, secret handling and teardown as the [fresh-install rehearsal](#fresh-install-rehearsal) (see there for what it builds and refuses to touch), and the same report publication discipline; on a memory-constrained shared host take the same lock the test tiers take.
@@ -2509,7 +2510,28 @@ The report has a **Findings** section for things the owner must read that the ap
 
 ### What this does not prove
 
-This rehearsal runs the real import against a SYNTHETIC store. It does not prove how your real store answers (payload quirks, plugin meta keys, a page past the last one), which customers the import creates, whether a real product link resolves by SKU, or how your tax-rate mappings copy. Run it on recorded orders before relying on it. The rehearsal also configures no accounting connector, so nothing is queued for it; a real store with one will queue sales invoices for PROCESSING orders, held from sending by the outbound-write hold.
+This rehearsal runs the real import against a SYNTHETIC store. It does not prove how your real store answers (payload quirks, plugin meta keys, a page past the last one), which customers the import creates, whether a real product link resolves by SKU, or how your tax-rate mappings copy. Run it on recorded orders before relying on it. The default run also configures no accounting connector, so nothing is queued for accounting. Replaying a recording of the real store (next section) answers those for the orders recorded.
+
+### Replaying a recording of the real store
+
+Two commands, both read-only against the store:
+
+```bash
+# 1. Record. GET requests only, with the READ-ONLY key (never a read/write key). The env file is mode 600 and holds
+#    WOO_URL=https://... WOO_CONSUMER_KEY=ck_... WOO_CONSUMER_SECRET=cs_... ; --out must be OUTSIDE the checkout.
+npm run record:woo-store -- --env-file <file> --out <recording.json>
+
+# 2. Replay (as the account that owns the checkout, NOT root; the recording must be readable by that account, mode 600).
+npm run rehearse:woo-import -- --recorded <recording.json> [--accounting xero]
+```
+
+The recorder pages the open orders exactly as the import does (`status=processing,pending,on-hold`, 100 per page) until the first EMPTY page, and records that page too, so the store's answer to a page past the last is on file. It also reads each product and variation the order lines name, and the store's tax-rate table. It contains no write: the only HTTP method in it is GET, nothing is registered with the store, and nothing is sent to Mintsoft or the accounting system. Credentials are never printed; it reports status codes and counts only.
+
+**Personal data is replaced before anything is written** (`lib/ops/woo-recording.ts`): names, company, street, city, postcode, phone, e-mail, IP address, user agent, customer note, order key, transaction id and payment URL become fixed placeholders; e-mail addresses and WooCommerce customer ids become keyed-hash placeholders (so one buyer stays one buyer, and nothing can be recomputed because the key is thrown away); order and line ids are renumbered; every order-meta and line-meta VALUE is replaced by an empty value of the same type except a short list of money and flag keys the import reads. A final scan searches the finished file for every personal value it saw and refuses to write when one survived. Keep the recording outside the repository anyway: it still carries order totals, dates, SKUs and countries. The only recording in the repository is the small, hand-reduced `tests/fixtures/woo-import/recorded-open-orders.json`, which the rehearsal's own tests replay.
+
+In replay mode the fake store serves the recorded orders and answers the page past the last exactly as the real store did; IMS is given one product per recorded catalogue SKU (stock on every other SKU, so some orders allocate and some wait), one FX rate per foreign-currency order at the rate the store stamped on it, and **no tax-rate mapping**, so the real rate ids reach IMS's own resolver. `--accounting xero` switches the connector on in the throwaway database as settings only (no credential, no network; the outbound hold would refuse a send) to show what the import queues. The report gains a **Recorded-store evidence** section with seven numbered points, counts only, each marked VERIFIED, PARTLY (with the stated limit) or NOT-VERIFIABLE-HERE; a point is never a silent pass.
+
+What a replay still cannot show: refunds embedded in a payload, bundle or composite products and coupons (only if the recording holds an order with them: the report counts them), whether the real first load will hold every SKU, the real invoice-number format (the value is replaced; the import needs it present, and holds the invoice when it is absent), and the WooCommerce tax-rate writer (`woo:tax-plan`), which writes to the store and is never run here. `scripts/copy-tax-rates.ts` copies IMS rates between IMS databases; it is not a WooCommerce rate copy.
 
 ### Exit codes
 

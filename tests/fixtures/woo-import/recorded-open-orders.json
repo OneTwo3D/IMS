@@ -1,0 +1,1877 @@
+{
+ "schemaVersion": 1,
+ "recordedAt": "2026-12-08T00:00:00.000Z",
+ "method": "GET-only",
+ "statuses": [
+  "processing",
+  "pending",
+  "on-hold"
+ ],
+ "perPage": 100,
+ "pages": [
+  {
+   "page": 1,
+   "status": 200,
+   "returned": 6,
+   "totalHeader": 6,
+   "totalPagesHeader": 1
+  },
+  {
+   "page": 2,
+   "status": 200,
+   "returned": 0,
+   "totalHeader": 0,
+   "totalPagesHeader": 0
+  }
+ ],
+ "orders": [
+  {
+   "id": 900001,
+   "parent_id": 0,
+   "status": "processing",
+   "currency": "GBP",
+   "version": "11.3.1",
+   "prices_include_tax": false,
+   "date_created": "2026-12-08T09:00:06",
+   "date_modified": "2026-12-08T10:25:27",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "4.16",
+   "shipping_tax": "0.83",
+   "cart_tax": "2.83",
+   "total": "21.98",
+   "total_tax": "3.66",
+   "customer_id": 500001,
+   "order_key": "wc_order_recorded900001",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900001",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "GB",
+    "email": "buyer-fce1245d60@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900001",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "GB",
+    "phone": ""
+   },
+   "payment_method": "revolut_payment_request",
+   "payment_method_title": "Apple Pay (via Revolut)",
+   "transaction_id": "txn-900001",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "checkout",
+   "customer_note": "",
+   "date_completed": null,
+   "date_paid": "2026-12-08T09:00:18",
+   "cart_hash": "hash",
+   "number": "900001",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "1"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 4,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 7,
+     "key": "_cogs_total_value_order_currency",
+     "value": "0"
+    },
+    {
+     "id": 16,
+     "key": "_order_shipping_base_currency",
+     "value": "4.16"
+    },
+    {
+     "id": 17,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "0.83"
+    },
+    {
+     "id": 18,
+     "key": "_order_tax_base_currency",
+     "value": "2.832"
+    },
+    {
+     "id": 19,
+     "key": "_order_total_base_currency",
+     "value": "21.98"
+    },
+    {
+     "id": 54,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 55,
+     "key": "is_vat_exempt",
+     "value": "no"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    },
+    {
+     "id": 37,
+     "key": "_wcpdf_invoice_number",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000101,
+     "name": "Recorded product 1",
+     "cogs_value": null,
+     "product_id": 120487,
+     "variation_id": 0,
+     "quantity": 1,
+     "tax_class": "",
+     "subtotal": "14.16",
+     "subtotal_tax": "2.83",
+     "total": "14.16",
+     "total_tax": "2.83",
+     "taxes": [
+      {
+       "id": 112,
+       "total": "2.83",
+       "subtotal": "2.83"
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": "0.00"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 2,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      },
+      {
+       "id": 9,
+       "key": "_reduced_stock",
+       "value": "1"
+      }
+     ],
+     "sku": "18456120487",
+     "price": 14.16,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": null
+    }
+   ],
+   "tax_lines": [
+    {
+     "id": 9000010,
+     "rate_code": "GB-UK VAT-1",
+     "rate_id": 112,
+     "label": "UK VAT",
+     "compound": false,
+     "tax_total": "2.83",
+     "shipping_tax_total": "0.83",
+     "rate_percent": 20,
+     "meta_data": [
+      {
+       "id": 1357047,
+       "key": "tax_amount_base_currency",
+       "value": "2.832",
+       "display_key": "tax_amount_base_currency",
+       "display_value": "2.832"
+      },
+      {
+       "id": 1357048,
+       "key": "shipping_tax_amount_base_currency",
+       "value": "0.83",
+       "display_key": "shipping_tax_amount_base_currency",
+       "display_value": "0.83"
+      },
+      {
+       "id": 1357049,
+       "key": "_wcpdf_rate_percentage",
+       "value": "20.0000",
+       "display_key": "_wcpdf_rate_percentage",
+       "display_value": "20.0000"
+      },
+      {
+       "id": 1357050,
+       "key": "_wpo_ips_edi_tax_category",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_category",
+       "display_value": ""
+      },
+      {
+       "id": 1357051,
+       "key": "_wpo_ips_edi_tax_scheme",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_scheme",
+       "display_value": ""
+      },
+      {
+       "id": 1357052,
+       "key": "_wpo_ips_edi_tax_reason",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_reason",
+       "display_value": ""
+      }
+     ]
+    }
+   ],
+   "shipping_lines": [
+    {
+     "id": 90000102,
+     "method_title": "Shipping",
+     "method_id": "calcurates",
+     "instance_id": "130",
+     "total": "4.16",
+     "total_tax": "0.83",
+     "taxes": [
+      {
+       "id": 112,
+       "total": "0.83",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": false,
+   "needs_payment": false,
+   "needs_processing": true,
+   "date_created_gmt": "2026-12-08T09:00:06",
+   "date_modified_gmt": "2026-12-08T10:25:27",
+   "date_completed_gmt": null,
+   "date_paid_gmt": "2026-12-08T09:00:18",
+   "lang": "en",
+   "store_credit_used": 0,
+   "currency_symbol": "\u00a3",
+   "wpo_wcpdf_invoice_number": "redacted-wpo_wcpdf_invoice_number"
+  },
+  {
+   "id": 900002,
+   "parent_id": 0,
+   "status": "processing",
+   "currency": "EUR",
+   "version": "11.3.1",
+   "prices_include_tax": false,
+   "date_created": "2026-12-08T05:31:39",
+   "date_modified": "2026-12-08T12:01:50",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "17.95",
+   "shipping_tax": "3.58",
+   "cart_tax": "9.49",
+   "total": "78.46",
+   "total_tax": "13.07",
+   "customer_id": 500002,
+   "order_key": "wc_order_recorded900002",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900002",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "FR",
+    "email": "buyer-6b8696cb10@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900002",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "FR",
+    "phone": ""
+   },
+   "payment_method": "stripe_cc",
+   "payment_method_title": "Mastercard ********4920",
+   "transaction_id": "txn-900002",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "checkout",
+   "customer_note": "",
+   "date_completed": null,
+   "date_paid": "2026-12-08T05:32:33",
+   "cart_hash": "hash",
+   "number": "900002",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "0.8367"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 4,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 12,
+     "key": "_cogs_total_value_order_currency",
+     "value": "0"
+    },
+    {
+     "id": 31,
+     "key": "_order_shipping_base_currency",
+     "value": "15.018765"
+    },
+    {
+     "id": 32,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "2.995386"
+    },
+    {
+     "id": 33,
+     "key": "_order_tax_base_currency",
+     "value": "7.93861"
+    },
+    {
+     "id": 34,
+     "key": "_order_total_base_currency",
+     "value": "65.647482"
+    },
+    {
+     "id": 53,
+     "key": "_wclc_duty_component",
+     "value": "3"
+    },
+    {
+     "id": 54,
+     "key": "_wclc_eas_fees_folded",
+     "value": "{\"net\":5,\"vat\":1,\"fees\":[\"EU Import Duty\",\"EU Customs Fee\"],\"mode\":\"duty\"}"
+    },
+    {
+     "id": 55,
+     "key": "_wclc_tax_component",
+     "value": "0"
+    },
+    {
+     "id": 77,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 78,
+     "key": "is_vat_exempt",
+     "value": "no"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    },
+    {
+     "id": 60,
+     "key": "_wcpdf_invoice_number",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000201,
+     "name": "Recorded product 2",
+     "cogs_value": null,
+     "product_id": 119584,
+     "variation_id": 0,
+     "quantity": 2,
+     "tax_class": "",
+     "subtotal": "42.44",
+     "subtotal_tax": "8.49",
+     "total": "42.44",
+     "total_tax": "8.49",
+     "taxes": [
+      {
+       "id": 226,
+       "total": "8.49",
+       "subtotal": "8.49"
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": "0.00"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 2,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      },
+      {
+       "id": 9,
+       "key": "_reduced_stock",
+       "value": "2"
+      }
+     ],
+     "sku": "89584119584",
+     "price": 21.22,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": null
+    }
+   ],
+   "tax_lines": [
+    {
+     "id": 9000020,
+     "rate_code": "FR-FR VAT-1",
+     "rate_id": 226,
+     "label": "FR VAT",
+     "compound": false,
+     "tax_total": "9.49",
+     "shipping_tax_total": "3.58",
+     "rate_percent": 20,
+     "meta_data": [
+      {
+       "id": 1356961,
+       "key": "tax_amount_base_currency",
+       "value": "7.9386096",
+       "display_key": "tax_amount_base_currency",
+       "display_value": "7.9386096"
+      },
+      {
+       "id": 1356962,
+       "key": "shipping_tax_amount_base_currency",
+       "value": "2.995386",
+       "display_key": "shipping_tax_amount_base_currency",
+       "display_value": "2.995386"
+      },
+      {
+       "id": 1356969,
+       "key": "_wcpdf_rate_percentage",
+       "value": "20.0000",
+       "display_key": "_wcpdf_rate_percentage",
+       "display_value": "20.0000"
+      },
+      {
+       "id": 1356970,
+       "key": "_wpo_ips_edi_tax_category",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_category",
+       "display_value": ""
+      },
+      {
+       "id": 1356971,
+       "key": "_wpo_ips_edi_tax_scheme",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_scheme",
+       "display_value": ""
+      },
+      {
+       "id": 1356972,
+       "key": "_wpo_ips_edi_tax_reason",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_reason",
+       "display_value": ""
+      }
+     ]
+    }
+   ],
+   "shipping_lines": [
+    {
+     "id": 90000202,
+     "method_title": "Shipping",
+     "method_id": "calcurates",
+     "instance_id": "135",
+     "total": "17.95",
+     "total_tax": "3.58",
+     "taxes": [
+      {
+       "id": 226,
+       "total": "3.58",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [
+    {
+     "id": 90000203,
+     "name": "EU Import Duty",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "3",
+     "total": "3.00",
+     "total_tax": "0.60",
+     "taxes": [
+      {
+       "id": 226,
+       "total": "0.60",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    },
+    {
+     "id": 90000204,
+     "name": "EU Customs Fee",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "2",
+     "total": "2.00",
+     "total_tax": "0.40",
+     "taxes": [
+      {
+       "id": 226,
+       "total": "0.40",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    }
+   ],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": false,
+   "needs_payment": false,
+   "needs_processing": true,
+   "date_created_gmt": "2026-12-08T05:31:39",
+   "date_modified_gmt": "2026-12-08T12:01:50",
+   "date_completed_gmt": null,
+   "date_paid_gmt": "2026-12-08T05:32:33",
+   "lang": "en",
+   "store_credit_used": 0,
+   "currency_symbol": "\u20ac",
+   "wpo_wcpdf_invoice_number": "redacted-wpo_wcpdf_invoice_number"
+  },
+  {
+   "id": 900003,
+   "parent_id": 0,
+   "status": "processing",
+   "currency": "EUR",
+   "version": "11.3.1",
+   "prices_include_tax": false,
+   "date_created": "2026-12-07T13:58:39",
+   "date_modified": "2026-12-07T19:32:00",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "17.76",
+   "shipping_tax": "3.38",
+   "cart_tax": "5.19",
+   "total": "53.62",
+   "total_tax": "8.57",
+   "customer_id": 500003,
+   "order_key": "wc_order_recorded900003",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900003",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "DE",
+    "email": "buyer-137d08f920@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900003",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "DE",
+    "phone": ""
+   },
+   "payment_method": "ppcp",
+   "payment_method_title": "PayPal",
+   "transaction_id": "txn-900003",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "checkout",
+   "customer_note": "Recorded customer note",
+   "date_completed": null,
+   "date_paid": "2026-12-07T13:59:17",
+   "cart_hash": "hash",
+   "number": "900003",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "0.83413"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 4,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 11,
+     "key": "_cogs_total_value_order_currency",
+     "value": "0"
+    },
+    {
+     "id": 30,
+     "key": "_order_shipping_base_currency",
+     "value": "14.814149"
+    },
+    {
+     "id": 31,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "2.819359"
+    },
+    {
+     "id": 32,
+     "key": "_order_tax_base_currency",
+     "value": "4.325047"
+    },
+    {
+     "id": 33,
+     "key": "_order_total_base_currency",
+     "value": "44.726051"
+    },
+    {
+     "id": 49,
+     "key": "_wclc_duty_component",
+     "value": "3"
+    },
+    {
+     "id": 50,
+     "key": "_wclc_eas_fees_folded",
+     "value": "{\"net\":5,\"vat\":0.95,\"fees\":[\"EU Import Duty\",\"EU Customs Fee\"],\"mode\":\"duty\"}"
+    },
+    {
+     "id": 51,
+     "key": "_wclc_tax_component",
+     "value": "0"
+    },
+    {
+     "id": 73,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 74,
+     "key": "is_vat_exempt",
+     "value": "no"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    },
+    {
+     "id": 56,
+     "key": "_wcpdf_invoice_number",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000301,
+     "name": "Recorded product 3",
+     "cogs_value": null,
+     "product_id": 163595,
+     "variation_id": 163599,
+     "quantity": 1,
+     "tax_class": "",
+     "subtotal": "22.29",
+     "subtotal_tax": "4.24",
+     "total": "22.29",
+     "total_tax": "4.24",
+     "taxes": [
+      {
+       "id": 220,
+       "total": "4.24",
+       "subtotal": "4.24"
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": "0.00"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 1,
+       "key": "pa_size",
+       "value": "3m"
+      },
+      {
+       "id": 2,
+       "key": "pa_variant",
+       "value": "buchse-offenes-kabelende"
+      },
+      {
+       "id": 4,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      },
+      {
+       "id": 11,
+       "key": "_reduced_stock",
+       "value": "1"
+      }
+     ],
+     "sku": "55575877996-01",
+     "price": 22.29,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": "Recorded product 4"
+    }
+   ],
+   "tax_lines": [
+    {
+     "id": 9000030,
+     "rate_code": "DE-DE VAT-1",
+     "rate_id": 220,
+     "label": "DE-USt.",
+     "compound": false,
+     "tax_total": "5.19",
+     "shipping_tax_total": "3.38",
+     "rate_percent": 19,
+     "meta_data": [
+      {
+       "id": 1356136,
+       "key": "tax_amount_base_currency",
+       "value": "4.325047463",
+       "display_key": "tax_amount_base_currency",
+       "display_value": "4.325047463"
+      },
+      {
+       "id": 1356137,
+       "key": "shipping_tax_amount_base_currency",
+       "value": "2.8193594",
+       "display_key": "shipping_tax_amount_base_currency",
+       "display_value": "2.8193594"
+      },
+      {
+       "id": 1356144,
+       "key": "_wcpdf_rate_percentage",
+       "value": "19.0000",
+       "display_key": "_wcpdf_rate_percentage",
+       "display_value": "19.0000"
+      },
+      {
+       "id": 1356145,
+       "key": "_wpo_ips_edi_tax_category",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_category",
+       "display_value": ""
+      },
+      {
+       "id": 1356146,
+       "key": "_wpo_ips_edi_tax_scheme",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_scheme",
+       "display_value": ""
+      },
+      {
+       "id": 1356147,
+       "key": "_wpo_ips_edi_tax_reason",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_reason",
+       "display_value": ""
+      }
+     ]
+    }
+   ],
+   "shipping_lines": [
+    {
+     "id": 90000302,
+     "method_title": "Shipping",
+     "method_id": "calcurates",
+     "instance_id": "135",
+     "total": "17.76",
+     "total_tax": "3.38",
+     "taxes": [
+      {
+       "id": 220,
+       "total": "3.38",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [
+    {
+     "id": 90000303,
+     "name": "EU Import Duty",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "3",
+     "total": "3.00",
+     "total_tax": "0.57",
+     "taxes": [
+      {
+       "id": 220,
+       "total": "0.57",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    },
+    {
+     "id": 90000304,
+     "name": "EU Customs Fee",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "2",
+     "total": "2.00",
+     "total_tax": "0.38",
+     "taxes": [
+      {
+       "id": 220,
+       "total": "0.38",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    }
+   ],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": false,
+   "needs_payment": false,
+   "needs_processing": true,
+   "date_created_gmt": "2026-12-07T13:58:39",
+   "date_modified_gmt": "2026-12-07T19:32:00",
+   "date_completed_gmt": null,
+   "date_paid_gmt": "2026-12-07T13:59:17",
+   "lang": "de",
+   "store_credit_used": 0,
+   "currency_symbol": "\u20ac",
+   "wpo_wcpdf_invoice_number": "redacted-wpo_wcpdf_invoice_number"
+  },
+  {
+   "id": 900004,
+   "parent_id": 0,
+   "status": "processing",
+   "currency": "GBP",
+   "version": "11.3.1",
+   "prices_include_tax": true,
+   "date_created": "2026-12-04T07:20:51",
+   "date_modified": "2026-12-04T16:48:02",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "0.00",
+   "shipping_tax": "0.00",
+   "cart_tax": "0.66",
+   "total": "3.95",
+   "total_tax": "0.66",
+   "customer_id": 0,
+   "order_key": "wc_order_recorded900004",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900004",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "GB",
+    "email": "buyer-fa1da3216a@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900004",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "GB",
+    "phone": "000000"
+   },
+   "payment_method": "CreditCard",
+   "payment_method_title": "CreditCard",
+   "transaction_id": "txn-900004",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "ebay",
+   "customer_note": "",
+   "date_completed": null,
+   "date_paid": "2026-12-04T07:20:50",
+   "cart_hash": "",
+   "number": "900004",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "1"
+    },
+    {
+     "id": 2,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 19,
+     "key": "_order_shipping_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 20,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 21,
+     "key": "_order_tax_base_currency",
+     "value": "0.658333"
+    },
+    {
+     "id": 23,
+     "key": "_order_total_base_currency",
+     "value": "3.95"
+    },
+    {
+     "id": 44,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    },
+    {
+     "id": 33,
+     "key": "_wcpdf_invoice_number",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000401,
+     "name": "Recorded product 5",
+     "cogs_value": null,
+     "product_id": 0,
+     "variation_id": 0,
+     "quantity": 1,
+     "tax_class": "",
+     "subtotal": "3.29",
+     "subtotal_tax": "0.66",
+     "total": "3.29",
+     "total_tax": "0.66",
+     "taxes": [
+      {
+       "id": 112,
+       "total": "0.66",
+       "subtotal": "0.66"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 1,
+       "key": "_reduced_stock",
+       "value": "1"
+      },
+      {
+       "id": 7,
+       "key": "_o3d_is_voucher",
+       "value": "unknown"
+      }
+     ],
+     "sku": null,
+     "price": 3.291667,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": null
+    }
+   ],
+   "tax_lines": [
+    {
+     "id": 9000040,
+     "rate_code": "GB-UK VAT-1",
+     "rate_id": 112,
+     "label": "UK VAT",
+     "compound": false,
+     "tax_total": "0.66",
+     "shipping_tax_total": "0.00",
+     "rate_percent": 20,
+     "meta_data": [
+      {
+       "id": 1353851,
+       "key": "tax_amount_base_currency",
+       "value": "0.658333",
+       "display_key": "tax_amount_base_currency",
+       "display_value": "0.658333"
+      },
+      {
+       "id": 1353852,
+       "key": "shipping_tax_amount_base_currency",
+       "value": "0",
+       "display_key": "shipping_tax_amount_base_currency",
+       "display_value": "0"
+      }
+     ]
+    }
+   ],
+   "shipping_lines": [
+    {
+     "id": 90000402,
+     "method_title": "Shipping",
+     "method_id": "UK_OtherCourier48",
+     "instance_id": "",
+     "total": "0.00",
+     "total_tax": "0.00",
+     "taxes": [],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": false,
+   "needs_payment": false,
+   "needs_processing": false,
+   "date_created_gmt": "2026-12-04T07:20:51",
+   "date_modified_gmt": "2026-12-04T16:48:02",
+   "date_completed_gmt": null,
+   "date_paid_gmt": "2026-12-04T07:20:50",
+   "lang": "en",
+   "store_credit_used": 0,
+   "currency_symbol": "\u00a3",
+   "wpo_wcpdf_invoice_number": "redacted-wpo_wcpdf_invoice_number"
+  },
+  {
+   "id": 900005,
+   "parent_id": 0,
+   "status": "processing",
+   "currency": "EUR",
+   "version": "11.3.1",
+   "prices_include_tax": false,
+   "date_created": "2026-11-24T15:29:15",
+   "date_modified": "2026-11-27T13:08:21",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "6.53",
+   "shipping_tax": "1.63",
+   "cart_tax": "12.07",
+   "total": "68.52",
+   "total_tax": "13.70",
+   "customer_id": 500004,
+   "order_key": "wc_order_recorded900005",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900005",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "SE",
+    "email": "buyer-db5aa3e149@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900005",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "SE",
+    "phone": ""
+   },
+   "payment_method": "ppcp",
+   "payment_method_title": "PayPal",
+   "transaction_id": "txn-900005",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "checkout",
+   "customer_note": "",
+   "date_completed": null,
+   "date_paid": "2026-11-24T15:29:57",
+   "cart_hash": "hash",
+   "number": "900005",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "0.83673"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 4,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 6,
+     "key": "_cogs_total_value_order_currency",
+     "value": "0"
+    },
+    {
+     "id": 23,
+     "key": "_order_shipping_base_currency",
+     "value": "5.463847"
+    },
+    {
+     "id": 24,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "1.36387"
+    },
+    {
+     "id": 25,
+     "key": "_order_tax_base_currency",
+     "value": "10.101423"
+    },
+    {
+     "id": 26,
+     "key": "_order_total_base_currency",
+     "value": "57.33274"
+    },
+    {
+     "id": 44,
+     "key": "_wclc_duty_component",
+     "value": "6"
+    },
+    {
+     "id": 45,
+     "key": "_wclc_eas_fees_folded",
+     "value": "{\"net\":10,\"vat\":2.5,\"fees\":[\"EU Import Duty\",\"EU Customs Fee\"]}"
+    },
+    {
+     "id": 46,
+     "key": "_wclc_tax_component",
+     "value": "0"
+    },
+    {
+     "id": 68,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 69,
+     "key": "is_vat_exempt",
+     "value": "no"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    },
+    {
+     "id": 51,
+     "key": "_wcpdf_invoice_number",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000501,
+     "name": "Recorded product 6",
+     "cogs_value": null,
+     "product_id": 7269,
+     "variation_id": 7271,
+     "quantity": 1,
+     "tax_class": "",
+     "subtotal": "14.17",
+     "subtotal_tax": "3.54",
+     "total": "14.17",
+     "total_tax": "3.54",
+     "taxes": [
+      {
+       "id": 244,
+       "total": "3.54",
+       "subtotal": "3.54"
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": "0.00"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 1,
+       "key": "pa_colour",
+       "value": "black"
+      },
+      {
+       "id": 2,
+       "key": "pa_size",
+       "value": "0-5"
+      },
+      {
+       "id": 4,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      },
+      {
+       "id": 11,
+       "key": "_reduced_stock",
+       "value": "1"
+      }
+     ],
+     "sku": "399647269-02",
+     "price": 14.17,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": "Recorded product 7"
+    },
+    {
+     "id": 90000502,
+     "name": "Recorded product 8",
+     "cogs_value": null,
+     "product_id": 27071,
+     "variation_id": 43370,
+     "quantity": 4,
+     "tax_class": "",
+     "subtotal": "24.12",
+     "subtotal_tax": "6.03",
+     "total": "24.12",
+     "total_tax": "6.03",
+     "taxes": [
+      {
+       "id": 244,
+       "total": "6.03",
+       "subtotal": "6.03"
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": "0.00"
+      }
+     ],
+     "meta_data": [
+      {
+       "id": 1,
+       "key": "pa_size",
+       "value": "0-25"
+      },
+      {
+       "id": 2,
+       "key": "pa_colour",
+       "value": "orange"
+      },
+      {
+       "id": 4,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      },
+      {
+       "id": 11,
+       "key": "_reduced_stock",
+       "value": "4"
+      }
+     ],
+     "sku": "2525727071-03",
+     "price": 6.03,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": "Recorded product 9"
+    }
+   ],
+   "tax_lines": [
+    {
+     "id": 9000050,
+     "rate_code": "SE-SE VAT-1",
+     "rate_id": 244,
+     "label": "SE VAT",
+     "compound": false,
+     "tax_total": "12.07",
+     "shipping_tax_total": "1.63",
+     "rate_percent": 25,
+     "meta_data": [
+      {
+       "id": 1338483,
+       "key": "tax_amount_base_currency",
+       "value": "10.101422925",
+       "display_key": "tax_amount_base_currency",
+       "display_value": "10.101422925"
+      },
+      {
+       "id": 1338484,
+       "key": "shipping_tax_amount_base_currency",
+       "value": "1.3638699",
+       "display_key": "shipping_tax_amount_base_currency",
+       "display_value": "1.3638699"
+      },
+      {
+       "id": 1338485,
+       "key": "_wcpdf_rate_percentage",
+       "value": "25.0000",
+       "display_key": "_wcpdf_rate_percentage",
+       "display_value": "25.0000"
+      },
+      {
+       "id": 1338486,
+       "key": "_wpo_ips_edi_tax_category",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_category",
+       "display_value": ""
+      },
+      {
+       "id": 1338487,
+       "key": "_wpo_ips_edi_tax_scheme",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_scheme",
+       "display_value": ""
+      },
+      {
+       "id": 1338488,
+       "key": "_wpo_ips_edi_tax_reason",
+       "value": "",
+       "display_key": "_wpo_ips_edi_tax_reason",
+       "display_value": ""
+      }
+     ]
+    }
+   ],
+   "shipping_lines": [
+    {
+     "id": 90000503,
+     "method_title": "Shipping",
+     "method_id": "calcurates",
+     "instance_id": "135",
+     "total": "6.53",
+     "total_tax": "1.63",
+     "taxes": [
+      {
+       "id": 244,
+       "total": "1.63",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [
+    {
+     "id": 90000504,
+     "name": "EU Import Duty",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "6",
+     "total": "6.00",
+     "total_tax": "1.50",
+     "taxes": [
+      {
+       "id": 244,
+       "total": "1.50",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    },
+    {
+     "id": 90000505,
+     "name": "EU Customs Fee",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "4",
+     "total": "4.00",
+     "total_tax": "1.00",
+     "taxes": [
+      {
+       "id": 244,
+       "total": "1.00",
+       "subtotal": ""
+      },
+      {
+       "id": 182,
+       "total": "0.00",
+       "subtotal": ""
+      }
+     ],
+     "meta_data": []
+    }
+   ],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": false,
+   "needs_payment": false,
+   "needs_processing": true,
+   "date_created_gmt": "2026-11-24T15:29:15",
+   "date_modified_gmt": "2026-11-27T13:08:21",
+   "date_completed_gmt": null,
+   "date_paid_gmt": "2026-11-24T15:29:57",
+   "lang": "en",
+   "store_credit_used": 0,
+   "currency_symbol": "\u20ac",
+   "wpo_wcpdf_invoice_number": "redacted-wpo_wcpdf_invoice_number"
+  },
+  {
+   "id": 900006,
+   "parent_id": 0,
+   "status": "pending",
+   "currency": "EUR",
+   "version": "11.3.0",
+   "prices_include_tax": false,
+   "date_created": "2026-11-17T15:19:56",
+   "date_modified": "2026-11-17T15:20:00",
+   "discount_total": "0.00",
+   "discount_tax": "0.00",
+   "shipping_total": "131.96",
+   "shipping_tax": "0.00",
+   "cart_tax": "0.00",
+   "total": "162.29",
+   "total_tax": "0.00",
+   "customer_id": 500005,
+   "order_key": "wc_order_recorded900006",
+   "billing": {
+    "first_name": "Customer",
+    "last_name": "Recorded900006",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "FR",
+    "email": "buyer-e652d49e5b@example.invalid",
+    "phone": "000000"
+   },
+   "shipping": {
+    "first_name": "Customer",
+    "last_name": "Recorded900006",
+    "company": "",
+    "address_1": "1 Fixture Street",
+    "address_2": "",
+    "city": "Fixtureville",
+    "state": "",
+    "postcode": "FX1 1AA",
+    "country": "FR",
+    "phone": ""
+   },
+   "payment_method": "stripe_cc",
+   "payment_method_title": "Carte de cr\u00e9dit/d\u00e9bit",
+   "transaction_id": "",
+   "customer_ip_address": "0.0.0.0",
+   "customer_user_agent": "",
+   "created_via": "checkout",
+   "customer_note": "",
+   "date_completed": null,
+   "date_paid": null,
+   "cart_hash": "hash",
+   "number": "900006",
+   "meta_data": [
+    {
+     "id": 1,
+     "key": "_base_currency_exchange_rate",
+     "value": "0.8345"
+    },
+    {
+     "id": 3,
+     "key": "_cart_discount_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 4,
+     "key": "_cart_discount_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 5,
+     "key": "_cogs_total_value_order_currency",
+     "value": "0"
+    },
+    {
+     "id": 7,
+     "key": "_order_shipping_base_currency",
+     "value": "110.12062"
+    },
+    {
+     "id": 8,
+     "key": "_order_shipping_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 9,
+     "key": "_order_tax_base_currency",
+     "value": "0"
+    },
+    {
+     "id": 10,
+     "key": "_order_total_base_currency",
+     "value": "135.431005"
+    },
+    {
+     "id": 24,
+     "key": "_wclc_duty_component",
+     "value": "3"
+    },
+    {
+     "id": 25,
+     "key": "_wclc_tax_component",
+     "value": "0"
+    },
+    {
+     "id": 28,
+     "key": "is_gift",
+     "value": "no"
+    },
+    {
+     "id": 29,
+     "key": "is_vat_exempt",
+     "value": "yes"
+    },
+    {
+     "id": 99,
+     "key": "_plugin_block_a",
+     "value": {}
+    },
+    {
+     "id": 100,
+     "key": "_plugin_flag_b",
+     "value": "redacted"
+    }
+   ],
+   "line_items": [
+    {
+     "id": 90000601,
+     "name": "Recorded product 10",
+     "cogs_value": null,
+     "product_id": 34017,
+     "variation_id": 0,
+     "quantity": 1,
+     "tax_class": "",
+     "subtotal": "25.33",
+     "subtotal_tax": "0.00",
+     "total": "25.33",
+     "total_tax": "0.00",
+     "taxes": [],
+     "meta_data": [
+      {
+       "id": 2,
+       "key": "_o3d_is_voucher",
+       "value": "no"
+      }
+     ],
+     "sku": "8736334017",
+     "price": 25.33,
+     "image": {
+      "id": 0,
+      "src": ""
+     },
+     "parent_name": null
+    }
+   ],
+   "tax_lines": [],
+   "shipping_lines": [
+    {
+     "id": 90000602,
+     "method_title": "Shipping",
+     "method_id": "calcurates",
+     "instance_id": "135",
+     "total": "131.96",
+     "total_tax": "0.00",
+     "taxes": [],
+     "tax_status": "taxable",
+     "meta_data": []
+    }
+   ],
+   "fee_lines": [
+    {
+     "id": 90000603,
+     "name": "EU Import Duty",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "3",
+     "total": "3.00",
+     "total_tax": "0.00",
+     "taxes": [],
+     "meta_data": []
+    },
+    {
+     "id": 90000604,
+     "name": "EU Customs Fee",
+     "tax_class": "",
+     "tax_status": "taxable",
+     "amount": "2",
+     "total": "2.00",
+     "total_tax": "0.00",
+     "taxes": [],
+     "meta_data": []
+    }
+   ],
+   "coupon_lines": [],
+   "refunds": [],
+   "payment_url": "",
+   "is_editable": true,
+   "needs_payment": true,
+   "needs_processing": true,
+   "date_created_gmt": "2026-11-17T15:19:56",
+   "date_modified_gmt": "2026-11-17T15:20:00",
+   "date_completed_gmt": null,
+   "date_paid_gmt": null,
+   "lang": "fr",
+   "store_credit_used": 0,
+   "currency_symbol": "\u20ac",
+   "wpo_wcpdf_invoice_number": ""
+  }
+ ],
+ "catalogue": [
+  {
+   "productId": 120487,
+   "variationId": 0,
+   "sku": "18456120487",
+   "type": "simple",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 1
+  },
+  {
+   "productId": 119584,
+   "variationId": 0,
+   "sku": "89584119584",
+   "type": "simple",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 7
+  },
+  {
+   "productId": 163595,
+   "variationId": 163599,
+   "sku": "55575877996-01",
+   "type": "variation",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 20
+  },
+  {
+   "productId": 7269,
+   "variationId": 7271,
+   "sku": "399647269-02",
+   "type": "variation",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 47
+  },
+  {
+   "productId": 27071,
+   "variationId": 43370,
+   "sku": "2525727071-03",
+   "type": "variation",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 0
+  },
+  {
+   "productId": 34017,
+   "variationId": 0,
+   "sku": "8736334017",
+   "type": "simple",
+   "status": "publish",
+   "manageStock": true,
+   "stockQuantity": 9
+  }
+ ],
+ "taxRates": [
+  {
+   "id": 150,
+   "country": "GB",
+   "state": "",
+   "rate": "0.0000",
+   "name": "Zero Rated VAT",
+   "class": "zero-rate",
+   "compound": false,
+   "shipping": false,
+   "priority": 1
+  },
+  {
+   "id": 182,
+   "country": "",
+   "state": "",
+   "rate": "0.0000",
+   "name": "Taxes & Duties",
+   "class": "standard",
+   "compound": false,
+   "shipping": true,
+   "priority": 2
+  },
+  {
+   "id": 220,
+   "country": "DE",
+   "state": "",
+   "rate": "19.0000",
+   "name": "DE VAT",
+   "class": "standard",
+   "compound": false,
+   "shipping": true,
+   "priority": 1
+  },
+  {
+   "id": 226,
+   "country": "FR",
+   "state": "",
+   "rate": "20.0000",
+   "name": "FR VAT",
+   "class": "standard",
+   "compound": false,
+   "shipping": true,
+   "priority": 1
+  },
+  {
+   "id": 112,
+   "country": "GB",
+   "state": "",
+   "rate": "20.0000",
+   "name": "UK VAT",
+   "class": "standard",
+   "compound": false,
+   "shipping": true,
+   "priority": 1
+  },
+  {
+   "id": 244,
+   "country": "SE",
+   "state": "",
+   "rate": "25.0000",
+   "name": "SE VAT",
+   "class": "standard",
+   "compound": false,
+   "shipping": true,
+   "priority": 1
+  }
+ ]
+}
