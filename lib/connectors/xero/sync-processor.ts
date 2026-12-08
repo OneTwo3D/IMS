@@ -9451,17 +9451,52 @@ async function enqueueCreditNoteSettlementFollowUp(
 }
 
 /**
+ * Where the settlement sweep resumes. Candidates that are not owed yet (a cash refund no one recorded, a gateway that has not paid, an invoice not posted) stay
+ * candidates for as long as that holds, so a window that always starts at the OLDEST candidate is filled by them and never reaches a newer, owed refund. The
+ * sweep therefore walks the candidates by (createdAt, id) and remembers, durably (Setting), the last one it evaluated; the next tick continues after it, and a
+ * tick that reaches the end clears the mark so the following tick starts again from the oldest. Every candidate is evaluated within ceil(candidates / window) + 1
+ * ticks, whatever the backlog of not-yet-owed refunds. What is owed is still decided only by the plan; this changes WHICH candidates a tick evaluates.
+ */
+export const CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY = 'xero_credit_note_settlement_sweep_cursor'
+
+export function parseCreditNoteSettlementSweepCursor(raw: string | null | undefined): { createdAt: string; id: string } | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { createdAt?: unknown; id?: unknown }
+    if (typeof parsed.createdAt !== 'string' || typeof parsed.id !== 'string' || parsed.id === '') return null
+    if (Number.isNaN(Date.parse(parsed.createdAt))) return null
+    return { createdAt: new Date(parsed.createdAt).toISOString(), id: parsed.id }
+  } catch {
+    return null
+  }
+}
+
+/**
  * The sweep for the settlements the post-time hook did not queue: the invoice posted after the credit note, a refund payment recorded later, a retired row
  * whose reading has changed. Candidates are refunds with a credit note AND an invoice recorded as Xero's and no live or posted settlement row; each is put
- * through the SAME plan as the processor, so a refund that is not owed yet queues nothing and costs one read. Scans a bounded window per tick.
+ * through the SAME plan as the processor, so a refund that is not owed yet queues nothing and costs one read. Scans a bounded window per tick, resuming after the
+ * last candidate the previous tick evaluated (see CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY), so a backlog of not-yet-owed refunds cannot starve newer ones.
  */
 export async function reenqueueMissingSalesCreditNoteSettlements(limit = 200): Promise<CreditNoteAllocationReenqueueResult> {
   const result: CreditNoteAllocationReenqueueResult = { checked: 0, enqueued: 0, failed: 0 }
   const pageSize = Math.max(1, Math.min(limit, 200))
   const maxScanned = pageSize * 5
-  for (let offset = 0; offset < maxScanned && result.enqueued < limit; offset += pageSize) {
-    const page = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT r.id
+  let cursor: { createdAt: string; id: string } | null = null
+  try {
+    cursor = parseCreditNoteSettlementSweepCursor((await db.setting.findUnique({ where: { key: CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY } }))?.value)
+  } catch {
+    cursor = null // an unreadable mark starts from the oldest, which is what the sweep did before the mark existed
+  }
+  // The mark to persist: the last candidate evaluated; cleared (null) once the candidates are exhausted so the next tick starts over.
+  let resumeAfter: { createdAt: string; id: string } | null = cursor
+  let exhausted = false
+  let scanned = 0
+  let stoppedEarly = false
+  while (scanned < maxScanned && result.enqueued < limit) {
+    // No mark yet: the sentinel sorts before every real row (createdAt is never before 1970).
+    const after = cursor ?? { createdAt: '1970-01-01T00:00:00.000Z', id: '' }
+    const page = await db.$queryRaw<Array<{ id: string; createdAt: Date }>>`
+      SELECT r.id, r."createdAt"
         FROM sales_order_refunds r
         JOIN sales_orders o ON o.id = r."orderId"
        WHERE r.deleted_at IS NULL
@@ -9469,6 +9504,7 @@ export async function reenqueueMissingSalesCreditNoteSettlements(limit = 200): P
          AND r.accounting_credit_note_connector = ${CREDIT_NOTE_ALLOCATION_CONNECTOR}
          AND o.accounting_invoice_id IS NOT NULL
          AND o.accounting_invoice_connector = ${CREDIT_NOTE_ALLOCATION_CONNECTOR}
+         AND (r."createdAt", r.id) > (${after.createdAt}::timestamp, ${after.id})
          AND NOT EXISTS (
            SELECT 1 FROM accounting_sync_logs l
             WHERE l.connector = ${XERO_CONNECTOR}
@@ -9478,9 +9514,13 @@ export async function reenqueueMissingSalesCreditNoteSettlements(limit = 200): P
               AND (l.status::text IN ('PENDING', 'PROCESSING', 'SYNCED', 'FAILED')
                    -- a row retired in the last day is not raised again at once (a settlement that reads "nothing to apply" would otherwise re-queue every tick)
                    OR (l.status::text = 'CANCELLED' AND l."createdAt" > now() - interval '1 day')))
-       ORDER BY r."createdAt" ASC
-       LIMIT ${pageSize} OFFSET ${offset}`
-    if (page.length === 0) break
+       ORDER BY r."createdAt" ASC, r.id ASC
+       LIMIT ${pageSize}`
+    if (page.length === 0) { exhausted = true; break }
+    scanned += page.length
+    if (page.length < pageSize) exhausted = true
+    const last = page[page.length - 1]!
+    cursor = { createdAt: last.createdAt.toISOString(), id: last.id }
     const refunds = await db.salesOrderRefund.findMany({
       where: { id: { in: page.map((row) => row.id) } },
       select: { id: true, accountingCreditNoteId: true, createdAt: true },
@@ -9494,8 +9534,13 @@ export async function reenqueueMissingSalesCreditNoteSettlements(limit = 200): P
       orderBy: [{ syncedAt: 'desc' }, { createdAt: 'desc' }],
       select: { referenceId: true, payload: true, ...LEDGER_STANDING_SELECT },
     })
-    for (const refund of refunds) {
-      if (result.enqueued >= limit) break
+    const refundById = new Map(refunds.map((refund) => [refund.id, refund]))
+    for (const row of page) {
+      // Walked in (createdAt, id) order, and the mark follows the last candidate actually evaluated, so stopping at `limit` never skips the rest of the page.
+      if (result.enqueued >= limit) { stoppedEarly = true; break }
+      resumeAfter = { createdAt: row.createdAt.toISOString(), id: row.id }
+      const refund = refundById.get(row.id)
+      if (!refund) continue
       result.checked++
       try {
         const creditNoteId = refund.accountingCreditNoteId
@@ -9534,6 +9579,17 @@ export async function reenqueueMissingSalesCreditNoteSettlements(limit = 200): P
         console.error('reenqueueMissingSalesCreditNoteSettlements: enqueue failed', refund.id, error)
       }
     }
+  }
+  // Persist where the next tick resumes. An exhausted scan clears the mark (start over from the oldest); a failed write only means the next tick re-scans.
+  try {
+    if (exhausted && !stoppedEarly) {
+      await db.setting.deleteMany({ where: { key: CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY } })
+    } else if (resumeAfter) {
+      const value = JSON.stringify(resumeAfter)
+      await db.setting.upsert({ where: { key: CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY }, create: { key: CREDIT_NOTE_SETTLEMENT_SWEEP_CURSOR_KEY, value }, update: { value } })
+    }
+  } catch (error) {
+    console.error('reenqueueMissingSalesCreditNoteSettlements: the sweep mark could not be saved', error)
   }
   return result
 }
