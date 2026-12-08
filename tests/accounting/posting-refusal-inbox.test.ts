@@ -30,7 +30,7 @@ const updates: Array<Record<string, unknown>> = []
 const activity: Array<{ action: string; level?: string }> = []
 /** o3d-j625 r6: every enqueue's params. */
 const asked: Array<Record<string, unknown>> = []
-let enqueueAnswer: { queued: boolean; reason?: string; connector: string | null; activeConnector?: string | null; refusalRecorded?: boolean } = { queued: true, connector: 'xero' }
+let enqueueAnswer: { queued: boolean; reason?: string; connector: string | null; activeConnector?: string | null; refusalRecorded?: boolean; heldShadow?: boolean } = { queued: true, connector: 'xero' }
 let activeConnector: string | null = 'retired-ledger'
 
 mock.module('@/lib/db', {
@@ -364,4 +364,32 @@ test('[o3d-j625 r6 H4] saving the tax rate again raises the SAME posting', async
   assert.equal(asked.length, 2)
   assert.deepEqual(accountingPostingKey(asked[1] as never), accountingPostingKey(asked[0] as never))
   assert.equal(rows[0]!.kind, 'tax_rate_sync', 'and the row names its kind')
+})
+
+test('a refusal over a SHADOW keeps the enqueue\'s own inbox row: a later site report logs the activity but writes nothing, so its generic "enter it by hand" cannot replace the held-shadow remedy (reason and count included)', async () => {
+  enqueueAnswer = { queued: false, reason: 'refused', connector: 'xero', activeConnector: 'xero', refusalRecorded: true, heldShadow: true }
+  await pushTaxRate()
+  assert.ok(activity.some((entry) => entry.action === 'tax_rate_sync_not_queued' && entry.level === 'ERROR'), 'the activity-log report still happens')
+  assert.deepEqual(rows, [], 'and no row is written or merged over the enqueue\'s')
+  assert.deepEqual(updates, [])
+  // The same outcome without the flag (and not already recorded: the pooled path before this fix) overwrote: the control that the guard is the flag.
+  enqueueAnswer = { queued: false, reason: 'refused', connector: 'xero', activeConnector: 'xero' }
+  await pushTaxRate()
+  assert.equal(rows.length, 1)
+})
+
+test('every held-shadow inbox row carries a kind the mark-handled path accepts, for a posting with no kind of its own (a follow-up, a delete, a void)', async () => {
+  const { recordHeldShadowRefusal } = await import('@/lib/domain/accounting/held-shadow-refusal')
+  const { postingRefusalMarkable } = await import('@/lib/domain/accounting/posting-refusal-kinds')
+  const { db } = await import('@/lib/db')
+  for (const [type, referenceType] of [['BILL_ATTACHMENT', 'PurchaseInvoice'], ['INVOICE_PDF', 'SalesOrder'], ['SALES_INVOICE_DELETE', 'SalesOrder'], ['CREDIT_NOTE_VOID', 'SalesOrderRefund'], ['STOCK_ALLOCATION', 'SalesOrder']]) {
+    rows.length = 0
+    await recordHeldShadowRefusal(db as never, accountingPostingKey({ type, referenceType, referenceId: 'r-1' } as never), 'shadow-1')
+    assert.equal(rows.length, 1, type)
+    assert.equal(rows[0].reason, 'held_shadow_prior_attempt')
+    assert.equal(postingRefusalMarkable(rows[0].kind as string), true, `${type}: kind ${String(rows[0].kind)} can be taken and marked handled`)
+  }
+  rows.length = 0
+  await recordHeldShadowRefusal(db as never, accountingPostingKey({ type: 'STOCK_RECEIPT', referenceType: 'PurchaseOrder', referenceId: 'r-2' } as never), 'shadow-2')
+  assert.equal(rows[0].kind, 'stock_receipt_journal', 'a posting with its own markable kind keeps it')
 })

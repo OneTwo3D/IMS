@@ -44,16 +44,18 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promis
   })
 }
 
-type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number; durableSql: string[]; shadowUpsertSql: string[] }
+type Recorded = { creates: Array<Record<string, unknown>>; shadowUpserts: number; durableSql: string[]; shadowUpsertSql: string[]; rowQueries: Array<Record<string, unknown>> }
 
-function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean } = {}) {
-  const recorded: Recorded = { creates: [], shadowUpserts: 0, durableSql: [], shadowUpsertSql: [] }
+function recordingClient(options: { suppressed?: boolean; shadowTable?: 'ok' | 'fails' | 'repeat'; durableShadow?: boolean; shadowRow?: boolean } = {}) {
+  const recorded: Recorded = { creates: [], shadowUpserts: 0, durableSql: [], shadowUpsertSql: [], rowQueries: [] }
   const client = {
     accountingSyncLog: {
       create: async ({ data }: { data: Record<string, unknown> }) => {
         recorded.creates.push(data)
         return { id: `row-${recorded.creates.length}`, ...data }
       },
+      // The sync-row half of subject-level occupancy: a HELD_SHADOW row of the subject, whether or not its durable record was written.
+      findFirst: async (args: { where: Record<string, unknown> }) => { recorded.rowQueries.push(args.where); return options.shadowRow ? { id: 'row-shadow' } : null },
     },
     accountingPostingRefusal: options.suppressed
       ? { findUnique: async () => ({ suppressedAt: new Date('2026-05-01T00:00:00Z'), resolvedBy: 'operator', handPostClaimedAt: null, handPostClaimedBy: null }) }
@@ -385,5 +387,43 @@ test('o3d-tqwjt: with the hold NOT enforced (legacy sends), a dateUnknown update
     const { client, recorded } = recordingClient()
     await assert.rejects(() => createAccountingSyncLogRow(client as never, updateRow({ date: '2026-07-01', dateUnknown: true }) as never), DateUnknownPayloadNotShadowedError)
     assert.equal(recorded.creates.length, 0)
+  })
+})
+
+test('SUBJECT-LEVEL OCCUPANCY ON THE SYNC ROW: when the durable record of a shadow was never written, a later EDITED document (new payload-hashed key) is still refused over the shadow ROW; a control with no shadow row is created', async () => {
+  const { HeldShadowOccupiedError, createAccountingSyncLogRow: create } = await import('@/lib/domain/accounting/sync-log-row')
+  await withEnv({}, async () => {
+    for (const [type, referenceType] of [['SALES_INVOICE', 'SalesOrder'], ['PURCHASE_INVOICE', 'PurchaseInvoice'], ['CREDIT_NOTE', 'SalesOrderRefund'], ['PURCHASE_CREDIT_NOTE', 'SupplierCreditNote']] as const) {
+      // durableShadow false: the best-effort record is not there; only the shadow row stands.
+      const { client, recorded } = recordingClient({ durableShadow: false, shadowRow: true })
+      await assert.rejects(
+        () => create(client as never, row({ type, referenceType, referenceId: 'x-9', payload: { date: '2026-06-01', _idempotencyKey: `${type}:x-9:EDITED-HASH`, amount: 99 } }) as never),
+        (error: unknown) => error instanceof HeldShadowOccupiedError && error.priorShadowSyncLogId === 'row-shadow', type,
+      )
+      assert.equal(recorded.creates.length, 0, `${type}: nothing written`)
+      const where = JSON.stringify(recorded.rowQueries[0])
+      assert.ok(where.includes('"HELD_SHADOW"') && where.includes('"x-9"') && !where.includes('EDITED-HASH'), `${type}: the question is about the subject, not the key (${where})`)
+    }
+    // Control: no shadow row, same call, is created; and a type that is not document-creating never asks the sync log.
+    const control = recordingClient({ shadowRow: false })
+    assert.ok((await create(control.client as never, row({ type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'x-10' }) as never)).row)
+    const payment = recordingClient({ shadowRow: true })
+    assert.ok((await create(payment.client as never, row({ type: 'INVOICE_PAYMENT', referenceType: 'SalesOrder', referenceId: 'x-11', payload: { paymentId: 'p', paymentDate: '2026-06-01', _idempotencyKey: 'k' } }) as never)).row)
+    assert.equal(payment.recorded.rowQueries.length, 0)
+  })
+})
+
+test('a client that cannot read the sync log THROWS for a document-creating type in production (could not ask is never none recorded)', async () => {
+  const primitive = await import('@/lib/domain/accounting/sync-log-row')
+  const saved = process.env.IMS_TEST_STRUCTURAL_DOUBLES
+  await withEnv({}, async () => {
+    try {
+      delete process.env.IMS_TEST_STRUCTURAL_DOUBLES
+      const { client } = recordingClient()
+      delete (client.accountingSyncLog as { findFirst?: unknown }).findFirst
+      await assert.rejects(() => primitive.createAccountingSyncLogRow(client as never, row({ type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'x-12' }) as never), /can read accountingSyncLog/)
+    } finally {
+      if (saved === undefined) delete process.env.IMS_TEST_STRUCTURAL_DOUBLES; else process.env.IMS_TEST_STRUCTURAL_DOUBLES = saved
+    }
   })
 })

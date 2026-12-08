@@ -36,7 +36,7 @@ import { connectorNativePayloadIdKeys, type StoredAccountingConnector } from '@/
 import { isRegisteredAccountingConnector } from '@/lib/connectors/accounting-registry'
 import { settleQueuedEnqueueAgainstHandPostClaim } from '@/lib/domain/accounting/enqueue-outcome'
 import { clearAccountingPostingRefusal, recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { defaultPostingRefusalKind, type PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
+import { defaultPostingRefusalKind, heldShadowRefusalKind, type PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
 
 export type AccountingSettings = {
   syncEnabled: boolean
@@ -359,6 +359,11 @@ export type ConnectorEnqueueOutcome = {
    * was sent" is the one message that guarantees nobody goes looking for it.
    */
   reason?: 'not-configured' | 'refused' | 'already-queued' | 'handled-by-hand' | 'hand-post-deferred' | 'shadowed'
+  /**
+   * True when the refusal is because a SHADOW occupies the posting. The enqueue's inbox row (reason `held_shadow_prior_attempt`, its own remedy) is then the
+   * authoritative entry: a site's later report must not replace it with the generic "not in the ledger, enter it by hand" text.
+   */
+  heldShadow?: boolean
   /*
    * `handled-by-hand` (o3d-j625 r7) — `queued: true` WITHOUT A WRITE, like `already-queued`: someone
    * marked this exact posting handled after posting it BY HAND, so IMS did not post it and never will
@@ -1386,7 +1391,7 @@ export async function queueAccountingSyncTx(
    * reporter is listening, so the unchanged call sites do no extra work.
    */
   const answer = async (
-    given: ConnectorEnqueueOutcome & { activeConnector?: AccountingConnectorInfo['id'] | null; refusalRecorded?: boolean },
+    given: ConnectorEnqueueOutcome & { activeConnector?: AccountingConnectorInfo['id'] | null; refusalRecorded?: boolean; heldShadow?: boolean },
     connector?: AccountingConnectorInfo['id'] | null,
     /**
      * o3d-j625 r6 (review M4) — WHY THIS PATH REFUSED, for the outstanding row. r5 honoured
@@ -1840,7 +1845,7 @@ export async function queueAccountingSyncTx(
       // for outstanding refusals (one row per posting key).
       const heldClient = refusalClient ?? { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) }
       const activeNow = await getActiveAccountingConnectorId().catch(() => null)
-      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, posting, refusalClient: heldClient, decidedAt }, {
+      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, refusalKindOverride: heldShadowRefusalKind(posting.type, posting.referenceType), posting, refusalClient: heldClient, decidedAt }, {
         chartConnector: params.chartConnector,
         activeConnector: activeNow,
         reason: 'held_shadow_prior_attempt',
@@ -1848,7 +1853,7 @@ export async function queueAccountingSyncTx(
         remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },
       })
-      return answer({ queued: false, reason: 'refused', activeConnector: activeNow, refusalRecorded: recorded }, context.connector, {
+      return answer({ queued: false, reason: 'refused', activeConnector: activeNow, refusalRecorded: recorded, heldShadow: true }, context.connector, {
         reason: 'held_shadow_prior_attempt',
         remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },

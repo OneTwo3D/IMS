@@ -1,6 +1,6 @@
 import type { AccountingPostingKey } from '@/lib/accounting/posting-key'
 import { heldShadowRemedy } from '@/lib/domain/accounting/prior-posting-evidence'
-import { defaultPostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
+import { heldShadowRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 
 /** The refusal reason a posting refused over a shadow carries in the exception inbox. */
@@ -22,7 +22,7 @@ export async function recordHeldShadowRefusal(
   options?: Parameters<typeof recordAccountingPostingRefusal>[3],
 ): Promise<void> {
   await recordAccountingPostingRefusal(client, posting, {
-    kind: defaultPostingRefusalKind(posting.type, posting.referenceType),
+    kind: heldShadowRefusalKind(posting.type, posting.referenceType),
     chartConnector: 'xero',
     activeConnector: 'xero',
     reason: HELD_SHADOW_REFUSAL_REASON,

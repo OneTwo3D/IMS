@@ -7,6 +7,7 @@ import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
+import { SHADOWED_OBLIGATION_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { ownershipRowFor } from '@/lib/security/writer-ownership-map'
 import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
@@ -42,7 +43,11 @@ import {
  * client the savepoint helper simply runs the statement.
  */
 export type SyncLogRowClient = {
-  accountingSyncLog: { create(args: { data: Prisma.AccountingSyncLogUncheckedCreateInput }): Promise<{ id: string }> } & NonNullable<ObligationParentReader['accountingSyncLog']>
+  accountingSyncLog: {
+    create(args: { data: Prisma.AccountingSyncLogUncheckedCreateInput }): Promise<{ id: string }>
+    /** Asked for a shadow ROW of the subject (the second half of subject-level occupancy). Optional only for structural test doubles. */
+    findFirst?: (args: { where: Prisma.AccountingSyncLogWhereInput; select: { id: true } }) => Promise<{ id: string } | null>
+  } & NonNullable<ObligationParentReader['accountingSyncLog']>
 }
 
 /** A payload flagged `dateUnknown` reached the enqueue with a verdict that would send it (live, or the hold not enforced). Never queued: today's date would re-date a posted ledger document. */
@@ -243,6 +248,21 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
       ...(typeof eventKey === 'string' && eventKey !== '' ? { idempotencyKey: eventKey } : {}),
     })
     if (found) throw new HeldShadowOccupiedError(found.accountingSyncLogId ?? `(the sync row has expired; shadow record ${found.id})`, verdict.kind)
+    // THE SAME SUBJECT QUESTION ON THE SYNC-ROW PATH. The durable record is best effort (a shadow whose record failed to write still leaves its HELD_SHADOW
+    // row), so a document-creating type also asks the sync log for a shadow row of the subject: an edited document (a new payload-hashed key) must not walk
+    // past a shadow whose durable record was never written. Fails closed like the durable read: a client that cannot be asked throws.
+    if (SUBJECT_OCCUPIED_SYNC_TYPES.has(String(data.type))) {
+      const findFirst = (client.accountingSyncLog as SyncLogRowClient['accountingSyncLog']).findFirst
+      if (typeof findFirst !== 'function') {
+        if (process.env.IMS_TEST_STRUCTURAL_DOUBLES !== '1') throw new Error('createAccountingSyncLogRow needs a client that can read accountingSyncLog to check a shadow of the subject')
+      } else {
+        const shadowRow = await findFirst.call(client.accountingSyncLog, {
+          where: { AND: [SHADOWED_OBLIGATION_WHERE, { connector: 'xero', type: data.type as Prisma.AccountingSyncLogWhereInput['type'], referenceType: String(data.referenceType), referenceId: String(data.referenceId) }] },
+          select: { id: true },
+        })
+        if (shadowRow) throw new HeldShadowOccupiedError(shadowRow.id, verdict.kind)
+      }
+    }
   }
   let rowData = data
   let shadow: PreparedShadow | null = null

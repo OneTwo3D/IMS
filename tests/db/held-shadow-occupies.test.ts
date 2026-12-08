@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
+import { postingRefusalMarkable } from '../../lib/domain/accounting/posting-refusal-kinds.ts'
 
 /**
  * A SHADOW OCCUPIES ITS POSTING, AND AN EXPIRED PAYMENT SHADOW IS STILL FOUND, AGAINST A REAL DATABASE.
@@ -353,15 +354,17 @@ test('EVERY held-shadow refusal leaves ONE exception-inbox entry the operator ca
       }
     })
     for (const id of [ids.fac, ids.tx]) {
-      const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: id }, select: { reason: true } })
+      const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: id }, select: { reason: true, kind: true } })
       assert.deepEqual(rows.map((r: { reason: string }) => r.reason), ['held_shadow_prior_attempt'], `${id}: one inbox entry after two refusals`)
+      assert.equal(postingRefusalMarkable(rows[0].kind), true, `${id}: its kind (${rows[0].kind}) can be taken and marked handled`)
     }
     const run = () => enqueueFollowUpSyncLog('INVOICE_PAYMENT', 'SalesOrder', ids.fu,
       { paymentId: 'pay-I', paymentDate: '2026-06-01', amount: 10 } as never,
       { from: 'postedRow', record: { payload: { paymentId: 'pay-I' }, connectionProvenance: null } } as never)
     await withEnv(OWNED_ELSEWHERE, run)
     await withEnv(LIVE_ENV, async () => { await run(); await run() })
-    const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: ids.fu }, select: { reason: true } })
+    const rows = await d.db.accountingPostingRefusal.findMany({ where: { referenceId: ids.fu }, select: { reason: true, kind: true } })
     assert.deepEqual(rows.map((r: { reason: string }) => r.reason), ['held_shadow_prior_attempt'], 'follow-up: one inbox entry')
+    assert.equal(postingRefusalMarkable(rows[0].kind), true, `follow-up: its kind (${rows[0].kind}) can be taken and marked handled`)
   })
 })
