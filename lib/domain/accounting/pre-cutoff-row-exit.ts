@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { PRE_CUTOFF_CLOSE_ACTIVITY_ACTION } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { ATTEMPT_SETTLED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
 import { updateMirroredAccountingEventStatus } from '@/lib/domain/accounting/accounting-event-mirror'
@@ -24,8 +25,7 @@ import { classifyXeroSyncRow, mirrorBlockedBySibling } from '@/lib/domain/outbou
  * ASSERTED_NOT_POSTED, never as proof that nothing reached the ledger). No Xero call is made, and no document is created or reversed.
  *
  * IT CLOSES ONLY A ROW IT CAN PROVE NEVER LEFT IMS, by the same classifier the retirement uses (`classifyXeroSyncRow`: a PENDING row that
- * was never claimed or retried, queued in attempt-stamping custody; or a money row in custody with no remote attempt) or by the
- * `abandonedBeforeRemoteCall` record. A FAILED or stale PROCESSING row that is not so proven (a sales invoice has no remote-attempt stamp, only an
+ * was never claimed or retried, queued in attempt-stamping custody; or a money row in custody with no remote attempt) A FAILED or stale PROCESSING row that is not so proven (a sales invoice has no remote-attempt stamp, only an
  * attempted-invoice-number record) may be in the accounting system already: it is REFUSED and pointed at the existing settlement action
  * (app/actions/accounting-settlement.ts), where an operator who looked in the ledger settles it with the evidence.
  *
@@ -95,9 +95,6 @@ export function classifyPreCutoffRow(row: PreCutoffExitRow, floor: Date | null, 
     attemptStampingCustodyAt: row.attemptStampingCustodyAt, claimStartedAt: row.claimStartedAt,
   }, now)
   if (proof.disposition === 'SHADOW') return { eligible: true, note: `proven never sent: ${proof.reason}` }
-  if (row.abandonedBeforeRemoteCall === true && row.attemptStampingCustodyAt != null) {
-    return { eligible: true, note: 'proven never sent: it was recorded as abandoned before any remote call, in attempt-stamping custody' }
-  }
   return {
     eligible: false,
     reason: `its record does not prove that IMS never sent it (${proof.reason}). ${SETTLE_POINTER}`,
@@ -230,6 +227,21 @@ async function closeOne(
   const verdict = classifyPreCutoffRow(exitRowOf(row), floor, now)
   if (!verdict.eligible) return { id, result: 'refused', detail: verdict.reason }
 
+  // A batch-level row stands for one journal: if another attempt under the same batch reference could have posted it, closing this one says nothing
+  // about the batch. The count of every OTHER row is kept in the audit record, which is what the back-fill reads to trust the close.
+  let otherRowsAtClose = 0
+  if (row.referenceType === 'DailyBatch') {
+    const others = await tx.accountingSyncLog.findMany({
+      where: { referenceType: 'DailyBatch', referenceId: row.referenceId, type: row.type as never, id: { not: id } },
+      select: { id: true, status: true },
+    })
+    const maybePosted = others.find((other) => other.status === 'SYNCED' || other.status === 'FAILED' || other.status === 'PROCESSING')
+    if (maybePosted) {
+      return { id, result: 'refused', detail: `another attempt under the same batch reference (${maybePosted.id}, ${maybePosted.status}) may have posted it, so closing this row says nothing about the batch. ${SETTLE_POINTER}` }
+    }
+    otherRowsAtClose = others.length
+  }
+
   const note = preCutoffExitNote(by, reason)
   const updated = await tx.accountingSyncLog.updateMany({
     where: {
@@ -242,7 +254,7 @@ async function closeOne(
     data: {
       status: 'CANCELLED',
       settlementBasis: OPERATOR_ASSERTION_SETTLEMENT_BASIS,
-      // The machine-readable half of "closed by the operator, never sent by IMS" (see pre-cutoff-closed-row.ts): the row proved it never left IMS.
+      // The machine-readable half of "closed by the operator, never sent by IMS" (see pre-cutoff-closed-row.ts): the row was proven never to have left IMS above.
       abandonedBeforeRemoteCall: true,
       // The note is APPENDED to the failure text, never replacing it: for a FAILED row that text is often the only record of why it failed.
       errorMessage: row.errorMessage ? `${note} Prior error: ${row.errorMessage}`.slice(0, 2000) : note,
@@ -264,12 +276,12 @@ async function closeOne(
     entityType: 'SYNC',
     entityId: id,
     userId: null,
-    action: 'accounting_sync_row_pre_cutoff_closed',
+    action: PRE_CUTOFF_CLOSE_ACTIVITY_ACTION,
     tag: 'sync',
     level: 'WARNING',
     description: `Operator ${by} closed xero ${row.type} for ${row.referenceType} ${row.referenceId} from ${row.status} as owned by the incumbent system. ${note}${mirrorNote ? ` ${mirrorNote}.` : ''}`,
     metadata: {
-      syncLogId: id, type: row.type, referenceType: row.referenceType, referenceId: row.referenceId, priorStatus: row.status,
+      syncLogId: id, otherRowsAtClose, type: row.type, referenceType: row.referenceType, referenceId: row.referenceId, priorStatus: row.status,
       priorErrorMessage: row.errorMessage, priorRetryCount: row.retryCount, priorAttemptRevision: row.attemptRevision,
       priorClaimStartedAt: row.processingStartedAt?.toISOString() ?? null, priorAttemptStampingCustodyAt: row.attemptStampingCustodyAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString(), cutoff: floor?.toISOString() ?? null, by, reason, basis: OPERATOR_ASSERTION_SETTLEMENT_BASIS, proof: verdict.note,

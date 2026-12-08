@@ -115,6 +115,7 @@ import {
   unearnedReversalStandingReport,
   type UnearnedReversalSyncRow,
 } from '@/lib/domain/accounting/deferred-trueup'
+import { isOperatorClosedPreCutoffRow } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
@@ -961,17 +962,18 @@ export async function dailyBatchRecreateVerdict(
   // this reader's `rows.length === 0` arm that a wrong answer there turns into a duplicate journal.
   // Two spellings of one rule is how that hole reopens silently.
   //
-  // The rule's OPERATOR-ASSERTION arm (round 4) is unreachable from here and must stay so:
-  // `isSettleableAccountingSyncType` refuses DAILY_BATCH_* at every status, so no row this function
-  // ever reads can carry `settlementBasis = OPERATOR_ASSERTION`. The column is selected anyway,
-  // because handing a shared rule a row with the field missing is how a silent `undefined` becomes
-  // a verdict.
+  // The rule's OPERATOR-ASSERTION arm is unreachable through the SETTLEMENT action, which refuses DAILY_BATCH_* at every status. The ONE other
+  // writer of that basis on a batch row is the pre-cut-off operator exit (pre-cutoff-row-exit.ts), which closes a batch row it proved never
+  // left IMS; that row is handled below like a shadow. The column is selected anyway, because handing a shared rule a row with the field
+  // missing is how a silent `undefined` becomes a verdict.
   const unprovedOrShadow = rows.filter((row) => !cancelledClaimIsResolved(row))
   if (unprovedOrShadow.length === 0) return { blocked: false, refusal: null }
   // A SHADOW is the producer-side hold's record of this very batch: IMS did not send it and a rebuild must not happen over it (it blocks),
   // but it is not "a cancelled or failed row that might have posted by mistake", and there is nothing for an operator to settle or re-post: the
   // refusal's remedy would have them duplicate the owner's journal. It blocks quietly; any OTHER unproved row still gets the refusal.
-  const unproved = unprovedOrShadow.filter((row) => !isShadowedObligation(row))
+  // A batch row an operator closed through the pre-cut-off exit is the same: the incumbent system owns that period, so it blocks quietly and the
+  // refusal's "re-post it deliberately" remedy is never offered for it.
+  const unproved = unprovedOrShadow.filter((row) => !isShadowedObligation(row) && !isOperatorClosedPreCutoffRow(row))
   if (unproved.length === 0) return { blocked: true, refusal: null }
   const describe = unproved
     .map((row) => `${row.referenceId} (${row.id}, ${row.status}${row.externalTransactionId ? `, external id ${row.externalTransactionId}` : ''})`)

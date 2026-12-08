@@ -26,10 +26,10 @@ const refused = (over: Partial<PreCutoffExitRow>, floor: Date | null = FLOOR) =>
   return verdict.eligible ? '' : verdict.reason
 }
 
-test('only a row PROVEN never sent is eligible: a never-claimed PENDING in custody, a row abandoned before the remote call, a money row in custody with no remote attempt', () => {
+test('only a row PROVEN never sent is eligible: a never-claimed PENDING in custody, a money row in custody with no remote attempt', () => {
   assert.equal(classifyPreCutoffRow(row(), FLOOR, NOW).eligible, true)
   assert.equal(classifyPreCutoffRow(row({ type: 'DAILY_BATCH_REVENUE_DEFERRAL' }), FLOOR, NOW).eligible, true)
-  assert.equal(classifyPreCutoffRow(row({ status: 'FAILED', attemptRevision: 2, retryCount: 3, abandonedBeforeRemoteCall: true }), FLOOR, NOW).eligible, true)
+  assert.match(refused({ status: 'FAILED', attemptRevision: 2, retryCount: 3, abandonedBeforeRemoteCall: true }), /does not prove/, 'an abandoned-before-remote-call flag on a FAILED row is not a proof: no writer produces that state')
   assert.equal(classifyPreCutoffRow(row({ type: 'INVOICE_PAYMENT', status: 'FAILED', attemptRevision: 1 }), FLOOR, NOW).eligible, true, 'a money row in custody with no remote-attempt stamp: the fence vouches for it')
 })
 
@@ -50,7 +50,6 @@ test('a sales invoice with an attempted invoice number is refused even when PEND
   assert.match(refused({ retryCount: 1 }), /does not prove/)
   assert.match(refused({ attemptStampingCustodyAt: null }), /does not prove/)
   assert.match(refused({ type: 'INVOICE_PAYMENT', status: 'FAILED', attemptStampingCustodyAt: null }), /does not prove/)
-  assert.match(refused({ status: 'FAILED', abandonedBeforeRemoteCall: true, attemptStampingCustodyAt: null }), /does not prove/)
 })
 
 test('a PROCESSING row with no recorded claim time is refused, not treated as stale', () => {

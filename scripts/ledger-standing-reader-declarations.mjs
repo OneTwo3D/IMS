@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",
+    reason: "The pre-cut-off operator exit refuses to close a batch-level row when another attempt under the same batch reference is SYNCED, FAILED or PROCESSING (it may have posted the journal): the row is read to REFUSE, never to count a document as posted." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::classifyPreCutoffRow::id-read#1", class: "GUARD",
     reason: "The operator exit for a row queued before the writer-side cut-off REFUSES a row that names a document id (a document exists or may exist), alongside the dispatch and remote-attempt evidence: the id is read to refuse, never to count a row as posted." },
   { key: "lib/connectors/xero/store-credit-settlement-sweep.ts::findLostStoreCreditAllocations::where-admits-synced#1", class: "DISPLAY",

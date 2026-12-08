@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { SHADOWED_OBLIGATION_WHERE, ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
+import { OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import {
   collectAccountingInvariantRows,
   STRANDED_DEFERRAL_PAGE,
@@ -857,6 +858,7 @@ test('accounting row collection selects staged orders, posted shipments, and syn
         { status: 'FAILED' },
         { status: { in: ['PENDING', 'PROCESSING', 'SYNCED'] } },
         SHADOWED_OBLIGATION_WHERE,
+        OPERATOR_CLOSED_PRE_CUTOFF_WHERE,
       ],
     },
   )

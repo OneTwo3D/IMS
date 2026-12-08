@@ -1,4 +1,4 @@
-import { isOperatorClosedPreCutoffRow } from '@/lib/domain/accounting/pre-cutoff-closed-row'
+import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
@@ -1334,6 +1334,7 @@ export async function collectAccountingInvariantRows(
           { status: 'FAILED' },
           { status: { in: ['PENDING', 'PROCESSING', 'SYNCED'] } },
           SHADOWED_OBLIGATION_WHERE,
+          OPERATOR_CLOSED_PRE_CUTOFF_WHERE,
         ],
       }
     : {
@@ -1341,6 +1342,7 @@ export async function collectAccountingInvariantRows(
           { status: 'FAILED' },
           { status: { in: ['PENDING', 'PROCESSING', 'SYNCED'] } },
           SHADOWED_OBLIGATION_WHERE,
+          OPERATOR_CLOSED_PRE_CUTOFF_WHERE,
         ],
       }
   // Unpaid-invoice deferral: CANCELLED orders included on purpose (see the row set's comment). Bounded by what qualifies:

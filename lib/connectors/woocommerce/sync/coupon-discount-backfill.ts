@@ -108,7 +108,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
 import { liveDailyBatchDeferralWhere } from '@/lib/domain/accounting/daily-batch-discount-fence'
-import { isOperatorClosedPreCutoffRow } from '@/lib/domain/accounting/pre-cutoff-closed-row'
+import { isOperatorClosedPreCutoffRow, PRE_CUTOFF_CLOSE_ACTIVITY_ACTION } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { PRE_CUTOFF_EXIT_COMMAND } from '@/lib/domain/accounting/pre-cutoff-row-exit-command'
 import { buildDiscountRestatement } from '@/lib/domain/accounting/discount-restatement'
 import {
@@ -1352,7 +1352,7 @@ async function readLiveInvoiceEvidence(
 
 /** The evidence flags for a batch IMS posted no journal for: `deferralBatchShadowed` for both kinds (no IMS journal to adjust), plus the kind for the wording. */
 async function noJournalBatchEvidence(
-  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
+  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'> & Partial<Pick<Prisma.TransactionClient, 'activityLog'>>,
   batchRef: string | null,
 ): Promise<{ deferralBatchShadowed?: true; deferralBatchOperatorClosed?: true }> {
   if (!batchRef) return {}
@@ -1551,18 +1551,32 @@ export type WcCouponNoJournalBatchKind = 'SHADOW' | 'OPERATOR_CLOSED'
  * `OPERATOR_CLOSED` (closed through the pre-cut-off exit, which proved each row never left IMS). One query per chunk; nothing is written.
  */
 export async function readWcCouponShadowedDeferralBatches(
-  client: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
+  client: Pick<Prisma.TransactionClient, 'accountingSyncLog'> & Partial<Pick<Prisma.TransactionClient, 'activityLog'>>,
   batchRefs: readonly string[],
 ): Promise<Map<string, WcCouponNoJournalBatchKind>> {
   const found = new Map<string, WcCouponNoJournalBatchKind>()
   for (const chunk of chunkWcCouponIds([...new Set(batchRefs)])) {
     const rows = await client.accountingSyncLog.findMany({
       where: { referenceType: 'DailyBatch', referenceId: { in: chunk }, type: 'DAILY_BATCH_REVENUE_DEFERRAL' },
-      select: { referenceId: true, ...LEDGER_STANDING_SELECT },
+      select: { id: true, referenceId: true, ...LEDGER_STANDING_SELECT },
     })
-    const byRef = new Map<string, LedgerStandingRow[]>()
+    const byRef = new Map<string, Array<LedgerStandingRow & { id: string }>>()
     for (const row of rows) byRef.set(row.referenceId, [...(byRef.get(row.referenceId) ?? []), row])
-    for (const [ref, group] of byRef) if (isWcCouponDeferralBatchOperatorClosed(group)) found.set(ref, 'OPERATOR_CLOSED')
+    // The surviving rows alone cannot say a posted attempt was never there (SYNCED rows are pruned by retention), so an operator-closed batch is
+    // trusted only when every closed row has the durable audit record the exit wrote in the same transaction as the close (which also records that no
+    // other attempt under the batch reference could have posted). No record, or a client that cannot read it, reads as posted.
+    const operatorClosed = [...byRef].filter(([, group]) => isWcCouponDeferralBatchOperatorClosed(group))
+    if (operatorClosed.length > 0 && client.activityLog) {
+      const closedIds = operatorClosed.flatMap(([, group]) => group.filter((row) => isOperatorClosedPreCutoffRow(row)).map((row) => row.id))
+      try {
+        const records = new Set(
+          (await client.activityLog.findMany({ where: { action: PRE_CUTOFF_CLOSE_ACTIVITY_ACTION, entityId: { in: closedIds } }, select: { entityId: true } })).map((record) => record.entityId),
+        )
+        for (const [ref, group] of operatorClosed) {
+          if (group.filter((row) => isOperatorClosedPreCutoffRow(row)).every((row) => records.has(row.id))) found.set(ref, 'OPERATOR_CLOSED')
+        }
+      } catch { /* could not ask is never "none recorded": the batch reads as posted */ }
+    }
     const candidates = [...byRef].filter(([ref, group]) => !found.has(ref) && isWcCouponDeferralBatchShadowed(group)).map(([ref]) => ref)
     if (candidates.length === 0) continue
     // The surviving rows alone cannot say a posted attempt was never there (SYNCED rows are pruned by retention), so
