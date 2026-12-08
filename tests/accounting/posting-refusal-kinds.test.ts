@@ -11,6 +11,7 @@ import {
   postingRefusalClearing,
   postingRefusalMarkable,
   SITE_NAMED_ONLY_KINDS,
+  FORBIDS_HAND_POST_KINDS,
   type KindSpec,
   type PostingRefusalKind,
 } from '@/lib/domain/accounting/posting-refusal-kinds'
@@ -442,6 +443,7 @@ test('the nightly unwind\'s Allocated reversal kind is AUTO, never markable (mar
   assert.equal(postingRefusalClearing('allocation_reversal_unwind'), 'auto')
   assert.equal(postingRefusalMarkable('allocation_reversal_unwind'), false, 'no Mark as handled button, and the server refuses it')
   assert.deepEqual([...SITE_NAMED_ONLY_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim', 'held_shadow_prior_attempt'])
+  assert.deepEqual([...FORBIDS_HAND_POST_KINDS], ['allocation_reversal_unwind', 'allocation_reversal_trim'], 'only these forbid the hand post (no preamble)')
   assert.equal(defaultPostingRefusalKind('ALLOCATION_REVERSAL', 'SalesOrder'), 'allocation_reversal', 'the default stays the manual kind for every other trim')
   assert.equal(postingRefusalMarkable('allocation_reversal'), true)
 })

@@ -210,6 +210,9 @@ export type PostingRefusalKind = keyof typeof POSTING_REFUSAL_KINDS
 /** Kinds only a refusing SITE names (through `refusalKindOverride`); `defaultPostingRefusalKind` never returns them, so they may share a posting with a markable kind. */
 export const SITE_NAMED_ONLY_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim', 'held_shadow_prior_attempt']
 
+/** Kinds whose remedy FORBIDS a hand post, so the inbox sink does not put the take-and-check preamble in front of it (held_shadow_prior_attempt's remedy invites a hand post, so it keeps the preamble). */
+export const FORBIDS_HAND_POST_KINDS: readonly PostingRefusalKind[] = ['allocation_reversal_unwind', 'allocation_reversal_trim']
+
 /**
  * The kind a row recorded by the ENQUEUE ITSELF gets (the facade's chart/document refusal, and the
  * in-transaction refusals a caller asked to have recorded), before the site's own report names it. A

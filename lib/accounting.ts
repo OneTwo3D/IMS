@@ -746,7 +746,7 @@ async function refuseUnattributableChart(params: {
  * of counting it twice (review M-5).
  */
 async function recordRefusalIfAsked(
-  params: { recordRefusalAsOutstanding?: boolean; refusalRemedyOverride?: string; refusalKindOverride?: PostingRefusalKind; posting?: AccountingPostingKey; refusalClient?: { client: PostingRefusalClient; withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> }; decidedAt?: Date },
+  params: { recordRefusalAsOutstanding?: boolean; refusalRemedyOverride?: string; refusalKindOverride?: PostingRefusalKind; onRecordOutcome?: (outcome: Awaited<ReturnType<typeof recordAccountingPostingRefusal>>) => void; posting?: AccountingPostingKey; refusalClient?: { client: PostingRefusalClient; withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> }; decidedAt?: Date },
   given: Omit<Parameters<typeof recordAccountingPostingRefusal>[2], 'kind'>,
 ): Promise<boolean> {
   if (!params.recordRefusalAsOutstanding || !params.posting) return false
@@ -754,14 +754,14 @@ async function recordRefusalIfAsked(
   // default kind; the site's own report (a merge) names the real one where a posting has several.
   const record = { ...given, ...(params.refusalRemedyOverride ? { remedy: params.refusalRemedyOverride } : {}), kind: params.refusalKindOverride ?? defaultPostingRefusalKind(params.posting.type, params.posting.referenceType) }
   if (params.refusalClient) {
-    await recordAccountingPostingRefusal(params.refusalClient.client, params.posting, record, {
+    params.onRecordOutcome?.(await recordAccountingPostingRefusal(params.refusalClient.client, params.posting, record, {
       withSavepoint: params.refusalClient.withSavepoint,
       decidedAt: params.decidedAt,
-    })
+    }))
     return true
   }
   const { db } = await import('@/lib/db')
-  await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, params.posting, record, { decidedAt: params.decidedAt })
+  params.onRecordOutcome?.(await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, params.posting, record, { decidedAt: params.decidedAt }))
   return true
 }
 
@@ -1845,7 +1845,8 @@ export async function queueAccountingSyncTx(
       // for outstanding refusals (one row per posting key).
       const heldClient = refusalClient ?? { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) }
       const activeNow = await getActiveAccountingConnectorId().catch(() => null)
-      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, refusalKindOverride: heldShadowRefusalKind(posting.type, posting.referenceType), posting, refusalClient: heldClient, decidedAt }, {
+      let heldRowWritten = false
+      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, refusalKindOverride: heldShadowRefusalKind(posting.type, posting.referenceType), onRecordOutcome: (outcome) => { heldRowWritten = outcome.recorded === true }, posting, refusalClient: heldClient, decidedAt }, {
         chartConnector: params.chartConnector,
         activeConnector: activeNow,
         reason: 'held_shadow_prior_attempt',
@@ -1853,7 +1854,7 @@ export async function queueAccountingSyncTx(
         remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },
       })
-      return answer({ queued: false, reason: 'refused', activeConnector: activeNow, refusalRecorded: recorded, heldShadow: true }, context.connector, {
+      return answer({ queued: false, reason: 'refused', activeConnector: activeNow, refusalRecorded: recorded, ...(heldRowWritten ? { heldShadow: true } : {}) }, context.connector, {
         reason: 'held_shadow_prior_attempt',
         remedy: heldShadowRemedy(error.priorShadowSyncLogId),
         detail: { syncLogId: error.priorShadowSyncLogId },

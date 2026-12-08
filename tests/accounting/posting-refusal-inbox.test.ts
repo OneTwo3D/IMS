@@ -393,3 +393,21 @@ test('every held-shadow inbox row carries a kind the mark-handled path accepts, 
   await recordHeldShadowRefusal(db as never, accountingPostingKey({ type: 'STOCK_RECEIPT', referenceType: 'PurchaseOrder', referenceId: 'r-2' } as never), 'shadow-2')
   assert.equal(rows[0].kind, 'stock_receipt_journal', 'a posting with its own markable kind keeps it')
 })
+
+test('a fallback-kind held-shadow row keeps the hand-post safety preamble, and recordHeldShadowRefusal reports whether the row was written (so a failed write does not suppress the site\'s own row)', async () => {
+  const { recordHeldShadowRefusal } = await import('@/lib/domain/accounting/held-shadow-refusal')
+  const { HAND_POST_SAFETY } = await import('@/lib/domain/accounting/hand-post-instruction')
+  const { db } = await import('@/lib/db')
+  rows.length = 0
+  const written = await recordHeldShadowRefusal(db as never, accountingPostingKey({ type: 'BILL_ATTACHMENT', referenceType: 'PurchaseInvoice', referenceId: 'p-1' } as never), 'shadow-1')
+  assert.equal(written.recorded, true)
+  assert.equal(rows[0].kind, 'held_shadow_prior_attempt')
+  assert.ok(String(rows[0].remedy).startsWith(HAND_POST_SAFETY), 'the preamble is in front of the fallback-kind remedy')
+  const failing = { accountingPostingRefusal: { upsert: async () => { throw new Error('db down') }, updateMany: async () => ({ count: 0 }) } }
+  const originalError = console.error
+  console.error = () => undefined
+  try {
+    const failed = await recordHeldShadowRefusal(failing as never, accountingPostingKey({ type: 'BILL_ATTACHMENT', referenceType: 'PurchaseInvoice', referenceId: 'p-2' } as never), 'shadow-2')
+    assert.equal(failed.recorded, false, 'a failed write is reported, so the enqueue does not set heldShadow')
+  } finally { console.error = originalError }
+})
