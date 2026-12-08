@@ -79,6 +79,7 @@ import {
 } from '@/lib/domain/accounting/posting-mark-handled'
 import { claimLogDescription, handPostInstruction, handPostOrderFor, markLogDescription, markNotice, releaseLogDescription, releaseNotice, withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { DEAD_SHOPPING_WEBHOOK_WHERE, buildDeadShoppingWebhookReplayData, buildDeadShoppingWebhookReplayWhere } from '@/lib/domain/shopping-webhook-exception'
+import { discardHeldUnknownAsnEventRow } from '@/lib/domain/wms/held-unknown-asn-discard'
 import { freshAuthFailureResult, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import {
   IntegrationOutboxAdminError,
@@ -2853,20 +2854,15 @@ export async function replayDeadReceiptEvent(id: string): Promise<MutationResult
 export async function discardHeldUnknownAsnEvent(id: string): Promise<MutationResult> {
   try {
     const session = await requireFreshAdmin()
-    const event = await db.wmsInboundReceiptEvent.findUnique({ where: { id }, select: { connector: true, externalEventId: true, externalAsnId: true } })
-    // The marker can outlive the wait by up to one look (6 hours) when the ASN was mapped since: such an event is processed by the next look, or by a
-    // Re-check on the mapped ASN, and must not be discarded.
-    if (event?.externalAsnId) {
-      const mapped = await db.wmsAsnMap.findUnique({ where: { connector_externalAsnId: { connector: event.connector, externalAsnId: event.externalAsnId } }, select: { id: true } })
-      if (mapped) return { success: false, error: `ASN ${event.externalAsnId} is now known to IMS, so this event is no longer waiting for an unknown ASN. Use Re-check on the ASN (or wait for the next look) to book the receipt in.` }
+    // One transaction: lock the event, check the ASN is still unmapped, then compare-and-set from the held state (see discardHeldUnknownAsnEventRow).
+    const outcome = await discardHeldUnknownAsnEventRow(id)
+    if (outcome.kind === 'asn_known') {
+      return { success: false, error: `ASN ${outcome.externalAsnId} is now known to IMS, so this event is no longer waiting for an unknown ASN. Use Re-check on the ASN (or wait for the next look) to book the receipt in.` }
     }
-    const updated = await db.wmsInboundReceiptEvent.updateMany({
-      where: buildHeldUnknownAsnEventWhere(id),
-      data: buildHeldUnknownAsnEventDiscardData(),
-    })
-    if (updated.count === 0) {
+    if (outcome.kind === 'not_held') {
       return { success: false, error: 'The event is no longer waiting for an unknown ASN (it was processed, discarded or moved on).' }
     }
+    const event = outcome
     await logActivity({
       entityType: 'SYNC',
       entityId: id,
