@@ -2044,12 +2044,15 @@ test('AMENDMENT OF UNKNOWN OUTCOME (a write was attempted and threw) on a create
   })
 })
 
-test('PARTIALLY APPLIED AMENDMENT on a create-unsafe link keeps its token: no restore', async () => {
+test('PARTIALLY APPLIED AMENDMENT on a create-unsafe link: the lease release does NOT restore the token; the recorded ids are forgotten under the token (as before)', async () => {
   await withEnv(OFF, async () => {
     seedMerged()
     const { h, releases } = createUnsafePort(null)
+    const replaced: Array<{ items: unknown[]; token: string }> = []
+    h.port.replaceOrderItems = async (_o, _e, items, token) => { replaced.push({ items, token }) }
     const { WmsOrderUpdatePartialError } = await import('../lib/connectors/wms/courier-form.ts')
     await sweep(h.port, { updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}) } })
     assert.ok(releases.every((r) => r.restore === undefined))
+    assert.deepEqual(replaced, [{ items: [], token: 'tok-1' }])
   })
 })
