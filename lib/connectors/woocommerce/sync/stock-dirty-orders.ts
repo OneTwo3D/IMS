@@ -31,7 +31,7 @@ export async function markWcOrderDirtyForStockGuard(tx: Prisma.TransactionClient
   await tx.wcStockDirtyOrder.upsert({
     where: { wcOrderId: link.externalOrderId },
     create: { wcOrderId: link.externalOrderId, orderId, token, syncVersion: version },
-    update: { orderId, token, releasedAt: new Date(), syncVersion: version, ...(sameStore ? {} : { lines: Prisma.DbNull, lineStatus: null, checkedAt: null }) },
+    update: { orderId, token, releasedAt: new Date(), syncVersion: version, deletedConfirmedAt: null, ...(sameStore ? {} : { lines: Prisma.DbNull, lineStatus: null, checkedAt: null }) },
   })
 }
 
@@ -54,7 +54,7 @@ export async function loadDirtyOrdersForGuard(database: Pick<typeof db, 'wcStock
   return database.wcStockDirtyOrder.findMany({
     where: { syncVersion },
     orderBy: [{ checkedAt: { sort: 'asc', nulls: 'first' } }, { releasedAt: 'asc' }, { id: 'asc' }],
-    select: { wcOrderId: true, token: true, lines: true, lineStatus: true, checkedAt: true },
+    select: { wcOrderId: true, token: true, lines: true, lineStatus: true, checkedAt: true, deletedConfirmedAt: true },
   })
 }
 
@@ -67,7 +67,7 @@ export async function loadDirtyOrdersForGuard(database: Pick<typeof db, 'wcStock
 export async function commitDirtyOrderOutcome(
   database: DirtyDb,
   syncVersion: string,
-  outcome: { tokenOf: ReadonlyMap<string, string>; settled: readonly string[]; refreshed: readonly DirtyOrderSnapshot[] },
+  outcome: { tokenOf: ReadonlyMap<string, string>; settled: readonly string[]; refreshed: readonly DirtyOrderSnapshot[]; deletedConfirmed?: readonly string[] },
 ): Promise<boolean> {
   return database.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
@@ -87,6 +87,54 @@ export async function commitDirtyOrderOutcome(
         data: { lines: r.lines as unknown as Prisma.InputJsonValue, lineStatus: r.status, checkedAt: now },
       })
     }
+    // A confirmed "no such order" is only RECORDED (compare-and-set on the token, first confirmation wins): the entry keeps holding positive
+    // pushes until an operator confirms the deletion (confirmWcDirtyOrderDeleted), because nothing here may clear it automatically.
+    for (const wcOrderId of outcome.deletedConfirmed ?? []) {
+      const token = outcome.tokenOf.get(wcOrderId)
+      if (token === undefined) continue
+      await tx.wcStockDirtyOrder.updateMany({ where: { wcOrderId, token, syncVersion, deletedConfirmedAt: null }, data: { deletedConfirmedAt: now } })
+    }
     return true
   })
+}
+
+export type ConfirmDeletedResult = { ok: true; wcOrderId: string; orderId: string } | { ok: false; error: string }
+
+/**
+ * THE OPERATOR'S "CONFIRMED DELETED IN WOOCOMMERCE". Clears a dirty entry the guard flagged after a by-id read answered "no such order", so the
+ * positive stock pushes it was holding resume. Nothing else ever clears such an entry. ADMIN only (checked here as well as by the action, so no
+ * caller can skip it); refused unless the entry is flagged; the audit row is written in the same transaction as the delete (a failed audit
+ * aborts the clear). The delete is a compare-and-set on the token, so an order IMS released again meanwhile (which resets the flag) is kept.
+ */
+export async function confirmWcDirtyOrderDeleted(
+  database: DirtyDb,
+  input: { id: string; actor: { id: string; role: string } },
+): Promise<ConfirmDeletedResult> {
+  if (input.actor.role !== 'ADMIN') return { ok: false, error: 'Only an administrator can confirm that a WooCommerce order was deleted.' }
+  const { logActivityInTransaction } = await import('@/lib/activity-log')
+  return database.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
+    const row = await tx.wcStockDirtyOrder.findUnique({ where: { id: input.id } })
+    if (!row) return { ok: false as const, error: 'This entry no longer exists (it may already have been confirmed).' }
+    if (row.deletedConfirmedAt === null) return { ok: false as const, error: 'IMS has not confirmed that WooCommerce answers "no such order" for this entry, so it cannot be cleared here.' }
+    const removed = await tx.wcStockDirtyOrder.deleteMany({ where: { id: row.id, token: row.token, deletedConfirmedAt: { not: null } } })
+    if (removed.count !== 1) return { ok: false as const, error: 'This entry changed while you were confirming it. Reload the page and check it again.' }
+    await logActivityInTransaction(tx, {
+      userId: input.actor.id,
+      entityType: 'SYNC',
+      entityId: row.wcOrderId,
+      action: 'wc_stock_dirty_order_confirmed_deleted',
+      tag: 'sync',
+      level: 'WARNING',
+      description: `Operator confirmed WooCommerce order ${row.wcOrderId} (IMS order ${row.orderId}) is deleted in WooCommerce; its stock-guard hold was cleared and positive stock pushes no longer wait on it`,
+      metadata: { wcOrderId: row.wcOrderId, orderId: row.orderId, releasedAt: row.releasedAt.toISOString(), deletedConfirmedAt: row.deletedConfirmedAt.toISOString() },
+    })
+    return { ok: true as const, wcOrderId: row.wcOrderId, orderId: row.orderId }
+  })
+}
+
+/** Entries of the current connection generation that a by-id read confirmed WooCommerce no longer has (awaiting an administrator). */
+export async function countConfirmedDeletedDirtyOrders(database: Pick<typeof db, 'wcStockDirtyOrder' | 'setting'>): Promise<number> {
+  const version = (await database.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY }, select: { value: true } }))?.value ?? '0'
+  return database.wcStockDirtyOrder.count({ where: { syncVersion: version, deletedConfirmedAt: { not: null } } })
 }
