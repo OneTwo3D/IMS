@@ -94,6 +94,8 @@ export type CreditNoteSettlementFacts = {
   invoicePaymentRows: number
   recordedRefundCash: Decimal
   refundPaymentMethod: string | null
+  /** The ONE non-blank (trimmed) method every recorded refund payment of this refund carries; null when none, or when they differ. */
+  recordedRefundMethod?: string | null
   /** The LATEST recorded refund payment's `paidAt` (the day the last of the refund's cash left the bank). */
   refundPaymentPaidAt: Date | null
   /** That payment's `paidAtExplicitInstant` (null = the operator picked a date, not an instant). Absent = unknown, read as date-only. */
@@ -220,9 +222,25 @@ export function refundCashOutDate(
   return { date, paidAt, explicitInstant: facts.refundPaymentPaidAtExplicitInstant ?? null }
 }
 
-/** The payment method the refund goes out under: the one the operator recorded on the refund payment, else the original receipt's, else the order's own. */
-export function refundPaymentMethodOf(facts: Pick<CreditNoteSettlementFacts, 'refundPaymentMethod' | 'originalReceiptMethod'> & { order: Pick<CreditNoteSettlementFacts['order'], 'paymentMethod'> }): string | null {
-  // The ORIGINAL receipt first: the refund returns the money by the route it came in on, and that is the account the payment map was set up for.
+/**
+ * The payment method the refund goes out under, and so the bank or clearing account it is paid from.
+ * The recorded refund method leads ONLY when all of these hold: the cash evidence is RECORDED (an operator-recorded refund payment); every recorded refund payment
+ * of the refund carries the same non-blank (trimmed) method (`recordedRefundMethod`, null otherwise); and the caller found that method to resolve to a usable mapped
+ * bank account for the order's currency (`recordedMethodMapped`). The dialog's method labels ("Card", "Stripe") are not the payment account map's keys, so an
+ * unmapped label must not win: the money may well have left by the original route. In every other case the order is exactly what it always was: the original
+ * receipt's method, then the (first) recorded refund payment's, then the order's own. A recorded refund with no method recorded still posts from the original
+ * receipt's account (a known gap: record the method on the refund payment).
+ * Pinning: a row pinned with its decision (`rateDecided`) is replayed from its saved account and never reaches this function; an ATTEMPTED row pinned before
+ * `rateDecided` existed is decided again here.
+ */
+export function refundPaymentMethodOf(
+  facts: Pick<CreditNoteSettlementFacts, 'refundPaymentMethod' | 'originalReceiptMethod'> & { recordedRefundMethod?: string | null; order: Pick<CreditNoteSettlementFacts['order'], 'paymentMethod'> },
+  cashEvidence?: 'RECORDED' | 'GATEWAY' | null,
+  recordedMethodMapped?: boolean,
+): string | null {
+  if (cashEvidence === 'RECORDED' && recordedMethodMapped === true && typeof facts.recordedRefundMethod === 'string' && facts.recordedRefundMethod.trim() !== '') {
+    return facts.recordedRefundMethod.trim()
+  }
   const candidates = [facts.originalReceiptMethod, facts.refundPaymentMethod, facts.order.paymentMethod]
   for (const method of candidates) {
     if (typeof method === 'string' && method.trim() !== '') return method.trim()
@@ -399,6 +417,10 @@ export async function readCreditNoteSettlementFacts(
     invoicePaymentRows,
     recordedRefundCash: refundPayments.reduce<Decimal>((sum, p) => addMoney(sum, abs(toDecimal(p.amount))), toDecimal(0)),
     refundPaymentMethod: refundPayments.find((p) => p.method)?.method ?? null,
+    recordedRefundMethod: (() => {
+      const methods = new Set(refundPayments.map((p) => (typeof p.method === 'string' ? p.method.trim() : '')))
+      return methods.size === 1 && [...methods][0] !== '' ? [...methods][0]! : null
+    })(),
     refundPaymentPaidAt: refundPayments.length > 0 ? refundPayments[refundPayments.length - 1]!.paidAt : null,
     refundPaymentPaidAtExplicitInstant: refundPayments.length > 0 ? refundPayments[refundPayments.length - 1]!.paidAtExplicitInstant : null,
     originalReceiptMethod: payments.find((p) => p.refundId === null && p.method)?.method ?? null,
