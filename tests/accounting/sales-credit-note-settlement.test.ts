@@ -115,10 +115,22 @@ test('a deleted refund, or one another row already settled, is not settled again
   assert.equal((planCreditNoteSettlement(facts({ siblingSettled: true })) as { reason: string }).reason, 'ALREADY_SETTLED')
 })
 
-test('the refund goes out by the ORIGINAL receipt\'s method, then the recorded refund payment\'s, then the order\'s', () => {
+test('a RECORDED refund payment goes out by the recorded method first (BACS refund of a Stripe order), then the original receipt\'s, then the order\'s', () => {
   const base = facts()
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: 'paypal', order: { ...base.order, paymentMethod: 'bacs' } }), 'stripe')
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: null, refundPaymentMethod: 'paypal', order: { ...base.order, paymentMethod: 'bacs' } }), 'paypal')
+  const o = { ...base.order, paymentMethod: 'bacs' }
+  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: 'bacs', order: { ...base.order, paymentMethod: 'stripe' } }, 'RECORDED'), 'bacs')
+  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: ' paypal ', order: o }, 'RECORDED'), 'paypal')
+  // A blank recorded method falls back to the original receipt, then the order.
+  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: '  ', order: o }, 'RECORDED'), 'stripe')
+  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: null, refundPaymentMethod: null, order: { ...base.order, paymentMethod: ' bacs ' } }, 'RECORDED'), 'bacs')
+})
+
+test('a GATEWAY refund (or unknown evidence) goes out by the ORIGINAL receipt\'s method, then the recorded refund payment\'s, then the order\'s', () => {
+  const base = facts()
+  for (const ev of ['GATEWAY', undefined, null] as const) {
+    assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: 'paypal', order: { ...base.order, paymentMethod: 'bacs' } }, ev), 'stripe')
+  }
+  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: null, refundPaymentMethod: 'paypal', order: { ...base.order, paymentMethod: 'bacs' } }, 'GATEWAY'), 'paypal')
   assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: null, refundPaymentMethod: null, order: { ...base.order, paymentMethod: ' bacs ' } }), 'bacs')
   assert.equal(refundPaymentMethodOf(base), null)
 })

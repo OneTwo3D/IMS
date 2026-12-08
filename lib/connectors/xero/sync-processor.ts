@@ -7295,7 +7295,7 @@ async function processCreditNoteAllocation(args: {
       pin.rateDecided = true
       if (payload.settlementRateToBase !== undefined) pin.settlementRateToBase = payload.settlementRateToBase
     } else {
-    const method = refundPaymentMethodOf(facts)
+    const method = refundPaymentMethodOf(facts, refundPlan?.cashEvidence)
     if (!method) return { success: false, error: 'No payment method is known for this refund (no receipt, refund payment or order payment method), so IMS cannot tell which bank or clearing account it goes out of. Record the refund payment with its method, then retry.' }
     const mapped = lookupPaymentAccount(await getPaymentAccountMap(), method, facts.order.currency)
     if (!mapped) return { success: false, error: `No bank account is mapped for payment method "${method}" in ${facts.order.currency}, so the refund cannot be paid out. Add it to the payment account map in Settings, then retry.` }

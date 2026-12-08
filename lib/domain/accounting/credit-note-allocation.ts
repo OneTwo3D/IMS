@@ -220,10 +220,21 @@ export function refundCashOutDate(
   return { date, paidAt, explicitInstant: facts.refundPaymentPaidAtExplicitInstant ?? null }
 }
 
-/** The payment method the refund goes out under: the one the operator recorded on the refund payment, else the original receipt's, else the order's own. */
-export function refundPaymentMethodOf(facts: Pick<CreditNoteSettlementFacts, 'refundPaymentMethod' | 'originalReceiptMethod'> & { order: Pick<CreditNoteSettlementFacts['order'], 'paymentMethod'> }): string | null {
-  // The ORIGINAL receipt first: the refund returns the money by the route it came in on, and that is the account the payment map was set up for.
-  const candidates = [facts.originalReceiptMethod, facts.refundPaymentMethod, facts.order.paymentMethod]
+/**
+ * The payment method the refund goes out under, and so the bank or clearing account it is paid from.
+ * - RECORDED cash evidence (an operator-recorded refund payment): the money left the bank by the method the operator recorded (a Stripe-paid order refunded by BACS
+ *   leaves the BACS account), so the recorded refund payment's method comes first, then the original receipt's, then the order's own.
+ * - GATEWAY (or unknown) evidence: the refund returns the money by the route it came in on, so the ORIGINAL receipt's method comes first, then the recorded refund
+ *   payment's, then the order's own.
+ * A blank method is skipped either way. A row already pinned keeps its pinned method and account (it is replayed, never re-chosen through here).
+ */
+export function refundPaymentMethodOf(
+  facts: Pick<CreditNoteSettlementFacts, 'refundPaymentMethod' | 'originalReceiptMethod'> & { order: Pick<CreditNoteSettlementFacts['order'], 'paymentMethod'> },
+  cashEvidence?: 'RECORDED' | 'GATEWAY' | null,
+): string | null {
+  const candidates = cashEvidence === 'RECORDED'
+    ? [facts.refundPaymentMethod, facts.originalReceiptMethod, facts.order.paymentMethod]
+    : [facts.originalReceiptMethod, facts.refundPaymentMethod, facts.order.paymentMethod]
   for (const method of candidates) {
     if (typeof method === 'string' && method.trim() !== '') return method.trim()
   }
