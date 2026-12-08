@@ -14,7 +14,7 @@ const load = () => import('../lib/domain/wms/double-postage.ts')
 function makeClient(opts: { failOrders?: number; due?: string[]; shipping?: string[] } = {}) {
   let failOrders = opts.failOrders ?? 0
   const writes: Array<{ where: Row; data: Row }> = []
-  const link = { id: 'l1', orderId: 'o1', connector: 'mintsoft', externalOrderId: 'W1', externalOrderNumber: 'W1N', doublePostageAt: null }
+  const link = { id: 'l1', state: 'MERGED', orderId: 'o1', connector: 'mintsoft', externalOrderId: 'W1', externalOrderNumber: 'W1N', doublePostageAt: null }
   const shipping = opts.shipping ?? ['4.95', '4.95']
   const client = {
     wmsOrderPushLink: {
@@ -45,8 +45,12 @@ test('a raised flag and a decided-not-to-raise both stamp the check', async () =
   void [raiseDoublePostageForMergedLink, retryDueDoublePostageChecks, flagDoublePostageForMergedLink]
   const raised = makeClient()
   assert.equal(await raiseDoublePostageForMergedLink(raised.client, 'l1'), true)
-  assert.ok(raised.writes.some((w) => 'doublePostageAt' in w.data))
-  assert.ok(raised.writes.some((w) => 'doublePostageCheckedAt' in w.data && w.where.doublePostageCheckedAt === null))
+  const flagWrites = raised.writes.filter((w) => 'doublePostageAt' in w.data)
+  assert.equal(flagWrites.length, 1)
+  assert.ok('doublePostageCheckedAt' in flagWrites[0].data, 'the flag and the stamp are one statement')
+  assert.equal(flagWrites[0].where.state, 'MERGED')
+  assert.equal(flagWrites[0].where.externalOrderId, 'W1')
+  assert.equal(raised.writes.length, 1)
   const none = makeClient({ shipping: ['4.95', '0'] })
   assert.equal(await raiseDoublePostageForMergedLink(none.client, 'l1'), false)
   assert.equal(none.writes.filter((w) => 'doublePostageAt' in w.data).length, 0)

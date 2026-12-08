@@ -94,12 +94,12 @@ test('the double-postage flag is raised only for a merge where more than one ord
   assert.equal(await db.wmsOrderPushLink.count({ where: { orderId: { in: orderIds }, doublePostageAt: { not: null } } }), 1)
 
   // An operator clear (what clearDoublePostageFlag writes), after which only a NEW merge can raise it again.
-  await db.wmsOrderPushLink.updateMany({ where: { id: linkB.id }, data: { doublePostageAt: null, doublePostageDetail: null } })
+  await db.wmsOrderPushLink.updateMany({ where: { id: linkB.id }, data: { doublePostageAt: null, doublePostageDetail: null, doublePostageCheckedAt: null } })
   assert.equal(await db.wmsOrderPushLink.count({ where: { orderId: { in: orderIds }, doublePostageAt: { not: null } } }), 0)
   assert.equal(await flagDoublePostageForMergedLink(linkB.id), true, 'a fresh merge evaluation raises it again')
 
   // A cancelled payer does not count.
   await db.salesOrder.update({ where: { id: a }, data: { status: 'CANCELLED' } })
-  await db.wmsOrderPushLink.updateMany({ where: { id: linkB.id }, data: { doublePostageAt: null, doublePostageDetail: null } })
+  await db.wmsOrderPushLink.updateMany({ where: { id: linkB.id }, data: { doublePostageAt: null, doublePostageDetail: null, doublePostageCheckedAt: null } })
   assert.equal(await flagDoublePostageForMergedLink(linkB.id), false, 'the survivor was cancelled: only one live payer')
 })

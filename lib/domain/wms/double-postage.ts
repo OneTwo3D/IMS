@@ -72,17 +72,23 @@ export const DOUBLE_POSTAGE_RETRY_BATCH = 50
  * be swallowed after the write committed. Returns whether a flag was raised.
  */
 export async function raiseDoublePostageForMergedLink(client: DoublePostageClient, linkId: string): Promise<boolean> {
-  /** The evaluation completed: stamp it (only while still due) so the recovery sweep never repeats it. */
-  const completed = async (raised: boolean): Promise<boolean> => {
-    await client.wmsOrderPushLink.updateMany({ where: { id: linkId, doublePostageCheckedAt: null }, data: { doublePostageCheckedAt: new Date() } })
-    return raised
-  }
   const link = await client.wmsOrderPushLink.findUnique({
     where: { id: linkId },
-    select: { id: true, orderId: true, connector: true, externalOrderId: true, externalOrderNumber: true, doublePostageAt: true },
+    select: { id: true, orderId: true, connector: true, state: true, externalOrderId: true, externalOrderNumber: true, doublePostageAt: true },
   })
-  if (!link) return false
-  if (!link.externalOrderId || link.doublePostageAt) return completed(false)
+  // Only a link that is MERGED is evaluated, and nothing is stamped for any other state: a requeued / released link has no merge to judge.
+  if (!link || link.state !== 'MERGED') return false
+  /**
+   * Every write is bound to the merge instance that was evaluated: still MERGED, still on the warehouse order id read, check still due. A link
+   * re-pointed or requeued meanwhile is untouched by a stale evaluation (its own repoint cleared the marker, so ITS check stays due).
+   */
+  const due = { id: link.id, state: 'MERGED' as const, externalOrderId: link.externalOrderId, doublePostageCheckedAt: null }
+  /** The evaluation completed with nothing to raise: stamp it. */
+  const completedWithoutFlag = async (): Promise<boolean> => {
+    await client.wmsOrderPushLink.updateMany({ where: due, data: { doublePostageCheckedAt: new Date() } })
+    return false
+  }
+  if (!link.externalOrderId || link.doublePostageAt) return completedWithoutFlag()
   const siblings = await client.wmsOrderPushLink.findMany({
     where: { connector: link.connector, externalOrderId: link.externalOrderId, state: { in: ['SYNCED', 'MERGED'] } },
     select: { orderId: true },
@@ -93,14 +99,17 @@ export async function raiseDoublePostageForMergedLink(client: DoublePostageClien
     select: { id: true, orderNumber: true, externalOrderNumber: true, currency: true, shippingForeign: true, status: true },
   })
   const self = orders.find((order) => order.id === link.orderId)
-  if (!self) return completed(false)
+  if (!self) return completedWithoutFlag()
   const decision = decideDoublePostage(self, orders, link.externalOrderNumber)
-  if (!decision.raise) return completed(false)
+  if (!decision.raise) return completedWithoutFlag()
+  // ONE statement writes the flag AND the stamp: a flag never stands with the check still due, so a flag an operator clears can never be raised again by the
+  // recovery sweep. Compare-and-set on both, so concurrent evaluations raise one flag.
+  const now = new Date()
   const written = await client.wmsOrderPushLink.updateMany({
-    where: { id: link.id, doublePostageAt: null },
-    data: { doublePostageAt: new Date(), doublePostageDetail: decision.detail },
+    where: { ...due, doublePostageAt: null },
+    data: { doublePostageAt: now, doublePostageDetail: decision.detail, doublePostageCheckedAt: now },
   })
-  return completed(written.count > 0)
+  return written.count > 0
 }
 
 /** Raise the flag for a link that has just been re-pointed at a merge survivor. Never throws. Returns whether a flag was raised. */

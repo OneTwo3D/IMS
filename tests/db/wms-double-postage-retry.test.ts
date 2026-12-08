@@ -91,4 +91,24 @@ test('a failed double-postage evaluation is retried until it completes', { skip 
   assert.equal((await sweep()).raised, 0)
   assert.equal((await state(linkB.id)).doublePostageAt, null)
   assert.equal(await db.wmsOrderPushLink.count({ where: { orderId: { in: orderIds }, doublePostageAt: { not: null } } }), 1, 'only the F flag stands')
+
+  // An operator clears a flag whose check is somehow still due (the pre-fix partial state): clearing closes the check, and the sweep does not re-raise.
+  const g = await makeOrder('G', '4.95')
+  const h = await makeOrder('H', '4.95')
+  await makeLink(g, `R4-${tag}`, 'SYNCED')
+  const linkH = await makeLink(h, `R4-${tag}`, 'MERGED')
+  await db.wmsOrderPushLink.update({ where: { id: linkH.id }, data: { doublePostageAt: new Date(), doublePostageDetail: 'standing' } }) // flag standing, stamp missing
+  await db.wmsOrderPushLink.updateMany({ where: { orderId: h, doublePostageAt: { not: null } }, data: { doublePostageAt: null, doublePostageDetail: null } })
+  await db.wmsOrderPushLink.updateMany({ where: { orderId: h, doublePostageCheckedAt: null }, data: { doublePostageCheckedAt: new Date() } }) // what clearDoublePostageFlag now also writes
+  assert.equal((await sweep()).raised, 0)
+  assert.equal((await state(linkH.id)).doublePostageAt, null, 'a cleared flag is not re-raised')
+
+  // Stale evaluation: a link re-pointed to a non-MERGED state / another warehouse order is neither flagged nor stamped.
+  const i = await makeOrder('I', '4.95')
+  const j = await makeOrder('J', '4.95')
+  await makeLink(i, `R5-${tag}`, 'SYNCED')
+  const linkJ = await makeLink(j, `R5-${tag}`, 'MERGED')
+  await db.wmsOrderPushLink.update({ where: { id: linkJ.id }, data: { state: 'PENDING_CREATE' } })
+  assert.equal(await raiseDoublePostageForMergedLink(db, linkJ.id), false)
+  assert.deepEqual(await state(linkJ.id), { doublePostageAt: null, doublePostageCheckedAt: null }, 'a non-MERGED link is left alone')
 })
