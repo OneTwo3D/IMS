@@ -754,14 +754,16 @@ async function recordRefusalIfAsked(
   // default kind; the site's own report (a merge) names the real one where a posting has several.
   const record = { ...given, ...(params.refusalRemedyOverride ? { remedy: params.refusalRemedyOverride } : {}), kind: params.refusalKindOverride ?? defaultPostingRefusalKind(params.posting.type, params.posting.referenceType) }
   if (params.refusalClient) {
-    params.onRecordOutcome?.(await recordAccountingPostingRefusal(params.refusalClient.client, params.posting, record, {
+    const written = await recordAccountingPostingRefusal(params.refusalClient.client, params.posting, record, {
       withSavepoint: params.refusalClient.withSavepoint,
       decidedAt: params.decidedAt,
-    }))
+    })
+    params.onRecordOutcome?.(written)
     return true
   }
   const { db } = await import('@/lib/db')
-  params.onRecordOutcome?.(await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, params.posting, record, { decidedAt: params.decidedAt }))
+  const written = await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, params.posting, record, { decidedAt: params.decidedAt })
+  params.onRecordOutcome?.(written)
   return true
 }
 
@@ -1846,7 +1848,7 @@ export async function queueAccountingSyncTx(
       const heldClient = refusalClient ?? { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) }
       const activeNow = await getActiveAccountingConnectorId().catch(() => null)
       let heldRowWritten = false
-      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, refusalKindOverride: heldShadowRefusalKind(posting.type, posting.referenceType), onRecordOutcome: (outcome) => { heldRowWritten = outcome.recorded === true }, posting, refusalClient: heldClient, decidedAt }, {
+      const recorded = await recordRefusalIfAsked({ ...params, recordRefusalAsOutstanding: true, refusalKindOverride: heldShadowRefusalKind(posting.type, posting.referenceType), onRecordOutcome: (outcome) => { heldRowWritten = outcome?.recorded === true }, posting, refusalClient: heldClient, decidedAt }, {
         chartConnector: params.chartConnector,
         activeConnector: activeNow,
         reason: 'held_shadow_prior_attempt',
