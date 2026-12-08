@@ -2603,11 +2603,11 @@ test('completed-order release action: a SYNCED link dirtied by a REAL despatch i
       assert.match(refused.error ?? '', /could still pick goods/)
       assert.equal(await rig.db.shipment.count({ where: { orderId: fx.orderId, status: 'PENDING' } }), 1, 'nothing changed')
       // An amend of unknown outcome.
-      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: new Date() } })
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, lineSnapshotUnsafeAt: new Date(), lineSnapshotToken: 'tok' } })
       refused = await releaseWithFreshPlan(actions, fx.orderId, 'amend unknown')
       assert.equal(refused.success, false)
       // Nothing pending: the dirty mark left by the despatch means nothing on a completed, non-mixed link.
-      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: null } })
+      await rig.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: null, lineSnapshotToken: null } })
       const done = await releaseWithFreshPlan(actions, fx.orderId, 'warehouse order fully despatched')
       assert.equal(done.success, true, JSON.stringify(done))
       assert.equal(done.discardedDraftCount, 1)
