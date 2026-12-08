@@ -4990,6 +4990,9 @@ model WcStockDirtyOrder {
   lines           Json?
   lineStatus      String?  @map("line_status")
   checkedAt       DateTime? @map("checked_at")
+  /// Set when a by-id read confirmed WooCommerce answers "no such order" (hard-deleted). The row still holds positive pushes: only an operator
+  /// confirming it on Sync > Exceptions clears it. Reset when IMS releases the order again.
+  deletedConfirmedAt DateTime? @map("deleted_confirmed_at")
 
   @@index([syncVersion, checkedAt, releasedAt, id], map: "wc_stock_dirty_orders_refresh_idx")
   @@map("wc_stock_dirty_orders")

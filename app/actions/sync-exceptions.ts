@@ -153,6 +153,7 @@ import {
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { loadOpenWcCompletionRefusals } from '@/lib/connectors/woocommerce/sync/completion-refusal'
 import { isWcAdmissionRefusalPayload, wcBlockedOrderQueueWhere } from '@/lib/connectors/woocommerce/sync/order-admission'
+import { countConfirmedDeletedDirtyOrders } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 
 // q66in.4.2: the dead-letter / exception inbox. One aggregated read model over
 // every terminal failure state that previously had no (or a buried) surface:
@@ -949,6 +950,8 @@ export type ExceptionInboxSummary = {
   refusedActionsOpen: number
   /** WooCommerce orders that no longer match the IMS order (WC_ORDER_DIVERGED; counted in the total). Read-only: IMS changed nothing. */
   wcOrderDivergencesOpen: number
+  /** Dirty stock-guard orders WooCommerce confirmed it no longer has, awaiting an administrator (they keep holding positive stock pushes). */
+  wcDeletedOrderHoldsOpen: number
   unresolvedDrift: number
   /** Open systemic-failure incidents: a sweep read a pass as a connector-wide fault and parked nothing (counted in the total). */
   systemicFailures: number
@@ -1430,6 +1433,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
   // HIGH and MEDIUM only: LOW is noise by design (listed on the page, never counted).
   const refusedActionsOpen = await db.refusedAction.count({ where: { resolvedAt: null, severity: { in: ['HIGH', 'MEDIUM'] } } })
   const wcOrderDivergencesOpen = await db.wcOrderDivergence.count({ where: { resolvedAt: null } })
+  const wcDeletedOrderHoldsOpen = await countConfirmedDeletedDirtyOrders(db)
   const systemicFailures = (await loadActiveSystemicIncidents()).length
   const maintenanceRecovery = countMaintenanceRecovery(await loadMaintenanceRecoveryState())
   const deadReceiptEvents = deadReceipts + deadWebhooks + deadShoppingWebhooks
@@ -1454,6 +1458,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     wmsOperatorTasksOpen,
     refusedActionsOpen,
     wcOrderDivergencesOpen,
+    wcDeletedOrderHoldsOpen,
     unresolvedDrift: driftIncidents.length,
     systemicFailures,
     accountingFollowUpObligations,
@@ -1462,7 +1467,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     // Not in `total` — see the field's own comment: an operator settling a refusal is not a second debt.
     accountingHandPostClaims: handPostClaims,
     total: maintenanceRecovery + wmsPushDeadLetters + outboxFailures + deadReceiptEvents + heldUnknownAsnEvents + refundSyncParks + openFeeRepayments + creditNoteDuplicateHolds
-      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + driftIncidents.length + systemicFailures
+      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + wcDeletedOrderHoldsOpen + driftIncidents.length + systemicFailures
       + accountingFollowUpObligations + outstandingPostingRefusals + unconfirmedPostingRefusals,
   }
 }
