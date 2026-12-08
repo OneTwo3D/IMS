@@ -1119,7 +1119,9 @@ async function reconcileSplitOrder(
   partsRead?: { anyDespatched: boolean },
 ): Promise<WmsDispatchOutcome> {
   const parts = await deps.fetchOrderParts(orderNumber)
-  if (partsRead) partsRead.anyDespatched = parts.some((part) => part.dispatched)
+  // A merged survivor's parts mix several original orders' items and no per-part attribution is read for it, so a despatched part cannot be shown to be
+  // THIS order's: it never counts here (the exception then closes only when the whole survivor despatches).
+  if (partsRead && recordPartials) partsRead.anyDespatched = parts.some((part) => part.dispatched)
   if (parts.length === 0) {
     return {
       action: 'pending',
@@ -1656,7 +1658,9 @@ export async function reconcileOneOrder(
     // A merged survivor's parts mix several original orders → reconcile atomically.
     const partsRead = { anyDespatched: false }
     const split = await reconcileSplitOrder(deps, candidate, effectiveOrderNumber, status.partCount, !status.isMerged, requireResolution, partsRead)
-    return partDespatched || partsRead.anyDespatched ? { ...split, partDespatched: true } : split
+    // An outcome built on an error, or a held apply (e.g. a quantity mismatch), never closes the exception; a stalled cancelled part (some parts despatched) does.
+    const failedPath = split.action === 'error' || (split.refusal !== undefined && split.refusal.gate !== 'WMS_SPLIT_PART_CANCELLED')
+    return partDespatched || (partsRead.anyDespatched && !failedPath) ? { ...split, partDespatched: true } : split
   }
 
   if (!status.dispatched) {
