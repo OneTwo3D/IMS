@@ -102,6 +102,14 @@ export function detectWcOrderEditDrift(wcOrder: Pick<WcFullOrder, 'line_items' |
   return differences
 }
 
+/** The WooCommerce `date_modified_gmt` ("2026-11-16T10:00:00", no zone) read as UTC; null when absent or unreadable. */
+export function parseWcModifiedAt(value: unknown): Date | null {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  const v = value.trim()
+  const d = new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(v) ? v : `${v}Z`)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
 /**
  * Compare and record. Idempotent: the same difference seen on a redelivery refreshes the row's age (so retention does not
  * expire a live exception) and writes nothing else; a changed difference replaces the row and notes it once; agreement clears it.
@@ -110,28 +118,43 @@ export function detectWcOrderEditDrift(wcOrder: Pick<WcFullOrder, 'line_items' |
 /** `ignoreTotal`: the total (and currency) disagreement of a paid delivery is already carried by the paid-block obligation row; lines are still compared. */
 export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOrder, options: { ignoreTotal?: boolean } = {}): Promise<void> {
   try {
-    const stored = await db.salesOrder.findUnique({
-      where: { id: orderId },
-      select: { currency: true, totalForeign: true, externalOrderNumber: true, wcLineBaseline: true, lines: { select: { externalLineItemId: true, qty: true, sku: true } } },
-    })
-    if (!stored) return
+    const incomingAt = parseWcModifiedAt(wcOrder.date_modified_gmt)
     const rowWhere = { ...wcOrderEditDriftWhere(), entityId: orderId }
-    // An order whose LINES an operator edited in IMS (owner-ruled desync) is expected to differ from WooCommerce's copy, so it is compared against the baseline taken at that edit (what the store held), not against the edited lines:
-    // the IMS edit raises nothing, and a later change made in WooCommerce still does. An order with no baseline (never line-edited, including an address or notes edit) is compared with its lines as before.
-    const baseline = parseWcLineBaseline(stored.wcLineBaseline)
-    const differences = detectWcOrderEditDrift(wcOrder, baseline ? { currency: stored.currency, totalForeign: baseline.totalForeign, lines: baseline.lines } : stored, options)
-    if (differences.length === 0) {
-      await db.shoppingSyncLog.deleteMany({ where: rowWhere })
-      return
-    }
-    const fingerprint = JSON.stringify(differences)
-    const existing = await db.shoppingSyncLog.findFirst({ where: rowWhere, select: { id: true, payload: true } })
-    if (existing && (existing.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) {
-      await db.shoppingSyncLog.update({ where: { id: existing.id }, data: { createdAt: new Date() } })
-      return
-    }
-    const summary = `Edited in WooCommerce after import: ${differences.join('; ')}`
-    await db.$transaction(async (tx) => {
+    // Read, compare and write under the order row lock (the same lock the completion-refusal raise and settle paths take), so two deliveries of one order cannot interleave
+    // between reading the open row and replacing or clearing it.
+    const recorded = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+      const stored = await tx.salesOrder.findUnique({
+        where: { id: orderId },
+        select: { currency: true, totalForeign: true, externalOrderNumber: true, wcLineBaseline: true, lines: { select: { externalLineItemId: true, qty: true, sku: true } } },
+      })
+      if (!stored) return null
+      // An order whose LINES an operator edited in IMS (owner-ruled desync) is expected to differ from WooCommerce's copy, so it is compared against the baseline taken at that edit (what the store held), not against the edited lines:
+      // the IMS edit raises nothing, and a later change made in WooCommerce still does. An order with no baseline (never line-edited, including an address or notes edit) is compared with its lines as before.
+      const baseline = parseWcLineBaseline(stored.wcLineBaseline)
+      const differences = detectWcOrderEditDrift(wcOrder, baseline ? { currency: stored.currency, totalForeign: baseline.totalForeign, lines: baseline.lines } : stored, options)
+      const existing = await tx.shoppingSyncLog.findFirst({ where: rowWhere, select: { id: true, payload: true } })
+      // FENCED by the store's modification time: an open row carries the time of the payload that raised it, and only a payload at least that new may replace or clear it
+      // (an inbox retry of an OLDER event must not undo what a NEWER edit raised). A payload with no readable time never replaces or clears a row that is there (fail closed);
+      // a legacy row with no stored time is replaced or cleared by any dated payload, as before.
+      const existingAtRaw = (existing?.payload as { wcModifiedAt?: unknown } | null)?.wcModifiedAt
+      const existingAt = typeof existingAtRaw === 'string' ? parseWcModifiedAt(existingAtRaw) : null
+      if (existing) {
+        if (existingAt && (!incomingAt || incomingAt < existingAt)) return null
+        if (!existingAt && differences.length === 0 && !incomingAt) return null
+      }
+      if (differences.length === 0) {
+        if (existing) await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
+        return null
+      }
+      const fingerprint = JSON.stringify(differences)
+      if (existing && (existing.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) {
+        // Same difference: refresh the age and, if this payload is newer than the stored time, the time too.
+        const keepAt = incomingAt && (!existingAt || incomingAt > existingAt) ? incomingAt : existingAt
+        await tx.shoppingSyncLog.update({ where: { id: existing.id }, data: { createdAt: new Date(), payload: { fingerprint, differences, ...(keepAt ? { wcModifiedAt: keepAt.toISOString() } : {}) } } })
+        return null
+      }
+      const summary = `Edited in WooCommerce after import: ${differences.join('; ')}`
       await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
       await tx.shoppingSyncLog.create({
         data: {
@@ -143,10 +166,13 @@ export async function surfaceWcOrderEditDrift(orderId: string, wcOrder: WcFullOr
           entityId: orderId,
           externalId: String(wcOrder.id),
           errorMessage: summary,
-          payload: { fingerprint, differences },
+          payload: { fingerprint, differences, ...(incomingAt ? { wcModifiedAt: incomingAt.toISOString() } : {}) },
         },
       })
+      return { summary, differences }
     })
+    if (!recorded) return
+    const { summary, differences } = recorded
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
