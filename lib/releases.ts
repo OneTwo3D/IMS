@@ -14,6 +14,35 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.5.0',
+    date: '2026-12-08',
+    title: 'Parallel-run shadow occupancy for every shadow and the daily-batch guard, a live operator exit for rows queued before the cut-off, Mintsoft kit amendment follow-ups, store-credit allocation marker, and first-load snapshot and rehearsal restore improvements',
+    summary: 'Release with operator actions: stop the service, run the 2 additive nullable migrations, then start the new build. Every new switch ships off. The parallel-run shadow occupancy now covers every shadow, the daily batches never post work of the incumbent era (XERO_WRITES_LIVE_FROM must not be earlier than the incumbent last daily-batch posting), and npm run retire:pre-cutoff-row is a new live operator CLI. No new pre-deploy query.',
+    userMessage: 'IMS 5.5 hardens the Xero parallel run (a shadow now blocks any later live posting of the same work, and the daily batches never post work of the incumbent era), keeps a Mintsoft kit order change row aging across transient failures, and writes woo-products.csv for the first load. Administrators: deploy by stopping the service, running the migrations (2 additive) and starting the new build.',
+    userHighlights: [
+      'Xero: a store-credit allocation lost mid-way is flagged on Sync > Exceptions even after the row is settled by hand (store-credit settlement stays off by default).',
+      'Warehouse: a Mintsoft kit order change keeps its Exceptions row age through temporary failures, and a kit not yet a bundle no longer blocks the header change.',
+      'Operations: the first-load Woo snapshot also writes woo-products.csv, and the rehearsal restore drill checks sequences, schema, other schemas and extensions.',
+    ],
+    technicalHighlights: [
+      'Migrations: 20261207120000_accounting_sync_log_store_credit_allocation_pending (accounting_sync_logs.store_credit_allocation_pending_at) and 20261207150000_wms_push_link_header_applied_for (wms_order_push_links.header_applied_digest TEXT); both additive and nullable.',
+      'Parallel run: every shadow occupies its posting (by subject for invoices, bills and credit notes), with one exception-inbox entry per refusal; shadow readers (coupon back-fill, true-up warning, reversed-payment invariant, orphan allocation reversal) read a durably shadowed batch as held.',
+      'Daily batches: the rebuild verdict reads the durable shadow record (subject DailyBatch); GR/IR reclass refused per order for the incumbent era, consumed under INCUMBENT-SHADOW; daily_batch_<group>_incumbent_era refusal kinds.',
+      'New CLI npm run retire:pre-cutoff-row (dry run default; --apply --yes --by --note) closes a row queued before the writer-side cut-off as CANCELLED when it is proven never to have left IMS.',
+      'Mintsoft: transient failures keep the order change row age, a kit not yet a bundle still sends the header; align-down of a lower Mintsoft balance held for part-received or recent receipts while ASN creation is shadowed.',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migrations, then start the new build. This release adds 2 migrations since 5.4.0.',
+      'Both migrations are additive and nullable and harmless to an older build: 20261207120000_accounting_sync_log_store_credit_allocation_pending adds accounting_sync_logs.store_credit_allocation_pending_at, and 20261207150000_wms_push_link_header_applied_for adds wms_order_push_links.header_applied_digest (TEXT).',
+      'Every new switch ships OFF and stays off until the owner decides otherwise. This release adds no new switch.',
+      'Parallel run: shadow occupancy now covers every shadow, and for invoices, bills and credit notes it is by subject. IMS refuses the same work with nothing sent and records one exception-inbox entry per refusal: check Xero, post by hand only if the document is missing, then mark the posting handled.',
+      'Parallel run: daily batches of the incumbent era never post after the lift, and the GR/IR reclass is refused per order (never post it by hand; leave it unsent and mark it handled). XERO_WRITES_LIVE_FROM must not be earlier than the incumbent last daily-batch posting.',
+      'New live operator CLI: npm run retire:pre-cutoff-row -- --order <id> [--include-batch] | --row <id> (dry run by default; --apply --yes --by <name> --note <why>) closes a Xero row queued before the writer-side cut-off. See docs/installation.md, Closing a row queued before the cut-off.',
+      'Warehouse: the automatic align-down of a lower Mintsoft balance is held for a product with a part-received purchase-order line, an in-transit transfer in or an IMS receipt within 14 days while ASN creation is shadowed.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.4.0',
     date: '2026-12-07',
     title: 'Xero store-credit settlement (built, switched off), parallel-run shadow protection, Mintsoft kit amendment and returns sync fixes, read-sync grace for optional feeds, and a supplier product costs CSV import',
