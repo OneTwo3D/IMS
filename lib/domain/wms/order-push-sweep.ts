@@ -5434,7 +5434,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
             AND left(l."lastError", ${HELD_ITEMS_ERROR_PREFIX.length}::int) = ${HELD_ITEMS_ERROR_PREFIX}
             AND o."updatedAt" <= l."lastAttemptAt"
             AND NOT ((${scopeOn}::boolean OR l.scope_mode::text = 'MIXED') AND l.scope_dirty_at IS NOT NULL AND COALESCE(l.scope_frozen_reason, '') <> 'NOT_NEW' AND l.scope_dirty_at > l."lastAttemptAt")
-          ), false) AS held,
+          , false) AS held,
           l."lastAttemptAt" AS last_attempt
         FROM wms_order_push_links l
         JOIN sales_orders o ON o.id = l."orderId"
