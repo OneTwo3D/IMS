@@ -1,1 +1,3 @@
+### Held-shadow refusals: every entry can be handled, a later report no longer overwrites it (accounting)
+
 Accounting parallel run: every posting refused because a shadow holds it now leaves a Sync exceptions entry you can take for hand posting and mark handled (follow-ups such as bill attachments, invoice PDFs and emails, deletes and voids included). A later report from the screen that raised the posting no longer replaces that entry's reason and advice with "enter it by hand". An edited invoice, bill or credit note is now also held when only the shadow's sync row exists (its persistent record could not be written).
