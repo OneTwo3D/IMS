@@ -3972,7 +3972,8 @@ async function runWmsDispatchSweepLocked(
     const core = await runWmsDispatchSweepCore(deps, coreOptions)
     counters = core.counters
     // A merge whose double-postage check failed after the repoint is evaluated again here (bounded, never throws, IMS rows only).
-    await retryDueDoublePostageChecks(connectorId)
+    const doublePostageRetry = await retryDueDoublePostageChecks(connectorId)
+    if (doublePostageRetry.failed > 0) console.error(`[wms-dispatch-sweep] ${doublePostageRetry.failed} double-postage check(s) failed again and stay due for the next pass`)
     const {
       logs, deltaError, unresolved, deltaWindowTruncated, deltaCoverageIncomplete,
       deltaPreloadServed, deltaAuthoritativeRereads, deltaRowCount,
