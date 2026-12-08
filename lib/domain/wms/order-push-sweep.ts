@@ -325,6 +325,18 @@ export function isDefiniteCreateRefusal(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { nothingSent?: unknown }).nothingSent === true
 }
 const DEFAULT_BATCH_SIZE = 25
+/**
+ * A link whose amendment the connector applied HEADER-ONLY (its items held back: a kit that is not a bundle in the warehouse yet) keeps its header digest and
+ * stays due until the bundle exists. Each retry costs warehouse reads, so such a link is not re-selected for this long after its last attempt, unless the order
+ * changed since or a scope writer marked it dirty, and it queues behind every amendment that is not held (see updatableLinks). The bundle appearing is only
+ * observable by the retry itself, so the backoff expiry is how a bundle that now exists is picked up.
+ */
+export const HELD_AMEND_BACKOFF_MS = 30 * 60_000
+/**
+ * The link's `lastError` after an attempt that ENDED in the clean "items held back" outcome. Only such a link is backed off: any other outcome (a failed
+ * re-read, a 5xx or timeout, a partial error, a refusal) overwrites `lastError` and the link is retried on the next sweep, as it always was.
+ */
+export const HELD_ITEMS_ERROR_PREFIX = 'Items held back in the warehouse: '
 /** o3d-rbyg: shared empty result for the live withdrawal screen — "nothing withdrawn", not "unknown". */
 const EMPTY_ORDER_ID_SET: ReadonlySet<string> = new Set<string>()
 
@@ -1497,7 +1509,7 @@ export interface WmsOrderPushPort {
    * only the scoped verification is retried.
    */
   verifiableLinks?(connector: string, limit: number): Promise<WmsPushVerifyLink[]>
-  updatableLinks(connector: string, limit: number, changedNotBefore?: Date): Promise<WmsPushUpdateLink[]>
+  updatableLinks(connector: string, limit: number, changedNotBefore?: Date, now?: Date): Promise<WmsPushUpdateLink[]>
   /**
    * The part of the order the warehouse `wmsWarehouseId` serves (lib/domain/wms/mixed-scope.ts), or null while `wms_mixed_warehouse_push_enabled` is off.
    * Optional: a port without it (every test double that predates the feature) sends the whole order, exactly as before.
@@ -4127,7 +4139,7 @@ export async function runWmsOrderPushSweepCore(
         console.error('[wms-order-push] could not verify the unapplied amendments', error)
       }
     }
-    for (const link of await (createFloor ? port.updatableLinks(connectorId, batchSize, createFloor) : port.updatableLinks(connectorId, batchSize))) {
+    for (const link of await port.updatableLinks(connectorId, batchSize, createFloor || undefined, now())) {
       let externalWarehouseId = link.order.shipFromWarehouseId ? externalWarehouseByWarehouse.get(link.order.shipFromWarehouseId) : undefined
       // The IMS warehouse whose mapping resolved externalWarehouseId, i.e. the warehouse the amendment is really sent to; its rename rows are the ones that hold it (o3d-k6x6m).
       let sentToWarehouseId: string | null | undefined = link.order.shipFromWarehouseId
@@ -4437,7 +4449,7 @@ export async function runWmsOrderPushSweepCore(
         await port.updateLink(link.id, {
           lastAttemptAt: ts,
           // Items held back by the warehouse: the link is NOT stamped as pushed, so every sweep retries the items (an identical header is not posted again: headerAppliedDigest).
-          ...(itemsHeldByConnector ? { headerAppliedDigest: update.headerDigest ?? link.headerAppliedDigest ?? null } : { pushedAt: ts, ...(update.updated && link.headerAppliedDigest ? { headerAppliedDigest: null } : {}) }),
+          ...(itemsHeldByConnector ? { headerAppliedDigest: update.headerDigest ?? link.headerAppliedDigest ?? null } : { pushedAt: ts, ...(link.headerAppliedDigest ? { headerAppliedDigest: null } : {}) }),
           ...(update.updated && link.amendNoticeAt ? { amendNoticeAt: null } : {}),
           // The accepted header POST carried WarehouseId, so the warehouse order now lives in the warehouse IMS built the amendment for:
           // stamped in the same write that records the outcome, or a despatch from it would read as foreign.
@@ -4445,7 +4457,7 @@ export async function runWmsOrderPushSweepCore(
           ...(update.updated ? { pushWarehouseId: sentToWarehouseId ?? null } : {}),
           // The lines the warehouse order now holds are what this amendment sent (a header-only amendment sent none, so the record stands).
           ...(update.updated && !headerOnly && !itemsHeldByConnector ? { sentLineSkus: sentLineSkusOf(amendOrder, scope) } : {}),
-          lastError: settled.retryable ? 'Courier-fallback operator task not recorded; will retry' : itemsHeldByConnector ? scrubWmsError(update.itemsNotApplied, 'The order items were not changed in the warehouse') : update.updated ? null : `Amendment not propagated (WMS status ${update.status})`,
+          lastError: settled.retryable ? 'Courier-fallback operator task not recorded; will retry' : itemsHeldByConnector ? `${HELD_ITEMS_ERROR_PREFIX}${scrubWmsError(update.itemsNotApplied, 'The order items were not changed in the warehouse')}` : update.updated ? null : `Amendment not propagated (WMS status ${update.status})`,
           ...settled.linkFields,
         })
         if (update.updated && !(itemsHeldByConnector && update.headerPosted === false)) result.updated += 1
@@ -5407,12 +5419,23 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         shippingService: row.order?.shippingService ?? null,
       }))
     },
-    async updatableLinks(connector, limit, changedNotBefore) {
+    async updatableLinks(connector, limit, changedNotBefore, clock) {
       // "order changed since push" is a two-column comparison Prisma can't express.
       const floorIso = changedNotBefore ? changedNotBefore.toISOString() : null
       const scopeOn = await isMixedWarehousePushEnabled()
+      const heldRetryBeforeIso = new Date((clock ?? new Date()).getTime() - HELD_AMEND_BACKOFF_MS).toISOString()
       const dueRows = await db.$queryRaw<Array<{ id: string }>>`
-        SELECT l.id
+        SELECT id FROM (
+        SELECT l.id, o."updatedAt" AS o_updated,
+          -- HELD = the last attempt ended in the clean items-held outcome (see HELD_ITEMS_ERROR_PREFIX) and nothing has changed since it: the order not edited after
+          -- that attempt, and no scope mark written after it. A held link with a newer change is an ordinary amendment and is not backed off or queued behind.
+          COALESCE(l.header_applied_digest IS NOT NULL
+            AND l."lastAttemptAt" IS NOT NULL
+            AND left(l."lastError", ${HELD_ITEMS_ERROR_PREFIX.length}::int) = ${HELD_ITEMS_ERROR_PREFIX}
+            AND o."updatedAt" <= l."lastAttemptAt"
+            AND NOT ((${scopeOn}::boolean OR l.scope_mode::text = 'MIXED') AND l.scope_dirty_at IS NOT NULL AND COALESCE(l.scope_frozen_reason, '') <> 'NOT_NEW' AND l.scope_dirty_at > l."lastAttemptAt")
+          , false) AS held,
+          l."lastAttemptAt" AS last_attempt
         FROM wms_order_push_links l
         JOIN sales_orders o ON o.id = l."orderId"
         WHERE l.connector = ${connector}
@@ -5436,7 +5459,13 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
             OR ((${scopeOn}::boolean OR l.scope_mode::text = 'MIXED') AND l.scope_dirty_at IS NOT NULL AND COALESCE(l.scope_frozen_reason, '') <> 'NOT_NEW')
           )
           AND (${floorIso}::text IS NULL OR o."updatedAt" >= (${floorIso}::timestamptz AT TIME ZONE 'UTC'))
-        ORDER BY o."updatedAt" ASC
+        ) due
+        -- Amendments that are not held keep their order (oldest change first); held links queue behind them, least recently attempted first, so they can never
+        -- starve the others. A held link is backed off: no warehouse reads for it until its backoff expires (the retry is how a bundle that now exists is picked up).
+        WHERE NOT held OR last_attempt <= (${heldRetryBeforeIso}::timestamptz AT TIME ZONE 'UTC')
+        ORDER BY held ASC,
+          CASE WHEN held THEN COALESCE(last_attempt, to_timestamp(0)) END ASC NULLS FIRST,
+          o_updated ASC
         LIMIT ${limit}
       `
       const dueIds = dueRows.map((row) => row.id)

@@ -292,7 +292,7 @@ test('amend: a header-only answer that held the items back keeps the link DUE fo
     assert.ok(link)
     assert.equal('pushedAt' in link!.data, false, 'the link is not stamped pushed: the items stay due')
     assert.equal(link!.data.headerAppliedDigest, null, 'no digest from a connector that reports none')
-    assert.equal(link!.data.lastError, reason, 'the held items are visible on the link even if the row write failed')
+    assert.equal(link!.data.lastError, `Items held back in the warehouse: ${reason}`, 'the held items are visible on the link even if the row write failed')
     assert.equal('sentLineSkus' in link!.data, false)
     const blanket = resolves.find((x) => x.action === 'WMS_ORDER_AMEND' && !x.gate)
     assert.equal(blanket?.exceptGate, 'WMS_AMEND_UNBUILDABLE', 'the standing row is not closed and re-opened (its age is kept)')
