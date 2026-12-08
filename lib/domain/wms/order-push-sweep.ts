@@ -325,6 +325,13 @@ export function isDefiniteCreateRefusal(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { nothingSent?: unknown }).nothingSent === true
 }
 const DEFAULT_BATCH_SIZE = 25
+/**
+ * A link whose amendment the connector applied HEADER-ONLY (its items held back: a kit that is not a bundle in the warehouse yet) keeps its header digest and
+ * stays due until the bundle exists. Each retry costs warehouse reads, so such a link is not re-selected for this long after its last attempt, unless the order
+ * changed since or a scope writer marked it dirty, and it queues behind every amendment that is not held (see updatableLinks). The bundle appearing is only
+ * observable by the retry itself, so the backoff expiry is how a bundle that now exists is picked up.
+ */
+export const HELD_AMEND_BACKOFF_MS = 30 * 60_000
 /** o3d-rbyg: shared empty result for the live withdrawal screen — "nothing withdrawn", not "unknown". */
 const EMPTY_ORDER_ID_SET: ReadonlySet<string> = new Set<string>()
 
@@ -5411,6 +5418,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       // "order changed since push" is a two-column comparison Prisma can't express.
       const floorIso = changedNotBefore ? changedNotBefore.toISOString() : null
       const scopeOn = await isMixedWarehousePushEnabled()
+      const heldRetryBeforeIso = new Date(Date.now() - HELD_AMEND_BACKOFF_MS).toISOString()
       const dueRows = await db.$queryRaw<Array<{ id: string }>>`
         SELECT l.id
         FROM wms_order_push_links l
@@ -5436,7 +5444,19 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
             OR ((${scopeOn}::boolean OR l.scope_mode::text = 'MIXED') AND l.scope_dirty_at IS NOT NULL AND COALESCE(l.scope_frozen_reason, '') <> 'NOT_NEW')
           )
           AND (${floorIso}::text IS NULL OR o."updatedAt" >= (${floorIso}::timestamptz AT TIME ZONE 'UTC'))
-        ORDER BY o."updatedAt" ASC
+          -- A HELD link (header applied, items held back: header digest recorded) is backed off: no warehouse reads for it until its backoff expires, unless the
+          -- order changed since the last attempt or a scope writer marked it dirty.
+          AND (
+            l.header_applied_digest IS NULL
+            OR l."lastAttemptAt" IS NULL
+            OR l."lastAttemptAt" <= (${heldRetryBeforeIso}::timestamptz AT TIME ZONE 'UTC')
+            OR o."updatedAt" > l."lastAttemptAt"
+            OR l.scope_dirty_at IS NOT NULL
+          )
+        -- Amendments that are not held keep their order (oldest change first); held links queue behind them, least recently attempted first, so they can never starve the others.
+        ORDER BY (l.header_applied_digest IS NOT NULL) ASC,
+          CASE WHEN l.header_applied_digest IS NOT NULL THEN COALESCE(l."lastAttemptAt", to_timestamp(0)) END ASC NULLS FIRST,
+          o."updatedAt" ASC
         LIMIT ${limit}
       `
       const dueIds = dueRows.map((row) => row.id)
