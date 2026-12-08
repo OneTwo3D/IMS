@@ -605,7 +605,7 @@ export type WooImportReport = {
   recorded?: RecordedEvidence | null
 }
 
-export type EvidenceFacts = Record<string, number | string | boolean | null | Record<string, number> | string[]>
+export type EvidenceFacts = Record<string, number | string | boolean | null | Record<string, number> | Record<string, Record<string, number>> | string[]>
 export type RecordedEvidencePoint = {
   point: number
   title: string

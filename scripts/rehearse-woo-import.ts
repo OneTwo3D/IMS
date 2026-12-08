@@ -709,8 +709,8 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
             },
             {
               point: 7, title: 'The D7 status selection', verdict: 'verified',
-              note: 'The resolved list in this run comes from the rehearsal\'s own setting, so it proves the importer honours a selection, not what the deployment holds (the deployment check is separate). What the recording shows is how many open orders the default selection (processing alone) would leave out.',
-              facts: { decided: [...decided], resolvedInRehearsal: selected, recordedOrdersByStatus: census.byStatus, ordersInDecidedSelection: inSelection, ordersInDefaultSelection: inDefault, openOrdersLeftOutByTheDefault: inSelection - inDefault },
+              note: `The resolved list in this run comes from the rehearsal's own setting, so it proves the importer honours a selection, not what the deployment holds (the deployment check is separate). What the recording shows is how many open orders the default selection (processing alone) would leave out.${recording.orders.some((o) => o.status === 'pending' && importedFacts.some((f) => f.externalOrderId === o.id && f.status === 'ALLOCATED')) ? ' Also observed: an UNPAID pending order that found stock imported as ALLOCATED (stock reserved before payment), because the import auto-allocates every non-terminal order.' : ''}`,
+              facts: { decided: [...decided], resolvedInRehearsal: selected, recordedOrdersByStatus: census.byStatus, imsStatusAfterImportByWooStatus: Object.fromEntries([...new Set(recording.orders.map((o) => o.status))].sort().map((wooStatus) => [wooStatus, Object.fromEntries([...new Set(importedFacts.filter((f) => recording.orders.find((o) => o.id === f.externalOrderId)?.status === wooStatus).map((f) => f.status))].sort().map((imsStatus) => [imsStatus, importedFacts.filter((f) => f.status === imsStatus && recording.orders.find((o) => o.id === f.externalOrderId)?.status === wooStatus).length]))])) , ordersInDecidedSelection: inSelection, ordersInDefaultSelection: inDefault, openOrdersLeftOutByTheDefault: inSelection - inDefault },
             },
           ]
         }
