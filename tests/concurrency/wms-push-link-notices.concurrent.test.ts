@@ -804,3 +804,64 @@ test('MUTATION PASS (real PG): a stale owner cannot release another owner\'s lea
   await d.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { lineSnapshotUnsafeAt: new Date() } })
   assert.equal((await port.claimLineIdsForRemoval!(link.id)).kind, 'UNTRUSTED')
 })
+
+test('REAL PORT, NO-OP AMEND on a CREATE-UNSAFE link: the token is restored with the lease release, so a full despatch lets the no-refund close through; an amend of unknown outcome keeps it refused', { skip }, async (t) => {
+  const d = await deps()
+  const { warehouseScopeOpen } = await import('@/lib/domain/sales/no-refund-close')
+  for (const noOp of [true, false]) {
+    const tag = `cu${noOp ? 'n' : 'u'}${randomUUID().slice(0, 8)}`
+    const s = await seed(d, tag)
+    t.after(() => cleanup(d, s))
+    // The link a create with no read-back leaves: mark set, no token, no lease.
+    const link = await d.db.wmsOrderPushLink.create({ data: { orderId: s.orderId, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `o-${tag}`, pushedAt: new Date() } })
+    const port = d.sweep.createPrismaWmsOrderPushPort()
+    await createSnapshot(port, s.orderId, null)
+    const created = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })
+    assert.ok(created.lineSnapshotUnsafeAt)
+    assert.equal(created.lineSnapshotToken, null)
+
+    const acquired = await port.setLineIdsUnsafe!(link.id, true)
+    assert.ok(acquired)
+    assert.equal(acquired!.wasUnsafe, true)
+    assert.equal(acquired!.previousToken, null)
+    // The sweep's two release shapes: a provable no-op restores the previous token; an attempted, unconfirmed write releases the lease only.
+    if (noOp) await port.releaseAmendLease!(link.id, acquired!.token, acquired!.previousToken)
+    else await port.releaseAmendLease!(link.id, acquired!.token)
+
+    const row = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })
+    assert.equal(row.amendLeaseOwner, null, 'no lease is left behind')
+    assert.equal(row.amendLeaseExpiresAt, null)
+    assert.ok(row.lineSnapshotUnsafeAt, 'the mark stays')
+    assert.equal(row.lineSnapshotToken, noOp ? null : acquired!.token)
+    // Full sent scope despatched (proved separately): the close is allowed only when the amend was provably a no-op.
+    assert.equal(warehouseScopeOpen(row, new Date(), true), !noOp)
+    // Not despatched: refused either way.
+    assert.equal(warehouseScopeOpen(row, new Date(), false), true)
+  }
+})
+
+for (const noOp of [true, false]) {
+  test(`REAL SWEEP, create-unsafe link, amendment ${noOp ? 'answered NOT_NEW (nothing written): no token' : 'attempted and NOT confirmed (the call threw): the token'} and no lease left behind${noOp ? '' : ' - the close stays refused'}`, { skip }, async (t) => {
+    const d = await deps()
+    const { warehouseScopeOpen } = await import('@/lib/domain/sales/no-refund-close')
+    const tag = `sw${noOp ? 'n' : 'u'}${randomUUID().slice(0, 8)}`
+    const s = await seed(d, tag)
+    t.after(() => cleanup(d, s))
+    const link = await d.db.wmsOrderPushLink.create({ data: { orderId: s.orderId, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `o-${tag}`, pushedAt: new Date() } })
+    const port = d.sweep.createPrismaWmsOrderPushPort()
+    await createSnapshot(port, s.orderId, null)
+    await d.db.wmsOrderPushLink.update({ where: { id: link.id }, data: { pushedAt: new Date(Date.now() - 3600_000) } })
+    await d.db.salesOrder.update({ where: { id: s.orderId }, data: { customerName: 'Changed Name' } }) // bumps updatedAt past pushedAt
+    let attempts = 0
+    const double = { ...connector().connector, updateOrder: async () => { attempts += 1; if (!noOp) throw new Error('mintsoft down'); return { updated: false, status: 'NOT_NEW' } } }
+    await d.sweep.runWmsOrderPushSweepCore(double as never, 'mintsoft', port, { batchSize: 500 })
+    assert.equal(attempts, 1, 'the amendment was attempted')
+    const row = await d.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })
+    assert.equal(row.amendLeaseOwner, null, 'no lease is left behind')
+    assert.equal(row.amendLeaseExpiresAt, null)
+    assert.ok(row.lineSnapshotUnsafeAt)
+    if (noOp) assert.equal(row.lineSnapshotToken, null)
+    else assert.ok(row.lineSnapshotToken)
+    assert.equal(warehouseScopeOpen(row, new Date(), true), !noOp)
+  })
+}

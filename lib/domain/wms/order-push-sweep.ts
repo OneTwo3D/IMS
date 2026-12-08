@@ -1590,18 +1590,22 @@ export interface WmsOrderPushPort {
    * acquisition, e.g. by an interrupted earlier amendment); null when another owner's lease is live (the caller skips the link).
    * `unsafe` false: clear the mark and the lease ONLY while the link still holds `token` (a stale owner's call is a no-op). The caller
    * must not clear a mark that was already set (`wasUnsafe`): that is cleared only by a verified replacement snapshot or by deleting the
-   * stored ids.
+   * stored ids. `previousToken` is the snapshot token the row held before this acquisition (null for the mark a create or adoption leaves).
    * While marked or leased, readOrderItems answers none.
    */
-  setLineIdsUnsafe?(linkId: string, unsafe: boolean, token?: string): Promise<{ token: string; wasUnsafe: boolean } | null>
+  setLineIdsUnsafe?(linkId: string, unsafe: boolean, token?: string): Promise<{ token: string; wasUnsafe: boolean; previousToken?: string | null } | null>
   /**
    * For the merged-order removal: in ONE transaction (the link row locked), take the amendment lease and read the recorded line ids.
    * LEASED: another owner's lease is live (skip, stay due). UNTRUSTED: the ids are marked untrustworthy or none are recorded (no lease
    * taken; the caller raises the notice). CLAIMED: the lease is held under `token` (release it with releaseAmendLease) and `items` are the ids.
    */
   claimLineIdsForRemoval?(linkId: string): Promise<{ kind: 'LEASED' } | { kind: 'UNTRUSTED' } | { kind: 'CLAIMED'; token: string; items: WmsOrderItemRef[] }>
-  /** Release the lease held under `token` WITHOUT clearing the mark (an amendment that failed: the ids stay untrusted). */
-  releaseAmendLease?(linkId: string, token: string): Promise<void>
+  /**
+   * Release the lease held under `token` WITHOUT clearing the mark (an amendment that failed: the ids stay untrusted). With `restoreSnapshotToken`
+   * (string or null) the link's snapshot token is put back to that value in the SAME compare-and-set write: used only when the amendment PROVABLY
+   * changed nothing, so a create-unsafe link (token null) does not read as an amend of unknown outcome afterwards.
+   */
+  releaseAmendLease?(linkId: string, token: string, restoreSnapshotToken?: string | null): Promise<void>
   /** Forget these recorded line ids (lines IMS removed from a merged order). */
   dropOrderItems?(linkId: string, externalItemIds: string[]): Promise<void>
   /** SYNCED links whose order is ON_HOLD. */
@@ -4366,7 +4370,7 @@ export async function runWmsOrderPushSweepCore(
         // Nothing was written by THIS attempt. The mark is cleared only if this acquisition set it; a mark that was already set (an earlier
         // amendment was interrupted after changing lines but before its snapshot) stays until a verified replacement or a deletion of the ids.
         if (!update.updated && lineToken) {
-          if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken).catch(() => {})
+          if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken, acquired?.previousToken).catch(() => {})
           else await port.setLineIdsUnsafe?.(link.id, false, lineToken).catch(() => {})
         }
         // NOT flagged merged, but the warehouse order no longer carries the number IMS pushed: nothing was written and the link is NOT moved
@@ -4415,7 +4419,7 @@ export async function runWmsOrderPushSweepCore(
         if (update.updated && (lineGateError || itemsHeldByConnector)) {
           // A header-only amendment touched no line: the recorded line ids stay as they are, and the mark this attempt set is cleared.
           if (lineToken) {
-            if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken).catch(() => {})
+            if (markWasAlreadySet) await port.releaseAmendLease?.(link.id, lineToken, acquired?.previousToken).catch(() => {})
             else await port.setLineIdsUnsafe?.(link.id, false, lineToken).catch(() => {})
           }
         } else if (update.updated) {
@@ -5641,8 +5645,9 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       if (unsafe) {
         const fresh = randomUUID()
         const now = new Date()
-        const current = await db.wmsOrderPushLink.findUnique({ where: { id: linkId }, select: { lineSnapshotUnsafeAt: true } })
+        const current = await db.wmsOrderPushLink.findUnique({ where: { id: linkId }, select: { lineSnapshotUnsafeAt: true, lineSnapshotToken: true } })
         if (!current) return null
+        const previousToken = current.lineSnapshotToken
         const wasUnsafe = current.lineSnapshotUnsafeAt !== null
         // The compare-and-set includes the mark as read, so `wasUnsafe` is what the row held at the instant the lease was won.
         const won = await db.wmsOrderPushLink.updateMany({
@@ -5650,10 +5655,11 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
             id: linkId,
             OR: [{ amendLeaseExpiresAt: null }, { amendLeaseExpiresAt: { lt: now } }],
             lineSnapshotUnsafeAt: wasUnsafe ? current.lineSnapshotUnsafeAt : null,
+            lineSnapshotToken: previousToken,
           },
           data: { lineSnapshotUnsafeAt: wasUnsafe ? current.lineSnapshotUnsafeAt : now, lineSnapshotToken: fresh, amendLeaseOwner: fresh, amendLeaseExpiresAt: new Date(now.getTime() + AMEND_LEASE_TTL_MS) },
         })
-        return won.count === 1 ? { token: fresh, wasUnsafe } : null
+        return won.count === 1 ? { token: fresh, wasUnsafe, previousToken } : null
       }
       await db.wmsOrderPushLink.updateMany({
         where: { id: linkId, lineSnapshotToken: token ?? '' },
@@ -5678,8 +5684,12 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         return { kind: 'CLAIMED' as const, token, items: stored.map((r) => ({ externalItemId: r.externalItemId, sku: r.sku, quantity: r.quantity })) }
       })
     },
-    async releaseAmendLease(linkId, token) {
-      await db.wmsOrderPushLink.updateMany({ where: { id: linkId, amendLeaseOwner: token }, data: { amendLeaseOwner: null, amendLeaseExpiresAt: null } })
+    async releaseAmendLease(linkId, token, restoreSnapshotToken) {
+      // The snapshot token is restored in the SAME write as the lease release, and only while this owner still holds the lease (and the token it set).
+      await db.wmsOrderPushLink.updateMany({
+        where: { id: linkId, amendLeaseOwner: token },
+        data: { amendLeaseOwner: null, amendLeaseExpiresAt: null, ...(restoreSnapshotToken !== undefined && { lineSnapshotToken: restoreSnapshotToken }) },
+      })
     },
     async dropOrderItems(linkId, externalItemIds) {
       await db.wmsOrderPushItem.deleteMany({ where: { linkId, externalItemId: { in: externalItemIds } } })

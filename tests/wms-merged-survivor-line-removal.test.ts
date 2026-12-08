@@ -2002,3 +2002,54 @@ test('MUTATION PASS: the mismatch notice is a compare-and-set on the link still 
     assert.equal(h.link.state, 'CANCELLED')
   })
 })
+
+// ---------------------------------------------------------------- 16. no-op amendment on a create-unsafe link -----------------------------------------------
+
+/** A port whose acquisition reports the snapshot token the link held before (null: the mark a create leaves), and records every release with its restore argument. */
+function createUnsafePort(previousToken: string | null) {
+  const { h, store } = snapshotPort([], true)
+  const releases: Array<{ token: string; restore: string | null | undefined }> = []
+  h.port.setLineIdsUnsafe = async (_id, unsafe, token) => { store.marks.push(unsafe); store.tokens.push(token ?? 'new'); return { token: 'tok-1', wasUnsafe: unsafe, previousToken } }
+  h.port.releaseAmendLease = async (_id, token, restore) => { releases.push({ token, restore }) }
+  return { h, store, releases }
+}
+
+for (const [label, answer] of [['NOT_NEW', { updated: false, status: 'NOT_NEW' }], ['NOT_FOUND', { updated: false, status: 'NOT_FOUND' }]] as const) {
+  test(`NO-OP AMENDMENT (${label}) on a create-unsafe link: the lease is released and the snapshot token restored to the previous value (null), in the same release`, async () => {
+    await withEnv(OFF, async () => {
+      seedMerged()
+      const { h, store, releases } = createUnsafePort(null)
+      await sweep(h.port, { updateOrder: async () => answer })
+      assert.deepEqual(releases, [{ token: 'tok-1', restore: null }])
+      assert.equal(store.unsafe, true, 'the mark itself stays: only a verified snapshot clears it')
+    })
+  })
+}
+
+test('NO-OP AMENDMENT on a link whose earlier amendment was interrupted: the PREVIOUS token (not null) is restored, so the unknown outcome still counts', async () => {
+  await withEnv(OFF, async () => {
+    seedMerged()
+    const { h, releases } = createUnsafePort('earlier-token')
+    await sweep(h.port, { updateOrder: async () => ({ updated: false, status: 'NOT_NEW' }) })
+    assert.deepEqual(releases, [{ token: 'tok-1', restore: 'earlier-token' }])
+  })
+})
+
+test('AMENDMENT OF UNKNOWN OUTCOME (a write was attempted and threw) on a create-unsafe link: the lease is released WITHOUT restoring the token', async () => {
+  await withEnv(OFF, async () => {
+    seedMerged()
+    const { h, releases } = createUnsafePort(null)
+    await sweep(h.port, { updateOrder: async () => { throw new Error('mintsoft down') } })
+    assert.deepEqual(releases, [{ token: 'tok-1', restore: undefined }])
+  })
+})
+
+test('PARTIALLY APPLIED AMENDMENT on a create-unsafe link keeps its token: no restore', async () => {
+  await withEnv(OFF, async () => {
+    seedMerged()
+    const { h, releases } = createUnsafePort(null)
+    const { WmsOrderUpdatePartialError } = await import('../lib/connectors/wms/courier-form.ts')
+    await sweep(h.port, { updateOrder: async () => { throw new WmsOrderUpdatePartialError('items failed', {}) } })
+    assert.ok(releases.every((r) => r.restore === undefined))
+  })
+})
