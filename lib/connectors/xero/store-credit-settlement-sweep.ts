@@ -23,6 +23,19 @@ import {
   STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY,
 } from '@/lib/domain/accounting/store-credit-settlement'
 
+/** The activity entry the raiser writes against the order when it flags an allocation: it names the invoice, so the next run knows THAT allocation was already flagged (the Exceptions row is one per order and gate, and is overwritten by the next flag). */
+export const STORE_CREDIT_ALLOCATION_FLAGGED_ACTION = 'xero_store_credit_allocation_flagged'
+/** The Exceptions gates that record what became of ONE invoice's allocation. The held-invoice gate is about an order whose invoice was never posted, so it says nothing about any allocation and is not one of them. */
+const ALLOCATION_OUTCOME_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_FAILED', 'SC_CREDIT_NOTE_NOT_ALLOCATABLE']
+const ALLOCATION_OUTCOME_ACTIONS = [STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_FALLBACK_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_ALLOCATION_FLAGGED_ACTION]
+
+/** Does this free text name this invoice number as a whole token (INV-1 must not match INV-10)? */
+function namesInvoice(text: string | null | undefined, invoiceNumber: string): boolean {
+  if (!text) return false
+  const escaped = invoiceNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`).test(text)
+}
+
 export type LostAllocation = { orderId: string; invoiceNumber: string; refundIds: number[] }
 
 /** Posted sales invoices of the last `days` days carrying a settlement plan with a refund-origin credit, and no record of what became of the allocation. */
@@ -45,15 +58,17 @@ export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'ac
     // still set: the marker is written before the invoice is sent and cleared only when the allocation is confirmed, so a hand-settled row that still carries it (the worker died between the
     // post and the allocation, the retry was refused by the invoice-number check, and the operator settled the row) is flagged whatever its basis.
     if (row.settlementBasis !== null && row.storeCreditAllocationPendingAt === null) continue
-    // An order that already has ANY settlement row on the Exceptions inbox, resolved or not, was seen: never raise (or reopen) it again for the same invoice.
-    const seen = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.referenceId, action: 'XERO_STORE_CREDIT_SETTLEMENT' }, select: { id: true } })
-    if (seen) continue
-    const recorded = await client.activityLog.findFirst({
-      where: { entityType: 'SALES_ORDER', entityId: row.referenceId, action: { in: [STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_FALLBACK_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION] } },
-      select: { id: true },
+    // Each allocation is judged on its OWN evidence, keyed on its invoice number: an earlier invoice of the same order that was settled, flagged, or resolved on the Exceptions inbox says nothing about
+    // this one. An allocation that already has an outcome entry or an Exceptions row naming its invoice (resolved or not) was seen: never raise (or reopen) it again.
+    const invoiceNumber = String((payload as { invoiceNumber?: unknown }).invoiceNumber ?? '')
+    const seenRows = await client.refusedAction.findMany({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.referenceId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: { in: ALLOCATION_OUTCOME_GATES } }, select: { detail: true } })
+    if (seenRows.length > 0 && (invoiceNumber === '' || seenRows.some((r) => namesInvoice(r.detail, invoiceNumber)))) continue
+    const recorded = await client.activityLog.findMany({
+      where: { entityType: 'SALES_ORDER', entityId: row.referenceId, action: { in: ALLOCATION_OUTCOME_ACTIONS } },
+      select: { description: true },
     })
-    if (recorded) continue
-    lost.push({ orderId: row.referenceId, invoiceNumber: String((payload as { invoiceNumber?: unknown }).invoiceNumber ?? ''), refundIds })
+    if (recorded.length > 0 && (invoiceNumber === '' || recorded.some((r) => namesInvoice(r.description, invoiceNumber)))) continue
+    lost.push({ orderId: row.referenceId, invoiceNumber, refundIds })
   }
   return lost
 }
@@ -67,6 +82,10 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
       detail: withLedgerCheck(`Sales invoice ${l.invoiceNumber} is posted, but nothing records what became of applying the credit note(s) ${l.refundIds.map((r) => `SC-${r}`).join(', ')} to it (the worker probably stopped between the post and the allocation). `
         + `Check in Xero whether the credit was applied to the invoice; if not, apply credit note ${l.refundIds.map((r) => `SC-${r}`).join(', ')} to invoice ${l.invoiceNumber} by hand, then mark this row handled. If the invoice was posted by hand with the credit booked on a liability line, do nothing but mark this row handled: applying the note as well would settle it twice.`),
     })
+    // Remember THIS allocation was flagged (the row above is one per order and gate, so a later flag on the same order overwrites its detail). Best effort: a lost entry only means the Exceptions row's own detail dedupes instead.
+    await client.activityLog.create({
+      data: { entityType: 'SALES_ORDER', entityId: l.orderId, action: STORE_CREDIT_ALLOCATION_FLAGGED_ACTION, tag: 'accounting', level: 'WARNING', description: `Sales invoice ${l.invoiceNumber}: no record of applying credit note(s) ${l.refundIds.map((r) => `SC-${r}`).join(', ')} to it; flagged on the Exceptions inbox.` },
+    }).catch((error) => console.error('store-credit flagged-allocation entry could not be written', l.orderId, error instanceof Error ? error.message : String(error)))
   }
   return lost
 }

@@ -11,14 +11,16 @@ mock.module('@/lib/db', { namedExports: { db: {} } })
 const plan = (credits: unknown[]) => ({ _storeCreditSettlement: { version: 1, credits }, invoiceNumber: 'INV-1' })
 const refund = { code: 'a', gross: '10', origin: 'refund', refundId: 7 }
 
+// `recorded` / `seen` hold order ids (any entry on the order, with a description naming INV-1) or `orderId|text` (an entry whose text is exactly that).
 function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlementBasis?: string | null; storeCreditAllocationPendingAt?: Date | null }>, recorded: Set<string>, seen: Set<string> = new Set()) {
+  const entriesFor = (set: Set<string>, orderId: string, key: 'description' | 'detail') => [...set].filter((e) => e === orderId || e.startsWith(`${orderId}|`)).map((e) => ({ [key]: e === orderId ? 'Sales invoice INV-1: done' : e.slice(orderId.length + 1) }))
   const asked: unknown[] = []
   return {
     asked,
     client: {
       accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, storeCreditAllocationPendingAt: null, ...r })) } },
-      refusedAction: { findFirst: async ({ where }: { where: { entityId: string } }) => (seen.has(where.entityId) ? { id: 'r' } : null) },
-      activityLog: { findFirst: async ({ where }: { where: { entityId: string } }) => (recorded.has(where.entityId) ? { id: 'x' } : null) },
+      refusedAction: { findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(seen, where.entityId, 'detail') },
+      activityLog: { findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(recorded, where.entityId, 'description'), create: async () => ({}) },
     } as never,
   }
 }
@@ -73,6 +75,31 @@ test('a hand-settled row that still carries the allocation-pending marker IS fla
   assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['byHandPending'])
 })
 
+test('each allocation is judged on its own: an earlier allocation settled or flagged on the same order never hides a later lost one; INV-1 is not INV-10', async () => {
+  const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const { client } = fakeClient([
+    { referenceId: 'mixed', payload: plan([refund]) },
+    { referenceId: 'otherInvoiceSeen', payload: plan([refund]) },
+    { referenceId: 'prefix', payload: plan([refund]) },
+    { referenceId: 'ownEntry', payload: plan([refund]) },
+    { referenceId: 'sameInvoiceFlagged', payload: plan([refund]) },
+  ], new Set(['mixed|Sales invoice INV-0: SC-1 applied', 'otherInvoiceSeen|Sales invoice INV-0: SC-1 applied', 'prefix|Sales invoice INV-10: SC-1 applied', 'ownEntry|Sales invoice INV-1: other', 'sameInvoiceFlagged|Sales invoice INV-1: flagged']), new Set(['otherInvoiceSeen|Sales invoice INV-0 posted', 'sameInvoiceFlagged|Sales invoice INV-1 is posted, but nothing']))
+  assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['mixed', 'otherInvoiceSeen', 'prefix'])
+})
+
+test('the raiser writes a flagged-allocation entry naming the invoice, so a second flag on the same order does not bring the first back', async () => {
+  const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
+  const { client } = fakeClient([{ referenceId: 'lost', payload: plan([refund]) }], new Set())
+  const created: Array<{ data: { action: string; description: string; entityId: string } }> = []
+  ;(client as unknown as { activityLog: { create: unknown } }).activityLog.create = async (args: never) => { created.push(args); return {} }
+  ;(client as { $queryRaw: unknown }).$queryRaw = async () => [{ id: 'r1', attempts: 1 }]
+  await raiseLostStoreCreditAllocations(client)
+  assert.equal(created.length, 1)
+  assert.equal(created[0].data.action, 'xero_store_credit_allocation_flagged')
+  assert.match(created[0].data.description, /INV-1/)
+  assert.equal(created[0].data.entityId, 'lost')
+})
+
 test('the raised row tells the operator the same remedy as the other refusals: do it by hand, then mark the row handled', async () => {
   const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
   const raised: unknown[] = []
@@ -83,13 +110,13 @@ test('the raised row tells the operator the same remedy as the other refusals: d
   assert.match(text, /by hand, then mark this row handled/)
 })
 
-test('the finding is READ ONLY: it touches nothing but the two reads, and the report itself never raises rows', async () => {
+test('the finding is READ ONLY: it touches nothing but reads, and the report itself never raises rows', async () => {
   const { findLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
   const reads: string[] = []
   const readOnly = new Proxy({}, { get: (_t, table: string) => new Proxy({}, { get: (_u, method: string) => {
     if (method !== 'findMany' && method !== 'findFirst') throw new Error(`WRITE ATTEMPTED: ${table}.${method}`)
     reads.push(`${table}.${method}`)
-    return async () => (table === 'accountingSyncLog' ? [{ referenceId: 'lost', payload: plan([refund]), settlementBasis: null }] : null)
+    return async () => (table === 'accountingSyncLog' ? [{ referenceId: 'lost', payload: plan([refund]), settlementBasis: null }] : [])
   } }) }) as never
   assert.equal((await findLostStoreCreditAllocations(readOnly)).length, 1)
   assert.ok(reads.length >= 3)
