@@ -7295,9 +7295,17 @@ async function processCreditNoteAllocation(args: {
       pin.rateDecided = true
       if (payload.settlementRateToBase !== undefined) pin.settlementRateToBase = payload.settlementRateToBase
     } else {
-    const method = refundPaymentMethodOf(facts, refundPlan?.cashEvidence)
+    const paymentMap = await getPaymentAccountMap()
+    // The recorded refund method leads only when it maps to a usable bank account; otherwise the original receipt's method decides, as it always did (no new refusal).
+    let recordedMethodMapped = false
+    if (refundPlan?.cashEvidence === 'RECORDED' && facts.recordedRefundMethod) {
+      const recordedAccount = lookupPaymentAccount(paymentMap, facts.recordedRefundMethod, facts.order.currency)
+      recordedMethodMapped = !!recordedAccount && (await accountingBankAccountBelongsTo(XERO_CONNECTOR, recordedAccount))
+        && !!(await db.accountingAccount.findFirst({ where: { connector: XERO_CONNECTOR, OR: [{ externalAccountId: recordedAccount }, { code: recordedAccount }] }, select: { id: true } }))
+    }
+    const method = refundPaymentMethodOf(facts, refundPlan?.cashEvidence, recordedMethodMapped)
     if (!method) return { success: false, error: 'No payment method is known for this refund (no receipt, refund payment or order payment method), so IMS cannot tell which bank or clearing account it goes out of. Record the refund payment with its method, then retry.' }
-    const mapped = lookupPaymentAccount(await getPaymentAccountMap(), method, facts.order.currency)
+    const mapped = lookupPaymentAccount(paymentMap, method, facts.order.currency)
     if (!mapped) return { success: false, error: `No bank account is mapped for payment method "${method}" in ${facts.order.currency}, so the refund cannot be paid out. Add it to the payment account map in Settings, then retry.` }
     if (!(await accountingBankAccountBelongsTo(XERO_CONNECTOR, mapped))) {
       return { success: false, error: `The account mapped for "${method}:${facts.order.currency}" is not in the synced Xero chart of accounts, so the refund cannot be paid out. Correct the payment account map, then re-sync the chart.` }

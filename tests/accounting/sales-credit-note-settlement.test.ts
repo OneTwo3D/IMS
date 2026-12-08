@@ -115,14 +115,21 @@ test('a deleted refund, or one another row already settled, is not settled again
   assert.equal((planCreditNoteSettlement(facts({ siblingSettled: true })) as { reason: string }).reason, 'ALREADY_SETTLED')
 })
 
-test('a RECORDED refund payment goes out by the recorded method first (BACS refund of a Stripe order), then the original receipt\'s, then the order\'s', () => {
+test('a RECORDED refund payment goes out by the recorded method only when it is one non-blank method that maps to an account', () => {
   const base = facts()
-  const o = { ...base.order, paymentMethod: 'bacs' }
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: 'bacs', order: { ...base.order, paymentMethod: 'stripe' } }, 'RECORDED'), 'bacs')
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: ' paypal ', order: o }, 'RECORDED'), 'paypal')
-  // A blank recorded method falls back to the original receipt, then the order.
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: '  ', order: o }, 'RECORDED'), 'stripe')
-  assert.equal(refundPaymentMethodOf({ ...base, originalReceiptMethod: null, refundPaymentMethod: null, order: { ...base.order, paymentMethod: ' bacs ' } }, 'RECORDED'), 'bacs')
+  const o = { ...base.order, paymentMethod: 'stripe' }
+  const f = (over: Record<string, unknown>) => ({ ...base, originalReceiptMethod: 'stripe', refundPaymentMethod: 'bacs', recordedRefundMethod: 'bacs', order: o, ...over })
+  // Recorded BACS (mapped) on a Stripe order -> BACS.
+  assert.equal(refundPaymentMethodOf(f({}), 'RECORDED', true), 'bacs')
+  assert.equal(refundPaymentMethodOf(f({ recordedRefundMethod: ' bacs ' }), 'RECORDED', true), 'bacs')
+  // Recorded "Card" with no mapped account -> the original receipt (no refusal).
+  assert.equal(refundPaymentMethodOf(f({ refundPaymentMethod: 'Card', recordedRefundMethod: 'Card' }), 'RECORDED', false), 'stripe')
+  assert.equal(refundPaymentMethodOf(f({}), 'RECORDED'), 'stripe')
+  // Payments with different methods (no unanimous method) -> the original receipt.
+  assert.equal(refundPaymentMethodOf(f({ recordedRefundMethod: null }), 'RECORDED', true), 'stripe')
+  // Whitespace method -> the original receipt.
+  assert.equal(refundPaymentMethodOf(f({ refundPaymentMethod: '  ', recordedRefundMethod: '  ' }), 'RECORDED', true), 'stripe')
+  assert.equal(refundPaymentMethodOf(f({ originalReceiptMethod: null, refundPaymentMethod: null, recordedRefundMethod: null }), 'RECORDED', true), 'stripe')
 })
 
 test('a GATEWAY refund (or unknown evidence) goes out by the ORIGINAL receipt\'s method, then the recorded refund payment\'s, then the order\'s', () => {
