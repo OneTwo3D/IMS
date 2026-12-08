@@ -300,6 +300,7 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
               (!('externalTransactionId' in where) || !!log.externalTransactionId),
           )
           .map((log) => ({
+            id: (log as { id?: string }).id,
             referenceId: log.referenceId,
             status: log.status,
             externalTransactionId: log.externalTransactionId ?? null,
@@ -394,6 +395,8 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
         store.activity.push(row)
         return { id: row.id }
       },
+      findMany: async ({ where }: { where: { action: string; entityId: { in: string[] } } }) =>
+        store.activity.filter((row) => (row as { action?: string }).action === where.action && where.entityId.in.includes(String(row.entityId))).map((row) => ({ entityId: row.entityId })),
       findUnique: async ({ where }: { where: { id: string } }) => {
         events.push(`activityLog:findUnique:${where.id}`)
         const found = store.activity.find((row) => row.id === where.id)
@@ -805,6 +808,60 @@ test('a SHADOWED deferral batch is not a posted IMS journal: it is recorded as h
   assert.match(store.activity[0].description ?? '', /held as a shadow: IMS posted no journal for it and the incumbent accounting system owns it/)
   assert.doesNotMatch(store.activity[0].description ?? '', /recorded against this order as/)
   assert.doesNotMatch(store.activity[0].description ?? '', /ACCOUNTING ACTION/)
+})
+
+const OPERATOR_CLOSED_ROW = {
+  referenceType: 'DailyBatch', referenceId: BATCH_REF, type: 'DAILY_BATCH_REVENUE_DEFERRAL',
+  status: 'CANCELLED', settlementBasis: 'OPERATOR_ASSERTION', abandonedBeforeRemoteCall: true, externalTransactionId: null,
+}
+
+test('a deferral batch CLOSED BY AN OPERATOR through the pre-cut-off exit is not a posted IMS journal: no hand-off, worded as closed by an operator', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  // No durable shadow record: the close proves itself through the row (CANCELLED, operator assertion, no id, abandoned before any remote call).
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...OPERATOR_CLOSED_ROW }], shadowRecords: [] })
+  // The durable record the exit wrote in the same transaction as the close.
+  store.activity.push({ id: 'pre-close-1', action: 'accounting_sync_row_pre_cutoff_closed', entityId: 'batch-1', metadata: {} } as never)
+  const last = () => store.activity[store.activity.length - 1]
+
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.handoff : 'x', null, 'no IMS journal, so no ledger hand-off')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchOperatorClosed : null, true)
+  assert.equal(last().metadata.posted, false)
+  assert.equal(last().metadata.deferralBatchOperatorClosed, true)
+  assert.match(last().description ?? '', /closed by an operator, never posted by IMS/)
+  assert.doesNotMatch(last().description ?? '', /posted a manual journal|held as a shadow|recorded against this order as/)
+})
+
+test('an operator-closed batch with NO durable close record (or one that cannot be read) reads as a posted journal', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...OPERATOR_CLOSED_ROW }], shadowRecords: [] })
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchOperatorClosed : null, undefined)
+  assert.equal(store.activity[0].metadata.posted, true)
+})
+
+test('an operator-asserted NOT_POSTED settlement (no abandoned-before-remote-call proof) is still read as a posted journal', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const store = batchStore({ syncLogs: [{ id: 'batch-1', ...OPERATOR_CLOSED_ROW, abandonedBeforeRemoteCall: null }], shadowRecords: [] })
+  const result = await applyWcCouponCorrection(makeTx(store), batchEntry)
+  assert.equal(result.outcome, 'CORRECTED')
+  assert.equal(result.outcome === 'CORRECTED' ? result.posted?.deferralBatchShadowed : null, undefined)
+  assert.equal(store.activity[0].metadata.posted, true)
+})
+
+test('isWcCouponDeferralBatchOperatorClosed: needs an operator close and nothing that may have reached the ledger', async () => {
+  const { isWcCouponDeferralBatchOperatorClosed } = await load()
+  const closed = { ...OPERATOR_CLOSED_ROW } as never
+  const synced = { status: 'SYNCED', settlementBasis: null, externalTransactionId: 'MJ-1', abandonedBeforeRemoteCall: null } as never
+  assert.equal(isWcCouponDeferralBatchOperatorClosed([]), false)
+  assert.equal(isWcCouponDeferralBatchOperatorClosed([closed]), true)
+  assert.equal(isWcCouponDeferralBatchOperatorClosed([closed, synced]), false)
 })
 
 test('a shadow row with NO durable shadow record is not read as held (a pruned posted attempt cannot be ruled out)', async () => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { SHADOWED_OBLIGATION_WHERE, ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
+import { OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import {
   collectAccountingInvariantRows,
   STRANDED_DEFERRAL_PAGE,
@@ -176,6 +177,8 @@ test('[o3d-1e7sl D5] the Group-B evidence check and the operator-asserted report
     { name: 'LIVE_WORK (PENDING)', standing: 'LIVE_WORK', over: { status: 'PENDING', externalTransactionId: null }, evidenced: true, reported: false },
     { name: 'UNKNOWN (FAILED)', standing: 'UNKNOWN', over: { status: 'FAILED', externalTransactionId: null }, evidenced: false, reported: false },
     { name: 'ASSERTED_NOT_POSTED', standing: 'ASSERTED_NOT_POSTED', over: { status: 'CANCELLED', externalTransactionId: null, settlementBasis: 'OPERATOR_ASSERTION' }, evidenced: false, reported: false },
+    // CLOSED BY AN OPERATOR through the pre-cut-off exit (proven never sent): the same standing as the row above it, and explained like a shadow.
+    { name: 'OPERATOR-CLOSED PRE-CUTOFF', standing: 'ASSERTED_NOT_POSTED', over: { status: 'CANCELLED', externalTransactionId: null, settlementBasis: 'OPERATOR_ASSERTION', abandonedBeforeRemoteCall: true }, evidenced: true, reported: false },
     { name: 'PROVEN_NOT_POSTED', standing: 'PROVEN_NOT_POSTED', over: { status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: true }, evidenced: false, reported: false },
     // THE PRODUCER-SIDE HOLD'S SHADOW: the same standing as the row above and the opposite answer. The batch was shadowed,
     // not lost: the shadow is the record that the obligation was seen and deliberately not produced, so the shipment is
@@ -855,6 +858,7 @@ test('accounting row collection selects staged orders, posted shipments, and syn
         { status: 'FAILED' },
         { status: { in: ['PENDING', 'PROCESSING', 'SYNCED'] } },
         SHADOWED_OBLIGATION_WHERE,
+        OPERATOR_CLOSED_PRE_CUTOFF_WHERE,
       ],
     },
   )
