@@ -4,6 +4,9 @@ import { listGiftCardLinesToResolve } from '@/app/actions/gift-card-line-resolut
 import { listRefundDeleteTasks, listWmsOperatorTasks } from '@/app/actions/wms-operator-tasks'
 import { listShopRefundTasks } from '@/app/actions/shop-refund-tasks'
 import { listWcOrderDivergences } from '@/app/actions/wc-order-divergences'
+import { getSession } from '@/lib/auth/server'
+import { listWcDeletedOrderHolds } from '@/app/actions/wc-dirty-order-deleted'
+import { WcDeletedOrderHoldsSection } from './wc-deleted-order-holds-section'
 import { ExceptionsClient } from './exceptions-client'
 import { GiftCardLinesSection } from './gift-card-lines-section'
 import { WmsOperatorTasksSection } from './wms-operator-tasks-section'
@@ -21,7 +24,7 @@ export const dynamic = 'force-dynamic'
 
 export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string }> }) {
   const { gcPage, wqPage, srPage, rdPage } = await searchParams
-  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage] = await Promise.all([
+  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session] = await Promise.all([
     getExceptionInboxData(),
     listGiftCardLinesToResolve(Number.parseInt(gcPage ?? '0', 10) || 0),
     listWmsOperatorTasks(Number.parseInt(wqPage ?? '0', 10) || 0),
@@ -29,6 +32,8 @@ export default async function SyncExceptionsPage({ searchParams }: { searchParam
     listRefusedActions(),
     listWcOrderDivergences(),
     listRefundDeleteTasks(Number.parseInt(rdPage ?? '0', 10) || 0),
+    listWcDeletedOrderHolds(),
+    getSession(),
   ])
   return (
     <div className="space-y-4">
@@ -36,6 +41,7 @@ export default async function SyncExceptionsPage({ searchParams }: { searchParam
       <ShopRefundTasksSection data={shopRefundPage} />
       <WmsOperatorTasksSection data={operatorTaskPage} />
       <RefusedActionsSection data={refusedActionPage} />
+      <WcDeletedOrderHoldsSection data={deletedHoldPage} isAdmin={session?.user?.role === 'ADMIN'} />
       <WcOrderDivergencesSection data={divergencePage} />
       <GiftCardLinesSection data={giftCardPage} />
       <ExceptionsClient data={data} />

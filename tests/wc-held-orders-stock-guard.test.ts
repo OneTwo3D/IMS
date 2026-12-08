@@ -11,13 +11,14 @@ import {
   WC_ORDER_RESET_MARKER_KEY,
   WC_COMPLETED_HISTORY_COVERED_KEY,
   WC_DIRTY_MAX_FETCH_PER_RUN,
+  WC_DIRTY_MAX_CONFIRM_PER_RUN,
   type DirtyOrderInput,
   WC_HELD_ORDERS_MAX_PAGES,
   WC_HELD_ORDERS_PAGE_SIZE,
   type HeldProductRef,
   type WcHeldUnitsDeps,
 } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
-import { buildStockMaps, persistCoveredHistoryBoundary } from '@/lib/connectors/woocommerce/sync/stock-sync'
+import { buildStockMaps, isWcOrderNotFoundError, persistCoveredHistoryBoundary } from '@/lib/connectors/woocommerce/sync/stock-sync'
 
 const simple = (id: string, ext: number, sku = id): HeldProductRef => ({ id, sku, type: 'SIMPLE', externalProductId: ext, components: [] })
 const order = (id: number, ...lines: [number, number, number][]) => ({
@@ -528,4 +529,79 @@ test('a save to another store deletes the dirty entries; a same-store key rotati
   assert.ok(reset.includes(rebind) && !reset.includes('wcStockDirtyOrder.deleteMany'))
   assert.equal([...src.matchAll(/WC_SETTINGS_VERSION_KEY, value: nextVersion/g)].length, 2, 'and there is no third bump this misses')
   assert.ok(src.indexOf('async function resetWcProductIdCache') < src.lastIndexOf('updateMany({ data: { syncVersion: nextVersion } })'))
+})
+
+// --- a hard-deleted Woo order: a confirmed by-id 404 is recorded, never cleared by the guard ---
+
+test('a by-id 404 for a dirty order the list did not return is recorded as confirmed deleted; the entry is still charged/held and NOT settled', async () => {
+  const base = dirtyDeps({ dirty: {} })
+  const asked: string[] = []
+  const d = { ...base.d, fetchOrderById: async (id: string) => { asked.push(id); return { error: 'WC API error: 404 woocommerce_rest_shop_order_invalid_id: Invalid ID.', notFound: true } } }
+  const r = await loadWcHeldUnitsByProduct(d, BOUND, fresh('9'))
+  assert.ok(r.ok)
+  assert.deepEqual(r.deletedConfirmedDirty, ['9'])
+  assert.deepEqual(asked, ['9'])
+  assert.equal(r.incomplete, true, 'positive pushes stay held')
+  assert.deepEqual(r.settledDirtyWcOrderIds, [], 'nothing clears automatically')
+})
+
+test('a 5xx or timeout on the by-id read, or an entry already flagged, records nothing and behaves as before', async () => {
+  const base = dirtyDeps({ dirty: {} })
+  for (const failure of [
+    async () => ({ error: 'WC API error: 503 Service Unavailable', notFound: false }),
+    async () => ({ error: 'WC fetch threw: TimeoutError: timed out' }),
+    async () => { throw new Error('boom') },
+  ]) {
+    const r = await loadWcHeldUnitsByProduct({ ...base.d, fetchOrderById: failure }, BOUND, fresh('9'))
+    assert.ok(r.ok)
+    assert.deepEqual(r.deletedConfirmedDirty, [])
+    assert.equal(r.incomplete, true)
+    assert.deepEqual(r.settledDirtyWcOrderIds, [])
+  }
+  let calls = 0
+  const flagged = await loadWcHeldUnitsByProduct({ ...base.d, fetchOrderById: async () => { calls++; return { notFound: true } } }, BOUND, [{ wcOrderId: '9', snapshot: null, deletedConfirmed: true }])
+  assert.equal(calls, 0, 'a flagged entry is not asked again')
+  assert.deepEqual(flagged.ok && flagged.deletedConfirmedDirty, [])
+  // the whole list read failing is not a confirmation either
+  let asked = 0
+  const listFailed = await loadWcHeldUnitsByProduct({ ...dirtyDeps({ includeError: 'WC API error: 404 rest_no_route' }).d, fetchOrderById: async () => { asked++; return { notFound: true } } }, BOUND, fresh('9'))
+  assert.equal(asked, 0)
+  assert.deepEqual(listFailed.ok && listFailed.deletedConfirmedDirty, [])
+})
+
+test('by-id confirmations are capped per run and a held order the list returns is never asked about', async () => {
+  const ids = Array.from({ length: WC_DIRTY_MAX_CONFIRM_PER_RUN + 10 }, (_, i) => String(100 + i))
+  let asked = 0
+  const d = { ...dirtyDeps({ dirty: {} }).d, fetchOrderById: async () => { asked++; return { notFound: true } } }
+  const r = await loadWcHeldUnitsByProduct(d, BOUND, fresh(...ids))
+  assert.equal(asked, WC_DIRTY_MAX_CONFIRM_PER_RUN)
+  assert.ok(r.ok && r.deletedConfirmedDirty.length === WC_DIRTY_MAX_CONFIRM_PER_RUN)
+  asked = 0
+  const held = await loadWcHeldUnitsByProduct({ ...dirtyDeps({ dirty: { '9': heldOrder(9, 'completed', [11, 0, 3]) } }).d, fetchOrderById: async () => { asked++; return { notFound: true } } }, BOUND, fresh('9'))
+  assert.equal(asked, 0)
+  assert.ok(held.ok && held.deletedConfirmedDirty.length === 0)
+})
+
+test('only the explicit order-id 404 counts as "no such order"', () => {
+  assert.equal(isWcOrderNotFoundError('WC API error: 404 woocommerce_rest_shop_order_invalid_id: Invalid ID.'), true)
+  assert.equal(isWcOrderNotFoundError('WC API error: 404 rest_no_route: No route was found'), false, 'a wrong base URL is not a deletion')
+  assert.equal(isWcOrderNotFoundError('WC API error: 503 woocommerce_rest_shop_order_invalid_id'), false)
+  assert.equal(isWcOrderNotFoundError('WC API error: 500 Internal'), false)
+  assert.equal(isWcOrderNotFoundError('WC fetch threw: TimeoutError'), false)
+})
+
+test('a flagged entry WooCommerce returns live is reported so its flag is cleared; a by-id answer that is not a 404 is reported as asked (budget rotation)', async () => {
+  const live = await loadWcHeldUnitsByProduct(dirtyDeps({ dirty: { '9': heldOrder(9, 'processing', [11, 0, 3]) } }).d, BOUND, [{ wcOrderId: '9', snapshot: null, deletedConfirmed: true }])
+  assert.ok(live.ok)
+  assert.deepEqual(live.deletedFlagClearedDirty, ['9'])
+  const trashed = await loadWcHeldUnitsByProduct({ ...dirtyDeps({ dirty: {} }).d, fetchOrderById: async () => ({ data: { status: 'trash' } }) }, BOUND, fresh('9'))
+  assert.ok(trashed.ok)
+  assert.deepEqual(trashed.byIdAskedDirty, ['9'])
+  assert.deepEqual(trashed.deletedConfirmedDirty, [])
+})
+
+test('the units acknowledgement is needed for every status the guard charges and for an unknown one, not for a status WooCommerce already restored', async () => {
+  const { dirtyOrderNeedsUnitsAcknowledgement } = await import('@/lib/connectors/woocommerce/sync/stock-dirty-orders')
+  for (const s of ['completed', 'processing', 'on-hold', null]) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), true, String(s))
+  for (const s of ['cancelled', 'refunded', 'failed', 'pending']) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), false, s)
 })

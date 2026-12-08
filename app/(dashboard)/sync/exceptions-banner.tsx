@@ -33,6 +33,7 @@ export function ExceptionsBanner({ summary }: { summary: ExceptionInboxSummary }
     summary.wmsOperatorTasksOpen > 0 ? `${summary.wmsOperatorTasksOpen} operator task(s) to action (warehouse queries, refunds to make in WooCommerce, refund deletes)` : null,
     summary.refusedActionsOpen > 0 ? `${summary.refusedActionsOpen} refused or stalled action(s)` : null,
     summary.wcOrderDivergencesOpen > 0 ? `${summary.wcOrderDivergencesOpen} WooCommerce order(s) that no longer match IMS` : null,
+    summary.wcDeletedOrderHoldsOpen > 0 ? `${summary.wcDeletedOrderHoldsOpen} WooCommerce order(s) deleted there that still hold stock pushes` : null,
     summary.orderReconcileDrift > 0 ? `${summary.orderReconcileDrift} order reconcile drift(s)` : null,
   ].filter(Boolean)
 

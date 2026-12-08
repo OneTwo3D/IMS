@@ -182,7 +182,7 @@ export type HeldProductRef = {
 /** What a dirty entry remembers of its WooCommerce order: the status and the line quantities, as last read live. */
 export type DirtyOrderSnapshot = { wcOrderId: string; status: string; lines: HeldLine[] }
 /** A dirty entry as the loader receives it, in the order it should be refreshed; `snapshot` is null when it was never read live. */
-export type DirtyOrderInput = { wcOrderId: string; snapshot: { status: string; lines: HeldLine[] } | null }
+export type DirtyOrderInput = { wcOrderId: string; snapshot: { status: string; lines: HeldLine[] } | null; /** True once a by-id read confirmed WooCommerce no longer has the order (stock-dirty-orders.ts); it is not asked again. */ deletedConfirmed?: boolean }
 
 export type WcHeldUnitsResult =
   | {
@@ -203,6 +203,15 @@ export type WcHeldUnitsResult =
       settledDirtyWcOrderIds: string[]
       /** Dirty orders read live this run and still held: what the caller remembers on the entry (see DIRTY ORDERS). */
       refreshedDirty: DirtyOrderSnapshot[]
+      /**
+       * Dirty orders WooCommerce answered a by-id read for with "no such order" (a confirmed 404, never a timeout or 5xx). The caller RECORDS this
+       * on the entry so an operator can confirm the deletion; the entry is NOT settled and keeps holding positive pushes until they do.
+       */
+      deletedConfirmedDirty: string[]
+      /** Flagged entries WooCommerce returned live this run: the caller clears the flag (the order exists after all). */
+      deletedFlagClearedDirty: string[]
+      /** Entries asked by id this run without a confirmed 404 (trashed, failed read): the caller stamps them checked so the budget rotates. */
+      byIdAskedDirty: string[]
     }
   | { ok: false; reason: string }
 
@@ -218,7 +227,16 @@ export type WcHeldUnitsDeps = {
   findProducts: (externalIds: number[], skus: string[]) => Promise<HeldProductRef[]>
   /** IMS product ids of the variations (children) of these WooCommerce parent product ids. */
   findVariationIdsByParentExternalId: (parentExternalIds: number[]) => Promise<string[]>
+  /**
+   * One order by id (`/orders/{id}`), used only for a dirty order the `include` read did not return. `notFound` is true ONLY for the store's
+   * explicit "no such order" answer (HTTP 404 carrying the order-id error code); every other failure, a timeout, a 5xx, a 404 from a missing
+   * route, is `error` with `notFound` false. Optional: without it nothing is ever confirmed deleted.
+   */
+  fetchOrderById?: (wcOrderId: string) => Promise<{ data?: unknown; error?: string; notFound?: boolean }>
 }
+
+/** By-id confirmations per run: the entries it asks about are only those the list read did not return, and a flagged one is never asked again. */
+export const WC_DIRTY_MAX_CONFIRM_PER_RUN = 25
 
 function toLines(order: WcFullOrder): HeldLine[] | null {
   if (!Array.isArray(order.line_items)) return null
@@ -377,6 +395,8 @@ async function walkOrders(deps: WcHeldUnitsDeps, label: string, filter: Record<s
 }
 
 const HOLDING_OR_COMPLETED = new Set<string>([...WC_STOCK_HOLDING_ORDER_STATUSES, 'completed'])
+/** The statuses the dirty-order guard charges (units taken off by WooCommerce that deleting the order does not give back). */
+export const WC_HELD_STATUS_SET: ReadonlySet<string> = HOLDING_OR_COMPLETED
 
 const pseudoOrder = (id: string, snapshot: { status: string; lines: HeldLine[] }): WcFullOrder => ({
   id: Number(id),
@@ -397,6 +417,9 @@ async function recheckDirtyOrders(
   pending: Set<string>,
   refreshed: DirtyOrderSnapshot[],
   reasons: string[],
+  deletedConfirmed: string[],
+  flagCleared: string[],
+  byIdAsked: string[],
 ): Promise<void> {
   const seen = new Set<string>()
   const entries = dirtyInput.filter((e) => e.wcOrderId !== '' && !seen.has(e.wcOrderId) && seen.add(e.wcOrderId))
@@ -412,6 +435,7 @@ async function recheckDirtyOrders(
       have.add(e.wcOrderId)
     }
   }
+  let confirmBudget = WC_DIRTY_MAX_CONFIRM_PER_RUN
   const slice = entries.slice(0, WC_DIRTY_MAX_FETCH_PER_RUN)
   for (const e of entries.slice(WC_DIRTY_MAX_FETCH_PER_RUN)) fromSnapshot(e)
   for (let i = 0; i < slice.length; i += WC_DIRTY_FETCH_BATCH) {
@@ -434,11 +458,25 @@ async function recheckDirtyOrders(
     for (const o of response.data as WcFullOrder[]) returned.set(String(o?.id ?? ''), o)
     for (const e of batch) {
       const order = returned.get(e.wcOrderId)
-      if (!order) { fromSnapshot(e); continue }
+      if (!order) {
+        // The list read succeeded and did not return it: a hard-deleted order looks exactly like this. Ask by id, ONCE, to tell a confirmed
+        // "no such order" from anything else; either way the entry is charged exactly as before (nothing is settled here).
+        if (deps.fetchOrderById && !e.deletedConfirmed && confirmBudget > 0) {
+          confirmBudget--
+          try {
+            const byId = await deps.fetchOrderById(e.wcOrderId)
+            if (byId.notFound === true) deletedConfirmed.push(e.wcOrderId)
+            else byIdAsked.push(e.wcOrderId)
+          } catch { /* a failed confirmation is a fetch failure: the entry behaves as it always did */ }
+        }
+        fromSnapshot(e)
+        continue
+      }
       if (!HOLDING_OR_COMPLETED.has(String(order.status))) {
         settled.add(e.wcOrderId)
         continue
       }
+      if (e.deletedConfirmed) flagCleared.push(e.wcOrderId)
       pending.add(e.wcOrderId)
       const lines = toLines(order)
       if (lines !== null) refreshed.push({ wcOrderId: e.wcOrderId, status: String(order.status), lines })
@@ -470,7 +508,10 @@ export async function loadWcHeldUnitsByProduct(
   const settledDirty = new Set<string>()
   const pendingDirty = new Set<string>()
   const refreshedDirty: DirtyOrderSnapshot[] = []
-  await recheckDirtyOrders(deps, dirtyOrders, orders, settledDirty, pendingDirty, refreshedDirty, incompleteReasons)
+  const deletedConfirmedDirty: string[] = []
+  const deletedFlagClearedDirty: string[] = []
+  const byIdAskedDirty: string[] = []
+  await recheckDirtyOrders(deps, dirtyOrders, orders, settledDirty, pendingDirty, refreshedDirty, incompleteReasons, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty)
   const truncated = incompleteReasons.length > 0
   const completedIds = new Set(completed.orders.map((o) => String(o?.id ?? '')))
   let completedSettled = true
@@ -491,7 +532,7 @@ export async function loadWcHeldUnitsByProduct(
   const blockedProductIds = new Set<string>()
   if (allLines.length === 0) {
     for (const id of pendingDirty) settledDirty.add(id) // held but nothing on it: nothing to charge
-    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty }
+    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
   }
 
   const externalIds = [...new Set(allLines.flatMap((l) => [l.variationId, l.productId]).filter((n) => n > 0))]
@@ -512,5 +553,5 @@ export async function loadWcHeldUnitsByProduct(
   if (unresolvedParents.size > 0) {
     for (const id of await deps.findVariationIdsByParentExternalId([...unresolvedParents])) blockedProductIds.add(id)
   }
-  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty }
+  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
 }
