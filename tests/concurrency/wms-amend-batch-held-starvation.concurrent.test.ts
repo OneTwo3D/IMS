@@ -19,7 +19,7 @@ const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 test('30 held links + 1 normal due amendment: the normal one is in the first 25; held links back off, and a held link past its backoff or whose order changed is selected again', SKIP, async (t) => {
   loadEnv()
   const { db } = await import('@/lib/db')
-  const { createPrismaWmsOrderPushPort, HELD_AMEND_BACKOFF_MS } = await import('@/lib/domain/wms/order-push-sweep')
+  const { createPrismaWmsOrderPushPort, HELD_AMEND_BACKOFF_MS, HELD_ITEMS_ERROR_PREFIX } = await import('@/lib/domain/wms/order-push-sweep')
   const tag = `ha${randomUUID().slice(0, 8)}`
   const connector = `test-held-amend-${tag}`
   const ids: string[] = []
@@ -32,14 +32,14 @@ test('30 held links + 1 normal due amendment: the normal one is in the first 25;
     // updatedAt is @updatedAt: pin it with a raw write after the create.
     await db.$executeRaw`UPDATE sales_orders SET "updatedAt" = ${opts.updatedAt} WHERE id = ${id}`
     const link = await db.wmsOrderPushLink.create({
-      data: { orderId: id, connector, state: 'SYNCED', externalOrderId: `ext-${id}`, externalOrderNumber: 'MS-1', pushedAt: longAgo, lastAttemptAt: opts.lastAttemptAt ?? null, headerAppliedDigest: opts.held ? 'digest-1' : null },
+      data: { orderId: id, connector, state: 'SYNCED', externalOrderId: `ext-${id}`, externalOrderNumber: 'MS-1', pushedAt: longAgo, lastAttemptAt: opts.lastAttemptAt ?? null, headerAppliedDigest: opts.held ? 'digest-1' : null, lastError: opts.held ? `${HELD_ITEMS_ERROR_PREFIX}kit is not a bundle (yet)` : null },
     })
     return { id, linkId: link.id }
   }
   const port = createPrismaWmsOrderPushPort()
   // The held links' orders are OLDER than the normal one, so on the old ordering they filled the whole batch.
   const held: Array<{ id: string; linkId: string }> = []
-  for (let i = 0; i < 30; i++) held.push(await seed(`h${i}`, { updatedAt: new Date(Date.now() - 3 * 3600_000 - i * 1000), held: true }))
+  for (let i = 0; i < 30; i++) held.push(await seed(`h${i}`, { updatedAt: new Date(Date.now() - 3 * 3600_000 - i * 1000), held: true, lastAttemptAt: new Date(Date.now() - 2 * 3600_000) }))
   const normal = await seed('n', { updatedAt: new Date(Date.now() - 3600_000), held: false })
 
   const first = (await port.updatableLinks(connector, 25)).map((l) => l.id)
@@ -61,7 +61,28 @@ test('30 held links + 1 normal due amendment: the normal one is in the first 25;
   await db.$executeRaw`UPDATE sales_orders SET "updatedAt" = ${new Date(Date.now() + 1000)} WHERE id = ${held[5]!.id}`
   assert.deepEqual((await port.updatableLinks(connector, 25)).map((l) => l.id).sort(), [held[3]!.linkId, held[5]!.linkId].sort())
 
-  // Among held links the least recently attempted comes first.
+  // A held link whose order changed after its last attempt (held[5]) is an ordinary amendment: it is not queued behind the others.
+  // Among the held links proper, the least recently attempted comes first.
   await db.wmsOrderPushLink.update({ where: { id: held[7]!.linkId }, data: { lastAttemptAt: new Date(Date.now() - HELD_AMEND_BACKOFF_MS - 3600_000) } })
-  assert.deepEqual((await port.updatableLinks(connector, 1)).map((l) => l.id), [held[7]!.linkId])
+  assert.deepEqual((await port.updatableLinks(connector, 2)).map((l) => l.id).sort(), [held[5]!.linkId, held[7]!.linkId].sort(), 'the changed held order and the longest-waiting held link come first')
+  assert.deepEqual((await port.updatableLinks(connector, 1)).map((l) => l.id), [held[5]!.linkId])
+
+  // The scope mark: written BEFORE the last attempt it is not a new change (still backed off); written AFTER it, it is selected. (Flag-independent: a MIXED link.)
+  const h10 = held[10]!.linkId
+  await db.wmsOrderPushLink.update({ where: { id: h10 }, data: { scopeMode: 'MIXED', scopeDirtyAt: new Date(Date.now() - 10_000), lastAttemptAt: new Date() } })
+  assert.ok(!(await port.updatableLinks(connector, 50)).some((l) => l.id === h10), 'dirtied before the last attempt: still backed off')
+  await db.wmsOrderPushLink.update({ where: { id: h10 }, data: { scopeDirtyAt: new Date(Date.now() + 5_000) } })
+  assert.ok((await port.updatableLinks(connector, 50)).some((l) => l.id === h10), 'dirtied after the last attempt: selected')
+
+  // A transient failure (the last attempt overwrote lastError): retried on the next sweep, no backoff.
+  const h12 = held[12]!.linkId
+  await db.wmsOrderPushLink.update({ where: { id: h12 }, data: { lastAttemptAt: new Date(), lastError: 'Mintsoft returned 503' } })
+  assert.ok((await port.updatableLinks(connector, 50)).some((l) => l.id === h12), 'a failed attempt is retried next sweep')
+
+  // The sweep's injected clock decides the backoff, not the wall clock.
+  const h14 = held[14]!.linkId
+  await db.wmsOrderPushLink.update({ where: { id: h14 }, data: { lastAttemptAt: new Date() } })
+  assert.ok(!(await port.updatableLinks(connector, 50)).some((l) => l.id === h14))
+  const later = new Date(Date.now() + HELD_AMEND_BACKOFF_MS + 60_000)
+  assert.ok((await port.updatableLinks(connector, 50, undefined, later)).some((l) => l.id === h14), 'with a later injected clock the backoff has expired')
 })
