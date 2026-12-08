@@ -1155,6 +1155,8 @@ async function getMintsoftWebhookQueueHealth(now: Date = new Date()): Promise<He
         where: {
           connector: 'mintsoft',
           processedAt: null,
+          // An event an operator discarded is closed for good: it must not keep the queue amber.
+          processingStatus: { not: 'DISCARDED' },
         },
         orderBy: { receivedAt: 'asc' },
         select: { receivedAt: true },

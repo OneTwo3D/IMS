@@ -60,6 +60,7 @@ import {
   recordWithdrawnDespatch,
   runPostMaintenanceRecheckNow,
   replayDeadReceiptEvent,
+  discardHeldUnknownAsnEvent,
   replayDeadWebhookEvent,
   replayDeadShoppingWebhookEvent,
   replayOutboxException,
@@ -558,6 +559,49 @@ export function ExceptionsClient({ data }: Props) {
                         <RotateCcw className="h-3 w-3 mr-1" />Replay
                       </Button>
                     )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Card>
+      ) : null}
+
+      {data.heldUnknownAsnEvents.length > 0 ? (
+        <Card id="held-unknown-asn" className="p-4 space-y-3 scroll-mt-4">
+          <SectionHeading
+            title={`WMS booked-in events — ASN unknown while creation is held (${data.summary.heldUnknownAsnEvents})`}
+            detail="The warehouse booked in an ASN IMS does not know while ASN creation from IMS is held, so it was probably made by hand in the warehouse's system. Nothing is applied to IMS stock and the event waits (it is not dead-lettered). It clears itself if the ASN becomes known to IMS. Discard (Admin only) closes it for good without applying the receipt and writes nothing to the warehouse: do it once you have tied those goods out by hand, so it does not turn into a dead letter when ASN creation goes live."
+            shown={data.heldUnknownAsnEvents.length}
+            total={data.summary.heldUnknownAsnEvents}
+          />
+          <Table containerClassName="rounded-lg border" className="min-w-[640px]">
+            <TableHeader className="bg-muted/40">
+              <TableRow>
+                <TableHead>Event</TableHead>
+                <TableHead>ASN</TableHead>
+                <TableHead>Received</TableHead>
+                <TableHead>Next look</TableHead>
+                <TableHead className="text-right">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data.heldUnknownAsnEvents.map((row) => (
+                <TableRow key={row.id}>
+                  <TableCell className="text-xs font-mono">{row.externalEventId}</TableCell>
+                  <TableCell className="text-xs">{row.externalAsnId ?? '—'}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.receivedAt)}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{row.nextRetryAt ? formatDateTime(row.nextRetryAt) : '—'}</TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isPending}
+                      onClick={() => runAction(() => discardHeldUnknownAsnEvent(row.id), 'Event discarded; its receipt was not applied.')}
+                    >
+                      <XCircle className="h-3 w-3 mr-1" />Discard
+                    </Button>
                   </TableCell>
                 </TableRow>
               ))}

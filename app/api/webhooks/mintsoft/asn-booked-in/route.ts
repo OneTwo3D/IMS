@@ -277,12 +277,15 @@ export async function handleMintsoftBookedInWebhook(
   )
 
   if (result.status === 'duplicate') {
+    const discarded = 'discarded' in result && result.discarded === true
     await dependencies.logActivity({
       entityType: 'SYNC',
       entityId: result.eventId,
       tag: 'sync',
       action: 'mintsoft_webhook_duplicate_ignored',
-      description: 'Ignored duplicate Mintsoft ASN webhook after successful processing',
+      description: discarded
+        ? 'Ignored duplicate Mintsoft ASN webhook for an event an operator discarded (its receipt was never applied)'
+        : 'Ignored duplicate Mintsoft ASN webhook after successful processing',
       metadata: { externalEventId, externalAsnId },
       resolveUser: false,
     })

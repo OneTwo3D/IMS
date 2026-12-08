@@ -2557,7 +2557,7 @@ export const ASN_SHADOW_RECENT_RECEIPT_DAYS = 14
 /**
  * While ASN creation is shadowed, IMS cannot see the ASNs made by hand. The only way IMS on-hand runs ahead of the warehouse through receipt timing is
  * an IMS-side receipt (purchase order or transfer) into this warehouse that the warehouse has not booked in: a purchase-order line PART received
- * (0 < received < ordered, order not cancelled or closed) with this warehouse as destination, a transfer line in transit to it with something received, or a receipt movement
+ * (0 < received < ordered, order not cancelled or closed) with a receipt line booked into this warehouse (the receipt line's warehouse, not the order's destination), a transfer line in transit to it with something received, or a receipt movement
  * into it within ASN_SHADOW_RECENT_RECEIPT_DAYS. Returns the shadow notice for such a product and null otherwise (including when ASN creation is live),
  * so every other product aligns down exactly as it does without the hold.
  */
@@ -2565,11 +2565,21 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
   const notice = mintsoftAsnCreateShadowNotice()
   if (!notice) return null
   const since = new Date(now.getTime() - ASN_SHADOW_RECENT_RECEIPT_DAYS * 24 * 60 * 60 * 1000)
-  const [poLines, transferLine, recent] = await Promise.all([
-    db.purchaseOrderLine.findMany({
-      where: { productId, qtyReceived: { gt: 0 }, po: { destinationWarehouseId: warehouseId, status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'] } } },
-      select: { qty: true, qtyReceived: true },
-      take: 200,
+  const [openPoReceipt, transferLine, recent] = await Promise.all([
+    // Receipts land in the warehouse chosen on each receipt line (the PO header's destination is only the fallback for a line with none), so key on those.
+    // Filtered in SQL to a PART-received PO line (0 < received < ordered) of an order still outstanding, so one row is all that is needed and no cap can hide it.
+    db.purchaseReceiptLine.findFirst({
+      where: {
+        qtyReceived: { gt: 0 },
+        OR: [{ warehouseId }, { warehouseId: null, receipt: { po: { destinationWarehouseId: warehouseId } } }],
+        poLine: {
+          productId,
+          qtyReceived: { gt: 0, lt: db.purchaseOrderLine.fields.qty },
+          po: { status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'] } },
+        },
+      },
+      orderBy: { id: 'asc' },
+      select: { id: true },
     }),
     db.stockTransferLine.findFirst({
       where: { productId, qtyReceived: { gt: 0 }, transfer: { toWarehouseId: warehouseId, status: 'IN_TRANSIT' } },
@@ -2580,8 +2590,7 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
       select: { id: true },
     }),
   ])
-  const openPo = poLines.some((line) => Number(line.qtyReceived) < Number(line.qty))
-  return openPo || transferLine || recent ? notice : null
+  return openPoReceipt || transferLine || recent ? notice : null
 }
 
 /**

@@ -323,6 +323,7 @@ test('Mintsoft webhook repository factory accepts injected storage and audits re
   assert.deepEqual((updateArgs[0] as { where?: unknown }).where, {
     id: 'event-dead',
     processedAt: null,
+    processingStatus: { not: 'DISCARDED' },
   })
   assert.equal(activityLogs.length, 1)
   const activityLog = activityLogs[0] as { action?: string; metadata?: Record<string, unknown> }

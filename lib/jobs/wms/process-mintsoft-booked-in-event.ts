@@ -132,7 +132,7 @@ export function createMintsoftWebhookEventRepository(
             externalEventId: eventExternalId,
           },
         },
-        select: { id: true, processedAt: true },
+        select: { id: true, processedAt: true, processingStatus: true },
       })
     },
     async updatePendingEvent(id, input: PersistMintsoftWebhookEventInput) {
@@ -151,6 +151,8 @@ export function createMintsoftWebhookEventRepository(
         where: {
           id,
           processedAt: null,
+          // Closed by an operator: a redelivery must not reopen it (the race with the discard action).
+          processingStatus: { not: WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded },
         },
         data: {
           externalAsnId: input.externalAsnId,

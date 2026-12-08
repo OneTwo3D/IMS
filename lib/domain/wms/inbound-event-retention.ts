@@ -42,6 +42,13 @@ import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-ev
 export const RESOLVED_INBOUND_EVENT_STATUS = WMS_INBOUND_EVENT_PROCESSING_STATUS.processed
 
 /**
+ * DISCARDED: terminal, but the effect was deliberately NOT applied (an operator closed the held unknown-ASN event). It is neither unresolved (nothing is
+ * outstanding, no sweep or replay touches it) nor compacted: it has no resolved timestamp to age by, and its payload is the only record of what the warehouse
+ * said, kept on purpose (rare, one row per discarded event). Listed here so the vocabulary is stated whole.
+ */
+export const TERMINAL_UNAPPLIED_INBOUND_EVENT_STATUSES = [WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded] as const
+
+/**
  * Every state that is NOT resolved. Exported so a test can assert the compaction predicate against
  * the whole vocabulary rather than the two or three cases someone happened to think of.
  */

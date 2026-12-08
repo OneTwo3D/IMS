@@ -79,7 +79,8 @@ import {
 } from '@/lib/domain/accounting/posting-mark-handled'
 import { claimLogDescription, handPostInstruction, handPostOrderFor, markLogDescription, markNotice, releaseLogDescription, releaseNotice, withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { DEAD_SHOPPING_WEBHOOK_WHERE, buildDeadShoppingWebhookReplayData, buildDeadShoppingWebhookReplayWhere } from '@/lib/domain/shopping-webhook-exception'
-import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
+import { discardHeldUnknownAsnEventRow } from '@/lib/domain/wms/held-unknown-asn-discard'
+import { freshAuthFailureResult, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import {
   IntegrationOutboxAdminError,
   listIntegrationOutboxAdminRows,
@@ -92,6 +93,8 @@ import {
   DEAD_RECEIPT_EVENT_STATUS,
   buildDeadReceiptEventReplayData,
   buildDeadReceiptEventReplayWhere,
+  buildHeldUnknownAsnEventDiscardData,
+  buildHeldUnknownAsnEventWhere,
 } from '@/lib/domain/wms/exception-inbox'
 import { syncRefundsForOrder } from '@/lib/connectors/woocommerce/sync/refund-sync'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
@@ -468,6 +471,15 @@ export type OutboxFailureRow = {
   attempts: number
   lastError: string | null
   updatedAt: string
+}
+
+/** A booked-in event waiting for an ASN IMS does not know while ASN creation is held (see buildHeldUnknownAsnEventWhere). */
+export type HeldUnknownAsnEventRow = {
+  id: string
+  externalEventId: string
+  externalAsnId: string | null
+  receivedAt: string
+  nextRetryAt: string | null
 }
 
 export type DeadReceiptEventRow = {
@@ -911,6 +923,8 @@ export type ExceptionInboxSummary = {
   wmsPushDeadLetters: number
   outboxFailures: number
   deadReceiptEvents: number
+  /** Booked-in events waiting because their ASN is unknown to IMS while ASN creation is held (counted in the total until an Admin discards them or the ASN is known). */
+  heldUnknownAsnEvents: number
   refundSyncParks: number
   /** o3d-pnc8p: open fee repayments, a record of their own (counted in the total until a person acknowledges the repayment applied). */
   openFeeRepayments: number
@@ -977,6 +991,7 @@ export type ExceptionInboxData = {
   wmsPushDeadLetters: WmsPushDeadLetterRow[]
   outboxFailures: OutboxFailureRow[]
   deadReceiptEvents: DeadReceiptEventRow[]
+  heldUnknownAsnEvents: HeldUnknownAsnEventRow[]
   refundSyncParks: RefundSyncParkRow[]
   openFeeRepayments: OpenFeeRepaymentRow[]
   creditNoteDuplicateHolds: CreditNoteDuplicateHoldRow[]
@@ -1365,13 +1380,14 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
   // host's. Read before the batch because the predicate is built from it; `null` (unreadable clock)
   // means no grace at all, which lists every marked row — noise in the safe direction.
   const followUpDatabaseNow = await readFollowUpObligationDatabaseNow(db)
-  const [wmsPushDeadLetters, outboxFailures, deadReceipts, deadWebhooks, deadShoppingWebhooks, refundSyncParks, pennyMismatches, stuckDispatches, orderReconcileDrift, productStructureConflicts, wcOrderEdits, blockedWcOrders, wcCompletionRefusals, doublePostageFlags, driftIncidents, accountingFollowUpObligations, outstandingPostingRefusals, unconfirmedPostingRefusals, handPostClaims] = await Promise.all([
+  const [wmsPushDeadLetters, outboxFailures, deadReceipts, heldUnknownAsnEvents, deadWebhooks, deadShoppingWebhooks, refundSyncParks, pennyMismatches, stuckDispatches, orderReconcileDrift, productStructureConflicts, wcOrderEdits, blockedWcOrders, wcCompletionRefusals, doublePostageFlags, driftIncidents, accountingFollowUpObligations, outstandingPostingRefusals, unconfirmedPostingRefusals, handPostClaims] = await Promise.all([
     // o3d-92fu / o3d-2k5r: the count is over EVERY blocked push state, not DEAD_LETTER alone — a
     // VALIDATION_FAILED or AMBIGUOUS_CREATE order reaches the warehouse only via a human, so it
     // belongs in the same total. Kept through the merge with o3d-0bfh's follow-up obligations.
     db.wmsOrderPushLink.count({ where: WMS_PUSH_INBOX_WHERE }),
     db.integrationOutbox.count({ where: { OR: [{ status: { in: OUTBOX_FAILURE_STATUSES } }, UNKNOWN_RELEASE_STATUS_ROW_WHERE] } }),
     db.wmsInboundReceiptEvent.count({ where: { processingStatus: DEAD_RECEIPT_EVENT_STATUS } }),
+    db.wmsInboundReceiptEvent.count({ where: buildHeldUnknownAsnEventWhere() }),
     db.wmsWebhookEvent.count({ where: { processingStatus: DEAD_RECEIPT_EVENT_STATUS } }),
     // Store (WooCommerce) deliveries that ran out of retries, including order and refund deliveries held because
     // the sending store could not be proven: they dead-letter in shopping_webhook_events, not the WMS tables.
@@ -1423,6 +1439,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     wmsPushDeadLetters,
     outboxFailures,
     deadReceiptEvents,
+    heldUnknownAsnEvents,
     refundSyncParks,
     openFeeRepayments,
     creditNoteDuplicateHolds,
@@ -1445,7 +1462,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     accountingPostingRefusalsUnconfirmed: unconfirmedPostingRefusals,
     // Not in `total` — see the field's own comment: an operator settling a refusal is not a second debt.
     accountingHandPostClaims: handPostClaims,
-    total: maintenanceRecovery + wmsPushDeadLetters + outboxFailures + deadReceiptEvents + refundSyncParks + openFeeRepayments + creditNoteDuplicateHolds
+    total: maintenanceRecovery + wmsPushDeadLetters + outboxFailures + deadReceiptEvents + heldUnknownAsnEvents + refundSyncParks + openFeeRepayments + creditNoteDuplicateHolds
       + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + driftIncidents.length + systemicFailures
       + accountingFollowUpObligations + outstandingPostingRefusals + unconfirmedPostingRefusals,
   }
@@ -1522,7 +1539,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
   // threaded through, because the two loads are independent reads and a cutoff a few milliseconds
   // apart cannot change which side of a five-minute grace a row falls on.
   const followUpDatabaseNow = await readFollowUpObligationDatabaseNow(db)
-  const [pushLinks, outbox, deadReceiptRows, deadWebhookRows, deadShoppingWebhookRows, refundLogs, stuckDispatches, mismatchLinks, orderReconcileDrift, productStructureConflicts, wcOrderEditRows, blockedWcOrderRows, wcCompletionRefusalRows, doublePostageRows, driftIncidents, followUpObligationRows, postingRefusalRows] = await Promise.all([
+  const [pushLinks, outbox, heldUnknownAsnRows, deadReceiptRows, deadWebhookRows, deadShoppingWebhookRows, refundLogs, stuckDispatches, mismatchLinks, orderReconcileDrift, productStructureConflicts, wcOrderEditRows, blockedWcOrderRows, wcCompletionRefusalRows, doublePostageRows, driftIncidents, followUpObligationRows, postingRefusalRows] = await Promise.all([
     db.wmsOrderPushLink.findMany({
       where: WMS_PUSH_INBOX_WHERE,
       orderBy: { lastAttemptAt: 'desc' },
@@ -1558,6 +1575,12 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         .flatMap((result) => result.rows)
         .sort((left, right) => new Date(right.updatedAt as never).getTime() - new Date(left.updatedAt as never).getTime())
         .slice(0, SECTION_LIMIT)),
+    db.wmsInboundReceiptEvent.findMany({
+      where: buildHeldUnknownAsnEventWhere(),
+      orderBy: { receivedAt: 'asc' },
+      take: SECTION_LIMIT,
+      select: { id: true, externalEventId: true, externalAsnId: true, receivedAt: true, nextRetryAt: true },
+    }),
     db.wmsInboundReceiptEvent.findMany({
       where: { processingStatus: DEAD_RECEIPT_EVENT_STATUS },
       orderBy: { deadLetteredAt: 'desc' },
@@ -1943,6 +1966,13 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
       attempts: row.attempts,
       lastError: row.lastError,
       updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+    })),
+    heldUnknownAsnEvents: heldUnknownAsnRows.map((event) => ({
+      id: event.id,
+      externalEventId: event.externalEventId,
+      externalAsnId: event.externalAsnId,
+      receivedAt: event.receivedAt.toISOString(),
+      nextRetryAt: event.nextRetryAt?.toISOString() ?? null,
     })),
     deadReceiptEvents: [
       ...deadReceiptRows.map((event) => ({
@@ -2805,6 +2835,42 @@ export async function replayDeadReceiptEvent(id: string): Promise<MutationResult
       action: 'wms_receipt_event_replay',
       description: 'Re-queued a dead-lettered WMS receipt event via the exception inbox',
       metadata: { receiptEventId: id, userId: session.user.id },
+    })
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Discard (acknowledge) a booked-in event that waits because its ASN is unknown to IMS while ASN creation is held. ADMIN only, fresh sign-in, audited.
+ * The event becomes DISCARDED: off the retry schedule, so it is never dead-lettered when ASN creation goes live, and a redelivery of it is a duplicate.
+ * The receipt is NOT applied to IMS stock and nothing is written to the warehouse's system: the operator ties the goods out by hand (the book-in was
+ * for an ASN made by hand there). Compare-and-set on the held shape, so an event that has meanwhile been processed or mapped is refused, not clobbered.
+ */
+export async function discardHeldUnknownAsnEvent(id: string): Promise<MutationResult> {
+  try {
+    const session = await requireFreshAdmin()
+    // One transaction: lock the event, check the ASN is still unmapped, then compare-and-set from the held state (see discardHeldUnknownAsnEventRow).
+    const outcome = await discardHeldUnknownAsnEventRow(id)
+    if (outcome.kind === 'asn_known') {
+      return { success: false, error: `ASN ${outcome.externalAsnId} is now known to IMS, so this event is no longer waiting for an unknown ASN. Use Re-check on the ASN (or wait for the next look) to book the receipt in.` }
+    }
+    if (outcome.kind === 'not_held') {
+      return { success: false, error: 'The event is no longer waiting for an unknown ASN (it was processed, discarded or moved on).' }
+    }
+    const event = outcome
+    await logActivity({
+      entityType: 'SYNC',
+      entityId: id,
+      tag: 'sync',
+      action: 'wms_held_unknown_asn_event_discarded',
+      level: 'WARNING',
+      description: `An Admin discarded the booked-in event for ASN ${event?.externalAsnId ?? 'unknown'} (unknown to IMS while ASN creation is held). Its receipt was NOT applied to IMS stock.`,
+      metadata: { receiptEventId: id, externalEventId: event?.externalEventId ?? null, externalAsnId: event?.externalAsnId ?? null, userId: session.user.id },
     })
     revalidatePath('/sync/exceptions')
     return { success: true }

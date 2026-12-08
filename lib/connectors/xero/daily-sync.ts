@@ -3424,7 +3424,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       const openCandidates = page.filter((order) => !reversalAttemptedOrderIds.has(order.id) && openAmount(order).greaterThan(0))
       // An order whose A2 debit was a shadow (the incumbent owns it) already has the reversal recorded as a shadow by the reversal itself, and
       // it never records relief, so it would be retried (and shadowed again) every night and crowd out the orders IMS owes. A client that cannot
-      // read the record leaves the order in the retry.
+      // read the record leaves the order in the retry. An order whose reversal is NOT yet a shadow (raised after the cut-over, or never raised)
+      // is not skipped: it goes through the normal reversal, which records the shadow while the hold shadows it and otherwise refuses with the
+      // incumbent wording and an inbox entry an operator can mark handled, so nothing stays open without anyone seeing it.
       let shadowedReversalOrderIds = new Set<string>()
       if (openCandidates.length > 0) {
         try {

@@ -23,6 +23,7 @@ export function ExceptionsBanner({ summary }: { summary: ExceptionInboxSummary }
     summary.wmsPushDeadLetters > 0 ? `${summary.wmsPushDeadLetters} blocked order push(es)` : null,
     summary.outboxFailures > 0 ? `${summary.outboxFailures} failed outbox row(s)` : null,
     summary.deadReceiptEvents > 0 ? `${summary.deadReceiptEvents} dead receipt event(s)` : null,
+    summary.heldUnknownAsnEvents > 0 ? `${summary.heldUnknownAsnEvents} booked-in event(s) for an unknown ASN while ASN creation is held` : null,
     summary.refundSyncParks > 0 ? `${summary.refundSyncParks} parked refund(s)` : null,
     summary.stuckDispatches > 0 ? `${summary.stuckDispatches} stuck dispatch(es)` : null,
     summary.pennyMismatches > 0 ? `${summary.pennyMismatches} order-total mismatch(es)` : null,

@@ -21,7 +21,15 @@ export const WMS_INBOUND_EVENT_PROCESSING_STATUS = {
   requiresReview: 'REQUIRES_REVIEW',
   dead: 'DEAD',
   processed: 'PROCESSED',
+  /**
+   * An operator closed the event without applying it (only the held-unknown-ASN wait offers this). Terminal: no sweep, replay or redelivery picks it up
+   * again, and the row stays as a tombstone so a redelivered event is still a duplicate. Its effect was NOT applied.
+   */
+  discarded: 'DISCARDED',
 } as const
+
+/** Marks the wait of a booked-in event whose ASN is not known to IMS while ASN creation from IMS is held. Stated once: the processor writes it, the inbox reads it. */
+export const HELD_UNKNOWN_ASN_MARKER = 'ASN UNKNOWN WHILE CREATION HELD:'
 
 export type WmsInboundEventProcessingStatus =
   typeof WMS_INBOUND_EVENT_PROCESSING_STATUS[keyof typeof WMS_INBOUND_EVENT_PROCESSING_STATUS]
