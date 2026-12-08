@@ -1115,8 +1115,11 @@ async function reconcileSplitOrder(
   // True when the delta named this order as changed: every "not yet" below then
   // means "we could not establish the part state", which must hold the watermark.
   requireResolution: boolean,
+  // Out-parameter: set from the single parts read below, so the caller learns whether ANY part is confirmed despatched on every return path.
+  partsRead?: { anyDespatched: boolean },
 ): Promise<WmsDispatchOutcome> {
   const parts = await deps.fetchOrderParts(orderNumber)
+  if (partsRead) partsRead.anyDespatched = parts.some((part) => part.dispatched)
   if (parts.length === 0) {
     return {
       action: 'pending',
@@ -1651,8 +1654,9 @@ export async function reconcileOneOrder(
       }
     }
     // A merged survivor's parts mix several original orders → reconcile atomically.
-    const split = await reconcileSplitOrder(deps, candidate, effectiveOrderNumber, status.partCount, !status.isMerged, requireResolution)
-    return partDespatched ? { ...split, partDespatched: true } : split
+    const partsRead = { anyDespatched: false }
+    const split = await reconcileSplitOrder(deps, candidate, effectiveOrderNumber, status.partCount, !status.isMerged, requireResolution, partsRead)
+    return partDespatched || partsRead.anyDespatched ? { ...split, partDespatched: true } : split
   }
 
   if (!status.dispatched) {
