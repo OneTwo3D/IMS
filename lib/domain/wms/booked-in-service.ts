@@ -200,9 +200,12 @@ export const LOGIN_REFUSED_RETRY_DELAY_MS = 30 * 60 * 1000
  * perfectly processable once a key exists. The event stays in the retry ladder at its current attempt count and
  * is tried again later; an operator-visible warning says what to do.
  */
+/** The one guard every write to an event's state carries: an event an operator DISCARDED is never moved again (compare-and-set on the status). */
+const NOT_DISCARDED = { processingStatus: { not: WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded } } as const
+
 async function markEventLoginRefused(eventId: string, message: string, now = new Date()): Promise<void> {
-  await db.wmsInboundReceiptEvent.update({
-    where: { id: eventId },
+  await db.wmsInboundReceiptEvent.updateMany({
+    where: { id: eventId, ...NOT_DISCARDED },
     data: {
       processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
       nextRetryAt: new Date(now.getTime() + LOGIN_REFUSED_RETRY_DELAY_MS),
@@ -220,8 +223,8 @@ export { HELD_UNKNOWN_ASN_MARKER }
 export const HELD_UNKNOWN_ASN_RETRY_DELAY_MS = 6 * 60 * 60 * 1000
 
 async function markEventUnknownAsnHeld(eventId: string, message: string, now = new Date()): Promise<void> {
-  await db.wmsInboundReceiptEvent.update({
-    where: { id: eventId },
+  await db.wmsInboundReceiptEvent.updateMany({
+    where: { id: eventId, ...NOT_DISCARDED },
     data: {
       processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
       nextRetryAt: new Date(now.getTime() + HELD_UNKNOWN_ASN_RETRY_DELAY_MS),
@@ -394,8 +397,8 @@ async function scheduleWebhookRetry(
     },
   })
 
-  await db.wmsInboundReceiptEvent.update({
-    where: { id: eventId },
+  await db.wmsInboundReceiptEvent.updateMany({
+    where: { id: eventId, ...NOT_DISCARDED },
     data: buildMintsoftWebhookRetryUpdate(kind, message, event?.processingAttempts ?? 0),
   })
 }
@@ -561,13 +564,15 @@ export async function processBookedInEvent(
           id: true,
           externalAsnId: true,
           processedAt: true,
+          processingStatus: true,
         },
       })
 
       if (!lockedEvent) {
         throw new Error('Webhook event disappeared during processing')
       }
-      if (lockedEvent.processedAt) {
+      // Re-checked under the row lock: a discard that committed after the unlocked read above wins, and nothing below is applied.
+      if (lockedEvent.processedAt || lockedEvent.processingStatus === WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded) {
         return {
           duplicate: true,
           productIds: [] as string[],

@@ -16,7 +16,7 @@ const known = {
   wmsInboundReceiptEvent: {
     findUnique: async (args: { select: Record<string, boolean> }) => (args.select.processedAt ? eventRow : { processingAttempts: attempts }),
     update: async ({ data }: { data: Record<string, unknown> }) => { updates.push(data); return {} },
-    updateMany: async () => ({ count: 0 }),
+    updateMany: async ({ data, where }: { data: Record<string, unknown>; where?: Record<string, unknown> }) => { if (where && 'processingStatus' in where) updates.push(data); return { count: 1 } },
   },
   wmsAsnMap: { findUnique: async () => null },
   $queryRaw: async () => [],

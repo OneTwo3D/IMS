@@ -27,6 +27,8 @@ export type PersistMintsoftWebhookEventResult =
   | {
     status: 'duplicate'
     eventId: string
+    /** True when the earlier event was discarded by an operator (never applied), not processed. */
+    discarded?: true
   }
 
 export type MintsoftWebhookEventRepository = {
@@ -48,6 +50,7 @@ async function updateIfPending(
     return {
       status: 'duplicate',
       eventId: event.id,
+      ...(event.processedAt ? {} : { discarded: true as const }),
     }
   }
 
@@ -64,6 +67,7 @@ async function updateIfPending(
     return {
       status: 'duplicate',
       eventId: latest.id,
+      ...(latest.processedAt ? {} : { discarded: true as const }),
     }
   }
 

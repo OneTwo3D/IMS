@@ -22,7 +22,7 @@ mock.module('@/lib/db', {
             : { processingAttempts: attempts },
         update: async ({ data }: { data: Record<string, unknown> }) => { updates.push(data); return {} },
         // Step 3b (MED-6): a failure for another reason ends the episode of waits on the purchase rate (a no-op here: nothing was waiting).
-        updateMany: async () => ({ count: 0 }),
+        updateMany: async ({ data, where }: { data: Record<string, unknown>; where?: Record<string, unknown> }) => { if (where && 'processingStatus' in where) updates.push(data); return { count: 1 } },
       },
       wmsAsnMap: { findUnique: async () => ({ id: 'm1' }) },
     },

@@ -30,5 +30,12 @@ test('a redelivery of a discarded event is a duplicate, never a reset', async ()
     async findEvent() { return { id: 'e1', processedAt: null, processingStatus: 'DISCARDED' } },
     async updatePendingEvent() { throw new Error('should not reset') },
   }, input, { isUniqueConstraintError: () => false })
-  assert.deepEqual(result, { status: 'duplicate', eventId: 'e1' })
+  assert.deepEqual(result, { status: 'duplicate', eventId: 'e1', discarded: true })
+})
+
+test('the retention vocabulary states DISCARDED as terminal-but-unapplied, never compactable', async () => {
+  const { TERMINAL_UNAPPLIED_INBOUND_EVENT_STATUSES, UNRESOLVED_INBOUND_EVENT_STATUSES, compactableInboundEventWhere } = await import('../lib/domain/wms/inbound-event-retention')
+  assert.deepEqual([...TERMINAL_UNAPPLIED_INBOUND_EVENT_STATUSES], ['DISCARDED'])
+  assert.equal((UNRESOLVED_INBOUND_EVENT_STATUSES as readonly string[]).includes('DISCARDED'), false)
+  assert.equal(compactableInboundEventWhere(new Date()).processingStatus, 'PROCESSED')
 })

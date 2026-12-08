@@ -1232,17 +1232,6 @@ export async function shadowedA2JournalIds(
   return ids
 }
 
-/** The ids of the orders whose WHOLE A2 debit is durably shadowed (see shadowedA2JournalIds), whatever phase the debit was raised in. */
-export async function shadowedA2DebitOrderIds(
-  tx: Prisma.TransactionClient,
-  orders: ReadonlyArray<{ id: string; allocationBatchAmount?: unknown; allocationBatchPasses?: unknown }>,
-  activeConnector: string,
-): Promise<Set<string>> {
-  const ids = new Set<string>()
-  for (const order of orders) if (await shadowedA2JournalIds(tx, order, activeConnector)) ids.add(order.id)
-  return ids
-}
-
 /**
  * The order's A2 debit is the incumbent's, so IMS credits nothing. Where the producer hold would shadow the reversal, it is raised through the
  * ordinary enqueue (which records the shadow instead of queuing) and verified by the durable record; no relief is recorded (IMS reversed nothing).

@@ -2565,16 +2565,21 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
   const notice = mintsoftAsnCreateShadowNotice()
   if (!notice) return null
   const since = new Date(now.getTime() - ASN_SHADOW_RECENT_RECEIPT_DAYS * 24 * 60 * 60 * 1000)
-  const [receiptLines, transferLine, recent] = await Promise.all([
+  const [openPoReceipt, transferLine, recent] = await Promise.all([
     // Receipts land in the warehouse chosen on each receipt line (the PO header's destination is only the fallback for a line with none), so key on those.
-    db.purchaseReceiptLine.findMany({
+    // Filtered in SQL to a PART-received PO line (0 < received < ordered) of an order still outstanding, so one row is all that is needed and no cap can hide it.
+    db.purchaseReceiptLine.findFirst({
       where: {
         qtyReceived: { gt: 0 },
         OR: [{ warehouseId }, { warehouseId: null, receipt: { po: { destinationWarehouseId: warehouseId } } }],
-        poLine: { productId, qtyReceived: { gt: 0 }, po: { status: { notIn: ['CANCELLED', 'CLOSED', 'RETURNED'] } } },
+        poLine: {
+          productId,
+          qtyReceived: { gt: 0, lt: db.purchaseOrderLine.fields.qty },
+          po: { status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'] } },
+        },
       },
-      select: { poLine: { select: { qty: true, qtyReceived: true } } },
-      take: 200,
+      orderBy: { id: 'asc' },
+      select: { id: true },
     }),
     db.stockTransferLine.findFirst({
       where: { productId, qtyReceived: { gt: 0 }, transfer: { toWarehouseId: warehouseId, status: 'IN_TRANSIT' } },
@@ -2585,8 +2590,7 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
       select: { id: true },
     }),
   ])
-  const openPo = receiptLines.some((r) => Number(r.poLine.qtyReceived) < Number(r.poLine.qty))
-  return openPo || transferLine || recent ? notice : null
+  return openPoReceipt || transferLine || recent ? notice : null
 }
 
 /**
