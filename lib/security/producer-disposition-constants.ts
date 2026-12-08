@@ -99,6 +99,7 @@ export const PRODUCER_REASONS = [
   'obligation_time_required',
   'obligation_before_cutoff',
   'attestation_missing',
+  'incumbent_era_record',
   'invalid_input',
   'unreadable',
 ] as const
@@ -117,6 +118,7 @@ export const PRODUCER_REASON_TEXT: Record<ProducerReason, string> = {
   obligation_time_required: 'this operation needs the time of its business event and the producer did not supply it',
   obligation_before_cutoff: 'the business event happened before the live-from instant, so it belongs to the writer that owned it then',
   attestation_missing: 'the owner has not confirmed that the incumbent writer is stopped (recorded with npm run writers:attest or the Owner confirmations page), or the confirmation has not been read yet; the work waits and is sent once it is on record',
+  incumbent_era_record: 'this batch family was held while the incumbent writer owned the day, so it belongs to that writer',
   invalid_input: 'the destination or operation is not a plain string',
   unreadable: 'the decision could not be evaluated',
 }

@@ -30,6 +30,12 @@ export type ShadowSubjectQuery = {
    * its own, like an invoice payment, whose subject is the order and which only the summary's payment id tells apart.
    */
   summaryEquals?: Readonly<Record<string, string>>
+  /**
+   * Only records made BEFORE this instant, or made for a business event that happened before the live-from instant (reason obligation_before_cutoff):
+   * the work of the incumbent writer's era. A record made at or after the live-from instant while the grant was missing is IMS's own held work and is
+   * not named. Omitted means every record (the hold stands and nothing can post).
+   */
+  eraBefore?: Date
 }
 
 export type DurableShadowRecord = {
@@ -72,7 +78,10 @@ export async function findDurableShadowRecords(
       : Prisma.empty
     const summaryTerms = Object.entries(query.summaryEquals ?? {}).map(([key, value]) => Prisma.sql`summary ->> ${key} = ${value}`)
     const summary = summaryTerms.length > 0 ? Prisma.sql` AND ${Prisma.join(summaryTerms, ' AND ')}` : Prisma.empty
-    arms.push(Prisma.sql`(subject_type = ${query.subjectType} AND (${Prisma.join(match, ' OR ')})${operation}${summary})`)
+    const era = query.eraBefore
+      ? Prisma.sql` AND (reason = 'obligation_before_cutoff' OR first_produced_at < (${query.eraBefore.toISOString()}::timestamptz AT TIME ZONE 'UTC'))`
+      : Prisma.empty
+    arms.push(Prisma.sql`(subject_type = ${query.subjectType} AND (${Prisma.join(match, ' OR ')})${operation}${summary}${era})`)
   }
   if (arms.length === 0) return []
   type Row = { id: string; operation: string; subject_type: string; subject_id: string; occurrences: number | bigint }
