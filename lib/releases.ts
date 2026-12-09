@@ -14,6 +14,33 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.7.0',
+    date: '2026-12-08',
+    title: 'Deleted WooCommerce orders no longer hold stock pushes, Xero refund payments use the recorded refund method, and double-postage checks are retried',
+    summary: 'Release with operator actions: stop the service, run the 2 migrations, then start the new build. Both migrations add a nullable column and are harmless to an older build; the second also marks every currently MERGED warehouse link as already checked. Every new switch ships off (none added). No new pre-deploy query.',
+    userMessage: 'IMS 5.7 adds a Sync > Exceptions section for WooCommerce orders that no longer exist, with an Admin action to confirm the deletion and resume stock pushes. Xero refund payments can post from the account of the recorded refund method, the credit-note settlement sweep no longer starves, and a double-postage check lost to a transient error is retried. Administrators: deploy by stopping the service, running the migrations (2, both additive) and starting the new build.',
+    userHighlights: [
+      'Sync > Exceptions: "WooCommerce orders that no longer exist" lists stock-guard entries for orders hard-deleted in WooCommerce; an Admin confirms the deletion to resume stock pushes.',
+      'Accounting: a credit-note refund payment posts from the account mapped to the unanimously recorded refund method; the settlement sweep reaches every owed refund.',
+      'Warehouse: a possible double postage on a merged order is retried after a transient error, held kit amendments no longer starve the amend batch, and the cancelled-in-warehouse exception closes on any part despatch. An older retried WooCommerce webhook no longer clears a newer edit-drift exception. A no-op warehouse amendment no longer blocks the no-refund close on a create-unsafe link.',
+    ],
+    technicalHighlights: [
+      'Migrations: 20261208130000_wc_stock_dirty_order_deleted_confirmed (wc_stock_dirty_orders.deleted_confirmed_at) and 20261208140000_wms_push_link_double_postage_checked_at (wms_order_push_links.double_postage_checked_at, backfilled for MERGED links); both additive nullable columns.',
+      'New read-only tooling: npm run record:woo-store and rehearse:woo-import -- --recorded replay a recording of the real store through the initial-import code.',
+      'Fixes: settlement sweep resumes where the previous tick stopped; completion refusal settle runs under the order lock; no-refund close ignores an unsafe create snapshot once the sent scope is despatched; lost store-credit allocation check judges each invoice on its own.',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migrations, then start the new build. This release adds 2 migrations since 5.6.0.',
+      'Both migrations are additive nullable columns and harmless to an older build: 20261208130000_wc_stock_dirty_order_deleted_confirmed (wc_stock_dirty_orders.deleted_confirmed_at) and 20261208140000_wms_push_link_double_postage_checked_at (wms_order_push_links.double_postage_checked_at). The second also backfills every link currently in state MERGED as already checked: existing merges are not re-evaluated, only merges made after the deploy are retried.',
+      'Every new switch ships OFF and stays off until the owner decides otherwise. This release adds no new switch.',
+      'New Sync > Exceptions section "WooCommerce orders that no longer exist": an Admin-only action "Confirmed deleted in WooCommerce" (recent sign-in required) clears an entry; completed, processing and on-hold snapshots need the units-back acknowledgement. Stock pushes stay held until an Admin confirms; IMS never clears these entries itself.',
+      'Xero credit-note refund payments: the recorded refund method leads only when every refund payment recorded for the refund carries that one method and it is mapped in the payment account map. The IMS refund-dialog labels are usually NOT map keys yet, so check the payment account map before enabling xero_credit_note_allocation_enabled.',
+      'New read-only operator tooling: npm run record:woo-store (GET requests only, personal values replaced) and npm run rehearse:woo-import -- --recorded <file>; see docs/installation.md.',
+      'Warehouse sync: the double-postage recovery sweep re-evaluates MERGED links whose check is still due (50 per pass); held WMS kit amendments back off 30 minutes after an attempt that ended in the items-held outcome.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.6.0',
     date: '2026-12-08',
     title: 'Parallel-run follow-ups: held unknown-ASN booked-in events can be discarded, the align-down hold keys on receipt-line warehouses, and every held-shadow refusal leaves a handleable exception',

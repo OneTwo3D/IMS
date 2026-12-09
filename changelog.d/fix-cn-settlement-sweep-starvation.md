@@ -1,4 +1,0 @@
-### Xero sales credit-note settlement sweep no longer starves behind refunds that are not owed yet
-
-- The periodic sweep that queues the settlement (allocation or refund payment) of posted sales credit notes took the oldest candidates every tick, so once more than about a thousand refunds that are not owed yet (unrecorded cash refunds, refunds the gateway has not paid, invoices not yet posted) had built up, newer refunds that were owed were never reached, and each tick cost thousands of queries. The sweep now walks the candidates in order and resumes where the previous tick stopped, starting over from the oldest once it reaches the end, so every refund is looked at within a bounded number of ticks. What is owed is decided exactly as before.
-- No settings change; the position is kept in the existing settings store. Docs: help-docs/xero-sync.md (how often each credit note is looked at).

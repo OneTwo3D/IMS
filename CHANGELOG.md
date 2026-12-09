@@ -10,6 +10,107 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.7.0 - 2026-12-08
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migrations, then start the new build.** No old (pre-5.7.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 2 migrations since 5.6.0.
+- **Both migrations are additive nullable columns, harmless to an older build.** `20261208130000_wc_stock_dirty_order_deleted_confirmed` adds `wc_stock_dirty_orders.deleted_confirmed_at`. `20261208140000_wms_push_link_double_postage_checked_at` adds `wms_order_push_links.double_postage_checked_at` and ALSO backfills every link currently in state MERGED as already checked: existing merges are not re-evaluated, only merges made after the deploy are retried.
+- **Every new switch ships OFF and stays off until the owner decides otherwise.** This release adds no new switch.
+- **Sync > Exceptions has a new section, "WooCommerce orders that no longer exist".** When an order IMS released or deleted is hard-deleted in WooCommerce, IMS asks WooCommerce for it by id and records a confirmed "no such order" answer on the stock-guard entry (a timeout, a 5xx or a 404 from a missing route is not treated as a deletion). An Admin-only action "Confirmed deleted in WooCommerce" (recent sign-in required) clears the entry; completed, processing and on-hold snapshots need the units-back acknowledgement. Stock pushes stay held until an Admin confirms; IMS never clears these entries by itself.
+- **Xero credit-note refund payments: the recorded refund method leads only when it is unanimous and mapped.** Every refund payment recorded for the refund must carry the same method and that method must be a key in the payment account map; otherwise the original receipt's method is used as before. The IMS refund-dialog labels are usually NOT map keys yet, so check the payment account map before enabling `xero_credit_note_allocation_enabled`.
+- **New read-only operator tooling.** `npm run record:woo-store` records the open orders, their products and the tax-rate table from the real store with GET requests only (personal values replaced before anything is written); `npm run rehearse:woo-import -- --recorded <file>` replays it in a throwaway database. See docs/installation.md.
+- **Warehouse sync.** The double-postage recovery sweep re-evaluates MERGED links whose check is still due (50 per pass); held WMS kit amendments now back off 30 minutes after an attempt that ended in the items-held outcome.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### WooCommerce stock push: real-database test for the parked-row sweep
+
+- Test only, no behaviour change. A real-Postgres test (concurrency tier) now covers the parked stock push sweep: an expired-lease PROCESSING row with no newer generation gets exactly one forced next-generation row and one warning under two concurrent sweeps; a row that already has a newer generation, and a row on a live lease, are left alone.
+- Docs: none (no operator-visible change).
+
+### WooCommerce initial-import rehearsal: replay a recording of the real store
+
+- New `npm run record:woo-store`: records the open orders (processing, pending, on-hold), the products their lines name and the tax-rate table from the real store with GET requests only, replacing every personal value before anything is written (a final scan refuses to write if one survived).
+- `npm run rehearse:woo-import -- --recorded <file> [--accounting xero]` replays that recording through the real initial-import code in a throwaway database and reports, with counts only, the points the synthetic rehearsal could not verify: the page past the last, payload quirks, Customer rows, product links, tax-rate ids, the accounting queue and the status selection.
+- Docs: docs/installation.md ("Replaying a recording of the real store").
+
+### No-refund close: a create with no read-back no longer blocks the close forever
+
+- An order whose warehouse create could not be read back (the "line ids not trusted" mark) used to be refused for Close without refund permanently, even after the warehouse had despatched everything that was sent. That mark is now ignored once the warehouse's own despatch records prove the whole sent scope was despatched. It still blocks while the despatch is partial or unproven, while an amendment lease is live, after an amendment of unknown outcome, and for a frozen scope. The completed-order leftovers release uses the same rule.
+- Docs: help-docs/sales.md (Closing a partly shipped order without a refund).
+
+### Daily batch: a handled or claimed batch is reported once, not every night
+
+- The nightly rebuild sweep no longer rolls back a hand-post claim's postponement record, and reports a batch whose posting key is marked handled (or held under a claim) once instead of every night; a handled key is then left alone. Nothing about which journals post or are refused changes.
+- The GR/IR "marked handled, but already reclassed" error now says what happens when only some of the group's orders were already reclassed (their remaining movements post normally under a new reference) instead of saying they stay unconsumed.
+- Docs: help-docs/xero-sync.md (exception inbox, handled items).
+
+### Lost store-credit allocation check: each invoice judged on its own (accounting)
+
+Fixed: the nightly check for a lost store-credit allocation no longer lets an earlier invoice's settlement, outcome entry or resolved Exceptions row on the same order hide a later lost allocation. Each posted invoice is now judged on its own, matched by its invoice number (two postings of the same invoice number on one order are still treated as one), and the Exceptions row lists every unhandled invoice of the order. It still only reads and raises Exceptions rows; nothing is sent to Xero, and the store-credit settlement switch is unchanged (off).
+
+Docs: help-docs/xero-sync.md (the nightly lost-allocation check now judges each invoice on its own).
+
+### ASN shadow rollback and known-limit notes (docs)
+
+- Documents that a rollback past 5.6.0 reopens discarded held unknown-ASN booked-in events, with the pre-rollback check and the close-out update (processedAt set), and that migration `20261208120000_wms_receipt_event_discarded_status` must not be reverted.
+- Documents the known limits while ASN creation is held: the fixed 14-day receipt window and other IMS-side inbound aligned down before the warehouse books it in.
+- Removes an unused import. No behaviour change.
+
+Docs: updated `docs/mintsoft.md` and `docs/installation.md`.
+
+### WMS amend pass: held amendments no longer starve the batch (warehouse sync)
+
+- An amendment held back for a kit that is not a bundle in the warehouse yet stays due until the bundle exists. It used to sit at the head of the 25-link amend batch and cost warehouse reads on every sweep, so 25 or more such orders starved every other amendment. Now such a link queues behind every amendment that is not held (least recently attempted first) and is not re-selected for 30 minutes after an attempt that ended cleanly in the items-held outcome, unless the order changed or its warehouse scope was marked dirty after that attempt. A failed or unread attempt is retried on the next sweep as before. A link's recorded header digest is now also cleared when an amendment is refused as past New. Amendments that are not held behave exactly as before. Fewer warehouse reads, no new writes.
+- Docs: none — internal batch ordering and retry spacing of an existing sweep; no screen, setting or operator step changes.
+
+### Xero sales credit-note settlement sweep no longer starves behind refunds that are not owed yet
+
+- The periodic sweep that queues the settlement (allocation or refund payment) of posted sales credit notes took the oldest candidates every tick, so once more than about a thousand refunds that are not owed yet (unrecorded cash refunds, refunds the gateway has not paid, invoices not yet posted) had built up, newer refunds that were owed were never reached, and each tick cost thousands of queries. The sweep now walks the candidates in order and resumes where the previous tick stopped, starting over from the oldest once it reaches the end, so every refund is looked at within a bounded number of ticks. What is owed is decided exactly as before.
+- No settings change; the position is kept in the existing settings store. Docs: help-docs/xero-sync.md (how often each credit note is looked at).
+
+### Xero refund payment uses the recorded refund method (accounting)
+
+- Xero: a sales credit-note refund payment IMS records from an operator-recorded refund payment now posts from the account mapped to the method recorded on that refund payment (for example a Stripe-paid order refunded by BACS leaves the BACS account, not Stripe clearing), provided every refund payment recorded for the refund carries that one method and it is in the payment account map; otherwise the original receipt's method is used as before. A refund the gateway paid back still uses the original receipt's method, and a row already pinned keeps its account.
+Docs: help-docs/xero-sync.md (refund payment account choice).
+
+### A WooCommerce order deleted there no longer holds stock pushes for ever (Sync)
+- When an order IMS released or deleted is hard-deleted in WooCommerce, IMS now asks WooCommerce for it by id and records a confirmed "no such order" answer on the stock-guard entry. A timeout, a 5xx or a 404 from a missing route is not treated as a deletion and behaves exactly as before.
+- Such entries are listed on Sync > Exceptions as "WooCommerce orders that no longer exist", with an administrator-only action "Confirmed deleted in WooCommerce" (recent sign-in required, recorded in the activity log as `wc_stock_dirty_order_confirmed_deleted`). Confirming clears the entry so positive stock pushes resume. IMS never clears these entries by itself.
+- Adds one nullable column (`wc_stock_dirty_orders.deleted_confirmed_at`); no data change.
+
+Docs: help-docs/woocommerce.md (Stock Sync section) describes the new exception and action.
+
+### WooCommerce completion refusal settle race (sync)
+- Settling an open completion refusal from a non-completed store event now reads, compares and closes the row under the order row lock the raise path uses, so an older event can no longer close a refusal a newer event refreshed in between and drop it from Sync > Exceptions. Rules unchanged: an operator-parked reopen is never settled by a store event, and only a strictly newer event settles.
+
+Docs: none — internal concurrency fix; operator-visible behaviour and documented rules are unchanged.
+
+### Double-postage check retried after a failed merge evaluation (WMS)
+
+- Fixed: a possible double postage on a warehouse-merged order is no longer lost when the first evaluation hits a transient database error after the link is re-pointed. The link now records when its double-postage check completed (new nullable column `wms_order_push_links.double_postage_checked_at`, additive migration; links already MERGED at deploy are stamped as checked, so history is not re-flagged), and the WMS dispatch sweep re-evaluates MERGED links whose check is still due, 50 per pass. A flag is still raised at most once and only IMS rows are written; clearing a flag by hand does not re-open the check.
+
+Docs: help-docs/warehouse.md (double-postage section) notes the retry.
+
+### Close the "cancelled in the warehouse" exception on any part despatch
+
+- A split warehouse order that raised the exception now has it closed as soon as any part is confirmed despatched, even when the order-level status is no longer terminal. Before, it stayed open and kept suggesting a cancellation or refund for goods that had shipped. No extra warehouse reads.
+
+Docs: none — internal bug fix; the exception simply closes when a part despatches, which the existing operator docs already describe.
+
+### WooCommerce edit exception: an older retried webhook no longer clears a newer one
+
+### Fixed
+- An older WooCommerce webhook retried from the inbox can no longer clear (or replace) the "edited in WooCommerce after import" exception raised by a newer edit. The exception now records the order's WooCommerce modification time (`date_modified_gmt`), and only a payload at least that new may replace or clear it; a payload with no readable time leaves an open exception as it is. Only a strictly newer payload clears an exception (the time has one-second precision). The compare-and-write runs under the order row lock with an explicit lock wait, is retried once, and a failure is logged with the order id.
+- Docs: none — corrects an internal compare-and-clear rule of an existing exception row; no setting, screen or procedure an operator follows changes.
+
+### Fix: a no-op warehouse amendment no longer blocks the no-refund close on a create-unsafe link (WMS push)
+- When an order's create or adoption left no trusted line read-back, a later amendment the warehouse answers without writing anything (not new, not found, merged survivor, number mismatch, unverifiable, or a header-only amendment that touched no line) used to leave a snapshot token behind. The no-refund close and the completed-order leftovers release then read the link as an amend of unknown outcome and stayed refused after a full despatch. The amend lease release now restores the pre-amend token (null for a create-unsafe link) in the same write.
+- An amendment whose outcome is unknown (a write was attempted and not confirmed) keeps its token exactly as before, so the close stays refused for it. A partly applied amendment is unchanged from before this fix (its recorded line ids are forgotten under its token).
+- No new warehouse writes.
+
+Docs: none — internal bookkeeping of the amend lease; no operator-visible setting or screen changes, only a refused close that now proceeds.
+
 ## 5.6.0 - 2026-12-08
 
 ### Operator actions (breaking)
