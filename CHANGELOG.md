@@ -104,6 +104,13 @@ Docs: none — internal bug fix; the exception simply closes when a part despatc
 - An older WooCommerce webhook retried from the inbox can no longer clear (or replace) the "edited in WooCommerce after import" exception raised by a newer edit. The exception now records the order's WooCommerce modification time (`date_modified_gmt`), and only a payload at least that new may replace or clear it; a payload with no readable time leaves an open exception as it is. Only a strictly newer payload clears an exception (the time has one-second precision). The compare-and-write runs under the order row lock with an explicit lock wait, is retried once, and a failure is logged with the order id.
 - Docs: none — corrects an internal compare-and-clear rule of an existing exception row; no setting, screen or procedure an operator follows changes.
 
+### Fix: a no-op warehouse amendment no longer blocks the no-refund close on a create-unsafe link (WMS push)
+- When an order's create or adoption left no trusted line read-back, a later amendment the warehouse answers without writing anything (not new, not found, merged survivor, number mismatch, unverifiable, or a header-only amendment that touched no line) used to leave a snapshot token behind. The no-refund close and the completed-order leftovers release then read the link as an amend of unknown outcome and stayed refused after a full despatch. The amend lease release now restores the pre-amend token (null for a create-unsafe link) in the same write.
+- An amendment whose outcome is unknown (a write was attempted and not confirmed) keeps its token exactly as before, so the close stays refused for it. A partly applied amendment is unchanged from before this fix (its recorded line ids are forgotten under its token).
+- No new warehouse writes.
+
+Docs: none — internal bookkeeping of the amend lease; no operator-visible setting or screen changes, only a refused close that now proceeds.
+
 ## 5.6.0 - 2026-12-08
 
 ### Operator actions (breaking)
