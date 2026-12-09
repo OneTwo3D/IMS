@@ -279,6 +279,11 @@ export type FulfillmentRequirementRow = {
 // Get allocations for an order
 // ---------------------------------------------------------------------------
 
+/** A person allocated or processed this (unpaid) order: the unpaid-reservation release leaves it alone. Durable state on the order, read under the release's order lock. */
+async function markReservationKeptByPerson(client: Pick<typeof db, 'salesOrder'>, orderId: string): Promise<void> {
+  await client.salesOrder.updateMany({ where: { id: orderId, paidAt: null }, data: { reservationKeptByOperatorAt: new Date() } })
+}
+
 export async function getOrderAllocations(orderId: string): Promise<AllocationRow[]> {
   await requireInternalUser()
   const rows = await db.orderAllocation.findMany({
@@ -472,6 +477,7 @@ export async function autoAllocateOrder(
       userId: actingUserId,
     })
     allocationCommitted = true
+    if (actingUserId !== null && allocationResult.success && allocationResult.allocationCount > 0) await markReservationKeptByPerson(db, orderId)
 
     if (!allocationResult.logAttempt && !allocationResult.success) {
       // No runAllocation commit: an accepted refusal (shipment exists), a stale-status skip (o3d-6ab), or
@@ -933,6 +939,7 @@ export async function updateAllocation(
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
       pendingShipmentReconciliation = await applyAllocationUpdateInTx(tx, alloc, allocationId, newWarehouseId, newQty, session.user.id)
+      await markReservationKeptByPerson(tx, alloc.orderId)
     }, STOCK_TX_OPTIONS)
 
     revalidatePath(`/sales/${alloc.orderId}`)
@@ -985,6 +992,7 @@ export async function addAllocation(
       // Switch return_condition_check_enabled, re-checked under the warehouse row lock (see updateAllocation).
       if (await quarantineTargetUnderLock(tx, warehouseId)) throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
       await assertNotQuoteUnderLock(tx, orderId, 'stock cannot be allocated to it')
+      await markReservationKeptByPerson(tx, orderId)
       await resetAllocationAccountingIfStaged(tx, orderId)
       const graph = await loadFulfillmentProductGraph(tx, [productId])
 
@@ -1230,6 +1238,8 @@ export async function deallocateOrder(orderId: string): Promise<{ success: boole
 
     const deallocationResult = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
+      // A person giving the reservation back revokes any earlier "keep it reserved" decision.
+      await tx.salesOrder.updateMany({ where: { id: orderId }, data: { reservationKeptByOperatorAt: null } })
       // o3d-4kfh: the DEALLOCATION variant, which refuses outright while any non-PENDING shipment
       // exists rather than releasing the reservation out from under it (and deleting the allocation
       // identity the accounting sub-ledger resolves through).

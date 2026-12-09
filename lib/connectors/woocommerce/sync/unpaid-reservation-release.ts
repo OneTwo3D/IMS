@@ -33,11 +33,9 @@ export const WC_RELEASE_UNPAID_PENDING_RESERVATIONS_SETTING = 'wc_release_unpaid
 /** JSON `{ minutes: number | null, readAt: ISO }`; `minutes` null = the store holds no stock for unpaid orders (blank / 0). */
 export const WC_HOLD_STOCK_CACHE_SETTING = 'wc_hold_stock_minutes_cache'
 const CURSOR_SETTING = 'wc_unpaid_release_cursor'
-/** The activity entry that records a release; the code queries it (no column): it is how a later on-hold move knows the order was released by this sweep. */
+/** The activity entry that records a release: the AUDIT trail only. The decisions read the order's own columns (unpaidReservationReleasedAt, reservationKeptByOperatorAt), which are not subject to log retention. */
 export const RELEASED_ACTION = 'wc_unpaid_reservation_released'
 const GONE_ACTION = 'wc_unpaid_order_gone_from_store'
-/** Actions a PERSON's allocation work writes (with a user id; the import, sweeps and syncs write none). */
-const PERSON_ALLOCATION_ACTIONS = ['allocated', 'allocation_updated', 'allocations_confirmed', 'pending_shipments_replaced']
 /** After the release, a store answer in these statuses means the order holds (or is about to hold) stock again: reserve at once. */
 const ALLOCATE_AGAIN_WC_STATUSES: ReadonlySet<string> = new Set(['processing', 'on-hold'])
 
@@ -167,18 +165,16 @@ const emptyResult = (holdMinutes: number | null, holdSource: string): UnpaidRele
   holdMinutes, holdSource, scanned: 0, released: 0, stillHeld: { notUnpaid: 0, notCheckout: 0, cancelled: 0, withinPeriod: 0, unreadable: 0, operatorDecision: 0 }, raced: 0, gone: 0, compensated: 0, failed: 0, holdPeriodProblem: null,
 })
 
-/** The store's answer for a deleted order: 404 or 410. Everything else (auth, 5xx, timeouts) stays a failure. */
+/** The store's answer for a deleted order: a 404/410 that carries WooCommerce's order-not-found code. A 404 for a missing route (`rest_no_route`: plugin off, REST blocked) and everything else (auth, 5xx, timeouts) stays a failure. */
 export function isGoneError(error: string): boolean {
-  return /^WC API error: (404|410)\b/.test(error)
+  return /^WC API error: (404|410) woocommerce_rest_(shop_order_)?invalid_id\b/.test(error)
 }
 
-/** Has a person allocated (or edited the allocation of) this order since the last release (or ever, if never released)? Their decision is not undone. */
-async function allocatedByAPerson(orderId: string, client: Pick<typeof db, 'activityLog'> = db): Promise<boolean> {
-  const last = await client.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: RELEASED_ACTION }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
-  const n = await client.activityLog.count({
-    where: { entityType: 'SALES_ORDER', entityId: orderId, userId: { not: null }, action: { in: PERSON_ALLOCATION_ACTIONS }, ...(last ? { createdAt: { gt: last.createdAt } } : {}) },
-  })
-  return n > 0
+/** Did a person allocate / process this order (and not give the reservation back since)? Their decision is not undone. Read from the order's durable marker; `client` is a transaction to read under its lock. */
+async function allocatedByAPerson(orderId: string, client: Pick<typeof db, 'salesOrder'> = db): Promise<boolean> {
+  const row = await client.salesOrder.findUnique({ where: { id: orderId }, select: { reservationKeptByOperatorAt: true, unpaidReservationReleasedAt: true } })
+  if (!row?.reservationKeptByOperatorAt) return false
+  return !row.unpaidReservationReleasedAt || row.reservationKeptByOperatorAt > row.unpaidReservationReleasedAt
 }
 
 /** An order gone from the store keeps its reservation; one warning entry per order (not one per run) tells the operator it needs a decision. */
@@ -199,24 +195,29 @@ async function allocateAgain(orderId: string): Promise<void> {
   const { autoAllocateOrder } = await import('@/app/actions/allocation')
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const allocation = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-  if (!allocation.success && allocation.error !== 'No stock available for allocation') throw new Error(`allocation after the release failed: ${allocation.error ?? 'unknown'}`)
+  if (!allocation.success && allocation.error !== 'No stock available for allocation') {
+    const message = `allocation after the release failed: ${allocation.error ?? 'unknown'}`
+    // The order keeps its release marker, so the reallocation sweep retries it; the failure is also on its timeline.
+    await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_unpaid_reallocation_failed', tag: 'sync', level: 'WARNING', resolveUser: false, description: `Could not reserve stock again for an order released from its unpaid hold: ${allocation.error ?? 'unknown'}. The reallocation sweep will retry.` })
+    throw new Error(message)
+  }
 }
 
 /**
- * Called by the status sync after it moved an order to ON_HOLD. An order this sweep released and WooCommerce now holds on-hold (a payment under review, bank transfer chosen on the pay page) holds stock in the
+ * Called by the status sync after it moved an order to ON_HOLD (whatever status the sync read before the write: the decision is the order's marker and its lack of allocations, read now). An order this sweep released and WooCommerce now holds on-hold (a payment under review, bank transfer chosen on the pay page) holds stock in the
  * store, and an order imported on-hold is allocated at import: so a released one is allocated again, here. A no-op for any order with allocations, or never released by this sweep. Never throws.
  */
 export async function reallocateReleasedOrderOnHold(orderId: string): Promise<boolean> {
   try {
-    const [order, allocations, released] = await Promise.all([
-      db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } }),
+    const [order, allocations] = await Promise.all([
+      db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true, unpaidReservationReleasedAt: true } }),
       db.orderAllocation.count({ where: { orderId } }),
-      db.activityLog.count({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: RELEASED_ACTION } }),
     ])
-    if (order?.status !== 'ON_HOLD' || allocations > 0 || released === 0) return false
+    if (order?.status !== 'ON_HOLD' || allocations > 0 || !order.unpaidReservationReleasedAt) return false
     await allocateAgain(orderId)
     return true
   } catch (error) {
+    // Not lost: the order keeps its marker, and the reallocation sweep takes released on-hold orders.
     console.error('[wc-unpaid-release] re-allocation of a released order moved on-hold failed:', error)
     return false
   }
@@ -356,6 +357,8 @@ async function releaseOne(orderId: string, cutoff: Date): Promise<{ allocations:
     // Back to the status the import gave it. The state machine has no ALLOCATED -> PENDING_PAYMENT edge on purpose (allocation moves an order forward), so this is the one scoped write that undoes the
     // promotion allocation made; it is scoped to the status read under the lock.
     if (still.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id: orderId, status: 'ALLOCATED' }, data: { status: 'PENDING_PAYMENT' } })
+    // The durable marker, in the SAME transaction as the release (so a later on-hold move, or the reallocation sweep, can always tell the order was released).
+    await tx.salesOrder.update({ where: { id: orderId }, data: { unpaidReservationReleasedAt: new Date() } })
     return { allocations: released.allocations, deletedPendingShipmentCount: released.deletedPendingShipmentCount }
   }, RELEASE_TX_OPTIONS)
 }

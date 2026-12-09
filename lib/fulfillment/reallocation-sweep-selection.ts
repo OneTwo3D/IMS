@@ -49,7 +49,12 @@ export const REALLOCATION_ELIGIBLE_STATUSES = [
  * excludes it for good.
  */
 export const REALLOCATION_SWEEP_SELECTION = {
-  status: { in: [...REALLOCATION_ELIGIBLE_STATUSES] },
+  // PROCESSING / ALLOCATED, plus an ON_HOLD order whose reservation the unpaid-reservation release gave back and nothing has reserved again (the marker is cleared by any allocation): a failed
+  // re-reservation of an order WooCommerce now holds on-hold is retried here, durably.
+  OR: [
+    { status: { in: [...REALLOCATION_ELIGIBLE_STATUSES] } },
+    { status: 'ON_HOLD', unpaidReservationReleasedAt: { not: null } },
+  ],
   shipments: { none: {} },
   // o3d-hqvrp.92: an order first seen after its sale was settled outside IMS (refunded, historical, or awaiting its despatch booking) is never
   // allocated by a sweep: nothing is to be picked for it, and a reservation here would never clear.

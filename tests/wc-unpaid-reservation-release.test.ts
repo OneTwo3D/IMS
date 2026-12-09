@@ -81,8 +81,8 @@ test('the verdict: only checkout orders are released (WooCommerce never cancels 
 })
 
 test('a gone order is a 404 or 410 from the store, nothing else; the stale cache is capped at a day', () => {
-  assert.equal(isGoneError('WC API error: 404 No route was found'), true)
-  assert.equal(isGoneError('WC API error: 410 Gone'), true)
-  for (const e of ['WC API error: 401 nope', 'WC API error: 500 boom', 'WC API error: 4040 x', 'timeout', 'WooCommerce is not configured']) assert.equal(isGoneError(e), false, e)
+  assert.equal(isGoneError('WC API error: 404 woocommerce_rest_shop_order_invalid_id: Invalid ID.'), true)
+  assert.equal(isGoneError('WC API error: 410 woocommerce_rest_shop_order_invalid_id: Gone'), true)
+  for (const e of ['WC API error: 404 rest_no_route: No route was found matching the URL and request method.', 'WC API error: 404 No route was found', 'WC API error: 401 nope', 'WC API error: 500 boom', 'WC API error: 4040 x', 'timeout', 'WooCommerce is not configured']) assert.equal(isGoneError(e), false, e)
   assert.equal(HOLD_STOCK_STALE_MAX_MS, 24 * 60 * 60_000)
 })

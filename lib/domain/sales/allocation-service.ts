@@ -5097,6 +5097,11 @@ export async function allocateSalesOrder(
       await tx.salesOrder.update({ where: { id: orderId }, data: { status: 'ALLOCATED' } })
     }
 
+    // The order holds a reservation again: the unpaid-reservation release's marker (state, not history) is cleared, so the reallocation sweep stops retrying it.
+    if (nextAllocations.length > 0) {
+      await tx.salesOrder.updateMany({ where: { id: orderId, unpaidReservationReleasedAt: { not: null } }, data: { unpaidReservationReleasedAt: null } })
+    }
+
     const report = buildBackorderReport({
       // Demand is net of refunds here too, so refunded units aren't reported as
       // unallocated/backordered (which would otherwise mark the result unsuccessful).

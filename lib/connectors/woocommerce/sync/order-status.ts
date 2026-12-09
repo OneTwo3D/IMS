@@ -227,7 +227,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     }
 
     // An order the unpaid-reservation sweep released and the store now holds on-hold keeps stock in the store: reserve it again, as an order imported on-hold is.
-    if (result.success && targetStatus === 'ON_HOLD' && so.status === 'PENDING_PAYMENT') {
+    if (result.success && targetStatus === 'ON_HOLD') {
       await (await import('./unpaid-reservation-release')).reallocateReleasedOrderOnHold(so.id)
     }
 

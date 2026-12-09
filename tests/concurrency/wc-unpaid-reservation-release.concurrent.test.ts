@@ -390,14 +390,15 @@ test('[unpaid-release] a released order that WooCommerce then holds on-hold is r
 test('[unpaid-release] an order with a shipment, or one a person allocated, is left alone', { skip }, async (t) => {
   const f = await fixture(t)
   await f.importedHeld()
-  // A person re-allocated it (an activity entry carrying a user id).
-  const user = await f.db.user.create({ data: { email: `ur-${randomUUID()}@example.test`, name: 'Operator', passwordHash: 'x' } })
-  t.after(async () => { await f.db.activityLog.deleteMany({ where: { userId: user.id } }); await f.db.user.deleteMany({ where: { id: user.id } }) })
-  await f.db.activityLog.create({ data: { userId: user.id, entityType: 'SALES_ORDER', entityId: f.orderId, action: 'allocation_updated', tag: 'sales', description: 'operator edit' } })
+  // A person allocated / processed it: the durable marker on the order (written by those actions; the activity log plays no part).
+  await f.db.salesOrder.update({ where: { id: f.orderId }, data: { reservationKeptByOperatorAt: new Date() } })
   const out = await f.run(minutesAfterCreated(1000))
   assert.equal(out.released, 0)
   assert.equal(out.stillHeld.operatorDecision, 1, JSON.stringify(out))
   assert.equal(await f.reserved(), 2)
+  // A person giving the reservation back revokes the decision (the marker is older than a release, so the order is a candidate again).
+  await f.db.salesOrder.update({ where: { id: f.orderId }, data: { reservationKeptByOperatorAt: null } })
+  assert.equal((await f.run(minutesAfterCreated(1000))).released, 1)
 })
 
 test('[unpaid-release] an order with a draft shipment is not a candidate', { skip }, async (t) => {
@@ -414,7 +415,7 @@ test('[unpaid-release] an order with a draft shipment is not a candidate', { ski
 test('[unpaid-release] an order gone from the store (404 / 410) is counted as gone, keeps its reservation and is not a failure', { skip }, async (t) => {
   const f = await fixture(t)
   await f.importedHeld()
-  for (const err of ['WC API error: 404 not found', 'WC API error: 410 gone']) {
+  for (const err of ['WC API error: 404 woocommerce_rest_shop_order_invalid_id: Invalid ID.', 'WC API error: 410 woocommerce_rest_shop_order_invalid_id: Gone']) {
     f.store.orderError = err
     const out = await f.run(minutesAfterCreated(1000))
     assert.equal(out.gone, 1, JSON.stringify(out))
@@ -423,6 +424,9 @@ test('[unpaid-release] an order gone from the store (404 / 410) is counted as go
   }
   assert.equal(await f.reserved(), 2)
   assert.equal(await f.db.activityLog.count({ where: { entityId: f.orderId, action: 'wc_unpaid_order_gone_from_store' } }), 1, 'one warning per order, not one per run')
+  f.store.orderError = 'WC API error: 404 rest_no_route: No route was found matching the URL and request method.'
+  assert.equal((await f.run(minutesAfterCreated(1000))).failed, 1, 'a missing route is a failure, not a deleted order')
+  assert.equal(await f.db.activityLog.count({ where: { entityId: f.orderId, action: 'wc_unpaid_order_gone_from_store' } }), 1)
   f.store.orderError = 'WC API error: 401 nope'
   assert.equal((await f.run(minutesAfterCreated(1000))).failed, 1, 'an auth error stays a failure')
 })
@@ -457,4 +461,40 @@ test('[unpaid-release] switch on but the hold period unreadable is reported, and
   assert.equal(within.holdSource, 'stale-cache')
   assert.equal(within.holdPeriodProblem, null)
   assert.equal(within.released, 1, 'a cache under a day old is still trusted')
+})
+
+test('[unpaid-release] the release stamps the durable marker in its transaction and any allocation clears it; the audit entry plays no part', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  assert.equal((await f.order()).unpaidReservationReleasedAt, null)
+  assert.equal((await f.run(minutesAfterCreated(100))).released, 1)
+  assert.notEqual((await f.order()).unpaidReservationReleasedAt, null, 'stamped by the release')
+  // The audit history is gone (retention): the marker alone drives the on-hold re-reservation.
+  await f.db.activityLog.deleteMany({ where: { entityId: f.orderId, action: 'wc_unpaid_reservation_released' } })
+  const onHold = f.wcPayload({ status: 'on-hold', at: '2026-11-02T12:00:00' })
+  await f.deliver({ status: 'on-hold', at: '2026-11-02T12:00:00' })
+  assert.equal((await f.statusMod.syncWcOrderStatus(onHold as never)).success, true)
+  assert.equal(await f.reserved(), 2)
+  assert.equal((await f.order()).unpaidReservationReleasedAt, null, 'cleared once reserved again')
+})
+
+test('[unpaid-release] the reallocation sweep retries a released on-hold order whose re-reservation failed; an on-hold order without the marker is left alone', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  assert.equal((await f.run(minutesAfterCreated(100))).released, 1)
+  // On hold in IMS with no allocation and the marker still set (the status-sync re-reservation never happened or failed).
+  await f.db.salesOrder.update({ where: { id: f.orderId }, data: { status: 'ON_HOLD' } })
+  const { sweepUnallocatedProcessingOrders } = await import('@/lib/fulfillment/reallocation-sweep')
+  await f.db.setting.deleteMany({ where: { key: 'reallocation_sweep_cursor' } })
+  await sweepUnallocatedProcessingOrders()
+  assert.equal(await f.allocations() > 0, true, 'reserved again by the sweep')
+  assert.equal(await f.reserved(), 2)
+  assert.equal((await f.order()).status, 'ON_HOLD', 'allocation does not un-hold it')
+  assert.equal((await f.order()).unpaidReservationReleasedAt, null)
+  // An operator hold (no marker) is not touched by the sweep.
+  await f.db.orderAllocation.deleteMany({ where: { orderId: f.orderId } })
+  await f.db.stockLevel.updateMany({ where: { productId: f.product.id }, data: { reservedQty: '0' } })
+  await f.db.setting.deleteMany({ where: { key: 'reallocation_sweep_cursor' } })
+  await sweepUnallocatedProcessingOrders()
+  assert.equal(await f.allocations(), 0)
 })

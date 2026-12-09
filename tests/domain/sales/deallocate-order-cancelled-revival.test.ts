@@ -81,6 +81,8 @@ const tx = {
       return {}
     },
     updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+      // A marker write (the unpaid-reservation release's "kept by a person" column) is not a status write: not modelled.
+      if (!('status' in data)) return { count: 0 }
       state.orderWrites.push({ where, data })
       // Honours the status predicate, so a write scoped to a status the row no longer holds really
       // matches nothing — a double returning a canned count would pass with the scoping removed.

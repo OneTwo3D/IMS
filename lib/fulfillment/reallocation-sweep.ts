@@ -54,6 +54,8 @@ const BENIGN_ALLOC_ERRORS = new Set([
 type SweepCandidate = CoverageOrder & {
   orderNumber: string | null
   externalOrderNumber: string | null
+  /** Set only on a candidate selected as a RELEASED ON-HOLD order (see REALLOCATION_SWEEP_SELECTION): it is re-reserved under an ON_HOLD guard, not the in-flight one. */
+  releasedOnHold?: boolean
 }
 
 type AllocResult = {
@@ -243,11 +245,15 @@ async function defaultLoadCandidatesPage(
       // o3d-jby: the coverage selector needs this to match allocateSalesOrder, which treats
       // FULL as unconditional zero demand rather than netting individual refund lines.
       refundStatus: true,
+      status: true,
+      unpaidReservationReleasedAt: true,
       lines: { select: { id: true, qty: true, productId: true } },
     },
     orderBy: { id: 'asc' },
     take: limit + 1,
-  })
+  }).then((rows) => rows.map(({ status, unpaidReservationReleasedAt, ...row }) => (
+    status === 'ON_HOLD' && unpaidReservationReleasedAt !== null ? { ...row, releasedOnHold: true } : row
+  )))
 }
 
 /**
@@ -386,7 +392,8 @@ export async function sweepUnallocatedProcessingOrders(
         // o3d-6ab/o3d-lvcb: candidates are selected by status OUTSIDE the order lock. Without
         // this the sweep would re-reserve stock for an order that moved to ON_HOLD in the window —
         // exactly the race o3d-6ab exists to close, reintroduced through the sweep's own door.
-        requireStatusUnderLock: REALLOCATION_ELIGIBLE_STATUSES,
+        // A released ON-HOLD order is guarded as ON_HOLD (the only status it was selected in); everything else keeps the in-flight guard.
+        requireStatusUnderLock: order.releasedOnHold ? ['ON_HOLD'] : REALLOCATION_ELIGIBLE_STATUSES,
       })
       for (const pid of res.syncProductIds ?? []) syncProductIds.add(pid)
       if (res.success && (res.allocationCount ?? 0) > 0) {

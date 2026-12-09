@@ -485,6 +485,8 @@ function createClient(state: MemoryState): AllocationServiceClient {
     },
     $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(client),
     salesOrder: {
+      // The unpaid-reservation release's markers (cleared by an allocation, set by a person's): not modelled, nothing to change here.
+      updateMany: async () => ({ count: 0 }),
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (where.id !== state.order.id) return null
         return { ...state.order, allocationBatchPasses: a2PassHistory(state.order) }
