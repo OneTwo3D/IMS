@@ -358,7 +358,8 @@ async function releaseOne(orderId: string, cutoff: Date): Promise<{ allocations:
     // promotion allocation made; it is scoped to the status read under the lock.
     if (still.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id: orderId, status: 'ALLOCATED' }, data: { status: 'PENDING_PAYMENT' } })
     // The durable marker, in the SAME transaction as the release (so a later on-hold move, or the reallocation sweep, can always tell the order was released).
-    await tx.salesOrder.update({ where: { id: orderId }, data: { unpaidReservationReleasedAt: new Date() } })
+    const { stampUnpaidReservationReleased } = await import('@/lib/domain/sales/unpaid-reservation-markers')
+    await stampUnpaidReservationReleased(tx, orderId)
     return { allocations: released.allocations, deletedPendingShipmentCount: released.deletedPendingShipmentCount }
   }, RELEASE_TX_OPTIONS)
 }

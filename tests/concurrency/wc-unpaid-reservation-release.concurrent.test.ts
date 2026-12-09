@@ -15,6 +15,18 @@ const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 
+// The person's allocation actions ask for a session; the test is that person. `session.userId` is set by the test that uses it.
+const session = { userId: 'unset' }
+let authMocked = false
+async function mockAuth() {
+  if (authMocked) return
+  const actual = await import('@/lib/auth/server')
+  mock.module('@/lib/auth/server', {
+    namedExports: { ...actual, requirePermission: async () => ({ user: { id: session.userId } }), requireInternalUser: async () => ({ user: { id: session.userId } }) },
+  })
+  authMocked = true
+}
+
 let accountingMocked = false
 async function mockAccounting() {
   if (accountingMocked) return
@@ -79,6 +91,7 @@ const minutesAfterCreated = (m: number) => new Date(Date.parse(`${CREATED}Z`) + 
 async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
   const db = await loadDb()
   await mockAccounting()
+  await mockAuth()
   const mod = await import('@/lib/connectors/woocommerce/sync/order-import')
   const rel = await import('@/lib/connectors/woocommerce/sync/unpaid-reservation-release')
   const statusMod = await import('@/lib/connectors/woocommerce/sync/order-status')
@@ -497,4 +510,55 @@ test('[unpaid-release] the reallocation sweep retries a released on-hold order w
   await f.db.setting.deleteMany({ where: { key: 'reallocation_sweep_cursor' } })
   await sweepUnallocatedProcessingOrders()
   assert.equal(await f.allocations(), 0)
+})
+
+test('[unpaid-release] the marker writes never touch updatedAt: a person editing / deallocating a PUSHED unpaid order (switch OFF) leaves it unchanged for the push sweep', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  await f.setSetting(SWITCH, 'false')
+  const user = await f.db.user.create({ data: { email: `ur-${randomUUID()}@example.test`, name: 'Operator', passwordHash: 'x' } })
+  session.userId = user.id
+  t.after(async () => { await f.db.activityLog.deleteMany({ where: { userId: user.id } }); await f.db.wmsOrderPushLink.deleteMany({ where: { orderId: f.orderId } }); await f.db.user.deleteMany({ where: { id: user.id } }) })
+  const { updateAllocation, addAllocation, deallocateOrder, autoAllocateOrder } = await import('@/app/actions/allocation')
+  // Pushed to the warehouse, and the push is newer than the order's last change: the sweep sees nothing to amend.
+  await f.db.salesOrder.update({ where: { id: f.orderId }, data: { status: 'PROCESSING' } })
+  await f.db.wmsOrderPushLink.create({ data: { orderId: f.orderId, connector: 'test-wms', externalOrderId: 'W1', state: 'SYNCED', pushedAt: new Date(Date.now() + 60_000) } })
+  const stamp = async () => (await f.order()).updatedAt.getTime()
+  const base = await stamp()
+  const alloc = await f.db.orderAllocation.findFirstOrThrow({ where: { orderId: f.orderId } })
+  assert.equal((await updateAllocation(alloc.id, alloc.warehouseId, 1)).success, true)
+  assert.equal(await stamp(), base, 'updateAllocation left sales_orders.updatedAt alone')
+  const line = await f.db.salesOrderLine.findFirstOrThrow({ where: { orderId: f.orderId } })
+  assert.equal((await addAllocation(f.orderId, line.id, alloc.productId, alloc.warehouseId, 1)).success, true)
+  assert.equal(await stamp(), base, 'addAllocation left sales_orders.updatedAt alone')
+  assert.equal((await deallocateOrder(f.orderId)).success, true)
+  assert.equal(await stamp(), base, 'deallocateOrder (no marker, no status change) left sales_orders.updatedAt alone')
+  assert.equal((await f.order()).reservationKeptByOperatorAt, null, 'a pushed order is never marked: the release could not take it anyway')
+  assert.equal(((await autoAllocateOrder(f.orderId)) as { success: boolean }).success, true)
+  assert.equal((await f.order()).reservationKeptByOperatorAt, null)
+  // The raw helpers themselves, set and cleared on a candidate-shaped order, never bump updatedAt either.
+  const { clearReservationKeptByOperator, stampUnpaidReservationReleased, clearUnpaidReservationReleased } = await import('@/lib/domain/sales/unpaid-reservation-markers')
+  const before = await stamp()
+  await stampUnpaidReservationReleased(f.db, f.orderId)
+  await clearUnpaidReservationReleased(f.db, f.orderId)
+  await clearReservationKeptByOperator(f.db, f.orderId)
+  assert.equal(await stamp(), before)
+})
+
+test('[unpaid-release] a person allocating an unpaid, storefront-linked, never-pushed order records the keep decision; the system (bypass) does not; a person deallocating revokes it', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  await f.setSetting(SWITCH, 'false')
+  assert.equal((await f.order()).reservationKeptByOperatorAt, null, 'the import (bypass) records nothing')
+  const user = await f.db.user.create({ data: { email: `ur-${randomUUID()}@example.test`, name: 'Operator', passwordHash: 'x' } })
+  session.userId = user.id
+  t.after(async () => { await f.db.activityLog.deleteMany({ where: { userId: user.id } }); await f.db.user.deleteMany({ where: { id: user.id } }) })
+  const { deallocateOrder, autoAllocateOrder } = await import('@/app/actions/allocation')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  await autoAllocateOrder(f.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+  assert.equal((await f.order()).reservationKeptByOperatorAt, null, 'a bypass caller never records it')
+  assert.equal(((await autoAllocateOrder(f.orderId)) as { success: boolean }).success, true)
+  assert.notEqual((await f.order()).reservationKeptByOperatorAt, null, 'a person allocating records it')
+  assert.equal((await deallocateOrder(f.orderId)).success, true)
+  assert.equal((await f.order()).reservationKeptByOperatorAt, null, 'a person deallocating revokes it')
 })

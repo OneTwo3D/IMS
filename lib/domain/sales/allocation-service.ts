@@ -4262,7 +4262,7 @@ export async function allocateSalesOrder(
     // review of #496).
     const locked = await tx.salesOrder.findUnique({
       where: { id: orderId },
-      select: { status: true, refundStatus: true },
+      select: { status: true, refundStatus: true, unpaidReservationReleasedAt: true },
     })
     const lockedStatus = locked?.status ?? so.status
 
@@ -5099,7 +5099,11 @@ export async function allocateSalesOrder(
 
     // The order holds a reservation again: the unpaid-reservation release's marker (state, not history) is cleared, so the reallocation sweep stops retrying it.
     if (nextAllocations.length > 0) {
-      await tx.salesOrder.updateMany({ where: { id: orderId, unpaidReservationReleasedAt: { not: null } }, data: { unpaidReservationReleasedAt: null } })
+      // Raw and only when the marker is set (read under the lock above): no `updatedAt` bump, no write at all on the ordinary path.
+      if (locked?.unpaidReservationReleasedAt) {
+        const { clearUnpaidReservationReleased } = await import('./unpaid-reservation-markers')
+        await clearUnpaidReservationReleased(tx, orderId)
+      }
     }
 
     const report = buildBackorderReport({
