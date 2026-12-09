@@ -83,6 +83,18 @@ export async function GET(request: Request) {
           outsideImsDespatchError = error instanceof Error ? error.message : String(error)
         }
 
+        // A FIFTH by-id backstop: release the stock reserved for an UNPAID order once the store's own hold-stock period has passed and the store still shows it unpaid
+        // (behind wc_release_unpaid_pending_reservations_enabled, off by default; read-only against the store). Bounded per run; a failure is reported below and never
+        // stops the other backstops.
+        let unpaidRelease: Awaited<ReturnType<typeof import('@/lib/connectors/woocommerce/sync/unpaid-reservation-release').releaseExpiredUnpaidReservations>> | undefined
+        let unpaidReleaseError: string | null = null
+        try {
+          unpaidRelease = await (await import('@/lib/connectors/woocommerce/sync/unpaid-reservation-release')).releaseExpiredUnpaidReservations()
+        } catch (error) {
+          console.error('[wc-withdrawal-sweep] unpaid reservation release failed:', error)
+          unpaidReleaseError = error instanceof Error ? error.message : String(error)
+        }
+
         // Unresolved rows are orders we could not prove are safe to import. A
         // silent 200 here is exactly how a credential outage hides.
         if (sweep.unresolved > 0) {
@@ -112,7 +124,17 @@ export async function GET(request: Request) {
                 + `(scanned ${outsideImsDespatches?.scanned}, booked ${outsideImsDespatches?.booked}, still owed ${outsideImsDespatches?.stillOwed}); they stay listed under Sync > Exceptions and are retried next run`,
           )
         }
-        return { ...sweep, dispatchScreen: recon ?? undefined, admissionRefusals, outsideImsDespatches }
+        // Counted, not swallowed: an unpaid order whose store read or release failed is retried next run, but the run must not answer 200 for a week.
+        if (unpaidReleaseError || (unpaidRelease && (unpaidRelease.failed > 0 || unpaidRelease.holdPeriodProblem))) {
+          throw new Error(
+            unpaidReleaseError
+              ? `The release of expired unpaid-order reservations failed: ${unpaidReleaseError}`
+              : unpaidRelease?.holdPeriodProblem
+                ? `The unpaid-order reservation release is switched on but cannot work: ${unpaidRelease.holdPeriodProblem}`
+              : `${unpaidRelease?.failed} unpaid order(s) could not be checked or released (scanned ${unpaidRelease?.scanned}, released ${unpaidRelease?.released}); they are retried next run`,
+          )
+        }
+        return { ...sweep, dispatchScreen: recon ?? undefined, admissionRefusals, outsideImsDespatches, unpaidReservationRelease: unpaidRelease }
       })
     },
     outcomeOf: (result) => cronOutcome('wc-withdrawal-sweep', result),

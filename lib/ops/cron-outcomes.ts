@@ -29,6 +29,7 @@ import type { sweepUnallocatedProcessingOrders } from '@/lib/fulfillment/realloc
 import type { sweepUnresolvedDirectCreateMarkers } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import type { sweepWithdrawalSuppressions, sweepDispatchEligibleWithdrawals } from '@/lib/connectors/woocommerce/sync/withdrawal'
 import type { drainWcOrderAdmissionRefusals } from '@/lib/connectors/woocommerce/sync/order-admission'
+import type { releaseExpiredUnpaidReservations } from '@/lib/connectors/woocommerce/sync/unpaid-reservation-release'
 import type { WcErasureSweepOutcome } from '@/lib/connectors/woocommerce/sync/anonymisation-sweep'
 import type { purgeExpiredActivityLogs, purgeExpiredCronRuns } from '@/lib/activity-log-cleanup'
 import type { purgeExpiredData } from '@/lib/data-retention'
@@ -116,6 +117,7 @@ type ReallocationSweepCronResult = Partial<Ret<typeof sweepUnallocatedProcessing
 type WcWithdrawalSweepCronResult = Ret<typeof sweepWithdrawalSuppressions> & {
   dispatchScreen?: Ret<typeof sweepDispatchEligibleWithdrawals>
   admissionRefusals: Ret<typeof drainWcOrderAdmissionRefusals>
+  unpaidReservationRelease?: Ret<typeof releaseExpiredUnpaidReservations>
   erasureSweep: WcErasureSweepOutcome
 }
 export type ShoppingTick =

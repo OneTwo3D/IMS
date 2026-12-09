@@ -41,6 +41,10 @@ mock.module('@/lib/connectors/woocommerce/sync/order-import', { namedExports: { 
 mock.module('@/lib/connectors/woocommerce/sync/outside-ims-despatch', {
   namedExports: { retryOwedOutsideImsDespatches: async () => ({ scanned: 0, booked: 0, stillOwed: 0, terminal: 0, failed: 0, resolved: 0 }) },
 })
+// The unpaid-reservation release is one more sweep this queue-only run keeps empty (it reads orders and settings by SQL, which this double does not model).
+mock.module('@/lib/connectors/woocommerce/sync/unpaid-reservation-release', {
+  namedExports: { releaseExpiredUnpaidReservations: async () => ({ skipped: 'switch off', holdMinutes: null, holdSource: 'switch-off', scanned: 0, released: 0, raced: 0, gone: 0, compensated: 0, failed: 0, holdPeriodProblem: null }) },
+})
 mock.module('@/lib/connectors/woocommerce/sync/anonymisation-sweep', {
   namedExports: { runWithErasureSweepAlways: async (work: () => Promise<Record<string, unknown>>) => ({ ...(await work()), erasureSweep: { skipped: true, reason: 'not_due' } }) },
 })

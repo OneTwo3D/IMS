@@ -687,7 +687,12 @@ function markerTx(
         if (!order) return null
         for (const [field, clause] of Object.entries(where)) {
           if (field === 'id') continue
-          if (field === 'status') {
+          if (field === 'OR') {
+            // The sweep's selection: in-flight statuses, or a released ON_HOLD order (these doubles carry no release marker, so only the status list can match).
+            const alts = clause as Array<{ status: string | { in: string[] } }>
+            const hit = alts.some((alt) => typeof alt.status === 'object' && alt.status.in.includes(order.status))
+            if (!hit) return null
+          } else if (field === 'status') {
             const allowed = (clause as { in?: string[] }).in
             assert.ok(Array.isArray(allowed), 'the status clause must be an `in` list')
             if (!allowed.includes(order.status)) return null

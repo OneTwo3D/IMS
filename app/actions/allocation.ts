@@ -279,6 +279,16 @@ export type FulfillmentRequirementRow = {
 // Get allocations for an order
 // ---------------------------------------------------------------------------
 
+/** A person allocated or processed this (unpaid) order: the unpaid-reservation release leaves it alone. Best effort and AFTER the person's action committed: a failure here is logged and never changes the action's result. */
+async function markReservationKeptByPerson(orderId: string): Promise<void> {
+  try {
+    const { markReservationKeptByOperator } = await import('@/lib/domain/sales/unpaid-reservation-markers')
+    await markReservationKeptByOperator(db, orderId)
+  } catch (error) {
+    console.error('[allocation] could not record the keep-reserved decision:', error)
+  }
+}
+
 export async function getOrderAllocations(orderId: string): Promise<AllocationRow[]> {
   await requireInternalUser()
   const rows = await db.orderAllocation.findMany({
@@ -472,6 +482,7 @@ export async function autoAllocateOrder(
       userId: actingUserId,
     })
     allocationCommitted = true
+    if (actingUserId !== null && allocationResult.success && allocationResult.allocationCount > 0) await markReservationKeptByPerson(orderId)
 
     if (!allocationResult.logAttempt && !allocationResult.success) {
       // No runAllocation commit: an accepted refusal (shipment exists), a stale-status skip (o3d-6ab), or
@@ -934,6 +945,7 @@ export async function updateAllocation(
       await lockSalesOrder(tx, alloc.orderId)
       pendingShipmentReconciliation = await applyAllocationUpdateInTx(tx, alloc, allocationId, newWarehouseId, newQty, session.user.id)
     }, STOCK_TX_OPTIONS)
+    await markReservationKeptByPerson(alloc.orderId)
 
     revalidatePath(`/sales/${alloc.orderId}`)
     await logActivity({
@@ -1201,6 +1213,7 @@ export async function addAllocation(
       const integrityError = await validateAllocationIntegrity(tx, orderId, [lineId])
       if (integrityError) throw new Error(integrityError)
     }, STOCK_TX_OPTIONS)
+    await markReservationKeptByPerson(orderId)
 
     revalidatePath(`/sales/${orderId}`)
     try {
@@ -1247,8 +1260,13 @@ export async function deallocateOrder(orderId: string): Promise<{ success: boole
       // read and this lock was demoted straight back to PROCESSING. `validateSalesOrderStatusTransition`
       // could not object, because it was being shown the stale ALLOCATED. The order came back to life
       // with its accounting work live again, which is exactly what the cancellation was for.
-      const lockedOrder = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
+      const lockedOrder = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { status: true, reservationKeptByOperatorAt: true } })
       if (!lockedOrder) throw new Error('Order not found')
+      // A person giving the reservation back revokes any earlier "keep it reserved" decision (raw, and only when one is set: no updatedAt bump on the ordinary path).
+      if (lockedOrder.reservationKeptByOperatorAt) {
+        const { clearReservationKeptByOperator } = await import('@/lib/domain/sales/unpaid-reservation-markers')
+        await clearReservationKeptByOperator(tx, orderId)
+      }
       if (lockedOrder.status === 'ALLOCATED') {
         // Re-read rather than assume: the guard above has already established there is no
         // non-PENDING shipment under this lock, so this count is 0 by construction. Kept as a

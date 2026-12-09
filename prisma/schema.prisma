@@ -2140,6 +2140,10 @@ model SalesOrder {
   /// pick it: the WMS create fences read this column. The order is created PROCESSING (not a post-dispatch status), so the stock the
   /// despatch consumed is booked through the ordinary external-fulfilment path rather than left unconsumed. Never cleared.
   outsideImsFulfilmentAt DateTime? @map("outside_ims_fulfilment_at")
+  /// When the unpaid-order reservation release gave this order's stock back (set inside the release transaction, under the order lock); cleared when an allocation reserves the order again. Durable state, not activity-log history: the reallocation sweep retries a failed re-reservation of an on-hold order from it. NULL = never released, or reserved again.
+  unpaidReservationReleasedAt DateTime? @map("unpaid_reservation_released_at")
+  /// When a person last allocated or processed this order while it was unpaid (set by those actions, cleared by a person's deallocation): the unpaid-reservation release leaves such an order alone. Durable state, not activity-log history.
+  reservationKeptByOperatorAt DateTime? @map("reservation_kept_by_operator_at")
   /// o3d-6x66: monotonic counter, bumped once per NEWLY handled withdrawal
   /// submission. `withdrawalHoldAt` deliberately does NOT move on a repair or
   /// redelivery run — an operator needs to see how long an order has really

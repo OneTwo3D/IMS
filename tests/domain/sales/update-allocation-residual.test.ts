@@ -326,6 +326,8 @@ const tx = {
     },
   },
   salesOrder: {
+    // The unpaid-reservation release's markers (cleared by an allocation, set by a person's): not modelled, nothing to change here.
+    updateMany: async () => ({ count: 0 }),
     // o3d-i0o6: served from the fixture. TWO different reads land here — the un-stage's
     // `inventoryAllocatedDate` probe and the reversal's attribution read — and both are answered
     // from the same row, as they are in Postgres.
