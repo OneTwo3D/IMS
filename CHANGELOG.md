@@ -10,6 +10,43 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.8.0 - 2026-12-09
+
+### Operator actions (breaking)
+
+- **Deploy order: stop the service, run the migration, then start the new build.** No old (pre-5.8.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 1 migration since 5.7.0.
+- **The migration is additive and harmless to an older build.** `20261209150000_unpaid_reservation_release_markers` adds two nullable timestamp columns to `sales_orders`, with no default and no backfill.
+- **New switch `wc_release_unpaid_pending_reservations_enabled` ships OFF. Do NOT enable it yet: it has known follow-up gaps; fix before enabling.** When enabled it reads WooCommerce's "Hold stock (minutes)" setting (read-only) and needs a WooCommerce API key that can read Settings > Products.
+- **Transfer over-receipt approvals now take the excess from the SOURCE warehouse at FIFO cost.** The approve POST must send `reviewedGeneratedAt`, taken from the review GET. The approval is refused, with the reason, when the source warehouse is short, when the transfer line would not be fully landed, or when the review changed since the operator saw it. Before approving any transfer over-receipt event that was already waiting in review at deploy, check whether anyone already fixed the excess with a manual compensating stock adjustment; if so, reverse it first or the units are counted twice.
+- **Closing an ASN short now reads the warehouse's booked quantities first** and is refused when the warehouse shows more booked than IMS has recorded or the ASN cannot be read; press Recheck booked-in, then close. A late booking on an ASN closed short appears in Sync > Exceptions for review.
+- **No new read-only pre-deploy query in this release.** The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.
+
+### Closing an ASN short can no longer lose a late booking (Mintsoft ASNs)
+- **Close short** now reads the warehouse's current booked quantities (a read-only lookup) before closing, and is refused, with the SKU and both quantities, when the warehouse shows more booked in than IMS has recorded, or when the ASN cannot be read. Press **Recheck booked-in** first, then close.
+- Booking events and the close now queue on the same ASN row, so an event arriving while the close runs is either counted by the close (which then refuses) or lands after it.
+- A booking that still arrives for an ASN closed short is no longer applied silently: it appears in **Sync > Exceptions** as a review item, and approving it receives the units.
+- If the warehouse says the ASN no longer exists (HTTP 404), or serves it with no item for a line, the refusal says so and an administrator (only) gets **Close short anyway**, recorded as an override. A reply IMS cannot read, or an item it could not interpret, is treated as unreadable: try again, no override. A transient read failure still just asks to try again.
+- Webhook ingestion never loses a booking to the new lock: after a bounded wait it inserts the event without it.
+
+Docs: help-docs/purchasing.md (Close short).
+
+### Approved transfer over-receipts are now booked, costed from the source warehouse (Mintsoft ASNs)
+- When the warehouse books in more units on a transfer ASN than were dispatched, approving the review now books the excess instead of losing it. The extra units are consumed from the **source warehouse's** stock and oldest cost layers first (the same costing a normal transfer dispatch uses) and received at the destination at that cost, in one transaction, so source and destination values balance.
+- If the source warehouse cannot cover the excess (available stock net of reservations, and cost-layer cover), the approval is refused with the reason and the event stays in **Sync > Exceptions**; nothing is written and nothing goes negative.
+- An over-receipt that is not approved is unchanged, and so are purchase-order ASNs. Nothing is written to Mintsoft.
+
+- The approval is also refused (back to review, with the reason) when the warehouse has booked more since the review than the operator saw, or when other units of the same transfer line are not yet landed once this booking is in, or when the approval does not name the review it was given (`reviewedGeneratedAt`, taken from the review endpoint), so a review refreshed in the meantime is never approved blind. The reasons are shown in the approval result and recorded in the activity log.
+- **Operator note (release):** approving a transfer over-receipt now takes the excess out of the source warehouse. Before approving a transfer over-receipt event that was already waiting in review at release, check whether anyone has already fixed the excess with a manual stock adjustment; if so, that adjustment must be reversed first or the units will be counted twice.
+
+Docs: help-docs/warehouse.md (Transfer received over the expected quantity).
+
+### Unpaid WooCommerce orders give their reserved stock back after the store's hold-stock period
+- New switch `wc_release_unpaid_pending_reservations_enabled` (off by default; the owner asked for it on). An unpaid (pending) WooCommerce order still reserves stock when it is imported. With the switch on, once WooCommerce's own **Hold stock (minutes)** period (read-only from the store, cached, re-read every few hours) plus 10 minutes has passed and WooCommerce still shows the order unpaid (only orders created through the checkout; WooCommerce does not cancel admin, REST or pay-for-order orders; orders with a shipment or a person's allocation are left alone), IMS releases the reservation exactly as **Deallocate** does and puts the order back to **Pending payment**. The order is not cancelled.
+- When the order is paid later the ordinary sync moves it to Processing and the reallocation sweep reserves it again. A blank or 0 period, or one that has never been read, releases nothing. Nothing is written to WooCommerce, the warehouse or the ledger.
+- Migration `20261209150000_unpaid_reservation_release_markers` (additive: two nullable timestamp columns on sales orders, no default, no backfill; safe for a predecessor serving across the deploy). They hold the release marker and a person's "keep this reserved" decision as order state, so neither expires with the activity log. The reallocation sweep also retries an on-hold order that was released and not reserved again.
+
+Docs: help-docs/woocommerce.md (Releasing the stock held for unpaid orders), docs/installation.md (system switches).
+
 ## 5.7.0 - 2026-12-08
 
 ### Operator actions (breaking)

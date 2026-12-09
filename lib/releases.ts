@@ -14,6 +14,31 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.8.0',
+    date: '2026-12-09',
+    title: 'Transfer over-receipts are costed from the source warehouse, closing an ASN short is fenced against late bookings, and unpaid Woo orders can release their stock',
+    summary: 'Release with operator actions: stop the service, run the 1 migration, then start the new build. The migration adds two nullable columns and is harmless to an older build. The new switch for releasing unpaid-order stock ships off and must stay off for now. No new pre-deploy query.',
+    userMessage: 'IMS 5.8 books approved transfer over-receipts from the source warehouse at its oldest cost, refuses to close an ASN short when the warehouse has booked more than IMS knows, and adds an off-by-default switch to release the stock held for unpaid WooCommerce orders. Administrators: deploy by stopping the service, running the migration (1, additive) and starting the new build.',
+    userHighlights: [
+      'Warehouse: approving a transfer over-receipt takes the excess from the source warehouse at FIFO cost and receives it at the destination; it is refused when the source is short or the review changed.',
+      'Purchasing: Close short checks the warehouse first and refuses when more has been booked in than IMS has recorded; a late booking after the close shows in Sync > Exceptions.',
+      'WooCommerce: an optional switch (off) gives back stock reserved for unpaid orders after the store hold-stock period.',
+    ],
+    technicalHighlights: [
+      'Migration: 20261209150000_unpaid_reservation_release_markers (two nullable timestamp columns on sales_orders, no default, no backfill).',
+      'Transfer over-receipt approval consumes source FIFO layers in one transaction and requires reviewedGeneratedAt from the review endpoint.',
+      'ASN close-short reads current booked quantities and queues with booking events on the same ASN row.',
+    ],
+    operatorActions: [
+      'Deploy order: stop the service, run the migration, then start the new build. No old (pre-5.8.0) worker, cron runner or second instance may run against the migrated database at any point. This release adds 1 migration since 5.7.0.',
+      'The migration is additive and harmless to an older build. 20261209150000_unpaid_reservation_release_markers adds two nullable timestamp columns to sales_orders, with no default and no backfill.',
+      'New switch wc_release_unpaid_pending_reservations_enabled ships OFF. Do NOT enable it yet: it has known follow-up gaps; fix before enabling. When enabled it reads WooCommerce\'s "Hold stock (minutes)" setting (read-only) and needs a WooCommerce API key that can read Settings > Products.',
+      'Transfer over-receipt approvals now take the excess from the SOURCE warehouse at FIFO cost. The approve POST must send reviewedGeneratedAt, taken from the review GET. The approval is refused, with the reason, when the source warehouse is short, when the transfer line would not be fully landed, or when the review changed since the operator saw it. Before approving any transfer over-receipt event that was already waiting in review at deploy, check whether anyone already fixed the excess with a manual compensating stock adjustment; if so, reverse it first or the units are counted twice.',
+      'Closing an ASN short now reads the warehouse\'s booked quantities first and is refused when the warehouse shows more booked than IMS has recorded or the ASN cannot be read; press Recheck booked-in, then close. A late booking on an ASN closed short appears in Sync > Exceptions for review.',
+      'No new read-only pre-deploy query in this release. The two queries in docs/installation.md belong to 5.2.0: run them only if 5.2.0 has not yet been deployed to this database.',
+    ],
+  },
+  {
     version: '5.7.0',
     date: '2026-12-08',
     title: 'Deleted WooCommerce orders no longer hold stock pushes, Xero refund payments use the recorded refund method, and double-postage checks are retried',
