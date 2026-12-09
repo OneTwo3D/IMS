@@ -113,12 +113,14 @@ function makeClient(initialEvent: MockEvent | null) {
   }
 }
 
-function adminPostRequest(url: string): NextRequest {
+function adminPostRequest(url: string, body?: unknown): NextRequest {
   return new NextRequest(url, {
     method: 'POST',
     headers: {
       [ADMIN_MUTATION_HEADER]: ADMIN_MUTATION_HEADER_VALUE,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
     },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
 }
 
@@ -386,4 +388,25 @@ test('admin WMS receipt review POST reports approval attempts that still require
   assert.equal(log.action, 'mintsoft_booked_in_review_approval_not_processed')
   assert.equal(log.metadata.outcome, 'not_processed')
   assert.equal(log.metadata.resultStatus, 'requires_review')
+})
+
+test('admin WMS receipt review POST passes the review the approver was shown (reviewedGeneratedAt) to the processor', async () => {
+  const mock = makeClient(makeEvent())
+  const processCalls: unknown[] = []
+  const handlers = createAdminWmsReceiptReviewHandlers({
+    client: mock.client,
+    now: () => new Date('2026-05-27T11:00:00.000Z'),
+    authorizeApprove: async () => ({ user: { id: 'admin-1' } }),
+    processEvent: async (eventId, options) => {
+      processCalls.push({ eventId, options })
+      return { status: 'processed', eventId, externalAsnId: 'asn-1', productIds: [] }
+    },
+    log: async () => {},
+  })
+  const response = await handlers.POST(
+    adminPostRequest('http://localhost/api/admin/wms/receipt-events/event-1/review', { reviewedGeneratedAt: '2026-05-27T10:00:00.000Z' }),
+    { params: Promise.resolve({ id: 'event-1' }) },
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(processCalls, [{ eventId: 'event-1', options: { approveReview: true, reviewedGeneratedAt: '2026-05-27T10:00:00.000Z' } }])
 })

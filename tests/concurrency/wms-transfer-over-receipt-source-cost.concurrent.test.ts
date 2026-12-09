@@ -139,6 +139,17 @@ function remote(seeded: Awaited<ReturnType<typeof seed>>, booked: number, split 
   return normalized
 }
 
+/** The approval's options: it names the review it approves (`reviewDetails.generatedAt`), as the route's caller reads it from GET. */
+async function approveOpts(
+  seeded: Awaited<ReturnType<typeof seed>>,
+  eventId: string,
+  fetchRemoteAsn: () => Promise<ReturnType<typeof remote>>,
+) {
+  const row = await seeded.db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: eventId }, select: { reviewDetails: true } })
+  const generatedAt = (row.reviewDetails as { generatedAt?: string } | null)?.generatedAt
+  return { fetchRemoteAsn, approveReview: true as const, ...(generatedAt ? { reviewedGeneratedAt: generatedAt } : {}) }
+}
+
 async function state(seeded: Awaited<ReturnType<typeof seed>>) {
   const { db, product, source, destination } = seeded
   const level = async (warehouseId: string) => Number((await db.stockLevel.findUnique({ where: { productId_warehouseId: { productId: product.id, warehouseId } }, select: { quantity: true } }))?.quantity ?? 0)
@@ -164,7 +175,7 @@ test('approved transfer over-receipt: the excess is consumed from the source FIF
   assert.equal(heldState.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty)
   assert.equal(heldState.movements.length, 0)
 
-  const approved = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  const approved = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
   assert.equal(approved.status, 'processed', JSON.stringify(approved))
   const after = await state(seeded)
 
@@ -214,7 +225,7 @@ test('approved transfer over-receipt: a source that cannot cover the excess refu
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
 
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
-  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
   assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
   const after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty, 'source untouched, never negative')
@@ -252,9 +263,9 @@ test('two concurrent approvals of the same event, and a concurrent second event,
   })
 
   const results = await Promise.allSettled([
-    processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true }),
-    processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true }),
-    processBookedInEvent(second.id, { fetchRemoteAsn, approveReview: true }),
+    processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn)),
+    processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn)),
+    processBookedInEvent(second.id, await approveOpts(seeded, second.id, fetchRemoteAsn)),
   ])
   for (const r of results) assert.equal(r.status, 'fulfilled', JSON.stringify(r))
 
@@ -273,7 +284,7 @@ test('a further excess on a later event books only the difference, costed from t
   const seeded = await seed('grow', [OLD_LAYER, NEW_LAYER])
   const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY) })
-  await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY), approveReview: true })
+  await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)))
   const later = await seeded.db.wmsInboundReceiptEvent.create({
     data: { connector: 'mintsoft', externalEventId: `${seeded.tag}-evt-later`, externalAsnId: seeded.tag, payload: { asnId: seeded.tag } }, // wms-connector-boundary-ok: test fixture row
     select: { id: true },
@@ -281,7 +292,7 @@ test('a further excess on a later event books only the difference, costed from t
   const more = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2)
   const held = await processBookedInEvent(later.id, { fetchRemoteAsn: more })
   assert.equal(held.status, 'requires_review', JSON.stringify(held))
-  const done = await processBookedInEvent(later.id, { fetchRemoteAsn: more, approveReview: true })
+  const done = await processBookedInEvent(later.id, await approveOpts(seeded, later.id, more))
   assert.equal(done.status, 'processed', JSON.stringify(done))
   const after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY - 2)
@@ -301,7 +312,7 @@ test('stock reserved at the source is not available to the excess: the approval 
     data: { reservedQty: OLD_LAYER.qty + NEW_LAYER.qty - 2 },
   })
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
-  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
   assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
   assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /over the expected quantity, but .* has only/.test(r)), JSON.stringify(refused))
   const after = await state(seeded)
@@ -316,7 +327,7 @@ test('the warehouse booked MORE since the review: the approval is refused with a
   const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY) }) // reviewed at +5
   const moreNow = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2)
-  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: moreNow, approveReview: true })
+  const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, moreNow))
   assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
   assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /more than the 5 that was reviewed/.test(r)), JSON.stringify(refused))
   let after = await state(seeded)
@@ -327,7 +338,7 @@ test('the warehouse booked MORE since the review: the approval is refused with a
   assert.match(row.lastError ?? '', /more than the 5 that was reviewed/)
   assert.equal(((row.reviewDetails as { lines: Array<{ currentRemoteReceivedQty: number }> }).lines[0]!).currentRemoteReceivedQty, EXPECTED_QTY + EXCESS_QTY + 2, 'the review now shows the new figure')
 
-  const approved = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: moreNow, approveReview: true })
+  const approved = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, moreNow))
   assert.equal(approved.status, 'processed', JSON.stringify(approved))
   after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY - 2)
@@ -342,9 +353,9 @@ test('units of the same transfer line still in transit on another ASN row: the e
   const fetchRemoteAsn = async () => remote(seeded, 11, true)
   const held = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
   assert.equal(held.status, 'requires_review', JSON.stringify(held))
-  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
   assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
-  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /still in transit on another ASN row/.test(r)), JSON.stringify(refused))
+  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /not yet landed once this booking is in/.test(r)), JSON.stringify(refused))
   const after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty, 'the source is not charged for units that already left it')
   assert.equal(after.destQty, 0)
@@ -373,7 +384,7 @@ test('an approval does not deadlock with a two-warehouse locker that is part-way
     await tx.$queryRaw`SELECT id FROM "stock_levels" WHERE "productId" = ${seeded.product.id} AND "warehouseId" = ${seeded.source.id} FOR UPDATE`
   }, { timeout: 30_000, maxWait: 30_000 })
   await held
-  const approval = processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  const approval = processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
   await new Promise((resolve) => setTimeout(resolve, 700)) // the approval is now queued behind the locker's destination row
   release()
   const [lockerResult, approvalResult] = await Promise.allSettled([locker, approval])
@@ -383,4 +394,50 @@ test('an approval does not deadlock with a two-warehouse locker that is part-way
   const after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY)
   assert.equal(after.destQty, 1 + EXPECTED_QTY + EXCESS_QTY)
+})
+
+test('row A already credited by the dispatch snapshot, warehouse books 11 on it, row B (4) still in transit: refused (snapshot credit is not counted twice)', SKIP, async () => {
+  loadEnv()
+  const seeded = await seed('snapcredit', [OLD_LAYER, NEW_LAYER], { splitRows: true })
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  // Stock-sync alignment credited row A's 8 units from the snapshot: landed on the line is 8, row B's 4 are still outstanding.
+  await seeded.db.wmsAsnLineMap.updateMany({ where: { asnMapId: seeded.asn.id, externalAsnLineId: '61001' }, data: { qtyAccountedViaSnapshot: '8.0000' } })
+  const fetchRemoteAsn = async () => remote(seeded, 11, true)
+  const held = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
+  assert.equal(held.status, 'requires_review', JSON.stringify(held))
+  const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, fetchRemoteAsn))
+  assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
+  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /4 unit\(s\) of this transfer line are not yet landed once this booking is in/.test(r)), JSON.stringify(refused))
+  const after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty, 'the source is not charged for units still in transit')
+  assert.equal(after.movements.filter((m) => m.type === 'TRANSFER_OUT').length, 0)
+})
+
+test('an approval that does not name the review, or names a superseded one, is refused with a fresh review (a recheck overwrote reviewDetails)', SKIP, async () => {
+  loadEnv()
+  const seeded = await seed('token', [OLD_LAYER, NEW_LAYER])
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
+  await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
+  const shown = await approveOpts(seeded, seeded.event.id, fetchRemoteAsn) // the review the operator opened (+5)
+
+  // No token at all.
+  const blind = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  assert.equal(blind.status, 'requires_review', JSON.stringify(blind))
+  assert.ok(blind.status === 'requires_review' && blind.refusalReasons?.some((r) => /did not name the review/.test(r)), JSON.stringify(blind))
+
+  // A recheck re-drives the event in review (warehouse now shows +7) and overwrites reviewDetails; the operator approves the page they loaded.
+  await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2) })
+  const stale = await processBookedInEvent(seeded.event.id, { ...shown, fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2) })
+  assert.equal(stale.status, 'requires_review', JSON.stringify(stale))
+  assert.ok(stale.status === 'requires_review' && stale.refusalReasons?.some((r) => /review changed since the approval was prepared/.test(r)), JSON.stringify(stale))
+  const after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty)
+  assert.equal(after.movements.length, 0)
+
+  // Approving the CURRENT review books the figure it shows.
+  const current = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2)
+  const approved = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, current))
+  assert.equal(approved.status, 'processed', JSON.stringify(approved))
+  assert.equal((await state(seeded)).sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY - 2)
 })

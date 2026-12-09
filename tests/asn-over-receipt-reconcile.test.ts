@@ -78,7 +78,20 @@ test('transfer over-receipt: the reviewed excess comes from the persisted review
 })
 
 test('transfer over-receipt: units of the line still in transit after this booking are reported', () => {
-  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryQtyReceived: 12 }), 0)
-  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryQtyReceived: 8 }), 4)
-  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 4, ordinaryQtyReceived: 8 }), 0)
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryStockQtyAdded: 12 }), 0)
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryStockQtyAdded: 8 }), 4)
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 4, ordinaryStockQtyAdded: 8 }), 0)
+})
+
+test('transfer over-receipt: a snapshot-credited row is not counted twice in the in-transit measure (the qtyReceived-based figure would hide row B)', () => {
+  // Line of 12 = row A 8 + row B 4. Row A was credited 8 by the dispatch snapshot (landed = 8); the warehouse books 11 on A.
+  const reconciled = reconcileBookedInQuantities({ expectedQty: 8, currentReceivedQty: 11, manualReceiptPool: pool, lastProcessedReceivedQty: 0, qtyAccountedViaSnapshot: 8, qtyAccountedViaReceipt: 0, allowOverReceipt: true })
+  assert.equal(reconciled.coveredBySnapshotQty, 8)
+  assert.equal(reconciled.stockQtyToAdd, 3)
+  const excess = transferOverReceiptExcessQty({ expectedQty: 8, currentReceivedQty: 11, lastProcessedReceivedQty: 0, stockQtyToAdd: reconciled.stockQtyToAdd })
+  assert.equal(excess, 3)
+  // WRONG measure (the one this replaces): qtyReceived counts the 8 snapshot-covered units a second time, so row B's 4 vanish.
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 8, ordinaryStockQtyAdded: reconciled.qtyReceived - excess }), 0)
+  // Right measure: the booking lands stockQtyToAdd - excess units, here none, so row B's 4 are still outstanding.
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 8, ordinaryStockQtyAdded: reconciled.stockQtyToAdd - excess }), 4)
 })

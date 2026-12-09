@@ -31,6 +31,8 @@ type FetchMintsoftBookedInAsnOptions = {
 type ProcessMintsoftBookedInEventJobOptions = {
   fetchRemoteAsn?: (externalAsnId: string) => Promise<WmsAsnRef | null>
   approveReview?: boolean
+  /** `reviewDetails.generatedAt` of the review being approved (see ProcessMintsoftBookedInEventOptions). */
+  reviewedGeneratedAt?: string
 }
 
 type SweepUnprocessedMintsoftBookedInEventsOptions = ProcessMintsoftBookedInEventJobOptions & {
@@ -285,6 +287,7 @@ export async function processMintsoftBookedInEvent(
   return processBookedInEvent(eventId, {
     fetchRemoteAsn: options?.fetchRemoteAsn ?? fetchMintsoftBookedInAsn,
     approveReview: options?.approveReview,
+    reviewedGeneratedAt: options?.reviewedGeneratedAt,
   })
 }
 
