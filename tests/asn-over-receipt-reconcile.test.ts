@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildBookedInDryRun, reconcileBookedInQuantities, resolveManualReceiptPool } from '../lib/domain/wms/asn-reconciliation.ts'
+import { transferExcessSourceShortfall, transferOverReceiptExcessQty } from '../lib/domain/wms/transfer-over-receipt.ts'
 
 const pool = resolveManualReceiptPool({ lineQtyReceived: 0, lineReconciledAcrossAsns: 0, rowManualQtyBaseline: 0 })
 
@@ -46,4 +47,23 @@ test('o3d-hqvrp.119: the review shows the quantity approval will book', () => {
 test('o3d-hqvrp.119: an over-receipt already accounted does not raise the warning again; a new excess does', () => {
   assert.equal(dry({ remote: 12, last: 12, allowOverReceipt: true }).warnings.includes('received_over_expected'), false)
   assert.equal(dry({ remote: 13, last: 12, allowOverReceipt: true }).warnings.includes('received_over_expected'), true)
+})
+
+test('transfer over-receipt: the excess is what is booked above the expected quantity, never more than the stock added', () => {
+  assert.equal(transferOverReceiptExcessQty({ expectedQty: 10, currentReceivedQty: 15, lastProcessedReceivedQty: 0, stockQtyToAdd: 15 }), 5)
+  assert.equal(transferOverReceiptExcessQty({ expectedQty: 10, currentReceivedQty: 10, lastProcessedReceivedQty: 0, stockQtyToAdd: 10 }), 0)
+  // an earlier approved excess is not counted twice
+  assert.equal(transferOverReceiptExcessQty({ expectedQty: 10, currentReceivedQty: 15, lastProcessedReceivedQty: 12, stockQtyToAdd: 3 }), 3)
+  // manual receipts / snapshot credit absorb the ordinary part, so the excess is capped by the stock actually added
+  assert.equal(transferOverReceiptExcessQty({ expectedQty: 10, currentReceivedQty: 15, lastProcessedReceivedQty: 0, stockQtyToAdd: 3 }), 3)
+  assert.equal(transferOverReceiptExcessQty({ expectedQty: 10, currentReceivedQty: 8, lastProcessedReceivedQty: 0, stockQtyToAdd: 8 }), 0)
+})
+
+test('transfer over-receipt: the source must cover the excess in stock (net of reservations) and in cost layers', () => {
+  const base = { sku: 'S', sourceWarehouseCode: 'SRC', requestedQty: 5, quantity: 8, reservedQty: 0, layerCoveredQty: 8 }
+  assert.equal(transferExcessSourceShortfall(base), null)
+  assert.match(transferExcessSourceShortfall({ ...base, quantity: 4 }) ?? '', /only 4 available/)
+  assert.match(transferExcessSourceShortfall({ ...base, reservedQty: 4 }) ?? '', /only 4 available/)
+  assert.match(transferExcessSourceShortfall({ ...base, layerCoveredQty: 2 }) ?? '', /covered by cost layers/)
+  assert.match(transferExcessSourceShortfall({ ...base, quantity: null }) ?? '', /only 0 available/)
 })
