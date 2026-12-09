@@ -124,7 +124,6 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
       'admissionRefusals.stillRefused': 'orders that are still, correctly, refused admission: failing the job on them would make a correct refusal look like a broken cron (see the route)',
       'admissionRefusals.unresolved': 'expected states only (the order is gone from the store, the first-import lock was busy, the withdrawal screen could not decide yet): asked again next sweep, no operator action; read and import failures are counted in `admissionRefusals.failed`, which is consumed',
       admissionRefusals: 'the drain result as a whole; its counts are listed individually',
-      unpaidReservationRelease: 'the release sweep result as a whole; its failure count `unpaidReservationRelease.failed` and `holdPeriodProblem` are consumed (the route also throws on them); `gone` (order deleted in the store) is information, a warning entry on the order',
     },
   },
   'wms-order-push': {
