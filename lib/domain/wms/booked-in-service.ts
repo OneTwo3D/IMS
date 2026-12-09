@@ -594,6 +594,7 @@ export async function processBookedInEvent(
           externalAsnId: true,
           warehouseId: true,
           status: true,
+          closedAt: true,
         },
       })
 
@@ -938,6 +939,33 @@ export async function processBookedInEvent(
           }
         }),
       })
+
+      // A booking that arrives for an ASN an operator CLOSED SHORT is neither applied silently (the operator released that remainder on the
+      // PO) nor dropped (the units are in the warehouse): it is parked here, in Sync > Exceptions, until an operator approves the receipt.
+      // Only a short close qualifies: a fully booked-in ASN also carries `closedAt`, and a redelivery there has nothing actionable.
+      // The header is read under the lock taken above, so this cannot interleave with the close (lib/domain/wms/asn-close-short.ts).
+      if (asnMap.closedAt !== null && asnMap.status === 'PARTIALLY_BOOKED_IN' && actionableLines.length > 0 && !options.approveReview) {
+        const lateMessage = `ASN ${lockedEvent.externalAsnId} was closed short, but the warehouse has booked in more units since (${actionableLines.map((line) => `${line.sku}: ${line.currentReceivedQty} booked, ${Number(line.lastProcessedReceivedQty)} recorded`).join('; ')}). Approve to receive them, or investigate with the warehouse.`
+        await tx.wmsInboundReceiptEvent.update({
+          where: { id: lockedEvent.id },
+          data: {
+            processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
+            nextRetryAt: null,
+            deadLetteredAt: null,
+            lastError: `Mintsoft booked-in review required: ${lateMessage}`,
+            reviewDetails: dryRun,
+            reviewedAt: null,
+            reviewedBy: null,
+          },
+        })
+        return {
+          duplicate: false,
+          pending: false,
+          reviewRequired: true,
+          dryRun,
+          productIds: [] as string[],
+        }
+      }
 
       if (dryRun.warnings.length > 0 && !options.approveReview) {
         await tx.wmsInboundReceiptEvent.update({

@@ -82,7 +82,7 @@ import {
   type MintsoftReturnsInboxRow,
 } from '@/lib/connectors/mintsoft/sync/returns-sync'
 import { interpretMintsoftWireAsnStatus } from '@/lib/connectors/mintsoft/api/asn-status'
-import { enqueueMintsoftBookedInRecheckForAsn, replayMintsoftBookedInEventsForAsn } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
+import { enqueueMintsoftBookedInRecheckForAsn, fetchMintsoftBookedInAsn, replayMintsoftBookedInEventsForAsn } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/booked-in-service'
 import {
   hasOutstandingQty,
@@ -3111,8 +3111,16 @@ export async function closeMintsoftAsnShort(
   }
 
   try {
+    // The warehouse's CURRENT booked quantities, a read-only GET taken BEFORE the transaction (no network call while row locks are held).
+    // closeAsnShort refuses when it shows more booked in than IMS has recorded, or when it could not be read.
+    let remoteAsn: Awaited<ReturnType<typeof fetchMintsoftBookedInAsn>> = null
+    try {
+      remoteAsn = await fetchMintsoftBookedInAsn(parsed.data)
+    } catch (error) {
+      console.error(error)
+    }
     const result = await db.$transaction(
-      (tx) => closeAsnShort(tx, { connector: 'mintsoft', externalAsnId: parsed.data, now: new Date() }),
+      (tx) => closeAsnShort(tx, { connector: 'mintsoft', externalAsnId: parsed.data, now: new Date(), remoteAsn }),
       { maxWait: 5000, timeout: 20000 },
     )
     if (result.kind === 'refused') return { success: false, error: result.error }

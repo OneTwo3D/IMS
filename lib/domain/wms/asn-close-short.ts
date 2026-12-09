@@ -1,6 +1,8 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { lockPurchaseOrders, lockWmsAsnMaps } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
+import { bookedInDeltaIsActionable, resolveRemoteBookedInQuantity } from '@/lib/domain/wms/asn-reconciliation'
+import type { WmsAsnRef } from '@/lib/connectors/wms/types'
 
 /**
  * CLOSE A SHORT-DELIVERED PURCHASE-ORDER ASN (o3d-hqvrp.117).
@@ -27,6 +29,17 @@ import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-ev
  * a booked-in event that is not yet processed, because closing under it would drop quantity the warehouse has
  * already booked in. Re-check the ASN first.
  *
+ * THE FENCE AGAINST A LATE BOOKING (the close-short race). Three layers, because no single one is enough:
+ *   1. Closure and event PROCESSING serialise on the same rows (purchase order, then ASN header, the global order below), and event
+ *      INGESTION takes the ASN header FOR SHARE around its insert (`createMintsoftWebhookEventRepository`): an insert either commits
+ *      before the close takes the header, so the unprocessed-event count below sees it and refuses, or waits for the close and lands
+ *      on an ASN that is already closed.
+ *   2. The caller reads the warehouse's CURRENT booked quantities (read-only, before the transaction: no network call inside it) and
+ *      this function refuses when the warehouse shows more booked in than IMS has recorded, or when it cannot be read at all. A
+ *      booking the warehouse made that no event has delivered yet is invisible to the event count.
+ *   3. An event that still arrives for an ASN closed short is not dropped and not applied silently: the booked-in processor parks it
+ *      in Sync > Exceptions (REQUIRES_REVIEW) where an operator can approve the receipt.
+ *
  * LOCKING: parent (purchase order) -> ASN header, the global order in transfer-asn-lock-order.ts.
  */
 
@@ -44,7 +57,13 @@ type CloseShortClient = Prisma.TransactionClient
 
 export async function closeAsnShort(
   tx: CloseShortClient,
-  input: { connector: string; externalAsnId: string; now: Date },
+  input: {
+    connector: string
+    externalAsnId: string
+    now: Date
+    /** The warehouse's current view of this ASN, read (read-only) just before the transaction. null: it could not be read. */
+    remoteAsn: WmsAsnRef | null
+  },
 ): Promise<CloseAsnShortResult> {
   const found = await tx.wmsAsnMap.findUnique({
     where: { connector_externalAsnId: { connector: input.connector, externalAsnId: input.externalAsnId } },
@@ -66,7 +85,7 @@ export async function closeAsnShort(
       status: true,
       closedAt: true,
       lines: {
-        select: { sku: true, sourceLineId: true, expectedQty: true, lastProcessedReceivedQty: true },
+        select: { sku: true, sourceLineId: true, externalAsnLineId: true, expectedQty: true, lastProcessedReceivedQty: true },
       },
     },
   })
@@ -93,6 +112,9 @@ export async function closeAsnShort(
     }
   }
 
+  const remoteRefusal = describeRemoteBookedAheadOfIms(input.externalAsnId, input.remoteAsn, asn.lines)
+  if (remoteRefusal) return { kind: 'refused', error: remoteRefusal }
+
   const shortLines = asn.lines
     .map((line) => {
       const expectedQty = Number(line.expectedQty)
@@ -115,4 +137,40 @@ export async function closeAsnShort(
     purchaseOrderId: found.sourceId,
     shortLines,
   }
+}
+
+/**
+ * Operator-readable reason to refuse the close, or null when the warehouse shows nothing booked in beyond what IMS has recorded.
+ * An unreadable remote quantity refuses too: closing on a number nobody could read is the failure this fence exists to prevent.
+ */
+export function describeRemoteBookedAheadOfIms(
+  externalAsnId: string,
+  remoteAsn: WmsAsnRef | null,
+  lines: Array<{ sku: string; sourceLineId: string; externalAsnLineId: string; lastProcessedReceivedQty: unknown }>,
+): string | null {
+  if (!remoteAsn) {
+    return `ASN ${externalAsnId} could not be read from the warehouse just now, so IMS cannot tell whether more has been booked in. Try again shortly.`
+  }
+  const byExternalId = new Map(remoteAsn.lines.map((line) => [line.externalLineId, line]))
+  const bySourceId = new Map(remoteAsn.lines.map((line) => [line.sourceLineId, line]))
+  const ahead: string[] = []
+  const unreadable: string[] = []
+  for (const line of lines) {
+    const resolved = resolveRemoteBookedInQuantity(byExternalId.get(line.externalAsnLineId) ?? bySourceId.get(line.sourceLineId))
+    if (resolved.bookedIntoStockQty === null) {
+      unreadable.push(line.sku)
+      continue
+    }
+    const recorded = Number(line.lastProcessedReceivedQty)
+    if (bookedInDeltaIsActionable(resolved.bookedIntoStockQty, recorded)) {
+      ahead.push(`${line.sku}: warehouse ${resolved.bookedIntoStockQty}, IMS ${recorded}`)
+    }
+  }
+  if (ahead.length > 0) {
+    return `The warehouse shows more booked in on ASN ${externalAsnId} than IMS has recorded (${ahead.join('; ')}). Press Recheck booked-in so the receipt is applied, then close it short.`
+  }
+  if (unreadable.length > 0) {
+    return `The warehouse did not report a readable booked-in quantity for ${unreadable.join(', ')} on ASN ${externalAsnId}, so IMS cannot tell whether more has been booked in. Try again shortly.`
+  }
+  return null
 }

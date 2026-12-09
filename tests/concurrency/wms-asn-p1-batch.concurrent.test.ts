@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 import { liveMintsoftBookedInAsnRef } from '@/tests/helpers/live-mintsoft-asn-ref'
+import * as realBookedInJob from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
+import { remoteAsnFromDb } from '@/tests/helpers/remote-asn-from-db'
 
 /**
  * o3d-hqvrp.117 / .118 / .119 against a real PostgreSQL:
@@ -21,6 +23,13 @@ mock.module('@/lib/auth/server', {
     requireInternalUser: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireRole: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireFreshPermission: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+  },
+})
+// Closing short reads the warehouse's current booked quantities (read-only GET): here the warehouse AGREES with IMS.
+mock.module('@/lib/jobs/wms/process-mintsoft-booked-in-event', {
+  namedExports: {
+    ...realBookedInJob,
+    fetchMintsoftBookedInAsn: async (externalAsnId: string) => remoteAsnFromDb(externalAsnId),
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })

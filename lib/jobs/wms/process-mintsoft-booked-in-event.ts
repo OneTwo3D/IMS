@@ -109,19 +109,27 @@ export function createMintsoftWebhookEventRepository(
 
   return {
     async createEvent(input) {
-      return client.create({
-        data: {
-          connector: 'mintsoft',
-          externalEventId: input.externalEventId,
-          externalAsnId: input.externalAsnId,
-          payload: input.payload,
-          processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
-          processingAttempts: 0,
-          nextRetryAt: null,
-          deadLetteredAt: null,
-          lastError: null,
-        },
-        select: { id: true },
+      const data = {
+        connector: 'mintsoft',
+        externalEventId: input.externalEventId,
+        externalAsnId: input.externalAsnId,
+        payload: input.payload,
+        processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
+        processingAttempts: 0,
+        nextRetryAt: null,
+        deadLetteredAt: null,
+        lastError: null,
+      }
+      // An injected client is a test seam over the delegate alone. The real path inserts under the ASN header's FOR SHARE lock, the
+      // ingestion half of the close-short fence (lib/domain/wms/asn-close-short.ts): closing an ASN short takes that header FOR UPDATE,
+      // so an insert either commits first (the close then counts the event and refuses) or waits and lands on the closed ASN, where the
+      // booked-in processor parks it for review. The header is taken alone, before the new row exists, so it adds no lock-order edge.
+      if (options.client) return client.create({ data, select: { id: true } })
+      return db.$transaction(async (tx) => {
+        if (input.externalAsnId) {
+          await tx.$queryRaw`SELECT id FROM wms_asn_maps WHERE connector = ${data.connector} AND "externalAsnId" = ${input.externalAsnId} FOR SHARE`
+        }
+        return tx.wmsInboundReceiptEvent.create({ data, select: { id: true } })
       })
     },
     async findEvent(eventExternalId) {
