@@ -176,6 +176,8 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch('wms_refund_remainder_task_enabled'),
   booleanSwitch('wc_order_amendment_write_enabled'),
   booleanSwitch('wc_order_amendment_unpaid_rewrite_enabled'),
+  // Owner-requested (2026-12-09), so it is expected ON once deployed: an UNPAID storefront order keeps the stock reserved at import, and IMS releases it once the store's own hold-stock period has passed and the store still shows the order unpaid (read-only against the store). Literal, not an import of lib/connectors/woocommerce/sync/unpaid-reservation-release.ts; tests hold it equal to its key there.
+  booleanSwitch('wc_release_unpaid_pending_reservations_enabled'),
   // Literal, not an import of the Xero allocation module (it imports the database client); tests hold it equal to CREDIT_NOTE_ALLOCATION_SETTING_KEY.
   booleanSwitch('xero_credit_note_allocation_enabled'),
   // o3d-k26m.17: storefront refund -> credit-note parity with the November 2026 plugin fixes (EAS fee gap and shipping fold, fee repayment hold, store-credit hold,
