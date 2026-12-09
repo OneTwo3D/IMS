@@ -39,12 +39,24 @@ const EXCESS_QTY = 5
 const OLD_LAYER = { qty: 3, unitCost: 2 }
 const NEW_LAYER = { qty: 10, unitCost: 5 }
 
-async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: number }>) {
+async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: number }>, opts: { destFirst?: boolean; destStock?: number; splitRows?: boolean } = {}) {
   const { db } = await import('@/lib/db')
   const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
   const tag = `TOR-${label}-${process.pid}-${uid}`
-  const source = await db.warehouse.create({ data: { code: `TS${uid}`.slice(0, 12), name: `${tag} source`, type: 'STANDARD' }, select: { id: true } })
-  const destination = await db.warehouse.create({ data: { code: `TD${uid}`.slice(0, 12), name: `${tag} dest`, type: 'STANDARD' }, select: { id: true } })
+  const makeSource = () => db.warehouse.create({ data: { code: `TS${uid}`.slice(0, 12), name: `${tag} source`, type: 'STANDARD' }, select: { id: true, code: true } })
+  const makeDestination = () => db.warehouse.create({ data: { code: `TD${uid}`.slice(0, 12), name: `${tag} dest`, type: 'STANDARD' }, select: { id: true, code: true } })
+  let source: Awaited<ReturnType<typeof makeSource>>
+  let destination: Awaited<ReturnType<typeof makeDestination>>
+  if (opts.destFirst) {
+    // cuids sort by creation time: the destination row then sorts BEFORE the source row in `ORDER BY productId, warehouseId`.
+    destination = await makeDestination()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    source = await makeSource()
+    assert.ok(destination.id < source.id, 'PRECONDITION: the destination must sort before the source')
+  } else {
+    source = await makeSource()
+    destination = await makeDestination()
+  }
   const product = await db.product.create({
     data: { sku: `${tag}-P1`, name: `transfer over-receipt ${label}`, type: 'SIMPLE', countryOfOrigin: 'CN' },
     select: { id: true, sku: true },
@@ -65,6 +77,7 @@ async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: 
     onHand += layer.qty
   }
   await db.stockLevel.create({ data: { productId: product.id, warehouseId: source.id, quantity: onHand, reservedQty: 0 } })
+  if (opts.destStock !== undefined) await db.stockLevel.create({ data: { productId: product.id, warehouseId: destination.id, quantity: opts.destStock, reservedQty: 0 } })
 
   const transfer = await db.stockTransfer.create({
     data: {
@@ -92,7 +105,15 @@ async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: 
       sourceId: transfer.id,
       warehouseId: destination.id,
       status: 'OPEN',
-      lines: { create: [{ externalAsnLineId: '61001', sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: transferLineId, productId: product.id, sku: product.sku, expectedQty: `${EXPECTED_QTY}.0000` }] },
+      lines: {
+        create: opts.splitRows
+          // The line's units sit on TWO ASN rows (8 + 4): a book-in beyond row A's 8 can be units still in transit on row B.
+          ? [
+            { externalAsnLineId: '61001', sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: transferLineId, productId: product.id, sku: product.sku, expectedQty: '8.0000' },
+            { externalAsnLineId: '61002', sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: transferLineId, productId: product.id, sku: product.sku, expectedQty: '4.0000' },
+          ]
+          : [{ externalAsnLineId: '61001', sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: transferLineId, productId: product.id, sku: product.sku, expectedQty: `${EXPECTED_QTY}.0000` }],
+      },
     },
     select: { id: true, lines: { select: { id: true } } },
   })
@@ -103,10 +124,15 @@ async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: 
   return { db, tag, source, destination, product, transfer, transferLineId, asn, asnLineMapId: asn.lines[0]!.id, event }
 }
 
-function remote(seeded: Awaited<ReturnType<typeof seed>>, booked: number) {
+function remote(seeded: Awaited<ReturnType<typeof seed>>, booked: number, split = false) {
   const body = liveAsnBody({
     poReference: seeded.tag,
-    items: [liveAsnItem({ id: 61001, sourceLineId: seeded.transferLineId, sku: seeded.product.sku, expected: EXPECTED_QTY, booked, received: booked })],
+    items: split
+      ? [
+        liveAsnItem({ id: 61001, sourceLineId: seeded.transferLineId, sku: seeded.product.sku, expected: 8, booked, received: booked }),
+        liveAsnItem({ id: 61002, sourceLineId: seeded.transferLineId, sku: seeded.product.sku, expected: 4, booked: 0, received: 0 }),
+      ]
+      : [liveAsnItem({ id: 61001, sourceLineId: seeded.transferLineId, sku: seeded.product.sku, expected: EXPECTED_QTY, booked, received: booked })],
   })
   const normalized = normalizeMintsoftAsnFetchByIdResult(seeded.tag, { status: 200, data: body })
   assert.ok(normalized, 'PRECONDITION: the live-shaped ASN body must normalize')
@@ -196,7 +222,7 @@ test('approved transfer over-receipt: a source that cannot cover the excess refu
   assert.equal(after.movements.length, 0)
   const row = await seeded.db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: seeded.event.id }, select: { processingStatus: true, lastError: true } })
   assert.equal(row.processingStatus, WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview)
-  assert.match(row.lastError ?? '', /cannot cover the excess/)
+  assert.match(row.lastError ?? '', /cannot be approved, nothing was booked/)
   assert.match(row.lastError ?? '', /5 unit\(s\) over the expected quantity/)
   const asnLine = await seeded.db.wmsAsnLineMap.findUniqueOrThrow({ where: { id: seeded.asnLineMapId }, select: { lastProcessedReceivedQty: true } })
   assert.equal(Number(asnLine.lastProcessedReceivedQty), 0)
@@ -277,8 +303,84 @@ test('stock reserved at the source is not available to the excess: the approval 
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
   const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
   assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
+  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /over the expected quantity, but .* has only/.test(r)), JSON.stringify(refused))
   const after = await state(seeded)
   assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty)
   assert.equal(after.destQty, 0)
   assert.equal(after.movements.length, 0)
+})
+
+test('the warehouse booked MORE since the review: the approval is refused with a fresh review, then approves the new figure', SKIP, async () => {
+  loadEnv()
+  const seeded = await seed('drift', [OLD_LAYER, NEW_LAYER])
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY) }) // reviewed at +5
+  const moreNow = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2)
+  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: moreNow, approveReview: true })
+  assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
+  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /more than the 5 that was reviewed/.test(r)), JSON.stringify(refused))
+  let after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty, 'the source is not drained by more than the operator saw')
+  assert.equal(after.destQty, 0)
+  assert.equal(after.movements.length, 0)
+  const row = await seeded.db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: seeded.event.id }, select: { reviewDetails: true, lastError: true } })
+  assert.match(row.lastError ?? '', /more than the 5 that was reviewed/)
+  assert.equal(((row.reviewDetails as { lines: Array<{ currentRemoteReceivedQty: number }> }).lines[0]!).currentRemoteReceivedQty, EXPECTED_QTY + EXCESS_QTY + 2, 'the review now shows the new figure')
+
+  const approved = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: moreNow, approveReview: true })
+  assert.equal(approved.status, 'processed', JSON.stringify(approved))
+  after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY - 2)
+  assert.equal(after.destQty, EXPECTED_QTY + EXCESS_QTY + 2)
+})
+
+test('units of the same transfer line still in transit on another ASN row: the excess is not charged to the source (refused)', SKIP, async () => {
+  loadEnv()
+  const seeded = await seed('transit', [OLD_LAYER, NEW_LAYER], { splitRows: true })
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  // Row A expects 8 and the warehouse books 11 on it; row B (4 units, dispatched, still in transit) has nothing booked.
+  const fetchRemoteAsn = async () => remote(seeded, 11, true)
+  const held = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
+  assert.equal(held.status, 'requires_review', JSON.stringify(held))
+  const refused = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  assert.equal(refused.status, 'requires_review', JSON.stringify(refused))
+  assert.ok(refused.status === 'requires_review' && refused.refusalReasons?.some((r) => /still in transit on another ASN row/.test(r)), JSON.stringify(refused))
+  const after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty, 'the source is not charged for units that already left it')
+  assert.equal(after.destQty, 0)
+  assert.equal(after.movements.length, 0)
+})
+
+test('an approval does not deadlock with a two-warehouse locker that is part-way through taking its rows', SKIP, async () => {
+  loadEnv()
+  // The destination row EXISTS and sorts BEFORE the source row. A locker that holds the destination row and then reaches for the
+  // source (the `ORDER BY productId, warehouseId` walk) used to meet an approval that already held the source row and wanted the
+  // destination one: a cycle. The approval now takes both rows in one sorted statement, so it waits for the locker instead.
+  const seeded = await seed('lockorder', [OLD_LAYER, NEW_LAYER], { destFirst: true, destStock: 1 })
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { db } = seeded
+  const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
+  await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  let destinationHeld!: () => void
+  const held = new Promise<void>((resolve) => { destinationHeld = resolve })
+  const locker = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "stock_levels" WHERE "productId" = ${seeded.product.id} AND "warehouseId" = ${seeded.destination.id} FOR UPDATE`
+    destinationHeld()
+    await gate
+    await tx.$queryRaw`SELECT id FROM "stock_levels" WHERE "productId" = ${seeded.product.id} AND "warehouseId" = ${seeded.source.id} FOR UPDATE`
+  }, { timeout: 30_000, maxWait: 30_000 })
+  await held
+  const approval = processBookedInEvent(seeded.event.id, { fetchRemoteAsn, approveReview: true })
+  await new Promise((resolve) => setTimeout(resolve, 700)) // the approval is now queued behind the locker's destination row
+  release()
+  const [lockerResult, approvalResult] = await Promise.allSettled([locker, approval])
+  assert.equal(lockerResult.status, 'fulfilled', `the locker was the deadlock victim: ${JSON.stringify(lockerResult)}`)
+  assert.equal(approvalResult.status, 'fulfilled', `the approval failed (deadlock?): ${approvalResult.status === 'rejected' ? String(approvalResult.reason) : ''}`)
+  assert.equal(approvalResult.status === 'fulfilled' && approvalResult.value.status, 'processed', JSON.stringify(approvalResult))
+  const after = await state(seeded)
+  assert.equal(after.sourceQty, OLD_LAYER.qty + NEW_LAYER.qty - EXCESS_QTY)
+  assert.equal(after.destQty, 1 + EXPECTED_QTY + EXCESS_QTY)
 })

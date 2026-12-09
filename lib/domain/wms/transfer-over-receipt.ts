@@ -55,6 +55,45 @@ export function transferExcessSourceShortfall(check: TransferExcessSourceCheck):
   return null
 }
 
+/**
+ * The excess the operator was shown: read from the persisted review (`reviewDetails.lines`), by ASN line, the same way the
+ * dry run measures it (the raw remote figure above max(expected, already processed)). A line the review does not mention
+ * counts as 0, so an approval can never exceed what was put in front of the operator.
+ */
+export function reviewedTransferOverReceiptExcessQty(reviewedLines: unknown, asnLineMapId: string): number {
+  if (!Array.isArray(reviewedLines)) return 0
+  for (const entry of reviewedLines) {
+    if (!entry || typeof entry !== 'object') continue
+    const line = entry as Record<string, unknown>
+    if (line.asnLineMapId !== asnLineMapId) continue
+    const remote = Number(line.currentRemoteReceivedQty)
+    const expected = Number(line.expectedQty)
+    const processed = Number(line.lastProcessedReceivedQty)
+    if (![remote, expected, processed].every(Number.isFinite)) return 0
+    const above = remote - Math.max(expected, processed)
+    return above > EXCESS_EPSILON ? above : 0
+  }
+  return 0
+}
+
+/**
+ * Units of the transfer LINE still in transit after this booking's ordinary (dispatched) part has landed. Anything above zero
+ * sits on another ASN row of the line and would land from the dispatch snapshot: costing a booking's excess from the source
+ * as well would charge the source twice for units that already left it.
+ */
+export function transferLineInTransitAfterBooking(input: { lineQty: number; landedQty: number; ordinaryQtyReceived: number }): number {
+  const outstanding = input.lineQty - input.landedQty - input.ordinaryQtyReceived
+  return outstanding > EXCESS_EPSILON ? outstanding : 0
+}
+
+export function transferExcessDriftReason(input: { sku: string; approvalExcessQty: number; reviewedExcessQty: number }): string {
+  return `${input.sku}: the warehouse now shows ${input.approvalExcessQty} unit(s) over the expected quantity, more than the ${input.reviewedExcessQty} that was reviewed; review the new figure and approve again`
+}
+
+export function transferExcessInTransitReason(input: { sku: string; excessQty: number; inTransitQty: number }): string {
+  return `${input.sku}: ${input.excessQty} unit(s) over the expected quantity, but ${input.inTransitQty} unit(s) of the same transfer line are still in transit on another ASN row, so the excess cannot be told apart from them; book those in first or correct the ASN rows`
+}
+
 export function transferOverReceiptRefusalMessage(externalAsnId: string, reasons: string[]): string {
-  return `Warehouse booked-in over-receipt for ASN ${externalAsnId} cannot be approved: the source warehouse cannot cover the excess units, and they are costed from the source warehouse's stock (${reasons.join('; ')}). Correct the source stock (or the warehouse's booked quantity), then approve again.`
+  return `Warehouse booked-in over-receipt for ASN ${externalAsnId} cannot be approved, nothing was booked: ${reasons.join('; ')}. The excess units are costed from the source warehouse's stock; fix the cause (source stock, or the warehouse's booked quantity), then approve again.`
 }

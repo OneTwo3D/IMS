@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildBookedInDryRun, reconcileBookedInQuantities, resolveManualReceiptPool } from '../lib/domain/wms/asn-reconciliation.ts'
-import { transferExcessSourceShortfall, transferOverReceiptExcessQty } from '../lib/domain/wms/transfer-over-receipt.ts'
+import { reviewedTransferOverReceiptExcessQty, transferExcessSourceShortfall, transferLineInTransitAfterBooking, transferOverReceiptExcessQty } from '../lib/domain/wms/transfer-over-receipt.ts'
 
 const pool = resolveManualReceiptPool({ lineQtyReceived: 0, lineReconciledAcrossAsns: 0, rowManualQtyBaseline: 0 })
 
@@ -66,4 +66,19 @@ test('transfer over-receipt: the source must cover the excess in stock (net of r
   assert.match(transferExcessSourceShortfall({ ...base, reservedQty: 4 }) ?? '', /only 4 available/)
   assert.match(transferExcessSourceShortfall({ ...base, layerCoveredQty: 2 }) ?? '', /covered by cost layers/)
   assert.match(transferExcessSourceShortfall({ ...base, quantity: null }) ?? '', /only 0 available/)
+})
+
+test('transfer over-receipt: the reviewed excess comes from the persisted review line, and an unknown line counts as none', () => {
+  const lines = [{ asnLineMapId: 'a', currentRemoteReceivedQty: 17, expectedQty: 12, lastProcessedReceivedQty: 0 }, { asnLineMapId: 'b', currentRemoteReceivedQty: 17, expectedQty: 12, lastProcessedReceivedQty: 15 }]
+  assert.equal(reviewedTransferOverReceiptExcessQty(lines, 'a'), 5)
+  assert.equal(reviewedTransferOverReceiptExcessQty(lines, 'b'), 2)
+  assert.equal(reviewedTransferOverReceiptExcessQty(lines, 'zzz'), 0)
+  assert.equal(reviewedTransferOverReceiptExcessQty(null, 'a'), 0)
+  assert.equal(reviewedTransferOverReceiptExcessQty([{ asnLineMapId: 'a', currentRemoteReceivedQty: 'x' }], 'a'), 0)
+})
+
+test('transfer over-receipt: units of the line still in transit after this booking are reported', () => {
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryQtyReceived: 12 }), 0)
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 0, ordinaryQtyReceived: 8 }), 4)
+  assert.equal(transferLineInTransitAfterBooking({ lineQty: 12, landedQty: 4, ordinaryQtyReceived: 8 }), 0)
 })

@@ -254,6 +254,7 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
           lineWarnings: lineWarningsFromReviewDetails(event.reviewDetails),
           outcome,
           resultStatus: result.status,
+          ...(result.status === 'requires_review' && result.refusalReasons ? { refusalReasons: result.refusalReasons } : {}),
         },
         resolveUser: false,
       })
