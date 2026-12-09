@@ -32,7 +32,7 @@ import {
   type ConfigSnapshot,
 } from '@/lib/domain/wms/config-audit'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
-import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import {
   DEFAULT_MINTSOFT_CONNECTION_LABEL,
   fetchMintsoftAsnsForDuplicateRecovery,
@@ -107,7 +107,7 @@ import {
   type PurchaseOrderLineOutstandingQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { lockPurchaseOrders, lockStockTransfers, lockWmsAsnMaps } from '@/lib/domain/wms/transfer-asn-lock-order'
-import { closeAsnShort } from '@/lib/domain/wms/asn-close-short'
+import { closeAsnShort, type RemoteAsnForClose } from '@/lib/domain/wms/asn-close-short'
 import { loadUnreconciledManualReceiptQty } from '@/lib/domain/wms/manual-receipt-pool'
 import {
   assertPendingAsnReservationStillOurs,
@@ -3098,8 +3098,12 @@ export async function recheckMintsoftAsnBookedIn(
 export async function closeMintsoftAsnShort(
   externalAsnId: unknown,
   reason: unknown,
-): Promise<{ success: boolean; error?: string; message?: string }> {
+  options?: { warehouseAsnGone?: unknown },
+): Promise<{ success: boolean; error?: string; message?: string; warehouseAsnGone?: boolean }> {
   await requirePermission('purchasing.receive')
+  // "Close short anyway": the warehouse ASN no longer exists. Administrator only, and audited as such below.
+  const acceptAbsentRemote = options?.warehouseAsnGone === true
+  if (acceptAbsentRemote) await requireAdmin()
 
   const parsed = MintsoftExternalAsnIdSchema.safeParse(externalAsnId)
   if (!parsed.success) {
@@ -3113,17 +3117,19 @@ export async function closeMintsoftAsnShort(
   try {
     // The warehouse's CURRENT booked quantities, a read-only GET taken BEFORE the transaction (no network call while row locks are held).
     // closeAsnShort refuses when it shows more booked in than IMS has recorded, or when it could not be read.
-    let remoteAsn: Awaited<ReturnType<typeof fetchMintsoftBookedInAsn>> = null
+    // A throw is "unreachable" (transient); a clean null is the warehouse saying it does not hold the ASN (definitive).
+    let remote: RemoteAsnForClose = { kind: 'unreachable' }
     try {
-      remoteAsn = await fetchMintsoftBookedInAsn(parsed.data)
+      const asn = await fetchMintsoftBookedInAsn(parsed.data)
+      remote = asn ? { kind: 'read', asn } : { kind: 'absent' }
     } catch (error) {
       console.error(error)
     }
     const result = await db.$transaction(
-      (tx) => closeAsnShort(tx, { connector: 'mintsoft', externalAsnId: parsed.data, now: new Date(), remoteAsn }),
+      (tx) => closeAsnShort(tx, { connector: 'mintsoft', externalAsnId: parsed.data, now: new Date(), remote, acceptAbsentRemote }),
       { maxWait: 5000, timeout: 20000 },
     )
-    if (result.kind === 'refused') return { success: false, error: result.error }
+    if (result.kind === 'refused') return { success: false, error: result.error, ...(result.warehouseAsnGone ? { warehouseAsnGone: true } : {}) }
 
     await logActivity({
       entityType: 'PURCHASE_ORDER',
@@ -3131,8 +3137,8 @@ export async function closeMintsoftAsnShort(
       tag: 'sync',
       action: 'mintsoft_asn_closed_short',
       level: 'WARNING',
-      description: `Closed Mintsoft ASN ${result.externalAsnId} short: ${reasonText}`,
-      metadata: { externalAsnId: result.externalAsnId, reason: reasonText, shortLines: result.shortLines },
+      description: `Closed Mintsoft ASN ${result.externalAsnId} short${result.acceptedAbsentRemote ? ' (administrator override: the warehouse ASN or an item of it no longer exists)' : ''}: ${reasonText}`,
+      metadata: { externalAsnId: result.externalAsnId, reason: reasonText, shortLines: result.shortLines, warehouseAsnGoneOverride: result.acceptedAbsentRemote },
     })
     revalidatePath('/purchasing')
     revalidatePath('/sync/exceptions')

@@ -49,9 +49,11 @@ export type CloseAsnShortResult =
       asnMapId: string
       externalAsnId: string
       purchaseOrderId: string
+      /** True when an administrator closed it although the warehouse ASN or an item of it no longer exists. */
+      acceptedAbsentRemote: boolean
       shortLines: Array<{ sku: string; sourceLineId: string; expectedQty: number; receivedQty: number; shortQty: number }>
     }
-  | { kind: 'refused'; error: string }
+  | { kind: 'refused'; error: string; /** The warehouse ASN or an item of it is definitively gone: an administrator may close anyway. */ warehouseAsnGone?: true }
 
 type CloseShortClient = Prisma.TransactionClient
 
@@ -61,8 +63,10 @@ export async function closeAsnShort(
     connector: string
     externalAsnId: string
     now: Date
-    /** The warehouse's current view of this ASN, read (read-only) just before the transaction. null: it could not be read. */
-    remoteAsn: WmsAsnRef | null
+    /** The warehouse's current view of this ASN, read (read-only) just before the transaction. */
+    remote: RemoteAsnForClose
+    /** Administrator override: close although the warehouse ASN or an item of it no longer exists. Never skips a readable quantity that is ahead. */
+    acceptAbsentRemote?: boolean
   },
 ): Promise<CloseAsnShortResult> {
   const found = await tx.wmsAsnMap.findUnique({
@@ -112,8 +116,10 @@ export async function closeAsnShort(
     }
   }
 
-  const remoteRefusal = describeRemoteBookedAheadOfIms(input.externalAsnId, input.remoteAsn, asn.lines)
-  if (remoteRefusal) return { kind: 'refused', error: remoteRefusal }
+  const remoteRefusal = assessRemoteBookedAheadOfIms(input.externalAsnId, input.remote, asn.lines, { acceptAbsentRemote: input.acceptAbsentRemote })
+  if (remoteRefusal) {
+    return { kind: 'refused', error: remoteRefusal.message, ...(remoteRefusal.code === 'absent' ? { warehouseAsnGone: true as const } : {}) }
+  }
 
   const shortLines = asn.lines
     .map((line) => {
@@ -136,29 +142,52 @@ export async function closeAsnShort(
     externalAsnId: input.externalAsnId,
     purchaseOrderId: found.sourceId,
     shortLines,
+    acceptedAbsentRemote: input.acceptAbsentRemote === true && assessRemoteBookedAheadOfIms(input.externalAsnId, input.remote, asn.lines) !== null,
   }
 }
 
+export type RemoteAsnForClose =
+  | { kind: 'read'; asn: WmsAsnRef }
+  /** The warehouse answered and does not hold this ASN (a definitive "not there"). */
+  | { kind: 'absent' }
+  /** The read failed or timed out: nothing is known, which is transient. */
+  | { kind: 'unreachable' }
+
+export type RemoteCloseAssessment = { code: 'ahead' | 'unreadable' | 'unreachable' | 'absent'; message: string }
+
 /**
- * Operator-readable reason to refuse the close, or null when the warehouse shows nothing booked in beyond what IMS has recorded.
- * An unreadable remote quantity refuses too: closing on a number nobody could read is the failure this fence exists to prevent.
+ * Whether the warehouse's view blocks the close, or null when it shows nothing booked in beyond what IMS has recorded.
+ * Four refusals, kept apart because the operator's way out differs:
+ *   ahead       the warehouse booked more than IMS recorded: recheck first.
+ *   unreadable  a quantity was served but cannot be read: transient, try again.
+ *   unreachable the warehouse could not be asked: transient, try again.
+ *   absent      the warehouse ASN, or one of its items, no longer exists: not transient. An administrator may close short anyway
+ *               (`acceptAbsentRemote`), which skips ONLY this refusal; a readable quantity that is ahead still refuses.
  */
-export function describeRemoteBookedAheadOfIms(
+export function assessRemoteBookedAheadOfIms(
   externalAsnId: string,
-  remoteAsn: WmsAsnRef | null,
+  remote: RemoteAsnForClose,
   lines: Array<{ sku: string; sourceLineId: string; externalAsnLineId: string; lastProcessedReceivedQty: unknown }>,
-): string | null {
-  if (!remoteAsn) {
-    return `ASN ${externalAsnId} could not be read from the warehouse just now, so IMS cannot tell whether more has been booked in. Try again shortly.`
+  options: { acceptAbsentRemote?: boolean } = {},
+): RemoteCloseAssessment | null {
+  if (remote.kind === 'unreachable') {
+    return { code: 'unreachable', message: `ASN ${externalAsnId} could not be read from the warehouse just now, so IMS cannot tell whether more has been booked in. Try again shortly.` }
   }
-  const byExternalId = new Map(remoteAsn.lines.map((line) => [line.externalLineId, line]))
-  const bySourceId = new Map(remoteAsn.lines.map((line) => [line.sourceLineId, line]))
+  if (remote.kind === 'absent') {
+    if (options.acceptAbsentRemote) return null
+    return { code: 'absent', message: `The warehouse no longer holds ASN ${externalAsnId}, so IMS cannot confirm what was booked in. If it was deleted there, an administrator can close it short anyway.` }
+  }
+  const byExternalId = new Map(remote.asn.lines.map((line) => [line.externalLineId, line]))
+  const bySourceId = new Map(remote.asn.lines.map((line) => [line.sourceLineId, line]))
   const ahead: string[] = []
   const unreadable: string[] = []
+  const absent: string[] = []
   for (const line of lines) {
-    const resolved = resolveRemoteBookedInQuantity(byExternalId.get(line.externalAsnLineId) ?? bySourceId.get(line.sourceLineId))
+    const remoteLine = byExternalId.get(line.externalAsnLineId) ?? bySourceId.get(line.sourceLineId)
+    const resolved = resolveRemoteBookedInQuantity(remoteLine)
     if (resolved.bookedIntoStockQty === null) {
-      unreadable.push(line.sku)
+      if (resolved.refusal?.code === 'missing_remote_line') absent.push(line.sku)
+      else unreadable.push(line.sku)
       continue
     }
     const recorded = Number(line.lastProcessedReceivedQty)
@@ -167,10 +196,13 @@ export function describeRemoteBookedAheadOfIms(
     }
   }
   if (ahead.length > 0) {
-    return `The warehouse shows more booked in on ASN ${externalAsnId} than IMS has recorded (${ahead.join('; ')}). Press Recheck booked-in so the receipt is applied, then close it short.`
+    return { code: 'ahead', message: `The warehouse shows more booked in on ASN ${externalAsnId} than IMS has recorded (${ahead.join('; ')}). Press Recheck booked-in so the receipt is applied, then close it short.` }
   }
   if (unreadable.length > 0) {
-    return `The warehouse did not report a readable booked-in quantity for ${unreadable.join(', ')} on ASN ${externalAsnId}, so IMS cannot tell whether more has been booked in. Try again shortly.`
+    return { code: 'unreadable', message: `The warehouse did not report a readable booked-in quantity for ${unreadable.join(', ')} on ASN ${externalAsnId}, so IMS cannot tell whether more has been booked in. Try again shortly.` }
+  }
+  if (absent.length > 0 && !options.acceptAbsentRemote) {
+    return { code: 'absent', message: `The warehouse ASN ${externalAsnId} no longer has an item for ${absent.join(', ')}, so IMS cannot confirm what was booked in. If it was removed there, an administrator can close it short anyway.` }
   }
   return null
 }

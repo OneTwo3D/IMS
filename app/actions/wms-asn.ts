@@ -174,12 +174,13 @@ export async function recheckWmsAsnBookedIn(
 export async function closeWmsAsnShort(
   externalAsnId: unknown,
   reason: unknown,
-): Promise<{ success: boolean; error?: string; message?: string }> {
+  options?: { warehouseAsnGone?: unknown },
+): Promise<{ success: boolean; error?: string; message?: string; warehouseAsnGone?: boolean }> {
   await requirePermission('purchasing.receive')
   const resolved = await resolveWmsAsn()
   if (!resolved.actions) return asnUnavailable(resolved)
   if (!resolved.actions.closeAsnShort) return { success: false, error: 'This warehouse connector does not support closing an ASN short.' }
-  return resolved.actions.closeAsnShort(externalAsnId, reason)
+  return resolved.actions.closeAsnShort(externalAsnId, reason, options)
 }
 
 /**

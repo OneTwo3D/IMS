@@ -39,7 +39,12 @@ type SweepUnprocessedMintsoftBookedInEventsOptions = ProcessMintsoftBookedInEven
 
 type MintsoftWebhookEventDelegate = Pick<typeof db.wmsInboundReceiptEvent, 'create' | 'findUnique' | 'updateMany'>
 
+/** Longest an event insert waits for the ASN header before inserting without it. */
+const INGESTION_LOCK_WAIT_MS = 10_000
+
 type CreateMintsoftWebhookEventRepositoryOptions = {
+  /** Test seam: shortens the header lock wait. */
+  lockWaitMs?: number
   client?: MintsoftWebhookEventDelegate
   logActivity?: typeof logActivity
 }
@@ -125,12 +130,24 @@ export function createMintsoftWebhookEventRepository(
       // so an insert either commits first (the close then counts the event and refuses) or waits and lands on the closed ASN, where the
       // booked-in processor parks it for review. The header is taken alone, before the new row exists, so it adds no lock-order edge.
       if (options.client) return client.create({ data, select: { id: true } })
-      return db.$transaction(async (tx) => {
-        if (input.externalAsnId) {
-          await tx.$queryRaw`SELECT id FROM wms_asn_maps WHERE connector = ${data.connector} AND "externalAsnId" = ${input.externalAsnId} FOR SHARE`
-        }
-        return tx.wmsInboundReceiptEvent.create({ data, select: { id: true } })
-      })
+      // THE EVENT MUST NEVER BE LOST to the fence: a sender may not retry, and a dropped callback leaves the booked units out of IMS until
+      // someone rechecks. The lock holders run up to 20 s (booked-in and close-short transactions), so the wait is bounded by `lock_timeout`
+      // and the transaction is given room for it; if the locked insert still fails for any reason but a duplicate, the event is inserted
+      // plainly, exactly as before the fence. A plain insert landing on an ASN closed short is parked for review by the booked-in processor.
+      const lockWaitMs = options.lockWaitMs ?? INGESTION_LOCK_WAIT_MS
+      try {
+        return await db.$transaction(async (tx) => {
+          if (input.externalAsnId) {
+            await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${lockWaitMs}ms`}, true)`
+            await tx.$queryRaw`SELECT id FROM wms_asn_maps WHERE connector = ${data.connector} AND "externalAsnId" = ${input.externalAsnId} FOR SHARE`
+          }
+          return tx.wmsInboundReceiptEvent.create({ data, select: { id: true } })
+        }, { maxWait: 5000, timeout: lockWaitMs + 10_000 })
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 'P2002') throw error
+        console.warn(`[mintsoft-webhook] ASN header lock not taken for event ${input.externalEventId} (ASN ${input.externalAsnId ?? 'none'}); inserting without it: ${error instanceof Error ? error.message : String(error)}`)
+        return db.wmsInboundReceiptEvent.create({ data, select: { id: true } })
+      }
     },
     async findEvent(eventExternalId) {
       return client.findUnique({

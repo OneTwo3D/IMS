@@ -21,7 +21,7 @@ const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 
 const remoteBooked = new Map<string, number>()
-let remoteUnreadable = false
+let remoteMode: 'normal' | 'throw' | 'absent' | 'nolines' = 'normal'
 
 mock.module('@/lib/auth/server', {
   namedExports: {
@@ -29,13 +29,18 @@ mock.module('@/lib/auth/server', {
     requireInternalUser: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireRole: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireFreshPermission: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+    requireAdmin: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
   },
 })
 mock.module('@/lib/jobs/wms/process-mintsoft-booked-in-event', {
   namedExports: {
     ...realBookedInJob,
-    fetchMintsoftBookedInAsn: async (externalAsnId: string): Promise<WmsAsnRef | null> =>
-      remoteUnreadable ? null : remoteAsnFromDb(externalAsnId, remoteBooked),
+    fetchMintsoftBookedInAsn: async (externalAsnId: string): Promise<WmsAsnRef | null> => {
+      if (remoteMode === 'throw') throw new Error('Mintsoft unreachable')
+      if (remoteMode === 'absent') return null
+      const ref = await remoteAsnFromDb(externalAsnId, remoteBooked)
+      return remoteMode === 'nolines' && ref ? { ...ref, lines: [] } : ref
+    },
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
@@ -108,7 +113,7 @@ async function pending<T>(promise: Promise<T>, ms = 400): Promise<boolean> {
 }
 
 async function partialAsn(label: string) {
-  remoteUnreadable = false
+  remoteMode = 'normal'
   return seed(label, 10, { asnStatus: 'PARTIALLY_BOOKED_IN', received: 6 })
 }
 
@@ -136,13 +141,13 @@ test('close short is refused when the warehouse cannot be read', SKIP, async () 
   const { db } = await import('@/lib/db')
   const { closeMintsoftAsnShort } = await import('@/app/actions/mintsoft-sync')
   const s = await partialAsn('UNREAD')
-  remoteUnreadable = true
+  remoteMode = 'throw'
   try {
     const refused = await closeMintsoftAsnShort(s.tag, 'supplier will not send the rest')
     assert.equal(refused.success, false)
     assert.match(String(refused.error), /could not be read/)
   } finally {
-    remoteUnreadable = false
+    remoteMode = 'normal'
   }
   assert.equal((await db.wmsAsnMap.findUniqueOrThrow({ where: { id: s.asnMapId } })).closedAt, null)
 })
@@ -180,7 +185,7 @@ test('a close waits for an event insert in flight and then refuses on it', SKIP,
   await db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM wms_asn_maps WHERE connector = 'mintsoft' AND "externalAsnId" = ${s.tag} FOR SHARE`
     await tx.wmsInboundReceiptEvent.create({ data: { connector: 'mintsoft', externalEventId: `${s.tag}-inflight`, externalAsnId: s.tag, payload: { asnId: s.tag } } })
-    close = db.$transaction((ctx) => closeAsnShort(ctx, { connector: 'mintsoft', externalAsnId: s.tag, now: new Date(), remoteAsn: remote }))
+    close = db.$transaction((ctx) => closeAsnShort(ctx, { connector: 'mintsoft', externalAsnId: s.tag, now: new Date(), remote: { kind: 'read', asn: remote! } }))
     assert.equal(await pending(close), true, 'the close must wait for the insert in flight')
   })
   const result = (await close!) as { kind: string; error?: string }
@@ -225,4 +230,76 @@ test('a booking that arrives after the ASN was closed short is parked for review
   assert.equal(approved.status, 'processed', JSON.stringify(approved))
   const after = await db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: { productId: s.productId, warehouseId: s.warehouseId } } })
   assert.equal(Number(after.quantity), 8)
+})
+
+test('a warehouse ASN that no longer exists is refused with a way out, and an administrator can close short anyway', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { closeMintsoftAsnShort } = await import('@/app/actions/mintsoft-sync')
+  for (const mode of ['absent', 'nolines'] as const) {
+    const s = await partialAsn(mode === 'absent' ? 'GONE' : 'NOITEM')
+    remoteMode = mode
+    try {
+      const refused = await closeMintsoftAsnShort(s.tag, 'the warehouse deleted the ASN')
+      assert.equal(refused.success, false)
+      assert.equal(refused.warehouseAsnGone, true, JSON.stringify(refused))
+      assert.match(String(refused.error), /administrator can close it short anyway/)
+      assert.doesNotMatch(String(refused.error), /try again/i)
+      assert.equal((await db.wmsAsnMap.findUniqueOrThrow({ where: { id: s.asnMapId } })).closedAt, null)
+
+      const forced = await closeMintsoftAsnShort(s.tag, 'the warehouse deleted the ASN', { warehouseAsnGone: true })
+      assert.equal(forced.success, true, JSON.stringify(forced))
+      assert.notEqual((await db.wmsAsnMap.findUniqueOrThrow({ where: { id: s.asnMapId } })).closedAt, null)
+      const log = await db.activityLog.findFirstOrThrow({ where: { entityId: s.poId, action: 'mintsoft_asn_closed_short' } })
+      assert.match(log.description, /administrator override/)
+    } finally {
+      remoteMode = 'normal'
+    }
+  }
+})
+
+test('the override never skips a readable quantity that is ahead of IMS', SKIP, async () => {
+  loadEnv()
+  const { closeMintsoftAsnShort } = await import('@/app/actions/mintsoft-sync')
+  const s = await partialAsn('OVRAHEAD')
+  remoteBooked.set(s.tag, 9)
+  const refused = await closeMintsoftAsnShort(s.tag, 'forcing it', { warehouseAsnGone: true })
+  assert.equal(refused.success, false)
+  assert.match(String(refused.error), /more booked in/)
+})
+
+test('an event is still inserted when the ASN header lock outlasts the ingestion wait', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { createMintsoftWebhookEventRepository } = await import('@/lib/jobs/wms/process-mintsoft-booked-in-event')
+  const { lockPurchaseOrders, lockWmsAsnMaps } = await import('@/lib/domain/wms/transfer-asn-lock-order')
+  const s = await partialAsn('TIMEOUT')
+  const repository = createMintsoftWebhookEventRepository({ lockWaitMs: 300 })
+  let created: { id: string } | null = null
+  await db.$transaction(async (tx) => {
+    await lockPurchaseOrders(tx, [s.poId])
+    await lockWmsAsnMaps(tx, [s.asnMapId])
+    created = await repository.createEvent({ externalEventId: `${s.tag}-slow`, externalAsnId: s.tag, payload: { asnId: s.tag } })
+    // Inserted WITHOUT the lock, while the close still holds it.
+    assert.ok(created?.id)
+  })
+  const row = await db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: created!.id } })
+  assert.equal(row.processingStatus, 'PENDING')
+})
+
+test('a late booking on a transfer ASN that was closed is not parked as a short close', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const s = await partialAsn('XFER')
+  await db.wmsAsnMap.update({ where: { id: s.asnMapId }, data: { closedAt: new Date(), sourceType: 'STOCK_TRANSFER' } })
+  const event = await db.wmsInboundReceiptEvent.create({
+    data: { connector: 'mintsoft', externalEventId: `${s.tag}-x`, externalAsnId: s.tag, payload: { asnId: s.tag } },
+    select: { id: true },
+  })
+  await processBookedInEvent(event.id, {
+    fetchRemoteAsn: async () => ({ ...liveMintsoftBookedInAsnRef({ externalAsnId: s.tag, externalLineId: s.externalAsnLineId, sourceLineId: s.poLineId, sku: s.tag, expectedQty: s.qty, bookedQty: 8 }), status: 'PARTIALLYBOOKED', raw: null }),
+  })
+  const row = await db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: event.id } })
+  assert.doesNotMatch(String(row.lastError), /closed short/)
 })
