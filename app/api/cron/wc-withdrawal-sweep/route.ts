@@ -125,10 +125,12 @@ export async function GET(request: Request) {
           )
         }
         // Counted, not swallowed: an unpaid order whose store read or release failed is retried next run, but the run must not answer 200 for a week.
-        if (unpaidReleaseError || (unpaidRelease && unpaidRelease.failed > 0)) {
+        if (unpaidReleaseError || (unpaidRelease && (unpaidRelease.failed > 0 || unpaidRelease.holdPeriodProblem))) {
           throw new Error(
             unpaidReleaseError
               ? `The release of expired unpaid-order reservations failed: ${unpaidReleaseError}`
+              : unpaidRelease?.holdPeriodProblem
+                ? `The unpaid-order reservation release is switched on but cannot work: ${unpaidRelease.holdPeriodProblem}`
               : `${unpaidRelease?.failed} unpaid order(s) could not be checked or released (scanned ${unpaidRelease?.scanned}, released ${unpaidRelease?.released}); they are retried next run`,
           )
         }

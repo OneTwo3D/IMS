@@ -40,7 +40,7 @@ async function loadDb() {
 const ADDRESS = { first_name: 'A', last_name: 'B', company: '', address_1: '1 St', address_2: '', city: 'Leeds', state: '', postcode: 'LS1 1AA', country: 'GB', email: 'a@b.c', phone: '' }
 
 type Spec = { id: number; sku: string; qty: number; unit: number; discount?: number }
-type Over = { specs: Spec[]; shipping?: number; at: string; taxDelta?: number; paidAt?: string; status?: string; created?: string }
+type Over = { specs: Spec[]; shipping?: number; at: string; taxDelta?: number; paidAt?: string; status?: string; created?: string; createdVia?: string }
 const two = (n: number) => n.toFixed(2)
 
 // 20% VAT on every line and on the shipping. WooCommerce's figures: line total = subtotal - discount; tax = 20% of the line total.
@@ -58,7 +58,7 @@ function payload(externalId: number, wcRateId: number, o: Over) {
   const discount = o.specs.reduce((s, x) => s + (x.discount ?? 0), 0)
   const totalTax = lineTax + shipTax + (o.taxDelta ?? 0)
   return {
-    id: externalId, number: String(externalId), order_key: `wc_order_${externalId}`, status: o.status ?? 'pending', currency: 'GBP',
+    id: externalId, number: String(externalId), order_key: `wc_order_${externalId}`, status: o.status ?? 'pending', created_via: o.createdVia ?? 'checkout', currency: 'GBP',
     prices_include_tax: false, customer_note: '', customer_id: 0, payment_method: 'bacs', payment_method_title: 'Bank', transaction_id: '',
     date_paid_gmt: o.paidAt ?? null, date_created: o.created ?? '2026-11-02T09:00:00', date_created_gmt: o.created ?? '2026-11-02T09:00:00', date_modified: o.at, date_modified_gmt: o.at,
     billing: ADDRESS, shipping: ADDRESS, meta_data: [],
@@ -134,7 +134,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
     return orderId
   }
   // The store, stubbed: the hold-period setting and the order by id. `calls` records every path asked.
-  const store = { hold: '60' as unknown, order: null as unknown, calls: [] as string[], settingFails: false, orderFails: false }
+  const store = { hold: '60' as unknown, order: null as unknown, calls: [] as string[], settingFails: false, orderFails: false, orderError: null as string | null, orderQueue: [] as unknown[] }
   const deps = (now: Date) => ({
     now: () => now,
     fetch: async (path: string) => {
@@ -144,8 +144,9 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
         return { data: { id: 'woocommerce_hold_stock_minutes', value: store.hold } }
       }
       if (path === `/orders/${externalId}`) {
+        if (store.orderError) return { data: null, error: store.orderError }
         if (store.orderFails) return { data: null, error: 'boom' }
-        return { data: store.order }
+        return { data: store.orderQueue.length > 0 ? store.orderQueue.shift() : store.order }
       }
       return { data: null, error: `unexpected path ${path}` }
     },
@@ -360,4 +361,100 @@ test('[unpaid-release] a release racing the payment of the same order never leav
     f.store.order = paid
     assert.equal((await f.run(minutesAfterCreated(100_000))).released, 0)
   }
+})
+
+test('[unpaid-release] an order that was not created through the checkout keeps its reservation (WooCommerce never cancels it)', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  f.store.order = f.wcPayload({ createdVia: 'admin' })
+  const out = await f.run(minutesAfterCreated(1000))
+  assert.equal(out.released, 0)
+  assert.equal(out.stillHeld.notCheckout, 1, JSON.stringify(out))
+  assert.equal(await f.reserved(), 2)
+})
+
+test('[unpaid-release] a released order that WooCommerce then holds on-hold is reserved again by the status sync', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  assert.equal((await f.run(minutesAfterCreated(100))).released, 1)
+  assert.equal(await f.reserved(), 0)
+  const onHold = f.wcPayload({ status: 'on-hold', at: '2026-11-02T12:00:00' })
+  await f.deliver({ status: 'on-hold', at: '2026-11-02T12:00:00' })
+  const sync = await f.statusMod.syncWcOrderStatus(onHold as never)
+  assert.equal(sync.success, true, JSON.stringify(sync))
+  assert.equal((await f.order()).status, 'ON_HOLD')
+  assert.equal(await f.allocations() > 0, true, 'allocated again, as an order imported on-hold is')
+  assert.equal(await f.reserved(), 2)
+})
+
+test('[unpaid-release] an order with a shipment, or one a person allocated, is left alone', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  // A person re-allocated it (an activity entry carrying a user id).
+  const user = await f.db.user.create({ data: { email: `ur-${randomUUID()}@example.test`, name: 'Operator', passwordHash: 'x' } })
+  t.after(async () => { await f.db.activityLog.deleteMany({ where: { userId: user.id } }); await f.db.user.deleteMany({ where: { id: user.id } }) })
+  await f.db.activityLog.create({ data: { userId: user.id, entityType: 'SALES_ORDER', entityId: f.orderId, action: 'allocation_updated', tag: 'sales', description: 'operator edit' } })
+  const out = await f.run(minutesAfterCreated(1000))
+  assert.equal(out.released, 0)
+  assert.equal(out.stillHeld.operatorDecision, 1, JSON.stringify(out))
+  assert.equal(await f.reserved(), 2)
+})
+
+test('[unpaid-release] an order with a draft shipment is not a candidate', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  const alloc = await f.db.orderAllocation.findFirstOrThrow({ where: { orderId: f.orderId } })
+  const existing = await f.db.shipment.count({ where: { orderId: f.orderId } })
+  if (existing === 0) await f.db.shipment.create({ data: { orderId: f.orderId, warehouseId: alloc.warehouseId, status: 'PENDING' } })
+  const out = await f.run(minutesAfterCreated(1000))
+  assert.equal(out.scanned, 0, JSON.stringify(out))
+  assert.equal(await f.reserved(), 2)
+})
+
+test('[unpaid-release] an order gone from the store (404 / 410) is counted as gone, keeps its reservation and is not a failure', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  for (const err of ['WC API error: 404 not found', 'WC API error: 410 gone']) {
+    f.store.orderError = err
+    const out = await f.run(minutesAfterCreated(1000))
+    assert.equal(out.gone, 1, JSON.stringify(out))
+    assert.equal(out.failed, 0)
+    assert.equal(out.released, 0)
+  }
+  assert.equal(await f.reserved(), 2)
+  assert.equal(await f.db.activityLog.count({ where: { entityId: f.orderId, action: 'wc_unpaid_order_gone_from_store' } }), 1, 'one warning per order, not one per run')
+  f.store.orderError = 'WC API error: 401 nope'
+  assert.equal((await f.run(minutesAfterCreated(1000))).failed, 1, 'an auth error stays a failure')
+})
+
+test('[unpaid-release] a payment that lands between the read and the release is compensated: the order is reserved again at once', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  // First read: still pending (release). Second read, after the commit: the store now shows it processing.
+  f.store.orderQueue.push(f.wcPayload(), f.wcPayload({ status: 'processing', paidAt: '2026-11-02T10:30:00', at: '2026-11-02T10:30:00' }))
+  const out = await f.run(minutesAfterCreated(100))
+  assert.equal(out.released, 1, JSON.stringify(out))
+  assert.equal(out.compensated, 1)
+  assert.equal(await f.allocations() > 0, true)
+  assert.equal(await f.reserved(), 2, 'reserved again straight away')
+})
+
+test('[unpaid-release] switch on but the hold period unreadable is reported, and a stale cache older than 24 h releases nothing', { skip }, async (t) => {
+  const f = await fixture(t)
+  await f.importedHeld()
+  f.store.settingFails = true
+  const unknown = await f.run(minutesAfterCreated(1000))
+  assert.equal(unknown.released, 0)
+  assert.match(unknown.holdPeriodProblem ?? '', /never been read/)
+  const t0 = minutesAfterCreated(0)
+  await f.setSetting(CACHE, JSON.stringify({ minutes: 60, readAt: t0.toISOString() }))
+  const expired = await f.rel.releaseExpiredUnpaidReservations(f.deps(new Date(t0.getTime() + 25 * 60 * 60_000)))
+  assert.equal(expired.released, 0)
+  assert.equal(expired.holdSource, 'expired-cache')
+  assert.match(expired.holdPeriodProblem ?? '', /over 24 hours/)
+  assert.equal(await f.reserved(), 2, 'nothing released on an expired cache')
+  const within = await f.rel.releaseExpiredUnpaidReservations(f.deps(new Date(t0.getTime() + 20 * 60 * 60_000)))
+  assert.equal(within.holdSource, 'stale-cache')
+  assert.equal(within.holdPeriodProblem, null)
+  assert.equal(within.released, 1, 'a cache under a day old is still trusted')
 })

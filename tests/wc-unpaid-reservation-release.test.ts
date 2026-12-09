@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   HOLD_STOCK_CACHE_TTL_MS,
+  HOLD_STOCK_STALE_MAX_MS,
+  isGoneError,
   UNPAID_RELEASE_GRACE_MS,
   WC_RELEASE_UNPAID_PENDING_RESERVATIONS_SETTING,
   judgeUnpaidWcOrder,
@@ -28,7 +30,7 @@ test('the hold period: anything else is unreadable, never guessed', () => {
 
 const HOLD = 60
 const created = '2026-12-01T10:00:00'
-const wcOrder = (over: Record<string, unknown> = {}) => ({ id: 77, status: 'pending', date_paid_gmt: null, date_created_gmt: created, date_modified_gmt: created, ...over })
+const wcOrder = (over: Record<string, unknown> = {}) => ({ id: 77, status: 'pending', created_via: 'checkout', date_paid_gmt: null, date_created_gmt: created, date_modified_gmt: created, ...over })
 const at = (minutesAfterCreated: number) => new Date(Date.parse(`${created}Z`) + minutesAfterCreated * 60_000)
 
 test('the verdict: released only once created/modified + period + grace has passed and the store still shows it pending or failed', () => {
@@ -68,4 +70,19 @@ test('the switch is a registered system switch and the cache refresh is a few ho
   assert.equal(WC_RELEASE_UNPAID_PENDING_RESERVATIONS_SETTING, 'wc_release_unpaid_pending_reservations_enabled')
   assert.ok(SYSTEM_SWITCH_KEYS.includes(WC_RELEASE_UNPAID_PENDING_RESERVATIONS_SETTING))
   assert.ok(HOLD_STOCK_CACHE_TTL_MS >= 60 * 60_000 && HOLD_STOCK_CACHE_TTL_MS <= 12 * 60 * 60_000)
+})
+
+test('the verdict: only checkout orders are released (WooCommerce never cancels admin, REST or pay-for-order orders)', () => {
+  const late = at(1000)
+  for (const via of ['admin', 'rest-api', 'subscription', undefined, null]) {
+    assert.deepEqual(judgeUnpaidWcOrder(wcOrder({ created_via: via }), HOLD, late, '77'), { release: false, reason: 'not-checkout' })
+  }
+  assert.deepEqual(judgeUnpaidWcOrder(wcOrder({ created_via: 'checkout' }), HOLD, late, '77'), { release: true })
+})
+
+test('a gone order is a 404 or 410 from the store, nothing else; the stale cache is capped at a day', () => {
+  assert.equal(isGoneError('WC API error: 404 No route was found'), true)
+  assert.equal(isGoneError('WC API error: 410 Gone'), true)
+  for (const e of ['WC API error: 401 nope', 'WC API error: 500 boom', 'WC API error: 4040 x', 'timeout', 'WooCommerce is not configured']) assert.equal(isGoneError(e), false, e)
+  assert.equal(HOLD_STOCK_STALE_MAX_MS, 24 * 60 * 60_000)
 })
