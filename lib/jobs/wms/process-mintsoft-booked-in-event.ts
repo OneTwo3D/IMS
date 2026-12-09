@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { Prisma } from '@/app/generated/prisma/client'
 import { MintsoftConnector, fetchMintsoftAsns } from '@/lib/connectors/mintsoft'
+import { fetchMintsoftAsnByIdState } from '@/lib/connectors/mintsoft/api/client'
 import type {
   MintsoftWebhookEventRepository,
   PersistMintsoftWebhookEventInput,
@@ -39,7 +40,12 @@ type SweepUnprocessedMintsoftBookedInEventsOptions = ProcessMintsoftBookedInEven
 
 type MintsoftWebhookEventDelegate = Pick<typeof db.wmsInboundReceiptEvent, 'create' | 'findUnique' | 'updateMany'>
 
+/** Longest an event insert waits for the ASN header before inserting without it. */
+const INGESTION_LOCK_WAIT_MS = 10_000
+
 type CreateMintsoftWebhookEventRepositoryOptions = {
+  /** Test seam: shortens the header lock wait. */
+  lockWaitMs?: number
   client?: MintsoftWebhookEventDelegate
   logActivity?: typeof logActivity
 }
@@ -109,20 +115,40 @@ export function createMintsoftWebhookEventRepository(
 
   return {
     async createEvent(input) {
-      return client.create({
-        data: {
-          connector: 'mintsoft',
-          externalEventId: input.externalEventId,
-          externalAsnId: input.externalAsnId,
-          payload: input.payload,
-          processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
-          processingAttempts: 0,
-          nextRetryAt: null,
-          deadLetteredAt: null,
-          lastError: null,
-        },
-        select: { id: true },
-      })
+      const data = {
+        connector: 'mintsoft',
+        externalEventId: input.externalEventId,
+        externalAsnId: input.externalAsnId,
+        payload: input.payload,
+        processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
+        processingAttempts: 0,
+        nextRetryAt: null,
+        deadLetteredAt: null,
+        lastError: null,
+      }
+      // An injected client is a test seam over the delegate alone. The real path inserts under the ASN header's FOR SHARE lock, the
+      // ingestion half of the close-short fence (lib/domain/wms/asn-close-short.ts): closing an ASN short takes that header FOR UPDATE,
+      // so an insert either commits first (the close then counts the event and refuses) or waits and lands on the closed ASN, where the
+      // booked-in processor parks it for review. The header is taken alone, before the new row exists, so it adds no lock-order edge.
+      if (options.client) return client.create({ data, select: { id: true } })
+      // THE EVENT MUST NEVER BE LOST to the fence: a sender may not retry, and a dropped callback leaves the booked units out of IMS until
+      // someone rechecks. The lock holders run up to 20 s (booked-in and close-short transactions), so the wait is bounded by `lock_timeout`
+      // and the transaction is given room for it; if the locked insert still fails for any reason but a duplicate, the event is inserted
+      // plainly, exactly as before the fence. A plain insert landing on an ASN closed short is parked for review by the booked-in processor.
+      const lockWaitMs = options.lockWaitMs ?? INGESTION_LOCK_WAIT_MS
+      try {
+        return await db.$transaction(async (tx) => {
+          if (input.externalAsnId) {
+            await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${lockWaitMs}ms`}, true)`
+            await tx.$queryRaw`SELECT id FROM wms_asn_maps WHERE connector = ${data.connector} AND "externalAsnId" = ${input.externalAsnId} FOR SHARE`
+          }
+          return tx.wmsInboundReceiptEvent.create({ data, select: { id: true } })
+        }, { maxWait: 5000, timeout: lockWaitMs + 10_000 })
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 'P2002') throw error
+        console.warn(`[mintsoft-webhook] ASN header lock not taken for event ${input.externalEventId} (ASN ${input.externalAsnId ?? 'none'}); inserting without it: ${error instanceof Error ? error.message : String(error)}`)
+        return db.wmsInboundReceiptEvent.create({ data, select: { id: true } })
+      }
     },
     async findEvent(eventExternalId) {
       return client.findUnique({
@@ -230,6 +256,26 @@ export async function fetchMintsoftBookedInAsn(
   }
 
   return connector.fetchAsnById(normalizedExternalAsnId)
+}
+
+/**
+ * The warehouse's view of one ASN for the close-short fence, read-only, with "gone" kept apart from "could not be read".
+ * `absent` is only an HTTP 404 on the by-id read; the rollback bulk list cannot prove absence, so a miss there is `unreadable`.
+ * A transport, auth or 5xx failure throws (the caller treats it as unreachable).
+ */
+export async function fetchMintsoftAsnStateForClose(
+  externalAsnId: string,
+  options?: FetchMintsoftBookedInAsnOptions & { fetchState?: (id: string) => ReturnType<typeof fetchMintsoftAsnByIdState> },
+): Promise<{ kind: 'read'; asn: WmsAsnRef; itemsDropped: boolean } | { kind: 'absent' } | { kind: 'unreadable' }> {
+  const id = externalAsnId.trim()
+  if (!id) throw new Error('externalAsnId is required')
+  if (isMintsoftBulkAsnLookupEnabled(options?.env)) {
+    const asns = await (options?.fetchAsns ?? fetchMintsoftAsns)()
+    const asn = asns.find((candidate) => candidate.externalAsnId === id)
+    return asn ? { kind: 'read', asn, itemsDropped: false } : { kind: 'unreadable' }
+  }
+  const state = await (options?.fetchState ?? fetchMintsoftAsnByIdState)(id)
+  return state.kind === 'found' ? { kind: 'read', asn: state.asn, itemsDropped: state.itemsDropped } : state
 }
 
 export async function processMintsoftBookedInEvent(

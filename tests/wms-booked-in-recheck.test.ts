@@ -71,9 +71,10 @@ mock.module('@/lib/connectors/mintsoft', {
     fetchMintsoftAsns: async () => [],
   },
 })
+const mockDb: Record<string, unknown> = {}
 mock.module('@/lib/db', {
   namedExports: {
-    db: {
+    db: Object.assign(mockDb, {
       wmsInboundReceiptEvent: {
         findFirst: async (args: { where: Record<string, unknown> }) => {
           store.findFirstArgs.push(args)
@@ -107,7 +108,10 @@ mock.module('@/lib/db', {
         },
         updateMany: async () => ({ count: 0 }),
       },
-    },
+      // createEvent inserts under the ASN header's FOR SHARE lock (the close-short fence); the fake has no locks to take.
+      $queryRaw: async () => [],
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(mockDb),
+    }),
   },
 })
 

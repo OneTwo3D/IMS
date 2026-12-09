@@ -108,6 +108,8 @@ type Props = {
   canCreate?: boolean
   /** purchasing.invoice: the Create Bill and Edit bill buttons. */
   canInvoice?: boolean
+  /** The administrator-only "close short anyway" is shown only to an administrator. */
+  isAdmin?: boolean
   currentUserId?: string
   /** Supplier SKU per product id, from the supplier's product mapping (getSupplierLastPrices). */
   supplierSkus?: Record<string, string | null>
@@ -2127,7 +2129,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2713,6 +2715,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
                           closed={Boolean(asn.closedAt)}
                           connectorLabel={wmsAsnState.connectorLabel}
                           canCloseShort={asn.status === 'PARTIALLY_BOOKED_IN'}
+                          isAdmin={isAdmin}
                         />
                       </TableCell>
                     )}

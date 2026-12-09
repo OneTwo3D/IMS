@@ -331,7 +331,7 @@ export const BUILT_IN_WMS_CONNECTOR_REGISTRATIONS: WmsConnectorRegistrations<Wms
           createPurchaseOrderAsn: (poId, input) => m.createMintsoftPurchaseOrderAsn(poId, input),
           createTransferAsn: (transferId, input) => m.createMintsoftTransferAsn(transferId, input),
           recheckAsnBookedIn: (externalAsnId) => m.recheckMintsoftAsnBookedIn(externalAsnId),
-          closeAsnShort: (externalAsnId, reason) => m.closeMintsoftAsnShort(externalAsnId, reason),
+          closeAsnShort: (externalAsnId, reason, options) => m.closeMintsoftAsnShort(externalAsnId, reason, options),
           markForeignAsn: (sourceType, sourceId, externalAsnId, reason) => sourceType === 'PURCHASE_ORDER'
             ? m.markMintsoftPurchaseOrderAsnForeign(sourceId, externalAsnId, reason)
             : m.markMintsoftTransferAsnForeign(sourceId, externalAsnId, reason),

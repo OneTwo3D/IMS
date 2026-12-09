@@ -45,7 +45,7 @@ export type WmsAsnActions = {
    * Close a short-delivered purchase-order ASN so its remainder can be received by hand or put on a new ASN.
    * Optional: a connector whose ASN has a terminal state of its own does not need it.
    */
-  closeAsnShort?(externalAsnId: unknown, reason: unknown): Promise<{ success: boolean; error?: string; message?: string }>
+  closeAsnShort?(externalAsnId: unknown, reason: unknown, options?: { warehouseAsnGone?: unknown }): Promise<{ success: boolean; error?: string; message?: string; warehouseAsnGone?: boolean }>
   /**
    * Record / remove an operator's ruling that a remote ASN naming this order was made by the warehouse and is not ours.
    * Optional: only a connector whose duplicate recovery can refuse on such an ASN needs it.

@@ -692,6 +692,12 @@ export async function processBookedInEvent(
       // table up.
       await lockWmsAsnMaps(tx, [asnMap.id])
 
+      // The header as it stands UNDER its lock: what the late-booking park rule below judges. (The read above is unlocked and may be stale.)
+      const lockedHeader = await tx.wmsAsnMap.findUniqueOrThrow({
+        where: { id: asnMap.id },
+        select: { status: true, closedAt: true, sourceType: true },
+      })
+
       // STEP 4 — the line rows. Read again AFTER the parent locks: a row committed
       // between the discovery read and here belongs in this set, and the parent
       // assertion below is what decides whether this transaction may act on it.
@@ -938,6 +944,34 @@ export async function processBookedInEvent(
           }
         }),
       })
+
+      // A booking that arrives for an ASN an operator CLOSED SHORT is neither applied silently (the operator released that remainder on the
+      // PO) nor dropped (the units are in the warehouse): it is parked here, in Sync > Exceptions, until an operator approves the receipt.
+      // Only a PURCHASE-ORDER ASN closed short qualifies (closedAt set while still PARTIALLY_BOOKED_IN, which only that close leaves behind for a
+      // purchase order): a fully booked-in ASN also carries `closedAt`, and a transfer ASN closed by a dispatch cancel is not a short delivery.
+      // The header is the one read under the lock taken above, so this cannot interleave with the close (lib/domain/wms/asn-close-short.ts).
+      if (lockedHeader.sourceType === 'PURCHASE_ORDER' && lockedHeader.closedAt !== null && lockedHeader.status === 'PARTIALLY_BOOKED_IN' && actionableLines.length > 0 && !options.approveReview) {
+        const lateMessage = `ASN ${lockedEvent.externalAsnId} was closed short, but the warehouse has booked in more units since (${actionableLines.map((line) => `${line.sku}: ${line.currentReceivedQty} booked, ${Number(line.lastProcessedReceivedQty)} recorded`).join('; ')}). Approve to receive them, or investigate with the warehouse.`
+        await tx.wmsInboundReceiptEvent.update({
+          where: { id: lockedEvent.id },
+          data: {
+            processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
+            nextRetryAt: null,
+            deadLetteredAt: null,
+            lastError: `Mintsoft booked-in review required: ${lateMessage}`,
+            reviewDetails: dryRun,
+            reviewedAt: null,
+            reviewedBy: null,
+          },
+        })
+        return {
+          duplicate: false,
+          pending: false,
+          reviewRequired: true,
+          dryRun,
+          productIds: [] as string[],
+        }
+      }
 
       if (dryRun.warnings.length > 0 && !options.approveReview) {
         await tx.wmsInboundReceiptEvent.update({

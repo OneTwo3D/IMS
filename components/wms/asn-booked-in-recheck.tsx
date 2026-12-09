@@ -30,6 +30,7 @@ export function AsnBookedInRecheck({
   closed,
   connectorLabel,
   canCloseShort = false,
+  isAdmin = false,
 }: {
   externalAsnId: string
   lastCallbackAt: string | null
@@ -37,12 +38,16 @@ export function AsnBookedInRecheck({
   connectorLabel: string
   /** o3d-hqvrp.117: offer "Close short" (a partially booked-in purchase-order ASN that is still open). */
   canCloseShort?: boolean
+  /** Shows the administrator-only "close short anyway" after a refusal that says the warehouse ASN is gone. */
+  isAdmin?: boolean
 }) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const [isPending, startTransition] = useTransition()
   const [message, setMessage] = useState('')
   const [failed, setFailed] = useState(false)
+  // Set when the warehouse says the ASN (or an item) no longer exists: offers the administrator's "close anyway".
+  const [warehouseGone, setWarehouseGone] = useState(false)
 
   return (
     <div className="flex flex-col items-end gap-1">
@@ -78,6 +83,7 @@ export function AsnBookedInRecheck({
             setFailed(false)
             startTransition(async () => {
               const result = await closeWmsAsnShort(externalAsnId, reason)
+              setWarehouseGone(result.warehouseAsnGone === true)
               setFailed(!result.success)
               setMessage(result.success
                 ? (result.message ?? 'Closed short.')
@@ -87,6 +93,33 @@ export function AsnBookedInRecheck({
           }}
         >
           Close short
+        </Button>
+      )}
+      {canCloseShort && !closed && warehouseGone && isAdmin && (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isPending}
+          title="Administrators only. The warehouse no longer holds this ASN (or one of its items), so its booked quantity cannot be confirmed. The close is recorded as an override."
+          onClick={() => {
+            const reason = window.prompt('Administrator override: close this ASN short although the warehouse ASN no longer exists? Reason (required):')
+            if (!reason?.trim()) return
+            setMessage('')
+            setFailed(false)
+            startTransition(async () => {
+              const result = await closeWmsAsnShort(externalAsnId, reason, { warehouseAsnGone: true })
+              setFailed(!result.success)
+              setMessage(result.success
+                ? (result.message ?? 'Closed short.')
+                : (result.error ?? `Could not close the ASN with ${connectorLabel}.`))
+              if (result.success) {
+                setWarehouseGone(false)
+                router.refresh()
+              }
+            })
+          }}
+        >
+          Close short anyway (admin)
         </Button>
       )}
       <span className="text-xs text-muted-foreground">
