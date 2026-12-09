@@ -297,14 +297,14 @@ test('active stock movement writer files route reporting values through the help
 // choke point for every costed movement: the plain sibling has thirteen production callers
 // that never reach it. Negative-basis cover comes from BOTH builders refusing.
 const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
-  // Reached via the from-total form: five direct invocations.
+  // Reached via the from-total form: six direct invocations.
   buildStockMovementValueFieldsFromTotal: {
     'app/actions/manufacturing.ts': 1,
     'app/actions/transfers.ts': 2,
     'lib/connectors/mintsoft/sync/stock-sync.ts': 1,
-    'lib/domain/wms/booked-in-service.ts': 1,
+    'lib/domain/wms/booked-in-service.ts': 2,
   },
-  // Reached via the from-consumed form, which delegates to the from-total form: seven.
+  // Reached via the from-consumed form, which delegates to the from-total form: eight.
   buildStockMovementValueFieldsFromConsumed: {
     'app/actions/manufacturing.ts': 2,
     'app/actions/purchase-orders.ts': 1,
@@ -312,6 +312,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
     'app/actions/transfers.ts': 1,
     'lib/domain/inventory/stock-adjustment-apply.ts': 1,
     'lib/domain/sales/shipment-service.ts': 1,
+    'lib/domain/wms/booked-in-service.ts': 1,
   },
   // The SIBLING, which enforces the same non-negative invariant independently and is NOT
   // reached through the from-total form at all: thirteen.
@@ -389,7 +390,7 @@ test('o3d-gd2f: the value builders have EXACTLY this census of production call s
     'EXPECTED_BUILDER_CALL_SITES *and* the reach description in the from-total docblock and in ' +
     'docs/todo/negative-basis-cost-layers-decision.md §5, which quote these counts.',
   )
-  assert.equal(total(actual.buildStockMovementValueFieldsFromTotal!), 5, 'five direct from-total call sites')
-  assert.equal(total(actual.buildStockMovementValueFieldsFromConsumed!), 7, 'seven from-consumed call sites')
+  assert.equal(total(actual.buildStockMovementValueFieldsFromTotal!), 6, 'six direct from-total call sites')
+  assert.equal(total(actual.buildStockMovementValueFieldsFromConsumed!), 8, 'eight from-consumed call sites')
   assert.equal(total(actual.buildStockMovementValueFields!), 13, 'thirteen sibling call sites')
 })

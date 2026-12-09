@@ -95,8 +95,8 @@ export function buildStockMovementValueFields(params: {
  * customer-return inbound, the positive half of a stock adjustment,
  * the adjustment-edit addition branch, the WooCommerce and CSV historical imports, the
  * WMS stock-sync allocation path, and three WMS booked-in paths. Negative-basis cover comes from
- * BOTH builders refusing (24 production call sites between them), not from this one being a
- * funnel. The TWELVE call sites that do reach here — five direct, seven via
+ * BOTH builders refusing (27 production call sites between them), not from this one being a
+ * funnel. The FOURTEEN call sites that do reach here — six direct, eight via
  * `buildStockMovementValueFieldsFromConsumed` — are the FIFO-consumption and
  * snapshot-valued paths the transfer helper never covered: sales dispatch, TRANSFER_OUT,
  * TRANSFER_IN, supplier return, manufacturing consumption and recovery, stock-adjustment

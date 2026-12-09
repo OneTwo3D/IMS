@@ -336,7 +336,7 @@ answer the transfer helper already gives — instead of hiding a violation of it
 point through which every costed movement passes, and the previous revision was wrong to call it
 one. It is one of **two** builders:
 
-- **12 call sites reach the from-total form** (5 direct, 7 via
+- **14 call sites reach the from-total form** (6 direct, 8 via
   `buildStockMovementValueFieldsFromConsumed`). These are the FIFO-consumption and snapshot-valued
   paths the transfer refusal never touched, enumerated in §2.
 - **13 call sites go to the sibling `buildStockMovementValueFields` directly and never reach the
@@ -346,7 +346,7 @@ one. It is one of **two** builders:
   branch, the WooCommerce and CSV historical imports, the Mintsoft allocation sync, the retired-ASN credit fold, and three WMS
   booked-in paths.
 
-Negative-basis cover therefore comes from **both builders refusing** — 25 production call sites
+Negative-basis cover therefore comes from **both builders refusing** — 27 production call sites
 between them, and every costed-movement writer in `app/` and `lib/` routes through one of the two —
 not from this one function being a funnel.
 
@@ -355,7 +355,7 @@ The previous revision claimed "a thirteenth would be caught by the writer-covera
 test is an existential whole-file string match and counts nothing, so it would pass unchanged if a
 call site were added, moved, or removed. That claim has been replaced by a test that actually
 counts — the call-site census test in the same file walks all of `app/` and `lib/` and asserts the
-exact per-file invocation count of all three builders (5 / 7 / 13), asserting first that the walk
+exact per-file invocation count of all three builders (6 / 8 / 13), asserting first that the walk
 reached the tree so it cannot pass vacuously. Adding, moving or removing a call site anywhere now
 fails that test until the census is deliberately updated.
 

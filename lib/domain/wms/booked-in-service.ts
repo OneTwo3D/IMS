@@ -2064,6 +2064,7 @@ export async function processBookedInEvent(
                   quantity: { increment: excessQty },
                 },
               })
+              // Over-receipt excess: the slice is the source layers consumed just above, so the layers created here carry exactly that cost and the stock increment above is covered in full. REFUSE rather than BALANCE_AT_ZERO_COST: a shortfall would mean the strict consume returned fewer units than it was asked for, and the booking must then fail rather than invent zero-cost units. Do NOT wrap this call in a try or a savepoint. Like the ordinary receipt it posts NOTHING to the ledger: the units were costed from the source's own layers, so nothing is owed.
               await recreateTransferCostLayersFromSnapshotSlice(
                 tx,
                 {
