@@ -47,8 +47,27 @@ export function wmsTransferInMovementKey(params: {
   return wmsReceiptMovementKey('TRANSFER_IN', params)
 }
 
+/**
+ * The two legs of an APPROVED transfer over-receipt's excess (units the warehouse booked beyond the ASN's expected
+ * quantity): the units leave the SOURCE warehouse's FIFO layers and arrive at the destination at that cost. Distinct
+ * kinds, so the excess legs never collide with the ordinary `TRANSFER_IN` of the same ASN line and event.
+ */
+export function wmsTransferOverReceiptOutMovementKey(params: {
+  asnLineMapId: string
+  receiptEventId: string
+}): string {
+  return wmsReceiptMovementKey('TRANSFER_OVER_RECEIPT_OUT', params)
+}
+
+export function wmsTransferOverReceiptInMovementKey(params: {
+  asnLineMapId: string
+  receiptEventId: string
+}): string {
+  return wmsReceiptMovementKey('TRANSFER_OVER_RECEIPT_IN', params)
+}
+
 function wmsReceiptMovementKey(
-  kind: 'PURCHASE_RECEIPT' | 'TRANSFER_IN',
+  kind: 'PURCHASE_RECEIPT' | 'TRANSFER_IN' | 'TRANSFER_OVER_RECEIPT_OUT' | 'TRANSFER_OVER_RECEIPT_IN',
   params: {
     asnLineMapId: string
     receiptEventId: string

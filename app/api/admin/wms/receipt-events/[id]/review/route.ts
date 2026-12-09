@@ -166,6 +166,11 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
         return notReviewableResponse()
       }
 
+      // The review the approver was shown (`event.reviewDetails.generatedAt` from GET). Optional here; an approval that would
+      // move stock out of another warehouse (transfer over-receipt) is refused back to review without it.
+      const body = await request.json().catch(() => null) as { reviewedGeneratedAt?: unknown } | null
+      const reviewedGeneratedAt = typeof body?.reviewedGeneratedAt === 'string' ? body.reviewedGeneratedAt : undefined
+
       const reviewedAt = deps.now?.() ?? new Date()
       const reviewedBy = authResult.user?.id
       if (!reviewedBy) {
@@ -194,6 +199,7 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
       try {
         result = await (deps.processEvent ?? processMintsoftBookedInEvent)(id, {
           approveReview: true,
+          ...(reviewedGeneratedAt ? { reviewedGeneratedAt } : {}),
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Mintsoft booked-in review approval failed'
@@ -254,6 +260,7 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
           lineWarnings: lineWarningsFromReviewDetails(event.reviewDetails),
           outcome,
           resultStatus: result.status,
+          ...(result.status === 'requires_review' && result.refusalReasons ? { refusalReasons: result.refusalReasons } : {}),
         },
         resolveUser: false,
       })

@@ -20,6 +20,7 @@ import {
   sliceTransferSnapshotForReceipt,
   type BookedInDryRun,
   type BookedInDryRunWarningCode,
+  WMS_RECEIPT_QTY_EPSILON,
 } from './asn-reconciliation'
 import { loadManualReceiptPools, requireManualReceiptPool } from '@/lib/domain/wms/manual-receipt-pool'
 import { enqueueStockSync } from '@/lib/shopping'
@@ -30,11 +31,26 @@ import {
   isStockMovementIdempotencyConflict,
   wmsPurchaseReceiptMovementKey,
   wmsTransferInMovementKey,
+  wmsTransferOverReceiptInMovementKey,
+  wmsTransferOverReceiptOutMovementKey,
 } from '@/lib/domain/inventory/stock-movement-idempotency'
 import {
   buildStockMovementValueFields,
+  buildStockMovementValueFieldsFromConsumed,
   buildStockMovementValueFieldsFromTotal,
 } from '@/lib/domain/inventory/stock-movement-value'
+import { consumeFifoLayersStrict } from '@/lib/cost-layers'
+import { lockStockLevels } from '@/lib/domain/sales/allocation-service'
+import {
+  reviewedTransferOverReceiptExcessQty,
+  transferExcessDriftReason,
+  transferExcessInTransitReason,
+  transferExcessSourceShortfall,
+  transferLineInTransitAfterBooking,
+  transferOverReceiptExcessQty,
+  transferOverReceiptRefusalMessage,
+  transferOverReceiptStaleReviewReason,
+} from '@/lib/domain/wms/transfer-over-receipt'
 import { addMoney, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import {
@@ -161,6 +177,8 @@ export type ProcessMintsoftBookedInResult =
     eventId: string
     externalAsnId: string
     dryRun: BookedInDryRun
+    /** Why an APPROVED transfer over-receipt was refused (SKU, excess, source warehouse, what it has); absent for an ordinary review. */
+    refusalReasons?: string[]
   }
   | {
     status: 'failed'
@@ -180,6 +198,12 @@ export type ProcessMintsoftBookedInResult =
 export type ProcessMintsoftBookedInEventOptions = {
   fetchRemoteAsn: (externalAsnId: string) => Promise<WmsAsnRef | null>
   approveReview?: boolean
+  /**
+   * The `generatedAt` of the review the approver was shown (`reviewDetails.generatedAt`). A transfer over-receipt approval moves stock
+   * out of ANOTHER warehouse, so it must name the exact review it approves: a refreshed review (a recheck re-drives an event in
+   * review and overwrites `reviewDetails`) is refused back to review rather than approved blind.
+   */
+  reviewedGeneratedAt?: string
 }
 
 function formatReceiptReference(externalAsnId: string, poReference: string): string {
@@ -565,6 +589,7 @@ export async function processBookedInEvent(
           externalAsnId: true,
           processedAt: true,
           processingStatus: true,
+          reviewDetails: true,
         },
       })
 
@@ -763,7 +788,12 @@ export async function processBookedInEvent(
             // the full booked quantity here. The clamp stays for everything else: a transfer line has no
             // cost layers beyond what was dispatched, so its excess cannot be costed and is left to the
             // operator (stock adjustment) rather than receiving units with no cost basis.
-            currentReceivedQty: line.sourceType === 'PURCHASE_ORDER_LINE'
+            //
+            // An APPROVED transfer over-receipt (a person has acknowledged `received_over_expected`) is the one
+            // exception: its excess is costed from the SOURCE warehouse's FIFO layers further down
+            // (lib/domain/wms/transfer-over-receipt.ts), or the approval is refused. Unapproved, a transfer line
+            // stays clamped exactly as before.
+            currentReceivedQty: line.sourceType === 'PURCHASE_ORDER_LINE' || options.approveReview
               ? currentRemoteReceivedQty
               : Math.min(Number(line.expectedQty), currentRemoteReceivedQty),
           }
@@ -928,7 +958,7 @@ export async function processBookedInEvent(
             qtyAccountedViaReceipt: Number(line.qtyAccountedViaReceipt),
             lastProcessedReceivedQty: Number(line.lastProcessedReceivedQty),
             parentReceivable: purchaseLine ? isPurchaseOrderUsableForWmsReceipt(purchaseLine.po.status) : undefined,
-            allowOverReceipt: line.sourceType === 'PURCHASE_ORDER_LINE',
+            allowOverReceipt: line.sourceType === 'PURCHASE_ORDER_LINE' || (line.sourceType === 'STOCK_TRANSFER_LINE' && options.approveReview === true),
             localLineExists: line.sourceType === 'PURCHASE_ORDER_LINE'
               ? Boolean(purchaseLine)
               : line.sourceType === 'STOCK_TRANSFER_LINE'
@@ -1083,6 +1113,147 @@ export async function processBookedInEvent(
           lastProcessedReceivedQty: Number(line.lastProcessedReceivedQty),
         })
         receiptLinesByTransferId.set(transferLine.transferId, entry)
+      }
+
+      // APPROVED TRANSFER OVER-RECEIPT, PREFLIGHT (before ANY write). The excess units (booked above the ASN's expected
+      // quantity) are costed from the SOURCE warehouse's FIFO layers, so the approval is refused (event back to review,
+      // nothing written, nothing invented, nothing negative) unless ALL of these hold for every line with an excess:
+      //   1. the excess is no larger than the excess the operator reviewed (persisted `reviewDetails`): the warehouse may
+      //      have booked more since, and the approval must not drain another warehouse by more than was shown;
+      //   2. the transfer line has nothing still in transit on its other ASN rows after this booking: those units left the
+      //      source already and would land from the dispatch snapshot, so costing them from the source again would charge
+      //      the source twice;
+      //   3. the source covers the excess in available stock (on hand less reserved) and in cost layers.
+      // The refusal reasons go back in the result (and into the activity trail), not only into `lastError`.
+      const transferExcessByAsnLine = new Map<string, number>()
+      let overReceiptRefusal: string[] | null = null
+      if (options.approveReview && receiptLinesByTransferId.size > 0) {
+        const sourceTransfers = await tx.stockTransfer.findMany({
+          where: { id: { in: [...receiptLinesByTransferId.keys()] } },
+          select: { id: true, fromWarehouseId: true, toWarehouseId: true, fromWarehouse: { select: { code: true } } },
+        })
+        const transferSourceById = new Map(sourceTransfers.map((sourceTransfer) => [sourceTransfer.id, sourceTransfer]))
+        const reviewedLines = (lockedEvent.reviewDetails as { lines?: unknown } | null)?.lines
+        const landedForPreflight = await loadTransferLineLandedQty(tx, transferLines)
+        const excessNeeds = new Map<string, { productId: string; warehouseId: string; warehouseCode: string; sku: string; qty: number }>()
+        const lockProductIds = new Set<string>()
+        const lockWarehouseIds = new Set<string>()
+        const refusals: string[] = []
+        // Pass 1: what each row of this event would book. The units a booking lands from the dispatch snapshot move the line's
+        // landed figure by `stockQtyToAdd - excess` (qtyReceived less snapshot-covered and manual-covered units, less the excess),
+        // and several rows of ONE line can book in the same event, so the in-transit measure below needs the sum over all of them.
+        const planned: Array<{ transferId: string; line: NonNullable<ReturnType<typeof receiptLinesByTransferId.get>>[number]; excess: number }> = []
+        const ordinaryLandedByTransferLine = new Map<string, number>()
+        for (const [transferId, lines] of receiptLinesByTransferId) {
+          if (!transferSourceById.has(transferId)) throw new Error(`Transfer ${transferId} not found for ASN ${lockedEvent.externalAsnId}`)
+          for (const line of lines) {
+            const reconciled = reconcileBookedInQuantities({
+              expectedQty: line.expectedQty,
+              currentReceivedQty: line.currentReceivedQty,
+              manualReceiptPool: requireManualReceiptPool(transferPools, line.asnLineMapId),
+              lastProcessedReceivedQty: line.lastProcessedReceivedQty,
+              qtyAccountedViaSnapshot: line.qtyAccountedViaSnapshot,
+              qtyAccountedViaReceipt: line.qtyAccountedViaReceipt,
+              allowOverReceipt: true,
+            })
+            const excess = transferOverReceiptExcessQty({
+              expectedQty: line.expectedQty,
+              currentReceivedQty: line.currentReceivedQty,
+              lastProcessedReceivedQty: line.lastProcessedReceivedQty,
+              stockQtyToAdd: reconciled.stockQtyToAdd,
+            })
+            ordinaryLandedByTransferLine.set(
+              line.transferLineId,
+              (ordinaryLandedByTransferLine.get(line.transferLineId) ?? 0) + (reconciled.stockQtyToAdd - excess),
+            )
+            planned.push({ transferId, line, excess })
+            // EVERY product of the event's receipt lines is locked with the source and destination rows, not only the excess
+            // ones: the ordinary destination upserts of the other lines run later, while the source rows are held.
+            lockProductIds.add(line.productId)
+            lockWarehouseIds.add(transferSourceById.get(transferId)!.fromWarehouseId)
+            lockWarehouseIds.add(transferSourceById.get(transferId)!.toWarehouseId)
+          }
+        }
+        const reviewedGeneratedAt = (lockedEvent.reviewDetails as { generatedAt?: unknown } | null)?.generatedAt
+        if (planned.some((entry) => entry.excess > 0)) {
+          if (!options.reviewedGeneratedAt) refusals.push(transferOverReceiptStaleReviewReason('missing'))
+          else if (options.reviewedGeneratedAt !== reviewedGeneratedAt) refusals.push(transferOverReceiptStaleReviewReason('changed'))
+        }
+        for (const { transferId, line, excess } of planned) {
+          if (excess <= 0) continue
+          const source = transferSourceById.get(transferId)!
+          const reviewedExcess = reviewedTransferOverReceiptExcessQty(reviewedLines, line.asnLineMapId)
+          if (excess > reviewedExcess + WMS_RECEIPT_QTY_EPSILON) {
+            refusals.push(transferExcessDriftReason({ sku: line.sku, approvalExcessQty: excess, reviewedExcessQty: reviewedExcess }))
+            continue
+          }
+          const transferLine = transferLineById.get(line.transferLineId)
+          if (!transferLine) throw new Error(`Missing transfer line ${line.transferLineId} for ASN ${lockedEvent.externalAsnId}`)
+          const inTransitAfter = transferLineInTransitAfterBooking({
+            lineQty: Number(transferLine.qty),
+            landedQty: requireLandedQty(landedForPreflight, transferLine.id).qtyNumber,
+            ordinaryStockQtyAdded: ordinaryLandedByTransferLine.get(transferLine.id) ?? 0,
+          })
+          if (inTransitAfter > WMS_RECEIPT_QTY_EPSILON) {
+            refusals.push(transferExcessInTransitReason({ sku: line.sku, excessQty: excess, inTransitQty: inTransitAfter }))
+            continue
+          }
+          transferExcessByAsnLine.set(line.asnLineMapId, excess)
+          const needKey = `${line.productId}:${source.fromWarehouseId}`
+          const need = excessNeeds.get(needKey)
+          if (need) need.qty += excess
+          else excessNeeds.set(needKey, { productId: line.productId, warehouseId: source.fromWarehouseId, warehouseCode: source.fromWarehouse.code, sku: line.sku, qty: excess })
+        }
+        if (refusals.length === 0 && excessNeeds.size > 0) {
+          // ONE sorted statement over products x {source, destination}: every other two-warehouse locker (reallocation,
+          // allocation, refund delete) takes both rows in `ORDER BY productId, warehouseId`, and this transaction goes on
+          // to write the destination rows too, so taking the source alone first could deadlock against them.
+          await lockStockLevels(tx, [...lockProductIds], [...lockWarehouseIds])
+          for (const need of excessNeeds.values()) {
+            const level = await tx.stockLevel.findUnique({
+              where: { productId_warehouseId: { productId: need.productId, warehouseId: need.warehouseId } },
+              select: { quantity: true, reservedQty: true },
+            })
+            const layerCoverage = await tx.costLayer.aggregate({
+              where: { productId: need.productId, warehouseId: need.warehouseId, remainingQty: { gt: 0 } },
+              _sum: { remainingQty: true },
+            })
+            const shortfall = transferExcessSourceShortfall({
+              sku: need.sku,
+              sourceWarehouseCode: need.warehouseCode,
+              requestedQty: need.qty,
+              quantity: level?.quantity,
+              reservedQty: level?.reservedQty,
+              layerCoveredQty: layerCoverage._sum.remainingQty,
+            })
+            if (shortfall) refusals.push(shortfall)
+          }
+        }
+        if (refusals.length > 0) overReceiptRefusal = refusals
+      }
+      if (overReceiptRefusal) {
+        await tx.wmsInboundReceiptEvent.update({
+          where: { id: lockedEvent.id },
+          data: {
+            processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
+            nextRetryAt: null,
+            deadLetteredAt: null,
+            lastError: transferOverReceiptRefusalMessage(lockedEvent.externalAsnId, overReceiptRefusal),
+            // The FRESH dry run, so the operator re-reviews the figures as they stand now (and a later approval is
+            // measured against what they saw this time).
+            reviewDetails: dryRun,
+            reviewedAt: null,
+            reviewedBy: null,
+          },
+        })
+        return {
+          duplicate: false,
+          pending: false,
+          reviewRequired: true,
+          dryRun,
+          refusalReasons: overReceiptRefusal,
+          productIds: [] as string[],
+        }
       }
 
       const touchedProductIds = new Set<string>()
@@ -1659,6 +1830,7 @@ export async function processBookedInEvent(
             reference: true,
             status: true,
             toWarehouseId: true,
+            fromWarehouseId: true,
             completedAt: true,
             lines: {
               select: {
@@ -1704,14 +1876,18 @@ export async function processBookedInEvent(
             lastProcessedReceivedQty: receiptLine.lastProcessedReceivedQty,
             qtyAccountedViaSnapshot: receiptLine.qtyAccountedViaSnapshot,
             qtyAccountedViaReceipt: receiptLine.qtyAccountedViaReceipt,
+            allowOverReceipt: options.approveReview === true,
           })
+          const excessQty = transferExcessByAsnLine.get(receiptLine.asnLineMapId) ?? 0
 
           return {
             ...receiptLine,
             qtyReceived: reconciled.qtyReceived,
             reconciledManualQty: reconciled.reconciledManualQty,
             coveredBySnapshotQty: reconciled.coveredBySnapshotQty,
-            stockQtyToAdd: reconciled.stockQtyToAdd,
+            // The ordinary part is what the dispatch snapshot can cost; `excessQty` is costed from the source below.
+            stockQtyToAdd: reconciled.stockQtyToAdd - excessQty,
+            excessQty,
             newlyProcessedQty: reconciled.newlyProcessedQty,
             alreadyLanded: requireLandedQty(landedByLineId, transferLine.id),
           }
@@ -1823,6 +1999,113 @@ export async function processBookedInEvent(
               )
             }
 
+            if (receiptLine.excessQty > 0) {
+              // APPROVED OVER-RECEIPT EXCESS: additional units moved from the SOURCE warehouse. Same writes as an
+              // ordinary dispatch (TRANSFER_OUT + guarded stock decrement + strict FIFO consume) and an ordinary
+              // receipt (TRANSFER_IN + stock increment + layers recreated from the consumed entries), in this one
+              // transaction under the transfer and source stock-level locks taken above, so the source layer value
+              // consumed equals the destination layer value created. The preflight proved the source can cover it.
+              const excessQty = receiptLine.excessQty
+              const outMovementKey = wmsTransferOverReceiptOutMovementKey({
+                asnLineMapId: receiptLine.asnLineMapId,
+                receiptEventId: lockedEvent.id,
+              })
+              let outMovementId: string
+              try {
+                const outMovement = await withSavepoint(tx, () => tx.stockMovement.create({
+                  data: {
+                    type: 'TRANSFER_OUT',
+                    productId: transferLine.productId,
+                    fromWarehouseId: transfer.fromWarehouseId,
+                    toWarehouseId: null,
+                    qty: excessQty,
+                    note: `Over-receipt excess on ${transfer.reference} (ASN ${lockedEvent.externalAsnId}) moved from the source warehouse`,
+                    referenceType: 'StockTransfer',
+                    referenceId: transfer.id,
+                    idempotencyKey: outMovementKey,
+                  },
+                  select: { id: true },
+                }))
+                outMovementId = outMovement.id
+              } catch (error) {
+                if (!isStockMovementIdempotencyConflict(error)) throw error
+                continue
+              }
+              const decremented = await tx.stockLevel.updateMany({
+                where: {
+                  productId: transferLine.productId,
+                  warehouseId: transfer.fromWarehouseId,
+                  quantity: { gte: excessQty },
+                },
+                data: { quantity: { decrement: excessQty } },
+              })
+              if (decremented.count !== 1) {
+                throw new Error(`Source warehouse no longer covers the over-receipt excess of ${excessQty} for ${receiptLine.sku} on ${transfer.reference}`)
+              }
+              const { consumed: excessConsumed } = await consumeFifoLayersStrict(tx, transferLine.productId, transfer.fromWarehouseId, excessQty)
+              await tx.stockMovement.update({
+                where: { id: outMovementId },
+                data: buildStockMovementValueFieldsFromConsumed(excessConsumed, excessQty),
+              })
+              const excessSlice = excessConsumed.map((entry) => ({
+                costLayerId: entry.costLayerId,
+                qty: entry.qty,
+                unitCostBase: entry.unitCostBase,
+              }))
+              const excessValueBase = excessSlice.reduce(
+                (sum, entry) => addMoney(sum, multiplyMoney(entry.qty, entry.unitCostBase)),
+                toDecimal(0),
+              )
+              await tx.stockMovement.create({
+                data: {
+                  type: 'TRANSFER_IN',
+                  productId: transferLine.productId,
+                  fromWarehouseId: null,
+                  toWarehouseId: transfer.toWarehouseId,
+                  qty: excessQty,
+                  ...buildStockMovementValueFieldsFromTotal({ qty: excessQty, totalValueBase: excessValueBase }),
+                  note: `Over-receipt excess received against ${transfer.reference} via Mintsoft webhook ${lockedEvent.externalAsnId}, costed from the source warehouse`,
+                  referenceType: 'WmsAsnMap',
+                  referenceId: asnMap.id,
+                  idempotencyKey: wmsTransferOverReceiptInMovementKey({
+                    asnLineMapId: receiptLine.asnLineMapId,
+                    receiptEventId: lockedEvent.id,
+                  }),
+                },
+              })
+              await tx.stockLevel.upsert({
+                where: {
+                  productId_warehouseId: {
+                    productId: transferLine.productId,
+                    warehouseId: transfer.toWarehouseId,
+                  },
+                },
+                create: {
+                  productId: transferLine.productId,
+                  warehouseId: transfer.toWarehouseId,
+                  quantity: excessQty,
+                  reservedQty: 0,
+                },
+                update: {
+                  quantity: { increment: excessQty },
+                },
+              })
+              // Over-receipt excess: the slice is the source layers consumed just above, so the layers created here carry exactly that cost and the stock increment above is covered in full. REFUSE rather than BALANCE_AT_ZERO_COST: a shortfall would mean the strict consume returned fewer units than it was asked for, and the booking must then fail rather than invent zero-cost units. Do NOT wrap this call in a try or a savepoint. Like the ordinary receipt it posts NOTHING to the ledger: the units were costed from the source's own layers, so nothing is owed.
+              await recreateTransferCostLayersFromSnapshotSlice(
+                tx,
+                {
+                  productId: transferLine.productId,
+                  warehouseId: transfer.toWarehouseId,
+                  transferLineId: transferLine.id,
+                  contextLabel: `transfer ${transfer.reference} WMS over-receipt excess`,
+                  bookedQty: excessQty,
+                  uncostedShortfall: 'REFUSE',
+                },
+                excessSlice,
+              )
+              touchedProductIds.add(transferLine.productId)
+            }
+
             if (receiptLine.coveredBySnapshotQty > 0) {
               // Zero-qty movements are audit markers for quantities already
               // accounted by a prior snapshot; reports counting physical stock
@@ -1844,7 +2127,12 @@ export async function processBookedInEvent(
             await tx.stockTransferLine.update({
               where: { id: transferLine.id },
               data: {
-                qtyReceived: { increment: receiptLine.qtyReceived },
+                // NOTE: for a transfer row with an excess the manual-receipt-pool identity (`qtyReceived - Σ lastProcessed`)
+                // no longer holds exactly (lastProcessed rises by the excess, qtyReceived does not): tracked as a follow-up.
+                // The excess is not part of the line's quantity (the dispatch never carried it); it is accounted on
+                // the ASN line (`lastProcessedReceivedQty`) and on its own movements, which keeps the line's landed
+                // quantity (the dispatch-snapshot offset) at or below `qty`.
+                qtyReceived: { increment: receiptLine.qtyReceived - receiptLine.excessQty },
               },
             })
 
@@ -1856,8 +2144,9 @@ export async function processBookedInEvent(
               productId: transferLine.productId,
               warehouseId: transfer.toWarehouseId,
               qtyReceivedBefore: Number(transferLine.qtyReceived),
-              qtyReceivedAfter: Number(transferLine.qtyReceived) + receiptLine.qtyReceived,
-              stockQtyAdded: receiptLine.stockQtyToAdd,
+              qtyReceivedAfter: Number(transferLine.qtyReceived) + receiptLine.qtyReceived - receiptLine.excessQty,
+              stockQtyAdded: receiptLine.stockQtyToAdd + receiptLine.excessQty,
+              overReceiptExcessQty: receiptLine.excessQty,
               coveredBySnapshotQty: receiptLine.coveredBySnapshotQty,
             })
           }
@@ -2064,6 +2353,7 @@ export async function processBookedInEvent(
           externalAsnId: event.externalAsnId,
           warnings: processed.dryRun.warnings,
           lineWarnings: lineWarningDetails(processed.dryRun),
+          ...(processed.refusalReasons ? { refusalReasons: processed.refusalReasons } : {}),
         },
         resolveUser: false,
       })
@@ -2072,6 +2362,7 @@ export async function processBookedInEvent(
         eventId: event.id,
         externalAsnId: event.externalAsnId,
         dryRun: processed.dryRun,
+        ...(processed.refusalReasons ? { refusalReasons: processed.refusalReasons } : {}),
       }
     }
 
