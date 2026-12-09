@@ -82,7 +82,7 @@ import {
   type MintsoftReturnsInboxRow,
 } from '@/lib/connectors/mintsoft/sync/returns-sync'
 import { interpretMintsoftWireAsnStatus } from '@/lib/connectors/mintsoft/api/asn-status'
-import { enqueueMintsoftBookedInRecheckForAsn, fetchMintsoftBookedInAsn, replayMintsoftBookedInEventsForAsn } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
+import { enqueueMintsoftBookedInRecheckForAsn, fetchMintsoftAsnStateForClose, replayMintsoftBookedInEventsForAsn } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/booked-in-service'
 import {
   hasOutstandingQty,
@@ -3103,7 +3103,6 @@ export async function closeMintsoftAsnShort(
   await requirePermission('purchasing.receive')
   // "Close short anyway": the warehouse ASN no longer exists. Administrator only, and audited as such below.
   const acceptAbsentRemote = options?.warehouseAsnGone === true
-  if (acceptAbsentRemote) await requireAdmin()
 
   const parsed = MintsoftExternalAsnIdSchema.safeParse(externalAsnId)
   if (!parsed.success) {
@@ -3115,13 +3114,14 @@ export async function closeMintsoftAsnShort(
   }
 
   try {
+    // Inside the try so a non-admin gets the inline message, not the error boundary.
+    if (acceptAbsentRemote) await requireAdmin()
     // The warehouse's CURRENT booked quantities, a read-only GET taken BEFORE the transaction (no network call while row locks are held).
     // closeAsnShort refuses when it shows more booked in than IMS has recorded, or when it could not be read.
-    // A throw is "unreachable" (transient); a clean null is the warehouse saying it does not hold the ASN (definitive).
+    // A throw is "unreachable" (transient); only an HTTP 404 is "absent" (definitive); a reply IMS cannot interpret is "unreadable".
     let remote: RemoteAsnForClose = { kind: 'unreachable' }
     try {
-      const asn = await fetchMintsoftBookedInAsn(parsed.data)
-      remote = asn ? { kind: 'read', asn } : { kind: 'absent' }
+      remote = await fetchMintsoftAsnStateForClose(parsed.data)
     } catch (error) {
       console.error(error)
     }

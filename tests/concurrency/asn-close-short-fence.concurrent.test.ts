@@ -21,7 +21,8 @@ const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 
 const remoteBooked = new Map<string, number>()
-let remoteMode: 'normal' | 'throw' | 'absent' | 'nolines' = 'normal'
+let nonAdmin = false
+let remoteMode: 'normal' | 'throw' | 'absent' | 'nolines' | 'unreadable' | 'dropped' = 'normal'
 
 mock.module('@/lib/auth/server', {
   namedExports: {
@@ -29,17 +30,24 @@ mock.module('@/lib/auth/server', {
     requireInternalUser: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireRole: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
     requireFreshPermission: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
-    requireAdmin: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+    requireAdmin: async () => {
+      if (nonAdmin) throw new Error('Forbidden')
+      return { user: { id: 'test-user', role: 'ADMIN' } }
+    },
   },
 })
 mock.module('@/lib/jobs/wms/process-mintsoft-booked-in-event', {
   namedExports: {
     ...realBookedInJob,
-    fetchMintsoftBookedInAsn: async (externalAsnId: string): Promise<WmsAsnRef | null> => {
+    fetchMintsoftAsnStateForClose: async (externalAsnId: string) => {
       if (remoteMode === 'throw') throw new Error('Mintsoft unreachable')
-      if (remoteMode === 'absent') return null
+      if (remoteMode === 'absent') return { kind: 'absent' as const }
+      if (remoteMode === 'unreadable') return { kind: 'unreadable' as const }
       const ref = await remoteAsnFromDb(externalAsnId, remoteBooked)
-      return remoteMode === 'nolines' && ref ? { ...ref, lines: [] } : ref
+      if (!ref) return { kind: 'absent' as const }
+      if (remoteMode === 'nolines') return { kind: 'read' as const, asn: { ...ref, lines: [] }, itemsDropped: false }
+      if (remoteMode === 'dropped') return { kind: 'read' as const, asn: { ...ref, lines: [] }, itemsDropped: true }
+      return { kind: 'read' as const, asn: ref, itemsDropped: false }
     },
   },
 })
@@ -302,4 +310,37 @@ test('a late booking on a transfer ASN that was closed is not parked as a short 
   })
   const row = await db.wmsInboundReceiptEvent.findUniqueOrThrow({ where: { id: event.id } })
   assert.doesNotMatch(String(row.lastError), /closed short/)
+})
+
+test('a reply IMS cannot read, or an item it dropped, is unreadable: no override offered, and a non-admin gets an inline error', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  const { closeMintsoftAsnShort } = await import('@/app/actions/mintsoft-sync')
+  for (const mode of ['unreadable', 'dropped'] as const) {
+    const s = await partialAsn(mode === 'unreadable' ? 'UNRD' : 'DROP')
+    remoteMode = mode
+    try {
+      const refused = await closeMintsoftAsnShort(s.tag, 'cannot read it')
+      assert.equal(refused.success, false)
+      assert.notEqual(refused.warehouseAsnGone, true, 'no override is offered for something that may still hold bookings')
+      assert.doesNotMatch(String(refused.error), /no longer/)
+      const forced = await closeMintsoftAsnShort(s.tag, 'cannot read it', { warehouseAsnGone: true })
+      assert.equal(forced.success, false, 'the override does not apply to an unreadable reply')
+      assert.equal((await db.wmsAsnMap.findUniqueOrThrow({ where: { id: s.asnMapId } })).closedAt, null)
+    } finally {
+      remoteMode = 'normal'
+    }
+  }
+
+  const g = await partialAsn('NONADM')
+  remoteMode = 'absent'
+  nonAdmin = true
+  try {
+    const result = await closeMintsoftAsnShort(g.tag, 'not an admin', { warehouseAsnGone: true })
+    assert.equal(result.success, false)
+    assert.match(String(result.error), /Forbidden/)
+  } finally {
+    nonAdmin = false
+    remoteMode = 'normal'
+  }
 })

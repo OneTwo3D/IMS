@@ -30,6 +30,7 @@ export function AsnBookedInRecheck({
   closed,
   connectorLabel,
   canCloseShort = false,
+  isAdmin = false,
 }: {
   externalAsnId: string
   lastCallbackAt: string | null
@@ -37,6 +38,8 @@ export function AsnBookedInRecheck({
   connectorLabel: string
   /** o3d-hqvrp.117: offer "Close short" (a partially booked-in purchase-order ASN that is still open). */
   canCloseShort?: boolean
+  /** Shows the administrator-only "close short anyway" after a refusal that says the warehouse ASN is gone. */
+  isAdmin?: boolean
 }) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
@@ -92,7 +95,7 @@ export function AsnBookedInRecheck({
           Close short
         </Button>
       )}
-      {canCloseShort && !closed && warehouseGone && (
+      {canCloseShort && !closed && warehouseGone && isAdmin && (
         <Button
           variant="outline"
           size="sm"

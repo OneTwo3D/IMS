@@ -313,6 +313,12 @@ export function normalizeMintsoftProductPayload(value: unknown): Record<string, 
   return payload
 }
 
+/** How many items the ASN body carries on the wire, before any is dropped for lacking an id: the close-short fence compares it with the normalised count. */
+export function countMintsoftAsnWireItems(value: unknown): number {
+  const record = extractMintsoftObjectPayload(value)
+  return record ? extractMintsoftArrayPayloadWithKeys(record, ASN_ARRAY_PAYLOAD_KEYS).length : 0
+}
+
 export function normalizeMintsoftAsnLine(value: unknown): WmsAsnLineRef | null {
   const record = asRecord(value)
   if (!record) return null

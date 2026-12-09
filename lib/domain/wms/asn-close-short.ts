@@ -147,7 +147,14 @@ export async function closeAsnShort(
 }
 
 export type RemoteAsnForClose =
-  | { kind: 'read'; asn: WmsAsnRef }
+  | {
+      kind: 'read'
+      asn: WmsAsnRef
+      /** The served body carried items that could not be normalised (no id), so a line with no match is NOT proof that the warehouse deleted it. */
+      itemsDropped?: boolean
+    }
+  /** The warehouse served something IMS could not interpret (not a 404): never "gone". */
+  | { kind: 'unreadable' }
   /** The warehouse answered and does not hold this ASN (a definitive "not there"). */
   | { kind: 'absent' }
   /** The read failed or timed out: nothing is known, which is transient. */
@@ -173,6 +180,9 @@ export function assessRemoteBookedAheadOfIms(
   if (remote.kind === 'unreachable') {
     return { code: 'unreachable', message: `ASN ${externalAsnId} could not be read from the warehouse just now, so IMS cannot tell whether more has been booked in. Try again shortly.` }
   }
+  if (remote.kind === 'unreadable') {
+    return { code: 'unreadable', message: `The warehouse answered for ASN ${externalAsnId} but IMS could not read the reply, so it cannot tell whether more has been booked in. Try again shortly; if it persists, check the ASN in the warehouse system or contact support.` }
+  }
   if (remote.kind === 'absent') {
     if (options.acceptAbsentRemote) return null
     return { code: 'absent', message: `The warehouse no longer holds ASN ${externalAsnId}, so IMS cannot confirm what was booked in. If it was deleted there, an administrator can close it short anyway.` }
@@ -186,7 +196,7 @@ export function assessRemoteBookedAheadOfIms(
     const remoteLine = byExternalId.get(line.externalAsnLineId) ?? bySourceId.get(line.sourceLineId)
     const resolved = resolveRemoteBookedInQuantity(remoteLine)
     if (resolved.bookedIntoStockQty === null) {
-      if (resolved.refusal?.code === 'missing_remote_line') absent.push(line.sku)
+      if (resolved.refusal?.code === 'missing_remote_line' && !remote.itemsDropped) absent.push(line.sku)
       else unreadable.push(line.sku)
       continue
     }

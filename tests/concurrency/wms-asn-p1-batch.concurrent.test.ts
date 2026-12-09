@@ -29,7 +29,10 @@ mock.module('@/lib/auth/server', {
 mock.module('@/lib/jobs/wms/process-mintsoft-booked-in-event', {
   namedExports: {
     ...realBookedInJob,
-    fetchMintsoftBookedInAsn: async (externalAsnId: string) => remoteAsnFromDb(externalAsnId),
+    fetchMintsoftAsnStateForClose: async (externalAsnId: string) => {
+      const asn = await remoteAsnFromDb(externalAsnId)
+      return asn ? { kind: 'read' as const, asn, itemsDropped: false } : { kind: 'absent' as const }
+    },
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })

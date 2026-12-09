@@ -46,3 +46,14 @@ test('a line the warehouse has no item for is absent; the override skips it but 
   const mixed = assessRemoteBookedAheadOfIms('ASN-1', { kind: 'read', asn: remote(9) }, [line, sibling], { acceptAbsentRemote: true })
   assert.equal(mixed?.code, 'ahead')
 })
+
+test('a served body IMS could not interpret is unreadable (never absent), and the override does not skip it', () => {
+  const reason = assessRemoteBookedAheadOfIms('ASN-1', { kind: 'unreadable' }, [line], { acceptAbsentRemote: true })
+  assert.equal(reason?.code, 'unreadable')
+})
+
+test('a missing line is unreadable, not absent, when the served body had items that were dropped', () => {
+  const ref = remote(6)
+  const reason = assessRemoteBookedAheadOfIms('ASN-1', { kind: 'read', asn: { ...ref, lines: [] }, itemsDropped: true }, [line], { acceptAbsentRemote: true })
+  assert.equal(reason?.code, 'unreadable')
+})

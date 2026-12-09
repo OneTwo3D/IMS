@@ -19,6 +19,7 @@ import { outboundTextAfterEarlierSend } from '@/lib/security/outbound-write-hold
 import { clampCustomsDescription } from '@/lib/trade/customs-description'
 import {
   extractMintsoftArrayPayload,
+  countMintsoftAsnWireItems,
   normalizeMintsoftAsn,
   normalizeMintsoftBundle,
   extractMintsoftObjectPayload,
@@ -1308,6 +1309,30 @@ export async function fetchMintsoftAsnById(externalAsnId: string): Promise<WmsAs
 
   const result = await mintsoftRequest<unknown>(request.path, { method: request.method })
   return normalizeMintsoftAsnFetchByIdResult(externalAsnId, result)
+}
+
+/**
+ * The by-id read with its three answers kept apart, for the close-short fence: `absent` is ONLY an HTTP 404; a 200 the normaliser cannot
+ * read (unrecognised wrapper, no usable item) is `unreadable`, never "gone". A transport/auth/5xx failure throws. `itemsDropped` says the
+ * body carried more items than normalised (one lacked its id), so a missing line cannot be called absent.
+ */
+export async function fetchMintsoftAsnByIdState(externalAsnId: string): Promise<
+  { kind: 'found'; asn: WmsAsnRef; itemsDropped: boolean } | { kind: 'absent' } | { kind: 'unreadable' }
+> {
+  const request = buildMintsoftAsnFetchByIdRequest(externalAsnId)
+  const result = await mintsoftRequest<unknown>(request.path, { method: request.method })
+  return classifyMintsoftAsnFetchByIdResult(externalAsnId, result)
+}
+
+export function classifyMintsoftAsnFetchByIdResult(
+  externalAsnId: string,
+  result: MintsoftRequestResult<unknown>,
+): { kind: 'found'; asn: WmsAsnRef; itemsDropped: boolean } | { kind: 'absent' } | { kind: 'unreadable' } {
+  if (result.status === 404) return { kind: 'absent' }
+  if (result.error) throw new Error(result.error)
+  const asn = normalizeMintsoftAsn(result.data, { externalAsnIdFallback: externalAsnId.trim() })
+  if (!asn) return { kind: 'unreadable' }
+  return { kind: 'found', asn, itemsDropped: countMintsoftAsnWireItems(result.data) > asn.lines.length }
 }
 
 export function normalizeMintsoftAsnFetchByIdResult(

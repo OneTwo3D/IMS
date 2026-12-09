@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { Prisma } from '@/app/generated/prisma/client'
 import { MintsoftConnector, fetchMintsoftAsns } from '@/lib/connectors/mintsoft'
+import { fetchMintsoftAsnByIdState } from '@/lib/connectors/mintsoft/api/client'
 import type {
   MintsoftWebhookEventRepository,
   PersistMintsoftWebhookEventInput,
@@ -255,6 +256,26 @@ export async function fetchMintsoftBookedInAsn(
   }
 
   return connector.fetchAsnById(normalizedExternalAsnId)
+}
+
+/**
+ * The warehouse's view of one ASN for the close-short fence, read-only, with "gone" kept apart from "could not be read".
+ * `absent` is only an HTTP 404 on the by-id read; the rollback bulk list cannot prove absence, so a miss there is `unreadable`.
+ * A transport, auth or 5xx failure throws (the caller treats it as unreachable).
+ */
+export async function fetchMintsoftAsnStateForClose(
+  externalAsnId: string,
+  options?: FetchMintsoftBookedInAsnOptions & { fetchState?: (id: string) => ReturnType<typeof fetchMintsoftAsnByIdState> },
+): Promise<{ kind: 'read'; asn: WmsAsnRef; itemsDropped: boolean } | { kind: 'absent' } | { kind: 'unreadable' }> {
+  const id = externalAsnId.trim()
+  if (!id) throw new Error('externalAsnId is required')
+  if (isMintsoftBulkAsnLookupEnabled(options?.env)) {
+    const asns = await (options?.fetchAsns ?? fetchMintsoftAsns)()
+    const asn = asns.find((candidate) => candidate.externalAsnId === id)
+    return asn ? { kind: 'read', asn, itemsDropped: false } : { kind: 'unreadable' }
+  }
+  const state = await (options?.fetchState ?? fetchMintsoftAsnByIdState)(id)
+  return state.kind === 'found' ? { kind: 'read', asn: state.asn, itemsDropped: state.itemsDropped } : state
 }
 
 export async function processMintsoftBookedInEvent(
