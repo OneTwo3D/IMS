@@ -30,6 +30,13 @@ test('A2 valued part of the units at the revalued cost (several passes): only th
   assert.deepEqual(show({ ...base, a2PostedBasis: 33 }), { relief: '33', transit: '6', inventoryRestore: '3' })
 })
 
+test('the give-back never exceeds the late cost (a basis sliced from other pins cannot move more)', () => {
+  assert.deepEqual(show({ cogs: 60, transit: 10, a2PostedBasis: 100, costedOnShipment: false, transitAccountMapped: true }), { relief: '60', transit: '10', inventoryRestore: '10' })
+  assert.deepEqual(show({ cogs: 60, transit: 10, a2PostedBasis: 20, costedOnShipment: false, transitAccountMapped: true }), { relief: '50', transit: '10', inventoryRestore: '0' })
+  assert.deepEqual(show({ cogs: 40, transit: -10, a2PostedBasis: 80, costedOnShipment: false, transitAccountMapped: true }), { relief: '50', transit: '-10', inventoryRestore: '0' })
+  assert.deepEqual(show({ cogs: 40, transit: -10, a2PostedBasis: 5, costedOnShipment: false, transitAccountMapped: true }), { relief: '40', transit: '-10', inventoryRestore: '-10' })
+})
+
 test('costed straight from Inventory: relief at the old cost whatever the basis says', () => {
   assert.deepEqual(show({ ...base, costedOnShipment: true, a2PostedBasis: 36 }), { relief: '30', transit: '6', inventoryRestore: '0' })
 })
@@ -71,6 +78,11 @@ test('a2 basis: a later shipment of the same order starts after the earlier one'
   const availability = new Map([['a1', [entry(3, 12, 10), entry(3, 12, 12)]]])
   assert.equal(a2PostedBasisForShipment({ warehouseId: 'w1', lines: lines(3), allocations: alloc, availability })?.toString(), '30')
   assert.equal(a2PostedBasisForShipment({ warehouseId: 'w1', lines: lines(3), allocations: alloc, availability })?.toString(), '36')
+})
+
+test('a2 basis: null when an entry has no recorded posted cost (it can only be valued at a pin a revaluation rewrote)', () => {
+  const availability = new Map([['a1', [entry(10, 11)]]])
+  assert.equal(a2PostedBasisForShipment({ warehouseId: 'w1', lines: lines(10), allocations: alloc, availability }), null)
 })
 
 test('a2 basis: null when the rows cannot cover the shipment (A2 has not recorded all its units)', () => {

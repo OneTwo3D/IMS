@@ -60,9 +60,16 @@ export function splitShipmentCogsForLateCost(input: LateCostTransitInput): LateC
   const transit = round2(input.transit)
   if (transit.isZero() || cogs.lte(0)) return unchanged
   const oldCostRelief = cogs.sub(transit)
-  const relief = !input.costedOnShipment && input.a2PostedBasis != null ? round2(input.a2PostedBasis) : oldCostRelief
+  // What a late cost can move between Inventory and Allocated Inventory lies between nothing and the share itself:
+  // the A2 basis is a FIFO slice by quantity, so it can carry another shipment's pin/dispatch spread, which is not
+  // this cost's to correct (it stays where it was before). Clamp the give-back to [0, share] (or [share, 0]).
+  const rawRestore = !input.costedOnShipment && input.a2PostedBasis != null ? round2(input.a2PostedBasis).sub(oldCostRelief) : new Prisma.Decimal(0)
+  const lower = Prisma.Decimal.min(0, transit)
+  const upper = Prisma.Decimal.max(0, transit)
+  const inventoryRestore = Prisma.Decimal.min(Prisma.Decimal.max(rawRestore, lower), upper)
+  const relief = oldCostRelief.add(inventoryRestore)
   if (relief.lt(0)) return unchanged
-  return { relief, transit, inventoryRestore: relief.sub(oldCostRelief) }
+  return { relief, transit, inventoryRestore }
 }
 
 /** The recorded shares of a shipment, tolerant of anything that is not the shape written by the recorder. */
@@ -102,8 +109,7 @@ type AllocationRow = { id: string; lineId: string; productId: string | null; war
  * What Group A2 debited to Allocated Inventory for the units of ONE shipment, from the order's allocation entries
  * (`availability`: the entries still standing per allocation row once earlier JOURNALED shipments were netted by
  * quantity, which is how Group B itself relieves the contra). Takes the shipment's quantity out of the rows at its
- * scope, FIFO, valuing each entry at what A2 posted for it (an entry A2 stamped before the posted cost was recorded is
- * valued at its pin, as everywhere else). `availability` is CONSUMED, so a later shipment of the same order starts
+ * scope, FIFO, valuing each entry at what A2 posted for it; null when any entry has no recorded posted cost. `availability` is CONSUMED, so a later shipment of the same order starts
  * after this one. Null when the rows cannot cover the shipment's quantity.
  */
 export function a2PostedBasisForShipment(input: {
@@ -114,6 +120,7 @@ export function a2PostedBasisForShipment(input: {
 }): Prisma.Decimal | null {
   let basis = new Prisma.Decimal(0)
   let covered = true
+  let unevidenced = false
   for (const line of input.lines) {
     let remaining = new Prisma.Decimal(line.qty)
     if (remaining.lte(0)) continue
@@ -125,6 +132,9 @@ export function a2PostedBasisForShipment(input: {
       const entries = input.availability.get(row.id) ?? []
       const { taken, remainingQty } = takeFromSnapshotEntries(entries, remaining.toNumber())
       if (taken.length === 0) continue
+      // An entry with no recorded posted cost (written before A2 stamped it) can only be valued at its pin, which a
+      // revaluation rewrites: it cannot say what A2 debited, so the shipment takes the old-cost path instead.
+      if (taken.some((entry) => entry.postedUnitCostBase == null)) unevidenced = true
       basis = basis.add(recordedPostedBasis(taken))
       const takenQty = remaining.sub(remainingQty)
       input.availability.set(row.id, reduceSnapshotByQty(entries, takenQty.toNumber()))
@@ -132,5 +142,5 @@ export function a2PostedBasisForShipment(input: {
     }
     if (remaining.gt(0.0000001)) covered = false
   }
-  return covered ? basis : null
+  return covered && !unevidenced ? basis : null
 }

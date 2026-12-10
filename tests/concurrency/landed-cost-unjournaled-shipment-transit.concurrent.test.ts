@@ -295,4 +295,69 @@ test('late landed cost on sold units of a not-yet-journaled shipment clears Tran
       await removeSale(sale.orderId, shipmentId)
     }
   })
+
+  await t.test('two shipments of one order whose pins differ in cost: the give-back is bounded by the late cost', async () => {
+    // The row is pinned [5 @ 10, 5 @ 20] by A2 (150). S1 ships 5 units of the 20 layer (cogs 100, no late cost) and S2 ships
+    // 5 from the world layer @ 10, on which freight of +2 a unit then lands (cogs 60, share 10). A FIFO slice by quantity hands
+    // S2 the 20 pins (basis 100, so a raw give-back of 50 for a late cost of 10). The pin/dispatch spread is not this cost's to
+    // correct: Inventory is given back exactly 10, S2 relieves 60, and the spread stays in Allocated Inventory as it always did.
+    const { db } = await import('@/lib/db')
+    const { Prisma } = await import('@/app/generated/prisma/client')
+    const D = (v: number | string) => new Prisma.Decimal(String(v))
+    const sale = await seedSale(`lct${uid().slice(0, 6)}`, { paid: true, soldQty: 10, freightAmount: 20 })
+    const earlier = [
+      { qty: 5, unit: 10, ago: 120_000 },
+      { qty: 5, unit: 20, ago: 110_000 },
+    ]
+    const layers: string[] = []
+    const shipmentIds: string[] = []
+    try {
+      for (const e of earlier) {
+        layers.push((await db.costLayer.create({
+          data: { productId: sale.world.productId, warehouseId: sale.world.w1, receivedQty: D(e.qty), remainingQty: D(e.qty), unitCostBase: D(e.unit), receivedAt: new Date(Date.now() - e.ago) },
+          select: { id: true },
+        })).id)
+      }
+      assert.deepEqual((await runDailyBatchSync()).errors, [], 'A2 ran clean')
+      const order = await db.salesOrder.findUniqueOrThrow({ where: { id: sale.orderId }, select: { allocationBatchAmount: true } })
+      assert.equal(Number(order.allocationBatchAmount), 150, 'PRECONDITION: A2 pinned 5 @ 10 and 5 @ 20')
+      // Dispatch: the 10 layer was drained by other orders; S1 takes 5 from the 20 layer, S2 5 from the world layer.
+      await db.costLayer.updateMany({ where: { id: { in: layers } }, data: { remainingQty: D(0) } })
+      await db.costLayer.update({ where: { id: sale.world.layerId }, data: { remainingQty: D(5) } })
+      for (const [layerId, unit] of [[layers[1]!, 20], [sale.world.layerId, 10]] as Array<[string, number]>) {
+        shipmentIds.push((await db.shipment.create({
+          data: {
+            orderId: sale.orderId, warehouseId: sale.world.w1, status: 'SHIPPED', shippedAt: new Date(), cogsBatchAmount: D(5 * unit),
+            lines: { create: [{ lineId: sale.lineId, productId: sale.world.productId, qty: D(5), costLayerSnapshot: [{ costLayerId: layerId, qty: '5', unitCostBase: String(unit) }] }] },
+          },
+          select: { id: true },
+        })).id)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const { result } = await recalculate(sale.world)
+      await postJournals(result)
+      assert.deepEqual((await runDailyBatchSync()).errors, [], 'Group B ran clean')
+      const [s1, s2] = await Promise.all(shipmentIds.map((id) => db.shipment.findUniqueOrThrow({ where: { id } })))
+      assert.equal(Number(s1!.allocatedReliefAmount), 100, 'S1 carries no late cost and relieves its cost')
+      assert.equal(Number(s2!.cogsBatchAmount), 60)
+      assert.equal(Number(s2!.allocatedReliefAmount), 60, 'S2 relieves its old-cost 50 plus the bounded give-back 10')
+      assert.equal(Number(s2!.lateCostPostedInventoryRestoreAmount), 10)
+      assert.equal(Number(s2!.lateCostPostedTransitAmount), 10)
+      const { net } = await ledger({ goodsId: sale.world.goodsId, shipmentId: shipmentIds[0]!, orderId: sale.orderId })
+      console.log(`two shipments: net=${JSON.stringify(Object.fromEntries(net))}`)
+      assert.equal(net.get(COGS) ?? 0, 160)
+      assert.equal(20 + (net.get(TRANSIT_ACCOUNT) ?? 0), 0, 'Transit is cleared: 10 to the sold units, 10 to the 5 units left')
+      assert.equal(net.get(ALLOCATED) ?? 0, -10, 'only the pin/dispatch spread (150 debited, 160 relieved) is left in Allocated Inventory, as before')
+      assert.equal(net.get(INVENTORY_ACCOUNT) ?? 0, -130, 'Inventory: -150 reclassified to Allocated, +10 reclass of the 5 left units, +10 give-back')
+    } finally {
+      for (const id of shipmentIds.slice(1)) {
+        await db.cogsSubledgerMovement.deleteMany({ where: { sourceRef: id } })
+        await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: id } })
+        await db.shipmentLine.deleteMany({ where: { shipmentId: id } })
+        await db.shipment.deleteMany({ where: { id } })
+      }
+      await removeSale(sale.orderId, shipmentIds[0])
+      await db.costLayer.deleteMany({ where: { id: { in: layers } } }).catch(() => {})
+    }
+  })
 })

@@ -1698,7 +1698,23 @@ async function resolveFundingPurchaseOrderId(tx: TxClient, costLayerId: string):
  */
 async function recordLateCostTransitShare(tx: TxClient, shipmentId: string, costLayerId: string, delta: Decimal): Promise<boolean> {
   const purchaseOrderId = await resolveFundingPurchaseOrderId(tx, costLayerId)
-  if (!purchaseOrderId) return false
+  if (!purchaseOrderId) {
+    // The share is still dropped from the landed-cost journal (the batch owns it), and nothing can key its Transit
+    // leg: say so, so the operator can clear it by journal.
+    console.warn(`recordLateCostTransitShare: no funding purchase order found for cost layer ${costLayerId}; shipment ${shipmentId}'s late landed cost of ${delta.toString()} stays in Stock in Transit`)
+    try {
+      const { logActivity } = await import('@/lib/activity-log')
+      await logActivity({
+        entityType: 'SYSTEM',
+        action: 'late_landed_cost_transit_share_unrecorded',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: `A late landed cost of ${delta.toString()} on sold units of un-journaled shipment ${shipmentId} (cost layer ${costLayerId}) could not be tied to a funding purchase order, so the shipment journal will not clear it from Stock in Transit. Clear it by journal.`,
+        metadata: { shipmentId, costLayerId, amount: delta.toString() },
+      })
+    } catch { /* a warning that cannot be written must not abort the revaluation */ }
+    return false
+  }
   const row = await tx.shipment.findUnique({ where: { id: shipmentId }, select: { lateCostShares: true } })
   if (!row) return false
   const shares = parseLateCostShares(row.lateCostShares)

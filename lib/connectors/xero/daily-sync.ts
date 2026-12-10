@@ -3016,7 +3016,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               journalDate: journalForShipment.date,
             })
           }
-        } else if (parseLateCostShares(shipment.lateCostShares).length > 0) {
+        } else if (!lateCostTransitTotal(parseLateCostShares(shipment.lateCostShares)).isZero()) {
           lateCostNotApplied.push(shipment.id)
         }
       }
