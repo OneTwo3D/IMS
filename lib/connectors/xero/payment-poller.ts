@@ -29,6 +29,7 @@
 
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { xeroHttpAttemptCount } from '@/lib/connectors/xero/api'
+import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
@@ -1343,7 +1344,8 @@ async function processDeltaChunk(
       //    not fully refunded), re-checked at WRITE time — a full refund committing after selection
       //    must not be revived, and this captures the payment regardless of any status change, so a
       //    concurrent PENDING_PAYMENT→ON_HOLD/PROCESSING cannot make us silently lose a real payment.
-      const paid = await db.salesOrder.updateMany({
+      const paid = await db.$transaction(async (tx) => {
+      const res = await tx.salesOrder.updateMany({
         where: { id: order.id, paidAt: null, refundStatus: { not: 'FULL' } },
         // o3d-psrx r2: NULL — THIS is the ledger-sourced paid flag, and it is the one population
         // `NOTHING_REGISTERED` is genuinely a reversal for. Xero reported the invoice PAID; if Xero
@@ -1352,6 +1354,10 @@ async function processDeltaChunk(
         // inherited from an earlier non-ledger write.
         data: { paidAt: paidDate, unregisteredPaidAt: null },
       })
+      if (res.count > 0) await recordPaidStateChange(tx, { orderId: order.id, previousPaidAt: null, paidAt: paidDate, source: 'payment-poller' })
+      return res
+      })
+
       if (paid.count === 0) continue // already paid, or fully refunded since selection — nothing to do
 
       // 2) Advance the lifecycle ONLY if it is still waiting for payment, as an atomic conditional
@@ -1473,10 +1479,12 @@ async function processDeltaChunk(
             // already been cleared once.
             await db.$transaction(async (tx) => {
               await appendShortfallCleared(tx, orderId)
+              const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
               await tx.salesOrder.update({
                 where: { id: orderId },
                 data: { paidAt: null, unregisteredPaidAt: null, paymentRemovedForeign: null, paymentRemovedAt: null },
               })
+              await recordPaidStateChange(tx, { orderId, previousPaidAt: before?.paidAt ?? null, paidAt: null, source: 'payment-poller-reversal' })
             })
           },
           notifyNeedsAttention: (o, { wcHandled, chargebackManualReason }) =>

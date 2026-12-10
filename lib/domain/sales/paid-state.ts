@@ -73,3 +73,34 @@ export function shortfallNow(order: {
 }): Decimal {
   return Array.isArray(order.paymentRemovals) ? shortfallAsOf(order.paymentRemovals, new Date()) : paymentRemovedAmount(order)
 }
+
+/** One row of `SalesOrderPaidEvent` as the as-of reader needs it. */
+export type PaidEventRow = {
+  id: number
+  paidAt: Date | null
+  previousPaidAt: Date | null
+  effectiveAt: Date
+  createdAt: Date
+}
+
+/**
+ * The paid date the order held AS OF a date (null = not paid then), from the append-only paid-state history.
+ *
+ * `paidAt` is the current state only, so a clear (full payment reversal, delete-payment, Mark Paid toggle) loses the earlier date. The history
+ * keeps it: among the events effective on or before `asOf` the LAST WRITTEN one decides (write order, not effective date, so a re-pay carrying a
+ * backdated paid date still wins over the clear it follows). With no event effective yet, the state is what the FIRST write found
+ * (`previousPaidAt`), which also covers an order that was paid before the history existed. An order with no events at all (or a caller that did
+ * not load them) falls back to the current column, exactly as before the history existed.
+ */
+export function paidAtAsOf(
+  order: { paidAt?: Date | null; paidEvents?: ReadonlyArray<PaidEventRow> | null },
+  asOf: Date,
+): Date | null {
+  const events = order.paidEvents
+  if (!Array.isArray(events) || events.length === 0) return order.paidAt ?? null
+  const byWrite = (a: PaidEventRow, b: PaidEventRow) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id
+  const effective = events.filter((e) => e.effectiveAt.getTime() <= asOf.getTime()).sort(byWrite)
+  if (effective.length > 0) return effective[effective.length - 1]!.paidAt
+  const first = [...events].sort(byWrite)[0]!
+  return first.previousPaidAt
+}

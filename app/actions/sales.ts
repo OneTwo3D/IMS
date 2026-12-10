@@ -8,6 +8,7 @@ import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoi
 import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import type { InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
 import { appendShortfallCleared } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { wcLinesAtEdit } from '@/lib/connectors/woocommerce/sync/wc-seen-lines'
 import { lockOrderNamedTaxRate, resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
@@ -5175,6 +5176,7 @@ export async function markSalesOrderPaid(id: string): Promise<{ success: boolean
           paymentRemovedAt: null,
         },
       })
+      await recordPaidStateChange(tx, { orderId: id, previousPaidAt: row.paidAt, paidAt, source: 'mark-paid' })
       return { so: row, markingAsPaid }
     }, STOCK_TX_OPTIONS)
     if (!locked) return { success: false, error: 'Order not found' }
@@ -5582,6 +5584,7 @@ export async function addPayment(input: {
       const coversOrderTotal = !refundId && coversDocumentTotal(totalAfter, toDecimal(so.totalForeign))
       const becamePaid = !so.paidAt && coversOrderTotal
       if (becamePaid) {
+        const becamePaidAt = new Date()
         await tx.salesOrder.update({
           where: { id: input.orderId },
           // o3d-psrx r2: NULL — this order is paid on a `Payment` row, which is a receipt the witness
@@ -5589,8 +5592,9 @@ export async function addPayment(input: {
           // read (WooCommerce's `date_paid_gmt`, `markSalesOrderPaid`), and stamping it here would
           // withhold reversals for the one population that is already witnessed. Written explicitly,
           // not omitted: an order marked paid by hand and THEN given a receipt must lose the marker.
-          data: { paidAt: new Date(), unregisteredPaidAt: null },
+          data: { paidAt: becamePaidAt, unregisteredPaidAt: null },
         })
+        await recordPaidStateChange(tx, { orderId: input.orderId, previousPaidAt: null, paidAt: becamePaidAt, source: 'add-payment' })
       } else if (coversOrderTotal) {
         // o3d-psrx r5 (Codex HIGH 1) — AND THE ORDER THAT WAS ALREADY PAID LOSES IT TOO.
         //
@@ -5966,6 +5970,7 @@ async function removePaymentAndSettlePaidAt(
       unregisteredPaidAt: stillFullyPaid ? undefined : null,
     },
   })
+  if (!stillFullyPaid) await recordPaidStateChange(tx, { orderId: input.orderId, previousPaidAt: input.paidAt, paidAt: null, source: 'delete-payment' })
   return becameUnpaid
 }
 
