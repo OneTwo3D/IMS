@@ -234,7 +234,7 @@ test('return of a warranty line reverses to 360 (CR 360, DR Inventory); a return
     })
     assert.equal(refund.success, true, `refund (${refund.success ? '' : refund.error})`)
     if (!refund.success) return
-    const syncs = refund.accountingSyncs as unknown as Array<{ type: string; payload: { lines: Line[]; _cogsReversalBase?: number } }>
+    const syncs = refund.accountingSyncs as unknown as Array<{ type: string; payload: { lines: Line[]; _cogsReversalBase?: number; _cogsReversalWarrantyBase?: number } }>
     const cogs = syncs.find((s) => s.type === 'COGS_REVERSAL')
     assert.ok(cogs, 'a COGS reversal is owed')
     const reversal: Journal = { type: 'COGS_REVERSAL', lines: cogs!.payload.lines }
