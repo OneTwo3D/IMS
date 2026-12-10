@@ -4799,11 +4799,40 @@ export function wcCursorStatusesKey(cursorKey: string): string {
   return `${cursorKey}_statuses`
 }
 
-function parseBackreadProgress(raw: string | null | undefined): { statuses: unknown; position: string } | null {
+/** What a reconcile remembers of an unfinished back-read of newly selected statuses (the poll's `_backread` settings row). */
+type BackreadProgress = {
+  statuses: unknown
+  /** The furthest modified time proven read (absent until a run gets anywhere). */
+  position?: string
+  /** The poll fingerprint and cursor (as stored) the progress was earned under. */
+  fingerprint: string | null
+  pollCursor: string | null
+  stalls: number
+  failures: number
+  stalledAt?: string
+}
+
+/** Pages one reconcile may spend on the back-read: smaller than the main walk's ceiling, so a hard window costs a bounded slice of each run. */
+const WC_BACKREAD_PAGE_BUDGET = 200
+/** After a stalled back-read, no further back-read until this long has passed (it would only repeat the same walk). */
+const WC_BACKREAD_STALL_BACKOFF_MS = 24 * 60 * 60 * 1000
+/** Consecutive stalls or failed back-reads after which the run reports a warning on its result (the cron outcome reads it), not only an activity entry. */
+const WC_BACKREAD_ESCALATE_AFTER = 3
+
+function parseBackreadProgress(raw: string | null | undefined): BackreadProgress | null {
   if (!raw) return null
   try {
-    const parsed = JSON.parse(raw) as { statuses?: unknown; position?: unknown } | null
-    return parsed && typeof parsed.position === 'string' ? { statuses: parsed.statuses, position: parsed.position } : null
+    const parsed = JSON.parse(raw) as Partial<BackreadProgress> | null
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      statuses: parsed.statuses,
+      ...(typeof parsed.position === 'string' ? { position: parsed.position } : {}),
+      fingerprint: typeof parsed.fingerprint === 'string' ? parsed.fingerprint : null,
+      pollCursor: typeof parsed.pollCursor === 'string' ? parsed.pollCursor : null,
+      stalls: Number.isFinite(parsed.stalls) ? Number(parsed.stalls) : 0,
+      failures: Number.isFinite(parsed.failures) ? Number(parsed.failures) : 0,
+      ...(typeof parsed.stalledAt === 'string' ? { stalledAt: parsed.stalledAt } : {}),
+    }
   } catch {
     return null
   }
@@ -5197,8 +5226,12 @@ export async function syncNewWcOrders(
     statuses: string[]; newStatuses: string[]; fingerprintAtStart: string | null; droppedAtStart: string | null
     /** Where the back-read starts: the progress an earlier run saved, else the poll cursor (rewound to the earliest refusal, as the poll's own widening rewind would). */
     fromIso: string | null
+    /** The progress row, valid only for this poll fingerprint and cursor and these new statuses (anything else is discarded). */
+    progress: BackreadProgress | null
+    /** The poll cursor and fingerprint this run saw: a saved row is tied to them. */
+    pollCursorValue: string | null
   } | null = null
-  let backreadProgressToSave: string | null = null
+  let backreadProgressToSave: BackreadProgress | null = null
   let backreadFinished = false
   const pollBackreadKey = `${pollCursorKey}_backread`
   if (mode !== 'poll') {
@@ -5241,16 +5274,21 @@ export async function syncNewWcOrders(
         let fromIso: string | null = pollCursorRow?.value ?? null
         const refusedMs = refusedRow?.value ? Date.parse(refusedRow.value) : NaN
         if (fromIso && Number.isFinite(refusedMs) && refusedMs < Date.parse(fromIso)) fromIso = refusedRow!.value
-        // An unreadable progress row restarts the back-read from the poll cursor.
-        const progress = parseBackreadProgress(progressRow?.value)
-        if (progress && JSON.stringify(progress.statuses) === JSON.stringify(sortedNew) && Number.isFinite(Date.parse(progress.position))
-          && (!fromIso || Date.parse(progress.position) > Date.parse(fromIso))) fromIso = progress.position
+        // The progress row is tied to the poll fingerprint and cursor it was earned under and to the status set; any mismatch (or an unreadable row)
+        // discards it and the back-read restarts from the poll cursor.
+        const fingerprintNow = pollRows.find((row) => row.key === pollStatusesKey)?.value ?? null
+        const parsedProgress = parseBackreadProgress(progressRow?.value)
+        const progress = parsedProgress && JSON.stringify(parsedProgress.statuses) === JSON.stringify(sortedNew)
+          && parsedProgress.fingerprint === fingerprintNow && parsedProgress.pollCursor === (pollCursorRow?.value ?? null) ? parsedProgress : null
+        if (progress?.position && Number.isFinite(Date.parse(progress.position)) && (!fromIso || Date.parse(progress.position) > Date.parse(fromIso))) fromIso = progress.position
         pollBackread = {
           statuses: pollStatuses,
           newStatuses: sortedNew,
           fingerprintAtStart: pollRows.find((row) => row.key === pollStatusesKey)?.value ?? null,
           droppedAtStart: pollRows.find((row) => row.key === pollDroppedKey)?.value ?? null,
           fromIso,
+          progress,
+          pollCursorValue: pollCursorRow?.value ?? null,
         }
       }
     }
@@ -5339,7 +5377,7 @@ export async function syncNewWcOrders(
   // A page whose span is within the overlap cannot advance the position (a dense hour, or one modified second shared by a full page): that
   // window is then read by offset INSIDE (position, position + overlap), twice through, exhaustive by filter and independent of the sort.
   // THE ONLY PROOF OF AN ENDING stays an empty page (o3d-xnwu): a short page is never taken as the end by itself.
-  const walkOrders = async (statusList: string[], modifiedAfter: string | null): Promise<{ endedOnEmptyPage: boolean; page: number; position: number | null }> => {
+  const walkOrders = async (statusList: string[], modifiedAfter: string | null, opts: { maxPages?: number; stopAtMs?: number | null } = {}): Promise<{ endedOnEmptyPage: boolean; page: number; position: number | null }> => {
     const seenModified = new Map<number, number>()
     let position: number | null = modifiedAfter && Number.isFinite(Date.parse(modifiedAfter)) ? Date.parse(modifiedAfter) : null
     let win = null as { start: number; end: number; pass: 1 | 2; page: number; proof?: boolean } | null
@@ -5446,7 +5484,8 @@ export async function syncNewWcOrders(
       }
     }
 
-    while (pages < MAX_WC_PAGE_WALK_PAGES) {
+    const maxPages = opts.maxPages ?? MAX_WC_PAGE_WALK_PAGES
+    while (pages < maxPages) {
       const params: Record<string, string> = {
         status: statusList.join(','),
         per_page: String(WC_ORDER_SWEEP_PAGE_SIZE),
@@ -5511,6 +5550,8 @@ export async function syncNewWcOrders(
       const candidate = lastModified - WC_ORDER_SWEEP_KEYSET_OVERLAP_MS
       if (position === null || candidate > position) {
         position = candidate
+        // A back-read that has reached the point this run's own walk already covered (for the same statuses) has read everything it owed.
+        if (opts.stopAtMs != null && position >= opts.stopAtMs && observedAscending) { endedOnEmptyPage = true; break }
       } else if (orders.length < WC_ORDER_SWEEP_PAGE_SIZE) {
         // The tail: a short page that cannot move the position. It is NOT taken as the end by itself (o3d-xnwu): page 2 of the same query must come back empty.
         win = { start: position, end: position + WC_ORDER_SWEEP_KEYSET_OVERLAP_MS, pass: 1, page: 2, proof: true }
@@ -5587,21 +5628,46 @@ export async function syncNewWcOrders(
   // widened fingerprint. Out of ceiling -> the proven position is saved and the next reconcile resumes there, so a window of any size is worked
   // through a ceiling at a time instead of stalling the first poll after webhooks stop. Anything else leaves the carry skipped, as before.
   if (pollBackread && result.errors.length === 0 && !partialCursor) {
-    const startMs = pollBackread.fromIso ? Date.parse(pollBackread.fromIso) : NaN
-    const back = await walkOrders(pollBackread.newStatuses, pollBackread.fromIso)
-    if (result.errors.length === 0) {
-      if (back.endedOnEmptyPage) {
-        pollCarry = { statuses: pollBackread.statuses, fingerprintAtStart: pollBackread.fingerprintAtStart, droppedAtStart: pollBackread.droppedAtStart }
-        backreadFinished = true
+    const pb = pollBackread
+    const startMs = pb.fromIso ? Date.parse(pb.fromIso) : NaN
+    // What THIS run already proved: its own walk read every status of its list (which covers the new ones) after `lastSync`, to an empty page.
+    // `null` = no lower bound at all (a full read).
+    const mainStartMs = lastSync ? Date.parse(lastSync) : null
+    const carryNow = () => {
+      pollCarry = { statuses: pb.statuses, fingerprintAtStart: pb.fingerprintAtStart, droppedAtStart: pb.droppedAtStart }
+      backreadFinished = true
+    }
+    const base = { statuses: pb.newStatuses, fingerprint: pb.fingerprintAtStart, pollCursor: pb.pollCursorValue }
+    const stalledAtMs = pb.progress?.stalledAt ? Date.parse(pb.progress.stalledAt) : NaN
+    if (mainStartMs === null || (Number.isFinite(startMs) && Number.isFinite(mainStartMs) && startMs >= mainStartMs)) {
+      carryNow() // nothing left to read that this run did not read
+    } else if (Number.isFinite(stalledAtMs) && Date.now() - stalledAtMs < WC_BACKREAD_STALL_BACKOFF_MS) {
+      // Backed off after a stall: no walk (it would repeat the same one); the progress row stays as it was.
+    } else {
+      const errorsBefore = result.errors.length
+      // The back-read is a SIDE read: whatever it reports is kept apart, so it can never hold the reconcile's own cursor, fingerprint or liveness stamp.
+      const back = await walkOrders(pb.newStatuses, pb.fromIso, { maxPages: Math.min(MAX_WC_PAGE_WALK_PAGES, WC_BACKREAD_PAGE_BUDGET), stopAtMs: Number.isFinite(mainStartMs) ? mainStartMs : null })
+      const backErrors = result.errors.splice(errorsBefore)
+      const names = `${pb.newStatuses.join(', ')}`
+      const prior = pb.progress
+      const raise = async (action: string, message: string, count: number, level: 'INFO' | 'WARNING', extra: Record<string, unknown> = {}) => {
+        if (level === 'WARNING' && count >= WC_BACKREAD_ESCALATE_AFTER) result.warnings = [...(result.warnings ?? []), message]
+        await logActivity({ entityType: 'SYNC', action, tag: 'sync', level, description: message, metadata: { mode, cursorKey, newStatuses: pb.newStatuses, from: pb.fromIso, ...extra }, resolveUser: false })
+      }
+      if (backErrors.length > 0) {
+        const failures = (prior?.failures ?? 0) + 1
+        backreadProgressToSave = { ...base, ...(prior?.position ? { position: prior.position } : {}), stalls: prior?.stalls ?? 0, failures }
+        await raise('wc_order_sync_backread_failed', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} failed (${backErrors[0]}), so the poll's position was not carried yet; the reconciliation itself is unaffected and the back-read is tried again next run (${failures} failed in a row).`, failures, 'WARNING', { errors: backErrors.slice(0, 5) })
+      } else if (back.endedOnEmptyPage) {
+        carryNow()
       } else if (back.position !== null && (!Number.isFinite(startMs) || back.position > startMs)) {
-        backreadProgressToSave = JSON.stringify({ statuses: pollBackread.newStatuses, position: new Date(back.position).toISOString() })
-        const message = `The back-read of the newly selected order status${pollBackread.newStatuses.length === 1 ? '' : 'es'} ${pollBackread.newStatuses.join(', ')} reached its page ceiling; it continues from ${new Date(back.position).toISOString()} on the next reconciliation, and the poll's position is carried once it completes.`
-        result.warnings = [...(result.warnings ?? []), message]
-        await logActivity({ entityType: 'SYNC', action: 'wc_order_sync_backread_partial', tag: 'sync', level: 'WARNING', description: message, metadata: { mode, cursorKey, newStatuses: pollBackread.newStatuses, from: pollBackread.fromIso, to: new Date(back.position).toISOString() }, resolveUser: false })
+        const to = new Date(back.position).toISOString()
+        backreadProgressToSave = { ...base, position: to, stalls: 0, failures: 0 }
+        await raise('wc_order_sync_backread_partial', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} used up its page budget for this run; it continues from ${to} on the next reconciliation, and the poll's position is carried once it completes.`, 0, 'INFO', { to })
       } else {
-        const message = `The back-read of the newly selected order statuses ${pollBackread.newStatuses.join(', ')} made no progress within its page ceiling (more orders share one modified hour than the ceiling covers), so the poll's position was not carried. Narrow the window or raise the ceiling for this store.`
-        result.warnings = [...(result.warnings ?? []), message]
-        await logActivity({ entityType: 'SYNC', action: 'wc_order_sync_backread_stall', tag: 'sync', level: 'WARNING', description: message, metadata: { mode, cursorKey, newStatuses: pollBackread.newStatuses, from: pollBackread.fromIso }, resolveUser: false })
+        const stalls = (prior?.stalls ?? 0) + 1
+        backreadProgressToSave = { ...base, ...(prior?.position ? { position: prior.position } : {}), stalls, failures: 0, stalledAt: new Date().toISOString() }
+        await raise('wc_order_sync_backread_stall', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} made no progress within its page budget (more orders share one modified hour than the budget covers, or the store did not return orders oldest-modified first), so the poll's position was not carried. It is not retried for 24 hours (${stalls} stall${stalls === 1 ? '' : 's'} in a row). Until it completes, the poll keeps its own position and widening rewind: run the poll, or raise the page ceiling for this store.`, stalls, 'WARNING')
       }
     }
   }
@@ -5651,7 +5717,8 @@ export async function syncNewWcOrders(
         const pollValue = (key: string): string | null => pollNow.find((row) => row.key === key)?.value ?? null
         if (pollValue(pollStatusesKey) === pollCarry.fingerprintAtStart && pollValue(pollDroppedKey) === pollCarry.droppedAtStart) {
           await advancePullCursor(tx, pollCursorKey, cursorCandidate)
-          if (backreadFinished) await tx.setting.deleteMany({ where: { key: pollBackreadKey } })
+          // The carry closes any pending widening, so a saved back-read progress row is no longer meaningful.
+          await tx.setting.deleteMany({ where: { key: pollBackreadKey } })
           const pollFingerprint = JSON.stringify([...pollCarry.statuses].sort())
           await tx.setting.upsert({
             where: { key: pollStatusesKey },
@@ -5670,8 +5737,9 @@ export async function syncNewWcOrders(
           }
         }
       }
-      if (backreadProgressToSave) {
-        await tx.setting.upsert({ where: { key: pollBackreadKey }, create: { key: pollBackreadKey, value: backreadProgressToSave }, update: { value: backreadProgressToSave } })
+      if (backreadProgressToSave && !backreadFinished) {
+        const progressValue = JSON.stringify(backreadProgressToSave)
+        await tx.setting.upsert({ where: { key: pollBackreadKey }, create: { key: pollBackreadKey, value: progressValue }, update: { value: progressValue } })
       }
       // Written WITH the cursor, in one transaction: a cursor and the selection it was earned
       // under are one fact, and a cursor advanced without its fingerprint would make the next

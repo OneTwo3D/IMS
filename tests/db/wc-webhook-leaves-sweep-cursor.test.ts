@@ -275,6 +275,7 @@ test('a carry never widens unread: on-hold newly selected, the reconcile first b
     const oldCursor = '2026-11-01T00:00:00.000Z'
     await put(ORDER_CURSOR, oldCursor)
     await put(`${ORDER_CURSOR}_statuses`, narrow) // the poll last earned its cursor without on-hold
+    await put('last_wc_order_reconcile_at', new Date(Date.now() - 3_600_000).toISOString()) // the reconcile's own cursor is recent (it does not reach the poll's window)
 
     const reconciled = await syncNewWcOrders({ mode: 'reconcile' })
     assert.deepEqual(reconciled.errors, [])
@@ -356,6 +357,7 @@ test('a status added while the initial import runs is NOT claimed by the fingerp
     // An on-hold order the import never read was refused long before the import cursor.
     const refusedAt = new Date(Date.parse(importCursor) - 86_400_000).toISOString()
     await put('wc_order_admission_refused_since', refusedAt)
+    await put('last_wc_order_reconcile_at', new Date(Date.now() - 3_600_000).toISOString())
     asked.length = 0
     assert.deepEqual((await syncNewWcOrders({ mode: 'reconcile' })).errors, [])
     const back = asked.find((call) => call.path === '/orders' && call.status === 'on-hold')

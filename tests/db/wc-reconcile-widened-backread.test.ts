@@ -27,6 +27,7 @@ let storeOrders: StoreOrder[] = []
 const orderReads: Array<{ status: string; page: string; after: string | undefined }> = []
 const nonGetCalls: string[] = []
 const imported: number[] = []
+let failImportId: number | null = null
 
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
@@ -52,7 +53,11 @@ mock.module('@/lib/connectors/woocommerce/api', {
 mock.module('@/lib/connectors/woocommerce/sync/withdrawal', {
   namedExports: {
     getWithdrawalStatuses: async () => ({ submitted: 'pending-wdraw', approved: 'withdrawn' }),
-    importWcOrderGuarded: async (order: { id: number }) => { imported.push(order.id); return { outcome: 'skipped-withdrawal' } },
+    importWcOrderGuarded: async (order: { id: number }) => {
+      imported.push(order.id)
+      if (failImportId === order.id) return { outcome: 'imported', result: { success: false, error: 'import failed (test)' }, compensationFailed: false, suppressionHandled: false }
+      return { outcome: 'skipped-withdrawal' }
+    },
   },
 })
 
@@ -103,6 +108,7 @@ async function withSettings(fn: () => Promise<void>) {
   const created = hadOrder ? null : await db.salesOrder.create({ data: { subtotalForeign: 0, totalForeign: 0, subtotalBase: 0, totalBase: 0 }, select: { id: true } })
   await db.setting.deleteMany({ where: { key: { in: KEYS } } })
   nonGetCalls.length = 0
+  failImportId = null
   try {
     await fn()
   } finally {
@@ -194,5 +200,89 @@ test('unchanged selection: no back-read, the carry is as it was', { skip }, asyn
     assert.equal(orderReads.length, 1, 'only the reconcile\'s own single read; no extra back-read walk')
     assert.ok(Date.parse((await get(POLL))!) > pollCursorMs, 'the poll cursor is carried')
     assert.equal(await get(`${POLL}_backread`), null)
+  })
+})
+
+test('a back-read import error does NOT hold the reconcile: it still commits its own cursor and liveness; the carry waits, escalating after repeated failures', { skip }, async () => {
+  await withSettings(async () => {
+    const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
+    storeOrders = [onHold(3001, pollCursorMs + 60_000), onHold(3002, pollCursorMs + 120_000)]
+    failImportId = 3001
+    await seed(pollCursorMs)
+    const seededRecon = (await get(RECON))!
+    for (let run = 1; run <= 3; run++) {
+      const result = await reconcile()
+      assert.deepEqual(result.errors, [], `run ${run}: the reconcile is clean`)
+      assert.ok(Date.parse((await get(RECON))!) > Date.parse(seededRecon), `run ${run}: its own cursor still advanced`)
+      assert.ok(await get('wc_order_sweep_last_success_at'), 'and its liveness stamp was written')
+      assert.equal(await get(`${POLL}_statuses`), NARROW, 'but the poll was not carried')
+      assert.equal(JSON.parse((await get(`${POLL}_backread`))!).failures, run)
+      assert.equal((result.warnings ?? []).length, run >= 3 ? 1 : 0, 'escalated to the run result only after repeated failures')
+    }
+    failImportId = null
+    const ok = await reconcile()
+    assert.deepEqual(ok.errors, [])
+    assert.equal(await get(`${POLL}_statuses`), WIDE, 'once the order imports, the poll is carried')
+    assert.equal(await get(`${POLL}_backread`), null)
+  })
+})
+
+test('a stalled back-read does not repeat every run: it backs off for 24 hours, then retries and escalates after repeated stalls', { skip }, async () => {
+  await withSettings(async () => {
+    const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
+    // 400 on-hold orders in one modified second: more than the 3-page budget, and the position cannot advance.
+    storeOrders = Array.from({ length: 400 }, (_, i) => onHold(4000 + i, pollCursorMs + 10 * 60 * 1000))
+    await seed(pollCursorMs)
+    let result = await reconcile()
+    assert.deepEqual(result.errors, [])
+    assert.ok(orderReads.some((read) => read.status === 'on-hold'), 'first run walked')
+    assert.equal(await get(`${POLL}_statuses`), NARROW)
+    assert.equal(JSON.parse((await get(`${POLL}_backread`))!).stalls, 1)
+    assert.ok(Date.parse((await get(RECON))!) > Date.now() - 5 * 60 * 1000, 'the reconcile itself committed')
+
+    result = await reconcile()
+    assert.equal(orderReads.filter((read) => read.status === 'on-hold').length, 0, 'backed off: no walk the next run')
+    assert.equal(JSON.parse((await get(`${POLL}_backread`))!).stalls, 1)
+
+    for (const expectedStalls of [2, 3]) {
+      const row = JSON.parse((await get(`${POLL}_backread`))!)
+      await put(`${POLL}_backread`, JSON.stringify({ ...row, stalledAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() }))
+      result = await reconcile()
+      assert.ok(orderReads.some((read) => read.status === 'on-hold'), 'the backoff elapsed: walked again')
+      assert.equal(JSON.parse((await get(`${POLL}_backread`))!).stalls, expectedStalls)
+      assert.equal((result.warnings ?? []).length, expectedStalls >= 3 ? 1 : 0)
+    }
+    assert.deepEqual(result.errors, [])
+  })
+})
+
+test('a progress row earned under another poll fingerprint is discarded: the back-read restarts from the poll cursor', { skip }, async () => {
+  await withSettings(async () => {
+    const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
+    storeOrders = [onHold(5001, pollCursorMs + 60_000)]
+    await seed(pollCursorMs)
+    await put(`${POLL}_backread`, JSON.stringify({
+      statuses: ['on-hold'], position: iso(Date.now() - 60 * 60 * 1000), fingerprint: JSON.stringify(['something', 'else']), pollCursor: iso(pollCursorMs), stalls: 0, failures: 0,
+    }))
+    const result = await reconcile()
+    assert.deepEqual(result.errors, [])
+    const back = orderReads.find((read) => read.status === 'on-hold')
+    assert.ok(back?.after && Math.abs(Date.parse(`${back.after}Z`) - pollCursorMs) < 2000, 'the stale position was ignored')
+    assert.ok(imported.includes(5001))
+    assert.equal(await get(`${POLL}_statuses`), WIDE)
+  })
+})
+
+test('when the reconcile\'s own walk already covers the back-read range, there is no second walk and the poll is carried', { skip }, async () => {
+  await withSettings(async () => {
+    const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
+    storeOrders = [onHold(6001, pollCursorMs + 60_000)]
+    await seed(pollCursorMs)
+    await put(RECON, iso(pollCursorMs - 60 * 60 * 1000)) // the reconcile's own read reaches back before the poll cursor
+    const result = await reconcile()
+    assert.deepEqual(result.errors, [])
+    assert.equal(orderReads.filter((read) => read.status === 'on-hold').length, 0, 'no on-hold-only back-read')
+    assert.ok(imported.includes(6001), 'the order was imported by the reconcile\'s own walk')
+    assert.equal(await get(`${POLL}_statuses`), WIDE)
   })
 })
