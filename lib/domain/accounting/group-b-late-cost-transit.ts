@@ -1,4 +1,10 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import {
+  recordedPostedBasis,
+  reduceSnapshotByQty,
+  takeFromSnapshotEntries,
+  type CostLayerSnapshotEntry,
+} from '@/lib/cost-layer-snapshots'
 
 /**
  * Group B and a LATE LANDED COST on units sold before the shipment was journaled.
@@ -7,22 +13,33 @@ import { Prisma } from '@/app/generated/prisma/client'
  * journaled rewrites the shipment's COGS and leaves the posting to Group B (refreshShipmentCogsForCostLayerChange
  * drops that share from the landed-cost COGS journal), so Group B has to clear the sold units' share of Transit,
  * exactly as the journaled path does (DR COGS / CR Transit). The share is recorded on the shipment while it is
- * un-journaled: `transit` is all of it, `preAllocation` the part that landed before Group A2 reclassified the order
- * (A2 then valued the units at the revalued cost, so it also relieved Inventory by that share).
+ * un-journaled (`lateCostShares`).
  *
  *   DR COGS                      cogs
  *   CR Allocated Inventory       relief           (CR Inventory when the cost was relieved straight from it)
  *   CR / DR Transit              transit
- *   DR Inventory                 inventoryRestore (ordinary shipments only: gives back what A2 over-relieved)
+ *   DR / CR Inventory            inventoryRestore (ordinary shipments only)
  *
- * balances because relief = cogs - transit + inventoryRestore. A shipment with nothing recorded (or whose split
- * would relieve a negative amount) keeps the journal exactly as it was: relief = cogs, nothing else.
+ * balances because inventoryRestore = relief - (cogs - transit).
+ *
+ * WHAT `relief` IS, AND WHY IT IS READ AT BATCH TIME. It is what Group A2 actually debited to Allocated Inventory
+ * for these units, read from the order's allocation entries (each carries the cost A2 posted for it) at the moment
+ * Group B runs, under the cost-layer locks Group B already holds. Whether A2 valued the units before or after the
+ * late cost, in one pass or several, or while the revaluation committed, is then a fact of the committed record and
+ * not a guess made at revaluation time. When the units cannot be fully resolved against the entries, relief falls
+ * back to cogs - transit (A2 valued them at the old cost), which is the unchanged-restore case.
+ *
+ * A shipment with nothing recorded (or whose split would relieve a negative amount) keeps the journal exactly as it
+ * was: relief = cogs, nothing else.
  */
+
+export type LateCostShare = { costLayerId: string; purchaseOrderId: string; amount: number }
 
 export type LateCostTransitInput = {
   cogs: Prisma.Decimal | number
   transit: Prisma.Decimal | number | null | undefined
-  preAllocation: Prisma.Decimal | number | null | undefined
+  /** What Group A2 debited for these units (see above), or null when it could not be resolved. */
+  a2PostedBasis: Prisma.Decimal | number | null | undefined
   costedOnShipment: boolean
   /** The Stock in Transit account is mapped. Without it the share cannot be posted, so the journal stays as it was. */
   transitAccountMapped: boolean
@@ -42,8 +59,78 @@ export function splitShipmentCogsForLateCost(input: LateCostTransitInput): LateC
   if (!input.transitAccountMapped || input.transit == null) return unchanged
   const transit = round2(input.transit)
   if (transit.isZero() || cogs.lte(0)) return unchanged
-  const preAllocation = input.costedOnShipment ? new Prisma.Decimal(0) : round2(input.preAllocation ?? 0)
-  const relief = cogs.sub(transit).add(preAllocation)
+  const oldCostRelief = cogs.sub(transit)
+  const relief = !input.costedOnShipment && input.a2PostedBasis != null ? round2(input.a2PostedBasis) : oldCostRelief
   if (relief.lt(0)) return unchanged
-  return { relief, transit, inventoryRestore: preAllocation }
+  return { relief, transit, inventoryRestore: relief.sub(oldCostRelief) }
+}
+
+/** The recorded shares of a shipment, tolerant of anything that is not the shape written by the recorder. */
+export function parseLateCostShares(value: unknown): LateCostShare[] {
+  if (!Array.isArray(value)) return []
+  const shares: LateCostShare[] = []
+  for (const row of value) {
+    if (!row || typeof row !== 'object') continue
+    const { costLayerId, purchaseOrderId, amount } = row as Record<string, unknown>
+    if (typeof costLayerId !== 'string' || typeof purchaseOrderId !== 'string' || typeof amount !== 'number' || !Number.isFinite(amount)) continue
+    shares.push({ costLayerId, purchaseOrderId, amount })
+  }
+  return shares
+}
+
+export function lateCostTransitTotal(shares: LateCostShare[]): Prisma.Decimal {
+  return shares.reduce((sum, share) => sum.add(share.amount), new Prisma.Decimal(0))
+}
+
+/**
+ * The recorded shares summed per funding purchase order, each rounded to the penny, so that they add up to `total`
+ * (the rounding remainder goes on the last purchase order). The Transit sub-ledger row of each is keyed to its order.
+ */
+export function transitSharesByPurchaseOrder(shares: LateCostShare[], total: Prisma.Decimal): Array<{ purchaseOrderId: string; amount: Prisma.Decimal }> {
+  const byPo = new Map<string, Prisma.Decimal>()
+  for (const share of shares) byPo.set(share.purchaseOrderId, (byPo.get(share.purchaseOrderId) ?? new Prisma.Decimal(0)).add(share.amount))
+  const rows = [...byPo].map(([purchaseOrderId, amount]) => ({ purchaseOrderId, amount: round2(amount) }))
+  if (rows.length === 0) return rows
+  const remainder = round2(total).sub(rows.reduce((sum, row) => sum.add(row.amount), new Prisma.Decimal(0)))
+  if (!remainder.isZero()) rows[rows.length - 1]!.amount = rows[rows.length - 1]!.amount.add(remainder)
+  return rows.filter((row) => !row.amount.isZero())
+}
+
+type AllocationRow = { id: string; lineId: string; productId: string | null; warehouseId: string }
+
+/**
+ * What Group A2 debited to Allocated Inventory for the units of ONE shipment, from the order's allocation entries
+ * (`availability`: the entries still standing per allocation row once earlier JOURNALED shipments were netted by
+ * quantity, which is how Group B itself relieves the contra). Takes the shipment's quantity out of the rows at its
+ * scope, FIFO, valuing each entry at what A2 posted for it (an entry A2 stamped before the posted cost was recorded is
+ * valued at its pin, as everywhere else). `availability` is CONSUMED, so a later shipment of the same order starts
+ * after this one. Null when the rows cannot cover the shipment's quantity.
+ */
+export function a2PostedBasisForShipment(input: {
+  warehouseId: string
+  lines: Array<{ lineId: string; productId: string | null; qty: Prisma.Decimal | number | string }>
+  allocations: AllocationRow[]
+  availability: Map<string, CostLayerSnapshotEntry[]>
+}): Prisma.Decimal | null {
+  let basis = new Prisma.Decimal(0)
+  let covered = true
+  for (const line of input.lines) {
+    let remaining = new Prisma.Decimal(line.qty)
+    if (remaining.lte(0)) continue
+    const rows = input.allocations.filter((allocation) => (
+      allocation.lineId === line.lineId && allocation.productId === line.productId && allocation.warehouseId === input.warehouseId
+    ))
+    for (const row of rows) {
+      if (remaining.lte(0)) break
+      const entries = input.availability.get(row.id) ?? []
+      const { taken, remainingQty } = takeFromSnapshotEntries(entries, remaining.toNumber())
+      if (taken.length === 0) continue
+      basis = basis.add(recordedPostedBasis(taken))
+      const takenQty = remaining.sub(remainingQty)
+      input.availability.set(row.id, reduceSnapshotByQty(entries, takenQty.toNumber()))
+      remaining = new Prisma.Decimal(remainingQty)
+    }
+    if (remaining.gt(0.0000001)) covered = false
+  }
+  return covered ? basis : null
 }

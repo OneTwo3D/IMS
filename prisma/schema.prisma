@@ -6356,16 +6356,21 @@ model Shipment {
   // LATE LANDED COST ON UNITS SOLD BEFORE THIS SHIPMENT WAS JOURNALED. A landed-cost revaluation that lands while
   // the shipment is not yet journaled rewrites `cogsBatchAmount` and leaves the posting to Group B (so the delta is
   // dropped from the landed-cost COGS journal). The freight bill debited Stock in Transit for that share, so the batch
-  // must credit Transit for it. These record, signed and accumulated across revaluations while the shipment is
-  // un-journaled (the journaled path posts its own DR COGS / CR Transit and never writes them):
+  // must credit Transit for it. The journaled path posts its own DR COGS / CR Transit and never writes these.
   //
-  //   lateCostTransitAmount         the share Group B credits to Stock in Transit (DR if negative).
-  //   lateCostPreAllocationAmount   the part of it that landed before Group A2 reclassified the order, so A2 valued the
-  //                                 units at the revalued cost and over-relieved Inventory by it (Group B puts it back).
+  //   lateCostShares                    [{ costLayerId, purchaseOrderId, amount }]: the signed share each revaluation
+  //                                     left to the batch, accumulated while the shipment is un-journaled, with the
+  //                                     purchase order that funded it (the Transit sub-ledger rows are keyed to it).
+  //   lateCostPostedTransitAmount       what Group B actually credited to Stock in Transit (DR if negative) in this
+  //                                     shipment's journal: written by the batch, never revalued. Null when it applied none.
+  //   lateCostPostedInventoryRestoreAmount
+  //                                     what Group B actually debited to Inventory (credited if negative) to give back
+  //                                     what Group A2 over- or under-relieved. Null when it applied none.
   //
-  // NULL on every shipment no such revaluation touched.
-  lateCostTransitAmount         Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_transit_amount")
-  lateCostPreAllocationAmount   Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_pre_allocation_amount")
+  // The lost-journal rebuild reads only the two posted columns. NULL on every shipment no such revaluation touched.
+  lateCostShares                       Json?     @map("accounting_late_cost_shares")
+  lateCostPostedTransitAmount          Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_transit_amount")
+  lateCostPostedInventoryRestoreAmount Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_inventory_restore_amount")
 
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt

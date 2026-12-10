@@ -49,11 +49,11 @@ async function configure() {
 }
 
 /** The goods order's world plus a sales order whose first `soldQty` units were sold from its layer. */
-async function seedSale(label: string, opts: { paid: boolean; soldQty: number }) {
+async function seedSale(label: string, opts: { paid: boolean; soldQty: number; freightAmount?: number; allocatedQty?: number }) {
   const { db } = await import('@/lib/db')
   const { Prisma } = await import('@/app/generated/prisma/client')
   const D = (v: number | string) => new Prisma.Decimal(String(v))
-  const world = await seedWorld(label, { lineQty: 10, unitCost: 10, freightAmount: 20, transferQty: 0 })
+  const world = await seedWorld(label, { lineQty: 10, unitCost: 10, freightAmount: opts.freightAmount ?? 20, transferQty: 0 })
   await db.stockLevel.create({ data: { productId: world.productId, warehouseId: world.w1, quantity: D(10), reservedQty: D(opts.soldQty) } })
   const total = opts.soldQty * 100
   const order = await db.salesOrder.create({
@@ -69,7 +69,7 @@ async function seedSale(label: string, opts: { paid: boolean; soldQty: number })
   const lineId = order.lines[0]!.id
   await db.orderAllocation.create({
     data: {
-      orderId: order.id, lineId, productId: world.productId, warehouseId: world.w1, qty: D(opts.soldQty),
+      orderId: order.id, lineId, productId: world.productId, warehouseId: world.w1, qty: D(opts.allocatedQty ?? opts.soldQty),
     },
   })
   const ship = async () => {
@@ -84,7 +84,7 @@ async function seedSale(label: string, opts: { paid: boolean; soldQty: number })
     select: { id: true },
   })).id
   }
-  return { world, orderId: order.id, ship }
+  return { world, orderId: order.id, lineId, ship }
 }
 
 /**
@@ -184,4 +184,106 @@ test('late landed cost on sold units of a not-yet-journaled shipment clears Tran
       }
     })
   }
+
+  await t.test('A2 posted part of the units at the old cost, an allocation change reset its stamp, and the late cost lands before the second A2 pass', async () => {
+    // 10 units @ 10 sold; A2 pass 1 pins 6 (60). 4 more are allocated and the stamp is reset (as an allocation change does),
+    // all 10 ship, then freight 10 lands (layer 11) before the next batch. A2 pass 2 records the other 4 at the revalued
+    // cost (44), so A2 debited 104 in all: Group B must relieve 104 from Allocated Inventory (not 110), give 4 back to
+    // Inventory, and clear the whole 10 from Transit. Reading "has A2 run" from the order's stamp at revaluation time
+    // got this wrong in both directions (the stamp is null here although A2 already posted 6 units at the old cost).
+    const { db } = await import('@/lib/db')
+    const sale = await seedSale(`lct${uid().slice(0, 6)}`, { paid: true, soldQty: 10, allocatedQty: 6, freightAmount: 10 })
+    let shipmentId: string | undefined
+    try {
+      assert.deepEqual((await runDailyBatchSync()).errors, [], 'pass 1 ran clean')
+      const first = await db.salesOrder.findUniqueOrThrow({ where: { id: sale.orderId }, select: { inventoryAllocatedDate: true, allocationBatchAmount: true } })
+      assert.ok(first.inventoryAllocatedDate, 'PRECONDITION: A2 pass 1 ran')
+      assert.equal(Number(first.allocationBatchAmount), 60, 'PRECONDITION: A2 pass 1 posted 6 units at 10')
+      await db.orderAllocation.updateMany({ where: { orderId: sale.orderId }, data: { qty: 10 } })
+      await db.salesOrder.update({ where: { id: sale.orderId }, data: { inventoryAllocatedDate: null } })
+      shipmentId = await sale.ship()
+      const { result } = await recalculate(sale.world)
+      await postJournals(result)
+      assert.equal(await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }).then((row) => Number(row.cogsBatchAmount)), 110, 'PRECONDITION: revalued 100 -> 110')
+      assert.deepEqual((await runDailyBatchSync()).errors, [], 'pass 2 ran clean')
+      const after = await db.shipment.findUniqueOrThrow({ where: { id: shipmentId }, select: { shipmentJournalDate: true, allocatedReliefAmount: true, lateCostPostedTransitAmount: true, lateCostPostedInventoryRestoreAmount: true } })
+      assert.ok(after.shipmentJournalDate, 'PRECONDITION: journaled')
+      const { net, types } = await ledger({ goodsId: sale.world.goodsId, shipmentId, orderId: sale.orderId })
+      const transit = 10 + (net.get(TRANSIT_ACCOUNT) ?? 0)
+      console.log(`partial A2: journals=${types.join(',')} net=${JSON.stringify(Object.fromEntries(net))} => Transit left = ${transit}; relief=${after.allocatedReliefAmount} restore=${after.lateCostPostedInventoryRestoreAmount}`)
+      assert.equal(transit, 0, 'Transit is cleared')
+      assert.equal(net.get(ALLOCATED) ?? 0, 0, 'Allocated Inventory nets to zero: relieved exactly what A2 debited')
+      assert.equal(Number(after.allocatedReliefAmount), 104, 'the recorded relief is what A2 debited')
+      assert.equal(Number(after.lateCostPostedInventoryRestoreAmount), 4)
+      assert.equal(net.get(INVENTORY_ACCOUNT) ?? 0, -100, 'Inventory ends at the old cost of the 10 units sold')
+      assert.equal(net.get(COGS) ?? 0, 110)
+    } finally {
+      await removeSale(sale.orderId, shipmentId)
+    }
+  })
+
+  await t.test('the Transit sub-ledger rows of the late cost are keyed to the funding purchase order and the transit schedule reads them', async () => {
+    const { db } = await import('@/lib/db')
+    const sale = await seedSale(`lct${uid().slice(0, 6)}`, { paid: false, soldQty: 3 })
+    let shipmentId: string | undefined
+    try {
+      shipmentId = await sale.ship()
+      const { result } = await recalculate(sale.world)
+      await postJournals(result)
+      assert.deepEqual((await runDailyBatchSync()).errors, [])
+      const rows = await db.transitSubledgerMovement.findMany({ where: { sourceType: 'LANDED_COST_CONSUMED_OFFSET', idempotencyKey: { startsWith: `dispatch-late-cost:${shipmentId}:` } } })
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0]!.sourceRef, sale.world.goodsId, 'keyed to the purchase order, not the shipment')
+      assert.equal(Number(rows[0]!.baseDelta), -6)
+      const readers = await import('@/lib/reconciliation-pack/ims-readers')
+      const { default: pg } = await import('pg')
+      const client = new pg.Client({ connectionString: process.env.DATABASE_URL })
+      await client.connect()
+      try {
+        const read = await readers.readImsSnapshot(client as never, { sections: ['transitSchedule'], asOf: new Date().toISOString().slice(0, 10) })
+        assert.ok(read.ok, `the transit schedule is readable: ${JSON.stringify(read)}`)
+        const section = read.sections.transitSchedule
+        assert.ok(section?.ok, `the section is readable: ${JSON.stringify(section)}`)
+        const entry = section.value.net.find((row) => row.poId === sale.world.goodsId && row.sourceType === 'LANDED_COST_CONSUMED_OFFSET')
+        assert.ok(entry, 'the schedule shows the row under its purchase order')
+        assert.equal(Number(entry.net), -6)
+      } finally {
+        await client.end()
+      }
+    } finally {
+      await removeSale(sale.orderId, shipmentId)
+    }
+  })
+
+  await t.test('a lost Group B journal is rebuilt from what it recorded posting, and not from today\'s Transit mapping', async () => {
+    const { db } = await import('@/lib/db')
+    const sale = await seedSale(`lct${uid().slice(0, 6)}`, { paid: false, soldQty: 3 })
+    let shipmentId: string | undefined
+    try {
+      shipmentId = await sale.ship()
+      const { result } = await recalculate(sale.world)
+      await postJournals(result)
+      assert.deepEqual((await runDailyBatchSync()).errors, [])
+      const stamped = await db.shipment.findUniqueOrThrow({ where: { id: shipmentId }, select: { shipmentJournalBatchRef: true, lateCostPostedTransitAmount: true, cogsRelievedFromInventoryAmount: true } })
+      assert.equal(Number(stamped.lateCostPostedTransitAmount), 6)
+      assert.equal(Number(stamped.cogsRelievedFromInventoryAmount), 30)
+      const original = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: stamped.shipmentJournalBatchRef! }, select: { payload: true } })
+      const linesOf = (payload: unknown) => ((payload as { lines: Line[] }).lines).map((l) => [l.accountCode, l.debit ?? null, l.credit ?? null])
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: stamped.shipmentJournalBatchRef! } })
+      // Today's mapping of Stock in Transit is gone: the rebuild must refuse by name, not post to a blank account.
+      const transitSetting = await db.setting.findUniqueOrThrow({ where: { key: 'xero_transit_account' } })
+      await db.setting.update({ where: { key: 'xero_transit_account' }, data: { value: '' } })
+      try {
+        const refused = await runDailyBatchSync()
+        assert.ok(refused.errors.some((line) => line.includes('Stock in Transit account is not mapped now')), `refused by name: ${JSON.stringify(refused.errors)}`)
+      } finally {
+        await db.setting.update({ where: { key: 'xero_transit_account' }, data: { value: transitSetting.value } })
+      }
+      assert.deepEqual((await runDailyBatchSync()).errors, [])
+      const rebuilt = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: stamped.shipmentJournalBatchRef! }, select: { payload: true } })
+      assert.deepEqual(linesOf(rebuilt.payload).sort(), linesOf(original.payload).sort(), 'the rebuilt journal is the one that was posted')
+    } finally {
+      await removeSale(sale.orderId, shipmentId)
+    }
+  })
 })

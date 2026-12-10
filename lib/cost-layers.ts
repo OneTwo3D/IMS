@@ -29,6 +29,7 @@ import {
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
 import { businessDateYmd } from '@/lib/business-date'
+import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 
 type TxClient = Prisma.TransactionClient
 type ShipmentCogsRevaluationSyncOptions = {
@@ -1656,7 +1657,7 @@ export async function refreshShipmentCogsForCostLayerChange(
         if (options.offsetCostDeltaToTransit && !shipmentDelta.isZero()) {
           const callChart = await chartForCall()
           if (callChart?.transitAccount) {
-            await recordLateCostTransitShare(tx, shipment.id, shipmentDelta)
+            await recordLateCostTransitShare(tx, shipment.id, costLayerId, shipmentDelta)
           }
         }
       }
@@ -1668,25 +1669,45 @@ export async function refreshShipmentCogsForCostLayerChange(
 }
 
 /**
- * A late landed cost on sold units of a shipment Group B has not journaled yet: accumulate its share on the shipment
- * so the batch credits Stock in Transit for it (see Shipment.lateCostTransitAmount). `preAllocation` is true while
- * Group A2 has not reclassified the order, because A2 then values the units at the revalued cost and relieves
- * Inventory by the share too, which Group B gives back.
+ * The purchase order whose freight funded a cost layer, for keying the Transit sub-ledger row of a late landed cost
+ * (the transit schedule reads that row's source as a purchase order). The layer's own purchase order line; for a layer
+ * built from others (a transfer's landing layer, a manufactured output) the first source layer's, a few hops at most.
+ * Null when none is found, in which case nothing is recorded and the share stays where it was before this existed.
  */
-async function recordLateCostTransitShare(tx: TxClient, shipmentId: string, delta: Decimal): Promise<void> {
-  const row = await tx.shipment.findUnique({
-    where: { id: shipmentId },
-    select: { lateCostTransitAmount: true, lateCostPreAllocationAmount: true, order: { select: { inventoryAllocatedDate: true } } },
-  })
-  if (!row) return
-  const preAllocation = row.order?.inventoryAllocatedDate == null
-  await tx.shipment.update({
-    where: { id: shipmentId },
-    data: {
-      lateCostTransitAmount: addMoney(row.lateCostTransitAmount ?? 0, delta).toNumber(),
-      ...(preAllocation ? { lateCostPreAllocationAmount: addMoney(row.lateCostPreAllocationAmount ?? 0, delta).toNumber() } : {}),
-    },
-  })
+async function resolveFundingPurchaseOrderId(tx: TxClient, costLayerId: string): Promise<string | null> {
+  let layerId: string | null = costLayerId
+  for (let hop = 0; hop < 8 && layerId; hop++) {
+    const layer: { poLine: { poId: string } | null; sourceLines: Array<{ sourceCostLayerId: string | null }> } | null = await tx.costLayer.findUnique({
+      where: { id: layerId },
+      select: {
+        poLine: { select: { poId: true } },
+        sourceLines: { select: { sourceCostLayerId: true }, orderBy: { createdAt: 'asc' }, take: 1 },
+      },
+    })
+    if (!layer) return null
+    if (layer.poLine?.poId) return layer.poLine.poId
+    layerId = layer.sourceLines[0]?.sourceCostLayerId ?? null
+  }
+  return null
+}
+
+/**
+ * A late landed cost on sold units of a shipment Group B has not journaled yet: accumulate its share on the shipment
+ * (with the purchase order that funded it) so the batch credits Stock in Transit for it (see Shipment.lateCostShares).
+ * Returns false, recording nothing, when no funding purchase order can be found.
+ */
+async function recordLateCostTransitShare(tx: TxClient, shipmentId: string, costLayerId: string, delta: Decimal): Promise<boolean> {
+  const purchaseOrderId = await resolveFundingPurchaseOrderId(tx, costLayerId)
+  if (!purchaseOrderId) return false
+  const row = await tx.shipment.findUnique({ where: { id: shipmentId }, select: { lateCostShares: true } })
+  if (!row) return false
+  const shares = parseLateCostShares(row.lateCostShares)
+  const existing = shares.find((share) => share.costLayerId === costLayerId && share.purchaseOrderId === purchaseOrderId)
+  const amount = roundQuantity(addMoney(existing?.amount ?? 0, delta), 4).toNumber()
+  if (existing) existing.amount = amount
+  else shares.push({ costLayerId, purchaseOrderId, amount })
+  await tx.shipment.update({ where: { id: shipmentId }, data: { lateCostShares: shares } })
+  return true
 }
 
 /** Raised on purpose to put the enclosing transaction into aborted state (o3d-c08y). */
