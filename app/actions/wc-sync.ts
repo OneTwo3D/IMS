@@ -1,5 +1,6 @@
 'use server'
 
+import { WC_STOCK_BASELINE_KEY, encodeStockBaseline, trustedStockBaselineMs } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
 import { refuseGuardedSettingWithoutAttestation, type AttestationDb } from '@/lib/domain/writer-attestation/store'
 import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
 import { lockStorefrontMappingWrites, repointStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
@@ -63,6 +64,8 @@ export type WcSyncSettings = {
   wc_sync_product_enabled: string
   wc_sync_product_direction: string
   wc_stock_sync_enabled: string
+  /** When IMS on-hand was counted/opened for this store (ISO instant, '' = not set). Stored with the connection generation; see stock-held-orders.ts BASELINE-COVERED COMPLETED ORDERS. */
+  wc_stock_baseline_at: string
   wc_cogs_sync_enabled: string
   /** o3d-taro: push the estimated back-in-stock date (`_oti_eta_date` product meta) with the stock push. Default 'false'. */
   wc_back_in_stock_date_enabled: string
@@ -113,7 +116,7 @@ export type WcSyncSettings = {
  */
 const SYNC_SETTING_KEYS = [
   'wc_sync_enabled', 'wc_sync_order_statuses',
-  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
+  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
   'product_identifier_split_enabled', 'wc_order_divergence_detection_enabled', 'wc_order_amendment_write_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_ast_provider_mapping_enabled',
   'wc_webhook_secret', 'wc_webhook_last_received_at', 'wc_order_webhook_last_received_at', 'wc_product_webhook_last_received_at',
   'wc_order_webhook_last_processed_at', 'wc_product_webhook_last_processed_at',
@@ -147,6 +150,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
   wc_sync_product_enabled: 'false',
   wc_sync_product_direction: 'from_wc',
   wc_stock_sync_enabled: 'false',
+  wc_stock_baseline_at: '',
   wc_cogs_sync_enabled: 'false',
   wc_back_in_stock_date_enabled: 'false',
   wc_back_in_stock_date_buffer_days: '3',
@@ -173,7 +177,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
 
 export async function getWcSyncSettings(): Promise<WcSyncSettings> {
   await requireSyncPermission()
-  const map = await getSettingValues(SYNC_SETTING_KEYS)
+  const map = await getSettingValues([...SYNC_SETTING_KEYS, WC_SETTINGS_VERSION_KEY])
   const result = { ...SYNC_DEFAULTS }
   for (const k of Object.keys(result) as (keyof WcSyncSettings)[]) {
     if (k === 'envOverrides') continue
@@ -181,6 +185,9 @@ export async function getWcSyncSettings(): Promise<WcSyncSettings> {
     if (v) result[k] = v
   }
   result.envOverrides = getActiveSettingEnvOverrides(SYNC_SETTING_KEYS)
+  // The baseline is stored with its connection generation; show it only while it belongs to the current one (a rebind has none until set again).
+  const baselineMs = trustedStockBaselineMs(map.get(WC_STOCK_BASELINE_KEY), map.get(WC_SETTINGS_VERSION_KEY) ?? '0')
+  result.wc_stock_baseline_at = baselineMs === null ? '' : new Date(baselineMs).toISOString()
 
   // Never expose the webhook secret to the client. Report only whether one is
   // configured (from DB value or an env override); the UI masks it on display
@@ -333,6 +340,17 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   if (typeof data.wc_back_in_stock_date_buffer_days === 'string' && !/^\d{1,3}$/.test(data.wc_back_in_stock_date_buffer_days.trim())) {
     return { success: false, error: 'The back-in-stock buffer must be a whole number of days (0-365).', code: 'wc_back_in_stock_buffer_invalid' }
   }
+  let baselineWrite: { clear: true } | { atMs: number } | null = null
+  if (typeof data.wc_stock_baseline_at === 'string') {
+    const raw = data.wc_stock_baseline_at.trim()
+    if (raw === '') baselineWrite = { clear: true }
+    else {
+      const atMs = Date.parse(raw)
+      if (Number.isNaN(atMs)) return { success: false, error: 'The stock baseline must be a valid date and time.', code: 'wc_stock_baseline_invalid' }
+      if (atMs > Date.now()) return { success: false, error: 'The stock baseline cannot be in the future: it is when you counted or opened IMS stock.', code: 'wc_stock_baseline_future' }
+      baselineWrite = { atMs }
+    }
+  }
   // Turning the stock push ON needs the owner's confirmation that Qoblex's push is stopped (two writers would otherwise push stock).
   const attestationRefusal = await refuseGuardedSettingWithoutAttestation(data, {
     db: db as unknown as AttestationDb,
@@ -354,7 +372,7 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   })
   if (!gate.ok) return { success: false, error: gate.error }
   const ops = Object.entries(data)
-    .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
+    .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && entry[0] !== WC_STOCK_BASELINE_KEY && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
     // SEC-M8: a masked secret means "keep the stored one". It skips the step-up gate above
     // (shouldFreshGateSecretWrite), so it must also skip the write, or a caller could set the
     // webhook secret to a value it knows ("abcd****") without ever re-authenticating.
@@ -384,6 +402,21 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     }
   }
   await db.$transaction(ops)
+  if (baselineWrite) {
+    // Under the credential-mutation lock, so the generation it is bound to cannot move between the read and the write.
+    const write = baselineWrite
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
+      if ('clear' in write) {
+        await tx.setting.deleteMany({ where: { key: WC_STOCK_BASELINE_KEY } })
+        return
+      }
+      const version = (await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } }))?.value ?? '0'
+      const value = encodeStockBaseline(write.atMs, version)
+      await tx.setting.upsert({ where: { key: WC_STOCK_BASELINE_KEY }, create: { key: WC_STOCK_BASELINE_KEY, value }, update: { value } })
+    })
+    await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'clear' in write ? 'Cleared the WooCommerce stock baseline' : `Set the WooCommerce stock baseline to ${new Date(write.atMs).toISOString()}` })
+  }
   await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'Updated WooCommerce sync settings' })
   revalidatePath('/sync')
   return { success: true }

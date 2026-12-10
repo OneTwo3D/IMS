@@ -1367,6 +1367,20 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     <p className="text-xs text-muted-foreground">Days added to the supplier ETA before the date is shown to customers. Default 3.</p>
                   </div>
                 </label>
+                <label className="flex items-center gap-3">
+                  <input
+                    type="datetime-local"
+                    aria-label="Stock baseline"
+                    value={s.wc_stock_baseline_at ? s.wc_stock_baseline_at.slice(0, 16) : ''}
+                    max={new Date().toISOString().slice(0, 16)}
+                    onChange={(e) => setS({ ...s, wc_stock_baseline_at: e.target.value ? `${e.target.value}:00.000Z` : '' })}
+                    className="rounded border border-input px-2 py-1 text-sm"
+                  />
+                  <div>
+                    <span className="text-sm font-medium">Stock baseline (UTC)</span>
+                    <p className="text-xs text-muted-foreground">When you counted or opened IMS stock for this store. Completed WooCommerce orders IMS never imported that were completed before this moment stop holding back stock pushes. Leave empty if unsure.</p>
+                  </div>
+                </label>
                 {isStockPushUnsaved && (
                   <p className="text-xs text-amber-600">
                     Stock push is not enabled on the server yet — click Save Settings below before pushing.

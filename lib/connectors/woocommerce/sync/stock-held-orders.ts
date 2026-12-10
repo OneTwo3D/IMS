@@ -196,21 +196,42 @@ export function trustedCoveredHistoryBoundary(
   return at
 }
 
+/** Setting key: the operator's STOCK BASELINE (see BASELINE-COVERED COMPLETED ORDERS), stored with the connection generation it was set under. */
+export const WC_STOCK_BASELINE_KEY = 'wc_stock_baseline_at'
+
+/** The stored form of the stock baseline: the instant, bound to the connection generation (a rebind has no baseline until it is set again). */
+export function encodeStockBaseline(atMs: number, settingsVersion: string): string {
+  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion })
+}
+
+/** The baseline (epoch ms) to TRUST, or null: it must parse and carry the CURRENT connection generation. Unset or anything else means no exemption. */
+export function trustedStockBaselineMs(raw: string | null | undefined, currentSettingsVersion: string): number | null {
+  if (!raw) return null
+  try {
+    const v = JSON.parse(raw) as { at?: unknown; v?: unknown }
+    if (typeof v.at !== 'string' || typeof v.v !== 'string' || v.v !== currentSettingsVersion) return null
+    const at = Date.parse(v.at)
+    return Number.isNaN(at) ? null : at
+  } catch {
+    return null
+  }
+}
+
 /**
- * PRE-IMPORT COMPLETED ORDERS. The boundary used to need EVERY completed order imported, but `completed` is not in the default import
- * filter, so a store that never imports completed orders could never prove one and reread its whole history on every push. A completed
- * order IMS never imported and that was CREATED BEFORE the first order IMS ever imported from the store (the cut-over: IMS's on-hand
- * counts were taken from then on, after the store had already taken those units off) cannot be given back by IMS, so it does not stop the
- * boundary. It is still CHARGED on the run that reads it (never less held), and an order with no readable creation date, an imported order
- * with an unallocated remainder, and any order created at or after the cut-over all still block the boundary. With no import at all (no
- * cut-over) nothing is exempt.
+ * BASELINE-COVERED COMPLETED ORDERS. The boundary needs every completed order accounted for, but `completed` is not in the default import
+ * filter, so a store that never imports completed orders could never prove one. The operator may record a STOCK BASELINE: the moment IMS
+ * on-hand was counted/opened for this store. IMS on-hand drops only when an order ships, so an order the store COMPLETED before that moment
+ * had already left the shelf when IMS counted it: IMS cannot give those units back. A completed order IMS never imported whose
+ * `date_completed_gmt` is strictly before the baseline therefore does not stop the boundary. (Creation date is NOT used: an order created
+ * early but completed after the count is still on the shelf in IMS.) It is still CHARGED on the run that reads it. A missing or unreadable
+ * `date_completed_gmt`, an imported order with an unallocated remainder, and a store with no baseline all still block, exactly as before.
  */
-function isPreImportOrder(order: WcFullOrder, isImported: boolean, cutoverMs: number | null): boolean {
-  if (isImported || cutoverMs === null) return false
-  const o = order as { date_created_gmt?: unknown; date_created?: unknown }
-  const raw = typeof o.date_created_gmt === 'string' && o.date_created_gmt !== '' ? `${o.date_created_gmt.replace(/Z$/, '')}Z` : null
-  const created = raw !== null ? Date.parse(raw) : Number.NaN
-  return !Number.isNaN(created) && created < cutoverMs
+function isBaselineCoveredOrder(order: WcFullOrder, isImported: boolean, baselineMs: number | null): boolean {
+  if (isImported || baselineMs === null) return false
+  const raw = (order as { date_completed_gmt?: unknown }).date_completed_gmt
+  if (typeof raw !== 'string' || raw === '') return false
+  const completed = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(raw) ? raw : `${raw}Z`)
+  return !Number.isNaN(completed) && completed < baselineMs
 }
 
 export type HeldLine = { productId: number; variationId: number; sku: string; quantity: number }
@@ -544,8 +565,8 @@ export async function loadWcHeldUnitsByProduct(
   /** The dirty orders (see DIRTY ORDERS), never-read first and then least recently read. */
   dirtyOrders: readonly DirtyOrderInput[] = [],
   opts: {
-    /** Epoch ms of the first order IMS ever imported from this store (see PRE-IMPORT COMPLETED ORDERS); null/absent = no exemption. */
-    importCutoverMs?: number | null
+    /** The operator's stock baseline, epoch ms (see BASELINE-COVERED COMPLETED ORDERS); null/absent = no exemption. */
+    stockBaselineMs?: number | null
     /** Do not walk the completed orders (see THE RETRY THROTTLE); the picture is then reported incomplete. Only honoured for an unbounded read. */
     skipUnboundedCompletedRead?: boolean
   } = {},
@@ -562,7 +583,10 @@ export async function loadWcHeldUnitsByProduct(
   if (completed.fatal) return { ok: false, reason: completed.fatal }
   incompleteReasons.push(...completed.incompleteReasons.map((r) => (completedModifiedAfter === null && !throttled ? `${r} (a sweep cursor is missing, so ALL completed orders were read)` : r)))
   // An UNBOUNDED read that ran and was not proven complete: the caller remembers it (THE RETRY THROTTLE). A throttled run is not a fresh attempt.
-  const unboundedReadIncomplete = completedModifiedAfter === null && !throttled && completed.incompleteReasons.length > 0
+  // Only STRUCTURAL causes (the page ceiling, no X-WP-Total) are worth remembering: a retry would fail the same way. A churn hit or a changed total is
+  // transient, so the next push tries again.
+  const structural = (r: string) => /page ceiling|no X-WP-Total/.test(r)
+  const unboundedReadIncomplete = completedModifiedAfter === null && !throttled && completed.incompleteReasons.length > 0 && completed.incompleteReasons.every(structural)
   const unboundedReadComplete = completedModifiedAfter === null && !throttled && completed.incompleteReasons.length === 0
   orders.push(...completed.orders)
   const settledDirty = new Set<string>()
@@ -605,7 +629,7 @@ export async function loadWcHeldUnitsByProduct(
     const { held, unresolvedLines } = aggregateHeldUnits(lines, products)
     for (const l of unresolvedLines) if (l.productId > 0) unresolvedParents.add(l.productId)
     const remainder = imported.has(id) ? unallocatedRemainder(held, imported.get(id)) : held
-    if (completedIds.has(id) && (remainder.size > 0 || unresolvedLines.length > 0) && !isPreImportOrder(order, imported.has(id), opts.importCutoverMs ?? null)) completedSettled = false
+    if (completedIds.has(id) && (remainder.size > 0 || unresolvedLines.length > 0) && !isBaselineCoveredOrder(order, imported.has(id), opts.stockBaselineMs ?? null)) completedSettled = false
     if (remainder.size > 0 || unresolvedLines.length > 0) considered++
     else if (pendingDirty.has(id)) settledDirty.add(id)
     for (const [productId, qty] of remainder) heldByProduct.set(productId, (heldByProduct.get(productId) ?? 0) + qty)

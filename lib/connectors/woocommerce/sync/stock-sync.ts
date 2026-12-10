@@ -60,7 +60,7 @@ import {
   WOO_STOCK_SYNC_PRODUCT_STATUSES,
 } from '@/lib/products/lifecycle'
 import type { WcFullProduct, StockSyncResult, WcVariation } from './types'
-import { completedOrdersModifiedAfter, incompleteFullReadIsFresh, encodeIncompleteFullReadMarker, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, loadWcHeldUnitsByProduct, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, encodeCoveredHistoryBoundary, trustedCoveredHistoryBoundary, type HeldProductRef, type WcHeldUnitsDeps } from './stock-held-orders'
+import { trustedStockBaselineMs, WC_STOCK_BASELINE_KEY, completedOrdersModifiedAfter, incompleteFullReadIsFresh, encodeIncompleteFullReadMarker, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, loadWcHeldUnitsByProduct, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, encodeCoveredHistoryBoundary, trustedCoveredHistoryBoundary, type HeldProductRef, type WcHeldUnitsDeps } from './stock-held-orders'
 
 /** o3d-taro: the setting that turns the back-in-stock date push on. Absent or anything but 'true' is OFF (the default). */
 export const WC_BACK_IN_STOCK_DATE_SETTING = 'wc_back_in_stock_date_enabled'
@@ -689,19 +689,13 @@ export function selectChunkWindow<T extends { id: string }>(
 
 type HeldReadDb = Pick<typeof db, 'setting' | '$transaction'>
 
-/** The instant IMS first imported an order from this store (null when it never has): the cut-over for PRE-IMPORT COMPLETED ORDERS in stock-held-orders.ts. */
-async function loadImportCutoverMs(): Promise<number | null> {
-  const first = await db.shoppingOrderLink.findFirst({ where: { connector: 'woocommerce' }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
-  return first ? first.createdAt.getTime() : null
-}
-
 /**
  * The unreserved-order read of one push: bounds the completed-order read (sweep cursors, else the persisted boundary, else the retry throttle),
  * runs it, commits the dirty-order outcome, persists a proven boundary and records or clears the incomplete-read marker. Exported for the
  * integration test; `depsOverride` lets it serve the store's order pages without a network.
  */
 export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorCredentials, syncVersion: string, depsOverride: Partial<WcHeldUnitsDeps> = {}) {
-  const cursorRows = await database.setting.findMany({ where: { key: { in: ['last_wc_order_sync_at', 'last_wc_order_reconcile_at', WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY] } } })
+  const cursorRows = await database.setting.findMany({ where: { key: { in: ['last_wc_order_sync_at', 'last_wc_order_reconcile_at', WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, WC_STOCK_BASELINE_KEY] } } })
   const cursorValue = (key: string) => cursorRows.find((r) => r.key === key)?.value ?? null
   const completedBound = completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY)))
   const incompleteReadIsFresh = incompleteFullReadIsFresh(cursorValue(WC_COMPLETED_FULL_READ_INCOMPLETE_KEY), syncVersion, Date.now())
@@ -709,10 +703,10 @@ export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorC
   // re-read live. Read before the walk, so a release that commits later keeps its entry (every write-back is a compare-and-set on the token).
   const dirtyRows = await loadDirtyOrdersForGuard(database as typeof db, syncVersion)
   const held = await loadWcHeldUnitsByProduct(
-    { ...buildWcHeldUnitsDeps(creds), ...depsOverride },
+    { ...buildWcHeldUnitsDeps(creds, database as typeof db), ...depsOverride },
     completedBound,
     dirtyRows.map((r) => ({ wcOrderId: r.wcOrderId, snapshot: parseDirtySnapshot(r.lines, r.lineStatus), deletedConfirmed: r.deletedConfirmedAt !== null })),
-    { importCutoverMs: await loadImportCutoverMs(), skipUnboundedCompletedRead: incompleteReadIsFresh },
+    { stockBaselineMs: trustedStockBaselineMs(cursorValue(WC_STOCK_BASELINE_KEY), syncVersion), skipUnboundedCompletedRead: incompleteReadIsFresh },
   )
   if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0 || held.deletedFlagClearedDirty.length > 0 || held.byIdAskedDirty.length > 0)) {
     await commitDirtyOrderOutcome(database as typeof db, syncVersion, {
@@ -2103,7 +2097,7 @@ export function isWcOrderNotFoundError(error: string): boolean {
 }
 
 /** The real I/O behind the unreserved-order guard. Read-only: one paged GET per call, two DB reads. */
-function buildWcHeldUnitsDeps(creds: ConnectorCredentials): WcHeldUnitsDeps {
+function buildWcHeldUnitsDeps(creds: ConnectorCredentials, database: typeof db = db): WcHeldUnitsDeps {
   return {
     fetchOrdersPage: async (params) => {
       try {
@@ -2125,7 +2119,7 @@ function buildWcHeldUnitsDeps(creds: ConnectorCredentials): WcHeldUnitsDeps {
     findImportedOrders: async (externalOrderIds) => {
       const out = new Map<string, Map<string, number>>()
       if (externalOrderIds.length === 0) return out
-      const links = await db.shoppingOrderLink.findMany({
+      const links = await database.shoppingOrderLink.findMany({
         where: { connector: 'woocommerce', externalOrderId: { in: externalOrderIds } },
         select: { externalOrderId: true, orderId: true },
       })
@@ -2133,8 +2127,8 @@ function buildWcHeldUnitsDeps(creds: ConnectorCredentials): WcHeldUnitsDeps {
       const orderIds = links.map((l) => l.orderId)
       // What IMS holds against each order, per product: the allocation rows (kept after dispatch, so they already cover shipped
       // units) or the shipped quantity if the rows are gone, whichever is larger.
-      const allocations = await db.orderAllocation.findMany({ where: { orderId: { in: orderIds } }, select: { orderId: true, productId: true, qty: true } })
-      const shipped = await db.shipmentLine.findMany({ where: { shipment: { orderId: { in: orderIds } } }, select: { productId: true, qty: true, shipment: { select: { orderId: true } } } })
+      const allocations = await database.orderAllocation.findMany({ where: { orderId: { in: orderIds } }, select: { orderId: true, productId: true, qty: true } })
+      const shipped = await database.shipmentLine.findMany({ where: { shipment: { orderId: { in: orderIds } } }, select: { productId: true, qty: true, shipment: { select: { orderId: true } } } })
       const sum = (rows: { orderId: string; productId: string; qty: unknown }[]) => {
         const m = new Map<string, Map<string, number>>()
         for (const r of rows) {
@@ -2157,7 +2151,7 @@ function buildWcHeldUnitsDeps(creds: ConnectorCredentials): WcHeldUnitsDeps {
     },
     findVariationIdsByParentExternalId: async (parentExternalIds) => {
       if (parentExternalIds.length === 0) return []
-      const rows = await db.product.findMany({
+      const rows = await database.product.findMany({
         where: { parent: { externalProductId: { in: parentExternalIds.map((n) => BigInt(n)) } } },
         select: { id: true },
       })
@@ -2182,12 +2176,12 @@ function buildWcHeldUnitsDeps(creds: ConnectorCredentials): WcHeldUnitsDeps {
       if (externalIds.length) or.push({ externalProductId: { in: externalIds.map((n) => BigInt(n)) } })
       if (skus.length) or.push({ sku: { in: skus } })
       if (or.length === 0) return []
-      add(await db.product.findMany({ where: { OR: or }, select }))
+      add(await database.product.findMany({ where: { OR: or }, select }))
       // Reach every kit component, nested kits included (bounded: a cycle adds nothing new).
       for (let depth = 0; depth < 8; depth++) {
         const need = [...new Set([...found.values()].flatMap((p) => p.components.map((c) => c.componentId)))].filter((id) => !found.has(id))
         if (need.length === 0) break
-        add(await db.product.findMany({ where: { id: { in: need } }, select }))
+        add(await database.product.findMany({ where: { id: { in: need } }, select }))
       }
       return [...found.values()]
     },
