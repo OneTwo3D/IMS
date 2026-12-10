@@ -533,3 +533,12 @@ test('[credit note, o3d-k26m.17 rule 4] a refund with NO product line (shipping 
     ['IOSS VAT refunded', '821', 'NONE'],
   ])
 })
+
+test('[credit note] the treatment re-freezes taxRatePosted at the rate the line now POSTS on: 0 on the zero-rated scheme type and on NONE fee lines, whatever the plain payload froze', () => {
+  const frozen = payload({ lines: payload().lines.map((l) => ({ ...l, taxRatePosted: 0.19 })) })
+  const result = applyEuVatCreditNoteTreatment(frozen, plan())
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  const goodsAndFees = result.payload.lines.filter((l) => l.noTaxKind !== 'eu-vat-recovery')
+  assert.deepEqual(goodsAndFees.map((l) => l.taxRatePosted), [0, 0, 0])
+})

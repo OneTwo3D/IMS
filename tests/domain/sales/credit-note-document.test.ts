@@ -8,8 +8,10 @@ import {
   postedLineVatRate,
   predictedPostedTotal,
   CreditNotePostingUnprovableError,
+  schemePostedPayloadLines,
 } from '@/lib/domain/sales/credit-note-document'
 import { predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
+import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { creditNoteAmounts } from '@/lib/domain/sales/sales-order-money-view'
 
 function render(payloadLines: Array<Record<string, unknown>>, currency = 'GBP', includeTax = false) {
@@ -137,4 +139,33 @@ test('offsetting mixed-rate gaps (+ on a 20% line, - on a zero-rated one) still 
 
 test('the writer\'s planner refusing the document (a rate it does not know) refuses the PDF', () => {
   assert.throws(() => render([{ ...line(0.2, 0.33342, 'W', 300, 'OUTPUT2'), taxType: undefined }]), CreditNotePostingUnprovableError)
+})
+
+// ---- a scheme credit note feeds the rounding planner the rate its lines POST with ---------------------------------------------
+
+test('scheme credit note needing a unit-price adjustment: the goods line posts on the 0% scheme type, so the Rounding row is sized at 0%, not at the pre-treatment 20%', () => {
+  // 300 x 0.33342 = 100.026 (IMS) but Xero holds 300 x 0.3334 = 100.02. The scheme line is zero-rated and the refund's VAT is its own NONE line: the gap is one penny.
+  const treated = [
+    { ...line(0, 0.33342, 'Widget', 300, 'TAX131'), noTaxKind: undefined as unknown },
+    { refundLineId: 'v', description: 'IOSS VAT refunded', quantity: 1, unitAmount: 20, noTaxKind: 'eu-vat-recovery', taxType: 'NONE', taxRatePosted: 0 },
+  ]
+  const m = render(treated)
+  assert.deepEqual(m.rows.map((r) => [r.description, r.net, r.vat]), [['Widget', 100.02, 0], ['IOSS VAT refunded', 0, 20], ['Rounding adjustment', 0.01, 0]])
+  assert.equal(m.total.gross, 120.03)
+  // The pre-treatment rate left on a retyped line (the defect) would have sized the planner's tax at 20% and posted a two-penny row.
+  const stale = [{ ...treated[0], taxRatePosted: 0.2 }, treated[1]]
+  assert.equal(render(stale).rows.at(-1)?.net, 0.02)
+})
+
+test('a scheme credit note queued before the rate was re-frozen (pre-treatment 0.2 still on the retyped line) prints the same 0% Rounding row as a new one', () => {
+  const old = [
+    { ...line(0.2, 0.33342, 'Widget', 300, 'TAX131') },
+    { refundLineId: 'v', description: 'IOSS VAT refunded', quantity: 1, unitAmount: 20, noTaxKind: 'eu-vat-recovery', taxType: 'NONE', taxRatePosted: 0.2 },
+  ]
+  const marker = { [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: true, document: 'credit-note', route: 'scheme' } }
+  const m = render(schemePostedPayloadLines(marker, old))
+  assert.deepEqual(m.rows.map((r) => [r.description, r.net, r.vat]), [['Widget', 100.02, 0], ['IOSS VAT refunded', 0, 20], ['Rounding adjustment', 0.01, 0]])
+  // a payload without the scheme marker is left alone
+  assert.deepEqual(schemePostedPayloadLines({}, old), old)
+  assert.deepEqual(schemePostedPayloadLines(null, old), old)
 })

@@ -13,6 +13,7 @@
  * "Rounding" row, so the printed rows always sum to the printed total.
  */
 import { lineVatRate, type CreditNoteLineFacts, type MoneyViewLine, type RefundAmounts } from '@/lib/domain/sales/sales-order-money-view'
+import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { planXeroRoundingLine, predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
 
@@ -173,4 +174,15 @@ export function predictedPostedTotal(input: { currency: string; payloadLines: Re
 export function postedLineVatRate(payloadLine: { taxRatePosted?: unknown } | undefined): number | null {
   const r = payloadLine?.taxRatePosted
   return typeof r === 'number' && Number.isFinite(r) && r >= 0 ? r : null
+}
+
+/**
+ * The payload lines as they POST, for the PDF. A credit note that carries the EU scheme treatment marker had its goods lines retyped onto the zero-rated scheme type (proven exactly 0%) and its fee lines onto NONE,
+ * so every line posts at 0% whatever rate was frozen on it before the retyping (payloads queued before the treatment re-froze the rate still hold the pre-treatment one). Any other payload is returned as is.
+ * Amounts are still modelled at two decimals for every currency: how Xero rounds 0/3/4-decimal currencies is unverified, so the rounding planner is deliberately unchanged.
+ */
+export function schemePostedPayloadLines<L extends { taxRatePosted?: unknown }>(payload: Record<string, unknown> | null, lines: readonly L[]): L[] {
+  const marker = payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown; route?: unknown } | null | undefined
+  if (!marker || marker.applied !== true || marker.document !== 'credit-note' || marker.route !== 'scheme') return [...lines]
+  return lines.map((l) => ({ ...l, taxRatePosted: 0 }))
 }
