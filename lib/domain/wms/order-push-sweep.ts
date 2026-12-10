@@ -5232,9 +5232,12 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
           where: { id: orderId },
           // orderNumber/externalOrderNumber are read for the PARK's operator-facing refusal: it
           // names the reference a person will search the WMS for, and the sales order id is not it.
-          select: { withdrawalHoldAt: true, withdrawalApprovedAt: true, orderNumber: true, externalOrderNumber: true, paidAt: true },
+          select: { withdrawalHoldAt: true, withdrawalApprovedAt: true, paymentRemovedForeign: true, orderNumber: true, externalOrderNumber: true, paidAt: true },
         })
         if (fresh?.withdrawalHoldAt || fresh?.withdrawalApprovedAt) return 'SKIPPED'
+        // A payment shortfall recorded after the candidate query ran (the create-eligibility fence, re-proved under the lock): the order
+        // is not fully paid, so nothing is pushed. The shortfall is written under this same row lock.
+        if (fresh?.paymentRemovedForeign != null) return 'SKIPPED'
         // The ownership boundary, re-proved on the CURRENT paid time under the lock (see the sweep). Before any write.
         // The floor the caller took (when its pass began) AND the floor of this moment, the later of the two: a live-from instant that has moved
         // since is honoured here, under the lock, without the caller having to pass it again.
