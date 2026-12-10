@@ -130,6 +130,9 @@ const setModeAt = (at: string, mode: number): void => {
   }
 }
 
+// Tells tests/scripts/real-postgres-cluster.ts it is running under a test process, where its exit/signal backstop applies.
+;(globalThis as unknown as Record<symbol, boolean>)[Symbol.for('ims.test.sentinel')] = true
+
 const own = mkdtempSync(join(tmpdir(), 'ims-unit-'))
 
 /**
@@ -504,3 +507,21 @@ process.emit = function sentinelEmit(this: unknown, name: string | symbol, ...ar
     }
   }
 } as typeof process.emit
+
+/**
+ * A SIGNAL SKIPS 'exit' ENTIRELY. The runner kills a file that times out or is cancelled with SIGTERM, and Node's default
+ * action then ends the process without emitting 'exit' — so no cleanup listener (a harness's, the cluster registry in
+ * tests/scripts/real-postgres-cluster.ts, this sentinel's own sweep) would run and everything the process made would stay.
+ * Run the exit sequence by hand, through the wrapper above, then die of the same signal so the parent still sees it.
+ */
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+  const onSignal = (): void => {
+    process.removeListener(signal, onSignal)
+    try {
+      process.emit('exit', 1)
+    } finally {
+      process.kill(process.pid, signal)
+    }
+  }
+  process.on(signal, onSignal)
+}

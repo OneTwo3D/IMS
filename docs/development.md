@@ -394,6 +394,8 @@ npm run db:unstamp-scratch -- ims_scratch_<suffix>      # if you keep the databa
 dropdb ims_scratch_<suffix>
 ```
 
+**Cleanup of what a test starts, and the tsx compile cache.** A test that starts a throwaway Postgres cluster (`startCluster` in `tests/scripts/real-postgres-cluster.ts`, `startScratch` in `tests/first-load/apply-scratch.ts`) must stop it in `after()` / `finally`. As a backstop the cluster helper registers every running cluster: on process exit, and on SIGTERM / SIGINT / SIGHUP (the temp-dir sentinel runs the exit sequence on a signal, which Node otherwise skips), it stops survivors with `pg_ctl stop -m fast`, and the sentinel then removes their temp root. A cluster or a temp root still present at exit fails the run (`cluster leak` / `temp-dir leak`), so a missing explicit cleanup is visible; SIGKILL is the one case nothing can cover. `tests/scripts/cluster-cleanup.test.ts` proves it against real children. **Pruning the tsx compile cache:** tsx writes its transpile cache to `tsx-<uid>` under `TMPDIR` (on the build host `/scratch/ram/tmp/tsx-999`) and never prunes it; it reached 3.3 GB. The sentinel deliberately ignores it as toolchain output. When the scratch disk is above about 70%, delete that one directory while no test run is in progress (`rm -rf "$TMPDIR/tsx-$(id -u)"`); it is rebuilt on the next run at the cost of a slower first start.
+
 **Scratch clusters and temp trees (`IMS_SCRATCH_ROOT`, then `TMPDIR`; never `/var/tmp`).** Tests, rehearsal tests and gate
 scripts that start a throwaway Postgres cluster or need a trusted report directory create it under `scratchRoot()`
 (`tests/helpers/scratch-root.ts`): the first of `IMS_SCRATCH_ROOT`, the `TMPDIR` the process started with (the unit-tier
