@@ -263,6 +263,8 @@ const dbDouble: Record<string, unknown> = {
       if (state.dbClockFails) throw new Error('database clock unavailable')
       return [{ fence: databaseNow() }]
     }
+    // lockSalesOrder passes a Prisma.Sql object, not a tagged template.
+    if (String((strings as unknown as { sql?: string }).sql ?? '').includes('FOR UPDATE')) return []
     if (!sql.includes('activity_logs')) throw new Error(`unexpected raw statement: ${sql}`)
     // The statement binds its horizon as an explicit UTC instant and renders both aggregates as
     // explicit UTC strings, because the column is TIMESTAMP WITHOUT TIME ZONE; the double
@@ -381,6 +383,7 @@ const dbDouble: Record<string, unknown> = {
   salesOrderRefund: { findFirst: async () => null },
   // o3d-cdhl: clearing paidAt also appends the shortfall history inside one transaction; no shortfall exists in these fixtures.
   $transaction: async (fn: (tx: unknown) => unknown) => fn(dbDouble),
+  salesOrderPaidEvent: { create: async () => ({}) },
   salesOrder: {
     findUnique: async () => null,
     findMany: async ({ where }: { where: Row }) => state.salesOrders.filter((r) => rowMatches(r, where)),

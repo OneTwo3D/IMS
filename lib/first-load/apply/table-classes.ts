@@ -177,6 +177,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   wms_despatch_applications: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   accounting_document_deletions: { kind: 'MUST_BE_EMPTY', reason: 'record of synced invoices and bills an operator deleted in IMS and the ledger together: runtime accounting state this runner never writes' },
   payment_removal_reconciliations: { kind: 'MUST_BE_EMPTY', reason: 'dated history of partial payment removals the payment poll measured on posted invoices: runtime accounting state this runner never writes' },
+  sales_order_paid_events: { kind: 'MUST_BE_EMPTY', reason: 'append-only history of each order paid-date change, written by the order writers: runtime state this runner never writes' },
   wc_stock_snapshots: { kind: 'MUST_BE_EMPTY', reason: 'stock-drift observer: the last storefront stock quantity seen per product; runtime state a first load starts empty' },
   wc_stock_drift_events: { kind: 'MUST_BE_EMPTY', reason: 'stock-drift observer: storefront stock changes that no order or IMS push explains; runtime evidence a first load starts empty' },
   wc_stock_drift_runs: { kind: 'MUST_BE_EMPTY', reason: 'stock-drift observer: one row per look; runtime state a first load starts empty' },

@@ -16,6 +16,8 @@ import { REFUND_TURNOVER_SELECT, type TurnoverRefund } from '@/lib/domain/sales/
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { salesInvoiceDocumentDateWhere } from '@/lib/domain/accounting/document-date'
 import { invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { PAID_EVENTS_SELECT } from '@/lib/domain/sales/paid-history'
+import type { PaidEventRow } from '@/lib/domain/sales/paid-state'
 import { SourceScanTooLargeError, assertSourceLimit, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
 const DEFAULT_PAGE_SIZE = 100
@@ -314,6 +316,7 @@ type SalesOrderAgingRow = {
   paymentDueAt: Date | null
   paidAt: Date | null
   paymentRemovals?: Array<{ kind: string; amountForeign: DecimalInput; createdAt: Date }>
+  paidEvents?: PaidEventRow[]
   totalBase: DecimalInput
   totalForeign?: DecimalInput
   currency?: string | null
@@ -1039,6 +1042,7 @@ export async function getArAgingReport(
       paymentDueAt: true,
       paidAt: true,
       paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
+      paidEvents: PAID_EVENTS_SELECT,
       totalBase: true,
       totalForeign: true,
       currency: true,
@@ -1404,6 +1408,7 @@ export async function getCurrencySummaryReport(
         invoicedAt: true,
         paidAt: true,
         paymentRemovals: { select: { kind: true, amountForeign: true, createdAt: true } },
+        paidEvents: PAID_EVENTS_SELECT,
         payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
         refunds: { where: { deletedAt: null, refundedAt: { lt: window.dateToExclusive } }, select: { ...REFUND_TURNOVER_SELECT.select, refundedAt: true } },
       },

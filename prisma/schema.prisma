@@ -2561,6 +2561,7 @@ model SalesOrder {
   trackshipRefireState    TrackshipRefireState?
   payments          Payment[]
   paymentRemovals   PaymentRemovalReconciliation[]
+  paidEvents        SalesOrderPaidEvent[]
   allocations       OrderAllocation[]
   shipments         Shipment[]
   shoppingLinks     ShoppingOrderLink[]
@@ -6549,6 +6550,30 @@ model PaymentRemovalReconciliation {
   @@index([refundId])
   @@unique([refundId])
   @@map("payment_removal_reconciliations")
+}
+
+/// Append-only history of the order's paid state: one row each time `SalesOrder.paidAt` is set, moved or cleared, written by the
+/// writer in the SAME transaction (`recordPaidStateChange`). `paidAt` itself is the current state only, so without this a full payment
+/// reversal, a delete-payment or the Mark Paid toggle loses the earlier paid date and a receivables report dated before the clear
+/// reads the order as unpaid. Orders with no rows here (everything written before this table existed) fall back to the current column.
+/// `previousPaidAt` is what the column held just before the write, so the state before the FIRST row is known too.
+model SalesOrderPaidEvent {
+  id             Int      @id @default(autoincrement())
+  orderId        String   @map("order_id")
+  /// The paid date after the write; NULL = the paid state was cleared.
+  paidAt         DateTime? @map("paid_at")
+  /// The paid date the column held before the write; NULL = it was unpaid.
+  previousPaidAt DateTime? @map("previous_paid_at")
+  /// When the new state takes effect for reports: the paid date itself for a paid write, the moment of the write for a clear.
+  effectiveAt    DateTime @map("effective_at")
+  /// Which writer made the change (`mark-paid`, `add-payment`, `delete-payment`, `payment-poller`, ...).
+  source         String
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  order SalesOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, effectiveAt])
+  @@map("sales_order_paid_events")
 }
 
 /// A synced sales invoice or supplier bill the operator deleted in IMS and Xero together. One row per deleted document (the

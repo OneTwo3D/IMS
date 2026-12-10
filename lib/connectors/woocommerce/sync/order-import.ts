@@ -2,6 +2,7 @@
  * WooCommerce → IMS order import.
  */
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
+import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
 import { businessDateYmd } from '@/lib/business-date'
 import { salesInvoiceDocumentDay } from '@/lib/domain/accounting/document-date'
@@ -1294,6 +1295,7 @@ async function recordWcPaidTransition(orderId: string, wcOrder: WcFullOrder, set
     const remaining = toDecimal(order.totalForeign).minus(covered)
     const covers = !ambiguous && remaining.lte(0)
     await tx.salesOrder.update({ where: { id: orderId }, data: { paidAt, unregisteredPaidAt: paidAt } })
+    await recordPaidStateChange(tx, { orderId, previousPaidAt: null, paidAt, source: 'wc-paid-transition' })
     const reference = order.externalOrderNumber ?? order.orderNumber ?? orderId
     if (ambiguous || covers) return { receipt: null, reference, ambiguous, existingCount: existing.length }
     const receipt = await tx.payment.create({
@@ -1634,6 +1636,9 @@ async function updateExistingWcOrderCore(
         ...(erased ? {} : { metadata: { externalOrderKey: wcOrder.order_key } }),
       },
     })
+    const incomingPaidAt = wcOrder.date_paid_gmt && !paidTransitionHandledSeparately ? parseWcGmtInstant(wcOrder.date_paid_gmt) : null
+    if (incomingPaidAt) await lockSalesOrder(tx, orderId)
+    const paidBeforeUpdate = incomingPaidAt ? (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } }))?.paidAt ?? null : null
     await tx.salesOrder.update({
       where: { id: orderId },
       data: {
@@ -1680,6 +1685,7 @@ async function updateExistingWcOrderCore(
         unregisteredPaidAt: wcOrder.date_paid_gmt && !paidTransitionHandledSeparately ? parseWcGmtInstant(wcOrder.date_paid_gmt) : undefined,
       },
     })
+    if (incomingPaidAt) await recordPaidStateChange(tx, { orderId, previousPaidAt: paidBeforeUpdate, paidAt: incomingPaidAt, source: 'wc-order-update' })
     // The per-line customs value override follows WooCommerce too, matched on the WooCommerce line item id (the lines themselves are not rebuilt here).
     if (!staleDelivery && Array.isArray(wcOrder.line_items)) {
       for (const item of wcOrder.line_items) {
@@ -3972,6 +3978,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         // IMS holds the order as paid with no receipt to be read, and so the ledger registration has an
         // IDENTITY (`Payment.id`, carried to the INVOICE_PAYMENT as `paymentId`) - which is what lets a
         // deposit and a balance be told apart from a repeat of one payment (payment-identity.ts). Only when
+        if (wcOrder.date_paid_gmt) await recordPaidStateChange(tx, { orderId: created.id, previousPaidAt: null, paidAt: parseWcGmtInstant(wcOrder.date_paid_gmt), source: 'wc-order-import' })
         // WooCommerce says the order is paid AND states a positive total; the amount is the order's own
         // stored total, so the receipt covers the order exactly as the gateway reported it.
         if (importedReceipt) {
