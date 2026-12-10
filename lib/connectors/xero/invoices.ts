@@ -141,7 +141,7 @@ export function salesInvoiceRoundingInput(data: InvoiceData): Omit<XeroRoundingP
     if (parts) for (const part of parts) extraLines.push({ quantity: 1, unitAmount: -part.amount, taxType: part.taxType })
     else extraLines.push({ quantity: 1, unitAmount: -data.discountAmount, taxType: data.discountTaxType })
   }
-  return { lines: data.lines, extraLines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, currency: data.currency }
+  return { lines: data.lines, extraLines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null }
 }
 
 export function buildSalesInvoicePayload(

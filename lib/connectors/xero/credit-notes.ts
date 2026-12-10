@@ -90,7 +90,7 @@ export async function pushCreditNote(
     currency: data.currency, baseCurrency, rateToBase: data.currencyRateToBase, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}`,
   })
   if (rateProblem) return { success: false, error: rateProblem }
-  const rounding = await resolveUnitDpRoundingAccount({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, currency: data.currency, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
+  const rounding = await resolveUnitDpRoundingAccount({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (!rounding.ok) return { success: false, error: rounding.error }
 
   // THE COUPON DISCOUNT SHAPE (credit note recorded in it): a line that hands back a share of the coupon discount returns it on the discount account, the document's total and tax unchanged.
@@ -149,7 +149,7 @@ export async function pushCreditNote(
   })
   // The coupon discount lines follow the goods lines (the first `data.lines.length` items stay the IMS lines, in order). The rounding plan below is of the NETTED lines: the pair's total is theirs.
   for (const split of couponSplits) lineItems.push(split.discountLine)
-  const roundingLine = planXeroRoundingLine({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, currency: data.currency, account: rounding.account, rateOf: rounding.rateOf, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
+  const roundingLine = planXeroRoundingLine({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), orderTotal: data.orderTotal ?? null, account: rounding.account, rateOf: rounding.rateOf, what: `Credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (roundingLine) lineItems.push(roundingLine)
   assertXeroLineQuantitiesKept(data.lines, lineItems)
 
@@ -373,7 +373,7 @@ export function buildXeroPurchaseCreditNote(
       if (line.itemCode) xeroLine.ItemCode = line.itemCode
       return xeroLine
   })
-  const roundingLine = planXeroRoundingLine({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), currency: data.currency, account: roundingAccount, rateOf: taxRateOf, what: `Supplier credit note ${data.creditNoteNumber ?? '(no number)'}` })
+  const roundingLine = planXeroRoundingLine({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), account: roundingAccount, rateOf: taxRateOf, what: `Supplier credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (roundingLine) lineItems.push(roundingLine)
   assertXeroLineQuantitiesKept(data.lines, lineItems)
   const creditNote: Record<string, unknown> = {
@@ -624,7 +624,7 @@ export async function pushPurchaseCreditNote(
     currency: data.currency, baseCurrency, rateToBase: data.currencyRateToBase, what: `Supplier credit note ${data.creditNoteNumber ?? '(no number)'}`,
   })
   if (rateProblem) return { success: false, error: rateProblem }
-  const rounding = await resolveUnitDpRoundingAccount({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), currency: data.currency, what: `Supplier credit note ${data.creditNoteNumber ?? '(no number)'}` })
+  const rounding = await resolveUnitDpRoundingAccount({ lines: data.lines, lineAmountsIncludeTax: Boolean(data.lineAmountsIncludeTax), what: `Supplier credit note ${data.creditNoteNumber ?? '(no number)'}` })
   if (!rounding.ok) return { success: false, error: rounding.error }
 
   const contactResult = await findOrCreateContact(data.contactName, data.contactEmail, true, { supplierId: opts.supplierId })

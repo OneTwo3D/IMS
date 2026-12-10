@@ -88,7 +88,7 @@ export function buildPurchaseBillPayload(
     if (line.itemCode) xeroLine.ItemCode = line.itemCode
     return xeroLine
   })
-  const roundingLine = planXeroRoundingLine({ lines: effectiveLines, lineAmountsIncludeTax: false, currency: data.currency, account: roundingAccount, rateOf: taxRateOf, what: `Purchase bill ${data.invoiceNumber ?? '(no number)'}` })
+  const roundingLine = planXeroRoundingLine({ lines: effectiveLines, lineAmountsIncludeTax: false, account: roundingAccount, rateOf: taxRateOf, what: `Purchase bill ${data.invoiceNumber ?? '(no number)'}` })
   if (roundingLine) lineItems.push(roundingLine)
   assertXeroLineQuantitiesKept(data.lines, lineItems)
 
@@ -127,7 +127,7 @@ async function preparePurchaseBillPayload(
     currency: data.currency, baseCurrency, rateToBase: data.currencyRateToBase, what: `Purchase bill ${data.invoiceNumber ?? '(no number)'}`,
   })
   if (rateProblem) return { success: false, error: rateProblem }
-  const rounding = await resolveUnitDpRoundingAccount({ lines: billEffectiveLines(data), lineAmountsIncludeTax: false, currency: data.currency, what: `Purchase bill ${data.invoiceNumber ?? '(no number)'}` })
+  const rounding = await resolveUnitDpRoundingAccount({ lines: billEffectiveLines(data), lineAmountsIncludeTax: false, what: `Purchase bill ${data.invoiceNumber ?? '(no number)'}` })
   if (!rounding.ok) return { success: false, error: rounding.error }
 
   // Find or create the supplier contact

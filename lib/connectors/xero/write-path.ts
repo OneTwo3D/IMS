@@ -1,4 +1,4 @@
-import { currencyMinorUnits, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { reconciliationBound } from '@/lib/domain/sales/sales-invoice-reconciliation'
 
 /**
@@ -50,26 +50,17 @@ export function xeroUnitDpFields(quantity: number, unitAmount: number): { Quanti
 }
 
 /** A line's discount as the connector sends it (DiscountAmount, whole pennies). */
-const sentDiscount = (l: { discountAmount?: number | null }, dp = 2): Decimal =>
-  l.discountAmount && l.discountAmount > 0 ? toDecimal(Math.round(l.discountAmount * 10 ** dp) / 10 ** dp) : toDecimal(0)
-
-/**
- * The decimal places Xero rounds a line amount, its tax and the document total to: the document currency's minor units (none for JPY, three for KWD, four for CLF/UYW; the same
- * fact the bill VAT path already relies on). A document that names no currency keeps the original two decimals, so every caller that does not pass one behaves exactly as before.
- */
-export function xeroAmountDp(currency?: string | null): number {
-  return currency ? currencyMinorUnits(currency) : 2
-}
+const sentDiscount = (l: { discountAmount?: number | null }): Decimal =>
+  l.discountAmount && l.discountAmount > 0 ? toDecimal(Math.round(l.discountAmount * 100) / 100) : toDecimal(0)
 
 /** What the IMS lines total, less what Xero will total them to at unitdp=4 (each line rounded to 2dp, as Xero does). Zero when 4dp reproduces every line. The LINE AMOUNTS only: tax is `planXeroRoundingLine`'s business. */
-export function unitDpLineGap(lines: readonly PricedLine[], currency?: string | null): Decimal {
-  const dp = xeroAmountDp(currency)
+export function unitDpLineGap(lines: readonly PricedLine[]): Decimal {
   let gap = toDecimal(0)
   for (const l of lines) {
     const q = toDecimal(l.quantity)
-    const d = sentDiscount(l, dp)
-    const intended = roundQuantity(q.mul(toDecimal(l.unitAmount)).sub(d), dp)
-    const asXeroSees = roundQuantity(q.mul(roundQuantity(l.unitAmount, XERO_UNIT_DP)).sub(d), dp)
+    const d = sentDiscount(l)
+    const intended = roundQuantity(q.mul(toDecimal(l.unitAmount)).sub(d), 2)
+    const asXeroSees = roundQuantity(q.mul(roundQuantity(l.unitAmount, XERO_UNIT_DP)).sub(d), 2)
     gap = gap.add(intended.sub(asXeroSees))
   }
   return gap
@@ -79,8 +70,8 @@ export function unitDpLineGap(lines: readonly PricedLine[], currency?: string | 
  * True when 4dp changes the amount of ANY single line. This, not a zero SUM of the gaps, decides whether the document total has to be predicted: gaps of +0.03 on a 20% line and
  * -0.03 on a 0% line sum to zero but leave Xero's total (tax included) a penny off. Only when no line changes at all is the prediction (and the settings and rate-list reads) skipped.
  */
-export function unitDpChangesAnyLine(lines: readonly PricedLine[], currency?: string | null): boolean {
-  return lines.some((l) => !unitDpLineGap([l], currency).isZero())
+export function unitDpChangesAnyLine(lines: readonly PricedLine[]): boolean {
+  return lines.some((l) => !unitDpLineGap([l]).isZero())
 }
 
 /**
@@ -108,17 +99,16 @@ type Predicted = { ok: true; total: Decimal } | { ok: false; why: string }
  * round2(LineAmount - LineAmount / (1 + rate)) out of the LineAmount, so the total is the sum of the line amounts and no rate is needed.
  * A rate that is not known (not in the stored list, or a multi-component type this model does not carry) makes an Exclusive total unpredictable.
  */
-export function predictXeroDocumentTotal(lines: readonly XeroTotalLine[], inclusive: boolean, rateOf: XeroTaxRateOf | undefined, currency?: string | null): Predicted {
-  const dp = xeroAmountDp(currency)
+export function predictXeroDocumentTotal(lines: readonly XeroTotalLine[], inclusive: boolean, rateOf: XeroTaxRateOf | undefined): Predicted {
   let total = toDecimal(0)
   for (const l of lines) {
-    const amount = roundQuantity(toDecimal(l.quantity).mul(toDecimal(l.unitAmount)).sub(sentDiscount(l, dp)), dp)
+    const amount = roundQuantity(toDecimal(l.quantity).mul(toDecimal(l.unitAmount)).sub(sentDiscount(l)), 2)
     total = total.add(amount)
     if (inclusive) continue
     const type = (l.taxType ?? '').trim()
     const rate = type === 'NONE' ? 0 : type === '' ? null : (rateOf?.(type) ?? null)
     if (rate === null) return { ok: false, why: `the tax rate of ${type === '' ? 'a line with no tax type' : `tax type ${type}`} is not known (it is not in the stored Xero tax-rate list, or it has several components), so the tax Xero will compute cannot be predicted.` }
-    total = total.add(roundQuantity(amount.mul(toDecimal(rate)).div(100), dp))
+    total = total.add(roundQuantity(amount.mul(toDecimal(rate)).div(100), 2))
   }
   return { ok: true, total }
 }
@@ -132,8 +122,6 @@ export type XeroRoundingPlanInput = {
   rateOf?: XeroTaxRateOf
   account: string | null | undefined
   what: string
-  /** The document currency: sizes every rounding step at its minor units (see `xeroAmountDp`). Absent = two decimals, as before. */
-  currency?: string | null
   /**
    * The IMS ORDER TOTAL the document must come to (owner decision on o3d-hqvrp.389). When set, the adjustment targets this figure instead of the total IMS's own per-line model
    * predicts: Xero rounds tax per line while the order total is worked out for the whole order, so the two can differ by a few pennies even with no 4dp loss, and a full payment
@@ -149,7 +137,7 @@ function adjustmentCap(input: XeroRoundingPlanInput): Decimal {
   for (const l of input.lines) {
     const type = (l.taxType ?? '').trim()
     const rate = input.lineAmountsIncludeTax || type === 'NONE' ? 0 : (input.rateOf?.(type) ?? 0)
-    cap = cap.add(toDecimal(Math.abs(l.quantity)).mul('0.00005').mul(toDecimal(1).add(toDecimal(rate).div(100)))).add(toDecimal(2).div(toDecimal(10).pow(xeroAmountDp(input.currency))))
+    cap = cap.add(toDecimal(Math.abs(l.quantity)).mul('0.00005').mul(toDecimal(1).add(toDecimal(rate).div(100)))).add('0.02')
   }
   return cap
 }
@@ -162,32 +150,31 @@ function adjustmentCap(input: XeroRoundingPlanInput): Decimal {
  * Returns null when Xero's total already equals the IMS total (no account is needed then).
  */
 export function planXeroRoundingLine(input: XeroRoundingPlanInput): Record<string, unknown> | null {
-  const { lines, extraLines = [], lineAmountsIncludeTax: inclusive, rateOf, what, currency } = input
-  const dp = xeroAmountDp(currency)
+  const { lines, extraLines = [], lineAmountsIncludeTax: inclusive, rateOf, what } = input
   const targetsOrderTotal = typeof input.orderTotal === 'number' && Number.isFinite(input.orderTotal)
-  if (!targetsOrderTotal && !unitDpChangesAnyLine(lines, currency)) return null
+  if (!targetsOrderTotal && !unitDpChangesAnyLine(lines)) return null
   const toTotalLine = (l: PricedLine & { taxType?: string | null }, unit: number): XeroTotalLine => ({ quantity: l.quantity, unitAmount: unit, taxType: l.taxType, discountAmount: l.discountAmount })
   const imsSide = [...lines.map((l) => toTotalLine(l, l.unitAmount)), ...extraLines]
   const xeroSide = [...lines.map((l) => toTotalLine(l, xeroUnitDpFields(l.quantity, l.unitAmount).UnitAmount)), ...extraLines]
-  const imsPredicted = predictXeroDocumentTotal(imsSide, inclusive, rateOf, currency)
-  const xero = predictXeroDocumentTotal(xeroSide, inclusive, rateOf, currency)
+  const imsPredicted = predictXeroDocumentTotal(imsSide, inclusive, rateOf)
+  const xero = predictXeroDocumentTotal(xeroSide, inclusive, rateOf)
   // Aimed at the order total, a document whose tax cannot be predicted and whose lines lose nothing at 4dp is left as it always was (nothing to adjust that we can measure).
-  if (targetsOrderTotal && !unitDpChangesAnyLine(lines, currency) && (!imsPredicted.ok || !xero.ok)) return null
+  if (targetsOrderTotal && !unitDpChangesAnyLine(lines) && (!imsPredicted.ok || !xero.ok)) return null
   if (!imsPredicted.ok) throw new XeroRoundingUnreconcilableError(what, imsPredicted.why)
   if (!xero.ok) throw new XeroRoundingUnreconcilableError(what, xero.why)
-  const ims = targetsOrderTotal ? { ok: true as const, total: roundQuantity(toDecimal(input.orderTotal as number), dp) } : imsPredicted
-  const adjustment = roundQuantity(ims.total.sub(xero.total), dp)
+  const ims = targetsOrderTotal ? { ok: true as const, total: roundQuantity(toDecimal(input.orderTotal as number), 2) } : imsPredicted
+  const adjustment = roundQuantity(ims.total.sub(xero.total), 2)
   if (adjustment.isZero()) return null
   const cap = targetsOrderTotal ? adjustmentCap(input).add(reconciliationBound(lines.length + extraLines.length)) : adjustmentCap(input)
   if (adjustment.abs().gt(cap)) {
-    throw new XeroRoundingUnreconcilableError(what, `Xero would total it ${xero.total.toFixed(dp)} against the order's ${ims.total.toFixed(dp)}, a difference of ${adjustment.toFixed(dp)} that four-decimal unit prices and per-line tax rounding cannot explain.${targetsOrderTotal ? ' It is beyond the reconciliation tolerance, so the order total and the document disagree by more than rounding.' : ''}`)
+    throw new XeroRoundingUnreconcilableError(what, `Xero would total it ${xero.total.toFixed(2)} against the order's ${ims.total.toFixed(2)}, a difference of ${adjustment.toFixed(2)} that four-decimal unit prices and per-line tax rounding cannot explain.${targetsOrderTotal ? ' It is beyond the reconciliation tolerance, so the order total and the document disagree by more than rounding.' : ''}`)
   }
   const account = input.account?.trim() ?? ''
-  if (!account) throw new XeroRoundingAccountMissingError(what, adjustment.toFixed(dp))
+  if (!account) throw new XeroRoundingAccountMissingError(what, adjustment.toFixed(2))
   const line = { Description: 'Rounding adjustment', Quantity: 1, UnitAmount: adjustment.toNumber(), AccountCode: account, TaxType: 'NONE' }
-  const after = predictXeroDocumentTotal([...xeroSide, { quantity: 1, unitAmount: line.UnitAmount, taxType: 'NONE' }], inclusive, rateOf, currency)
+  const after = predictXeroDocumentTotal([...xeroSide, { quantity: 1, unitAmount: line.UnitAmount, taxType: 'NONE' }], inclusive, rateOf)
   if (!after.ok || !after.total.eq(ims.total)) {
-    throw new XeroRoundingUnreconcilableError(what, `with a rounding adjustment of ${adjustment.toFixed(dp)} Xero would still total it ${after.ok ? after.total.toFixed(dp) : 'differently'} against the order's ${ims.total.toFixed(dp)}.`)
+    throw new XeroRoundingUnreconcilableError(what, `with a rounding adjustment of ${adjustment.toFixed(2)} Xero would still total it ${after.ok ? after.total.toFixed(2) : 'differently'} against the order's ${ims.total.toFixed(2)}.`)
   }
   return line
 }

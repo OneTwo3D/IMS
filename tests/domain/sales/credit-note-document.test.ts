@@ -8,8 +8,10 @@ import {
   postedLineVatRate,
   predictedPostedTotal,
   CreditNotePostingUnprovableError,
+  schemePostedPayloadLines,
 } from '@/lib/domain/sales/credit-note-document'
 import { predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
+import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { creditNoteAmounts } from '@/lib/domain/sales/sales-order-money-view'
 
 function render(payloadLines: Array<Record<string, unknown>>, currency = 'GBP', includeTax = false) {
@@ -155,21 +157,15 @@ test('scheme credit note needing a unit-price adjustment: the goods line posts o
   assert.equal(render(stale).rows.at(-1)?.net, 0.02)
 })
 
-test('the rounding row is sized at the currency minor units: 0dp JPY, 3dp KWD, 4dp CLF; GBP is unchanged', () => {
-  // JPY: 3 x 33.4 = 100.2 at 0dp is 100 (IMS holds the line at 100.2 -> 100, Xero sees the same): nothing to adjust, figures whole.
-  const jpy = render([line(0.1, 33.4, 'Widget', 3, 'OUTPUT2')], 'JPY')
-  assert.equal(jpy.digits, 0)
-  assert.equal(jpy.rows.length, 1)
-  assert.deepEqual(jpy.total, { net: 100, vat: 10, gross: 110 })
-  // KWD: 300 x 0.333342 = 100.0026 -> 100.003 (3dp); at 4dp Xero holds 300 x 0.3333 = 99.99. The gap is 0.013, not the 0.01 a two-decimal model would give.
-  const kwd = render([line(0, 0.333342, 'Widget', 300, 'ZERO')], 'KWD')
-  assert.equal(kwd.digits, 3)
-  assert.deepEqual(kwd.rows.map((r) => [r.description, r.net]), [['Widget', 99.99], ['Rounding adjustment', 0.013]])
-  assert.equal(kwd.total.gross, 100.003)
-  // CLF (4dp): 3 x 0.33336666 = 1.00009998 -> 1.0001; Xero holds 3 x 0.3334 = 1.0002 at 4dp: the row is -0.0001.
-  const clf = render([line(0, 0.33336666, 'Widget', 3, 'ZERO')], 'CLF')
-  assert.equal(clf.digits, 4)
-  assert.deepEqual(clf.rows.map((r) => [r.description, r.net]), [['Widget', 1.0002], ['Rounding adjustment', -0.0001]])
-  // GBP parity with the two-decimal model.
-  assert.deepEqual(render([line(0.2, 0.33342, 'Widget', 300, 'OUTPUT2')]).total, { net: 100.04, vat: 20, gross: 120.04 })
+test('a scheme credit note queued before the rate was re-frozen (pre-treatment 0.2 still on the retyped line) prints the same 0% Rounding row as a new one', () => {
+  const old = [
+    { ...line(0.2, 0.33342, 'Widget', 300, 'TAX131') },
+    { refundLineId: 'v', description: 'IOSS VAT refunded', quantity: 1, unitAmount: 20, noTaxKind: 'eu-vat-recovery', taxType: 'NONE', taxRatePosted: 0.2 },
+  ]
+  const marker = { [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: true, document: 'credit-note', route: 'scheme' } }
+  const m = render(schemePostedPayloadLines(marker, old))
+  assert.deepEqual(m.rows.map((r) => [r.description, r.net, r.vat]), [['Widget', 100.02, 0], ['IOSS VAT refunded', 0, 20], ['Rounding adjustment', 0.01, 0]])
+  // a payload without the scheme marker is left alone
+  assert.deepEqual(schemePostedPayloadLines({}, old), old)
+  assert.deepEqual(schemePostedPayloadLines(null, old), old)
 })

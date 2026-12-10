@@ -1,5 +1,5 @@
-### Xero rounding adjustment uses the currency's minor units (accounting)
-- The "Rounding adjustment" planner and the predicted Xero document total now round line amounts, per-line tax and the adjustment to the document currency's minor unit (0 for JPY, 3 for KWD, 4 for CLF/UYW) instead of always two decimals. Two-decimal currencies, and any document that names no currency, behave exactly as before.
-- A scheme (IOSS/VOEC/DDP) credit note now freezes the rate its lines actually post with (0%, the zero-rated scheme type or No VAT) on the payload line, so the credit-note PDF's Rounding row and total match the posted credit note instead of being sized at the pre-treatment VAT rate.
+### Scheme credit-note PDF: Rounding row sized at the posted 0% rate (accounting)
+- An EU scheme (IOSS/VOEC/DDP) credit note's PDF sized its Rounding row and total with the pre-treatment VAT rate on lines that post on the 0% scheme type. The treatment now freezes the posted rate (0) on those lines, and the PDF reads every credit note carrying the scheme marker as 0%, so credit notes queued earlier print the same as new ones.
+- The Xero rounding planner is unchanged: amounts stay modelled at two decimals for every currency until Xero's handling of 0/3/4-decimal currencies is verified live.
 
 Docs: help-docs/xero-sync.md (rounding adjustment on documents).

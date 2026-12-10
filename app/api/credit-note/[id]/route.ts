@@ -8,7 +8,7 @@ import { getBranding, createPdfDocument, drawHeader, drawTable, drawFooter, draw
 import { drawTotalsRows } from '@/lib/pdf-order-money'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
-import { type CreditNoteDocumentModel, CreditNoteDocumentRefusedError, draftCreditNoteModel, postedCreditNoteModel, postedLineVatRate } from '@/lib/domain/sales/credit-note-document'
+import { type CreditNoteDocumentModel, CreditNoteDocumentRefusedError, draftCreditNoteModel, postedCreditNoteModel, postedLineVatRate, schemePostedPayloadLines } from '@/lib/domain/sales/credit-note-document'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { refusedCreditNoteError } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -77,7 +77,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     select: { payload: true },
   })
   const payload = syncRow?.payload && typeof syncRow.payload === 'object' && !Array.isArray(syncRow.payload) ? (syncRow.payload as Record<string, unknown>) : null
-  const payloadLines = payload && Array.isArray(payload.lines) ? (payload.lines as Array<{ refundLineId?: unknown; taxRatePosted?: unknown; taxType?: unknown; description?: unknown; quantity?: unknown; unitAmount?: unknown; noTaxKind?: unknown }>) : []
+  const rawPayloadLines = payload && Array.isArray(payload.lines) ? (payload.lines as Array<{ refundLineId?: unknown; taxRatePosted?: unknown; taxType?: unknown; description?: unknown; quantity?: unknown; unitAmount?: unknown; noTaxKind?: unknown }>) : []
+  const payloadLines = schemePostedPayloadLines(payload, rawPayloadLines)
   const posted = payload !== null && payloadLines.length > 0 && refusedCreditNoteError(payload) === null
 
   const orderRate = so.taxRatePercent != null ? Number(so.taxRatePercent) : null
