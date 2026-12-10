@@ -110,6 +110,8 @@ const model = (name: string) => ({
 const client: Record<string, unknown> = new Proxy({}, {
   get(_target, prop: string) {
     if (prop === 'activityLog') return activityLog
+    // The only raw reads this reset may issue here: the attachment queue's order lock (queueOrderAttachmentFilesInTx) and the queue drain's due-select; anything else fails the test.
+    if (prop === '$queryRaw') return async (strings: TemplateStringsArray) => { const sql = strings.join('?'); assert.match(sql, /^\s*(SELECT id FROM "(sales|purchase)_orders" FOR UPDATE|SELECT stored_name FROM "order_attachment_file_deletions" WHERE queued_at <= [\s\S]*FOR UPDATE SKIP LOCKED)\s*$/, 'unexpected raw query in the reset'); return [] }
     if (prop === '$transaction') return async (fn: (tx: unknown) => Promise<unknown>) => fn(client)
     if (prop === 'then') return undefined
     return model(prop)

@@ -89,6 +89,8 @@ const client: Record<string, unknown> = new Proxy({}, {
   get(_target, prop: string) {
     // The shared lock of the WooCommerce tax-rate apply (lockStorefrontMappingWrites): a statement, not a row acquisition.
     if (prop === '$executeRaw') return async () => 0
+    // The only raw reads this reset may issue here: the attachment queue's order lock (queueOrderAttachmentFilesInTx) and the queue drain's due-select; anything else fails the test.
+    if (prop === '$queryRaw') return async (strings: TemplateStringsArray) => { const sql = strings.join('?'); assert.match(sql, /^\s*(SELECT id FROM "(sales|purchase)_orders" FOR UPDATE|SELECT stored_name FROM "order_attachment_file_deletions" WHERE queued_at <= [\s\S]*FOR UPDATE SKIP LOCKED)\s*$/, 'unexpected raw query in the reset'); return [] }
     if (prop === '$transaction') {
       return async (fn: (tx: unknown) => Promise<unknown>) => {
         depth += 1
