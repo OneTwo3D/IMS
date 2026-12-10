@@ -89,6 +89,8 @@ const client: Record<string, unknown> = new Proxy({}, {
   get(_target, prop: string) {
     // The shared lock of the WooCommerce tax-rate apply (lockStorefrontMappingWrites): a statement, not a row acquisition.
     if (prop === '$executeRaw') return async () => 0
+    // The attachment queue's order lock (queueOrderAttachmentFilesInTx): a row lock with no result the reset reads.
+    if (prop === '$queryRaw') return async () => []
     if (prop === '$transaction') {
       return async (fn: (tx: unknown) => Promise<unknown>) => {
         depth += 1

@@ -110,6 +110,7 @@ const model = (name: string) => ({
 const client: Record<string, unknown> = new Proxy({}, {
   get(_target, prop: string) {
     if (prop === 'activityLog') return activityLog
+    if (prop === '$queryRaw') return async () => []
     if (prop === '$transaction') return async (fn: (tx: unknown) => Promise<unknown>) => fn(client)
     if (prop === 'then') return undefined
     return model(prop)
