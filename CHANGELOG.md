@@ -18,6 +18,7 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 - **Nothing to switch on or off.** No new system switch ships in this release.
 - **Rollback:** the columns are additive and unused by older builds, so rolling the code back is safe without reversing the migration.
 - **New "Fetch rates now" button** on Settings > Accounting > FX Rates: runs the existing source-aware FX refresh on demand (read-only against the store when Aelia is the source) and reports per currency why no rate could be stored. Administrators with the company-settings permission only.
+- **Optional, at go-live: set the WooCommerce stock baseline** (Sync > Products, under the stock push) to when opening stock was counted, as an ISO timestamp with Z or an offset. Leave it empty if unsure; empty keeps today's behaviour. Needs the company-settings permission and a fresh sign-in.
 - **Xero rounding is NOT changed.** Amounts stay modelled at two decimals for every currency, including 0/3/4-decimal currencies, until Xero's handling is verified live. Only the scheme credit-note PDF Rounding row changed.
 
 ### Scheme credit-note PDF: Rounding row sized at the posted 0% rate (accounting)
@@ -70,6 +71,11 @@ Docs: docs/development.md (cleanup of test-started clusters; pruning the tsx cac
 - Shipments with no late cost, shipments already journaled and sites without a Stock in Transit account post exactly as before. Adds three nullable columns on shipments (no backfill).
 
 Docs: help-docs/xero-sync.md (Group B section).
+
+### WooCommerce stock push: completed-history read can be bounded for stores that do not import completed orders (woocommerce)
+- New optional setting **Stock baseline** (Sync > Products, under the stock push, own Save baseline button, company-settings permission and recent sign-in, ISO timestamp with explicit offset): when IMS stock was counted or opened for the store. Changing it makes IMS re-read all completed orders. It is inert until set: with no baseline nothing changes. Once set, a completed WooCommerce order that IMS never imported and that WooCommerce completed before the baseline no longer stops the covered-history boundary from being proven, so poll-mode stores stop rereading all completed history on every push (such an order is still charged on the run that reads it). A missing completion date still blocks. An unbounded completed read that fails for a structural reason (page ceiling, no total from WooCommerce) is retried at most every 6 hours; one that fails because orders changed during it is retried on the next push. Still fail-closed, nothing new is written to WooCommerce.
+
+Docs: help-docs/woocommerce.md (Stock baseline).
 
 ## 5.8.0 - 2026-12-09
 

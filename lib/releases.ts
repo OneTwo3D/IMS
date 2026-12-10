@@ -18,7 +18,7 @@ export const RELEASES: AppRelease[] = [
     date: '2026-12-10',
     title: 'Late landed cost on a not-yet-journaled shipment clears Stock in Transit, FX rates can be fetched on demand, and a batch of race and wording fixes',
     summary: 'Release with one operator action: run the migration (1, additive: three nullable columns on shipments, no data rewrite). Nothing to switch. Rolling the code back is safe without reversing the migration. Xero non-2dp rounding is unchanged.',
-    userMessage: 'IMS 5.9 fixes the Xero daily batch so a late landed cost on sold units of a not-yet-journaled shipment clears Stock in Transit, adds a Fetch rates now button on the FX Rates page, and closes several race conditions (order attachments, warehouse create, WooCommerce reconcile). Administrators: run the one additive migration; there is nothing to switch on.',
+    userMessage: 'IMS 5.9 fixes the Xero daily batch so a late landed cost on sold units of a not-yet-journaled shipment clears Stock in Transit, adds a Fetch rates now button on the FX Rates page, and closes several race conditions (order attachments, warehouse create, WooCommerce reconcile). WooCommerce stock push gains an optional Stock baseline setting. Administrators: run the one additive migration; there is nothing to switch on.',
     userHighlights: [
       'Accounting: late freight or additional cost on units already sold, before the shipment is journaled, now clears Stock in Transit in the daily Xero batch.',
       'Settings: Settings > Accounting > FX Rates has a Fetch rates now button that refreshes rates on demand and says why a currency could not be rated.',
@@ -34,6 +34,7 @@ export const RELEASES: AppRelease[] = [
       'Nothing to switch on or off: no new system switch ships in this release.',
       'Rollback: the columns are additive and unused by older builds, so rolling the code back is safe without reversing the migration.',
       'New Fetch rates now button on Settings > Accounting > FX Rates (administrators with the company-settings permission): runs the existing FX refresh on demand and reports per currency why no rate could be stored.',
+      'Optional, at go-live: set the WooCommerce stock baseline (Sync > Products, under the stock push) to when opening stock was counted, as an ISO timestamp with Z or an offset. Leave it empty if unsure; empty keeps today\'s behaviour. Needs the company-settings permission and a fresh sign-in.',
       'Xero rounding for non-2dp (0/3/4-decimal) currencies was NOT changed: amounts stay modelled at two decimals until Xero\'s handling is verified live.',
     ],
   },
