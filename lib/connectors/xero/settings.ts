@@ -27,6 +27,10 @@ export type XeroSettings = {
   xero_shipping_account: string
   xero_discount_account: string
   xero_cogs_account: string
+  /** Comma-separated warranty coupon codes (case-insensitive); empty = warranty handling off. See lib/domain/accounting/warranty-coupons.ts. */
+  xero_warranty_coupon_codes: string
+  /** Account a warranty line's dispatch cost is debited to instead of COGS; blank reads as 360. */
+  xero_warranty_cost_account: string
   xero_inventory_revaluation_account: string
   xero_inventory_account: string
   xero_allocated_inventory_account: string
@@ -78,6 +82,7 @@ export const XERO_SETTING_KEYS = [
   'xero_sync_attach_pdf',
   'xero_sales_account', 'xero_shipping_account', 'xero_discount_account',
   'xero_cogs_account', 'xero_inventory_revaluation_account',
+  'xero_warranty_coupon_codes', 'xero_warranty_cost_account',
   'xero_inventory_account', 'xero_allocated_inventory_account',
   'xero_unearned_revenue_account',
   'xero_transit_account',
@@ -119,6 +124,8 @@ const XERO_DEFAULTS: XeroSettings = {
   xero_shipping_account: '',
   xero_discount_account: '',
   xero_cogs_account: '',
+  xero_warranty_coupon_codes: '',
+  xero_warranty_cost_account: '360',
   xero_inventory_revaluation_account: '',
   xero_inventory_account: '',
   xero_allocated_inventory_account: '',

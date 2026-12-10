@@ -589,3 +589,32 @@ test('9x6wk L4: with no shipping line on the payload the shipping method fields 
   const withShipping = ok(planUnpaidRewrite(input()))
   assert.equal(withShipping.order.shippingService, 'Flat')
 })
+
+// Warranty replacement stamp (lib/domain/accounting/warranty-coupons.ts): re-derived by the rewrite with the importer's own rule.
+test('warranty stamp: WooCommerce adds a warranty coupon to an unpaid order, so the fully discounted line is stamped and the change is not an echo', () => {
+  const free: Item = { ...A, subtotal: '20.00', total: '0.00', tax: '0.00' }
+  const base = input({ items: [free, B], storedOver: { lines: [{ ...storedLine(free, 'l-red'), warrantyReplacement: false }, storedLine(B, 'l-blu')] } })
+  const withCoupon = { ...base, warranty: { codes: ['warranty-free'], couponCodes: ['Warranty-Free'] } }
+  const plan = ok(planUnpaidRewrite(withCoupon))
+  const red = plan.lines.update.find((l) => l.lineId === 'l-red')!
+  assert.equal(red.data.warrantyReplacement, true)
+  assert.equal(plan.lines.update.find((l) => l.lineId === 'l-blu')!.data.warrantyReplacement, false, 'the paid line is never stamped')
+  assert.equal(plan.unchanged, false, 'a stamp that differs from the stored one is a change')
+})
+
+test('warranty stamp: the coupon removed in WooCommerce clears the stamp on a line that is now charged for; nothing configured stamps nothing', () => {
+  const charged = input({ storedOver: { lines: [{ ...storedLine(A, 'l-red'), warrantyReplacement: true }, storedLine(B, 'l-blu')] } })
+  const plan = ok(planUnpaidRewrite({ ...charged, warranty: { codes: ['warranty-free'], couponCodes: [] } }))
+  assert.equal(plan.lines.update.find((l) => l.lineId === 'l-red')!.data.warrantyReplacement, false)
+  assert.equal(plan.unchanged, false)
+  assert.equal(ok(planUnpaidRewrite(input())).lines.update.every((l) => l.data.warrantyReplacement === false), true, 'no warranty input: unchanged behaviour')
+})
+
+test('warranty stamp after an IMS edit: kept only while the line stays discounted to nothing', async () => {
+  const { warrantyStampAfterEdit, deriveWarrantyStamp } = await import('@/lib/domain/accounting/warranty-coupons')
+  assert.equal(warrantyStampAfterEdit({ wasWarranty: true, qty: 2, unitPriceForeign: 100, discountAmount: 200, couponDiscountAmount: 200 }), true)
+  assert.equal(warrantyStampAfterEdit({ wasWarranty: true, qty: 2, unitPriceForeign: 100, discountAmount: 0, couponDiscountAmount: 0 }), false, 'charged for: cleared')
+  assert.equal(warrantyStampAfterEdit({ wasWarranty: true, qty: 2, unitPriceForeign: 100, discountAmount: 200, couponDiscountAmount: 0 }), false, 'a hand discount is not the coupon')
+  assert.equal(warrantyStampAfterEdit({ wasWarranty: false, qty: 2, unitPriceForeign: 100, discountAmount: 200, couponDiscountAmount: 200 }), false, 'an edit never creates a stamp')
+  assert.equal(deriveWarrantyStamp({ orderHasWarrantyCoupon: true, isFeeLine: true, qty: 1, unitPriceForeign: 10, discountAmount: 10 }), false, 'a fee line is never warranty')
+})

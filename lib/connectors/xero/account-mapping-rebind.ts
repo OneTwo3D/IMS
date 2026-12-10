@@ -48,7 +48,7 @@
  * next one is added to it rather than discovered):
  *
  *   settings
- *     xero_*_account (22 roles)                         CLEAR on known change   (XERO_ACCOUNT_ROLE_KEYS)
+ *     xero_*_account (23 roles)                         CLEAR on known change   (XERO_ACCOUNT_ROLE_KEYS)
  *     accounting_payment_account_map                    CLEAR                   (Xero bank-account ids)
  *     accounting_reverse_charge_sales_tax_type          CLEAR                   (Xero tax-type code)
  *     accounting_reverse_charge_purchase_tax_type       CLEAR                   (Xero tax-type code)

@@ -226,7 +226,11 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
   // deleting the refund simply takes it out of the batch's reading; once the batch has booked it (a sub-ledger row keyed on the refund), it is posted.
   if (refund.returnCostSplit !== null) {
     const booked = await tx.cogsSubledgerMovement.count({ where: { sourceRef: refund.id, idempotencyKey: { startsWith: 'refund-unjournaled-return:' } } })
-    if (booked > 0) refusals.push(refundDeleteRefusals.journalUnsupported('returned-stock cost already booked by the daily batch'))
+    // The sub-ledger row is not proof enough: an all-warranty return books DR Inventory / CR warranty account and its COGS row is zero (never written). Group B books the credit in the same
+    // transaction that journals the shipment, so a split shipment that is now journaled has been booked.
+    const splitShipmentIds = (Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string }> : []).flatMap((part) => (part?.shipmentId ? [part.shipmentId] : []))
+    const journaledSplitShipments = splitShipmentIds.length === 0 ? 0 : await tx.shipment.count({ where: { id: { in: splitShipmentIds }, shipmentJournalDate: { not: null } } })
+    if (booked > 0 || journaledSplitShipments > 0) refusals.push(refundDeleteRefusals.journalUnsupported('returned-stock cost already booked by the daily batch'))
   }
 
   // The other refunds on the order: the status must be recomputable after this one goes.
@@ -390,12 +394,14 @@ function swappedLines(payload: Record<string, unknown>): Array<Record<string, un
 
 /** The recorded 6dp base of a COGS reversal row: the structured field, else the journal's credit lines (the reading the sub-ledger writer used). */
 function recordedCogsBase(payload: Record<string, unknown>): number | null {
+  const warrantyBase = typeof payload._cogsReversalWarrantyBase === 'number' && Number.isFinite(payload._cogsReversalWarrantyBase) ? payload._cogsReversalWarrantyBase : 0
   const structured = payload._cogsReversalBase
-  if (typeof structured === 'number' && Number.isFinite(structured) && structured > 0) return structured
+  if (typeof structured === 'number' && Number.isFinite(structured) && structured > 0) return structured - warrantyBase > 0.0000005 ? Math.round((structured - warrantyBase) * 1e6) / 1e6 : null
   const lines = Array.isArray(payload.lines) ? payload.lines : []
   let credit = 0
   for (const line of lines) {
-    if (typeof line === 'object' && line !== null && typeof (line as Record<string, unknown>).credit === 'number') credit += (line as Record<string, unknown>).credit as number
+    // A warranty-account credit is not a COGS movement.
+    if (typeof line === 'object' && line !== null && (line as Record<string, unknown>)._warranty !== true && typeof (line as Record<string, unknown>).credit === 'number') credit += (line as Record<string, unknown>).credit as number
   }
   return credit > 0 ? credit : null
 }

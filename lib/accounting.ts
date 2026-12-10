@@ -44,6 +44,8 @@ export type AccountingSettings = {
   shippingAccount: string
   discountAccount: string
   cogsAccount: string
+  /** Account a warranty replacement line's cost is booked to instead of COGS (blank = 360). Optional so settings built without it keep working. */
+  warrantyCostAccount?: string
   /**
    * Inventory-revaluation P&L account (audit-o3yb). Offsets retrospective COGS
    * corrections on goods ALREADY SOLD (consumed qty) — e.g. a freight-PO
@@ -2041,6 +2043,7 @@ export async function getAccountingSettingsFor(
         shippingAccount: xs.xero_shipping_account,
         discountAccount: xs.xero_discount_account,
         cogsAccount: xs.xero_cogs_account,
+        warrantyCostAccount: xs.xero_warranty_cost_account,
         inventoryRevaluationAccount: xs.xero_inventory_revaluation_account,
         inventoryAccount: xs.xero_inventory_account,
         allocatedInventoryAccount: xs.xero_allocated_inventory_account,

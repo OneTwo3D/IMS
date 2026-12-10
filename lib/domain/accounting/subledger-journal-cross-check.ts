@@ -146,8 +146,9 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
     if (net === null) { if (live) unreadableJournalCount += 1; continue }
     if (net === 0) {
       // Lines that name accounts but never the configured one: the account was re-bound since the journal was queued.
-      const lines = (log.payload as { lines?: Array<{ accountCode?: string }> } | null)?.lines
-      if (live && Array.isArray(lines) && lines.length > 0 && !lines.some((line) => line.accountCode === input.accountCode)) otherAccountJournalCount += 1
+      // A journal whose only cost line is a WARRANTY line (marked `_warranty`: an all-warranty refund, a warranty-only shipment day) contributes zero to COGS by design: it is not a re-bound account.
+      const lines = (log.payload as { lines?: Array<{ accountCode?: string; _warranty?: boolean }> } | null)?.lines
+      if (live && Array.isArray(lines) && lines.length > 0 && !lines.some((line) => line.accountCode === input.accountCode || line._warranty === true)) otherAccountJournalCount += 1
       continue
     }
     if (live) {

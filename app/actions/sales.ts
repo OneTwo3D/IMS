@@ -1,5 +1,6 @@
 'use server'
 
+import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { businessDateYmd } from '@/lib/business-date'
@@ -1874,7 +1875,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       }
       // THE LINES ARE EDITED IN PLACE where they continue. A continued line keeps its row, so the WooCommerce line item id (externalLineItemId) a later storefront refund names, its fee kind and its other links survive the edit;
       // only a line the operator removed is deleted and only a line added in IMS is created (it has no storefront id). Deleting and recreating every line (the first version) orphaned every later itemised refund.
-      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true }, orderBy: { id: 'asc' } })
+      const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true, warrantyReplacement: true }, orderBy: { id: 'asc' } })
       // A draft is held by nothing outside its own rows (no storefront id, no allocation, no document), so it is rewritten whole, as it always was.
       const continued = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(existingLines, input.lines)
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
@@ -1885,7 +1886,10 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           const previous = existingLines.find((l) => l.id === lineId)
           // The recorded coupon part can only shrink with the line's discount: clamped to the discount the line now has (0 when the discount is gone). NULL (a row from before the column) stays NULL unless the discount is gone.
           const couponDiscountAmount = clampCouponDiscountAmount(previous?.couponDiscountAmount ?? null, data.discountAmount)
-          await tx.salesOrderLine.update({ where: { id: lineId }, data: couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount } })
+          // A warranty replacement stamp lasts only while the line stays discounted to nothing by its coupon: an edit that charges for it (discount removed or reduced) clears it, so its cost goes back to COGS with the revenue.
+          const stillWarranty = warrantyStampAfterEdit({ wasWarranty: previous?.warrantyReplacement === true, qty: Number(data.qty), unitPriceForeign: Number(data.unitPriceForeign), discountAmount: Number(data.discountAmount ?? 0), couponDiscountAmount: Number(couponDiscountAmount ?? previous?.couponDiscountAmount ?? 0) })
+          const stamp = previous?.warrantyReplacement === true && !stillWarranty ? { warrantyReplacement: false } : {}
+          await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp } })
         }
       }
       await tx.salesOrder.update({
