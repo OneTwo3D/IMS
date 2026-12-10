@@ -5241,6 +5241,11 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         const floorNow = wmsCreateObligationFloor(connector)
         const claimFloor = paidNotBefore && floorNow ? (floorNow.getTime() > paidNotBefore.getTime() ? floorNow : paidNotBefore) : (paidNotBefore ?? floorNow)
         if (claimFloor && wmsPaidBeforeCreateFloor(fresh?.paidAt, claimFloor)) return 'REFUSED_PRE_CUTOVER'
+        // The shared create-eligibility fences (paid, ready, not fully refunded, no payment shortfall, withdrawal, settled-outside-IMS),
+        // re-proved under the lock: selection and claim cannot drift. A shortfall UPDATE or a full payment reversal (which clears paidAt)
+        // takes this row's lock, so it serialises with this claim. The floor above keeps its own refusal for orders it applies to.
+        const stillEligible = await tx.salesOrder.findFirst({ where: { id: orderId, ...WMS_CREATE_ELIGIBLE_ORDER_FENCES }, select: { id: true } })
+        if (!stillEligible) return 'SKIPPED'
 
         // o3d-d82p: a live WooCommerce withdrawal SUPPRESSION is a fulfilment
         // fence in its own right, not just an ingestion guard.
