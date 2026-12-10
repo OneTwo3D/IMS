@@ -164,8 +164,9 @@ export function completedOrdersModifiedAfter(
 }
 
 /** The stored form of the boundary: the instant, bound to the connection generation (`wc_settings_version`) it was proven under. */
-export function encodeCoveredHistoryBoundary(atMs: number, settingsVersion: string): string {
-  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion })
+export function encodeCoveredHistoryBoundary(atMs: number, settingsVersion: string, baselineMs: number | null = null): string {
+  // `b` is the stock baseline the proof was made under (null = none): the proof exempted orders completed before it, so it stands only while the baseline is unchanged.
+  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion, b: baselineMs })
 }
 
 /**
@@ -176,12 +177,15 @@ export function trustedCoveredHistoryBoundary(
   raw: string | null | undefined,
   currentSettingsVersion: string,
   resetMarker: string | null | undefined,
+  /** The CURRENT trusted stock baseline (epoch ms) or null; a boundary proven under any other baseline, moved earlier or later, is not trusted. */
+  currentBaselineMs: number | null = null,
 ): string | null {
   if (!raw) return null
   let at: string
   try {
-    const v = JSON.parse(raw) as { at?: unknown; v?: unknown }
+    const v = JSON.parse(raw) as { at?: unknown; v?: unknown; b?: unknown }
     if (typeof v.at !== 'string' || typeof v.v !== 'string' || v.v !== currentSettingsVersion) return null
+    if ((typeof v.b === 'number' ? v.b : null) !== currentBaselineMs) return null
     at = v.at
   } catch {
     return null

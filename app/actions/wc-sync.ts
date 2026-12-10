@@ -1,6 +1,7 @@
 'use server'
 
-import { WC_STOCK_BASELINE_KEY, encodeStockBaseline, trustedStockBaselineMs } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
+import { applyStockBaseline } from '@/lib/connectors/woocommerce/sync/stock-baseline'
+import { WC_STOCK_BASELINE_KEY, trustedStockBaselineMs } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
 import { refuseGuardedSettingWithoutAttestation, type AttestationDb } from '@/lib/domain/writer-attestation/store'
 import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
 import { lockStorefrontMappingWrites, repointStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
@@ -65,6 +66,7 @@ export type WcSyncSettings = {
   wc_sync_product_direction: string
   wc_stock_sync_enabled: string
   /** When IMS on-hand was counted/opened for this store (ISO instant, '' = not set). Stored with the connection generation; see stock-held-orders.ts BASELINE-COVERED COMPLETED ORDERS. */
+  /** Read-only here: changed only by saveWcStockBaseline. */
   wc_stock_baseline_at: string
   wc_cogs_sync_enabled: string
   /** o3d-taro: push the estimated back-in-stock date (`_oti_eta_date` product meta) with the stock push. Default 'false'. */
@@ -340,17 +342,6 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   if (typeof data.wc_back_in_stock_date_buffer_days === 'string' && !/^\d{1,3}$/.test(data.wc_back_in_stock_date_buffer_days.trim())) {
     return { success: false, error: 'The back-in-stock buffer must be a whole number of days (0-365).', code: 'wc_back_in_stock_buffer_invalid' }
   }
-  let baselineWrite: { clear: true } | { atMs: number } | null = null
-  if (typeof data.wc_stock_baseline_at === 'string') {
-    const raw = data.wc_stock_baseline_at.trim()
-    if (raw === '') baselineWrite = { clear: true }
-    else {
-      const atMs = Date.parse(raw)
-      if (Number.isNaN(atMs)) return { success: false, error: 'The stock baseline must be a valid date and time.', code: 'wc_stock_baseline_invalid' }
-      if (atMs > Date.now()) return { success: false, error: 'The stock baseline cannot be in the future: it is when you counted or opened IMS stock.', code: 'wc_stock_baseline_future' }
-      baselineWrite = { atMs }
-    }
-  }
   // Turning the stock push ON needs the owner's confirmation that Qoblex's push is stopped (two writers would otherwise push stock).
   const attestationRefusal = await refuseGuardedSettingWithoutAttestation(data, {
     db: db as unknown as AttestationDb,
@@ -402,24 +393,32 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     }
   }
   await db.$transaction(ops)
-  if (baselineWrite) {
-    // Under the credential-mutation lock, so the generation it is bound to cannot move between the read and the write.
-    const write = baselineWrite
-    await db.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
-      if ('clear' in write) {
-        await tx.setting.deleteMany({ where: { key: WC_STOCK_BASELINE_KEY } })
-        return
-      }
-      const version = (await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } }))?.value ?? '0'
-      const value = encodeStockBaseline(write.atMs, version)
-      await tx.setting.upsert({ where: { key: WC_STOCK_BASELINE_KEY }, create: { key: WC_STOCK_BASELINE_KEY, value }, update: { value } })
-    })
-    await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'clear' in write ? 'Cleared the WooCommerce stock baseline' : `Set the WooCommerce stock baseline to ${new Date(write.atMs).toISOString()}` })
-  }
   await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'Updated WooCommerce sync settings' })
   revalidatePath('/sync')
   return { success: true }
+}
+
+/**
+ * Set or clear the STOCK BASELINE (see BASELINE-COVERED COMPLETED ORDERS in stock-held-orders.ts). Its own action, never part of Save Settings, so a
+ * stale form cannot re-bind it. It widens what the push may publish (an exempted order's units stop being held), so it needs the permission IMS
+ * asks for other stock/accounting-affecting settings (`settings.company`) with a fresh sign-in. The value must carry an explicit UTC offset, may not
+ * be in the future, and is stored with the current connection generation. Any change deletes the proven completed-history boundary in the same
+ * locked transaction, so the next read is exhaustive again. An unchanged value writes nothing.
+ */
+export async function saveWcStockBaseline(atIso: string): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
+  try {
+    await requireFreshPermission('settings.company')
+  } catch (e) {
+    const freshAuthFailure = freshAuthFailureResult(e)
+    if (freshAuthFailure) return freshAuthFailure
+    throw e
+  }
+  const outcome = await applyStockBaseline(db, atIso)
+  if (outcome.success && outcome.changed) {
+    await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: outcome.atMs === null ? 'Cleared the WooCommerce stock baseline' : `Set the WooCommerce stock baseline to ${new Date(outcome.atMs).toISOString()}` })
+    revalidatePath('/sync')
+  }
+  return outcome.success ? { success: true } : outcome
 }
 
 // ---------------------------------------------------------------------------

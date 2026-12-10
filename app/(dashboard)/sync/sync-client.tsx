@@ -18,6 +18,7 @@ import {
   pushShoppingFxRatesNow,
   saveShoppingConnectorCredentials,
   saveShoppingSyncSettings,
+  saveShoppingStockBaseline,
   testShoppingConnectorCredentials,
   triggerShoppingManualSync,
   upsertShoppingStatusMapping,
@@ -526,6 +527,13 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   const [isPending, startTransition] = useTransition()
   const [s, setS] = useState(init)
   const [saved, setSaved] = useState(false)
+  const [baselineText, setBaselineText] = useState(init.wc_stock_baseline_at ?? '')
+  // router.refresh() (after a rebind, say) hands down a new `init`; the field follows the server value, never a stale one.
+  const [baselineSeen, setBaselineSeen] = useState(init.wc_stock_baseline_at ?? '')
+  if (baselineSeen !== (init.wc_stock_baseline_at ?? '')) {
+    setBaselineSeen(init.wc_stock_baseline_at ?? '')
+    setBaselineText(init.wc_stock_baseline_at ?? '')
+  }
   // The server-side value of the stock-push toggle. Ticking the checkbox only
   // mutates local state (`s`), but the manual push runs against the SAVED
   // setting — pushing with an unsaved toggle is guaranteed to no-op on the
@@ -871,6 +879,18 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     } finally {
       setTestingConnection(false)
     }
+  }
+
+  function handleSaveBaseline() {
+    startTransition(async () => {
+      const result = await withStepUp(() => saveShoppingStockBaseline(baselineText.trim()))
+      if (!result.success) {
+        setSyncResult({ text: `Error: ${result.error ?? 'Failed to save the stock baseline.'}`, isError: true })
+        return
+      }
+      setSyncResult({ text: baselineText.trim() === '' ? 'Stock baseline cleared.' : 'Stock baseline saved.', isError: false })
+      router.refresh()
+    })
   }
 
   function handleSaveSettings() {
@@ -1367,20 +1387,21 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     <p className="text-xs text-muted-foreground">Days added to the supplier ETA before the date is shown to customers. Default 3.</p>
                   </div>
                 </label>
-                <label className="flex items-center gap-3">
-                  <input
-                    type="datetime-local"
-                    aria-label="Stock baseline"
-                    value={s.wc_stock_baseline_at ? s.wc_stock_baseline_at.slice(0, 16) : ''}
-                    max={new Date().toISOString().slice(0, 16)}
-                    onChange={(e) => setS({ ...s, wc_stock_baseline_at: e.target.value ? `${e.target.value}:00.000Z` : '' })}
-                    className="rounded border border-input px-2 py-1 text-sm"
-                  />
-                  <div>
-                    <span className="text-sm font-medium">Stock baseline (UTC)</span>
-                    <p className="text-xs text-muted-foreground">When you counted or opened IMS stock for this store. Completed WooCommerce orders IMS never imported that were completed before this moment stop holding back stock pushes. Leave empty if unsure.</p>
+                <div className="space-y-1">
+                  <span className="text-sm font-medium">Stock baseline</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      type="text"
+                      aria-label="Stock baseline (ISO timestamp with offset)"
+                      placeholder="2026-06-01T09:30:00Z"
+                      value={baselineText}
+                      onChange={(e) => setBaselineText(e.target.value)}
+                      className="w-64 rounded border border-input px-2 py-1 text-sm font-mono"
+                    />
+                    <Button size="sm" variant="outline" disabled={isPending || baselineText.trim() === (init.wc_stock_baseline_at ?? '')} onClick={handleSaveBaseline}>Save baseline</Button>
                   </div>
-                </label>
+                  <p className="text-xs text-muted-foreground">When you counted or opened IMS stock for this store, as a UTC time ending in Z (or with an explicit offset such as +01:00). Completed WooCommerce orders IMS never imported that were completed before this moment stop holding back stock pushes. Saved on its own (not by Save Settings), needs a recent sign-in, and changing it makes IMS re-read all completed orders. Leave empty if unsure.</p>
+                </div>
                 {isStockPushUnsaved && (
                   <p className="text-xs text-amber-600">
                     Stock push is not enabled on the server yet — click Save Settings below before pushing.

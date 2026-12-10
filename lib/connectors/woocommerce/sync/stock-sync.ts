@@ -166,17 +166,19 @@ type BoundaryDb = Pick<typeof db, '$transaction'>
  * Compare-and-set of the covered-history boundary (see stock-held-orders.ts). Returns true when written. Refused (false) when the connection
  * generation moved since the run began, or when a transaction reset began after the proving walk did.
  */
-export async function persistCoveredHistoryBoundary(database: BoundaryDb, coveredAtMs: number, syncVersion: string): Promise<boolean> {
+export async function persistCoveredHistoryBoundary(database: BoundaryDb, coveredAtMs: number, syncVersion: string, baselineUsedMs: number | null = null): Promise<boolean> {
   return database.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_SYNC_ADVISORY_LOCK_KEY})`
-    const rows = await tx.setting.findMany({ where: { key: { in: [WC_SETTINGS_VERSION_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_HISTORY_COVERED_KEY] } } })
+    const rows = await tx.setting.findMany({ where: { key: { in: [WC_SETTINGS_VERSION_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_HISTORY_COVERED_KEY, WC_STOCK_BASELINE_KEY] } } })
     const get = (key: string) => rows.find((r) => r.key === key)?.value ?? null
     if ((get(WC_SETTINGS_VERSION_KEY) ?? '0') !== syncVersion) return false
     const reset = get(WC_ORDER_RESET_MARKER_KEY)
     if (reset && (Number.isNaN(Date.parse(reset)) || coveredAtMs < Date.parse(reset))) return false
-    const existing = trustedCoveredHistoryBoundary(get(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, reset)
+    // The baseline the proof used must still be the stored one (a change committed since the run began withdraws or widens exemptions it relied on).
+    if (trustedStockBaselineMs(get(WC_STOCK_BASELINE_KEY), syncVersion) !== baselineUsedMs) return false
+    const existing = trustedCoveredHistoryBoundary(get(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, reset, baselineUsedMs)
     if (existing !== null && Date.parse(existing) >= coveredAtMs) return false
-    const value = encodeCoveredHistoryBoundary(coveredAtMs, syncVersion)
+    const value = encodeCoveredHistoryBoundary(coveredAtMs, syncVersion, baselineUsedMs)
     await tx.setting.upsert({ where: { key: WC_COMPLETED_HISTORY_COVERED_KEY }, create: { key: WC_COMPLETED_HISTORY_COVERED_KEY, value }, update: { value } })
     return true
   })
@@ -697,7 +699,8 @@ type HeldReadDb = Pick<typeof db, 'setting' | '$transaction'>
 export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorCredentials, syncVersion: string, depsOverride: Partial<WcHeldUnitsDeps> = {}) {
   const cursorRows = await database.setting.findMany({ where: { key: { in: ['last_wc_order_sync_at', 'last_wc_order_reconcile_at', WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, WC_STOCK_BASELINE_KEY] } } })
   const cursorValue = (key: string) => cursorRows.find((r) => r.key === key)?.value ?? null
-  const completedBound = completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY)))
+  const baselineMs = trustedStockBaselineMs(cursorValue(WC_STOCK_BASELINE_KEY), syncVersion)
+  const completedBound = completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY), baselineMs))
   const incompleteReadIsFresh = incompleteFullReadIsFresh(cursorValue(WC_COMPLETED_FULL_READ_INCOMPLETE_KEY), syncVersion, Date.now())
   // Orders IMS released or deleted (stock-dirty-orders.ts): all of this connection generation's entries are charged every run, a rotating slice
   // re-read live. Read before the walk, so a release that commits later keeps its entry (every write-back is a compare-and-set on the token).
@@ -706,7 +709,7 @@ export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorC
     { ...buildWcHeldUnitsDeps(creds, database as typeof db), ...depsOverride },
     completedBound,
     dirtyRows.map((r) => ({ wcOrderId: r.wcOrderId, snapshot: parseDirtySnapshot(r.lines, r.lineStatus), deletedConfirmed: r.deletedConfirmedAt !== null })),
-    { stockBaselineMs: trustedStockBaselineMs(cursorValue(WC_STOCK_BASELINE_KEY), syncVersion), skipUnboundedCompletedRead: incompleteReadIsFresh },
+    { stockBaselineMs: baselineMs, skipUnboundedCompletedRead: incompleteReadIsFresh },
   )
   if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0 || held.deletedFlagClearedDirty.length > 0 || held.byIdAskedDirty.length > 0)) {
     await commitDirtyOrderOutcome(database as typeof db, syncVersion, {
@@ -723,7 +726,7 @@ export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorC
     // The write is a compare-and-set under the credential-mutation lock: it is refused when the connection generation moved since this run
     // began, or when a transaction reset began after the walk did (the reset deleted the orders the proof relied on). The read side checks
     // both again, so even a write that slipped past would not be trusted.
-    await persistCoveredHistoryBoundary(database, held.completedHistoryCoveredAtMs, syncVersion).catch(() => undefined)
+    await persistCoveredHistoryBoundary(database, held.completedHistoryCoveredAtMs, syncVersion, baselineMs).catch(() => undefined)
   }
   // THE RETRY THROTTLE: remember an unproven unbounded completed read (so the next pushes do not repeat 100 pages at once) and forget it once a read proves out.
   if (held.ok && held.unboundedReadIncomplete) {
