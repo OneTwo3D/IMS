@@ -1,6 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
+import * as realAccountingNs from '@/lib/accounting'
 import {
   INVENTORY_ACCOUNT, TRANSIT_ACCOUNT, addProductionOutput, addReplacementLayer, addTransferOut, inTransitLineCount, layerUnitCost, ledgerRowCount,
   loadEnv, netInventoryJournalDelta, netTransitDelta, postJournals, recalculate, reclassJournals, reclassSubledger, revaluationRuns,
@@ -38,6 +39,28 @@ mock.module('@/lib/auth/server', {
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
+
+/**
+ * THE ONE SEAM IN THIS FILE, OFF unless U10 switches it on. `queueLandedCostAdjustmentJournals` reads the
+ * accounting settings once, then opens a transaction per journal. Retiring the connector between the two
+ * is the production race a refusal exists for (the enqueue re-asks under the plugin-selection lock), and
+ * the only thing this hook decides is WHEN: every refusal, its reason and its owed report are produced by
+ * production code.
+ */
+let retireConnectorAfterSettingsRead = false
+mock.module('@/lib/accounting', {
+  namedExports: {
+    ...realAccountingNs,
+    getAccountingSettings: async (...args: Parameters<typeof realAccountingNs.getAccountingSettings>) => {
+      const settings = await realAccountingNs.getAccountingSettings(...args)
+      if (retireConnectorAfterSettingsRead) {
+        retireConnectorAfterSettingsRead = false
+        await setJournalPosting(false)
+      }
+      return settings
+    },
+  },
+})
 
 test('o3d-nrl4 PR B: in-transit residue capitalisation', { skip }, async (t) => {
   loadEnv()
@@ -229,10 +252,9 @@ test('o3d-nrl4 PR B: in-transit residue capitalisation', { skip }, async (t) => 
     const world = await seedWorld('u10')
     try {
       const { result } = await recalculate(world)
-      // The recalculation already resolved the chart and the journals reuse it (one chart per recalculation), so the
-      // connector is retired AFTER that read and before the enqueue, which re-asks under the plugin-selection lock.
-      await setJournalPosting(false)
+      retireConnectorAfterSettingsRead = true
       const outcome = await postJournals(result)
+      retireConnectorAfterSettingsRead = false
       const journalsWhileRetired = await reclassJournals(world.goodsId)
       const outbox = await db.integrationOutbox.findMany({
         where: { connector: 'accounting', operation: 'landed-cost.adjustment-journal', payloadJson: { path: ['inventoryTransitAdjustments', '0', 'primaryPoId'], equals: world.goodsId } },
@@ -254,6 +276,7 @@ test('o3d-nrl4 PR B: in-transit residue capitalisation', { skip }, async (t) => 
       assert.equal((await reclassJournals(world.goodsId)).length, 1, 'recovered exactly once (idempotent on its key)')
       assert.equal(await netInventoryJournalDelta(world.goodsId), 200)
     } finally {
+      retireConnectorAfterSettingsRead = false
       await setJournalPosting(true)
     }
   })
