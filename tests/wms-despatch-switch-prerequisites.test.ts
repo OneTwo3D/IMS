@@ -279,3 +279,22 @@ test('R1 LOW: a stale lock date read raises its own readiness warning while the 
   assert.equal(warned[0]?.id, 'wms-despatch-date:lock-date-stale')
   assert.deepEqual(classifyDespatchDatePrerequisite({ switchOn: true, snapshotCronEnabled: true, effective: true, lockDateStale: false }), [])
 })
+
+test('hand shipments before the last send are left out of the IMS side; ones after it and the warehouse order\'s own despatches are kept', async () => {
+  const at = (h: number) => new Date(Date.UTC(2026, 10, 1, h))
+  const shipped = (id: string, qty: number, hour: number) => ({ id, warehouseId: 'wh', shippedAt: at(hour), status: 'SHIPPED', lines: [{ lineId: 'l-pa', productId: 'pa', qty, product: { sku: 'SKU-A' } }] })
+  const pending = { id: 'sp', warehouseId: 'wh', shippedAt: null, status: 'PACKED', lines: [{ lineId: 'l-pa', productId: 'pa', qty: 3, product: { sku: 'SKU-A' } }] }
+  const make = (shipments: unknown[], applications: unknown[], link: unknown = { id: 'lk', externalOrderId: 'wo', scopeMode: 'WHOLE', pushWarehouseId: 'wh', pushedAt: at(10) }) => ({
+    shipment: { findMany: async () => shipments },
+    salesOrderLine: { findMany: async () => [simple('pa', 'SKU-A')] },
+    wmsOrderPushLink: { findUnique: async () => link },
+    wmsDespatchApplication: { findMany: async () => applications },
+    wmsOrderPushItem: { aggregate: async () => ({ _min: { createdAt: null } }) },
+  } as never)
+  const ask = (c: never, qty: number) => findDespatchQuantityMismatch({ orderId: 'o', wmsWarehouseId: 'wh', wmsQuantities: [{ sku: 'SKU-A', qty }] }, c)
+  assert.deepEqual(await ask(make([shipped('h', 2, 1), pending], []), 3), { status: 'MATCH' })
+  assert.equal((await ask(make([shipped('h', 2, 20), pending], []), 3)).status, 'MISMATCH', 'after the last send it stays counted')
+  assert.deepEqual(await ask(make([shipped('d', 2, 1), pending], [{ externalOrderId: 'wo', shipmentIds: ['d'] }]), 5), { status: 'MATCH' }, 'the warehouse order\'s own despatch stays counted')
+  assert.equal((await ask(make([shipped('h', 2, 1), pending], [{ externalOrderId: 'older', shipmentIds: ['h'] }]), 3)).status, 'MATCH', 'an earlier warehouse order\'s record proves nothing')
+  assert.equal((await ask(make([shipped('h', 2, 1), pending], [], null), 5)).status, 'MATCH', 'no link: nothing is excluded')
+})

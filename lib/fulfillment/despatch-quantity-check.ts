@@ -33,6 +33,12 @@ import { FulfillmentRequirementSnapshotError, parseFulfillmentRequirementSnapsho
  *     way out of a standing mismatch (ship the shipments in IMS by hand, then the despatch records itself).
  * Shipments in other warehouses are never counted: a warehouse despatch is evidence about its own warehouse only.
  *
+ * HAND SHIPMENTS ARE NOT THE WAREHOUSE'S. The push sends ordered minus refunded minus the units already shipped outside the warehouse (pre-shipped.ts), so
+ * the warehouse order never holds them. A SHIPPED shipment that no despatch of the link's current warehouse order applied, shipped no later than the last
+ * send (`pushedAt`), is such a hand shipment: it is left out of the IMS side, or every order that had units shipped by hand before the push would be held
+ * on a quantity mismatch. One shipped AFTER the last send is still counted (the warehouse order may still hold those units: that is the drift to catch).
+ * For a split (MIXED) link a shipment from the link's own warehouse shipped since its warehouse order was first read back is the warehouse's own and is kept.
+ *
  * NO EXTRA READS. The warehouse's quantities come from the order record the sweep already holds (the item rows of the status read, or the
  * part items the split path already fetches); the IMS side is read from the database.
  */
@@ -131,14 +137,47 @@ type CheckInput = {
   wmsQuantities: ReadonlyArray<DespatchQuantity> | undefined
 }
 
-export async function findDespatchQuantityMismatch(input: CheckInput, client: Pick<typeof db, 'shipment' | 'salesOrderLine'> = db): Promise<DespatchQuantityVerdict> {
+type CheckClient = Pick<typeof db, 'shipment' | 'salesOrderLine'> & Partial<Pick<typeof db, 'wmsOrderPushLink' | 'wmsDespatchApplication' | 'wmsOrderPushItem'>>
+
+/** The ids of the SHIPPED shipments that were shipped by hand before the last send (see the header). Empty when the client cannot read the link. */
+async function handShippedBeforeLastSend(
+  orderId: string,
+  shipments: ReadonlyArray<{ id?: string; status: string; warehouseId?: string; shippedAt?: Date | null }>,
+  client: CheckClient,
+): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!client.wmsOrderPushLink || !client.wmsDespatchApplication || !client.wmsOrderPushItem) return out
+  const candidates = shipments.filter((shipment) => shipment.id && shipment.status === 'SHIPPED')
+  if (candidates.length === 0) return out
+  const link = await client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { id: true, externalOrderId: true, scopeMode: true, pushWarehouseId: true, pushedAt: true } })
+  if (!link || !link.pushedAt) return out
+  const applications = await client.wmsDespatchApplication.findMany({ where: { linkId: link.id }, select: { externalOrderId: true, shipmentIds: true } })
+  const driven = new Set<string>()
+  for (const application of applications) {
+    // A whole-order application belongs to ONE warehouse order; a split link's carry none, so all are the warehouse's own.
+    if (link.scopeMode !== 'MIXED' && application.externalOrderId !== link.externalOrderId) continue
+    for (const id of Array.isArray(application.shipmentIds) ? application.shipmentIds : []) if (typeof id === 'string') driven.add(id)
+  }
+  const episodeStart = link.scopeMode === 'MIXED' && link.externalOrderId
+    ? (await client.wmsOrderPushItem.aggregate({ where: { linkId: link.id, externalOrderId: link.externalOrderId }, _min: { createdAt: true } }))._min.createdAt
+    : null
+  for (const shipment of candidates) {
+    if (driven.has(shipment.id!)) continue
+    if (shipment.shippedAt && shipment.shippedAt.getTime() > link.pushedAt.getTime()) continue
+    if (episodeStart && link.pushWarehouseId && shipment.warehouseId === link.pushWarehouseId && shipment.shippedAt && shipment.shippedAt.getTime() >= episodeStart.getTime()) continue
+    out.add(shipment.id!)
+  }
+  return out
+}
+
+export async function findDespatchQuantityMismatch(input: CheckInput, client: CheckClient = db): Promise<DespatchQuantityVerdict> {
   const wms = (input.wmsQuantities ?? []).filter((item) => item.qty > 0 && normaliseSku(item.sku) !== '')
   if (wms.length === 0) return { status: 'NOT_COMPARABLE', reason: 'the warehouse listed no despatched lines' }
 
   const [shipments, orderLines] = await Promise.all([
     client.shipment.findMany({
       where: { orderId: input.orderId, ...(input.wmsWarehouseId ? { warehouseId: input.wmsWarehouseId } : {}) },
-      select: { status: true, lines: { select: { lineId: true, productId: true, qty: true, product: { select: { sku: true } } } } },
+      select: { id: true, status: true, warehouseId: true, shippedAt: true, lines: { select: { lineId: true, productId: true, qty: true, product: { select: { sku: true } } } } },
     }),
     client.salesOrderLine.findMany({
       where: { orderId: input.orderId },
@@ -163,7 +202,9 @@ export async function findDespatchQuantityMismatch(input: CheckInput, client: Pi
   }
   for (const line of orderLines) add(line.productId, line.sku)
   const qtyByProduct = new Map<string, Prisma.Decimal>()
+  const byHand = await handShippedBeforeLastSend(input.orderId, shipments, client)
   for (const shipment of shipments) {
+    if (shipment.id && byHand.has(shipment.id)) continue
     for (const line of shipment.lines) {
       add(line.productId, line.product?.sku)
       qtyByProduct.set(line.productId, (qtyByProduct.get(line.productId) ?? new Prisma.Decimal(0)).add(line.qty))

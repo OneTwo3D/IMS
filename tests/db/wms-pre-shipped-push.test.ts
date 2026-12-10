@@ -224,3 +224,38 @@ test('returned units: ordered 5, 2 shipped by hand, both returned and refunded, 
   const unreadable = await orderFor(d, s, false)
   assert.throws(() => d.sweep.buildPushInput(unreadable, '301'), /could not be counted/)
 })
+
+test('returned units: a return movement with no refund behind it, and a refund with no return, bring nothing back: the 2 shipped by hand stay counted and the push sends 3', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
+  t.after(async () => { await d.db.stockMovement.deleteMany({ where: { referenceId: `none-${s.tag}` } }); await cleanup(d, s) })
+  await shipLine(d, s, s.line1, s.productId, 2, at(1))
+  // returned but not refunded: stock came back against a refund that does not exist
+  await d.db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: s.productId, toWarehouseId: s.warehouseId, qty: 2, referenceType: 'SalesOrderRefund', referenceId: `none-${s.tag}` } as never })
+  const order = await orderFor(d, s, false)
+  assert.equal(d.sweep.buildPushInput(order, '301').lines.find((l) => l.sku === `P-${s.tag}`)!.quantity, 3)
+  // refunded without a return (no return warehouse): 5 - 2 refunded - 2 shipped
+  await d.db.salesOrderRefund.create({ data: { orderId: s.orderId, totalForeign: 20, totalBase: 20, lines: { create: [{ salesOrderLineId: s.line1, productId: s.productId, description: 'Widget', qty: 2, unitPriceBase: 10, totalBase: 20 }] } } })
+  const refunded = await orderFor(d, s, false)
+  assert.equal(d.sweep.buildPushInput(refunded, '301').lines.find((l) => l.sku === `P-${s.tag}`)!.quantity, 1)
+})
+
+test('despatch quantity check: units shipped by hand before the last send are not the warehouse\'s (ordered 5, 2 by hand, the warehouse holds and despatches 3); one shipped after the last send, and the warehouse order\'s own despatch, still count', { skip }, async (t) => {
+  const d = await deps()
+  const { findDespatchQuantityMismatch } = await import('../../lib/fulfillment/despatch-quantity-check.ts')
+  const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
+  t.after(() => cleanup(d, s))
+  const linkId = await makeLink(d, s, { externalOrderId: 'wo-1', pushedAt: at(10) })
+  await shipLine(d, s, s.line1, s.productId, 2, at(1)) // by hand before the send
+  await d.db.shipment.create({ data: { orderId: s.orderId, warehouseId: s.warehouseId, status: 'PACKED', lines: { create: [{ lineId: s.line1, productId: s.productId, qty: 3 }] } } })
+  const ask = (qty: number) => findDespatchQuantityMismatch({ orderId: s.orderId, wmsWarehouseId: s.warehouseId, wmsQuantities: [{ sku: `P-${s.tag}`, qty }] }, d.db)
+  assert.deepEqual(await ask(3), { status: 'MATCH' })
+  assert.deepEqual(await ask(5), { status: 'MISMATCH', mismatches: [{ sku: `P-${s.tag}`, wmsQty: 5, imsQty: 3 }] })
+  // by hand AFTER the last send: the warehouse order may still hold it, so it stays counted (3 pending + 1)
+  await shipLine(d, s, s.line1, s.productId, 1, at(20))
+  assert.deepEqual(await ask(3), { status: 'MISMATCH', mismatches: [{ sku: `P-${s.tag}`, wmsQty: 3, imsQty: 4 }] })
+  // a shipment the warehouse order's own despatch applied is the warehouse's: counted, never excluded as a hand shipment
+  const driven = await shipLine(d, s, s.line1, s.productId, 1, at(5))
+  await d.db.wmsDespatchApplication.create({ data: { linkId, scopeVersion: 0, idempotencyKey: `${linkId}:shipment:${driven.id}`, shipmentIds: [driven.id], externalOrderId: 'wo-1' } })
+  assert.deepEqual(await ask(5), { status: 'MATCH' })
+})
