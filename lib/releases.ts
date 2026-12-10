@@ -14,6 +14,29 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.10.0',
+    date: '2026-12-10',
+    title: 'Warranty replacement orders book to the warranty account, historical receivables stay right after a paid state is cleared, and faster order list search',
+    summary: 'Release with one operator action: run the migrations (4, all additive; the search-index migration briefly blocks writes on the order tables while it builds). Nothing to switch on: warranty booking is inert until the warranty coupon codes are set. Rolling the code back is safe without reversing the migrations.',
+    userMessage: 'IMS 5.10 can book the cost of warranty replacement orders to a warranty account instead of COGS (off until the warranty coupon codes are set), keeps AR Aging right for orders whose paid state was later cleared by recording a dated paid-state history, and speeds up substring search on the sales and purchase order lists. Administrators: run the additive migrations; nothing switches on by itself.',
+    userHighlights: [
+      'Accounting: warranty replacement orders (lines fully discounted by a configured warranty coupon) book their dispatch cost to the warranty account, not COGS or sales; off until coupon codes are set.',
+      'Finance: AR Aging and period receivables read a dated paid-state history, so an order whose payment was later reversed or deleted still counts as settled on earlier report dates.',
+      'Orders: substring search on the sales and purchase order lists uses trigram indexes instead of scanning every row.',
+    ],
+    technicalHighlights: [
+      'Migrations: 20261210090000 (sales_order_lines.warrantyReplacement), 20261210130000 (no-op IF NOT EXISTS duplicate of the same column), 20261210160000 (sales_order_paid_events table, no backfill), 20261210170000 (12 pg_trgm GIN indexes, non-concurrent build).',
+      'New settings xero_warranty_coupon_codes (empty = off) and xero_warranty_cost_account (default 360); in-transit returns, per-line attribution and stamp upkeep for warranty lines.',
+      'Every paid-date change is written to the paid-state history in the same transaction; orders with no history rows keep reading their current paid date.',
+    ],
+    operatorActions: [
+      'Run the migrations. This release adds 4 migrations since 5.9.0, all additive: 20261210090000 adds the sales_order_lines.warrantyReplacement column; 20261210130000 is a no-op duplicate of the same column (IF NOT EXISTS); 20261210160000 creates the sales_order_paid_events table (no backfill); 20261210170000 builds 12 pg_trgm GIN search indexes. The index build is not concurrent, so it briefly blocks writes on sales_orders, sales_order_lines, shipments, shopping_order_links and purchase_orders while the migration runs. Run it in a quiet moment.',
+      'Nothing switches on. Warranty booking is inert until xero_warranty_coupon_codes is set.',
+      'Optional: turn on warranty booking. Set the warranty coupon codes (and the warranty account if it is not 360) in the Xero settings, then close the interim monthly 310 to 360 draft journal from that month.',
+      'Rollback: every migration is additive, and older builds ignore the new column, table and indexes, so rolling the code back is safe without reversing them.',
+    ],
+  },
+  {
     version: '5.9.0',
     date: '2026-12-10',
     title: 'Late landed cost on a not-yet-journaled shipment clears Stock in Transit, FX rates can be fetched on demand, and a batch of race and wording fixes',

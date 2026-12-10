@@ -10,6 +10,38 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.10.0 - 2026-12-10
+
+### Operator actions (breaking)
+
+- **Run the migrations.** This release adds 4 migrations since 5.9.0, all additive: `20261210090000` adds the `sales_order_lines.warrantyReplacement` column; `20261210130000` is a no-op duplicate of the same column (IF NOT EXISTS); `20261210160000` creates the `sales_order_paid_events` table (no backfill); `20261210170000` builds 12 pg_trgm GIN search indexes. The index build is not concurrent, so it briefly blocks writes on `sales_orders`, `sales_order_lines`, `shipments`, `shopping_order_links` and `purchase_orders` while the migration runs. Run it in a quiet moment.
+- **Nothing switches on.** Warranty booking is inert until `xero_warranty_coupon_codes` is set.
+- **Optional: turn on warranty booking.** Set the warranty coupon codes (and the warranty account if it is not 360) in the Xero settings, then close the interim monthly 310 to 360 draft journal from that month.
+- **Rollback:** every migration is additive, and older builds ignore the new column, table and indexes, so rolling the code back is safe without reversing them.
+
+### Warranty replacement orders book their cost to the warranty account (xero)
+- New settings `xero_warranty_coupon_codes` (empty by default = off) and `xero_warranty_cost_account` (default 360). A WooCommerce order line fully discounted by a configured warranty coupon is marked a warranty replacement at import: the sales invoice keeps it at zero value on the sales account, the daily shipment journal debits the warranty account instead of COGS for its dispatch cost (credit side unchanged), a return credits the warranty account, and the order is never moved to the Discounts Given account. Nothing changes until the owner sets the coupon codes.
+
+Docs: help-docs/xero-sync.md, "Warranty replacement orders".
+
+### Warranty replacement: in-transit returns, per-line attribution, stamp upkeep, readiness (xero)
+- An in-transit return of a warranty line now debits Stock in Transit, records the transit row and links the return document for the full amount (only the credit side splits between COGS and the warranty account), so the arrival clears it all.
+- A return before the shipment is journaled, and a staged refund, split warranty and COGS by the order line whose cost is actually returned, not by the shipment ratio or the refund line's own link.
+- The warranty mark follows edits (cleared when an IMS edit charges for the line; re-derived by the WooCommerce unpaid-order rewrite). The COGS sub-ledger cross-check no longer goes inconclusive for warranty-only journals. Readiness names a missing or archived warranty account while codes are configured.
+
+Docs: help-docs/xero-sync.md, "Warranty replacement orders".
+
+### Historical receivables stay right after an order's paid state is cleared (finance)
+- Every change to an order's paid date (marked paid, a payment that makes it paid, a removed payment, a payment reversal found in Xero, a WooCommerce paid date) is now also written to a dated paid-state history in the same transaction. AR Aging and the period receivables figure read "was this order paid on that date" from that history, so an order whose paid state was later cleared (full payment reversal, deleting the payment, switching Mark Paid off) still counts as settled on a report dated before the clear, and as unpaid after it. Orders with no history rows keep reading from their current paid date, so existing figures do not change.
+
+Docs: help-docs/analytics.md (how the receivable is worked out) now describes the dated paid-state history.
+
+### Order list search indexes (sales, purchasing)
+- Adds pg_trgm GIN indexes so the substring search on the sales and purchase order lists no longer has to scan every row: sales orders (order number, storefront order number, customer name, customer email, tracking number), sales order line SKU, shipment tracking number, storefront order links (order number, id) and purchase orders (reference, supplier reference, tracking number). Supplier name and product SKU were already indexed.
+- Additive migration only; no behaviour change.
+
+Docs: none — database indexes only, no change to what the lists show or how search behaves.
+
 ## 5.9.0 - 2026-12-10
 
 ### Operator actions (breaking)

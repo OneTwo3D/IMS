@@ -1,4 +1,0 @@
-### Historical receivables stay right after an order's paid state is cleared (finance)
-- Every change to an order's paid date (marked paid, a payment that makes it paid, a removed payment, a payment reversal found in Xero, a WooCommerce paid date) is now also written to a dated paid-state history in the same transaction. AR Aging and the period receivables figure read "was this order paid on that date" from that history, so an order whose paid state was later cleared (full payment reversal, deleting the payment, switching Mark Paid off) still counts as settled on a report dated before the clear, and as unpaid after it. Orders with no history rows keep reading from their current paid date, so existing figures do not change.
-
-Docs: help-docs/analytics.md (how the receivable is worked out) now describes the dated paid-state history.
