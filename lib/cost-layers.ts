@@ -29,6 +29,7 @@ import {
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
 import { businessDateYmd } from '@/lib/business-date'
+import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 
 type TxClient = Prisma.TransactionClient
 type ShipmentCogsRevaluationSyncOptions = {
@@ -1647,12 +1648,82 @@ export async function refreshShipmentCogsForCostLayerChange(
         dailyBatchPosts = await (options.isDailyBatchPostingEnabled
           ?? (async () => isDailyBatchPostingEnabledForChart((await chartForCall())?.connector ?? null)))()
       }
-      if (dailyBatchPosts) cogsRevaluationDelta = addMoney(cogsRevaluationDelta, shipmentDelta)
+      if (dailyBatchPosts) {
+        cogsRevaluationDelta = addMoney(cogsRevaluationDelta, shipmentDelta)
+        // The batch will post the revalued COGS, but the landed-cost journal no longer carries this share, so
+        // nothing credits Stock in Transit for it (the freight bill debited it there). Record it on the shipment:
+        // Group B posts DR COGS / CR Transit for it, matching the journaled path above. Only when a transit
+        // account is configured (without one the landed-cost journals post no transit leg either).
+        if (options.offsetCostDeltaToTransit && !shipmentDelta.isZero()) {
+          const callChart = await chartForCall()
+          if (callChart?.transitAccount) {
+            await recordLateCostTransitShare(tx, shipment.id, costLayerId, shipmentDelta)
+          }
+        }
+      }
     }
     updated++
   }
 
   return { shipmentsUpdated: updated, cogsRevaluationDelta }
+}
+
+/**
+ * The purchase order whose freight funded a cost layer, for keying the Transit sub-ledger row of a late landed cost
+ * (the transit schedule reads that row's source as a purchase order). The layer's own purchase order line; for a layer
+ * built from others (a transfer's landing layer, a manufactured output) the first source layer's, a few hops at most.
+ * Null when none is found, in which case nothing is recorded and the share stays where it was before this existed.
+ */
+async function resolveFundingPurchaseOrderId(tx: TxClient, costLayerId: string): Promise<string | null> {
+  let layerId: string | null = costLayerId
+  for (let hop = 0; hop < 8 && layerId; hop++) {
+    const layer: { poLine: { poId: string } | null; sourceLines: Array<{ sourceCostLayerId: string | null }> } | null = await tx.costLayer.findUnique({
+      where: { id: layerId },
+      select: {
+        poLine: { select: { poId: true } },
+        sourceLines: { select: { sourceCostLayerId: true }, orderBy: { createdAt: 'asc' }, take: 1 },
+      },
+    })
+    if (!layer) return null
+    if (layer.poLine?.poId) return layer.poLine.poId
+    layerId = layer.sourceLines[0]?.sourceCostLayerId ?? null
+  }
+  return null
+}
+
+/**
+ * A late landed cost on sold units of a shipment Group B has not journaled yet: accumulate its share on the shipment
+ * (with the purchase order that funded it) so the batch credits Stock in Transit for it (see Shipment.lateCostShares).
+ * Returns false, recording nothing, when no funding purchase order can be found.
+ */
+async function recordLateCostTransitShare(tx: TxClient, shipmentId: string, costLayerId: string, delta: Decimal): Promise<boolean> {
+  const purchaseOrderId = await resolveFundingPurchaseOrderId(tx, costLayerId)
+  if (!purchaseOrderId) {
+    // The share is still dropped from the landed-cost journal (the batch owns it), and nothing can key its Transit
+    // leg: say so, so the operator can clear it by journal.
+    console.warn(`recordLateCostTransitShare: no funding purchase order found for cost layer ${costLayerId}; shipment ${shipmentId}'s late landed cost of ${delta.toString()} stays in Stock in Transit`)
+    try {
+      const { logActivity } = await import('@/lib/activity-log')
+      await logActivity({
+        entityType: 'SYSTEM',
+        action: 'late_landed_cost_transit_share_unrecorded',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: `A late landed cost of ${delta.toString()} on sold units of un-journaled shipment ${shipmentId} (cost layer ${costLayerId}) could not be tied to a funding purchase order, so the shipment journal will not clear it from Stock in Transit. Clear it by journal.`,
+        metadata: { shipmentId, costLayerId, amount: delta.toString() },
+      })
+    } catch { /* a warning that cannot be written must not abort the revaluation */ }
+    return false
+  }
+  const row = await tx.shipment.findUnique({ where: { id: shipmentId }, select: { lateCostShares: true } })
+  if (!row) return false
+  const shares = parseLateCostShares(row.lateCostShares)
+  const existing = shares.find((share) => share.costLayerId === costLayerId && share.purchaseOrderId === purchaseOrderId)
+  const amount = roundQuantity(addMoney(existing?.amount ?? 0, delta), 4).toNumber()
+  if (existing) existing.amount = amount
+  else shares.push({ costLayerId, purchaseOrderId, amount })
+  await tx.shipment.update({ where: { id: shipmentId }, data: { lateCostShares: shares } })
+  return true
 }
 
 /** Raised on purpose to put the enclosing transaction into aborted state (o3d-c08y). */
