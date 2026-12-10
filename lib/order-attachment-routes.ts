@@ -168,6 +168,7 @@ export async function handleUpload(req: Request, params: Params): Promise<NextRe
     // The row was not written, so the file is an orphan: its reservation becomes due and is drained now (and again by the daily job if that fails).
     await releaseReservedOrderAttachmentFile(stored.storedName)
     if (created.reason === 'ORDER_ERASED') return json({ error: 'This order has been anonymised and cannot take attachments' }, 409)
+    if (created.reason === 'RESERVATION_LOST') return json({ error: 'The upload took too long and expired; please upload it again' }, 409)
     return json({ error: 'Not found' }, 404)
   }
 

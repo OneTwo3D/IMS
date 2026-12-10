@@ -358,6 +358,125 @@ test('[order attachments] the reset queues attachment files in the transaction t
   assert.doesNotMatch(src, /removeOrderAttachmentFiles/, 'no best-effort unlink outside the queue')
 })
 
+const pendingFor = async (p: Promise<unknown>, ms = 600) => {
+  let settled = false
+  void p.then(() => { settled = true }, () => { settled = true })
+  await new Promise((r) => setTimeout(r, ms))
+  return !settled
+}
+
+test('[order attachments] reset race: an upload cannot slip a row in between the reset reading attachment names and deleting the orders', { skip }, async (t) => {
+  const { db } = await load()
+  const fx = await seedOrders(db)
+  t.after(() => fx.cleanup())
+  const userId = await as(db, 'ADMIN')
+  const { queueOrderAttachmentFilesInTx, createOrderAttachment, reserveOrderAttachmentFile, drainOrderAttachmentFileDeletions } = await import('@/lib/domain/order-attachments')
+  const { newOrderAttachmentStoredName, storeOrderAttachmentFile } = await import('@/lib/order-attachment-storage')
+  const name = newOrderAttachmentStoredName('pdf')
+  await reserveOrderAttachmentFile(name)
+  assert.equal((await storeOrderAttachmentFile(PDF('race'), 'pdf', { storedName: name })).ok, true)
+
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  let queued!: () => void
+  const queuedSignal = new Promise<void>((r) => { queued = r })
+  const reset = db.$transaction(async (tx) => {
+    await queueOrderAttachmentFilesInTx(tx, 'sales')
+    queued()
+    await gate // the window in which the unlocked reset used to lose the race
+    await tx.salesOrder.deleteMany({ where: { id: fx.so1.id } })
+  })
+  await queuedSignal
+  const upload = createOrderAttachment({ kind: 'sales', orderId: fx.so1.id, storedName: name, originalFilename: 'r.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'a'.repeat(64), uploadedByUserId: userId })
+  assert.equal(await pendingFor(upload), true, 'the upload waits for the reset order lock instead of committing inside the window')
+  release()
+  await reset
+  assert.deepEqual(await upload, { ok: false, reason: 'ORDER_NOT_FOUND' }, 'once the reset has deleted the order the upload is refused')
+  assert.equal(await db.orderAttachment.count({ where: { storedName: name } }), 0)
+  await drainOrderAttachmentFileDeletions() // the reservation is still there; make it due, as the route's release does
+  await db.orderAttachmentFileDeletion.updateMany({ where: { storedName: name }, data: { queuedAt: new Date(Date.now() - 1000) } })
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(!filesOnDisk().includes(name), 'no untracked file is left')
+
+  // And the other order: an upload that committed BEFORE the reset locked is seen by the (now locked) read, so its file is queued.
+  const name2 = newOrderAttachmentStoredName('pdf')
+  await reserveOrderAttachmentFile(name2)
+  assert.equal((await storeOrderAttachmentFile(PDF('race2'), 'pdf', { storedName: name2 })).ok, true)
+  assert.equal((await createOrderAttachment({ kind: 'sales', orderId: fx.so2.id, storedName: name2, originalFilename: 'r2.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'b'.repeat(64), uploadedByUserId: userId })).ok, true)
+  await db.$transaction(async (tx) => { await queueOrderAttachmentFilesInTx(tx, 'sales'); await tx.salesOrder.deleteMany({ where: { id: fx.so2.id } }) })
+  assert.equal(await db.orderAttachmentFileDeletion.count({ where: { storedName: name2 } }), 1)
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(!filesOnDisk().includes(name2))
+})
+
+test('[order attachments] drain race: a due reservation an upload is claiming is not unlinked, a claimed name is never unlinked, and a drained reservation refuses the late upload', { skip }, async (t) => {
+  const { db } = await load()
+  const fx = await seedOrders(db)
+  t.after(() => fx.cleanup())
+  const userId = await as(db, 'ADMIN')
+  const { createOrderAttachment, reserveOrderAttachmentFile, drainOrderAttachmentFileDeletions } = await import('@/lib/domain/order-attachments')
+  const { newOrderAttachmentStoredName, storeOrderAttachmentFile } = await import('@/lib/order-attachment-storage')
+  const input = (storedName: string) => ({ kind: 'purchase' as const, orderId: fx.po1.id, storedName, originalFilename: 'd.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'c'.repeat(64), uploadedByUserId: userId, category: 'QUOTE' as const })
+  const mk = async (tag: string) => {
+    const n = newOrderAttachmentStoredName('pdf')
+    await reserveOrderAttachmentFile(n)
+    assert.equal((await storeOrderAttachmentFile(PDF(tag), 'pdf', { storedName: n })).ok, true)
+    await db.orderAttachmentFileDeletion.update({ where: { storedName: n }, data: { queuedAt: new Date(Date.now() - 60_000) } }) // already due
+    return n
+  }
+
+  // 1. The upload holds the reservation row (mid-claim) when the drain runs: the drain skips it and the file survives; the upload then commits its row.
+  const a = await mk('a')
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  let locked!: () => void
+  const lockedSignal = new Promise<void>((r) => { locked = r })
+  const claiming = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT stored_name FROM "order_attachment_file_deletions" WHERE stored_name = ${a} FOR UPDATE`
+    locked()
+    await gate
+    await tx.orderAttachment.create({ data: { purchaseOrderId: fx.po1.id, storedName: a, originalFilename: 'a.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'c'.repeat(64), uploadedByUserId: userId, category: 'QUOTE' } })
+    await tx.orderAttachmentFileDeletion.deleteMany({ where: { storedName: a } })
+  })
+  await lockedSignal
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(filesOnDisk().includes(a), 'a reservation locked by an upload is not drained')
+  release()
+  await claiming
+  assert.ok(filesOnDisk().includes(a))
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(filesOnDisk().includes(a), 'the claimed file is still there after the next drain')
+
+  // 2. A stale queue entry for a name some row claims: never unlinked, the entry is dropped.
+  await db.orderAttachmentFileDeletion.create({ data: { storedName: a, queuedAt: new Date(Date.now() - 1000) } })
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(filesOnDisk().includes(a), 'a name an attachment row claims is not unlinked')
+  assert.equal(await db.orderAttachmentFileDeletion.count({ where: { storedName: a } }), 0)
+
+  // 3. Drain first: the late upload is refused (the file is gone), never a row pointing at a missing file.
+  const b = await mk('b')
+  await drainOrderAttachmentFileDeletions()
+  assert.ok(!filesOnDisk().includes(b))
+  assert.deepEqual(await createOrderAttachment(input(b)), { ok: false, reason: 'RESERVATION_LOST' })
+  assert.equal(await db.orderAttachment.count({ where: { storedName: b } }), 0)
+
+  // 4. A drain that is mid-flight holds the entry, so an upload claiming it waits and then is refused.
+  const c = await mk('c')
+  const drainTx = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT stored_name FROM "order_attachment_file_deletions" WHERE stored_name = ${c} FOR UPDATE`
+    await new Promise((r) => setTimeout(r, 1500))
+    await tx.orderAttachmentFileDeletion.deleteMany({ where: { storedName: c } })
+  })
+  await new Promise((r) => setTimeout(r, 300))
+  const late = createOrderAttachment(input(c))
+  assert.equal(await pendingFor(late, 400), true, 'the upload waits for the drain')
+  await drainTx
+  assert.deepEqual(await late, { ok: false, reason: 'RESERVATION_LOST' })
+  await db.orderAttachment.deleteMany({ where: { storedName: a } })
+  await drainOrderAttachmentFileDeletions()
+  await db.orderAttachmentFileDeletion.deleteMany({})
+})
+
 test('[order attachments] category: stored with the row, a row written without one is OTHER (hidden), and the list filters by the role-visible categories', { skip }, async (t) => {
   const { db, routes } = await load()
   const fx = await seedOrders(db)
