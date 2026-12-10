@@ -16,6 +16,7 @@ import {
   pushFxRatesToWcNow,
   saveWcCredentials,
   saveWcSyncSettings,
+  saveWcStockBaseline,
   testWcCredentials,
   triggerManualSync,
   updateShoppingTaxRateMapping as updateShoppingTaxRateMappingImpl,
@@ -55,6 +56,10 @@ export async function getShoppingSyncSettings(): Promise<ShoppingSyncSettings> {
 
 export async function saveShoppingSyncSettings(data: Partial<ShoppingSyncSettings>): Promise<{ success: boolean; error?: string }> {
   return saveWcSyncSettings(data)
+}
+
+export async function saveShoppingStockBaseline(atIso: string) {
+  return saveWcStockBaseline(atIso)
 }
 
 export async function getShoppingConnectorCredentials(): Promise<ShoppingConnectorCredentials> {

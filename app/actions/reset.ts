@@ -13,7 +13,7 @@ import {
   ACCOUNTING_BINDING_WITNESS_SETTING_KEYS,
   runOrderedAccountingBindingWrites,
 } from '@/lib/connectors/accounting-binding-lock-order'
-import { WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
+import { WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
 import { WC_ORDER_SWEEP_LAST_SUCCESS_SETTING } from '@/lib/ops/read-sync-liveness-constants'
 import { freshAuthFailureResult, requireFreshAdmin } from '@/lib/auth/server'
 import { InvoiceDocumentsRetainedError, invoiceDocumentResetVerdict } from '@/lib/domain/invoice-documents/reset-guard'
@@ -35,6 +35,7 @@ const WC_ORDER_SYNC_STATE_KEYS = [
   'last_wc_order_sync_at',
   'last_wc_order_reconcile_at',
   WC_COMPLETED_HISTORY_COVERED_KEY,
+  WC_COMPLETED_FULL_READ_INCOMPLETE_KEY,
   // The cancellation backstop's cursor and resumable backfill (WC_CANCELLATION_BACKSTOP_CURSOR_KEY / WC_CANCELLATION_BACKFILL_KEY in order-import.ts;
   // literals here because order-import is not importable into this action, a test pins them equal). Left in place, the backstop would resume
   // from its old cursor after a reset and never re-check cancellations of re-imported orders older than it.
