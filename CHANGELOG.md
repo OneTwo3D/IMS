@@ -10,6 +10,67 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.9.0 - 2026-12-10
+
+### Operator actions (breaking)
+
+- **Run the migration.** This release adds 1 migration since 5.8.0: `20261210120000` adds three nullable columns to `shipments` (`lateCostShares`, `lateCostPostedTransitAmount`, `lateCostPostedInventoryRestoreAmount`). It is additive, with no default and no data rewrite.
+- **Nothing to switch on or off.** No new system switch ships in this release.
+- **Rollback:** the columns are additive and unused by older builds, so rolling the code back is safe without reversing the migration.
+- **New "Fetch rates now" button** on Settings > Accounting > FX Rates: runs the existing source-aware FX refresh on demand (read-only against the store when Aelia is the source) and reports per currency why no rate could be stored. Administrators with the company-settings permission only.
+- **Xero rounding is NOT changed.** Amounts stay modelled at two decimals for every currency, including 0/3/4-decimal currencies, until Xero's handling is verified live. Only the scheme credit-note PDF Rounding row changed.
+
+### Scheme credit-note PDF: Rounding row sized at the posted 0% rate (accounting)
+- An EU scheme (IOSS/VOEC/DDP) credit note's PDF sized its Rounding row and total with the pre-treatment VAT rate on lines that post on the 0% scheme type. The treatment now freezes the posted rate (0) on those lines, and the PDF reads every credit note carrying the scheme marker as 0%, so credit notes queued earlier print the same as new ones.
+- The Xero rounding planner is unchanged: amounts stay modelled at two decimals for every currency until Xero's handling of 0/3/4-decimal currencies is verified live.
+
+Docs: help-docs/xero-sync.md (rounding adjustment on documents).
+
+### Order attachments: reset and expiry-drain races (orders)
+- The reset now locks every order before reading attachment names, so a concurrent upload can no longer commit a file the reset then deletes without queueing it.
+- The expiry drain runs in one transaction, uses the database clock, skips reservations an upload is claiming, and never unlinks a file an attachment row names. An upload claims its reservation under a row lock; if the reservation was already drained the upload is refused (409, upload again) instead of saving a row for a missing file.
+
+Docs: none — internal race fixes in the attachment upload and cleanup paths; no operator-visible behaviour apart from a rare retryable 409.
+
+### Sales invoice update policy refusal no longer claims Xero is unchanged (xero)
+- The refusal of a queued sales-invoice update whose EU VAT regime settings changed no longer says the Xero invoice was not changed: an earlier attempt on the row may have landed before its response was lost. It now tells the operator to compare Xero's current version with the update, settle the row if it landed, and otherwise restore the settings and retry or correct it by hand, as the scheme posting-type refusal does.
+
+Docs: none — operator-facing refusal wording only; the message is not documented in help-docs.
+
+### Landed-cost recalculation resolves one accounting chart per run (accounting)
+
+- A landed-cost recalculation now resolves the accounting chart once (the caller's, else a single read) and uses it for every propagation walk, every root-shipment refresh and the adjustment journals, so a connector change mid-recalculation can no longer route the root and downstream COGS reversals, or the journals, to different connectors. Behaviour is unchanged when the connector does not change.
+
+Docs: none — internal chart-resolution fix with no operator-visible behaviour change.
+
+### Warehouse create re-checks payment and eligibility at the claim (wms)
+- A payment shortfall, a full payment reversal, a full refund or any other create-eligibility fence that changes after the push sweep selected an order but before it claimed the create no longer lets the order be sent to the warehouse: the create claim re-checks the same shared fences under the order lock and skips the order, as the selection-time check does.
+
+Docs: none — the existing help-docs line (an order with a recorded shortfall is not sent to the warehouse) already states the behaviour; this closes a timing window.
+
+### FX Rates page: "Fetch rates now" (settings)
+- Settings > Accounting > FX Rates has a **Fetch rates now** button, also in the empty state, for administrators with the company-settings permission. It runs the existing source-aware refresh on demand (the Aelia read and ingest when Aelia is the FX source, read-only against the store) and reports what was stored and, per currency, why no rate could be stored, such as a currency not configured in Aelia. No rate is invented. Manual pinning is unchanged.
+
+Docs: help-docs/settings.md (FX Rates tab).
+
+### WooCommerce: a reconcile back-reads newly selected order statuses before handing its position to the poll (sync)
+- After a status is added to "Import order statuses", the order reconciliation now reads just that status from the poll's position (read-only), a page ceiling at a time across runs if the window is large, and then hands its position to the poll with the widened selection. Before, every clean reconcile skipped the hand-over, so in webhook-primary mode the poll position stayed old and the first poll after webhooks stopped could hit the page ceiling and stall. The back-read is a side read: a failure never holds the reconcile's own position, a stalled one backs off for 20 hours (so the next daily reconcile retries) and keeps a warning on the run result after three attempts, and it does not repeat what the same run already read. Behaviour is unchanged while the selection has not changed.
+
+Docs: help-docs/woocommerce.md (order poll and reconcile paging) describes the back-read, its progress and its warnings.
+
+### Test runs stop the Postgres clusters they start and clean up on SIGTERM (tests)
+- Throwaway Postgres clusters started by the unit and first-load rehearsal tests are now registered and stopped (`pg_ctl stop -m fast`) at process exit and on SIGTERM / SIGINT / SIGHUP, and the temp-dir sentinel removes their directories on a signal too; a cluster still running at exit fails the run. Developer docs now say how to prune the tsx compile cache.
+
+Docs: docs/development.md (cleanup of test-started clusters; pruning the tsx cache). Test-only change.
+
+### Xero daily batch: late landed cost on sold units of a not-yet-journaled shipment now clears Stock in Transit (accounting)
+- A freight order or additional cost landing after some units were sold, while their shipment was not yet journaled, left the sold units' share of the freight in Stock in Transit: the revaluation handed the share to the daily batch, which credited only Allocated Inventory (or Inventory). The shipment journal now also credits Stock in Transit for that share (debits it for a decrease), matching what a journaled shipment's revaluation already posts, and records the matching Stock in Transit sub-ledger movement, keyed to the purchase order that funded the cost so the reconciliation pack's transit schedule reads it.
+- The journal relieves Allocated Inventory by exactly what the inventory reclassification debited for those units (read at batch time, so partial or repeated reclassification passes and concurrent runs are handled) and debits Inventory for what it over-relieved (never more than the late cost itself), so Inventory, Allocated Inventory and Stock in Transit all end at the right balance.
+- A lost shipment journal is rebuilt from what the original recorded posting, and a late cost the journal could not clear (no Stock in Transit account) is reported as a warning.
+- Shipments with no late cost, shipments already journaled and sites without a Stock in Transit account post exactly as before. Adds three nullable columns on shipments (no backfill).
+
+Docs: help-docs/xero-sync.md (Group B section).
+
 ## 5.8.0 - 2026-12-09
 
 ### Operator actions (breaking)
