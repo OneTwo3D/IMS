@@ -50,7 +50,7 @@ type Journal = { type: string; lines: Line[] }
  * An unpaid order (so the shipment is costed straight out of Inventory on its own journal) with a WARRANTY line (2 units at 100, discounted to nothing, cost 10 a unit)
  * and, optionally, a PAID line (1 unit at 50, cost 7). `stamp: false` models the setting being empty at import: the warranty line carries no stamp.
  */
-async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; stamp: boolean; sameSku?: boolean }) {
+async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; stamp: boolean; sameSku?: boolean; paidShipping?: boolean }) {
   const { Prisma, db } = rig
   const D = (v: string | number) => new Prisma.Decimal(String(v))
   const main = await db.warehouse.create({ data: { code: `WM${suffix.slice(0, 8)}`, name: `w main ${suffix}` }, select: { id: true } })
@@ -66,7 +66,7 @@ async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; sta
   const order = await db.salesOrder.create({
     data: {
       orderNumber: `W-${suffix.slice(0, 8)}`, status: 'ALLOCATED', currency: 'GBP', fxRateToBase: D('1'),
-      subtotalForeign: D(opts.withPaidLine ? 50 : 0), totalForeign: D(opts.withPaidLine ? 50 : 0), subtotalBase: D(opts.withPaidLine ? 50 : 0), taxBase: D('0'), totalBase: D(opts.withPaidLine ? 50 : 0),
+      subtotalForeign: D(opts.withPaidLine || opts.paidShipping ? 50 : 0), totalForeign: D(opts.withPaidLine || opts.paidShipping ? 50 : 0), subtotalBase: D(opts.withPaidLine || opts.paidShipping ? 50 : 0), taxBase: D('0'), totalBase: D(opts.withPaidLine || opts.paidShipping ? 50 : 0),
       accountingInvoiceId: `INV-${suffix}`,
       lines: {
         create: [
@@ -431,3 +431,44 @@ test('a warranty-only shipment day and an all-warranty refund do not make the CO
     await close(rig)
   }
 })
+
+// ---------------------------------------------------------------------------------------------------
+// Round 3
+// ---------------------------------------------------------------------------------------------------
+
+for (const mixed of [false, true]) {
+  test(`refund delete is refused once the batch has booked a return recorded before journaling (${mixed ? 'warranty and paid line' : 'all-warranty: its COGS row is zero'})`, { skip }, async () => {
+    const rig = await openRig()
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+    let fx: Fixture | undefined
+    try {
+      await clean(rig, undefined)
+      await setup(rig)
+      fx = await seed(rig, suffix, { withPaidLine: mixed, stamp: true, paidShipping: !mixed })
+      const refund = await rig.createSalesOrderRefund(rig.db, {
+        orderId: fx.orderId,
+        lines: [
+          { lineId: fx.warrantyLineId, productId: fx.warranty.productId, description: 'warranty', qty: 1, totalBase: 0 },
+          ...(mixed ? [{ lineId: fx.paidLineId!, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 10 }] : []),
+        ],
+        reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WD${suffix.slice(0, 6)}-`, accountingSettings,
+      })
+      assert.equal(refund.success, true, `refund (${refund.success ? '' : refund.error})`)
+      if (!refund.success) return
+      const refundId = refund.createdRefund.id
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      const list = await journals(rig)
+      assert.equal(net(list, '360'), mixed ? 10 : 10, 'the batch booked the return: 360 net of the returned warranty unit')
+      const rowCount = await rig.db.cogsSubledgerMovement.count({ where: { sourceRef: refundId, idempotencyKey: { startsWith: 'refund-unjournaled-return:' } } })
+      assert.equal(rowCount, mixed ? 1 : 0, 'an all-warranty return writes no COGS sub-ledger row (zero), a mixed one does')
+      const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
+      const result = await deleteSalesOrderRefund(rig.db as never, { refundId, actorUserId: null, reason: 'entered twice' })
+      assert.equal(result.success, false, 'the delete is refused')
+      assert.match(result.success ? '' : result.error, /already booked by the daily batch/)
+      assert.equal(await rig.db.salesOrderRefund.count({ where: { id: refundId } }), 1, 'the refund is untouched')
+    } finally {
+      await clean(rig, fx)
+      await close(rig)
+    }
+  })
+}

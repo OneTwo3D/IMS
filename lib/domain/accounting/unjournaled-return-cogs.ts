@@ -31,6 +31,15 @@ export function unjournaledReturnKey(refundId: string, shipmentId: string): stri
 /** `warrantyAmount`: the part of `amount` that returned warranty replacement lines (credited to the warranty account), from the refund's own per-line split. */
 export type UnjournaledReturnCredit = { orderId: string; refundId: string; shipmentId: string; amount: Decimal; warrantyAmount: Decimal }
 
+/** Pure: the warranty part of a (possibly trimmed) credit: warrantyValueBase x amount / valueBase at 6dp, never above the amount. */
+export function prorateWarrantyShare(warrantyValueBase: string | undefined, valueBase: string | undefined, amount: Decimal): Decimal {
+  if (!warrantyValueBase || !valueBase) return toDecimal(0)
+  const value = toDecimal(valueBase)
+  if (!value.gt(0)) return toDecimal(0)
+  const share = roundQuantity(toDecimal(warrantyValueBase).mul(amount).div(value), 6)
+  return share.gt(amount) ? amount : share
+}
+
 export async function loadUnjournaledReturnCredits(
   tx: Prisma.TransactionClient,
   batchShipments: ReadonlyArray<{ shipmentId: string; orderId: string; cogs: number }>,
@@ -83,8 +92,7 @@ export async function loadUnjournaledReturnCredits(
       const amount = roundQuantity(Math.min(uncovered, cap), 6)
       if (amount.lte(0.005)) continue
       remaining.set(shipment.shipmentId, cap - amount.toNumber())
-      const warrantyShare = part.warrantyValueBase ? toDecimal(part.warrantyValueBase) : toDecimal(0)
-      credits.push({ orderId: refund.orderId, refundId: refund.id, shipmentId: shipment.shipmentId, amount, warrantyAmount: warrantyShare.gt(amount) ? amount : warrantyShare })
+      credits.push({ orderId: refund.orderId, refundId: refund.id, shipmentId: shipment.shipmentId, amount, warrantyAmount: prorateWarrantyShare(part.warrantyValueBase, part.valueBase, amount) })
     }
   }
   return credits

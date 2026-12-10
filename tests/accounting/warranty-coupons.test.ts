@@ -76,3 +76,17 @@ test('readiness: with codes configured a missing or archived warranty account is
   assert.match(labels({ account: '360', chartState: 'archived' })[0] ?? '', /360.*archived/)
   assert.match(labels({ account: '361', chartState: 'absent' })[0] ?? '', /361.*not found/)
 })
+
+import { prorateWarrantyShare } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { toDecimal } from '@/lib/domain/math/decimal'
+
+test('a trimmed return credit prorates its warranty share and the split still sums to the credit', () => {
+  const full = prorateWarrantyShare('10.000000', '17.000000', toDecimal('17'))
+  assert.equal(full.toFixed(6), '10.000000', 'untrimmed: the whole warranty share')
+  const trimmed = prorateWarrantyShare('10.000000', '17.000000', toDecimal('8.5'))
+  assert.equal(trimmed.toFixed(6), '5.000000', 'half the credit, half the warranty share')
+  assert.equal(toDecimal('8.5').sub(trimmed).add(trimmed).toFixed(6), '8.500000')
+  assert.equal(prorateWarrantyShare('10.000000', '10.000000', toDecimal('3')).toFixed(6), '3.000000', 'never above the amount')
+  assert.equal(prorateWarrantyShare(undefined, '10.000000', toDecimal('3')).toFixed(6), '0.000000')
+  assert.equal(prorateWarrantyShare('5', '0', toDecimal('3')).toFixed(6), '0.000000')
+})

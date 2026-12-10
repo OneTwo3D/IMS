@@ -226,7 +226,11 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
   // deleting the refund simply takes it out of the batch's reading; once the batch has booked it (a sub-ledger row keyed on the refund), it is posted.
   if (refund.returnCostSplit !== null) {
     const booked = await tx.cogsSubledgerMovement.count({ where: { sourceRef: refund.id, idempotencyKey: { startsWith: 'refund-unjournaled-return:' } } })
-    if (booked > 0) refusals.push(refundDeleteRefusals.journalUnsupported('returned-stock cost already booked by the daily batch'))
+    // The sub-ledger row is not proof enough: an all-warranty return books DR Inventory / CR warranty account and its COGS row is zero (never written). Group B books the credit in the same
+    // transaction that journals the shipment, so a split shipment that is now journaled has been booked.
+    const splitShipmentIds = (Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string }> : []).flatMap((part) => (part?.shipmentId ? [part.shipmentId] : []))
+    const journaledSplitShipments = splitShipmentIds.length === 0 ? 0 : await tx.shipment.count({ where: { id: { in: splitShipmentIds }, shipmentJournalDate: { not: null } } })
+    if (booked > 0 || journaledSplitShipments > 0) refusals.push(refundDeleteRefusals.journalUnsupported('returned-stock cost already booked by the daily batch'))
   }
 
   // The other refunds on the order: the status must be recomputable after this one goes.
