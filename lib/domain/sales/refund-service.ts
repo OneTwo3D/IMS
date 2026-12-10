@@ -1693,6 +1693,8 @@ async function stageRefundAccountingReversals(
             description: true,
             qty: true,
             totalBase: true,
+            // The warranty replacement stamp: the cost this line's return reverses goes to the warranty account.
+            warrantyReplacement: true,
             // o3d-kouj: the recipe this line was ALLOCATED from. The component factors below convert
             // a refund expressed in kit units into the component units its cost basis is denominated
             // in, so they must be the same factors dispatch and A2 used — not whatever the catalogue
@@ -3641,9 +3643,7 @@ async function stageRefundAccountingReversals(
 
     // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): the part of the reversal that returns a warranty line's shipped cost credits the warranty account, not COGS.
     const refundOrderLineIds = params.refundLines.map((line) => line.lineId).filter((id): id is string => !!id)
-    const warrantyOrderLineIds = refundOrderLineIds.length === 0
-      ? new Set<string>()
-      : new Set((await tx.salesOrderLine.findMany({ where: { id: { in: refundOrderLineIds }, warrantyReplacement: true }, select: { id: true } })).map((l) => l.id))
+    const warrantyOrderLineIds = new Set((orderAccounting?.lines ?? []).filter((l) => (l as { warrantyReplacement?: boolean }).warrantyReplacement === true && refundOrderLineIds.includes(l.id)).map((l) => l.id))
     const warrantyRefundSnapshot = warrantyOrderLineIds.size === 0
       ? []
       : params.refundLines.filter((line) => line.lineId && warrantyOrderLineIds.has(line.lineId)).flatMap((line) => (

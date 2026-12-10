@@ -1166,20 +1166,15 @@ export async function recreateMissingDailyBatchLogs(
   // Warranty replacement share of each lost shipment journal's cost (from the stored cost snapshots), so a rebuilt journal debits the warranty account as the original did.
   const orphanWarrantyByShipment = new Map<string, number>()
   if (orphanBShipments.length > 0) {
-    const stamped = await db.shipmentLine.findMany({
-      where: { shipmentId: { in: orphanBShipments.map((s) => s.id) }, line: { warrantyReplacement: true } },
-      select: { shipmentId: true },
+    const orphanIds = new Set(orphanBShipments.map((s) => s.id))
+    const warrantyShipments = await db.shipment.findMany({
+      where: { id: { in: [...orphanIds] }, lines: { some: { line: { warrantyReplacement: true } } } },
+      select: { id: true, cogsBatchAmount: true, cogsRelievedFromInventoryAmount: true, cogsRelievedFromInventoryAt: true, lines: { select: { qty: true, costLayerSnapshot: true, line: { select: { warrantyReplacement: true } } } } },
     })
-    const warrantyShipmentIds = [...new Set(stamped.map((l) => l.shipmentId))]
-    if (warrantyShipmentIds.length > 0) {
-      const warrantyShipments = await db.shipment.findMany({
-        where: { id: { in: warrantyShipmentIds } },
-        select: { id: true, cogsBatchAmount: true, cogsRelievedFromInventoryAmount: true, cogsRelievedFromInventoryAt: true, lines: { select: { qty: true, costLayerSnapshot: true, line: { select: { warrantyReplacement: true } } } } },
-      })
-      for (const ws of warrantyShipments) {
-        const total = ws.cogsRelievedFromInventoryAt && ws.cogsRelievedFromInventoryAmount != null ? Number(ws.cogsRelievedFromInventoryAmount) : Number(ws.cogsBatchAmount ?? 0)
-        orphanWarrantyByShipment.set(ws.id, warrantyCostOfShipment(total, ws.lines.map((l) => ({ warranty: l.line?.warrantyReplacement === true, cost: roundQuantity(sumCostLayerSnapshot(parseCostLayerSnapshot(l.costLayerSnapshot)), 6).toNumber(), qty: Number(l.qty) }))))
-      }
+    for (const ws of warrantyShipments) {
+      if (!orphanIds.has(ws.id) || !Array.isArray(ws.lines)) continue
+      const total = ws.cogsRelievedFromInventoryAt && ws.cogsRelievedFromInventoryAmount != null ? Number(ws.cogsRelievedFromInventoryAmount) : Number(ws.cogsBatchAmount ?? 0)
+      orphanWarrantyByShipment.set(ws.id, warrantyCostOfShipment(total, ws.lines.map((l) => ({ warranty: l.line?.warrantyReplacement === true, cost: roundQuantity(sumCostLayerSnapshot(parseCostLayerSnapshot(l.costLayerSnapshot)), 6).toNumber(), qty: Number(l.qty) }))))
     }
   }
 
@@ -1535,7 +1530,7 @@ export async function recreateMissingDailyBatchLogs(
           sourceType: 'DISPATCH',
           sourceRef: shipment.id,
           idempotencyKey: `dispatch:${shipment.id}`,
-          baseDelta: toDecimal(shipment.cogs).sub(shipment.warrantyCogs),
+          baseDelta: shipment.cogs - shipment.warrantyCogs,
           journalDate: date,
         })
       }
@@ -2946,7 +2941,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           sourceRef: shipment.id,
           idempotencyKey: `dispatch:${shipment.id}`,
           // The COGS sub-ledger tracks the COGS account only (it is reconciled against that account's GL balance): the warranty share is debited to the warranty account.
-          baseDelta: toDecimal(resultForShipment.cogs).sub(resultForShipment.warrantyCogs),
+          baseDelta: resultForShipment.cogs - resultForShipment.warrantyCogs,
           journalDate: journalForShipment.date,
         })
       }

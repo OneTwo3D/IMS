@@ -52,13 +52,15 @@ export function lineIsFullyCouponDiscounted(line: { qty: number; unitPriceForeig
   return !gross.sub(discount).gt(0)
 }
 
-type SettingsReader = { setting: { findMany(args: { where: { key: { in: string[] } } }): Promise<Array<{ key: string; value: string }>> } }
+type SettingsReader = { setting: { findUnique(args: { where: { key: string } }): Promise<{ value: string } | null> } }
 
-/** Reads both settings (one query). */
+/** Reads both settings. The codes first: with none configured (the default) the account is never read. */
 export async function readWarrantySettings(client: SettingsReader): Promise<{ codes: string[]; account: string }> {
-  const rows = await client.setting.findMany({ where: { key: { in: [WARRANTY_COUPON_CODES_KEY, WARRANTY_COST_ACCOUNT_KEY] } } })
-  const by = new Map(rows.map((r) => [r.key, r.value] as const))
-  return { codes: parseWarrantyCouponCodes(by.get(WARRANTY_COUPON_CODES_KEY)), account: resolveWarrantyCostAccount(by.get(WARRANTY_COST_ACCOUNT_KEY)) }
+  const codesRow = await client.setting.findUnique({ where: { key: WARRANTY_COUPON_CODES_KEY } })
+  const codes = parseWarrantyCouponCodes(codesRow?.value)
+  if (codes.length === 0) return { codes, account: WARRANTY_COST_ACCOUNT_DEFAULT }
+  const accountRow = await client.setting.findUnique({ where: { key: WARRANTY_COST_ACCOUNT_KEY } })
+  return { codes, account: resolveWarrantyCostAccount(accountRow?.value) }
 }
 
 /**
