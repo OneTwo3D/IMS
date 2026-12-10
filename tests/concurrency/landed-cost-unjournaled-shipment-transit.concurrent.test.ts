@@ -240,7 +240,16 @@ test('late landed cost on sold units of a not-yet-journaled shipment clears Tran
       const client = new pg.Client({ connectionString: process.env.DATABASE_URL })
       await client.connect()
       try {
-        const read = await readers.readImsSnapshot(client as never, { sections: ['transitSchedule'], asOf: new Date().toISOString().slice(0, 10) })
+        // The tier shares one database with every other file, whose own transit rows (some keyed to shipments, as the
+        // journaled revaluation writes them) would make the WHOLE schedule unreadable whatever this file does. So the
+        // reader's own query is narrowed to this purchase order's rows; everything else it does is unchanged.
+        const narrowed = {
+          query: (sql: string, values?: unknown[]) => client.query(
+            sql.replace('FROM transit_subledger_movements m', `FROM (SELECT * FROM transit_subledger_movements WHERE source_ref = '${sale.world.goodsId}') m`),
+            values,
+          ),
+        }
+        const read = await readers.readImsSnapshot(narrowed as never, { sections: ['transitSchedule'], asOf: new Date().toISOString().slice(0, 10) })
         assert.ok(read.ok, `the transit schedule is readable: ${JSON.stringify(read)}`)
         const section = read.sections.transitSchedule
         assert.ok(section?.ok, `the section is readable: ${JSON.stringify(section)}`)
