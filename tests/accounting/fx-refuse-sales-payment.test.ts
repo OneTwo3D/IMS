@@ -36,6 +36,7 @@ const tx = {
   accountingDocumentDeletion: { findFirst: async () => null }, // o3d-ngmt.21: no delete is pending
   $queryRaw: async () => [],
   $executeRaw: async () => 0,
+  salesOrderPaidEvent: { create: async () => ({}) },
   salesOrder: {
     findUnique: async () => state.order,
     update: async (args: Row) => { state.updates.push(args); return { id: 'so-1' } },
