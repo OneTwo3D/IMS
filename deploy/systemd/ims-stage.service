@@ -1,12 +1,13 @@
-# Hardened staging/production unit for One Two Inventory.
+# Hardened production-mode unit for the One Two Inventory STAGE host (ims-stage.onetwo3d.co.uk).
 #
-# Replaces ims-stage-dev.service (which ran `next dev` as root on 0.0.0.0).
-# This unit runs a production build via `next start` as a dedicated
-# unprivileged user, bound to loopback only (a reverse proxy terminates TLS and
-# forwards to 127.0.0.1:3000), with systemd sandboxing.
+# Replaces ims-stage-dev.service (`next dev`). This unit runs a production build via `next start`
+# as the unprivileged `ims` user from /opt/ims/onetwo3d-ims, with systemd sandboxing. It binds
+# 0.0.0.0:3000 because the ingress proxy (OpenLiteSpeed on the LAN) reaches the stage host over
+# the LAN, not loopback - the same bind the dev unit had. On a host whose proxy is local, change
+# both HOSTNAME and the --hostname flag below to 127.0.0.1.
 #
-# See deploy/README.md for the one-time migration (create user, relocate app,
-# build, env). Tune the paths below to your install location before enabling.
+# Installed by scripts/install-stage-service.sh. See deploy/README.md for the cutover, the update
+# procedure (build is a separate, memory-hungry step) and the rollback to ims-stage-dev.service.
 
 [Unit]
 Description=One Two Inventory (production build)
@@ -29,9 +30,13 @@ Environment=NODE_ENV=production
 Environment=NEXT_PUBLIC_APP_URL=https://ims-stage.onetwo3d.co.uk
 Environment=AUTH_URL=https://ims-stage.onetwo3d.co.uk
 Environment=PORT=3000
-# Bind to loopback ONLY. The public hostname is served by the fronting reverse
-# proxy, which forwards to 127.0.0.1:3000. Do not use 0.0.0.0.
-Environment=HOSTNAME=127.0.0.1
+# All interfaces: the ingress proxy is on another host (LAN). Keep this equal to the --hostname
+# flag on ExecStart (a local-proxy host would use 127.0.0.1 in both places).
+Environment=HOSTNAME=0.0.0.0
+# npm needs a writable HOME + cache; ProtectHome/ProtectSystem=strict leave only PrivateTmp writable.
+Environment=HOME=/tmp
+Environment=NPM_CONFIG_CACHE=/tmp/.npm-cache
+Environment=NPM_CONFIG_UPDATE_NOTIFIER=false
 
 # Persist backups under the managed StateDirectory below, not under the
 # (read-only) app tree. Xero tokens are encrypted in Postgres, so there is no
@@ -41,7 +46,7 @@ Environment=BACKUP_DIR=/var/lib/onetwoinventory/backups
 # Requires a prior `next build` (see deploy/README.md). Fails fast if the build
 # output is missing rather than silently falling back to dev.
 ExecStartPre=/usr/bin/test -d /opt/ims/onetwo3d-ims/.next
-ExecStart=/usr/bin/npm run start -- --hostname 127.0.0.1 --port 3000
+ExecStart=/usr/bin/npm run start -- --hostname 0.0.0.0 --port 3000
 
 Restart=always
 RestartSec=5
@@ -84,7 +89,8 @@ StateDirectory=onetwoinventory
 StateDirectoryMode=0750
 
 # ProtectSystem=strict makes the whole filesystem read-only except these. The
-# app writes its Next build cache and uploaded files inside its own tree; adjust
+# app writes its Next runtime cache (.next/cache: image optimisation, fetch cache - the only thing
+# `next start` writes in .next) and uploaded files inside its own tree; adjust
 # if you relocate uploads via UPLOAD_STORAGE_DIR / PUBLIC_UPLOAD_STORAGE_DIR.
 ReadWritePaths=/opt/ims/onetwo3d-ims/.next
 ReadWritePaths=/opt/ims/onetwo3d-ims/uploads

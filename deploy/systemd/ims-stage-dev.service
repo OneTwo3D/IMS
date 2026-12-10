@@ -3,6 +3,9 @@
 #
 # IMS staging server — hardened dev mode (hot reload preserved).
 #
+# Since the stage move to production mode this unit is the ROLLBACK unit: ims-stage.service (next start) is the
+# stage unit. Both bind :3000, so only one is ever enabled (deploy/README.md, "Stage cutover").
+#
 # Kept on `next dev` deliberately so code changes on the working tree are served
 # immediately (this is a staging box iterated on live). Hardened vs the previous
 # root/0.0.0.0 unit: runs as the unprivileged `ims` user, out of /root, with
