@@ -1489,7 +1489,7 @@ test('[eu vat] the poster refuses a treated payload whose recorded regime policy
   assert.match(refused, /NOTHING WAS SENT\. Sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*re-importing the order will not rebuild it[\s\S]*post the invoice by hand in Xero and record it on this row with the settle action/)
   assert.doesNotMatch(refused, /; re-import the order/, 'the dead remedy is not named')
   const refusedUpdate = (await euSchemePostingRefusal(treated(), new Date(), 'update')) ?? ''
-  assert.match(refusedUpdate, /NOTHING WAS SENT\. The update of sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*Check Xero for invoice INV-P first[\s\S]*retry this row on \/sync[\s\S]*settle action/)
+  assert.match(refusedUpdate, /NOTHING WAS SENT\. The update of sales invoice INV-P was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)\.[\s\S]*check Xero for the current version of invoice INV-P first[\s\S]*settle action[\s\S]*retry this row on \/sync/)
   assert.doesNotMatch(refusedUpdate, /then re-import|; re-import the order/)
   // Also a route-none treated payload, and one with no recorded policy.
   assert.match((await euSchemePostingRefusal({ invoiceNumber: 'INV-N', _euVatTreatment: { applied: true, route: 'none', regimePolicy: policy } })) ?? '', /settings changed since it was prepared/)
