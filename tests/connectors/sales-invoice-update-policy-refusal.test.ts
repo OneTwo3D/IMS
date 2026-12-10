@@ -30,6 +30,10 @@ function assertNamesRealRemedy(text: string) {
   assert.match(text, /by hand in Xero .*credit note.* settle action on \/sync/)
   assert.doesNotMatch(text, /then re-import|; re-import the order/, 'must not name the dead remedy as the fix')
   assert.match(text, /re-importing the order does not retry this row/)
+  // An earlier attempt may have landed before its response was lost: never claim Xero is unchanged, and offer the settle-if-landed path.
+  assert.doesNotMatch(text, /was not changed/)
+  assert.match(text, /earlier attempt on this row may have reached Xero.*compare it with this update/)
+  assert.match(text, /If this update already landed there, record it on this row with the settle action on \/sync/)
 }
 
 test('an early policy refusal of an UPDATE names the credit-note / by-hand remedy, not a re-import', async () => {
@@ -46,7 +50,7 @@ test('the pre-socket policy refusal of an UPDATE names the same remedy and says 
   if (result.ok) return
   assertNamesRealRemedy(result.error)
   assert.match(result.error, /immediately before it left/)
-  assert.match(result.error, /Check Xero for invoice INV-0042 first/)
+  assert.match(result.error, /check Xero for the current version of invoice INV-0042 first/)
 })
 
 test('a CREATE that could not be parked (no WooCommerce link) no longer tells the operator to re-import either', async () => {
