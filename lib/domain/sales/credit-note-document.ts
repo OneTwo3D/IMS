@@ -142,7 +142,7 @@ export function postedCreditNoteModel(input: {
   let adjustment: Record<string, unknown> | null
   try {
     // The account is not printed; any non-blank value lets the planner size the line (the posting already had one, or it would have been refused).
-    adjustment = planXeroRoundingLine({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, account: 'rounding', what: 'This credit note' })
+    adjustment = planXeroRoundingLine({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, account: 'rounding', what: 'This credit note', currency: input.currency })
   } catch (e) {
     throw new CreditNotePostingUnprovableError(e instanceof Error ? e.message : String(e))
   }
@@ -158,7 +158,7 @@ export function predictedPostedTotal(input: { currency: string; payloadLines: Re
     if (typeof l.taxType === 'string' && r !== null && !ratePercentByType.has(l.taxType.trim())) ratePercentByType.set(l.taxType.trim(), r * 100)
   }
   const lines = input.payloadLines.map((l) => ({ quantity: Number(l.quantity ?? 1), unitAmount: Number(l.unitAmount ?? 0), taxType: typeof l.taxType === 'string' ? l.taxType : null }))
-  const predicted = predictXeroDocumentTotal(lines, input.lineAmountsIncludeTax, (t) => ratePercentByType.get(t.trim()) ?? null)
+  const predicted = predictXeroDocumentTotal(lines, input.lineAmountsIncludeTax, (t) => ratePercentByType.get(t.trim()) ?? null, input.currency)
   return predicted.ok ? predicted.total.toNumber() : null
 }
 

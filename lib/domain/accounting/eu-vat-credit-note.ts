@@ -234,10 +234,12 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
 
   const lines: TreatableLine[] = payload.lines.map((line, index) => {
     if (plan.lineKinds[index] === 'marked-fee') {
-      return { ...withoutBinding(line), accountCode: plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true }
+      return { ...withoutBinding(line), accountCode: plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true, taxRatePosted: 0 }
     }
-    if (plan.lineKinds[index] === 'untaxed-fee') return { ...withoutBinding(line), taxType: NO_TAX, noTaxKind: 'fee-no-tax' }
-    return { ...withoutBinding(line), taxType: schemePostingTaxType }
+    // `taxRatePosted` is the rate of the type the line POSTS on (never sent; read by the credit-note PDF and its rounding row). The treatment retypes the line, so the rate
+    // frozen on the plain payload (the order's own VAT rate) no longer applies: the scheme type is proven exactly 0% (storedSchemePostingTypeProblem) and NONE carries no tax.
+    if (plan.lineKinds[index] === 'untaxed-fee') return { ...withoutBinding(line), taxType: NO_TAX, noTaxKind: 'fee-no-tax', taxRatePosted: 0 }
+    return { ...withoutBinding(line), taxType: schemePostingTaxType, taxRatePosted: 0 }
   })
 
   const vat = dec(plan.vatAmount)
