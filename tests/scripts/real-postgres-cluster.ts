@@ -208,6 +208,52 @@ export function cloneCluster(root: string, source: Cluster, name: string, port: 
   return bringUp(root, name, data, socket, port, listen)
 }
 
+/**
+ * EVERY CLUSTER STARTED IN THIS PROCESS IS STOPPED WHEN THE PROCESS ENDS, HOWEVER IT ENDS.
+ *
+ * A caller's `finally` / `after()` is the normal stop, but it does not run when the runner kills the file with SIGTERM
+ * (timeout, cancel, a parent that went away) or when `before()` threw after the cluster was up. A cluster left running
+ * holds its RAM-disk directory open for ever: 2026-11-16 found one still serving 45 minutes after its test run ended.
+ * So each running cluster is registered here, and an `exit` listener plus SIGTERM / SIGINT / SIGHUP handlers stop what is
+ * still registered with `pg_ctl stop -m fast`. The temp-dir sentinel removes the directories afterwards (its sweep runs
+ * after every other exit listener). A cluster still registered at exit is also reported and fails the process, so a
+ * missing explicit stop is visible rather than silently repaired.
+ */
+const RUNNING = Symbol.for('ims.test.runningClusters')
+type Running = { data: string; stop(): void }
+const running = (): Set<Running> => {
+  // Only a test process (one that loaded tests/temp-dir-sentinel.ts) gets the backstop: a shipped script that merely imports this module must keep its own teardown, exit code and output.
+  const guarded = (globalThis as unknown as Record<symbol, boolean | undefined>)[Symbol.for('ims.test.sentinel')] === true
+  if (!guarded) return new Set()
+  const holder = globalThis as unknown as Record<symbol, Set<Running> | undefined>
+  if (holder[RUNNING] === undefined) {
+    holder[RUNNING] = new Set()
+    // Returns how many were genuinely still up: a cluster the caller stopped by another route (the rehearsal scripts stop by an identity-checked pg_ctl, not cluster.stop()) has no pid file and is not a leak.
+    const stopAll = (): number => {
+      const survivors = [...holder[RUNNING]!].filter((cluster) => existsSync(join(cluster.data, 'postmaster.pid')))
+      for (const cluster of survivors) cluster.stop()
+      holder[RUNNING]!.clear()
+      return survivors.length
+    }
+    process.on('exit', () => {
+      const left = stopAll()
+      if (left > 0) {
+        if (process.exitCode === undefined || process.exitCode === 0) process.exitCode = 1
+        process.stderr.write(`cluster leak: ${left} Postgres cluster(s) were still running at exit and have been stopped; the test must stop what it starts (after() / finally).\n`)
+      }
+    })
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+      const handler = (): void => {
+        stopAll()
+        process.removeListener(signal, handler)
+        process.kill(process.pid, signal)
+      }
+      process.on(signal, handler)
+    }
+  }
+  return holder[RUNNING]!
+}
+
 /** pg_ctl-start a data directory that already exists, however it came to exist. */
 function bringUp(root: string, name: string, data: string, socket: string, port: number, listen: string): Cluster {
   const bin = pgBinDir()
@@ -218,7 +264,7 @@ function bringUp(root: string, name: string, data: string, socket: string, port:
     '-w', 'start',
   ], { stdio: 'pipe', env: toolEnv() })
 
-  return {
+  const cluster: Cluster = {
     name,
     data,
     socket,
@@ -236,12 +282,17 @@ function bringUp(root: string, name: string, data: string, socket: string, port:
       ], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
     },
     stop() {
+      registered.delete(handle)
       try {
-        execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe', env: toolEnv() })
+        execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', '-t', '60', 'stop'], { stdio: 'pipe', env: toolEnv(), timeout: 90_000 })
       } catch {
         // A cluster that never came up, or one already gone; the directory removal below is what
         // actually matters and it happens either way.
       }
     },
   }
+  const registered = running()
+  const handle: Running = { data, stop: () => cluster.stop() }
+  registered.add(handle)
+  return cluster
 }
