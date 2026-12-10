@@ -2093,7 +2093,7 @@ export async function recalculateDirectLandedCosts(
   result.auditRunIds.push(auditRun.id)
   // Switch landed_cost_floor_cogs_enabled: see recalculateLandedCosts.
   // A close-short passes its landed-quantity basis, so the target is spread over the units that landed exactly as the layers were.
-  collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId, poReference: po.reference, at: revaluedAt, chart: recalcChart, ...(options.landedQtyBasis ? { landedQtyBasis: options.landedQtyBasis } : {}) }))
+  collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId, poReference: po.reference, at: revaluedAt, chart: recalcChart ?? null, ...(options.landedQtyBasis ? { landedQtyBasis: options.landedQtyBasis } : {}) }))
   // audit-grob: durably enqueue the adjustment journals IN this tx (backstop).
   if (options.scheduleAdjustmentJournals) {
     await scheduleLandedCostJournalOutbox(tx, result)
