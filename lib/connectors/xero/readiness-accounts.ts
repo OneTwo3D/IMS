@@ -54,7 +54,7 @@ export const STORE_CREDIT_REQUIRED_ACCOUNTS: Array<{ key: keyof XeroSettings; la
 ]
 
 /** The pure split, exported so a test pins which mappings block `ready` and which are only reported. */
-export function xeroMissingAccountMappings(settings: XeroSettings, options: { purchaseEventFxEnabled?: boolean; storeCreditSettlementEnabled?: boolean; /** Sales invoices are posted as DRAFT (xero_sync_sales_invoice): store-credit settlement cannot allocate a credit note to a draft. */ salesInvoiceDraft?: boolean } = {}): {
+export function xeroMissingAccountMappings(settings: XeroSettings, options: { purchaseEventFxEnabled?: boolean; storeCreditSettlementEnabled?: boolean; /** Sales invoices are posted as DRAFT (xero_sync_sales_invoice): store-credit settlement cannot allocate a credit note to a draft. */ salesInvoiceDraft?: boolean; /** Set only while warranty coupon codes are configured: the warranty cost account IMS will debit and where it stands in the cached Xero chart ('unknown' = no chart cached, never blocks). */ warranty?: { account: string; chartState: 'active' | 'archived' | 'absent' | 'unknown' } } = {}): {
   missingAccounts: Array<{ key: string; label: string }>
   reportOnlyMissingAccounts: Array<{ key: string; label: string }>
 } {
@@ -69,5 +69,9 @@ export function xeroMissingAccountMappings(settings: XeroSettings, options: { pu
   const missingAccounts = missing(required)
   // Not an account, but a blocker of the same kind while settlement is on: listed with the others so the readiness check says what to change.
   if (storeCredit && options.salesInvoiceDraft === true) missingAccounts.push({ key: 'xero_sync_sales_invoice', label: 'Sales Invoices must not post as drafts while store-credit settlement is on (Xero does not apply a credit note to a draft)' })
+  // Warranty replacement orders debit this account in the daily shipment journal; a missing or archived account would fail the WHOLE day's journal at Xero, so it is a blocker (named) while codes are configured.
+  if (options.warranty && (options.warranty.chartState === 'archived' || options.warranty.chartState === 'absent')) {
+    missingAccounts.push({ key: 'xero_warranty_cost_account', label: `Warranty cost account ${options.warranty.account} (${options.warranty.chartState === 'archived' ? 'archived' : 'not found'} in the Xero chart of accounts)` })
+  }
   return { missingAccounts, reportOnlyMissingAccounts: missing(reportOnly) }
 }

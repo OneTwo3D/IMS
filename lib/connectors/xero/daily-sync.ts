@@ -141,6 +141,8 @@ type JournalLinePayload = {
   description: string
   debit?: number
   credit?: number
+  /** Marks a warranty-account line (the COGS sub-ledger cross-check reads it). */
+  _warranty?: boolean
 }
 type AccountingMirrorClient = Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'accountingEvent' | 'accountingEventLog' | 'integrationOutbox' | 'activityLog'>
 
@@ -1533,7 +1535,7 @@ export async function recreateMissingDailyBatchLogs(
       const allocatedCredit = round2(round2(summary.reliefCogs) - inventoryCredit)
       const warrantyDebit = Math.min(round2(summary.warrantyCogs), round2(summary.cogs))
       if (round2(round2(summary.cogs) - warrantyDebit) > 0) lines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, debit: round2(round2(summary.cogs) - warrantyDebit) })
-      if (warrantyDebit > 0) lines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Warranty replacement cost — ${summary.shipmentCount} shipment(s)`, debit: warrantyDebit })
+      if (warrantyDebit > 0) lines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Warranty replacement cost — ${summary.shipmentCount} shipment(s)`, debit: warrantyDebit, _warranty: true } as JournalLinePayload)
       if (allocatedCredit > 0) lines.push({ accountCode: settings.xero_allocated_inventory_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, credit: allocatedCredit })
       if (inventoryCredit > 0) lines.push({ accountCode: settings.xero_inventory_account, description: `COGS shipped before payment — ${summary.shipmentCount} shipment(s)`, credit: inventoryCredit })
       // The Transit share of a late landed cost on these sold units, and the Inventory a Group A2 over-relief gives back (see group-b-late-cost-transit.ts).
@@ -2879,7 +2881,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
 
         if (groupCogsNumber > 0) {
           if (round2(groupCogsNumber - groupWarrantyNumber) > 0) journalLines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${groupCount} shipment(s)`, debit: round2(groupCogsNumber - groupWarrantyNumber) })
-          if (groupWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Warranty replacement cost — ${groupCount} shipment(s)`, debit: groupWarrantyNumber })
+          if (groupWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Warranty replacement cost — ${groupCount} shipment(s)`, debit: groupWarrantyNumber, _warranty: true } as JournalLinePayload)
           journalLines.push(
             // ACC-H12: units shipped before payment were never reclassified into Allocated Inventory, so there is
             // no allocated debit to relieve: the cost leaves Inventory directly.
@@ -2912,15 +2914,13 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           if (groupReturnTotal > 0) {
             // A return of a warranty shipment hands its warranty share back to the warranty account (the shipment's own warranty / COGS ratio), the rest to COGS.
             let groupReturnWarranty = toDecimal(0)
-            const warrantyPartOf = (credit: (typeof groupReturnCredits)[number]) => {
-              const r = shipmentResults.get(credit.shipmentId)
-              return r && r.cogs > 0 && r.warrantyCogs > 0 ? credit.amount.mul(Math.min(1, r.warrantyCogs / r.cogs)) : toDecimal(0)
-            }
+            // The warranty part is the refund's own (the returned lines' cost), never the shipment's ratio.
+            const warrantyPartOf = (credit: (typeof groupReturnCredits)[number]) => credit.warrantyAmount
             for (const credit of groupReturnCredits) groupReturnWarranty = addMoney(groupReturnWarranty, warrantyPartOf(credit))
             const returnWarrantyNumber = Math.min(round2Decimal(groupReturnWarranty), groupReturnTotal)
             journalLines.push({ accountCode: settings.xero_inventory_account, description: `Returned before journaled — ${groupCount} shipment(s)`, debit: groupReturnTotal })
             if (round2(groupReturnTotal - returnWarrantyNumber) > 0) journalLines.push({ accountCode: settings.xero_cogs_account, description: `Returned before journaled — ${groupCount} shipment(s)`, credit: round2(groupReturnTotal - returnWarrantyNumber) })
-            if (returnWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Returned before journaled (warranty) — ${groupCount} shipment(s)`, credit: returnWarrantyNumber })
+            if (returnWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Returned before journaled (warranty) — ${groupCount} shipment(s)`, credit: returnWarrantyNumber, _warranty: true } as JournalLinePayload)
             for (const credit of groupReturnCredits) returnCreditsToRecord.push({ credit, date: group.date, warrantyPart: warrantyPartOf(credit) })
           }
         }

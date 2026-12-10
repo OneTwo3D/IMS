@@ -47,7 +47,7 @@ import {
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
-import { lineIsFullyCouponDiscounted, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
+import { deriveWarrantyStamp, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
@@ -3791,7 +3791,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         discountAmount: l.discountAmount,
         // Recorded at import: what of the line discount is the coupon's (all of it, from WooCommerce), so a discount an operator adds by hand later is told apart from it.
         couponDiscountAmount: l.discountAmount,
-        warrantyReplacement: orderHasWarrantyCoupon && l.isFeeLine !== true && lineIsFullyCouponDiscounted({ qty: l.qty, unitPriceForeign: l.unitPriceForeign, discountAmount: l.discountAmount, couponDiscountAmount: l.discountAmount }),
+        warrantyReplacement: deriveWarrantyStamp({ orderHasWarrantyCoupon, isFeeLine: l.isFeeLine, qty: l.qty, unitPriceForeign: l.unitPriceForeign, discountAmount: l.discountAmount }),
         taxRateId: resolved.taxRateId,
         taxForeign: taxLineForeign,
         taxBase: taxLineGbp,

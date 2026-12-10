@@ -63,3 +63,16 @@ test('invoice payload: a warranty line nets to zero on the sales account and the
     assert.notEqual(core._couponDiscountToAccount, true, 'never reclassified to the discount account (the coupon is not a genuine discount)')
   }
 })
+
+import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
+import { getDefaultXeroSettingsForTest } from './warranty-coupons-fixture'
+
+test('readiness: with codes configured a missing or archived warranty account is named and blocks; none configured, or an unknown chart, never does', () => {
+  const settings = getDefaultXeroSettingsForTest()
+  const labels = (warranty?: { account: string; chartState: 'active' | 'archived' | 'absent' | 'unknown' }) => xeroMissingAccountMappings(settings, warranty ? { warranty } : {}).missingAccounts.filter((a) => a.key === 'xero_warranty_cost_account').map((a) => a.label)
+  assert.deepEqual(labels(), [], 'no codes configured: nothing asked')
+  assert.deepEqual(labels({ account: '360', chartState: 'active' }), [])
+  assert.deepEqual(labels({ account: '360', chartState: 'unknown' }), [], 'no cached chart: not guessed')
+  assert.match(labels({ account: '360', chartState: 'archived' })[0] ?? '', /360.*archived/)
+  assert.match(labels({ account: '361', chartState: 'absent' })[0] ?? '', /361.*not found/)
+})

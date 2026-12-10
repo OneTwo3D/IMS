@@ -50,7 +50,7 @@ type Journal = { type: string; lines: Line[] }
  * An unpaid order (so the shipment is costed straight out of Inventory on its own journal) with a WARRANTY line (2 units at 100, discounted to nothing, cost 10 a unit)
  * and, optionally, a PAID line (1 unit at 50, cost 7). `stamp: false` models the setting being empty at import: the warranty line carries no stamp.
  */
-async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; stamp: boolean }) {
+async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; stamp: boolean; sameSku?: boolean }) {
   const { Prisma, db } = rig
   const D = (v: string | number) => new Prisma.Decimal(String(v))
   const main = await db.warehouse.create({ data: { code: `WM${suffix.slice(0, 8)}`, name: `w main ${suffix}` }, select: { id: true } })
@@ -62,7 +62,7 @@ async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; sta
     return { productId: product.id, layerId: layer.id, unit }
   }
   const warranty = await mk('A', '10', 2)
-  const paid = opts.withPaidLine ? await mk('B', '7', 1) : null
+  const paid = opts.withPaidLine ? (opts.sameSku ? { ...warranty } : await mk('B', '7', 1)) : null
   const order = await db.salesOrder.create({
     data: {
       orderNumber: `W-${suffix.slice(0, 8)}`, status: 'ALLOCATED', currency: 'GBP', fxRateToBase: D('1'),
@@ -75,31 +75,33 @@ async function seed(rig: Rig, suffix: string, opts: { withPaidLine: boolean; sta
         ],
       },
     },
-    select: { id: true, lines: { select: { id: true, productId: true } } },
+    select: { id: true, lines: { select: { id: true, productId: true, description: true } } },
   })
-  const lineOf = (productId: string) => order.lines.find((l) => l.productId === productId)!.id
+  const warrantyLineId = order.lines.find((l) => l.description === 'warranty')!.id
+  const paidLineId = order.lines.find((l) => l.description === 'paid')?.id ?? null
   const shipment = await db.shipment.create({
     data: {
       orderId: order.id, warehouseId: main.id, status: 'SHIPPED', shippedAt: new Date(), createdAt: new Date(Date.now() - 60_000),
       lines: {
         create: [
-          { lineId: lineOf(warranty.productId), productId: warranty.productId, qty: D(2), costLayerSnapshot: [{ costLayerId: warranty.layerId, qty: '2', unitCostBase: '10' }] },
-          ...(paid ? [{ lineId: lineOf(paid.productId), productId: paid.productId, qty: D(1), costLayerSnapshot: [{ costLayerId: paid.layerId, qty: '1', unitCostBase: '7' }] }] : []),
+          { lineId: warrantyLineId, productId: warranty.productId, qty: D(2), costLayerSnapshot: [{ costLayerId: warranty.layerId, qty: '2', unitCostBase: '10' }] },
+          ...(paid ? [{ lineId: paidLineId!, productId: paid.productId, qty: D(1), costLayerSnapshot: [{ costLayerId: paid.layerId, qty: '1', unitCostBase: opts.sameSku ? '10' : '7' }] }] : []),
         ],
       },
     },
     select: { id: true },
   })
-  return { orderId: order.id, mainId: main.id, returnsId: returns.id, warranty, paid, warrantyLineId: lineOf(warranty.productId), shipmentId: shipment.id }
+  return { orderId: order.id, mainId: main.id, returnsId: returns.id, warranty, paid, warrantyLineId, paidLineId, shipmentId: shipment.id }
 }
 type Fixture = Awaited<ReturnType<typeof seed>>
 
 async function clean(rig: Rig, fx: Fixture | undefined) {
   const { db } = rig
+  await db.accountingSyncLog.deleteMany({ where: { referenceType: { in: ['ReturnExpectation', 'SalesOrderRefund'] } } }).catch(() => {})
   await db.accountingSyncLog.deleteMany({ where: { type: { in: ['DAILY_BATCH_REVENUE_DEFERRAL', 'DAILY_BATCH_INVENTORY_ALLOC', 'DAILY_BATCH_GROUP_B', 'DAILY_BATCH_INVENTORY_RECONCILIATION', 'DAILY_BATCH_COGS_RECONCILIATION', 'DAILY_BATCH_TRANSIT_RECONCILIATION'] } } }).catch(() => {})
-  await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
+  await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }, { idempotencyKey: { startsWith: 'sales-order-refund:' } }] } }).catch(() => {})
   if (fx) {
-    const productIds = [fx.warranty.productId, ...(fx.paid ? [fx.paid.productId] : [])]
+    const productIds = [...new Set([fx.warranty.productId, ...(fx.paid ? [fx.paid.productId] : [])])]
     await db.activityLog.deleteMany({ where: { entityId: fx.orderId } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { operation: 'refund.reservation-release', payloadJson: { path: ['orderId'], equals: fx.orderId } } }).catch(() => {})
     await db.stockMovement.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
@@ -225,7 +227,7 @@ test('return of a warranty line reverses to 360 (CR 360, DR Inventory); a return
       orderId: fx.orderId,
       lines: [
         { lineId: fx.warrantyLineId, productId: fx.warranty.productId, description: 'warranty', qty: 1, totalBase: 0 },
-        { lineId: (await rig.db.salesOrderLine.findFirstOrThrow({ where: { orderId: fx.orderId, productId: fx.paid!.productId } })).id, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 50 },
+        { lineId: fx.paidLineId!, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 50 },
       ],
       reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WR${suffix.slice(0, 6)}-`,
       accountingSettings,
@@ -240,8 +242,188 @@ test('return of a warranty line reverses to 360 (CR 360, DR Inventory); a return
     assert.equal(net([reversal], '360'), -10, 'CR 360: one returned warranty unit at its 10 cost')
     assert.equal(net([reversal], '5000'), -7, 'CR COGS 7: the paid unit')
     assert.equal(net([reversal], '1200'), 17, 'DR Inventory 17')
-    assert.equal(cogs!.payload._cogsReversalBase, 7, 'the COGS sub-ledger base carries the COGS share only')
+    assert.equal(cogs!.payload._cogsReversalBase, 17, 'the base is the full reversal (the transit readers use it)')
+    assert.equal(cogs!.payload._cogsReversalWarrantyBase, 10, 'the warranty share is named separately, for the COGS sub-ledger to subtract')
   } finally {
+    await clean(rig, fx)
+    await close(rig)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Round 2
+// ---------------------------------------------------------------------------------------------------
+
+const IN_TRANSIT_SWITCH = 'refund_returns_in_transit_enabled'
+const transitSettings = { ...(accountingSettings as unknown as Record<string, unknown>), transitAccount: '1250' } as never
+
+type Sync = { type: string; referenceId: string; idempotencyKey?: string; payload: { lines: Line[]; _cogsReversalBase?: number; _cogsReversalWarrantyBase?: number; _returnInTransit?: boolean } }
+
+async function inTransitRefund(rig: Rig, fx: Fixture, suffix: string, lines: Array<{ lineId: string; productId: string; description: string; qty: number; totalBase: number }>) {
+  await rig.db.setting.upsert({ where: { key: IN_TRANSIT_SWITCH }, create: { key: IN_TRANSIT_SWITCH, value: 'true' }, update: { value: 'true' } })
+  const refund = await rig.createSalesOrderRefund(rig.db, {
+    orderId: fx.orderId, lines, reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WT${suffix.slice(0, 6)}-`, accountingSettings: transitSettings,
+  })
+  assert.equal(refund.success, true, `refund (${refund.success ? '' : refund.error})`)
+  if (!refund.success) throw new Error('refund failed')
+  return { refund, syncs: refund.accountingSyncs as unknown as Sync[] }
+}
+
+for (const mixed of [false, true]) {
+  test(`in-transit return of ${mixed ? 'a warranty line and a paid line' : 'an all-warranty refund'}: transit debit, transit row and document link all carry the FULL amount; the arrival clears transit to zero`, { skip }, async () => {
+    const rig = await openRig()
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+    let fx: Fixture | undefined
+    try {
+      await clean(rig, undefined)
+      await setup(rig)
+      for (const [key, value] of [['xero_transit_account', '1250'], ['plugin_xero_enabled', 'true']] as const) await rig.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+      fx = await seed(rig, suffix, { withPaidLine: mixed, stamp: true })
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      const lines = [
+        { lineId: fx.warrantyLineId, productId: fx.warranty.productId, description: 'warranty', qty: 1, totalBase: 0 },
+        ...(mixed ? [{ lineId: fx.paidLineId!, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 50 }] : []),
+      ]
+      const { refund, syncs } = await inTransitRefund(rig, fx, suffix, lines)
+      const sync = syncs.find((s) => s.type === 'COGS_REVERSAL')!
+      assert.ok(sync, 'a reversal is staged')
+      const full = mixed ? 17 : 10
+      const journal: Journal = { type: 'COGS_REVERSAL', lines: sync.payload.lines }
+      assertBalanced([journal], 'in-transit reversal')
+      assert.equal(net([journal], '1250'), full, 'DR Stock in Transit: the full amount, warranty share included')
+      assert.equal(net([journal], '360'), -10, 'CR 360 for the warranty unit')
+      assert.equal(net([journal], '5000'), mixed ? -7 : 0, 'CR COGS for the paid unit only')
+      assert.equal(sync.payload._cogsReversalBase, full, 'the base the transit readers use is the full amount')
+      assert.equal(sync.payload._cogsReversalWarrantyBase, 10)
+
+      const service = await import('@/lib/domain/sales/refund-service')
+      const link = service.returnExpectationTransitLinkFromSyncs(syncs as never)
+      assert.ok(link, 'an all-warranty refund still has a transit link')
+      assert.equal(Number(link!.debitBase), full, 'the document link carries the full debit')
+      await service.recordRefundTransitFromSync(rig.db as never, sync as never, { queued: true })
+      const transitRows = await rig.db.transitSubledgerMovement.findMany({ where: { sourceType: 'CUSTOMER_RETURN_IN_TRANSIT', sourceRef: refund.createdRefund.id } })
+      assert.equal(transitRows.reduce((sum, r) => sum + Number(r.baseDelta), 0), full, 'the transit sub-ledger row is the full amount')
+      await service.recordRefundCogsReversalFromSync(rig.db as never, sync as never, true)
+      const cogsRows = await rig.db.cogsSubledgerMovement.findMany({ where: { sourceType: 'REFUND_REVERSAL', sourceRef: refund.createdRefund.id } })
+      assert.equal(cogsRows.reduce((sum, r) => sum + Number(r.baseDelta), 0), mixed ? -7 : 0, 'the COGS sub-ledger carries the COGS share only')
+
+      // The document was written with the link, so the arrival clears the whole debit and the retry check (priced = link) holds.
+      const expectation = await rig.db.returnExpectation.findFirstOrThrow({ where: { orderId: fx.orderId }, include: { lines: true } })
+      assert.ok(expectation.transitJournalKey && expectation.transitDebitBase, 'the document records the transit link')
+      assert.equal(Number(expectation.transitDebitBase), full)
+      const priced = expectation.lines.reduce((sum, l) => sum + (Array.isArray(l.costSnapshot) ? (l.costSnapshot as Array<{ qty: string; unitCostBase: string }>).reduce((s, e) => s + Number(e.qty) * Number(e.unitCostBase), 0) : 0), 0)
+      assert.equal(Math.round(priced * 1e6), Math.round(full * 1e6), 'what the document prices equals the link, so a retry does not refuse')
+
+      // The arrival: the refund's journal is a queued row on the recorded key, so the arrival clears the WHOLE transit debit into Inventory.
+      await rig.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'SYNCED', referenceType: 'SalesOrderRefund', referenceId: refund.createdRefund.id, payload: { _idempotencyKey: expectation.transitJournalKey, ...sync.payload } as never } })
+      const receipt = await import('@/lib/domain/sales/return-expectation-receipt')
+      const inboxId = randomUUID()
+      await rig.db.$transaction(async (tx) => {
+        const result = await receipt.receiveReturnAgainstExpectationsTx(tx, { inboxId, orderId: fx!.orderId, productId: fx!.warranty.productId, qty: 1, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } })
+        const arrivedPaid = mixed ? await receipt.receiveReturnAgainstExpectationsTx(tx, { inboxId: `${inboxId}-b`, orderId: fx!.orderId, productId: fx!.paid!.productId, qty: 1, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } }) : null
+        assert.ok(result.matchedQty.gt(0) || arrivedPaid?.matchedQty.gt(0))
+      }, { timeout: 60000 })
+      const after = await rig.db.transitSubledgerMovement.findMany({ where: { sourceRef: refund.createdRefund.id } })
+      assert.equal(Math.round(after.reduce((sum, r) => sum + Number(r.baseDelta), 0) * 100), 0, 'transit nets to zero once the goods are in')
+      const clearing = await rig.db.accountingSyncLog.findMany({ where: { referenceType: 'ReturnExpectation' }, select: { payload: true } })
+      const clearJournal: Journal = { type: 'CLEAR', lines: clearing.flatMap((c) => (c.payload as { lines?: Line[] }).lines ?? []) }
+      assert.equal(net([clearJournal], '1200'), full, 'Inventory is debited the full amount on arrival')
+      assert.equal(net([clearJournal], '1250'), -full, 'Stock in Transit is credited the full amount on arrival')
+    } finally {
+      await rig.db.setting.deleteMany({ where: { key: { in: [IN_TRANSIT_SWITCH, 'xero_transit_account', 'plugin_xero_enabled'] } } }).catch(() => {})
+      await rig.db.returnExpectationLine.deleteMany({ where: { expectation: { orderId: fx?.orderId } } }).catch(() => {})
+      await rig.db.returnExpectation.deleteMany({ where: { orderId: fx?.orderId } }).catch(() => {})
+      await rig.db.transitSubledgerMovement.deleteMany({ where: { sourceType: 'CUSTOMER_RETURN_IN_TRANSIT' } }).catch(() => {})
+      await clean(rig, fx)
+      await close(rig)
+    }
+  })
+}
+
+test('return BEFORE journaling splits by the returned line, not the shipment ratio (only the warranty line back; only the paid line back)', { skip }, async () => {
+  for (const back of ['warranty', 'paid'] as const) {
+    const rig = await openRig()
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+    let fx: Fixture | undefined
+    try {
+      await clean(rig, undefined)
+      await setup(rig)
+      fx = await seed(rig, suffix, { withPaidLine: true, stamp: true })
+      const refund = await rig.createSalesOrderRefund(rig.db, {
+        orderId: fx.orderId,
+        lines: [back === 'warranty'
+          ? { lineId: fx.warrantyLineId, productId: fx.warranty.productId, description: 'warranty', qty: 1, totalBase: 0 }
+          : { lineId: fx.paidLineId!, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 10 }],
+        reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WB${suffix.slice(0, 6)}-`, accountingSettings,
+      })
+      assert.equal(refund.success, true, `refund (${refund.success ? '' : refund.error})`)
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      const list = await journals(rig)
+      assertBalanced(list, `return ${back} before journaling`)
+      // Shipment: warranty 2 x 10 = 20 (360), paid 1 x 7 = 7 (COGS). One unit of the returned line comes back.
+      assert.equal(net(list, '360'), back === 'warranty' ? 20 - 10 : 20, `360 net after the ${back} return`)
+      assert.equal(net(list, '5000'), back === 'paid' ? 7 - 7 : 7, `COGS net after the ${back} return`)
+      assert.equal(net(list, '1200'), back === 'warranty' ? -27 + 10 : -27 + 7, 'Inventory')
+      const ledger = await rig.db.cogsSubledgerMovement.findMany({ where: { sourceType: 'REFUND_REVERSAL' } })
+      assert.equal(ledger.reduce((sum, r) => sum + Number(r.baseDelta), 0), back === 'paid' ? -7 : 0, 'the COGS sub-ledger follows the same split')
+    } finally {
+      await clean(rig, fx)
+      await close(rig)
+    }
+  }
+})
+
+test('staged refund: same SKU on a warranty line and a paid line is attributed by the order line whose cost was consumed', { skip }, async () => {
+  const rig = await openRig()
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+  let fx: Fixture | undefined
+  try {
+    await clean(rig, undefined)
+    await setup(rig)
+    fx = await seed(rig, suffix, { withPaidLine: true, stamp: true, sameSku: true })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    // A refund line naming the PAID line draws the paid line's shipped unit (10): COGS, not the warranty account.
+    const paid = await rig.createSalesOrderRefund(rig.db, {
+      orderId: fx.orderId, lines: [{ lineId: fx.paidLineId!, productId: fx.paid!.productId, description: 'paid', qty: 1, totalBase: 50 }],
+      reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WS${suffix.slice(0, 6)}-`, accountingSettings,
+    })
+    assert.equal(paid.success, true, `refund (${paid.success ? '' : paid.error})`)
+    if (!paid.success) return
+    const reversal: Journal = { type: 'COGS_REVERSAL', lines: (paid.accountingSyncs as unknown as Sync[]).find((s) => s.type === 'COGS_REVERSAL')!.payload.lines }
+    assert.equal(net([reversal], '5000') + net([reversal], '360'), -10, 'one unit at 10 comes back')
+    assert.equal(net([reversal], '5000'), -10, 'the paid line\'s unit credits COGS')
+    assert.equal(net([reversal], '360'), 0, 'nothing to the warranty account')
+  } finally {
+    await clean(rig, fx)
+    await close(rig)
+  }
+})
+
+test('a warranty-only shipment day and an all-warranty refund do not make the COGS sub-ledger cross-check inconclusive', { skip }, async () => {
+  const rig = await openRig()
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+  let fx: Fixture | undefined
+  try {
+    await clean(rig, undefined)
+    await setup(rig)
+    await rig.db.accountingSyncLog.deleteMany({ where: { type: 'COGS_REVERSAL' } }).catch(() => {})
+    fx = await seed(rig, suffix, { withPaidLine: false, stamp: true })
+    assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+    const refund = await rig.createSalesOrderRefund(rig.db, {
+      orderId: fx.orderId, lines: [{ lineId: fx.warrantyLineId, productId: fx.warranty.productId, description: 'warranty', qty: 1, totalBase: 0 }],
+      reason: 'Customer return', returnWarehouseId: fx.returnsId, creditNotePrefix: `WX${suffix.slice(0, 6)}-`, accountingSettings,
+    })
+    assert.equal(refund.success, true, `refund (${refund.success ? '' : refund.error})`)
+    if (!refund.success) return
+    const sync = (refund.accountingSyncs as unknown as Sync[]).find((s) => s.type === 'COGS_REVERSAL')!
+    await rig.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'PENDING', referenceType: 'SalesOrderRefund', referenceId: sync.referenceId, payload: { ...sync.payload, date: new Date().toISOString().slice(0, 10) } as never } })
+    const { COGS_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals } = await import('@/lib/domain/accounting/subledger-journal-cross-check')
+    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
+    const result = await crossCheckSubledgerAgainstQueuedJournals({ accountCode: '5000', openingExclusive: day(-2), closingInclusive: day(1), ...COGS_CROSS_CHECK_FLOWS }, 'cogs')
+    assert.equal(result.otherAccountJournalCount, 0, 'a journal whose only cost line is a warranty line is not a re-bound account')
+    assert.equal(result.inconclusive, false)
+  } finally {
+    await rig.db.accountingSyncLog.deleteMany({ where: { type: 'COGS_REVERSAL' } }).catch(() => {})
     await clean(rig, fx)
     await close(rig)
   }

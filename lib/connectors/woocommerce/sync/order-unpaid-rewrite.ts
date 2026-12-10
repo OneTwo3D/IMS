@@ -27,6 +27,7 @@ import { lockSalesOrder, allocateSalesOrder, releaseOrderAllocationsForDeallocat
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
 import { lockOrderNamedTaxRate, resolveLinesTaxRates } from '@/lib/tax/writable-tax-rate'
 import { Prisma } from '@/app/generated/prisma/client'
+import { deriveWarrantyStamp, orderHasWarrantyCoupon, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { heldSalesInvoiceQueueWhere } from './held-sales-invoice'
 import type { MappedLine } from './field-mapping'
 import type { WcFullOrder } from './types'
@@ -53,6 +54,8 @@ export type RewriteLineData = {
   discountAmount: number
   /** The part of the discount that is the coupon's (the whole of a WooCommerce line's discount). */
   couponDiscountAmount: number
+  /** The warranty replacement stamp, re-derived with the importer's rule (lib/domain/accounting/warranty-coupons.ts). */
+  warrantyReplacement: boolean
   taxRateId: string | null
   taxForeign: number
   taxBase: number
@@ -100,7 +103,7 @@ export type RewriteInput = {
     shippingForeign: unknown
     taxForeign: unknown
     discountAmount: unknown
-    lines: ReadonlyArray<{ id: string; externalLineItemId: number | null; productId: string | null; sku: string | null; qty: unknown; unitPriceForeign: unknown; discountAmount: unknown; taxForeign: unknown; totalForeign: unknown; taxRateId: string | null }>
+    lines: ReadonlyArray<{ id: string; externalLineItemId: number | null; productId: string | null; sku: string | null; qty: unknown; unitPriceForeign: unknown; discountAmount: unknown; taxForeign: unknown; totalForeign: unknown; taxRateId: string | null; warrantyReplacement?: boolean }>
   }
   /** The payload's goods lines through the importer's mapping (mapWcLineItems), index-aligned with `wc.line_items`. */
   mapped: ReadonlyArray<MappedLine>
@@ -111,6 +114,8 @@ export type RewriteInput = {
   header: { taxRateName: string | null; taxRatePercent: number | null }
   coupon: { refusal: boolean; storeCreditForeign: unknown; orderLevelDiscount: number; unallocated: number; discountStr: string | null }
   shipping: { shippingService: string | null; courierKey: string | null; shippingMethodId: string | null } | null
+  /** The configured warranty coupon codes (lower case) and the payload's coupon codes. Absent: nothing is stamped. */
+  warranty?: { codes: ReadonlyArray<string>; couponCodes: ReadonlyArray<string> }
 }
 
 function money(value: unknown): Decimal | null {
@@ -157,6 +162,7 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
   const lineDataList: RewriteLineData[] = []
   let sumLines = toDecimal(0)
   let sumLineTax = toDecimal(0)
+  const warrantyOrder = input.warranty ? orderHasWarrantyCoupon(input.warranty.couponCodes, input.warranty.codes) : false
   for (const [index, item] of items.entries()) {
     const m = input.mapped[index]!
     if (typeof item?.id !== 'number' || seen.has(item.id) || !(m.qty > 0) || m.externalLineItemId !== item.id) return refuse('BAD_LINE', `an item WooCommerce shows (${m?.sku ?? 'no SKU'}) has no usable id or quantity`)
@@ -183,6 +189,7 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
       discountStr: m.discountStr,
       discountAmount: m.discountAmount,
       couponDiscountAmount: m.discountAmount,
+      warrantyReplacement: deriveWarrantyStamp({ orderHasWarrantyCoupon: warrantyOrder, qty: m.qty, unitPriceForeign: m.unitPriceForeign, discountAmount: m.discountAmount }),
       // WooCommerce's own line total and tax, as stated (never qty x unit - discount).
       taxRateId: input.taxRateIds[index] ?? null,
       taxForeign: m.taxForeign,
@@ -252,6 +259,7 @@ export function planUnpaidRewrite(input: RewriteInput): RewritePlan | RewriteRef
       && toDecimal(existing.taxForeign as never).minus(data.taxForeign).abs().lt(toDecimal('0.0001'))
       && toDecimal(existing.totalForeign as never).minus(data.totalForeign).abs().lt(toDecimal('0.0001'))
       && (existing.taxRateId ?? null) === data.taxRateId
+      && (existing.warrantyReplacement === true) === data.warrantyReplacement
     if (!same) {
       anyLineChange = true
       summary.push(`${data.sku}: quantity ${toDecimal(existing.qty as never).toString()} to ${data.qty}, line total ${fmt(toDecimal(existing.totalForeign as never), currency)} to ${fmt(toDecimal(data.totalForeign), currency)}`)
@@ -356,7 +364,7 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
           totalForeign: true, shippingForeign: true, taxForeign: true, discountAmount: true, accountingInvoiceId: true, invoiceNumber: true, invoicedAt: true, salesInvoiceOwedAt: true, refundStatus: true, orderNumber: true,
           _count: { select: { allocations: true, shipments: true, shoppingLinks: true, lines: true, refunds: true, returnExpectations: true, payments: true, invoiceDocuments: true } },
           wmsOrderPush: { select: { externalOrderId: true } },
-          lines: { select: { id: true, externalLineItemId: true, productId: true, sku: true, qty: true, unitPriceForeign: true, discountAmount: true, taxForeign: true, totalForeign: true, taxRateId: true }, orderBy: { id: 'asc' } },
+          lines: { select: { id: true, externalLineItemId: true, productId: true, sku: true, qty: true, unitPriceForeign: true, discountAmount: true, taxForeign: true, totalForeign: true, taxRateId: true, warrantyReplacement: true }, orderBy: { id: 'asc' } },
         },
       })
       if (!current || current.erasedAt || current.isQuote) return { kind: 'skipped', reason: 'the order is erased, a quote or gone' }
@@ -399,6 +407,7 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
         taxFallbackBlocked: importer.shouldBlockWcTaxRateFallback(resolution.taxFallbackLines),
         header: { taxRateName: resolution.taxRateName ?? null, taxRatePercent: resolution.taxRateValue > 0 ? resolution.taxRateValue : null },
         coupon: { refusal: couponPlan.refusal !== null, storeCreditForeign: couponPlan.storeCreditForeign, orderLevelDiscount: couponPlan.orderLevelDiscount, unallocated: couponPlan.unallocated, discountStr: couponPlan.discountStr },
+        warranty: { codes: (await readWarrantySettings(tx)).codes, couponCodes: (wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')) },
         shipping: Array.isArray(wcOrder.shipping_lines) && wcOrder.shipping_lines.length > 0 ? (({ shippingService, courierKey, shippingMethodId }) => ({ shippingService, courierKey, shippingMethodId }))(fieldMapping.mapWcShipping(wcOrder)) : null,
       })
       if (!plan.ok) return { kind: 'refused', code: plan.code, detail: plan.detail }

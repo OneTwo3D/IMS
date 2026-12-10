@@ -390,8 +390,9 @@ function swappedLines(payload: Record<string, unknown>): Array<Record<string, un
 
 /** The recorded 6dp base of a COGS reversal row: the structured field, else the journal's credit lines (the reading the sub-ledger writer used). */
 function recordedCogsBase(payload: Record<string, unknown>): number | null {
+  const warrantyBase = typeof payload._cogsReversalWarrantyBase === 'number' && Number.isFinite(payload._cogsReversalWarrantyBase) ? payload._cogsReversalWarrantyBase : 0
   const structured = payload._cogsReversalBase
-  if (typeof structured === 'number' && Number.isFinite(structured) && structured > 0) return structured
+  if (typeof structured === 'number' && Number.isFinite(structured) && structured > 0) return structured - warrantyBase > 0.0000005 ? Math.round((structured - warrantyBase) * 1e6) / 1e6 : null
   const lines = Array.isArray(payload.lines) ? payload.lines : []
   let credit = 0
   for (const line of lines) {

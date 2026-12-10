@@ -28,7 +28,8 @@ export function unjournaledReturnKey(refundId: string, shipmentId: string): stri
   return `refund-unjournaled-return:${refundId}:${shipmentId}`
 }
 
-export type UnjournaledReturnCredit = { orderId: string; refundId: string; shipmentId: string; amount: Decimal }
+/** `warrantyAmount`: the part of `amount` that returned warranty replacement lines (credited to the warranty account), from the refund's own per-line split. */
+export type UnjournaledReturnCredit = { orderId: string; refundId: string; shipmentId: string; amount: Decimal; warrantyAmount: Decimal }
 
 export async function loadUnjournaledReturnCredits(
   tx: Prisma.TransactionClient,
@@ -72,7 +73,7 @@ export async function loadUnjournaledReturnCredits(
         if (shipmentId) stagedByShipment.set(shipmentId, addMoney(stagedByShipment.get(shipmentId) ?? toDecimal(0), multiplyMoney(entry.qty, entry.unitCostBase)))
       }
     }
-    const split = Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string; valueBase?: string }> : []
+    const split = Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string; valueBase?: string; warrantyValueBase?: string }> : []
     for (const part of split) {
       const shipment = part.shipmentId ? shipmentById.get(part.shipmentId) : undefined
       if (!shipment || shipment.orderId !== refund.orderId || !part.valueBase) continue
@@ -82,7 +83,8 @@ export async function loadUnjournaledReturnCredits(
       const amount = roundQuantity(Math.min(uncovered, cap), 6)
       if (amount.lte(0.005)) continue
       remaining.set(shipment.shipmentId, cap - amount.toNumber())
-      credits.push({ orderId: refund.orderId, refundId: refund.id, shipmentId: shipment.shipmentId, amount })
+      const warrantyShare = part.warrantyValueBase ? toDecimal(part.warrantyValueBase) : toDecimal(0)
+      credits.push({ orderId: refund.orderId, refundId: refund.id, shipmentId: shipment.shipmentId, amount, warrantyAmount: warrantyShare.gt(amount) ? amount : warrantyShare })
     }
   }
   return credits

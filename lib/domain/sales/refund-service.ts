@@ -172,6 +172,8 @@ export type RefundReturnRow = {
   sourceCostLayerId?: string | null
   /** The shipment the unit shipped on (set by the fallback builder), so its value can be booked per shipment. */
   shipmentId?: string | null
+  /** The order line the unit shipped on was a warranty replacement line (decided from the line, not the refund line). */
+  warranty?: boolean
 }
 
 export type RefundRequestLine = {
@@ -587,11 +589,27 @@ function refundReturnAggregateKey(row: Pick<RefundReturnRow, 'productId' | 'refu
   return row.refundLineId ? `${row.productId}:${row.refundLineId}` : row.productId
 }
 
+export type ReturnCostSplit = Array<{ shipmentId: string; valueBase: string; /** The part of valueBase that came from warranty replacement lines (absent = none). */ warrantyValueBase?: string }>
+
+/** The per-shipment value of returned units, with the warranty lines' part named. */
+export function returnCostSplitOf(rows: ReadonlyArray<RefundReturnRow>): ReturnCostSplit {
+  const byShipment = new Map<string, { value: Decimal; warranty: Decimal }>()
+  for (const row of rows) {
+    if (!row.shipmentId || row.unitCostBase == null) continue
+    const cur = byShipment.get(row.shipmentId) ?? { value: toDecimal(0), warranty: toDecimal(0) }
+    const v = multiplyMoney(row.qty, row.unitCostBase)
+    cur.value = addMoney(cur.value, v)
+    if (row.warranty === true) cur.warranty = addMoney(cur.warranty, v)
+    byShipment.set(row.shipmentId, cur)
+  }
+  return [...byShipment].map(([shipmentId, v]) => ({ shipmentId, valueBase: roundQuantity(v.value, 6).toFixed(6), ...(v.warranty.gt(0) ? { warrantyValueBase: roundQuantity(v.warranty, 6).toFixed(6) } : {}) }))
+}
+
 /** Replaces the refund's return cost split (the per-shipment shares Group B still has to book). */
 async function persistReturnCostSplit(
   tx: Prisma.TransactionClient,
   refundId: string,
-  split: ReadonlyArray<{ shipmentId: string; valueBase: string }>,
+  split: ReturnCostSplit,
 ): Promise<void> {
   await tx.salesOrderRefund.update({ where: { id: refundId }, data: { returnCostSplit: split as never } })
 }
@@ -636,15 +654,8 @@ async function persistReturnShipmentQty(
 export function reconcileStagedAndFallbackReturnRows(
   stagedRows: ReadonlyArray<RefundReturnRow>,
   fallbackRows: ReadonlyArray<RefundReturnRow>,
-): { rows: RefundReturnRow[]; split: Array<{ shipmentId: string; valueBase: string }> } {
-  const splitOf = (rows: ReadonlyArray<RefundReturnRow>) => {
-    const byShipment = new Map<string, Decimal>()
-    for (const row of rows) {
-      if (!row.shipmentId || row.unitCostBase == null) continue
-      byShipment.set(row.shipmentId, addMoney(byShipment.get(row.shipmentId) ?? toDecimal(0), multiplyMoney(row.qty, row.unitCostBase)))
-    }
-    return [...byShipment].map(([shipmentId, value]) => ({ shipmentId, valueBase: roundQuantity(value, 6).toFixed(6) }))
-  }
+): { rows: RefundReturnRow[]; split: ReturnCostSplit } {
+  const splitOf = returnCostSplitOf
   if (stagedRows.length === 0) return { rows: [...fallbackRows], split: splitOf(fallbackRows) }
 
   const lineKey = (row: RefundReturnRow) => `${row.refundLineId ?? ''}|${row.productId}`
@@ -830,6 +841,7 @@ export async function buildRefundFallbackReturnRows(
           description: true,
           qty: true,
           totalBase: true,
+          warrantyReplacement: true,
         },
       },
       allocations: {
@@ -1167,6 +1179,7 @@ export async function buildRefundFallbackReturnRows(
     })
     usedByKey.set(key, used)
   }
+  const warrantyLineIds = new Set(order.lines.filter((l) => (l as { warrantyReplacement?: boolean }).warrantyReplacement === true).map((l) => l.id))
   const pricedRows: RefundReturnRow[] = []
   for (const row of builtRows) {
     const key = lineProductKey(row.sourceLineId, row.productId)
@@ -1185,6 +1198,7 @@ export async function buildRefundFallbackReturnRows(
         poLineId: entry.poLineId,
         sourceCostLayerId: entry.costLayerId,
         shipmentId: entry.shipmentId,
+        warranty: warrantyLineIds.has(row.sourceLineId),
       })
       remaining -= step
       used[i] += step
@@ -3642,13 +3656,13 @@ async function stageRefundAccountingReversals(
     }
 
     // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): the part of the reversal that returns a warranty line's shipped cost credits the warranty account, not COGS.
-    const refundOrderLineIds = params.refundLines.map((line) => line.lineId).filter((id): id is string => !!id)
-    const warrantyOrderLineIds = new Set((orderAccounting?.lines ?? []).filter((l) => (l as { warrantyReplacement?: boolean }).warrantyReplacement === true && refundOrderLineIds.includes(l.id)).map((l) => l.id))
+    // Attributed by the order line each consumed shipment entry actually came from (its shipment line), not by the refund line's own lineId: a refund line draws on every line of its product.
+    const warrantyOrderLineIds = new Set((orderAccounting?.lines ?? []).filter((l) => (l as { warrantyReplacement?: boolean }).warrantyReplacement === true).map((l) => l.id))
+    const orderLineByShipmentLine = new Map<string, string>()
+    for (const shipment of orderAccounting?.shipments ?? []) for (const sl of shipment.lines) orderLineByShipmentLine.set(sl.id, (sl as { lineId?: string }).lineId ?? '')
     const warrantyRefundSnapshot = warrantyOrderLineIds.size === 0
       ? []
-      : params.refundLines.filter((line) => line.lineId && warrantyOrderLineIds.has(line.lineId)).flatMap((line) => (
-        (refundLayerSnapshots.get(line.id) ?? []).filter((entry) => entry.source === 'shipment')
-      ))
+      : shipmentRefundSnapshot.filter((entry) => entry.shipmentLineId && warrantyOrderLineIds.has(orderLineByShipmentLine.get(entry.shipmentLineId) ?? ''))
     return {
       cogsReversalWarranty: roundQuantity(sumCostLayerSnapshot(warrantyRefundSnapshot), 2).toNumber(),
       cogsReversalWarrantyBase: roundQuantity(sumCostLayerSnapshot(warrantyRefundSnapshot), 6).toNumber(),
@@ -3720,8 +3734,9 @@ async function stageRefundAccountingReversals(
         // sync, preserves the residue the GL's 2dp posting drops — without re-deriving
         // it from the journal's 2dp credit lines. Ignored by the connectors (like the
         // other private `_`-prefixed payload fields).
-        // The sub-ledger tracks the COGS account only: the warranty share is left out (and omitted entirely when nothing is left, so the line fallback below reads the unflagged credits).
-        ...(reversalAmounts.cogsReversalBase - reversalAmounts.cogsReversalWarrantyBase > 0 ? { _cogsReversalBase: roundQuantity(reversalAmounts.cogsReversalBase - reversalAmounts.cogsReversalWarrantyBase, 6).toNumber() } : {}),
+        // The FULL reversal (what the journal debits to Inventory or Stock in Transit, warranty share included): the transit row and the return document read it. The COGS sub-ledger subtracts the warranty share below.
+        _cogsReversalBase: reversalAmounts.cogsReversalBase,
+        ...(reversalAmounts.cogsReversalWarrantyBase > 0 ? { _cogsReversalWarrantyBase: reversalAmounts.cogsReversalWarrantyBase } : {}),
         // The debit is Stock in Transit, not Inventory: the queue-time recorder reads this to add the matching
         // transit sub-ledger row. Absent on every legacy payload, which reads as "not in transit".
         ...(returnsInTransit ? { _returnInTransit: true } : {}),
@@ -3850,8 +3865,7 @@ export function resolveRefundCogsReversalBase(payload: unknown): number | null {
   // credit is the reversal amount, so the net COGS movement is its negation.
   let credit = 0
   for (const line of lines) {
-    // A warranty-account credit is not a COGS movement.
-    if (isRecord(line) && line._warranty !== true && typeof line.credit === 'number' && Number.isFinite(line.credit)) credit += line.credit
+    if (isRecord(line) && typeof line.credit === 'number' && Number.isFinite(line.credit)) credit += line.credit
   }
   return credit > 0 ? credit : null
 }
@@ -3876,8 +3890,11 @@ export async function recordRefundCogsReversalFromSync(
   if (sync.type !== 'COGS_REVERSAL' || !cogsReversalSyncEnabled) return
   if (!isRecord(sync.payload)) return
   const date = typeof sync.payload.date === 'string' ? sync.payload.date : null
-  const base = resolveRefundCogsReversalBase(sync.payload)
-  if (!date || base === null) return
+  const full = resolveRefundCogsReversalBase(sync.payload)
+  const warrantyBase = typeof sync.payload._cogsReversalWarrantyBase === 'number' ? sync.payload._cogsReversalWarrantyBase : 0
+  // The COGS sub-ledger tracks the COGS account only: the warranty share is credited to the warranty account.
+  const base = full === null ? null : roundQuantity(full - warrantyBase, 6).toNumber()
+  if (!date || base === null || base <= 0) return
   await recordCogsSubledgerMovement(client, {
     sourceType: 'REFUND_REVERSAL',
     sourceRef: sync.referenceId,
@@ -5918,15 +5935,11 @@ export async function createSalesOrderRefund(
 
     // o3d-hqvrp.32: which shipments the returned units came from, and what they cost, so the daily batch can book
     // the COGS reversal for stock returned before its shipment was journaled one shipment at a time.
-    const splitByShipment = new Map<string, Decimal>()
-    for (const row of fallbackReturnRows) {
-      if (!row.shipmentId || row.unitCostBase == null) continue
-      splitByShipment.set(row.shipmentId, addMoney(splitByShipment.get(row.shipmentId) ?? toDecimal(0), multiplyMoney(row.qty, row.unitCostBase)))
-    }
-    if (splitByShipment.size > 0) {
+    const splitByShipment = returnCostSplitOf(fallbackReturnRows)
+    if (splitByShipment.length > 0) {
       await tx.salesOrderRefund.update({
         where: { id: createdRefund.id },
-        data: { returnCostSplit: [...splitByShipment].map(([shipmentId, value]) => ({ shipmentId, valueBase: roundQuantity(value, 6).toFixed(6) })) as never },
+        data: { returnCostSplit: splitByShipment as never },
       })
     }
 

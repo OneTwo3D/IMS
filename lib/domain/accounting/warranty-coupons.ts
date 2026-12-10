@@ -93,3 +93,16 @@ export function warrantyCostOfShipment(totalCogs: number, lines: ReadonlyArray<{
   }
   return Math.min(Math.round(warranty * 100) / 100, totalCogs)
 }
+
+/**
+ * THE ONE RULE for a storefront line's warranty stamp, shared by the importer and the unpaid-order rewrite: a configured warranty coupon on the order, a goods line (not a fee),
+ * and the line discounted to nothing by its coupon.
+ */
+export function deriveWarrantyStamp(p: { orderHasWarrantyCoupon: boolean; isFeeLine?: boolean; qty: number; unitPriceForeign: number; discountAmount: number }): boolean {
+  return p.orderHasWarrantyCoupon && p.isFeeLine !== true && lineIsFullyCouponDiscounted({ qty: p.qty, unitPriceForeign: p.unitPriceForeign, discountAmount: p.discountAmount, couponDiscountAmount: p.discountAmount })
+}
+
+/** Pure: does a line KEEP its warranty stamp after an edit? Only while it is still discounted to nothing by its coupon (an edit that charges for it clears the stamp). */
+export function warrantyStampAfterEdit(p: { wasWarranty: boolean; qty: number; unitPriceForeign: number; discountAmount: number; couponDiscountAmount: number }): boolean {
+  return p.wasWarranty && lineIsFullyCouponDiscounted({ qty: p.qty, unitPriceForeign: p.unitPriceForeign, discountAmount: p.discountAmount, couponDiscountAmount: p.couponDiscountAmount })
+}

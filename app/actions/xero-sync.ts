@@ -30,6 +30,7 @@ import { syncChartOfAccounts, getXeroTaxRates } from '@/lib/connectors/xero'
 import { syncXeroAccountBalanceSnapshots } from '@/lib/connectors/xero/account-balances'
 import { processPendingXeroSync } from '@/lib/connectors/xero'
 import { getXeroSettings, XERO_SETTING_KEYS, type XeroSettings } from '@/lib/connectors/xero/settings'
+import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
 import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
 import { isStoreCreditSettlementEnabled } from '@/lib/domain/accounting/store-credit-settlement'
@@ -1182,7 +1183,14 @@ export async function getXeroSyncReadiness(): Promise<XeroSyncReadiness> {
     getGrantedScopes(),
   ])
 
-  const { missingAccounts, reportOnlyMissingAccounts } = xeroMissingAccountMappings(settings, { purchaseEventFxEnabled: await isPurchaseEventFxEnabled(db), storeCreditSettlementEnabled: await isStoreCreditSettlementEnabled(db), salesInvoiceDraft: settings.xero_sync_sales_invoice === 'draft' })
+  const warrantyCfg = await readWarrantySettings(db)
+  let warranty: { account: string; chartState: 'active' | 'archived' | 'absent' | 'unknown' } | undefined
+  if (warrantyCfg.codes.length > 0) {
+    const chartRows = await db.accountingAccount.findMany({ where: { connector: 'xero' }, select: { code: true, active: true } })
+    const row = chartRows.filter((r) => r.code === warrantyCfg.account)
+    warranty = { account: warrantyCfg.account, chartState: chartRows.length === 0 ? 'unknown' : row.some((r) => r.active) ? 'active' : row.length > 0 ? 'archived' : 'absent' }
+  }
+  const { missingAccounts, reportOnlyMissingAccounts } = xeroMissingAccountMappings(settings, { purchaseEventFxEnabled: await isPurchaseEventFxEnabled(db), storeCreditSettlementEnabled: await isStoreCreditSettlementEnabled(db), salesInvoiceDraft: settings.xero_sync_sales_invoice === 'draft', ...(warranty ? { warranty } : {}) })
 
   const missingTaxTypes = taxRates
     .filter(r => !r.accountingTaxType)
