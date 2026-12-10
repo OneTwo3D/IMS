@@ -7,6 +7,9 @@ import {
   unallocatedRemainder,
   loadWcHeldUnitsByProduct,
   encodeCoveredHistoryBoundary,
+  encodeIncompleteFullReadMarker,
+  incompleteFullReadIsFresh,
+  WC_COMPLETED_FULL_READ_RETRY_MS,
   trustedCoveredHistoryBoundary,
   WC_ORDER_RESET_MARKER_KEY,
   WC_COMPLETED_HISTORY_COVERED_KEY,
@@ -604,4 +607,52 @@ test('the units acknowledgement is needed for every status the guard charges and
   const { dirtyOrderNeedsUnitsAcknowledgement } = await import('@/lib/connectors/woocommerce/sync/stock-dirty-orders')
   for (const s of ['completed', 'processing', 'on-hold', null]) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), true, String(s))
   for (const s of ['cancelled', 'refunded', 'failed', 'pending']) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), false, s)
+})
+
+// --- pre-import completed orders and the incomplete-read throttle ---
+
+const dated = (id: number, created: string | undefined, qty = 2) => ({ ...order(id, [11, 0, qty]), ...(created ? { date_created_gmt: created } : {}) })
+const CUTOVER = Date.parse('2026-06-01T00:00:00Z')
+
+test('an unimported completed order created before the first import does not block the boundary, but is still charged on that run', async () => {
+  const r = await loadWcHeldUnitsByProduct(deps({ completedPages: [[dated(1, '2026-01-01T00:00:00')]] }), null, [], { importCutoverMs: CUTOVER })
+  assert.ok(r.ok)
+  assert.ok(r.completedHistoryCoveredAtMs !== null)
+  assert.equal(r.heldByProduct.get('p1'), 2)
+})
+
+test('after the first import: a completed order created later, one without a creation date, no cut-over, or a partly allocated imported one all still block', async () => {
+  const later = await loadWcHeldUnitsByProduct(deps({ completedPages: [[dated(1, '2026-07-01T00:00:00')]] }), null, [], { importCutoverMs: CUTOVER })
+  assert.ok(later.ok && later.completedHistoryCoveredAtMs === null)
+  const undated = await loadWcHeldUnitsByProduct(deps({ completedPages: [[dated(1, undefined)]] }), null, [], { importCutoverMs: CUTOVER })
+  assert.ok(undated.ok && undated.completedHistoryCoveredAtMs === null)
+  const noCutover = await loadWcHeldUnitsByProduct(deps({ completedPages: [[dated(1, '2026-01-01T00:00:00')]] }), null, [], { importCutoverMs: null })
+  assert.ok(noCutover.ok && noCutover.completedHistoryCoveredAtMs === null)
+  const partial = await loadWcHeldUnitsByProduct(deps({ completedPages: [[dated(1, '2026-01-01T00:00:00')]], findImportedOrders: async () => new Map([['1', new Map([['p1', 1]])]]) }), null, [], { importCutoverMs: CUTOVER })
+  assert.ok(partial.ok && partial.completedHistoryCoveredAtMs === null, 'imported but not fully allocated is not pre-import')
+})
+
+test('the throttle skips only an UNBOUNDED completed read, reports it incomplete, and never proves a boundary', async () => {
+  let completedAsked = 0
+  const d = deps({ fetchOrdersPage: async (p) => { if (p.status === 'completed') completedAsked++; return { data: [], totalItems: 0 } } })
+  const skipped = await loadWcHeldUnitsByProduct(d, null, [], { skipUnboundedCompletedRead: true })
+  assert.ok(skipped.ok)
+  assert.equal(skipped.incomplete, true)
+  assert.equal(skipped.completedHistoryCoveredAtMs, null)
+  assert.equal(skipped.unboundedReadIncomplete, false)
+  assert.equal(completedAsked, 0)
+  const bounded = await loadWcHeldUnitsByProduct(d, CURSOR, [], { skipUnboundedCompletedRead: true })
+  assert.ok(bounded.ok)
+  assert.ok(completedAsked > 0, 'a bounded read is never throttled')
+})
+
+test('incompleteFullReadIsFresh: only a current-generation marker younger than the retry interval throttles', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const mk = (ms: number, v = '1') => encodeIncompleteFullReadMarker(ms, v)
+  assert.equal(incompleteFullReadIsFresh(mk(now - 1000), '1', now), true)
+  assert.equal(incompleteFullReadIsFresh(mk(now - WC_COMPLETED_FULL_READ_RETRY_MS - 1), '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(mk(now - 1000, '2'), '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(mk(now + 60_000), '1', now), false, 'a future marker throttles nothing')
+  assert.equal(incompleteFullReadIsFresh('garbage', '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(null, '1', now), false)
 })

@@ -60,7 +60,7 @@ import {
   WOO_STOCK_SYNC_PRODUCT_STATUSES,
 } from '@/lib/products/lifecycle'
 import type { WcFullProduct, StockSyncResult, WcVariation } from './types'
-import { completedOrdersModifiedAfter, loadWcHeldUnitsByProduct, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, encodeCoveredHistoryBoundary, trustedCoveredHistoryBoundary, type HeldProductRef, type WcHeldUnitsDeps } from './stock-held-orders'
+import { completedOrdersModifiedAfter, incompleteFullReadIsFresh, encodeIncompleteFullReadMarker, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, loadWcHeldUnitsByProduct, WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, encodeCoveredHistoryBoundary, trustedCoveredHistoryBoundary, type HeldProductRef, type WcHeldUnitsDeps } from './stock-held-orders'
 
 /** o3d-taro: the setting that turns the back-in-stock date push on. Absent or anything but 'true' is OFF (the default). */
 export const WC_BACK_IN_STOCK_DATE_SETTING = 'wc_back_in_stock_date_enabled'
@@ -687,6 +687,60 @@ export function selectChunkWindow<T extends { id: string }>(
   return { window, nextCursor }
 }
 
+type HeldReadDb = Pick<typeof db, 'setting' | '$transaction'>
+
+/** The instant IMS first imported an order from this store (null when it never has): the cut-over for PRE-IMPORT COMPLETED ORDERS in stock-held-orders.ts. */
+async function loadImportCutoverMs(): Promise<number | null> {
+  const first = await db.shoppingOrderLink.findFirst({ where: { connector: 'woocommerce' }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
+  return first ? first.createdAt.getTime() : null
+}
+
+/**
+ * The unreserved-order read of one push: bounds the completed-order read (sweep cursors, else the persisted boundary, else the retry throttle),
+ * runs it, commits the dirty-order outcome, persists a proven boundary and records or clears the incomplete-read marker. Exported for the
+ * integration test; `depsOverride` lets it serve the store's order pages without a network.
+ */
+export async function resolveWcHeldUnits(database: HeldReadDb, creds: ConnectorCredentials, syncVersion: string, depsOverride: Partial<WcHeldUnitsDeps> = {}) {
+  const cursorRows = await database.setting.findMany({ where: { key: { in: ['last_wc_order_sync_at', 'last_wc_order_reconcile_at', WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY, WC_COMPLETED_FULL_READ_INCOMPLETE_KEY] } } })
+  const cursorValue = (key: string) => cursorRows.find((r) => r.key === key)?.value ?? null
+  const completedBound = completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY)))
+  const incompleteReadIsFresh = incompleteFullReadIsFresh(cursorValue(WC_COMPLETED_FULL_READ_INCOMPLETE_KEY), syncVersion, Date.now())
+  // Orders IMS released or deleted (stock-dirty-orders.ts): all of this connection generation's entries are charged every run, a rotating slice
+  // re-read live. Read before the walk, so a release that commits later keeps its entry (every write-back is a compare-and-set on the token).
+  const dirtyRows = await loadDirtyOrdersForGuard(database as typeof db, syncVersion)
+  const held = await loadWcHeldUnitsByProduct(
+    { ...buildWcHeldUnitsDeps(creds), ...depsOverride },
+    completedBound,
+    dirtyRows.map((r) => ({ wcOrderId: r.wcOrderId, snapshot: parseDirtySnapshot(r.lines, r.lineStatus), deletedConfirmed: r.deletedConfirmedAt !== null })),
+    { importCutoverMs: await loadImportCutoverMs(), skipUnboundedCompletedRead: incompleteReadIsFresh },
+  )
+  if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0 || held.deletedFlagClearedDirty.length > 0 || held.byIdAskedDirty.length > 0)) {
+    await commitDirtyOrderOutcome(database as typeof db, syncVersion, {
+      tokenOf: new Map(dirtyRows.map((r) => [r.wcOrderId, r.token])),
+      settled: held.settledDirtyWcOrderIds,
+      refreshed: held.refreshedDirty,
+      deletedConfirmed: held.deletedConfirmedDirty,
+      deletedFlagCleared: held.deletedFlagClearedDirty,
+      byIdAsked: held.byIdAskedDirty,
+    }).catch(() => false)
+  }
+  if (held.ok && held.completedHistoryCoveredAtMs !== null) {
+    // Proven: completed history older than this walk is settled, so later runs (poll mode has no reconcile cursor) read only what changed since.
+    // The write is a compare-and-set under the credential-mutation lock: it is refused when the connection generation moved since this run
+    // began, or when a transaction reset began after the walk did (the reset deleted the orders the proof relied on). The read side checks
+    // both again, so even a write that slipped past would not be trusted.
+    await persistCoveredHistoryBoundary(database, held.completedHistoryCoveredAtMs, syncVersion).catch(() => undefined)
+  }
+  // THE RETRY THROTTLE: remember an unproven unbounded completed read (so the next pushes do not repeat 100 pages at once) and forget it once a read proves out.
+  if (held.ok && held.unboundedReadIncomplete) {
+    const value = encodeIncompleteFullReadMarker(Date.now(), syncVersion)
+    await database.setting.upsert({ where: { key: WC_COMPLETED_FULL_READ_INCOMPLETE_KEY }, create: { key: WC_COMPLETED_FULL_READ_INCOMPLETE_KEY, value }, update: { value } }).catch(() => undefined)
+  } else if (held.ok && held.unboundedReadComplete && cursorValue(WC_COMPLETED_FULL_READ_INCOMPLETE_KEY) !== null) {
+    await database.setting.deleteMany({ where: { key: WC_COMPLETED_FULL_READ_INCOMPLETE_KEY } }).catch(() => undefined)
+  }
+  return held
+}
+
 /**
  * The warehouses whose stock the storefront is told about: active and flagged syncToStore. With the switch
  * return_condition_check_enabled on, a quarantine warehouse is left out even if flagged (its stock is not sellable);
@@ -1001,33 +1055,7 @@ export async function pushStockToWc(options?: PushStockOptions): Promise<StockSy
   // THE UNRESERVED-ORDER GUARD (WCO-H3). The push below is absolute, so it must not give back units
   // WooCommerce already took off for orders IMS has not reserved. Read them now; if they cannot be read,
   // push nothing (see stock-held-orders.ts for why that is the only safe answer).
-  const cursorRows = await db.setting.findMany({ where: { key: { in: ['last_wc_order_sync_at', 'last_wc_order_reconcile_at', WC_COMPLETED_HISTORY_COVERED_KEY, WC_ORDER_RESET_MARKER_KEY] } } })
-  const cursorValue = (key: string) => cursorRows.find((r) => r.key === key)?.value ?? null
-  // Orders IMS released or deleted (stock-dirty-orders.ts): all of this connection generation's entries are charged every run, a rotating slice
-  // re-read live. Read before the walk, so a release that commits later keeps its entry (every write-back is a compare-and-set on the token).
-  const dirtyRows = await loadDirtyOrdersForGuard(db, syncVersion)
-  const held = await loadWcHeldUnitsByProduct(
-    buildWcHeldUnitsDeps(creds),
-    completedOrdersModifiedAfter(cursorValue('last_wc_order_sync_at'), cursorValue('last_wc_order_reconcile_at'), trustedCoveredHistoryBoundary(cursorValue(WC_COMPLETED_HISTORY_COVERED_KEY), syncVersion, cursorValue(WC_ORDER_RESET_MARKER_KEY))),
-    dirtyRows.map((r) => ({ wcOrderId: r.wcOrderId, snapshot: parseDirtySnapshot(r.lines, r.lineStatus), deletedConfirmed: r.deletedConfirmedAt !== null })),
-  )
-  if (held.ok && (held.settledDirtyWcOrderIds.length > 0 || held.refreshedDirty.length > 0 || held.deletedConfirmedDirty.length > 0 || held.deletedFlagClearedDirty.length > 0 || held.byIdAskedDirty.length > 0)) {
-    await commitDirtyOrderOutcome(db, syncVersion, {
-      tokenOf: new Map(dirtyRows.map((r) => [r.wcOrderId, r.token])),
-      settled: held.settledDirtyWcOrderIds,
-      refreshed: held.refreshedDirty,
-      deletedConfirmed: held.deletedConfirmedDirty,
-      deletedFlagCleared: held.deletedFlagClearedDirty,
-      byIdAsked: held.byIdAskedDirty,
-    }).catch(() => false)
-  }
-  if (held.ok && held.completedHistoryCoveredAtMs !== null) {
-    // Proven: completed history older than this walk is settled, so later runs (poll mode has no reconcile cursor) read only what changed since.
-    // The write is a compare-and-set under the credential-mutation lock: it is refused when the connection generation moved since this run
-    // began, or when a transaction reset began after the walk did (the reset deleted the orders the proof relied on). The read side checks
-    // both again, so even a write that slipped past would not be trusted.
-    await persistCoveredHistoryBoundary(db, held.completedHistoryCoveredAtMs, syncVersion).catch(() => undefined)
-  }
+  const held = await resolveWcHeldUnits(db, creds, syncVersion)
   if (!held.ok) {
     const result: StockSyncResult = {
       synced: 0, skipped: 0, errors: [`Stock push skipped: ${held.reason}. WooCommerce stock was left as it is, because an absolute push could erase the decrement of an order IMS cannot see.`],
