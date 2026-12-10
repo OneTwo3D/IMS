@@ -1616,6 +1616,9 @@ model PurchaseOrder {
 
   @@index([supplierId])
   @@index([createdAt])
+  @@index([reference(ops: raw("gin_trgm_ops"))], type: Gin, map: "purchase_orders_reference_trgm_idx")
+  @@index([supplierRef(ops: raw("gin_trgm_ops"))], type: Gin, map: "purchase_orders_supplier_ref_trgm_idx")
+  @@index([trackingNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "purchase_orders_tracking_number_trgm_idx")
   @@map("purchase_orders")
 }
 
@@ -2580,6 +2583,11 @@ model SalesOrder {
   // o3d-0qoo: "which orders are in batch <ref>" — the reverse of the delete guard's lookup.
   @@index([revenueDeferredBatchRef], map: "sales_orders_revenue_deferred_batch_ref_idx")
   @@index([inventoryAllocatedBatchRef], map: "sales_orders_inventory_allocated_batch_ref_idx")
+  @@index([orderNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_orders_order_number_trgm_idx")
+  @@index([externalOrderNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_orders_external_order_number_trgm_idx")
+  @@index([customerName(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_orders_customer_name_trgm_idx")
+  @@index([customerEmail(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_orders_customer_email_trgm_idx")
+  @@index([trackingNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_orders_tracking_number_trgm_idx")
   @@map("sales_orders")
 }
 
@@ -2645,6 +2653,7 @@ model SalesOrderLine {
   @@index([orderId])
   @@index([productId])
   @@index([exchangeForRefundId])
+  @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "sales_order_lines_sku_trgm_idx")
   @@map("sales_order_lines")
 }
 
@@ -4627,6 +4636,8 @@ model ShoppingOrderLink {
   @@unique([connector, orderId])
   @@index([connector, externalOrderNumber])
   @@index([orderId])
+  @@index([externalOrderNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "shopping_order_links_external_order_number_trgm_idx")
+  @@index([externalOrderId(ops: raw("gin_trgm_ops"))], type: Gin, map: "shopping_order_links_external_order_id_trgm_idx")
   @@map("shopping_order_links")
 }
 
@@ -6384,6 +6395,7 @@ model Shipment {
 
   @@index([orderId])
   @@index([shipmentJournalBatchRef], map: "shipments_shipment_journal_batch_ref_idx")
+  @@index([trackingNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "shipments_tracking_number_trgm_idx")
   @@map("shipments")
 }
 
