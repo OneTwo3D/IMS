@@ -29,6 +29,7 @@ test(
     })
     const control = await make()
     const shortfall = await make()
+    const extra: string[] = []
     try {
       // Control: an eligible order with no shortfall is claimed (so the refusal below is the shortfall, not the setup).
       assert.equal(await port.claimForCreate(control.id, 'mintsoft', new Date()), 'CLAIMED')
@@ -41,9 +42,22 @@ test(
       // Cleared shortfall: claimable again.
       await db.salesOrder.update({ where: { id: shortfall.id }, data: { paymentRemovedForeign: null } })
       assert.equal(await port.claimForCreate(shortfall.id, 'mintsoft', new Date()), 'CLAIMED')
+
+      // A FULL payment reversal clears paidAt AND the shortfall together: the shortfall check alone would miss it.
+      const reversed = await make()
+      extra.push(reversed.id)
+      await db.salesOrder.update({ where: { id: reversed.id }, data: { paidAt: null, paymentRemovedForeign: null } })
+      assert.equal(await port.claimForCreate(reversed.id, 'mintsoft', new Date()), 'SKIPPED')
+      assert.equal(await db.wmsOrderPushLink.count({ where: { orderId: reversed.id } }), 0)
+
+      // Fully refunded after selection: also refused by the shared fences.
+      const refunded = await make()
+      extra.push(refunded.id)
+      await db.salesOrder.update({ where: { id: refunded.id }, data: { refundStatus: 'FULL' } })
+      assert.equal(await port.claimForCreate(refunded.id, 'mintsoft', new Date()), 'SKIPPED')
     } finally {
-      await db.wmsOrderPushLink.deleteMany({ where: { orderId: { in: [control.id, shortfall.id] } } })
-      await db.salesOrder.deleteMany({ where: { id: { in: [control.id, shortfall.id] } } })
+      await db.wmsOrderPushLink.deleteMany({ where: { orderId: { in: [control.id, shortfall.id, ...extra] } } })
+      await db.salesOrder.deleteMany({ where: { id: { in: [control.id, shortfall.id, ...extra] } } })
     }
   },
 )

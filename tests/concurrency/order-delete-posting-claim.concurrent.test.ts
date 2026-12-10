@@ -73,6 +73,7 @@ test(
       const order = await db.salesOrder.create({
         data: {
           orderNumber: `o3d-5r8-concurrency-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          status: 'PROCESSING', paidAt: new Date(),
           subtotalForeign: 0, totalForeign: 0, subtotalBase: 0, totalBase: 0,
         },
         select: { id: true },

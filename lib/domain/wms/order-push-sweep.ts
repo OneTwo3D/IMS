@@ -5232,18 +5232,20 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
           where: { id: orderId },
           // orderNumber/externalOrderNumber are read for the PARK's operator-facing refusal: it
           // names the reference a person will search the WMS for, and the sales order id is not it.
-          select: { withdrawalHoldAt: true, withdrawalApprovedAt: true, paymentRemovedForeign: true, orderNumber: true, externalOrderNumber: true, paidAt: true },
+          select: { withdrawalHoldAt: true, withdrawalApprovedAt: true, orderNumber: true, externalOrderNumber: true, paidAt: true },
         })
         if (fresh?.withdrawalHoldAt || fresh?.withdrawalApprovedAt) return 'SKIPPED'
-        // A payment shortfall recorded after the candidate query ran (the create-eligibility fence, re-proved under the lock): the order
-        // is not fully paid, so nothing is pushed. The shortfall is written under this same row lock.
-        if (fresh?.paymentRemovedForeign != null) return 'SKIPPED'
         // The ownership boundary, re-proved on the CURRENT paid time under the lock (see the sweep). Before any write.
         // The floor the caller took (when its pass began) AND the floor of this moment, the later of the two: a live-from instant that has moved
         // since is honoured here, under the lock, without the caller having to pass it again.
         const floorNow = wmsCreateObligationFloor(connector)
         const claimFloor = paidNotBefore && floorNow ? (floorNow.getTime() > paidNotBefore.getTime() ? floorNow : paidNotBefore) : (paidNotBefore ?? floorNow)
         if (claimFloor && wmsPaidBeforeCreateFloor(fresh?.paidAt, claimFloor)) return 'REFUSED_PRE_CUTOVER'
+        // The shared create-eligibility fences (paid, ready, not fully refunded, no payment shortfall, withdrawal, settled-outside-IMS),
+        // re-proved under the lock: selection and claim cannot drift. A shortfall UPDATE or a full payment reversal (which clears paidAt)
+        // takes this row's lock, so it serialises with this claim. The floor above keeps its own refusal for orders it applies to.
+        const stillEligible = await tx.salesOrder.findFirst({ where: { id: orderId, ...WMS_CREATE_ELIGIBLE_ORDER_FENCES }, select: { id: true } })
+        if (!stillEligible) return 'SKIPPED'
 
         // o3d-d82p: a live WooCommerce withdrawal SUPPRESSION is a fulfilment
         // fence in its own right, not just an ingestion guard.
