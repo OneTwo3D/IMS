@@ -318,7 +318,8 @@ export async function cancelPurchaseOrderService(
       success: true,
       ...(retired?.keptReceivedStock ? { closedShort: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
-      ...(landedCostRecalc ? { landedCostRecalc } : {}),
+      // The recalculation's chart of accounts stays server-side: this result is returned by a server action.
+      ...(landedCostRecalc ? { landedCostRecalc: { ...landedCostRecalc, chart: undefined } } : {}),
       notice,
     }
   } catch (e) {

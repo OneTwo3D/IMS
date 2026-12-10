@@ -66,16 +66,18 @@ test('every COGS reversal in one recalculation is asked of the SAME chart, even 
     warnWeightZeroLines: () => {},
   } as unknown as LandedCostServiceDeps
 
-  const result = await recalculateDirectLandedCosts(poTx() as never, 'po-1', deps, { triggeredById: null, reason: 'direct_landed_cost_recalculation' })
+  const supplied = chartFor('supplied') as never
+  const result = await recalculateDirectLandedCosts(poTx() as never, 'po-1', deps, { triggeredById: null, reason: 'direct_landed_cost_recalculation', accountingSettings: supplied })
 
   assert.deepEqual(seen.map((s) => s.site).sort(), ['layer-a', 'out-1'], 'a root refresh and a downstream refresh both ran')
   assert.equal(new Set(seen.map((s) => s.connector)).size, 1, 'root and downstream reversals saw one connector')
-  assert.equal(liveReads, 1, 'the live chart was read exactly once for the whole recalculation')
+  assert.equal(liveReads, 0, 'the live chart (which changes on every read) was never consulted mid-recalculation')
+  assert.equal(seen[0].connector, 'supplied')
   assert.equal(result.chart?.connector, seen[0].connector, 'the result carries the chart the reversals ran under')
 
   // The adjustment journals reuse that chart instead of re-reading a (by now different) live one.
   await queueLandedCostAdjustmentJournals({ ...result, inventoryTransitAdjustments: [], cogsAdjustments: [] })
-  assert.equal(liveReads, 1, 'journals did not re-read the live chart when the recalculation carried one')
+  assert.equal(liveReads, 0, 'journals did not re-read the live chart when the recalculation carried one')
 })
 
 test('a caller-supplied chart is used as is and the live chart is never read', async () => {

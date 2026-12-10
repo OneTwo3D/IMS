@@ -88,8 +88,8 @@ test('census: every in-transaction revaluation caller supplies the chart, and th
 
   const service = readFileSync('lib/domain/purchasing/landed-cost-service.ts', 'utf8')
   // Each recalculation resolves ONE chart (the caller's when given) and forwards that to propagation, every shipment refresh and the floor reconcile.
-  assert.match(service, /if \(options\.accountingSettings !== undefined\) return options\.accountingSettings/, 'a supplied chart is used as is')
-  assert.equal((service.match(/await resolveRecalcChart\(options\)/g) ?? []).length, 2, 'both recalculation paths resolve the chart once')
+  assert.match(service, /resolveRecalcChart\(options: LandedCostRevaluationOptions\)[^{]*\{\s*return options\.accountingSettings\s*\}/, 'a supplied chart is used as is, never read here')
+  assert.equal((service.match(/= resolveRecalcChart\(options\)/g) ?? []).length, 2, 'both recalculation paths resolve the chart once')
   assert.equal((service.match(/recalcChart/g) ?? []).length >= 8, true, 'both recalculation paths forward the one chart to propagation and to every shipment refresh')
   assert.match(service, /\.\.\.\(chart !== undefined \? \{ accountingSettings: chart \} : \{\}\)/, 'a chart that could not be read (null) is still handed down, never re-read')
 

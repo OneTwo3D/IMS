@@ -75,7 +75,7 @@ export type LandedCostRecalcResult = {
   /** Switch landed_cost_floor_cogs_enabled: the floored-credit journal's answer per order, reported after the commit by queueLandedCostAdjustmentJournals. */
   floorCogsResults?: LandedFloorCogsResult[]
   /**
-   * THE ONE CHART THIS RECALCULATION RAN UNDER (resolved once, at its start, unless the caller passed it). Every
+   * THE ONE CHART THIS RECALCULATION RAN UNDER (the one its caller read before the transaction; absent when the caller passed none). Every
    * propagation walk and root-shipment refresh used it; queueLandedCostAdjustmentJournals reuses it, so the
    * reversals and the adjustment journals are all about the same connector even if the active connector changes
    * mid-run or between the commit and the journals. Absent on a result rebuilt from an outbox payload (the
@@ -1390,10 +1390,15 @@ function collectFloorCogsResult(result: LandedCostRecalcResult, floor: LandedFlo
   if (floor.notQueued || floor.shadowed || floor.refused) (result.floorCogsResults ??= []).push(floor)
 }
 
-/** The chart for one recalculation: the caller's, else read ONCE (an unreadable chart is `null`, as the walks always read it). */
-async function resolveRecalcChart(options: LandedCostRevaluationOptions): Promise<AccountingSettings | null> {
-  if (options.accountingSettings !== undefined) return options.accountingSettings
-  return getAccountingSettings().catch(() => null)
+/**
+ * The chart for one recalculation: the caller's, which every production caller reads BEFORE its transaction opens
+ * (readLandedCostChartBeforeTx / chartOrThrow, which fail closed). There is deliberately NO read here: a pooled read
+ * inside the caller's interactive transaction is the o3d-5qad5 nested-pool shape, and a swallowed failure would read as
+ * "no chart". A caller that passes none (`undefined`) keeps the legacy lazy per-walk resolution and the floor reconcile
+ * is told "unreadable" (`null`), exactly as before.
+ */
+function resolveRecalcChart(options: LandedCostRevaluationOptions): AccountingSettings | null | undefined {
+  return options.accountingSettings
 }
 
 export async function recalculateLandedCosts(
@@ -1408,8 +1413,8 @@ export async function recalculateLandedCosts(
     select: { primaryPoId: true },
   })
   const result = emptyRecalcResult()
-  const recalcChart = await resolveRecalcChart(options)
-  result.chart = recalcChart
+  const recalcChart = resolveRecalcChart(options)
+  if (recalcChart) result.chart = recalcChart
   // audit-g4la: one nonce per recalc run, stamped onto every adjustment's eventKey.
   const recalcRunId = randomUUID()
   // One effective timestamp per recalc run for the revaluation event log (blq0).
@@ -1619,7 +1624,7 @@ export async function recalculateLandedCosts(
         let affectedSalesOrderLines = 0
         if (deltas.costDelta.abs().gt(LANDED_COST_DELTA_EPSILON)) {
           affectedRefundSnapshots = await serviceDeps.updateSnapshotsForCostLayerChange(tx, cl.id, newUnitCost)
-          const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, accountingSettings: recalcChart })
+          const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, ...(recalcChart !== undefined ? { accountingSettings: recalcChart } : {}) })
           affectedShipments = shipmentRefresh.shipmentsUpdated
           // audit-3aph: the shipment path now owns the COGS revaluation for sold
           // goods (COGS_REVERSAL now / daily batch later), so remove it from the
@@ -1744,7 +1749,7 @@ export async function recalculateLandedCosts(
     // and the journal is reversed). Target-state; with the switch off: the switch and one indexed lookup of the order's own rows.
     // The chart is required (no pooled read inside the transaction): every production caller passes the one it read first; one left undefined
     // is treated as unreadable, which refuses only a journal that may be owed.
-    collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId: primaryPoId, poReference: primaryPo.reference, at: revaluedAt, chart: recalcChart }))
+    collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId: primaryPoId, poReference: primaryPo.reference, at: revaluedAt, chart: recalcChart ?? null }))
   }
   // audit-grob: durably enqueue the adjustment journals IN this tx (backstop).
   if (options.scheduleAdjustmentJournals) {
@@ -1767,8 +1772,8 @@ export async function recalculateDirectLandedCosts(
 ): Promise<LandedCostRecalcResult> {
   const serviceDeps = deps ?? defaultDeps
   const result = emptyRecalcResult()
-  const recalcChart = await resolveRecalcChart(options)
-  result.chart = recalcChart
+  const recalcChart = resolveRecalcChart(options)
+  if (recalcChart) result.chart = recalcChart
   // audit-g4la: one nonce per recalc run, stamped onto every adjustment's eventKey.
   const recalcRunId = randomUUID()
   // One effective timestamp per recalc run for the revaluation event log (blq0).
@@ -1980,7 +1985,7 @@ export async function recalculateDirectLandedCosts(
       let affectedSalesOrderLines = 0
       if (deltas.costDelta.abs().gt(LANDED_COST_DELTA_EPSILON)) {
         affectedRefundSnapshots = await serviceDeps.updateSnapshotsForCostLayerChange(tx, cl.id, newUnitCost)
-        const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, accountingSettings: recalcChart })
+        const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, ...(recalcChart !== undefined ? { accountingSettings: recalcChart } : {}) })
         affectedShipments = shipmentRefresh.shipmentsUpdated
         // audit-3aph: shipment path owns the sold-goods COGS revaluation — remove
         // it from the COGS_JOURNAL to avoid double-posting COGS for sold units.
