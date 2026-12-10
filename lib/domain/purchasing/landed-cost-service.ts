@@ -74,6 +74,14 @@ export type PendingGrossCostLineSource = {
 export type LandedCostRecalcResult = {
   /** Switch landed_cost_floor_cogs_enabled: the floored-credit journal's answer per order, reported after the commit by queueLandedCostAdjustmentJournals. */
   floorCogsResults?: LandedFloorCogsResult[]
+  /**
+   * THE ONE CHART THIS RECALCULATION RAN UNDER (resolved once, at its start, unless the caller passed it). Every
+   * propagation walk and root-shipment refresh used it; queueLandedCostAdjustmentJournals reuses it, so the
+   * reversals and the adjustment journals are all about the same connector even if the active connector changes
+   * mid-run or between the commit and the journals. Absent on a result rebuilt from an outbox payload (the
+   * journals then read the live chart, as before).
+   */
+  chart?: AccountingSettings | null
   revalidatePoIds: string[]
   auditRunIds: string[]
   warnings: LandedCostRevaluationWarning[]
@@ -1219,7 +1227,8 @@ export async function queueLandedCostAdjustmentJournals(
 ): Promise<LandedCostJournalRunOutcome> {
   // The floored-credit journals were queued in the recalculation's own transaction; their declines and shadows are reported here, after it.
   await reportLandedFloorCogsResults(adjustments.floorCogsResults ?? [])
-  const settings = await getAccountingSettings()
+  // The chart the recalculation itself ran under, when it carries one: one connector for reversals and journals.
+  const settings = adjustments.chart ?? await getAccountingSettings()
   let owed = 0
 
   for (const adj of adjustments.inventoryTransitAdjustments) {
@@ -1381,6 +1390,12 @@ function collectFloorCogsResult(result: LandedCostRecalcResult, floor: LandedFlo
   if (floor.notQueued || floor.shadowed || floor.refused) (result.floorCogsResults ??= []).push(floor)
 }
 
+/** The chart for one recalculation: the caller's, else read ONCE (an unreadable chart is `null`, as the walks always read it). */
+async function resolveRecalcChart(options: LandedCostRevaluationOptions): Promise<AccountingSettings | null> {
+  if (options.accountingSettings !== undefined) return options.accountingSettings
+  return getAccountingSettings().catch(() => null)
+}
+
 export async function recalculateLandedCosts(
   tx: Prisma.TransactionClient,
   freightPoId: string,
@@ -1393,6 +1408,8 @@ export async function recalculateLandedCosts(
     select: { primaryPoId: true },
   })
   const result = emptyRecalcResult()
+  const recalcChart = await resolveRecalcChart(options)
+  result.chart = recalcChart
   // audit-g4la: one nonce per recalc run, stamped onto every adjustment's eventKey.
   const recalcRunId = randomUUID()
   // One effective timestamp per recalc run for the revaluation event log (blq0).
@@ -1594,7 +1611,7 @@ export async function recalculateLandedCosts(
             inTransitResidue.push(...audit.inTransitResidue)
             propagatedOutputLayers.push({ ...audit, cogsDelta: cogsD.toString(), inventoryDelta: invD.toString() })
           },
-          new Set(), 1, recalcRunId, revaluedAt, revaluationContext, options.accountingSettings,
+          new Set(), 1, recalcRunId, revaluedAt, revaluationContext, recalcChart,
         )
 
         let affectedRefundSnapshots = 0
@@ -1602,7 +1619,7 @@ export async function recalculateLandedCosts(
         let affectedSalesOrderLines = 0
         if (deltas.costDelta.abs().gt(LANDED_COST_DELTA_EPSILON)) {
           affectedRefundSnapshots = await serviceDeps.updateSnapshotsForCostLayerChange(tx, cl.id, newUnitCost)
-          const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, ...(options.accountingSettings !== undefined ? { accountingSettings: options.accountingSettings } : {}) })
+          const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, accountingSettings: recalcChart })
           affectedShipments = shipmentRefresh.shipmentsUpdated
           // audit-3aph: the shipment path now owns the COGS revaluation for sold
           // goods (COGS_REVERSAL now / daily batch later), so remove it from the
@@ -1727,7 +1744,7 @@ export async function recalculateLandedCosts(
     // and the journal is reversed). Target-state; with the switch off: the switch and one indexed lookup of the order's own rows.
     // The chart is required (no pooled read inside the transaction): every production caller passes the one it read first; one left undefined
     // is treated as unreadable, which refuses only a journal that may be owed.
-    collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId: primaryPoId, poReference: primaryPo.reference, at: revaluedAt, chart: options.accountingSettings ?? null }))
+    collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId: primaryPoId, poReference: primaryPo.reference, at: revaluedAt, chart: recalcChart }))
   }
   // audit-grob: durably enqueue the adjustment journals IN this tx (backstop).
   if (options.scheduleAdjustmentJournals) {
@@ -1750,6 +1767,8 @@ export async function recalculateDirectLandedCosts(
 ): Promise<LandedCostRecalcResult> {
   const serviceDeps = deps ?? defaultDeps
   const result = emptyRecalcResult()
+  const recalcChart = await resolveRecalcChart(options)
+  result.chart = recalcChart
   // audit-g4la: one nonce per recalc run, stamped onto every adjustment's eventKey.
   const recalcRunId = randomUUID()
   // One effective timestamp per recalc run for the revaluation event log (blq0).
@@ -1953,7 +1972,7 @@ export async function recalculateDirectLandedCosts(
           inTransitResidue.push(...audit.inTransitResidue)
           propagatedOutputLayers.push({ ...audit, cogsDelta: cogsD.toString(), inventoryDelta: invD.toString() })
         },
-        new Set(), 1, recalcRunId, revaluedAt, revaluationContext, options.accountingSettings,
+        new Set(), 1, recalcRunId, revaluedAt, revaluationContext, recalcChart,
       )
 
       let affectedRefundSnapshots = 0
@@ -1961,7 +1980,7 @@ export async function recalculateDirectLandedCosts(
       let affectedSalesOrderLines = 0
       if (deltas.costDelta.abs().gt(LANDED_COST_DELTA_EPSILON)) {
         affectedRefundSnapshots = await serviceDeps.updateSnapshotsForCostLayerChange(tx, cl.id, newUnitCost)
-        const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, ...(options.accountingSettings !== undefined ? { accountingSettings: options.accountingSettings } : {}) })
+        const shipmentRefresh = await serviceDeps.refreshShipmentCogsForCostLayerChange(tx, cl.id, { recalcRunId, revaluationContext, offsetCostDeltaToTransit: true, accountingSettings: recalcChart })
         affectedShipments = shipmentRefresh.shipmentsUpdated
         // audit-3aph: shipment path owns the sold-goods COGS revaluation — remove
         // it from the COGS_JOURNAL to avoid double-posting COGS for sold units.
@@ -2069,7 +2088,7 @@ export async function recalculateDirectLandedCosts(
   result.auditRunIds.push(auditRun.id)
   // Switch landed_cost_floor_cogs_enabled: see recalculateLandedCosts.
   // A close-short passes its landed-quantity basis, so the target is spread over the units that landed exactly as the layers were.
-  collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId, poReference: po.reference, at: revaluedAt, chart: options.accountingSettings ?? null, ...(options.landedQtyBasis ? { landedQtyBasis: options.landedQtyBasis } : {}) }))
+  collectFloorCogsResult(result, await reconcileLandedFloorCogsTx(tx, { poId, poReference: po.reference, at: revaluedAt, chart: recalcChart, ...(options.landedQtyBasis ? { landedQtyBasis: options.landedQtyBasis } : {}) }))
   // audit-grob: durably enqueue the adjustment journals IN this tx (backstop).
   if (options.scheduleAdjustmentJournals) {
     await scheduleLandedCostJournalOutbox(tx, result)
