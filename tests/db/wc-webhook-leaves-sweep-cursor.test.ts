@@ -25,14 +25,14 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   )
 }
 
-const asked: Array<{ path: string; modifiedAfter: string | undefined }> = []
+const asked: Array<{ path: string; modifiedAfter: string | undefined; status?: string }> = []
 const hooks: { onOrdersFetch: null | (() => Promise<void>) } = { onOrdersFetch: null }
 
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
     wcFetch: async (path: string, params: Record<string, string> = {}) => {
       // The order and product sweeps send GMT without a zone suffix (dates_are_gmt=true): read it back as the ISO instant it denotes.
-      asked.push({ path, modifiedAfter: (path === '/orders' || path === '/products') && params.modified_after ? new Date(`${params.modified_after}Z`).toISOString() : params.modified_after })
+      asked.push({ status: params.status, path, modifiedAfter: (path === '/orders' || path === '/products') && params.modified_after ? new Date(`${params.modified_after}Z`).toISOString() : params.modified_after })
       if (path === '/orders') await hooks.onOrdersFetch?.()
       return { data: [], totalPages: 1, totalItems: 0 }
     },
@@ -46,7 +46,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
 const ORDER_CURSOR = 'last_wc_order_sync_at'
 const PRODUCT_CURSOR = 'last_wc_product_sync_at'
 const KEYS = [
-  ORDER_CURSOR, `${ORDER_CURSOR}_statuses`, `${ORDER_CURSOR}_withdrawal_dropped`,
+  ORDER_CURSOR, `${ORDER_CURSOR}_statuses`, `${ORDER_CURSOR}_withdrawal_dropped`, `${ORDER_CURSOR}_backread`,
   'wc_order_admission_refused_since', PRODUCT_CURSOR, 'last_wc_order_reconcile_at', 'last_wc_order_reconcile_at_statuses', 'last_wc_order_reconcile_at_withdrawal_dropped', 'last_wc_product_reconcile_at',
   'wc_initial_import_completed', 'wc_sync_order_statuses', 'wc_order_sweep_last_success_at',
   'wc_order_webhook_last_processed_at', 'wc_product_webhook_last_processed_at',
@@ -266,7 +266,7 @@ test('a poll commit that lands during the reconcile means the carry is skipped',
   })
 })
 
-test('a carry never widens: on-hold newly selected, old missed on-hold order, no watermark: the carry is skipped and the poll handles it', { skip }, async () => {
+test('a carry never widens unread: on-hold newly selected, the reconcile first back-reads on-hold from the poll cursor, then carries with the widened fingerprint', { skip }, async () => {
   const { syncNewWcOrders } = await import('../../lib/connectors/woocommerce/sync/order-import')
   await scenario(async () => {
     await put('wc_initial_import_completed', 'true')
@@ -275,17 +275,18 @@ test('a carry never widens: on-hold newly selected, old missed on-hold order, no
     const oldCursor = '2026-11-01T00:00:00.000Z'
     await put(ORDER_CURSOR, oldCursor)
     await put(`${ORDER_CURSOR}_statuses`, narrow) // the poll last earned its cursor without on-hold
+    await put('last_wc_order_reconcile_at', new Date(Date.now() - 3_600_000).toISOString()) // the reconcile's own cursor is recent (it does not reach the poll's window)
 
     const reconciled = await syncNewWcOrders({ mode: 'reconcile' })
     assert.deepEqual(reconciled.errors, [])
-    assert.equal(await get(ORDER_CURSOR), oldCursor, 'no cursor was carried')
-    assert.equal(await get(`${ORDER_CURSOR}_statuses`), narrow, 'and no fingerprint was written')
+    const back = asked.find((call) => call.path === '/orders' && call.status === 'on-hold')
+    assert.equal(back?.modifiedAfter, oldCursor, 'only the newly selected status was read, from before the old on-hold order')
+    assert.ok(Date.parse((await get(ORDER_CURSOR))!) > Date.parse('2026-11-10T00:00:00.000Z'), 'the proven-complete back-read let the cursor be carried')
+    assert.equal(await get(`${ORDER_CURSOR}_statuses`), wide, 'with the widened fingerprint')
 
     asked.length = 0
-    const poll = await syncNewWcOrders({ mode: 'poll' })
-    assert.deepEqual(poll.errors, [])
-    assert.equal(asked.find((call) => call.path === '/orders')?.modifiedAfter, oldCursor, 'the poll still reads from before the old on-hold order')
-    assert.equal(await get(`${ORDER_CURSOR}_statuses`), wide, 'and only now records the widened selection')
+    assert.deepEqual((await syncNewWcOrders({ mode: 'poll' })).errors, [])
+    assert.ok(Date.parse(asked.find((call) => call.path === '/orders')!.modifiedAfter!) > Date.parse('2026-11-10T00:00:00.000Z'), 'the poll reads from the carried position')
   })
 })
 
@@ -336,7 +337,7 @@ test('fresh webhook-primary install: initial import, reconciles with no poll, th
   })
 })
 
-test('a status added while the initial import runs is NOT claimed by the fingerprint: no carry, and the next poll sees a widening', { skip }, async () => {
+test('a status added while the initial import runs is NOT claimed by the fingerprint: the reconcile back-reads it (from the earliest refusal) before carrying', { skip }, async () => {
   const { runInitialImport } = await import('../../lib/connectors/woocommerce/sync/initial-import')
   const { syncNewWcOrders } = await import('../../lib/connectors/woocommerce/sync/order-import')
   await scenario(async () => {
@@ -353,17 +354,15 @@ test('a status added while the initial import runs is NOT claimed by the fingerp
     assert.equal(await get(`${ORDER_CURSOR}_statuses`), startList, 'the fingerprint is the list the import started with')
     const importCursor = (await get(ORDER_CURSOR))!
 
-    // No carry before the poll has handled the widening.
-    assert.deepEqual((await syncNewWcOrders({ mode: 'reconcile' })).errors, [])
-    assert.equal(await get(ORDER_CURSOR), importCursor, 'the reconcile did not carry over a pending widening')
-    assert.equal(await get(`${ORDER_CURSOR}_statuses`), startList)
-
     // An on-hold order the import never read was refused long before the import cursor.
     const refusedAt = new Date(Date.parse(importCursor) - 86_400_000).toISOString()
     await put('wc_order_admission_refused_since', refusedAt)
+    await put('last_wc_order_reconcile_at', new Date(Date.now() - 3_600_000).toISOString())
     asked.length = 0
-    assert.deepEqual((await syncNewWcOrders({ mode: 'poll' })).errors, [])
-    assert.equal(asked.find((call) => call.path === '/orders')?.modifiedAfter, refusedAt.replace(/\.\d{3}Z$/, '.000Z'), 'the poll treated it as a widening and rewound (the request carries second precision)')
+    assert.deepEqual((await syncNewWcOrders({ mode: 'reconcile' })).errors, [])
+    const back = asked.find((call) => call.path === '/orders' && call.status === 'on-hold')
+    assert.equal(back?.modifiedAfter, refusedAt.replace(/\.\d{3}Z$/, '.000Z'), 'the back-read reached back to the earliest refusal (the request carries second precision)')
+    assert.ok(Date.parse((await get(ORDER_CURSOR))!) >= Date.parse(importCursor), 'and only then was the poll cursor carried')
     assert.equal(await get(`${ORDER_CURSOR}_statuses`), wideList)
   })
 })
