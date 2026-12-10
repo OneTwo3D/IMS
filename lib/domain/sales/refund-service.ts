@@ -2,6 +2,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { Prisma, type AccountingSyncType } from '@/app/generated/prisma/client'
 import type { db } from '@/lib/db'
@@ -3638,7 +3639,19 @@ async function stageRefundAccountingReversals(
       }
     }
 
+    // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): the part of the reversal that returns a warranty line's shipped cost credits the warranty account, not COGS.
+    const refundOrderLineIds = params.refundLines.map((line) => line.lineId).filter((id): id is string => !!id)
+    const warrantyOrderLineIds = refundOrderLineIds.length === 0
+      ? new Set<string>()
+      : new Set((await tx.salesOrderLine.findMany({ where: { id: { in: refundOrderLineIds }, warrantyReplacement: true }, select: { id: true } })).map((l) => l.id))
+    const warrantyRefundSnapshot = warrantyOrderLineIds.size === 0
+      ? []
+      : params.refundLines.filter((line) => line.lineId && warrantyOrderLineIds.has(line.lineId)).flatMap((line) => (
+        (refundLayerSnapshots.get(line.id) ?? []).filter((entry) => entry.source === 'shipment')
+      ))
     return {
+      cogsReversalWarranty: roundQuantity(sumCostLayerSnapshot(warrantyRefundSnapshot), 2).toNumber(),
+      cogsReversalWarrantyBase: roundQuantity(sumCostLayerSnapshot(warrantyRefundSnapshot), 6).toNumber(),
       cogsReversal: roundQuantity(sumCostLayerSnapshot(shipmentRefundSnapshot), 2).toNumber(),
       // khdw: pre-round 6dp basis behind the COGS reversal, captured so the daily-batch
       // COGS reconciliation has an independent subledger source (the GL gets the 2dp
@@ -3707,13 +3720,21 @@ async function stageRefundAccountingReversals(
         // sync, preserves the residue the GL's 2dp posting drops — without re-deriving
         // it from the journal's 2dp credit lines. Ignored by the connectors (like the
         // other private `_`-prefixed payload fields).
-        _cogsReversalBase: reversalAmounts.cogsReversalBase,
+        // The sub-ledger tracks the COGS account only: the warranty share is left out (and omitted entirely when nothing is left, so the line fallback below reads the unflagged credits).
+        ...(reversalAmounts.cogsReversalBase - reversalAmounts.cogsReversalWarrantyBase > 0 ? { _cogsReversalBase: roundQuantity(reversalAmounts.cogsReversalBase - reversalAmounts.cogsReversalWarrantyBase, 6).toNumber() } : {}),
         // The debit is Stock in Transit, not Inventory: the queue-time recorder reads this to add the matching
         // transit sub-ledger row. Absent on every legacy payload, which reads as "not in transit".
         ...(returnsInTransit ? { _returnInTransit: true } : {}),
         lines: [
           { accountCode: cogsReversalDebitAccount, description: `COGS reversal: ${params.orderRef}`, debit: reversalAmounts.cogsReversal },
-          { accountCode: settings.cogsAccount, description: `COGS reversal: ${params.orderRef}`, credit: reversalAmounts.cogsReversal },
+          ...(Math.min(reversalAmounts.cogsReversalWarranty, reversalAmounts.cogsReversal) > 0
+            ? [
+                ...(reversalAmounts.cogsReversal - Math.min(reversalAmounts.cogsReversalWarranty, reversalAmounts.cogsReversal) > 0
+                  ? [{ accountCode: settings.cogsAccount, description: `COGS reversal: ${params.orderRef}`, credit: roundQuantity(reversalAmounts.cogsReversal - Math.min(reversalAmounts.cogsReversalWarranty, reversalAmounts.cogsReversal), 2).toNumber() }]
+                  : []),
+                { accountCode: resolveWarrantyCostAccount(settings.warrantyCostAccount), description: `Warranty replacement cost reversal: ${params.orderRef}`, credit: Math.min(reversalAmounts.cogsReversalWarranty, reversalAmounts.cogsReversal), _warranty: true },
+              ]
+            : [{ accountCode: settings.cogsAccount, description: `COGS reversal: ${params.orderRef}`, credit: reversalAmounts.cogsReversal }]),
         ],
       },
     })
@@ -3829,7 +3850,8 @@ export function resolveRefundCogsReversalBase(payload: unknown): number | null {
   // credit is the reversal amount, so the net COGS movement is its negation.
   let credit = 0
   for (const line of lines) {
-    if (isRecord(line) && typeof line.credit === 'number' && Number.isFinite(line.credit)) credit += line.credit
+    // A warranty-account credit is not a COGS movement.
+    if (isRecord(line) && line._warranty !== true && typeof line.credit === 'number' && Number.isFinite(line.credit)) credit += line.credit
   }
   return credit > 0 ? credit : null
 }

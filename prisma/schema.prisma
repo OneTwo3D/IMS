@@ -2603,6 +2603,8 @@ model SalesOrderLine {
   discountAmount  Decimal    @db.Decimal(18, 4) @default(0) // computed line discount amount in foreign currency
   /// The part of `discountAmount` that came from a storefront COUPON, recorded when the line is imported (the whole line discount of a WooCommerce line). NULL ONLY on a row written before the column existed: the coupon-discount shape then treats the whole line discount as the coupon's. Every other writer stores 0 (the column default; explicit on the manual, edit, exchange and clone writers). A discount an operator adds by hand afterwards raises `discountAmount` but never this, so it stays netted into sales.
   couponDiscountAmount Decimal? @default(0) @db.Decimal(18, 4) @map("coupon_discount_amount")
+  /// TRUE for a line the storefront importer found FULLY discounted by a configured warranty coupon (setting `xero_warranty_coupon_codes`): a warranty replacement, not a sale. Its dispatch cost is booked to the warranty cost account instead of COGS (lib/domain/accounting/warranty-coupons.ts). Decided once, at import, from the settings of that moment; every other writer leaves the default.
+  warrantyReplacement Boolean @default(false) @map("warranty_replacement")
   taxRateId       String?
   taxForeign      Decimal    @db.Decimal(18, 4) @default(0)
   taxBase          Decimal    @db.Decimal(18, 4) @default(0)

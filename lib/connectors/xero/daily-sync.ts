@@ -87,6 +87,7 @@ import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subled
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
+import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
@@ -1162,6 +1163,26 @@ export async function recreateMissingDailyBatchLogs(
     select: { id: true, shipmentJournalDate: true, shipmentJournalBatchRef: true, revenueRecognizedAmount: true, cogsBatchAmount: true, cogsRelievedFromInventoryAt: true, cogsRelievedFromInventoryAmount: true },
   })
 
+  // Warranty replacement share of each lost shipment journal's cost (from the stored cost snapshots), so a rebuilt journal debits the warranty account as the original did.
+  const orphanWarrantyByShipment = new Map<string, number>()
+  if (orphanBShipments.length > 0) {
+    const stamped = await db.shipmentLine.findMany({
+      where: { shipmentId: { in: orphanBShipments.map((s) => s.id) }, line: { warrantyReplacement: true } },
+      select: { shipmentId: true },
+    })
+    const warrantyShipmentIds = [...new Set(stamped.map((l) => l.shipmentId))]
+    if (warrantyShipmentIds.length > 0) {
+      const warrantyShipments = await db.shipment.findMany({
+        where: { id: { in: warrantyShipmentIds } },
+        select: { id: true, cogsBatchAmount: true, cogsRelievedFromInventoryAmount: true, cogsRelievedFromInventoryAt: true, lines: { select: { qty: true, costLayerSnapshot: true, line: { select: { warrantyReplacement: true } } } } },
+      })
+      for (const ws of warrantyShipments) {
+        const total = ws.cogsRelievedFromInventoryAt && ws.cogsRelievedFromInventoryAmount != null ? Number(ws.cogsRelievedFromInventoryAmount) : Number(ws.cogsBatchAmount ?? 0)
+        orphanWarrantyByShipment.set(ws.id, warrantyCostOfShipment(total, ws.lines.map((l) => ({ warranty: l.line?.warrantyReplacement === true, cost: roundQuantity(sumCostLayerSnapshot(parseCostLayerSnapshot(l.costLayerSnapshot)), 6).toNumber(), qty: Number(l.qty) }))))
+      }
+    }
+  }
+
   const adjustmentBatches = new Map<string, DailyBatchRecreateBucket<{ refundCount: number; total: number }>>()
   // ACC-H13: the pre-batch refund adjustment journals, each identified by the ref stamped on its refunds and read
   // from the same orders (same retention window and cut-off) as the paid-day batches, so a lost adjustment is
@@ -1234,13 +1255,13 @@ export async function recreateMissingDailyBatchLogs(
     }
   }
 
-  const bBatches = new Map<string, DailyBatchRecreateBucket<{ shipmentCount: number; revenue: number; cogs: number; inventoryCogs: number; shipments: Array<{ id: string; cogs: number }> }>>()
+  const bBatches = new Map<string, DailyBatchRecreateBucket<{ shipmentCount: number; revenue: number; cogs: number; warrantyCogs: number; inventoryCogs: number; shipments: Array<{ id: string; cogs: number; warrantyCogs: number }> }>>()
   for (const shipment of orphanBShipments) {
     const summary = foldDailyBatchRow(
       bBatches,
       'B',
       { stagedAt: shipment.shipmentJournalDate, persistedRef: shipment.shipmentJournalBatchRef },
-      () => ({ shipmentCount: 0, revenue: 0, cogs: 0, inventoryCogs: 0, shipments: [] }),
+      () => ({ shipmentCount: 0, revenue: 0, cogs: 0, warrantyCogs: 0, inventoryCogs: 0, shipments: [] }),
     )
     if (!summary) continue
     // ACC-H12: a shipment costed straight out of Inventory is rebuilt at the amount that journal ORIGINALLY posted, which
@@ -1255,9 +1276,11 @@ export async function recreateMissingDailyBatchLogs(
     if (shipment.cogsRelievedFromInventoryAt) summary.inventoryCogs += shipmentCogs
     else summary.revenue += Number(shipment.revenueRecognizedAmount ?? 0)
     summary.cogs += shipmentCogs
+    const shipmentWarranty = Math.min(orphanWarrantyByShipment.get(shipment.id) ?? 0, shipmentCogs)
+    summary.warrantyCogs += shipmentWarranty
     // bcz9.3: carry the per-shipment list so the recreate path can write the same
     // per-shipment DISPATCH ledger rows the live dispatch path writes.
-    summary.shipments.push({ id: shipment.id, cogs: shipmentCogs })
+    summary.shipments.push({ id: shipment.id, cogs: shipmentCogs, warrantyCogs: shipmentWarranty })
   }
 
   for (const { referenceId, date, summary, ...batch } of a1Batches.values()) {
@@ -1479,7 +1502,9 @@ export async function recreateMissingDailyBatchLogs(
     if (round2(summary.cogs) > 0) {
       const inventoryCredit = Math.min(round2(summary.inventoryCogs), round2(summary.cogs))
       const allocatedCredit = round2(round2(summary.cogs) - inventoryCredit)
-      lines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, debit: round2(summary.cogs) })
+      const warrantyDebit = Math.min(round2(summary.warrantyCogs), round2(summary.cogs))
+      if (round2(round2(summary.cogs) - warrantyDebit) > 0) lines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, debit: round2(round2(summary.cogs) - warrantyDebit) })
+      if (warrantyDebit > 0) lines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Warranty replacement cost — ${summary.shipmentCount} shipment(s)`, debit: warrantyDebit })
       if (allocatedCredit > 0) lines.push({ accountCode: settings.xero_allocated_inventory_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, credit: allocatedCredit })
       if (inventoryCredit > 0) lines.push({ accountCode: settings.xero_inventory_account, description: `COGS shipped before payment — ${summary.shipmentCount} shipment(s)`, credit: inventoryCredit })
     }
@@ -1510,7 +1535,7 @@ export async function recreateMissingDailyBatchLogs(
           sourceType: 'DISPATCH',
           sourceRef: shipment.id,
           idempotencyKey: `dispatch:${shipment.id}`,
-          baseDelta: shipment.cogs,
+          baseDelta: toDecimal(shipment.cogs).sub(shipment.warrantyCogs),
           journalDate: date,
         })
       }
@@ -2174,7 +2199,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               qty: true,
               costLayerSnapshot: true,
               line: {
-                select: { id: true, productId: true, qty: true, totalBase: true },
+                select: { id: true, productId: true, qty: true, totalBase: true, warrantyReplacement: true },
               },
             },
           },
@@ -2242,7 +2267,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
 
       const layerDecrements = new Map<string, number>()
-      const shipmentResults = new Map<string, { revenue: number; cogs: number }>()
+      // `warrantyCogs`: the part of `cogs` that belongs to warranty replacement lines (booked to the warranty account, not COGS). 0 on every order that has none.
+      const shipmentResults = new Map<string, { revenue: number; cogs: number; warrantyCogs: number }>()
       const shipmentSnapshots = new Map<string, CostLayerSnapshotEntry[]>()
       const shipmentsByOrder = new Map<string, typeof shipments>()
       const orderIds = Array.from(new Set(shipments.map((shipment) => shipment.orderId)))
@@ -2656,7 +2682,11 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             const legacyCogs = roundQuantity(sumCostLayerSnapshot(shipmentCostSnapshot), 2)
             const legacyCogsNumber = legacyCogs.toNumber()
             runningRevenue += revenueProportion
-            shipmentResults.set(shipment.id, { revenue: revenueProportion, cogs: legacyCogsNumber })
+            shipmentResults.set(shipment.id, {
+              revenue: revenueProportion,
+              cogs: legacyCogsNumber,
+              warrantyCogs: warrantyCostOfShipment(legacyCogsNumber, shipment.lines.map((sl) => ({ warranty: sl.line?.warrantyReplacement === true, cost: roundQuantity(sumCostLayerSnapshot(shipmentCostSnapshot.filter((entry) => entry.shipmentLineId === sl.id)), 6).toNumber(), qty: Number(sl.qty) }))),
+            })
             for (const sl of shipment.lines) {
               shipmentSnapshots.set(
                 sl.id,
@@ -2666,7 +2696,11 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           } else {
             // Pre-computed path — snapshots already stored on shipment lines
             runningRevenue += revenueProportion
-            shipmentResults.set(shipment.id, { revenue: revenueProportion, cogs: precomputedCogsNumber })
+            shipmentResults.set(shipment.id, {
+              revenue: revenueProportion,
+              cogs: precomputedCogsNumber,
+              warrantyCogs: warrantyCostOfShipment(precomputedCogsNumber, shipment.lines.map((sl, lineIndex) => ({ warranty: sl.line?.warrantyReplacement === true, cost: roundQuantity(sumCostLayerSnapshot(shipmentSnapshotsForLines[lineIndex] ?? []), 6).toNumber(), qty: Number(sl.qty) }))),
+            })
             // Snapshots are already on the shipment lines — no need to
             // write them again or track layerDecrements (already consumed)
           }
@@ -2735,18 +2769,23 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
       const unjournaledReturnCredits = await loadUnjournaledReturnCredits(tx, batchShipmentCogs)
 
-      const returnCreditsToRecord: Array<{ credit: (typeof unjournaledReturnCredits)[number]; date: string }> = []
+      const returnCreditsToRecord: Array<{ credit: (typeof unjournaledReturnCredits)[number]; date: string; warrantyPart: Decimal }> = []
       const bJournalByShipmentId = new Map<string, { referenceId: string; syncLogId: string | null; date: string; costedOnShipment: boolean }>()
       for (const group of bGroups) {
         let groupRevenueRaw = 0
         let groupCogs = toDecimal(0)
+        let groupWarrantyCogs = toDecimal(0)
         for (const shipment of group.rows) {
           const shipmentResult = shipmentResults.get(shipment.id)!
           groupRevenueRaw += shipmentResult.revenue
           groupCogs = addMoney(groupCogs, shipmentResult.cogs)
+          groupWarrantyCogs = addMoney(groupWarrantyCogs, shipmentResult.warrantyCogs)
         }
         const groupRevenue = round2(groupRevenueRaw)
         const groupCogsNumber = round2Decimal(groupCogs)
+        // The warranty replacement part of the group's cost is debited to the warranty account, not COGS (the credit side is unchanged). Never above the group's COGS.
+        const groupWarrantyNumber = Math.min(round2Decimal(groupWarrantyCogs), groupCogsNumber)
+        const warrantyAccount = resolveWarrantyCostAccount(settings.xero_warranty_cost_account)
         const groupCount = group.rows.length
         const journalLines: JournalLinePayload[] = []
 
@@ -2760,8 +2799,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         }
 
         if (groupCogsNumber > 0) {
+          if (round2(groupCogsNumber - groupWarrantyNumber) > 0) journalLines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${groupCount} shipment(s)`, debit: round2(groupCogsNumber - groupWarrantyNumber) })
+          if (groupWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Warranty replacement cost — ${groupCount} shipment(s)`, debit: groupWarrantyNumber })
           journalLines.push(
-            { accountCode: settings.xero_cogs_account, description: `COGS — ${groupCount} shipment(s)`, debit: groupCogsNumber },
             // ACC-H12: units shipped before payment were never reclassified into Allocated Inventory, so there is
             // no allocated debit to relieve: the cost leaves Inventory directly.
             {
@@ -2776,11 +2816,18 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const groupReturnCredits = unjournaledReturnCredits.filter((credit) => groupShipmentIds.has(credit.shipmentId))
           const groupReturnTotal = round2Decimal(groupReturnCredits.reduce((sum, credit) => addMoney(sum, credit.amount), toDecimal(0)))
           if (groupReturnTotal > 0) {
-            journalLines.push(
-              { accountCode: settings.xero_inventory_account, description: `Returned before journaled — ${groupCount} shipment(s)`, debit: groupReturnTotal },
-              { accountCode: settings.xero_cogs_account, description: `Returned before journaled — ${groupCount} shipment(s)`, credit: groupReturnTotal },
-            )
-            for (const credit of groupReturnCredits) returnCreditsToRecord.push({ credit, date: group.date })
+            // A return of a warranty shipment hands its warranty share back to the warranty account (the shipment's own warranty / COGS ratio), the rest to COGS.
+            let groupReturnWarranty = toDecimal(0)
+            const warrantyPartOf = (credit: (typeof groupReturnCredits)[number]) => {
+              const r = shipmentResults.get(credit.shipmentId)
+              return r && r.cogs > 0 && r.warrantyCogs > 0 ? credit.amount.mul(Math.min(1, r.warrantyCogs / r.cogs)) : toDecimal(0)
+            }
+            for (const credit of groupReturnCredits) groupReturnWarranty = addMoney(groupReturnWarranty, warrantyPartOf(credit))
+            const returnWarrantyNumber = Math.min(round2Decimal(groupReturnWarranty), groupReturnTotal)
+            journalLines.push({ accountCode: settings.xero_inventory_account, description: `Returned before journaled — ${groupCount} shipment(s)`, debit: groupReturnTotal })
+            if (round2(groupReturnTotal - returnWarrantyNumber) > 0) journalLines.push({ accountCode: settings.xero_cogs_account, description: `Returned before journaled — ${groupCount} shipment(s)`, credit: round2(groupReturnTotal - returnWarrantyNumber) })
+            if (returnWarrantyNumber > 0) journalLines.push({ accountCode: warrantyAccount, description: `Returned before journaled (warranty) — ${groupCount} shipment(s)`, credit: returnWarrantyNumber })
+            for (const credit of groupReturnCredits) returnCreditsToRecord.push({ credit, date: group.date, warrantyPart: warrantyPartOf(credit) })
           }
         }
 
@@ -2898,19 +2945,21 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           sourceType: 'DISPATCH',
           sourceRef: shipment.id,
           idempotencyKey: `dispatch:${shipment.id}`,
-          baseDelta: resultForShipment.cogs,
+          // The COGS sub-ledger tracks the COGS account only (it is reconciled against that account's GL balance): the warranty share is debited to the warranty account.
+          baseDelta: toDecimal(resultForShipment.cogs).sub(resultForShipment.warrantyCogs),
           journalDate: journalForShipment.date,
         })
       }
 
       // The reversal above is in a journal only when that journal's COGS is, and each refund is recorded once,
       // under the same transaction as the journal, dated with it.
-      for (const { credit, date } of returnCreditsToRecord) {
+      for (const { credit, date, warrantyPart } of returnCreditsToRecord) {
         await recordCogsSubledgerMovement(tx, {
           sourceType: 'REFUND_REVERSAL',
           sourceRef: credit.refundId,
           idempotencyKey: unjournaledReturnKey(credit.refundId, credit.shipmentId),
-          baseDelta: credit.amount.negated(),
+          // The COGS sub-ledger tracks the COGS account only: the warranty share is booked elsewhere.
+          baseDelta: credit.amount.sub(warrantyPart).negated(),
           journalDate: date,
         })
       }

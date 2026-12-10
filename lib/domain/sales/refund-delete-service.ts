@@ -395,7 +395,8 @@ function recordedCogsBase(payload: Record<string, unknown>): number | null {
   const lines = Array.isArray(payload.lines) ? payload.lines : []
   let credit = 0
   for (const line of lines) {
-    if (typeof line === 'object' && line !== null && typeof (line as Record<string, unknown>).credit === 'number') credit += (line as Record<string, unknown>).credit as number
+    // A warranty-account credit is not a COGS movement.
+    if (typeof line === 'object' && line !== null && (line as Record<string, unknown>)._warranty !== true && typeof (line as Record<string, unknown>).credit === 'number') credit += (line as Record<string, unknown>).credit as number
   }
   return credit > 0 ? credit : null
 }

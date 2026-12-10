@@ -796,6 +796,17 @@ When all five pass, set `xero_coupon_demo_checks_passed` to `true`. If any fails
 
 The reconciliation pack's VAT check (R12) reads the same VAT per tax type from either shape, alone or mixed in one month (netted, coupon-shaped, coupon-shaped with a hand discount kept netted, and an EU-scheme zero-rated discount line): it counts a taxable line on the Discounts Given account and a zero-tax one is harmless. R12 reads sales invoices only, so credit notes are outside it. The VAT report is built from the VAT stored on each order line and refund, not from what was posted, so it does not depend on the shape at all.
 
+### Warranty replacement orders (off until coupon codes are set)
+
+An order whose discount comes from a **warranty coupon** (today `warranty100`, 100% off) is a warranty replacement, not a sale. Two settings control it, and **both are empty or default until the owner sets them, so nothing changes by default**: **`xero_warranty_coupon_codes`** (the coupon codes, separated by commas, matched without regard to case; empty = the feature is off) and **`xero_warranty_cost_account`** (the account the cost goes to; blank reads as **360 Support & Warranty**).
+
+- **Which lines.** When a WooCommerce order is imported and carries a configured warranty coupon, every goods line that the coupon discounts to nothing is marked as a warranty replacement. IMS stores each line's coupon discount but not which coupon gave it, so this is the rule: a warranty coupon on the order and the line's price fully covered by its coupon discount. A paid line on the same order is never a warranty line. The mark is made once, at import, from the settings of that moment; changing the settings later does not re-mark existing orders.
+- **Sales invoice.** The replaced line stays on the invoice at zero value on the normal sales account (a valid account code, no revenue, no discount line). It is never grossed up, and an order carrying a configured warranty coupon is never moved to the Discounts Given account by the coupon-discount switch.
+- **Cost.** When the goods are dispatched the daily shipment journal debits the warranty account (360) for the FIFO cost of the warranty lines instead of Cost of Goods Sold, and credits Inventory (or Allocated Inventory) as usual, dated as the shipment journal is. Other lines of the same shipment stay in COGS. A cancelled or never-dispatched warranty order books nothing.
+- **Returns.** A refund that returns a warranty line credits the warranty account instead of COGS. The COGS sub-ledger and its reconciliation with the COGS account leave the warranty cost out, so that reconciliation is unaffected.
+- **Not covered.** A later landed-cost revaluation of an already-dispatched warranty shipment still posts its correction to COGS, not the warranty account. Orders imported before the settings were set are not marked, and manual or non-WooCommerce orders are never marked.
+- **Interim job.** Until IMS posts to Xero, the liability true-up job moves these orders' cost from 310 to 360 by a monthly draft journal. Switch that job off at the cut-over and handle the cut-over month once, so the cost is not moved twice.
+
 ### Chargebacks and the order-level discount
 
 When the payment poller sees a payment reversed, IMS raises a **chargeback** credit note that

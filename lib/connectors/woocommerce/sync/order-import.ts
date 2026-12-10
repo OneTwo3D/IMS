@@ -47,6 +47,7 @@ import {
   type MappedLine,
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
+import { lineIsFullyCouponDiscounted, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
@@ -2151,6 +2152,8 @@ export function buildWcInvoiceCore(p: {
   unreconciledReason: string | null
   /** The coupon-discount switch is ON and its effective date reached, read by the CALLER (this function is pure). Absent = the netted shape. Never set for the fresh build a held invoice is compared with: the shape is not compared (see held-invoice-verification.ts). */
   couponDiscountToAccount?: boolean
+  /** The configured warranty coupon codes (lower case): an order using one never takes the discount shape, like the built-in excluded codes. Absent/empty = none configured. */
+  warrantyCouponCodes?: ReadonlyArray<string>
 }): Record<string, unknown> {
   const { wcOrder, mappedLines, ratesNow, invoiceTaxTypes, settings, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason } = p
   // THE DISCOUNT SHAPE OF THIS INVOICE (lib/domain/accounting/coupon-discount-shape.ts): stamped only when the switch is effective, a discount account is mapped, every coupon on the order is a genuine
@@ -2158,7 +2161,7 @@ export function buildWcInvoiceCore(p: {
   const couponShape = p.couponDiscountToAccount === true
     && !!settings.discountAccount
     && !hasStoreCredit
-    && couponsAllowDiscountShape(classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines)
+    && couponsAllowDiscountShape(classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines, p.warrantyCouponCodes ?? [])
     && mappedLines.some((l) => couponLineTakesDiscountShape({ quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount }))
   const { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount } = p.amounts
   const lineRateNow = (idx: number) => (p.lineRateIds[idx] ? ratesNow.get(p.lineRateIds[idx]!) : undefined)
@@ -3761,6 +3764,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // separately as `taxForeign`). Dividing by (1 + rate) for an inclusive store netted an already-net
     // amount: a net-100 line at 20% was stored as 83.33 and the order's own lines no longer summed to
     // its subtotal.
+    // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): with a configured warranty coupon on the order, a goods line discounted to nothing is stamped, so its dispatch cost goes to the warranty account.
+    // Both settings empty (the default) stamps nothing.
+    const warrantySettings = await readWarrantySettings(db)
+    const orderHasWarrantyCoupon = orderHasWarrantyCoupon_((wcOrder.coupon_lines ?? []).map((c) => String(c.code ?? '')), warrantySettings.codes)
     const lineData = mappedLines.map((l, idx) => {
       const resolved = lineTaxResolved[idx]
       const netForeign = toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount)
@@ -3784,6 +3791,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         discountAmount: l.discountAmount,
         // Recorded at import: what of the line discount is the coupon's (all of it, from WooCommerce), so a discount an operator adds by hand later is told apart from it.
         couponDiscountAmount: l.discountAmount,
+        warrantyReplacement: orderHasWarrantyCoupon && l.isFeeLine !== true && lineIsFullyCouponDiscounted({ qty: l.qty, unitPriceForeign: l.unitPriceForeign, discountAmount: l.discountAmount, couponDiscountAmount: l.discountAmount }),
         taxRateId: resolved.taxRateId,
         taxForeign: taxLineForeign,
         taxBase: taxLineGbp,
@@ -4309,6 +4317,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             amounts: { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount }, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason,
             ...(storeCreditSettlementPlan !== null ? { storeCreditSettled: true } : {}),
             couponDiscountToAccount: await readCouponDiscountShapeEffective(db),
+            warrantyCouponCodes: warrantySettings.codes,
       })
       // The key order the importer has always built (the core's payment legs and stamp sit AFTER the posting mode, method and date, around the receipt's own keys).
       const { _registerPayment, _paymentAmount, [UNRECONCILED_TAX_PAYLOAD_KEY]: unreconciledStamp, ...invoiceCoreBody } = invoiceCore

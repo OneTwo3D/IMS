@@ -73,11 +73,13 @@ export function payloadHasCouponDiscountShape(payload: unknown): boolean {
  * Pure: may an order take the new shape, from its coupons? Needs at least one genuine coupon and none of: an excluded code, store credit, a coupon of unknown type.
  * `coupons` is the classified coupon list (kind DISCOUNT | STORE_CREDIT | UNKNOWN).
  */
-export function couponsAllowDiscountShape(coupons: ReadonlyArray<{ code: string; kind: string }>): boolean {
+export function couponsAllowDiscountShape(coupons: ReadonlyArray<{ code: string; kind: string }>, warrantyCodes: ReadonlyArray<string> = []): boolean {
   if (coupons.length === 0) return false
   for (const c of coupons) {
     if (c.kind !== 'DISCOUNT') return false
-    if (EXCLUDED_COUPON_CODES.includes(c.code.trim().toLowerCase())) return false
+    const code = c.code.trim().toLowerCase()
+    // The configured warranty coupons are excluded like the built-in ones: a warranty replacement is never a discount.
+    if (EXCLUDED_COUPON_CODES.includes(code) || warrantyCodes.includes(code)) return false
   }
   return true
 }
