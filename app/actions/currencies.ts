@@ -246,6 +246,27 @@ export async function fetchAllFxRates(): Promise<{ success: boolean; updated: st
   return fetchAllFxRatesInternal()
 }
 
+export type FxFetchNowResult = { success: boolean; source: FxRateSource; updated: string[]; failed: string[]; message: string }
+
+/**
+ * "Fetch rates now" on the FX Rates page: runs the SAME source-aware refresh the scheduled job runs (Aelia read + ingest when the FX source is Aelia, read-only against the store; the ECB fetch otherwise)
+ * and words the outcome, including per-currency refusals. No rate is ever invented: a currency the source cannot rate stays without one.
+ */
+export async function fetchFxRatesNow(): Promise<FxFetchNowResult> {
+  await requirePermission('settings.company')
+  const source = await getFxRateSource()
+  const result = await fetchAllFxRatesInternal()
+  let refusalDetail: string | undefined
+  if (result.failed.length) {
+    const row = await db.setting.findUnique({ where: { key: 'fx_last_fetch_error' }, select: { value: true } })
+    refusalDetail = row?.value || undefined
+  }
+  const { describeFxFetchNow } = await import('@/lib/currencies/fx-fetch-now-message')
+  const message = describeFxFetchNow({ source, success: result.success, updated: result.updated, failed: result.failed, error: result.error, refusalDetail, skippedManualOverrides: result.skippedManualOverrides })
+  revalidatePath('/settings/accounting')
+  return { success: result.success, source, updated: result.updated, failed: result.failed, message }
+}
+
 // ---------------------------------------------------------------------------
 // Manual overrides + push log (Phase 4 admin UI)
 // ---------------------------------------------------------------------------
