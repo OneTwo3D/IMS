@@ -19,7 +19,7 @@ import { freshAuthFailureResult, requireFreshAdmin } from '@/lib/auth/server'
 import { InvoiceDocumentsRetainedError, invoiceDocumentResetVerdict } from '@/lib/domain/invoice-documents/reset-guard'
 import { AdvisoryLockWaitTimeoutError, lockResetInTransaction, withInvoiceDocumentResetLock } from '@/lib/domain/invoice-documents/reset-lock'
 import { issueDestructiveActionCode, consumeDestructiveActionCode } from '@/lib/destructive-action-confirm'
-import { drainOrderAttachmentFileDeletions, queueOrderAttachmentFilesInTx } from '@/lib/domain/order-attachments'
+import { drainAllDueOrderAttachmentFileDeletions, queueOrderAttachmentFilesInTx } from '@/lib/domain/order-attachments'
 import {
   countUnrecordedIncidents,
   describePreservedUnrecordedIncidents,
@@ -169,7 +169,7 @@ async function clearTransactionScope(guards: ResetGuards) {
     await queueOrderAttachmentFilesInTx(tx, 'purchase')
     await tx.purchaseOrder.deleteMany({})
   })
-  await drainOrderAttachmentFileDeletions(100_000)
+  await drainAllDueOrderAttachmentFileDeletions()
 
   guards.assertHeld('manufacturing and warehouse ops')
   // Manufacturing / warehouse ops

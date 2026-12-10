@@ -1,7 +1,9 @@
+import { stat } from 'node:fs/promises'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { hasPermission, type Permission } from '@/lib/permissions'
 import { removeOrderAttachmentFiles } from '@/lib/order-attachment-storage'
+import { resolveOrderAttachmentFilePath } from '@/lib/upload-storage'
 import {
   ORDER_ATTACHMENT_CATEGORIES,
   RECEIVING_ORDER_ATTACHMENT_CATEGORIES,
@@ -134,6 +136,9 @@ export async function createOrderAttachment(input: CreateOrderAttachmentInput): 
     // unlinked) or wholly after the commit (it then finds the row naming the file and leaves it alone). Never a row pointing at an unlinked file.
     const reservation = await tx.$queryRaw<Array<{ stored_name: string }>>`SELECT stored_name FROM "order_attachment_file_deletions" WHERE stored_name = ${input.storedName} FOR UPDATE`
     if (reservation.length === 0) return { ok: false, reason: 'RESERVATION_LOST' }
+    // The reservation exists, but a drain whose transaction rolled back AFTER it unlinked the file leaves the entry and no file: never commit a row for a missing file.
+    const filePath = resolveOrderAttachmentFilePath(input.storedName)
+    if (!filePath || !(await stat(filePath).then((st) => st.isFile(), () => false))) return { ok: false, reason: 'RESERVATION_LOST' }
     const row = await tx.orderAttachment.create({
       data: {
         ...(input.kind === 'purchase' ? { purchaseOrderId: input.orderId } : { salesOrderId: input.orderId }),
@@ -201,13 +206,14 @@ export const UPLOAD_RESERVATION_MS = 15 * 60 * 1000
  * createOrderAttachment deletes it when the row commits. If the upload is rejected or the process dies, the entry survives and becomes due: the file is never
  * untracked, however an erasure or a crash interleaves with the upload.
  */
-export async function reserveOrderAttachmentFile(storedName: string, now: Date = new Date()): Promise<void> {
-  await db.orderAttachmentFileDeletion.create({ data: { storedName, queuedAt: new Date(now.getTime() + UPLOAD_RESERVATION_MS) } })
+export async function reserveOrderAttachmentFile(storedName: string): Promise<void> {
+  // queued_at is TIMESTAMP(3) WITHOUT time zone holding UTC wall time, stamped from the DATABASE clock so the drain's due-check compares one clock to itself.
+  await db.$executeRaw`INSERT INTO "order_attachment_file_deletions" (stored_name, queued_at) VALUES (${storedName}, (clock_timestamp() AT TIME ZONE 'UTC') + make_interval(secs => ${UPLOAD_RESERVATION_MS / 1000}))`
 }
 
 /** A reserved upload that did not become a row: make its entry due now and drain, so the file (if it was written) goes at once. */
 export async function releaseReservedOrderAttachmentFile(storedName: string): Promise<{ removed: number; failed: string[] }> {
-  await db.orderAttachmentFileDeletion.updateMany({ where: { storedName }, data: { queuedAt: new Date() } })
+  await db.$executeRaw`UPDATE "order_attachment_file_deletions" SET queued_at = clock_timestamp() AT TIME ZONE 'UTC' WHERE stored_name = ${storedName}`
   return drainOrderAttachmentFileDeletions()
 }
 
@@ -231,15 +237,15 @@ export async function queueOrderAttachmentFilesInTx(tx: Prisma.TransactionClient
  * Remove the files in the deletion queue, oldest first, and clear each entry only after its file is gone (already gone counts). A file that cannot be removed keeps
  * its entry (attempts raised) for the next drain. Safe to run concurrently (unlink and the entry delete are both idempotent). Returns what it removed and the names still owed.
  */
-export async function drainOrderAttachmentFileDeletions(limit = 500): Promise<{ removed: number; failed: string[] }> {
-  // ONE TRANSACTION holding a row lock on every entry it handles. Due-ness uses the database clock (clock_timestamp(), not an app instance's), and an entry is only taken
+export async function drainOrderAttachmentFileDeletions(limit = 500): Promise<{ removed: number; failed: string[]; settled?: number }> {
+  // ONE TRANSACTION holding a row lock on every entry it handles. Due-ness uses the database clock (clock_timestamp() AT TIME ZONE 'UTC', the column being UTC wall time without a zone, and not an app instance's clock), and an entry is only taken
   // if it is still there and unlocked (SKIP LOCKED: an upload mid-claim keeps its reservation). Before any unlink it re-checks that no attachment row (live or soft-deleted)
   // names the file; a claimed name is not unlinked, its stale entry is just dropped. An upload claiming a reservation locks the same row, so it cannot interleave.
   return db.$transaction(
     async (tx) => {
       const due = await tx.$queryRaw<Array<{ stored_name: string }>>`
-        SELECT stored_name FROM "order_attachment_file_deletions" WHERE queued_at <= clock_timestamp() ORDER BY queued_at ASC LIMIT ${limit} FOR UPDATE SKIP LOCKED`
-      if (due.length === 0) return { removed: 0, failed: [] as string[] }
+        SELECT stored_name FROM "order_attachment_file_deletions" WHERE queued_at <= (clock_timestamp() AT TIME ZONE 'UTC') ORDER BY queued_at ASC LIMIT ${limit} FOR UPDATE SKIP LOCKED`
+      if (due.length === 0) return { removed: 0, failed: [] as string[], settled: 0 }
       const dueNames = due.map((q) => q.stored_name)
       const claimed = new Set((await tx.orderAttachment.findMany({ where: { storedName: { in: dueNames } }, select: { storedName: true } })).map((r) => r.storedName))
       const names = dueNames.filter((n) => !claimed.has(n))
@@ -248,8 +254,24 @@ export async function drainOrderAttachmentFileDeletions(limit = 500): Promise<{ 
       const done = dueNames.filter((n) => !failed.has(n))
       if (done.length > 0) await tx.orderAttachmentFileDeletion.deleteMany({ where: { storedName: { in: done } } })
       if (failed.size > 0) await tx.orderAttachmentFileDeletion.updateMany({ where: { storedName: { in: [...failed] } }, data: { attempts: { increment: 1 } } })
-      return { removed: result.removed, failed: [...failed] }
+      return { removed: result.removed, failed: [...failed], settled: done.length }
     },
     { timeout: 600_000, maxWait: 30_000 },
   )
+}
+
+/**
+ * Drain EVERYTHING due, in bounded batches (one short transaction each), so a large queue (the reset) never rides one long transaction. Stops when a batch settles
+ * nothing (empty, or only entries whose unlink keeps failing).
+ */
+export async function drainAllDueOrderAttachmentFileDeletions(batch = 500): Promise<{ removed: number; failed: string[] }> {
+  let removed = 0
+  const failed = new Set<string>()
+  for (;;) {
+    const r = await drainOrderAttachmentFileDeletions(batch)
+    removed += r.removed
+    for (const f of r.failed) failed.add(f)
+    if (!r.settled) break
+  }
+  return { removed, failed: [...failed] }
 }

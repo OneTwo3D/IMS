@@ -40,6 +40,8 @@ type Loaded = Awaited<ReturnType<typeof load>>
 
 const PDF = (tag: string) => Buffer.from(`%PDF-1.4\n${tag}\n%%EOF\n`, 'latin1')
 const createdUserIds: string[] = []
+/** Every stored name this file reserved by hand, so the final cleanup touches only its own queue rows. */
+const createdStoredNames = new Set<string>()
 const as = async (db: Loaded['db'], role: string) => {
   const user = await db.user.create({ data: { email: `oa-${randomUUID()}@example.test`, name: 'Attachment Tester', passwordHash: 'x', role: role as never } })
   createdUserIds.push(user.id)
@@ -80,7 +82,7 @@ test.after(async () => {
   // THE SCRATCH-DATABASE GUARD REFUSES ANY LATER FILE ONCE public.users HOLDS A ROW (an "installed application"): remove every user this file created, and the queue rows.
   if (!RUN) return
   const { db } = await load()
-  await db.orderAttachmentFileDeletion.deleteMany({})
+  await db.orderAttachmentFileDeletion.deleteMany({ where: { storedName: { in: [...createdStoredNames] } } })
   await db.activityLog.deleteMany({ where: { userId: { in: createdUserIds } } })
   await db.user.deleteMany({ where: { id: { in: createdUserIds } } })
 })
@@ -315,7 +317,7 @@ test('[order attachments] an upload reserves its file durably: success leaves no
   assert.equal(await db.orderAttachmentFileDeletion.count(), queueBefore)
 
   // Crashed upload: reserved, file written, process dies before the row. The in-flight file is left alone while the reservation is in the future...
-  const name = newOrderAttachmentStoredName('pdf')
+  const name = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(name)
   await reserveOrderAttachmentFile(name)
   const stored = await storeOrderAttachmentFile(PDF('crash'), 'pdf', { storedName: name })
   assert.equal(stored.ok, true)
@@ -354,7 +356,7 @@ test('[order attachments] the reset queues attachment files in the transaction t
   const src = readFileSync('app/actions/reset.ts', 'utf8')
   assert.match(src, /queueOrderAttachmentFilesInTx\(tx, 'sales'\)\n\s*await tx\.salesOrder\.deleteMany/)
   assert.match(src, /queueOrderAttachmentFilesInTx\(tx, 'purchase'\)\n\s*await tx\.purchaseOrder\.deleteMany/)
-  assert.match(src, /drainOrderAttachmentFileDeletions\(/)
+  assert.match(src, /drainAllDueOrderAttachmentFileDeletions\(/)
   assert.doesNotMatch(src, /removeOrderAttachmentFiles/, 'no best-effort unlink outside the queue')
 })
 
@@ -372,7 +374,7 @@ test('[order attachments] reset race: an upload cannot slip a row in between the
   const userId = await as(db, 'ADMIN')
   const { queueOrderAttachmentFilesInTx, createOrderAttachment, reserveOrderAttachmentFile, drainOrderAttachmentFileDeletions } = await import('@/lib/domain/order-attachments')
   const { newOrderAttachmentStoredName, storeOrderAttachmentFile } = await import('@/lib/order-attachment-storage')
-  const name = newOrderAttachmentStoredName('pdf')
+  const name = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(name)
   await reserveOrderAttachmentFile(name)
   assert.equal((await storeOrderAttachmentFile(PDF('race'), 'pdf', { storedName: name })).ok, true)
 
@@ -399,7 +401,7 @@ test('[order attachments] reset race: an upload cannot slip a row in between the
   assert.ok(!filesOnDisk().includes(name), 'no untracked file is left')
 
   // And the other order: an upload that committed BEFORE the reset locked is seen by the (now locked) read, so its file is queued.
-  const name2 = newOrderAttachmentStoredName('pdf')
+  const name2 = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(name2)
   await reserveOrderAttachmentFile(name2)
   assert.equal((await storeOrderAttachmentFile(PDF('race2'), 'pdf', { storedName: name2 })).ok, true)
   assert.equal((await createOrderAttachment({ kind: 'sales', orderId: fx.so2.id, storedName: name2, originalFilename: 'r2.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'b'.repeat(64), uploadedByUserId: userId })).ok, true)
@@ -418,7 +420,7 @@ test('[order attachments] drain race: a due reservation an upload is claiming is
   const { newOrderAttachmentStoredName, storeOrderAttachmentFile } = await import('@/lib/order-attachment-storage')
   const input = (storedName: string) => ({ kind: 'purchase' as const, orderId: fx.po1.id, storedName, originalFilename: 'd.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'c'.repeat(64), uploadedByUserId: userId, category: 'QUOTE' as const })
   const mk = async (tag: string) => {
-    const n = newOrderAttachmentStoredName('pdf')
+    const n = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(n)
     await reserveOrderAttachmentFile(n)
     assert.equal((await storeOrderAttachmentFile(PDF(tag), 'pdf', { storedName: n })).ok, true)
     await db.orderAttachmentFileDeletion.update({ where: { storedName: n }, data: { queuedAt: new Date(Date.now() - 60_000) } }) // already due
@@ -474,7 +476,57 @@ test('[order attachments] drain race: a due reservation an upload is claiming is
   assert.deepEqual(await late, { ok: false, reason: 'RESERVATION_LOST' })
   await db.orderAttachment.deleteMany({ where: { storedName: a } })
   await drainOrderAttachmentFileDeletions()
-  await db.orderAttachmentFileDeletion.deleteMany({})
+  await db.orderAttachmentFileDeletion.deleteMany({ where: { storedName: { in: [a, b, c] } } })
+})
+
+test('[order attachments] the drain due-check is correct under a non-UTC session time zone (queued_at is UTC wall time without a zone)', { skip }, async (t) => {
+  const { db } = await load()
+  const fx = await seedOrders(db)
+  t.after(() => fx.cleanup())
+  const userId = await as(db, 'ADMIN')
+  const { createOrderAttachment, reserveOrderAttachmentFile, releaseReservedOrderAttachmentFile } = await import('@/lib/domain/order-attachments')
+  const { newOrderAttachmentStoredName, storeOrderAttachmentFile } = await import('@/lib/order-attachment-storage')
+  const [{ name: dbName }] = await db.$queryRaw<Array<{ name: string }>>`SELECT current_database() AS name`
+  const setZone = async (zone: string | null) => {
+    await db.$executeRawUnsafe(`ALTER DATABASE "${dbName.replace(/"/g, '""')}" ${zone ? `SET timezone TO '${zone}'` : 'RESET timezone'}`)
+    await db.$disconnect() // the pool reconnects with the database's new default session zone
+  }
+  for (const zone of ['Asia/Tokyo', 'America/New_York']) {
+    await setZone(zone)
+    try {
+      const [{ tz }] = await db.$queryRaw<Array<{ tz: string }>>`SELECT current_setting('TimeZone') AS tz`
+      assert.equal(tz, zone, 'PRECONDITION: the session runs in the non-UTC zone')
+      const { drainOrderAttachmentFileDeletions } = await import('@/lib/domain/order-attachments')
+      // An in-flight reservation (15 min ahead) is NOT due, whatever the zone: a concurrent drain leaves its file alone, and the upload then commits.
+      const a = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(a)
+      await reserveOrderAttachmentFile(a)
+      assert.equal((await storeOrderAttachmentFile(PDF('tz'), 'pdf', { storedName: a })).ok, true)
+      await drainOrderAttachmentFileDeletions()
+      assert.ok(filesOnDisk().includes(a), `${zone}: an in-flight reservation is not drained early`)
+      assert.equal((await createOrderAttachment({ kind: 'purchase', orderId: fx.po1.id, storedName: a, originalFilename: 'z.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'd'.repeat(64), uploadedByUserId: userId, category: 'QUOTE' })).ok, true, `${zone}: the upload still claims its reservation`)
+      // A released reservation IS due at once (not hours late), and its file goes on the immediate drain.
+      const b = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(b)
+      await reserveOrderAttachmentFile(b)
+      assert.equal((await storeOrderAttachmentFile(PDF('tz2'), 'pdf', { storedName: b })).ok, true)
+      await releaseReservedOrderAttachmentFile(b)
+      assert.ok(!filesOnDisk().includes(b), `${zone}: a released reservation is drained at once`)
+    } finally {
+      await setZone(null)
+    }
+  }
+})
+
+test('[order attachments] an upload whose reservation survives but whose file is gone is refused, never a row for a missing file', { skip }, async (t) => {
+  const { db } = await load()
+  const fx = await seedOrders(db)
+  t.after(() => fx.cleanup())
+  const userId = await as(db, 'ADMIN')
+  const { createOrderAttachment, reserveOrderAttachmentFile } = await import('@/lib/domain/order-attachments')
+  const { newOrderAttachmentStoredName } = await import('@/lib/order-attachment-storage')
+  const n = newOrderAttachmentStoredName('pdf'); createdStoredNames.add(n)
+  await reserveOrderAttachmentFile(n) // no file written
+  assert.deepEqual(await createOrderAttachment({ kind: 'purchase', orderId: fx.po1.id, storedName: n, originalFilename: 'g.pdf', mimeType: 'application/pdf', byteSize: 5, sha256: 'e'.repeat(64), uploadedByUserId: userId, category: 'QUOTE' }), { ok: false, reason: 'RESERVATION_LOST' })
+  assert.equal(await db.orderAttachment.count({ where: { storedName: n } }), 0)
 })
 
 test('[order attachments] category: stored with the row, a row written without one is OTHER (hidden), and the list filters by the role-visible categories', { skip }, async (t) => {
