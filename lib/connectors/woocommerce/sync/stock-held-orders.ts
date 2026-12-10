@@ -103,6 +103,33 @@ export const WC_HELD_ORDERS_PAGE_SIZE = 100
 /** Safety ceiling only; the walk normally ends on a short page. */
 export const WC_HELD_ORDERS_MAX_PAGES = 100
 
+/**
+ * Setting key: when an UNBOUNDED completed read last came back incomplete (page ceiling, unprovable total, churn), bound to the connection
+ * generation like the boundary. While it is fresh, later pushes do NOT repeat the 100-page read: they report the same incomplete (forced-zero
+ * only) picture without it, which is the answer the repeat would have given. See THE RETRY THROTTLE.
+ */
+export const WC_COMPLETED_FULL_READ_INCOMPLETE_KEY = 'wc_completed_full_read_incomplete_at'
+/** How long an incomplete unbounded completed read is reused before the full read is tried again. */
+export const WC_COMPLETED_FULL_READ_RETRY_MS = 6 * 60 * 60 * 1000
+
+/** The stored form of the incomplete-read marker. */
+export function encodeIncompleteFullReadMarker(atMs: number, settingsVersion: string): string {
+  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion })
+}
+
+/** True when a marker of THIS connection generation is younger than the retry interval (and not from the future: an unreadable or future marker throttles nothing). */
+export function incompleteFullReadIsFresh(raw: string | null | undefined, currentSettingsVersion: string, nowMs: number): boolean {
+  if (!raw) return false
+  try {
+    const v = JSON.parse(raw) as { at?: unknown; v?: unknown }
+    if (typeof v.at !== 'string' || typeof v.v !== 'string' || v.v !== currentSettingsVersion) return false
+    const at = Date.parse(v.at)
+    return !Number.isNaN(at) && at <= nowMs && nowMs - at < WC_COMPLETED_FULL_READ_RETRY_MS
+  } catch {
+    return false
+  }
+}
+
 /** A completed order modified this long before the sweep cursor is still read (the sweep overlaps its own cursor). */
 export const WC_COMPLETED_OVERLAP_MS = 24 * 60 * 60 * 1000
 
@@ -137,8 +164,9 @@ export function completedOrdersModifiedAfter(
 }
 
 /** The stored form of the boundary: the instant, bound to the connection generation (`wc_settings_version`) it was proven under. */
-export function encodeCoveredHistoryBoundary(atMs: number, settingsVersion: string): string {
-  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion })
+export function encodeCoveredHistoryBoundary(atMs: number, settingsVersion: string, baselineMs: number | null = null): string {
+  // `b` is the stock baseline the proof was made under (null = none): the proof exempted orders completed before it, so it stands only while the baseline is unchanged.
+  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion, b: baselineMs })
 }
 
 /**
@@ -149,12 +177,15 @@ export function trustedCoveredHistoryBoundary(
   raw: string | null | undefined,
   currentSettingsVersion: string,
   resetMarker: string | null | undefined,
+  /** The CURRENT trusted stock baseline (epoch ms) or null; a boundary proven under any other baseline, moved earlier or later, is not trusted. */
+  currentBaselineMs: number | null = null,
 ): string | null {
   if (!raw) return null
   let at: string
   try {
-    const v = JSON.parse(raw) as { at?: unknown; v?: unknown }
+    const v = JSON.parse(raw) as { at?: unknown; v?: unknown; b?: unknown }
     if (typeof v.at !== 'string' || typeof v.v !== 'string' || v.v !== currentSettingsVersion) return null
+    if ((typeof v.b === 'number' ? v.b : null) !== currentBaselineMs) return null
     at = v.at
   } catch {
     return null
@@ -167,6 +198,44 @@ export function trustedCoveredHistoryBoundary(
     if (Number.isNaN(resetMs) || atMs < resetMs) return null
   }
   return at
+}
+
+/** Setting key: the operator's STOCK BASELINE (see BASELINE-COVERED COMPLETED ORDERS), stored with the connection generation it was set under. */
+export const WC_STOCK_BASELINE_KEY = 'wc_stock_baseline_at'
+
+/** The stored form of the stock baseline: the instant, bound to the connection generation (a rebind has no baseline until it is set again). */
+export function encodeStockBaseline(atMs: number, settingsVersion: string): string {
+  return JSON.stringify({ at: new Date(atMs).toISOString(), v: settingsVersion })
+}
+
+/** The baseline (epoch ms) to TRUST, or null: it must parse and carry the CURRENT connection generation. Unset or anything else means no exemption. */
+export function trustedStockBaselineMs(raw: string | null | undefined, currentSettingsVersion: string): number | null {
+  if (!raw) return null
+  try {
+    const v = JSON.parse(raw) as { at?: unknown; v?: unknown }
+    if (typeof v.at !== 'string' || typeof v.v !== 'string' || v.v !== currentSettingsVersion) return null
+    const at = Date.parse(v.at)
+    return Number.isNaN(at) ? null : at
+  } catch {
+    return null
+  }
+}
+
+/**
+ * BASELINE-COVERED COMPLETED ORDERS. The boundary needs every completed order accounted for, but `completed` is not in the default import
+ * filter, so a store that never imports completed orders could never prove one. The operator may record a STOCK BASELINE: the moment IMS
+ * on-hand was counted/opened for this store. IMS on-hand drops only when an order ships, so an order the store COMPLETED before that moment
+ * had already left the shelf when IMS counted it: IMS cannot give those units back. A completed order IMS never imported whose
+ * `date_completed_gmt` is strictly before the baseline therefore does not stop the boundary. (Creation date is NOT used: an order created
+ * early but completed after the count is still on the shelf in IMS.) It is still CHARGED on the run that reads it. A missing or unreadable
+ * `date_completed_gmt`, an imported order with an unallocated remainder, and a store with no baseline all still block, exactly as before.
+ */
+function isBaselineCoveredOrder(order: WcFullOrder, isImported: boolean, baselineMs: number | null): boolean {
+  if (isImported || baselineMs === null) return false
+  const raw = (order as { date_completed_gmt?: unknown }).date_completed_gmt
+  if (typeof raw !== 'string' || raw === '') return false
+  const completed = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(raw) ? raw : `${raw}Z`)
+  return !Number.isNaN(completed) && completed < baselineMs
 }
 
 export type HeldLine = { productId: number; variationId: number; sku: string; quantity: number }
@@ -199,6 +268,10 @@ export type WcHeldUnitsResult =
        * completed history older than this instant (epoch ms, the walk's start) is settled and later runs may bound their read by it.
        */
       completedHistoryCoveredAtMs: number | null
+      /** This run made an unbounded completed read and could not prove it complete: the caller records it so the next pushes do not repeat it at once. */
+      unboundedReadIncomplete: boolean
+      /** This run made an unbounded completed read and proved it complete: the caller clears the incomplete-read record. */
+      unboundedReadComplete: boolean
       /** The dirty WooCommerce order ids (see DIRTY ORDERS) this run re-checked and found settled; the caller clears exactly these entries. */
       settledDirtyWcOrderIds: string[]
       /** Dirty orders read live this run and still held: what the caller remembers on the entry (see DIRTY ORDERS). */
@@ -495,15 +568,30 @@ export async function loadWcHeldUnitsByProduct(
   completedModifiedAfter: string | null,
   /** The dirty orders (see DIRTY ORDERS), never-read first and then least recently read. */
   dirtyOrders: readonly DirtyOrderInput[] = [],
+  opts: {
+    /** The operator's stock baseline, epoch ms (see BASELINE-COVERED COMPLETED ORDERS); null/absent = no exemption. */
+    stockBaselineMs?: number | null
+    /** Do not walk the completed orders (see THE RETRY THROTTLE); the picture is then reported incomplete. Only honoured for an unbounded read. */
+    skipUnboundedCompletedRead?: boolean
+  } = {},
 ): Promise<WcHeldUnitsResult> {
   const statuses = WC_STOCK_HOLDING_ORDER_STATUSES.join(',')
   const open = await walkOrders(deps, statuses, { status: statuses })
   if (open.fatal) return { ok: false, reason: open.fatal }
   const incompleteReasons = [...open.incompleteReasons]
   const orders: WcFullOrder[] = [...open.orders]
-  const completed = await walkOrders(deps, 'completed', { status: 'completed', ...(completedModifiedAfter === null ? {} : { modified_after: completedModifiedAfter }) }, { churnProbe: true })
+  const throttled = completedModifiedAfter === null && opts.skipUnboundedCompletedRead === true
+  const completed: WalkResult = throttled
+    ? { orders: [], incompleteReasons: ['completed: the full read of all completed orders was incomplete a short while ago and is not repeated on every push (retried every few hours)'], startedAtMs: Date.now() }
+    : await walkOrders(deps, 'completed', { status: 'completed', ...(completedModifiedAfter === null ? {} : { modified_after: completedModifiedAfter }) }, { churnProbe: true })
   if (completed.fatal) return { ok: false, reason: completed.fatal }
-  incompleteReasons.push(...completed.incompleteReasons.map((r) => (completedModifiedAfter === null ? `${r} (a sweep cursor is missing, so ALL completed orders were read)` : r)))
+  incompleteReasons.push(...completed.incompleteReasons.map((r) => (completedModifiedAfter === null && !throttled ? `${r} (a sweep cursor is missing, so ALL completed orders were read)` : r)))
+  // An UNBOUNDED read that ran and was not proven complete: the caller remembers it (THE RETRY THROTTLE). A throttled run is not a fresh attempt.
+  // Only STRUCTURAL causes (the page ceiling, no X-WP-Total) are worth remembering: a retry would fail the same way. A churn hit or a changed total is
+  // transient, so the next push tries again.
+  const structural = (r: string) => /page ceiling|no X-WP-Total/.test(r)
+  const unboundedReadIncomplete = completedModifiedAfter === null && !throttled && completed.incompleteReasons.length > 0 && completed.incompleteReasons.every(structural)
+  const unboundedReadComplete = completedModifiedAfter === null && !throttled && completed.incompleteReasons.length === 0
   orders.push(...completed.orders)
   const settledDirty = new Set<string>()
   const pendingDirty = new Set<string>()
@@ -520,19 +608,19 @@ export async function loadWcHeldUnitsByProduct(
   const ids = [...new Set(orders.map((o) => String(o?.id ?? '')))]
   if (ids.some((id) => id === '')) return { ok: false, reason: 'a WooCommerce order had no id' }
   const imported = await deps.findImportedOrders(ids)
-  const perOrderLines: { id: string; lines: HeldLine[] }[] = []
+  const perOrderLines: { id: string; lines: HeldLine[]; order: WcFullOrder }[] = []
   for (const order of orders) {
     const id = String(order.id)
     const lines = toLines(order)
     if (lines === null) return { ok: false, reason: `WooCommerce order ${id} had unreadable line items` }
-    perOrderLines.push({ id, lines })
+    perOrderLines.push({ id, lines, order })
   }
   const allLines = perOrderLines.flatMap((o) => o.lines)
   const heldByProduct = new Map<string, number>()
   const blockedProductIds = new Set<string>()
   if (allLines.length === 0) {
     for (const id of pendingDirty) settledDirty.add(id) // held but nothing on it: nothing to charge
-    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
+    return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: 0, completedHistoryCoveredAtMs: coveredAtIfSettled, unboundedReadIncomplete, unboundedReadComplete, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
   }
 
   const externalIds = [...new Set(allLines.flatMap((l) => [l.variationId, l.productId]).filter((n) => n > 0))]
@@ -541,11 +629,11 @@ export async function loadWcHeldUnitsByProduct(
 
   const unresolvedParents = new Set<number>()
   let considered = 0
-  for (const { id, lines } of perOrderLines) {
+  for (const { id, lines, order } of perOrderLines) {
     const { held, unresolvedLines } = aggregateHeldUnits(lines, products)
     for (const l of unresolvedLines) if (l.productId > 0) unresolvedParents.add(l.productId)
     const remainder = imported.has(id) ? unallocatedRemainder(held, imported.get(id)) : held
-    if (completedIds.has(id) && (remainder.size > 0 || unresolvedLines.length > 0)) completedSettled = false
+    if (completedIds.has(id) && (remainder.size > 0 || unresolvedLines.length > 0) && !isBaselineCoveredOrder(order, imported.has(id), opts.stockBaselineMs ?? null)) completedSettled = false
     if (remainder.size > 0 || unresolvedLines.length > 0) considered++
     else if (pendingDirty.has(id)) settledDirty.add(id)
     for (const [productId, qty] of remainder) heldByProduct.set(productId, (heldByProduct.get(productId) ?? 0) + qty)
@@ -553,5 +641,5 @@ export async function loadWcHeldUnitsByProduct(
   if (unresolvedParents.size > 0) {
     for (const id of await deps.findVariationIdsByParentExternalId([...unresolvedParents])) blockedProductIds.add(id)
   }
-  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
+  return { ok: true, heldByProduct, blockedProductIds, incomplete: truncated, incompleteReasons, ordersConsidered: considered, completedHistoryCoveredAtMs: completedSettled ? coveredAtIfSettled : null, unboundedReadIncomplete, unboundedReadComplete, settledDirtyWcOrderIds: [...settledDirty], refreshedDirty, deletedConfirmedDirty, deletedFlagClearedDirty, byIdAskedDirty }
 }

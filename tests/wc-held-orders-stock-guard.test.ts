@@ -7,6 +7,11 @@ import {
   unallocatedRemainder,
   loadWcHeldUnitsByProduct,
   encodeCoveredHistoryBoundary,
+  encodeIncompleteFullReadMarker,
+  encodeStockBaseline,
+  trustedStockBaselineMs,
+  incompleteFullReadIsFresh,
+  WC_COMPLETED_FULL_READ_RETRY_MS,
   trustedCoveredHistoryBoundary,
   WC_ORDER_RESET_MARKER_KEY,
   WC_COMPLETED_HISTORY_COVERED_KEY,
@@ -604,4 +609,72 @@ test('the units acknowledgement is needed for every status the guard charges and
   const { dirtyOrderNeedsUnitsAcknowledgement } = await import('@/lib/connectors/woocommerce/sync/stock-dirty-orders')
   for (const s of ['completed', 'processing', 'on-hold', null]) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), true, String(s))
   for (const s of ['cancelled', 'refunded', 'failed', 'pending']) assert.equal(dirtyOrderNeedsUnitsAcknowledgement(s), false, s)
+})
+
+// --- stock baseline and the incomplete-read throttle ---
+
+const completedAt = (id: number, completed: string | undefined, qty = 2, created = '2020-01-01T00:00:00') => ({ ...order(id, [11, 0, qty]), date_created_gmt: created, ...(completed ? { date_completed_gmt: completed } : {}) })
+const BASELINE = Date.parse('2026-06-01T00:00:00Z')
+
+test('an unimported completed order COMPLETED before the stock baseline does not block the boundary, but is still charged on that run', async () => {
+  const r = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, '2026-01-01T00:00:00')]] }), null, [], { stockBaselineMs: BASELINE })
+  assert.ok(r.ok)
+  assert.ok(r.completedHistoryCoveredAtMs !== null)
+  assert.equal(r.heldByProduct.get('p1'), 2)
+})
+
+test('created before the baseline but completed after it still blocks; so do a missing or unreadable completion date, no baseline, and a partly allocated imported order', async () => {
+  const lateCompletion = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, '2026-07-01T00:00:00', 2, '2026-01-01T00:00:00')]] }), null, [], { stockBaselineMs: BASELINE })
+  assert.ok(lateCompletion.ok && lateCompletion.completedHistoryCoveredAtMs === null, 'completed after the count: IMS on-hand still included it')
+  const atBaseline = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, '2026-06-01T00:00:00')]] }), null, [], { stockBaselineMs: BASELINE })
+  assert.ok(atBaseline.ok && atBaseline.completedHistoryCoveredAtMs === null, 'strictly before')
+  for (const bad of [undefined, 'not a date']) {
+    const r = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, bad)]] }), null, [], { stockBaselineMs: BASELINE })
+    assert.ok(r.ok && r.completedHistoryCoveredAtMs === null)
+  }
+  const none = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, '2026-01-01T00:00:00')]] }), null, [], { stockBaselineMs: null })
+  assert.ok(none.ok && none.completedHistoryCoveredAtMs === null)
+  const partial = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, '2026-01-01T00:00:00')]], findImportedOrders: async () => new Map([['1', new Map([['p1', 1]])]]) }), null, [], { stockBaselineMs: BASELINE })
+  assert.ok(partial.ok && partial.completedHistoryCoveredAtMs === null)
+})
+
+test('trustedStockBaselineMs: only a current-generation, parseable baseline counts', () => {
+  const at = Date.parse('2026-06-01T00:00:00Z')
+  assert.equal(trustedStockBaselineMs(encodeStockBaseline(at, '3'), '3'), at)
+  assert.equal(trustedStockBaselineMs(encodeStockBaseline(at, '3'), '4'), null)
+  assert.equal(trustedStockBaselineMs('garbage', '3'), null)
+  assert.equal(trustedStockBaselineMs(null, '3'), null)
+})
+
+test('a churn hit is NOT remembered for the throttle; a page ceiling is', async () => {
+  const churn = await loadWcHeldUnitsByProduct(deps({ completedPages: [[completedAt(1, undefined)]], probeTotal: 2 }), null)
+  assert.ok(churn.ok && churn.incomplete && churn.unboundedReadIncomplete === false)
+  const full = Array.from({ length: WC_HELD_ORDERS_PAGE_SIZE }, (_, i) => completedAt(i + 1, undefined))
+  const ceiling = await loadWcHeldUnitsByProduct(deps({ fetchOrdersPage: async (p) => (p.status === 'completed' ? (p.per_page === '1' ? { data: [], totalItems: 1_000_000 } : { data: full.map((o, i) => ({ ...o, id: (Number(p.page) - 1) * WC_HELD_ORDERS_PAGE_SIZE + i + 1 })), totalItems: 1_000_000 }) : { data: [], totalItems: 0 }) }), null)
+  assert.ok(ceiling.ok && ceiling.unboundedReadIncomplete === true)
+})
+
+test('the throttle skips only an UNBOUNDED completed read, reports it incomplete, and never proves a boundary', async () => {
+  let completedAsked = 0
+  const d = deps({ fetchOrdersPage: async (p) => { if (p.status === 'completed') completedAsked++; return { data: [], totalItems: 0 } } })
+  const skipped = await loadWcHeldUnitsByProduct(d, null, [], { skipUnboundedCompletedRead: true })
+  assert.ok(skipped.ok)
+  assert.equal(skipped.incomplete, true)
+  assert.equal(skipped.completedHistoryCoveredAtMs, null)
+  assert.equal(skipped.unboundedReadIncomplete, false)
+  assert.equal(completedAsked, 0)
+  const bounded = await loadWcHeldUnitsByProduct(d, CURSOR, [], { skipUnboundedCompletedRead: true })
+  assert.ok(bounded.ok)
+  assert.ok(completedAsked > 0, 'a bounded read is never throttled')
+})
+
+test('incompleteFullReadIsFresh: only a current-generation marker younger than the retry interval throttles', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const mk = (ms: number, v = '1') => encodeIncompleteFullReadMarker(ms, v)
+  assert.equal(incompleteFullReadIsFresh(mk(now - 1000), '1', now), true)
+  assert.equal(incompleteFullReadIsFresh(mk(now - WC_COMPLETED_FULL_READ_RETRY_MS - 1), '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(mk(now - 1000, '2'), '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(mk(now + 60_000), '1', now), false, 'a future marker throttles nothing')
+  assert.equal(incompleteFullReadIsFresh('garbage', '1', now), false)
+  assert.equal(incompleteFullReadIsFresh(null, '1', now), false)
 })

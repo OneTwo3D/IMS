@@ -1,5 +1,7 @@
 'use server'
 
+import { applyStockBaseline } from '@/lib/connectors/woocommerce/sync/stock-baseline'
+import { WC_STOCK_BASELINE_KEY, trustedStockBaselineMs } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
 import { refuseGuardedSettingWithoutAttestation, type AttestationDb } from '@/lib/domain/writer-attestation/store'
 import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
 import { lockStorefrontMappingWrites, repointStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
@@ -63,6 +65,9 @@ export type WcSyncSettings = {
   wc_sync_product_enabled: string
   wc_sync_product_direction: string
   wc_stock_sync_enabled: string
+  /** When IMS on-hand was counted/opened for this store (ISO instant, '' = not set). Stored with the connection generation; see stock-held-orders.ts BASELINE-COVERED COMPLETED ORDERS. */
+  /** Read-only here: changed only by saveWcStockBaseline. */
+  wc_stock_baseline_at: string
   wc_cogs_sync_enabled: string
   /** o3d-taro: push the estimated back-in-stock date (`_oti_eta_date` product meta) with the stock push. Default 'false'. */
   wc_back_in_stock_date_enabled: string
@@ -113,7 +118,7 @@ export type WcSyncSettings = {
  */
 const SYNC_SETTING_KEYS = [
   'wc_sync_enabled', 'wc_sync_order_statuses',
-  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
+  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
   'product_identifier_split_enabled', 'wc_order_divergence_detection_enabled', 'wc_order_amendment_write_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_ast_provider_mapping_enabled',
   'wc_webhook_secret', 'wc_webhook_last_received_at', 'wc_order_webhook_last_received_at', 'wc_product_webhook_last_received_at',
   'wc_order_webhook_last_processed_at', 'wc_product_webhook_last_processed_at',
@@ -147,6 +152,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
   wc_sync_product_enabled: 'false',
   wc_sync_product_direction: 'from_wc',
   wc_stock_sync_enabled: 'false',
+  wc_stock_baseline_at: '',
   wc_cogs_sync_enabled: 'false',
   wc_back_in_stock_date_enabled: 'false',
   wc_back_in_stock_date_buffer_days: '3',
@@ -173,7 +179,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
 
 export async function getWcSyncSettings(): Promise<WcSyncSettings> {
   await requireSyncPermission()
-  const map = await getSettingValues(SYNC_SETTING_KEYS)
+  const map = await getSettingValues([...SYNC_SETTING_KEYS, WC_SETTINGS_VERSION_KEY])
   const result = { ...SYNC_DEFAULTS }
   for (const k of Object.keys(result) as (keyof WcSyncSettings)[]) {
     if (k === 'envOverrides') continue
@@ -181,6 +187,9 @@ export async function getWcSyncSettings(): Promise<WcSyncSettings> {
     if (v) result[k] = v
   }
   result.envOverrides = getActiveSettingEnvOverrides(SYNC_SETTING_KEYS)
+  // The baseline is stored with its connection generation; show it only while it belongs to the current one (a rebind has none until set again).
+  const baselineMs = trustedStockBaselineMs(map.get(WC_STOCK_BASELINE_KEY), map.get(WC_SETTINGS_VERSION_KEY) ?? '0')
+  result.wc_stock_baseline_at = baselineMs === null ? '' : new Date(baselineMs).toISOString()
 
   // Never expose the webhook secret to the client. Report only whether one is
   // configured (from DB value or an env override); the UI masks it on display
@@ -354,7 +363,7 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   })
   if (!gate.ok) return { success: false, error: gate.error }
   const ops = Object.entries(data)
-    .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
+    .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && entry[0] !== WC_STOCK_BASELINE_KEY && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
     // SEC-M8: a masked secret means "keep the stored one". It skips the step-up gate above
     // (shouldFreshGateSecretWrite), so it must also skip the write, or a caller could set the
     // webhook secret to a value it knows ("abcd****") without ever re-authenticating.
@@ -387,6 +396,29 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'Updated WooCommerce sync settings' })
   revalidatePath('/sync')
   return { success: true }
+}
+
+/**
+ * Set or clear the STOCK BASELINE (see BASELINE-COVERED COMPLETED ORDERS in stock-held-orders.ts). Its own action, never part of Save Settings, so a
+ * stale form cannot re-bind it. It widens what the push may publish (an exempted order's units stop being held), so it needs the permission IMS
+ * asks for other stock/accounting-affecting settings (`settings.company`) with a fresh sign-in. The value must carry an explicit UTC offset, may not
+ * be in the future, and is stored with the current connection generation. Any change deletes the proven completed-history boundary in the same
+ * locked transaction, so the next read is exhaustive again. An unchanged value writes nothing.
+ */
+export async function saveWcStockBaseline(atIso: string): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
+  try {
+    await requireFreshPermission('settings.company')
+  } catch (e) {
+    const freshAuthFailure = freshAuthFailureResult(e)
+    if (freshAuthFailure) return freshAuthFailure
+    throw e
+  }
+  const outcome = await applyStockBaseline(db, atIso)
+  if (outcome.success && outcome.changed) {
+    await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: outcome.atMs === null ? 'Cleared the WooCommerce stock baseline' : `Set the WooCommerce stock baseline to ${new Date(outcome.atMs).toISOString()}` })
+    revalidatePath('/sync')
+  }
+  return outcome.success ? { success: true } : outcome
 }
 
 // ---------------------------------------------------------------------------
