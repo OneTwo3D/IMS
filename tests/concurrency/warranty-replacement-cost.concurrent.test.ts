@@ -407,6 +407,11 @@ test('a warranty-only shipment day and an all-warranty refund do not make the CO
     await clean(rig, undefined)
     await setup(rig)
     await rig.db.accountingSyncLog.deleteMany({ where: { type: 'COGS_REVERSAL' } }).catch(() => {})
+    const { COGS_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals } = await import('@/lib/domain/accounting/subledger-journal-cross-check')
+    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
+    const window = { accountCode: '5000', openingExclusive: day(-2), closingInclusive: day(1), ...COGS_CROSS_CHECK_FLOWS }
+    // The shared test database may hold other tests' journals: only what THIS test adds is judged.
+    const baseline = await crossCheckSubledgerAgainstQueuedJournals(window, 'cogs')
     fx = await seed(rig, suffix, { withPaidLine: false, stamp: true })
     assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
     const refund = await rig.createSalesOrderRefund(rig.db, {
@@ -417,11 +422,9 @@ test('a warranty-only shipment day and an all-warranty refund do not make the CO
     if (!refund.success) return
     const sync = (refund.accountingSyncs as unknown as Sync[]).find((s) => s.type === 'COGS_REVERSAL')!
     await rig.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'PENDING', referenceType: 'SalesOrderRefund', referenceId: sync.referenceId, payload: { ...sync.payload, date: new Date().toISOString().slice(0, 10) } as never } })
-    const { COGS_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals } = await import('@/lib/domain/accounting/subledger-journal-cross-check')
-    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
-    const result = await crossCheckSubledgerAgainstQueuedJournals({ accountCode: '5000', openingExclusive: day(-2), closingInclusive: day(1), ...COGS_CROSS_CHECK_FLOWS }, 'cogs')
-    assert.equal(result.otherAccountJournalCount, 0, 'a journal whose only cost line is a warranty line is not a re-bound account')
-    assert.equal(result.inconclusive, false)
+    const result = await crossCheckSubledgerAgainstQueuedJournals(window, 'cogs')
+    assert.equal(result.otherAccountJournalCount, baseline.otherAccountJournalCount, 'journals whose only cost line is a warranty line are not counted as a re-bound account')
+    assert.equal(result.inconclusive, baseline.inconclusive)
   } finally {
     await rig.db.accountingSyncLog.deleteMany({ where: { type: 'COGS_REVERSAL' } }).catch(() => {})
     await clean(rig, fx)
