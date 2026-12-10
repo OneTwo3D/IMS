@@ -85,6 +85,7 @@ import {
 } from '@/lib/domain/accounting/allocation-debit-passes'
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
+import { splitShipmentCogsForLateCost } from '@/lib/domain/accounting/group-b-late-cost-transit'
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
@@ -1159,7 +1160,7 @@ export async function recreateMissingDailyBatchLogs(
   })
   const orphanBShipments = await db.shipment.findMany({
     where: { shipmentJournalDate: journaledDateFilter },
-    select: { id: true, shipmentJournalDate: true, shipmentJournalBatchRef: true, revenueRecognizedAmount: true, cogsBatchAmount: true, cogsRelievedFromInventoryAt: true, cogsRelievedFromInventoryAmount: true },
+    select: { id: true, shipmentJournalDate: true, shipmentJournalBatchRef: true, revenueRecognizedAmount: true, cogsBatchAmount: true, cogsRelievedFromInventoryAt: true, cogsRelievedFromInventoryAmount: true, lateCostTransitAmount: true, lateCostPreAllocationAmount: true },
   })
 
   const adjustmentBatches = new Map<string, DailyBatchRecreateBucket<{ refundCount: number; total: number }>>()
@@ -1234,30 +1235,46 @@ export async function recreateMissingDailyBatchLogs(
     }
   }
 
-  const bBatches = new Map<string, DailyBatchRecreateBucket<{ shipmentCount: number; revenue: number; cogs: number; inventoryCogs: number; shipments: Array<{ id: string; cogs: number }> }>>()
+  const bBatches = new Map<string, DailyBatchRecreateBucket<{ shipmentCount: number; revenue: number; cogs: number; inventoryCogs: number; reliefCogs: number; transit: number; inventoryRestore: number; shipments: Array<{ id: string; cogs: number; transit: number }> }>>()
   for (const shipment of orphanBShipments) {
     const summary = foldDailyBatchRow(
       bBatches,
       'B',
       { stagedAt: shipment.shipmentJournalDate, persistedRef: shipment.shipmentJournalBatchRef },
-      () => ({ shipmentCount: 0, revenue: 0, cogs: 0, inventoryCogs: 0, shipments: [] }),
+      () => ({ shipmentCount: 0, revenue: 0, cogs: 0, inventoryCogs: 0, reliefCogs: 0, transit: 0, inventoryRestore: 0, shipments: [] }),
     )
     if (!summary) continue
     // ACC-H12: a shipment costed straight out of Inventory is rebuilt at the amount that journal ORIGINALLY posted, which
     // is recorded once and never revalued. `cogsBatchAmount` is rewritten in place by landed-cost revaluation, which
     // posts its own correction separately, so using it here would count that correction twice.
-    const shipmentCogs = shipment.cogsRelievedFromInventoryAt && shipment.cogsRelievedFromInventoryAmount != null
+    const costedOnShipment = Boolean(shipment.cogsRelievedFromInventoryAt && shipment.cogsRelievedFromInventoryAmount != null)
+    const recordedCogs = costedOnShipment
       ? Number(shipment.cogsRelievedFromInventoryAmount)
       : Number(shipment.cogsBatchAmount ?? 0)
+    // A late landed cost recorded on the shipment while it was un-journaled posted its Transit share in that journal.
+    // A costed-on-shipment shipment records only the Inventory relief, so the total COGS is that plus the share.
+    const transitMapped = Boolean(settings.xero_transit_account?.trim())
+    const recordedTransit = shipment.lateCostTransitAmount != null && transitMapped ? Number(shipment.lateCostTransitAmount) : 0
+    const shipmentCogs = costedOnShipment && recordedTransit !== 0 ? round2(recordedCogs + recordedTransit) : recordedCogs
+    const split = splitShipmentCogsForLateCost({
+      cogs: shipmentCogs,
+      transit: shipment.lateCostTransitAmount,
+      preAllocation: shipment.lateCostPreAllocationAmount,
+      costedOnShipment,
+      transitAccountMapped: transitMapped,
+    })
+    summary.reliefCogs += split.relief.toNumber()
+    summary.transit += split.transit.toNumber()
+    summary.inventoryRestore += split.inventoryRestore.toNumber()
     summary.shipmentCount += 1
     // ACC-H12: a shipment costed straight out of Inventory recorded its revenue share but posted no revenue leg
     // (the invoice booked it), and its COGS credit went to Inventory rather than Allocated Inventory.
-    if (shipment.cogsRelievedFromInventoryAt) summary.inventoryCogs += shipmentCogs
+    if (costedOnShipment) summary.inventoryCogs += split.relief.toNumber()
     else summary.revenue += Number(shipment.revenueRecognizedAmount ?? 0)
     summary.cogs += shipmentCogs
     // bcz9.3: carry the per-shipment list so the recreate path can write the same
     // per-shipment DISPATCH ledger rows the live dispatch path writes.
-    summary.shipments.push({ id: shipment.id, cogs: shipmentCogs })
+    summary.shipments.push({ id: shipment.id, cogs: shipmentCogs, transit: split.transit.toNumber() })
   }
 
   for (const { referenceId, date, summary, ...batch } of a1Batches.values()) {
@@ -1477,11 +1494,16 @@ export async function recreateMissingDailyBatchLogs(
       )
     }
     if (round2(summary.cogs) > 0) {
-      const inventoryCredit = Math.min(round2(summary.inventoryCogs), round2(summary.cogs))
-      const allocatedCredit = round2(round2(summary.cogs) - inventoryCredit)
+      const inventoryCredit = Math.min(round2(summary.inventoryCogs), round2(summary.reliefCogs))
+      const allocatedCredit = round2(round2(summary.reliefCogs) - inventoryCredit)
       lines.push({ accountCode: settings.xero_cogs_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, debit: round2(summary.cogs) })
       if (allocatedCredit > 0) lines.push({ accountCode: settings.xero_allocated_inventory_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, credit: allocatedCredit })
       if (inventoryCredit > 0) lines.push({ accountCode: settings.xero_inventory_account, description: `COGS shipped before payment — ${summary.shipmentCount} shipment(s)`, credit: inventoryCredit })
+      // The Transit share of a late landed cost on these sold units, and the Inventory a Group A2 over-relief gives back (see group-b-late-cost-transit.ts).
+      const transitShare = round2(summary.transit)
+      if (transitShare !== 0) lines.push(transitShare > 0 ? { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, credit: transitShare } : { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, debit: -transitShare })
+      const inventoryRestore = round2(summary.inventoryRestore)
+      if (inventoryRestore !== 0) lines.push(inventoryRestore > 0 ? { accountCode: settings.xero_inventory_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, debit: inventoryRestore } : { accountCode: settings.xero_inventory_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, credit: -inventoryRestore })
     }
     await rebuildOrReport('DAILY_BATCH_GROUP_B', referenceId, date, async (tx) => {
       await createPendingSyncLog(tx, {
@@ -1513,6 +1535,15 @@ export async function recreateMissingDailyBatchLogs(
           baseDelta: shipment.cogs,
           journalDate: date,
         })
+        if (shipment.transit !== 0) {
+          await recordTransitSubledgerMovement(tx, {
+            sourceType: 'LANDED_COST_CONSUMED_OFFSET',
+            sourceRef: shipment.id,
+            idempotencyKey: `dispatch-late-cost:${shipment.id}`,
+            baseDelta: -shipment.transit,
+            journalDate: date,
+          })
+        }
       }
     })
   }
@@ -2166,6 +2197,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           // ACC-H11: the day the goods left, which dates the journal.
           shippedAt: true,
           cogsBatchAmount: true,
+          // A late landed cost on these units while the shipment was un-journaled: the share Group B credits to Transit.
+          lateCostTransitAmount: true,
+          lateCostPreAllocationAmount: true,
           lines: {
             select: {
               id: true,
@@ -2737,13 +2771,29 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
 
       const returnCreditsToRecord: Array<{ credit: (typeof unjournaledReturnCredits)[number]; date: string }> = []
       const bJournalByShipmentId = new Map<string, { referenceId: string; syncLogId: string | null; date: string; costedOnShipment: boolean }>()
+      const lateCostSplitByShipmentId = new Map<string, ReturnType<typeof splitShipmentCogsForLateCost>>()
       for (const group of bGroups) {
         let groupRevenueRaw = 0
         let groupCogs = toDecimal(0)
+        let groupRelief = toDecimal(0)
+        let groupTransit = toDecimal(0)
+        let groupInventoryRestore = toDecimal(0)
         for (const shipment of group.rows) {
           const shipmentResult = shipmentResults.get(shipment.id)!
           groupRevenueRaw += shipmentResult.revenue
           groupCogs = addMoney(groupCogs, shipmentResult.cogs)
+          // A late landed cost on sold units while this shipment was un-journaled: its share leaves Stock in Transit.
+          const split = splitShipmentCogsForLateCost({
+            cogs: shipmentResult.cogs,
+            transit: shipment.lateCostTransitAmount,
+            preAllocation: shipment.lateCostPreAllocationAmount,
+            costedOnShipment: group.costedOnShipment,
+            transitAccountMapped: Boolean(settings.xero_transit_account?.trim()),
+          })
+          lateCostSplitByShipmentId.set(shipment.id, split)
+          groupRelief = addMoney(groupRelief, split.relief)
+          groupTransit = addMoney(groupTransit, split.transit)
+          groupInventoryRestore = addMoney(groupInventoryRestore, split.inventoryRestore)
         }
         const groupRevenue = round2(groupRevenueRaw)
         const groupCogsNumber = round2Decimal(groupCogs)
@@ -2764,12 +2814,27 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             { accountCode: settings.xero_cogs_account, description: `COGS — ${groupCount} shipment(s)`, debit: groupCogsNumber },
             // ACC-H12: units shipped before payment were never reclassified into Allocated Inventory, so there is
             // no allocated debit to relieve: the cost leaves Inventory directly.
-            {
+            ...(round2Decimal(groupRelief) > 0 ? [{
               accountCode: group.costedOnShipment ? settings.xero_inventory_account : settings.xero_allocated_inventory_account,
               description: `COGS — ${groupCount} shipment(s)`,
-              credit: groupCogsNumber,
-            },
+              credit: round2Decimal(groupRelief),
+            }] : []),
           )
+          // Late landed cost on sold units of these un-journaled shipments: clear their share of Stock in Transit
+          // (a decrease goes the other way), and give back to Inventory what Group A2 over-relieved by valuing the
+          // units at the revalued cost. Nothing here when no shipment carries a recorded share.
+          const groupTransitNumber = round2Decimal(groupTransit)
+          if (groupTransitNumber !== 0) {
+            journalLines.push(groupTransitNumber > 0
+              ? { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${groupCount} shipment(s)`, credit: groupTransitNumber }
+              : { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${groupCount} shipment(s)`, debit: -groupTransitNumber })
+          }
+          const groupInventoryRestoreNumber = round2Decimal(groupInventoryRestore)
+          if (groupInventoryRestoreNumber !== 0) {
+            journalLines.push(groupInventoryRestoreNumber > 0
+              ? { accountCode: settings.xero_inventory_account, description: `Late landed cost on sold units — ${groupCount} shipment(s)`, debit: groupInventoryRestoreNumber }
+              : { accountCode: settings.xero_inventory_account, description: `Late landed cost on sold units — ${groupCount} shipment(s)`, credit: -groupInventoryRestoreNumber })
+          }
           // o3d-hqvrp.32: stock returned before these shipments were journaled is credited in the journal of the
           // date its source shipment is journaled on, capped by that shipment's COGS (see unjournaled-return-cogs.ts).
           const groupShipmentIds = new Set(group.rows.map((shipment) => shipment.id))
@@ -2850,6 +2915,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         }
         const shipmentJournalDate = new Date()
         const shipmentCostedOnShipment = journalForShipment.costedOnShipment
+        const lateCostSplit = lateCostSplitByShipmentId.get(shipment.id)!
         await tx.shipment.update({
           where: { id: shipment.id },
           data: {
@@ -2865,7 +2931,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // ACC-H12: a shipment costed straight out of Inventory raised NO relief of the Allocated Inventory
             // contra (A2 never debited it for these units), so it records £0 and names no journal. The refund
             // service reads a recorded zero as "relieved nothing", which is exactly right.
-            allocatedReliefAmount: shipmentCostedOnShipment ? 0 : resultForShipment.cogs,
+            allocatedReliefAmount: shipmentCostedOnShipment ? 0 : lateCostSplit.relief.toNumber(),
             // o3d-o97 r4: and WHICH journal raised it, on WHICH ledger, against WHICH account —
             // all null when no CR Allocated Inventory line was raised at all. The refund resolves
             // the id back to the row to read its STATUS, so a Group B journal still queued, or one
@@ -2877,7 +2943,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             // refund service read it to tell these units from the ones that went through Allocated Inventory.
             ...(shipmentCostedOnShipment ? {
               cogsRelievedFromInventoryAt: shipmentJournalDate,
-              cogsRelievedFromInventoryAmount: resultForShipment.cogs,
+              cogsRelievedFromInventoryAmount: lateCostSplit.relief.toNumber(),
               cogsRelievedFromInventorySyncLogId: groupBSyncLogId,
             } : {}),
           },
@@ -2901,6 +2967,16 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           baseDelta: resultForShipment.cogs,
           journalDate: journalForShipment.date,
         })
+        // The Transit leg of the same journal (CR on an increase, DR on a decrease), dated with it, keyed per shipment.
+        if (!lateCostSplit.transit.isZero()) {
+          await recordTransitSubledgerMovement(tx, {
+            sourceType: 'LANDED_COST_CONSUMED_OFFSET',
+            sourceRef: shipment.id,
+            idempotencyKey: `dispatch-late-cost:${shipment.id}`,
+            baseDelta: lateCostSplit.transit.negated(),
+            journalDate: journalForShipment.date,
+          })
+        }
       }
 
       // The reversal above is in a journal only when that journal's COGS is, and each refund is recorded once,

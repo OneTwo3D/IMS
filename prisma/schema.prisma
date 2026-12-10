@@ -6353,6 +6353,20 @@ model Shipment {
   cogsRelievedFromInventoryAmount    Decimal?  @db.Decimal(18, 4) @map("accounting_cogs_relieved_from_inventory_amount")
   cogsRelievedFromInventorySyncLogId String?   @map("accounting_cogs_relieved_from_inventory_sync_log_id")
 
+  // LATE LANDED COST ON UNITS SOLD BEFORE THIS SHIPMENT WAS JOURNALED. A landed-cost revaluation that lands while
+  // the shipment is not yet journaled rewrites `cogsBatchAmount` and leaves the posting to Group B (so the delta is
+  // dropped from the landed-cost COGS journal). The freight bill debited Stock in Transit for that share, so the batch
+  // must credit Transit for it. These record, signed and accumulated across revaluations while the shipment is
+  // un-journaled (the journaled path posts its own DR COGS / CR Transit and never writes them):
+  //
+  //   lateCostTransitAmount         the share Group B credits to Stock in Transit (DR if negative).
+  //   lateCostPreAllocationAmount   the part of it that landed before Group A2 reclassified the order, so A2 valued the
+  //                                 units at the revalued cost and over-relieved Inventory by it (Group B puts it back).
+  //
+  // NULL on every shipment no such revaluation touched.
+  lateCostTransitAmount         Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_transit_amount")
+  lateCostPreAllocationAmount   Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_pre_allocation_amount")
+
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 

@@ -1647,12 +1647,46 @@ export async function refreshShipmentCogsForCostLayerChange(
         dailyBatchPosts = await (options.isDailyBatchPostingEnabled
           ?? (async () => isDailyBatchPostingEnabledForChart((await chartForCall())?.connector ?? null)))()
       }
-      if (dailyBatchPosts) cogsRevaluationDelta = addMoney(cogsRevaluationDelta, shipmentDelta)
+      if (dailyBatchPosts) {
+        cogsRevaluationDelta = addMoney(cogsRevaluationDelta, shipmentDelta)
+        // The batch will post the revalued COGS, but the landed-cost journal no longer carries this share, so
+        // nothing credits Stock in Transit for it (the freight bill debited it there). Record it on the shipment:
+        // Group B posts DR COGS / CR Transit for it, matching the journaled path above. Only when a transit
+        // account is configured (without one the landed-cost journals post no transit leg either).
+        if (options.offsetCostDeltaToTransit && !shipmentDelta.isZero()) {
+          const callChart = await chartForCall()
+          if (callChart?.transitAccount) {
+            await recordLateCostTransitShare(tx, shipment.id, shipmentDelta)
+          }
+        }
+      }
     }
     updated++
   }
 
   return { shipmentsUpdated: updated, cogsRevaluationDelta }
+}
+
+/**
+ * A late landed cost on sold units of a shipment Group B has not journaled yet: accumulate its share on the shipment
+ * so the batch credits Stock in Transit for it (see Shipment.lateCostTransitAmount). `preAllocation` is true while
+ * Group A2 has not reclassified the order, because A2 then values the units at the revalued cost and relieves
+ * Inventory by the share too, which Group B gives back.
+ */
+async function recordLateCostTransitShare(tx: TxClient, shipmentId: string, delta: Decimal): Promise<void> {
+  const row = await tx.shipment.findUnique({
+    where: { id: shipmentId },
+    select: { lateCostTransitAmount: true, lateCostPreAllocationAmount: true, order: { select: { inventoryAllocatedDate: true } } },
+  })
+  if (!row) return
+  const preAllocation = row.order?.inventoryAllocatedDate == null
+  await tx.shipment.update({
+    where: { id: shipmentId },
+    data: {
+      lateCostTransitAmount: addMoney(row.lateCostTransitAmount ?? 0, delta).toNumber(),
+      ...(preAllocation ? { lateCostPreAllocationAmount: addMoney(row.lateCostPreAllocationAmount ?? 0, delta).toNumber() } : {}),
+    },
+  })
 }
 
 /** Raised on purpose to put the enclosing transaction into aborted state (o3d-c08y). */
