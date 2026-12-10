@@ -4799,6 +4799,16 @@ export function wcCursorStatusesKey(cursorKey: string): string {
   return `${cursorKey}_statuses`
 }
 
+function parseBackreadProgress(raw: string | null | undefined): { statuses: unknown; position: string } | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { statuses?: unknown; position?: unknown } | null
+    return parsed && typeof parsed.position === 'string' ? { statuses: parsed.statuses, position: parsed.position } : null
+  } catch {
+    return null
+  }
+}
+
 function parseStoredStatusList(raw: string | null | undefined): string[] | null {
   if (!raw) return null
   try {
@@ -5231,11 +5241,10 @@ export async function syncNewWcOrders(
         let fromIso: string | null = pollCursorRow?.value ?? null
         const refusedMs = refusedRow?.value ? Date.parse(refusedRow.value) : NaN
         if (fromIso && Number.isFinite(refusedMs) && refusedMs < Date.parse(fromIso)) fromIso = refusedRow!.value
-        try {
-          const progress = progressRow?.value ? JSON.parse(progressRow.value) as { statuses?: unknown; position?: unknown } : null
-          if (progress && JSON.stringify(progress.statuses) === JSON.stringify(sortedNew) && typeof progress.position === 'string' && Number.isFinite(Date.parse(progress.position))
-            && (!fromIso || Date.parse(progress.position) > Date.parse(fromIso))) fromIso = progress.position
-        } catch { /* an unreadable progress row restarts the back-read from the poll cursor */ }
+        // An unreadable progress row restarts the back-read from the poll cursor.
+        const progress = parseBackreadProgress(progressRow?.value)
+        if (progress && JSON.stringify(progress.statuses) === JSON.stringify(sortedNew) && Number.isFinite(Date.parse(progress.position))
+          && (!fromIso || Date.parse(progress.position) > Date.parse(fromIso))) fromIso = progress.position
         pollBackread = {
           statuses: pollStatuses,
           newStatuses: sortedNew,
