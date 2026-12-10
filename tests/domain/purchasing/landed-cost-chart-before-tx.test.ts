@@ -87,7 +87,10 @@ test('census: every in-transaction revaluation caller supplies the chart, and th
   assert.match(actions, /closeChart = targetStatus === 'CLOSED' \? await tryReadLandedCostChartBeforeTx\(\)/, 'a close reads the chart as a value: a failure is fatal only where it revalues')
 
   const service = readFileSync('lib/domain/purchasing/landed-cost-service.ts', 'utf8')
-  assert.equal((service.match(/options\.accountingSettings/g) ?? []).length >= 6, true, 'both recalculation paths forward the chart to propagation and to every shipment refresh')
+  // Each recalculation resolves ONE chart (the caller's when given) and forwards that to propagation, every shipment refresh and the floor reconcile.
+  assert.match(service, /resolveRecalcChart\(options: LandedCostRevaluationOptions\)[^{]*\{\s*return options\.accountingSettings\s*\}/, 'a supplied chart is used as is, never read here')
+  assert.equal((service.match(/= resolveRecalcChart\(options\)/g) ?? []).length, 2, 'both recalculation paths resolve the chart once')
+  assert.equal((service.match(/recalcChart/g) ?? []).length >= 8, true, 'both recalculation paths forward the one chart to propagation and to every shipment refresh')
   assert.match(service, /\.\.\.\(chart !== undefined \? \{ accountingSettings: chart \} : \{\}\)/, 'a chart that could not be read (null) is still handed down, never re-read')
 
   const layers = readFileSync('lib/cost-layers.ts', 'utf8')
