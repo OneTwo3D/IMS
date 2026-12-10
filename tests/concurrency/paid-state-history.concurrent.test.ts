@@ -90,3 +90,67 @@ test('paid then cleared: before the clear reads paid, after reads unpaid; re-pai
   await db.salesOrder.delete({ where: { id: ids.cleared } })
   assert.equal(await db.salesOrderPaidEvent.count({ where: { orderId: ids.cleared } }), 0)
 })
+
+test('commit order, not transaction start order, decides: the transaction that began first and locked second wins', { skip: !RUN }, async (t) => {
+  const db = await loadDb()
+  const { recordPaidStateChange, PAID_EVENTS_SELECT } = await import('@/lib/domain/sales/paid-history')
+  const { paidAtAsOf } = await import('@/lib/domain/sales/paid-state')
+  const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  const id = `PH-race-${randomUUID()}`
+  t.after(async () => { await db.salesOrder.deleteMany({ where: { id } }) })
+  await db.salesOrder.create({ data: { id, status: 'SHIPPED', currency: 'GBP', subtotalForeign: '100', totalForeign: '100', subtotalBase: '100', totalBase: '100', paidAt: d('2026-03-01') } })
+
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  let aStarted!: () => void
+  const started = new Promise<void>((r) => { aStarted = r })
+  // A (the poller's clear): starts first (its transaction timestamp is the earlier), then waits, then locks and clears.
+  const a = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT now()`
+    aStarted()
+    await gate
+    await lockSalesOrder(tx, id)
+    const before = await tx.salesOrder.findUniqueOrThrow({ where: { id }, select: { paidAt: true } })
+    await tx.salesOrder.update({ where: { id }, data: { paidAt: null } })
+    await recordPaidStateChange(tx, { orderId: id, previousPaidAt: before.paidAt, paidAt: null, source: 'payment-poller-reversal' })
+  })
+  await started
+  await new Promise((r) => setTimeout(r, 30))
+  // B (a WooCommerce update moving the paid date): starts later, takes the lock first, commits first.
+  await db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, id)
+    await tx.salesOrder.update({ where: { id }, data: { paidAt: d('2026-03-02') } })
+    await recordPaidStateChange(tx, { orderId: id, previousPaidAt: d('2026-03-01'), paidAt: d('2026-03-02'), source: 'wc-order-update' })
+  })
+  release()
+  await a
+
+  const o = await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { paidAt: true, paidEvents: PAID_EVENTS_SELECT } })
+  assert.equal(o.paidAt, null)
+  assert.equal(paidAtAsOf(o, new Date(Date.now() + 1000)), null, 'today, the history agrees with the column')
+})
+
+test('a paid date moved later takes effect from the old date; a future-dated move reads as the column does', { skip: !RUN }, async (t) => {
+  const db = await loadDb()
+  const { recordPaidStateChange, PAID_EVENTS_SELECT } = await import('@/lib/domain/sales/paid-history')
+  const { receivableBalance } = await import('@/lib/domain/sales/receivable-balance')
+  const id = `PH-move-${randomUUID()}`
+  t.after(async () => { await db.salesOrder.deleteMany({ where: { id } }) })
+  await db.salesOrder.create({ data: { id, status: 'SHIPPED', currency: 'GBP', subtotalForeign: '100', totalForeign: '100', subtotalBase: '100', totalBase: '100', paidAt: null } })
+  const write = (prev: Date | null, next: Date | null) => db.$transaction(async (tx) => {
+    await tx.salesOrder.update({ where: { id }, data: { paidAt: next } })
+    await recordPaidStateChange(tx, { orderId: id, previousPaidAt: prev, paidAt: next, source: 'test' })
+  })
+  const bal = async (asOf: Date) => {
+    const o = await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { totalBase: true, totalForeign: true, currency: true, paidAt: true, paidEvents: PAID_EVENTS_SELECT, payments: true } })
+    return receivableBalance(o, asOf).balance
+  }
+  await write(null, d('2026-03-01'))
+  await write(d('2026-03-01'), d('2026-03-10'))
+  assert.equal(await bal(d('2026-03-05')), 100, 'between the old and the new date the newer write governs: not yet paid')
+  assert.equal(await bal(d('2026-03-12')), 0)
+  assert.equal(await bal(d('2026-02-01')), 100)
+  const future = new Date(Date.now() + 30 * 86_400_000)
+  await write(d('2026-03-10'), future)
+  assert.equal(await bal(new Date()), 100, 'today: a future paid date is not yet paid, as the column reads')
+})

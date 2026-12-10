@@ -48,6 +48,8 @@ import {
 export type WriteSite = {
   file: string
   line: number
+  /** The last line of the call's argument list. */
+  endLine: number
   op: string
   /** The resolved `data` object source, or null when it could not be resolved. */
   data: string | null
@@ -89,6 +91,7 @@ export function salesOrderWriteSites(file: string, source: string): WriteSite[] 
       sites.push({
         file,
         line,
+        endLine: line + (args.match(/\n/g)?.length ?? 0),
         op: m[1],
         data,
         writesPaidAt,

@@ -1,6 +1,16 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 
 /**
+ * When the new state takes effect for reports. A clear: the moment of the write. A paid write: the paid date, except that moving an existing
+ * paid date takes effect from the EARLIER of the old and the new date, so the newer write governs from the old date on (a later correction
+ * does not leave the old date in force in between, and a future-dated move reads as the column does today).
+ */
+function effectiveAtFor(previousPaidAt: Date | null, paidAt: Date | null, now: Date): Date {
+  if (paidAt == null) return now
+  return previousPaidAt != null && previousPaidAt.getTime() < paidAt.getTime() ? previousPaidAt : paidAt
+}
+
+/**
  * THE ONE WRITER OF `SalesOrderPaidEvent`. Every statement that sets, moves or clears `SalesOrder.paidAt` calls this in the SAME transaction,
  * so the history can never disagree with the column (tests/accounting/paid-history-writers.test.ts fails on a writer that does not).
  *
@@ -16,7 +26,7 @@ export async function recordPaidStateChange(
   const { orderId, previousPaidAt, paidAt, source } = input
   if ((previousPaidAt?.getTime() ?? null) === (paidAt?.getTime() ?? null)) return
   await tx.salesOrderPaidEvent.create({
-    data: { orderId, paidAt, previousPaidAt, effectiveAt: paidAt ?? input.now ?? new Date(), source },
+    data: { orderId, paidAt, previousPaidAt, effectiveAt: effectiveAtFor(previousPaidAt, paidAt, input.now ?? new Date()), source },
   })
 }
 

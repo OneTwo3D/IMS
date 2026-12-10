@@ -1637,6 +1637,7 @@ async function updateExistingWcOrderCore(
       },
     })
     const incomingPaidAt = wcOrder.date_paid_gmt && !paidTransitionHandledSeparately ? parseWcGmtInstant(wcOrder.date_paid_gmt) : null
+    if (incomingPaidAt) await lockSalesOrder(tx, orderId)
     const paidBeforeUpdate = incomingPaidAt ? (await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } }))?.paidAt ?? null : null
     await tx.salesOrder.update({
       where: { id: orderId },

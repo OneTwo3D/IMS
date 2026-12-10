@@ -98,7 +98,9 @@ export function paidAtAsOf(
 ): Date | null {
   const events = order.paidEvents
   if (!Array.isArray(events) || events.length === 0) return order.paidAt ?? null
-  const byWrite = (a: PaidEventRow, b: PaidEventRow) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id
+  // Write order is the SERIAL id: it is taken at insert, after the writer holds the order's row lock, so it follows commit order. `createdAt`
+  // is the transaction START and can invert under that lock, so it is never used to order.
+  const byWrite = (a: PaidEventRow, b: PaidEventRow) => a.id - b.id
   const effective = events.filter((e) => e.effectiveAt.getTime() <= asOf.getTime()).sort(byWrite)
   if (effective.length > 0) return effective[effective.length - 1]!.paidAt
   const first = [...events].sort(byWrite)[0]!

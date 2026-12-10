@@ -29,6 +29,7 @@
 
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { xeroHttpAttemptCount } from '@/lib/connectors/xero/api'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe } from '@/lib/domain/math/decimal'
@@ -1479,6 +1480,7 @@ async function processDeltaChunk(
             // already been cleared once.
             await db.$transaction(async (tx) => {
               await appendShortfallCleared(tx, orderId)
+              await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
               const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
               await tx.salesOrder.update({
                 where: { id: orderId },
