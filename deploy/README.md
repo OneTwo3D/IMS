@@ -10,7 +10,7 @@
 
 `ims-stage.service` already existed as the hardened production-build unit that stage had not moved to (it bound `127.0.0.1`, which the LAN ingress proxy cannot reach). It is now the stage unit: the bind is `0.0.0.0` as in the dev unit, and `HOME`/`NPM_CONFIG_CACHE` point at the private `/tmp` so `npm run start` has a writable cache under `ProtectSystem=strict`. `next start` writes only `.next/cache` (image optimisation, fetch cache) at run time, which is inside the unit's `ReadWritePaths=.../.next`. The dev unit (`next dev`, `NODE_ENV=development`) shows stack traces and source to clients and its memory grows without bound, which is why stage leaves it.
 
-Behaviour differences to expect after the cutover: no hot reload (every code change needs a build and a restart, below); and `ims-stage.service` carries `SupplementaryGroups=crontab`, so the in-app Settings -> System -> Scheduler can write the host crontab on stage (the dev unit could not).
+Behaviour differences to expect after the cutover: no hot reload (every code change needs a build and a restart, below); and stage keeps the host crontab out of the app's reach: `ims-stage.service` carries `SupplementaryGroups=crontab`, but the cutover script writes `/etc/systemd/system/ims-stage.service.d/no-crontab.conf` (`SupplementaryGroups=` empty, which resets the list), so the in-app Scheduler still cannot write the stage crontab, as under the dev unit. Stage drives LIVE Mintsoft and its crontab is set by hand with the order push OFF; remove that drop-in only on an owner decision.
 
 ## Stage cutover: `next dev` to production mode
 
@@ -39,6 +39,7 @@ The same, by hand (what the script does):
 sudo install -m 0644 deploy/systemd/ims-stage.service /etc/systemd/system/ims-stage.service
 sudo install -d /etc/systemd/system/ims-stage.service.d
 printf '[Service]\nMemoryHigh=3G\nMemoryMax=4G\n' | sudo tee /etc/systemd/system/ims-stage.service.d/memory.conf
+printf '[Service]\nSupplementaryGroups=\n' | sudo tee /etc/systemd/system/ims-stage.service.d/no-crontab.conf
 sudo systemctl daemon-reload
 sudo systemctl disable --now ims-stage-dev
 sudo systemctl enable --now ims-stage

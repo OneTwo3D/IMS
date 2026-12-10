@@ -57,6 +57,12 @@ if [[ ! -f "${UNIT_DIR}/${PROD}.d/memory.conf" ]]; then
   install -d -m 0755 "${UNIT_DIR}/${PROD}.d"
   printf '[Service]\nMemoryHigh=3G\nMemoryMax=4G\n' > "${UNIT_DIR}/${PROD}.d/memory.conf"
 fi
+# STAGE ONLY: drop the unit's crontab grant. Stage drives LIVE Mintsoft and its host crontab is set by hand
+# (order push OFF); with the grant the in-app Scheduler (lib/crontab-reconcile.ts) could rewrite it from the
+# database's schedule. An empty SupplementaryGroups= resets the list, so the spool stays unwritable, as it was
+# under ims-stage-dev. Delete this drop-in only on an owner decision to let the app own the stage crontab.
+install -d -m 0755 "${UNIT_DIR}/${PROD}.d"
+printf '[Service]\nSupplementaryGroups=\n' > "${UNIT_DIR}/${PROD}.d/no-crontab.conf"
 systemctl daemon-reload
 systemctl disable --now "${DEV}" || true
 systemctl enable --now "${PROD}"
