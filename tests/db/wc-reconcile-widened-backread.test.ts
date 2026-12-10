@@ -28,6 +28,7 @@ const orderReads: Array<{ status: string; page: string; after: string | undefine
 const nonGetCalls: string[] = []
 const imported: number[] = []
 let failImportId: number | null = null
+let throwImportId: number | null = null
 
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
@@ -55,6 +56,7 @@ mock.module('@/lib/connectors/woocommerce/sync/withdrawal', {
     getWithdrawalStatuses: async () => ({ submitted: 'pending-wdraw', approved: 'withdrawn' }),
     importWcOrderGuarded: async (order: { id: number }) => {
       imported.push(order.id)
+      if (throwImportId === order.id) throw new Error('boom (test)')
       if (failImportId === order.id) return { outcome: 'imported', result: { success: false, error: 'import failed (test)' }, compensationFailed: false, suppressionHandled: false }
       return { outcome: 'skipped-withdrawal' }
     },
@@ -109,6 +111,7 @@ async function withSettings(fn: () => Promise<void>) {
   await db.setting.deleteMany({ where: { key: { in: KEYS } } })
   nonGetCalls.length = 0
   failImportId = null
+  throwImportId = null
   try {
     await fn()
   } finally {
@@ -227,7 +230,7 @@ test('a back-read import error does NOT hold the reconcile: it still commits its
   })
 })
 
-test('a stalled back-read does not repeat every run: it backs off for 24 hours, then retries and escalates after repeated stalls', { skip }, async () => {
+test('a stalled back-read does not repeat every run: it backs off for 20 hours, then retries and escalates after repeated stalls', { skip }, async () => {
   await withSettings(async () => {
     const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
     // 400 on-hold orders in one modified second: more than the 3-page budget, and the position cannot advance.
@@ -246,7 +249,7 @@ test('a stalled back-read does not repeat every run: it backs off for 24 hours, 
 
     for (const expectedStalls of [2, 3]) {
       const row = JSON.parse((await get(`${POLL}_backread`))!)
-      await put(`${POLL}_backread`, JSON.stringify({ ...row, stalledAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() }))
+      await put(`${POLL}_backread`, JSON.stringify({ ...row, stalledAt: new Date(Date.now() - 21 * 60 * 60 * 1000).toISOString() }))
       result = await reconcile()
       assert.ok(orderReads.some((read) => read.status === 'on-hold'), 'the backoff elapsed: walked again')
       assert.equal(JSON.parse((await get(`${POLL}_backread`))!).stalls, expectedStalls)
@@ -284,5 +287,21 @@ test('when the reconcile\'s own walk already covers the back-read range, there i
     assert.equal(orderReads.filter((read) => read.status === 'on-hold').length, 0, 'no on-hold-only back-read')
     assert.ok(imported.includes(6001), 'the order was imported by the reconcile\'s own walk')
     assert.equal(await get(`${POLL}_statuses`), WIDE)
+  })
+})
+
+test('an exception thrown inside the back-read is a back-read failure: the reconcile still commits its own cursor and liveness', { skip }, async () => {
+  await withSettings(async () => {
+    const pollCursorMs = Date.now() - 3 * 24 * 60 * 60 * 1000
+    storeOrders = [onHold(7001, pollCursorMs + 60_000)]
+    throwImportId = 7001
+    await seed(pollCursorMs)
+    const seededRecon = (await get(RECON))!
+    const result = await reconcile()
+    assert.deepEqual(result.errors, [])
+    assert.ok(Date.parse((await get(RECON))!) > Date.parse(seededRecon), 'its own cursor advanced')
+    assert.ok(await get('wc_order_sweep_last_success_at'))
+    assert.equal(await get(`${POLL}_statuses`), NARROW, 'the poll was not carried')
+    assert.equal(JSON.parse((await get(`${POLL}_backread`))!).failures, 1)
   })
 })

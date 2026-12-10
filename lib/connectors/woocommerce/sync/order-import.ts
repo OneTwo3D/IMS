@@ -4814,9 +4814,9 @@ type BackreadProgress = {
 
 /** Pages one reconcile may spend on the back-read: smaller than the main walk's ceiling, so a hard window costs a bounded slice of each run. */
 const WC_BACKREAD_PAGE_BUDGET = 200
-/** After a stalled back-read, no further back-read until this long has passed (it would only repeat the same walk). */
-const WC_BACKREAD_STALL_BACKOFF_MS = 24 * 60 * 60 * 1000
-/** Consecutive stalls or failed back-reads after which the run reports a warning on its result (the cron outcome reads it), not only an activity entry. */
+/** After a stalled back-read, no further back-read until this long has passed (it would only repeat the same walk). Shorter than the daily reconcile cadence (due 23 h after the last run), so the next daily reconcile retries. */
+const WC_BACKREAD_STALL_BACKOFF_MS = 20 * 60 * 60 * 1000
+/** Unsuccessful back-read attempts (stalls plus failures, never reset until the poll is carried) after which the run reports a warning on its result (the cron outcome reads it), not only an activity entry. */
 const WC_BACKREAD_ESCALATE_AFTER = 3
 
 function parseBackreadProgress(raw: string | null | undefined): BackreadProgress | null {
@@ -5642,11 +5642,19 @@ export async function syncNewWcOrders(
     if (mainStartMs === null || (Number.isFinite(startMs) && Number.isFinite(mainStartMs) && startMs >= mainStartMs)) {
       carryNow() // nothing left to read that this run did not read
     } else if (Number.isFinite(stalledAtMs) && Date.now() - stalledAtMs < WC_BACKREAD_STALL_BACKOFF_MS) {
-      // Backed off after a stall: no walk (it would repeat the same one); the progress row stays as it was.
+      // Backed off after a stall: no walk (it would repeat the same one); the progress row stays as it was. Once escalated the warning stays on every run.
+      const attempts = (pb.progress?.stalls ?? 0) + (pb.progress?.failures ?? 0)
+      if (attempts >= WC_BACKREAD_ESCALATE_AFTER) result.warnings = [...(result.warnings ?? []), `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${pb.newStatuses.join(', ')} has not completed after ${attempts} attempts, so the poll's position is still not carried. It is retried on the next reconciliation; see the wc_order_sync_backread_stall / wc_order_sync_backread_failed entries in the activity log.`]
     } else {
       const errorsBefore = result.errors.length
       // The back-read is a SIDE read: whatever it reports is kept apart, so it can never hold the reconcile's own cursor, fingerprint or liveness stamp.
-      const back = await walkOrders(pb.newStatuses, pb.fromIso, { maxPages: Math.min(MAX_WC_PAGE_WALK_PAGES, WC_BACKREAD_PAGE_BUDGET), stopAtMs: Number.isFinite(mainStartMs) ? mainStartMs : null })
+      let back: { endedOnEmptyPage: boolean; page: number; position: number | null } = { endedOnEmptyPage: false, page: 1, position: null }
+      try {
+        back = await walkOrders(pb.newStatuses, pb.fromIso, { maxPages: Math.min(MAX_WC_PAGE_WALK_PAGES, WC_BACKREAD_PAGE_BUDGET), stopAtMs: Number.isFinite(mainStartMs) ? mainStartMs : null })
+      } catch (error) {
+        // An exception inside the side read is a back-read failure (counted and reported below), never a reason to lose the reconcile's own commit.
+        result.errors.push(`an exception: ${String(error)}`) // taken back out just below, with the rest of the back-read's errors
+      }
       const backErrors = result.errors.splice(errorsBefore)
       const names = `${pb.newStatuses.join(', ')}`
       const prior = pb.progress
@@ -5657,17 +5665,17 @@ export async function syncNewWcOrders(
       if (backErrors.length > 0) {
         const failures = (prior?.failures ?? 0) + 1
         backreadProgressToSave = { ...base, ...(prior?.position ? { position: prior.position } : {}), stalls: prior?.stalls ?? 0, failures }
-        await raise('wc_order_sync_backread_failed', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} failed (${backErrors[0]}), so the poll's position was not carried yet; the reconciliation itself is unaffected and the back-read is tried again next run (${failures} failed in a row).`, failures, 'WARNING', { errors: backErrors.slice(0, 5) })
+        await raise('wc_order_sync_backread_failed', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} failed (${backErrors[0]}), so the poll's position was not carried yet; the reconciliation itself is unaffected and the back-read is tried again next run (${failures} failed in a row).`, failures + (prior?.stalls ?? 0), 'WARNING', { errors: backErrors.slice(0, 5) })
       } else if (back.endedOnEmptyPage) {
         carryNow()
       } else if (back.position !== null && (!Number.isFinite(startMs) || back.position > startMs)) {
         const to = new Date(back.position).toISOString()
-        backreadProgressToSave = { ...base, position: to, stalls: 0, failures: 0 }
+        backreadProgressToSave = { ...base, position: to, stalls: prior?.stalls ?? 0, failures: prior?.failures ?? 0 }
         await raise('wc_order_sync_backread_partial', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} used up its page budget for this run; it continues from ${to} on the next reconciliation, and the poll's position is carried once it completes.`, 0, 'INFO', { to })
       } else {
         const stalls = (prior?.stalls ?? 0) + 1
-        backreadProgressToSave = { ...base, ...(prior?.position ? { position: prior.position } : {}), stalls, failures: 0, stalledAt: new Date().toISOString() }
-        await raise('wc_order_sync_backread_stall', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} made no progress within its page budget (more orders share one modified hour than the budget covers, or the store did not return orders oldest-modified first), so the poll's position was not carried. It is not retried for 24 hours (${stalls} stall${stalls === 1 ? '' : 's'} in a row). Until it completes, the poll keeps its own position and widening rewind: run the poll, or raise the page ceiling for this store.`, stalls, 'WARNING')
+        backreadProgressToSave = { ...base, ...(prior?.position ? { position: prior.position } : {}), stalls, failures: prior?.failures ?? 0, stalledAt: new Date().toISOString() }
+        await raise('wc_order_sync_backread_stall', `The back-read of the newly selected order status${pb.newStatuses.length === 1 ? '' : 'es'} ${names} made no progress within its page budget (more orders share one modified hour than the budget covers, or the store did not return orders oldest-modified first), so the poll's position was not carried. It is not retried for 20 hours, so the next daily reconciliation tries again (${stalls} stall${stalls === 1 ? '' : 's'} so far). Until it completes the poll keeps its own position and does its own widening rewind; to close it sooner, turn off webhook-primary mode for one poll run.`, stalls + (prior?.failures ?? 0), 'WARNING')
       }
     }
   }
