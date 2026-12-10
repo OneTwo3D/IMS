@@ -1,7 +1,0 @@
-### Xero daily batch: late landed cost on sold units of a not-yet-journaled shipment now clears Stock in Transit (accounting)
-- A freight order or additional cost landing after some units were sold, while their shipment was not yet journaled, left the sold units' share of the freight in Stock in Transit: the revaluation handed the share to the daily batch, which credited only Allocated Inventory (or Inventory). The shipment journal now also credits Stock in Transit for that share (debits it for a decrease), matching what a journaled shipment's revaluation already posts, and records the matching Stock in Transit sub-ledger movement, keyed to the purchase order that funded the cost so the reconciliation pack's transit schedule reads it.
-- The journal relieves Allocated Inventory by exactly what the inventory reclassification debited for those units (read at batch time, so partial or repeated reclassification passes and concurrent runs are handled) and debits Inventory for what it over-relieved (never more than the late cost itself), so Inventory, Allocated Inventory and Stock in Transit all end at the right balance.
-- A lost shipment journal is rebuilt from what the original recorded posting, and a late cost the journal could not clear (no Stock in Transit account) is reported as a warning.
-- Shipments with no late cost, shipments already journaled and sites without a Stock in Transit account post exactly as before. Adds three nullable columns on shipments (no backfill).
-
-Docs: help-docs/xero-sync.md (Group B section).

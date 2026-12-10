@@ -63,6 +63,8 @@ mock.module('@/lib/connectors/xero/contacts', { namedExports: { findOrCreateCont
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      $transaction: async (fn: (tx: unknown) => unknown) => fn({ salesOrder: { updateMany: async () => { salesUpdates += 1; return { count: 1 } } }, salesOrderPaidEvent: { create: async () => ({}) } }),
+      salesOrderPaidEvent: { create: async () => ({}) },
       salesOrder: {
         findMany: async () => [{ id: 'o1', accountingInvoiceId: 'INV-1', paidAt: null, orderNumber: 'SO-1', externalOrderNumber: null }],
         updateMany: async () => { salesUpdates += 1; return { count: 1 } },

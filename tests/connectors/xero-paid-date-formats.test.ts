@@ -407,6 +407,7 @@ const dbDouble: Record<string, unknown> = {
   },
   user: { findMany: async () => [{ id: 'admin_1' }] },
   salesOrderRefund: { findFirst: async () => null },
+  salesOrderPaidEvent: { create: async () => ({}) },
   salesOrder: {
     findMany: async ({ where }: { where: Row }) => state.salesOrders.filter((r) => rowMatches(r, where)),
     updateMany: async ({ where, data }: { where: Row; data: Row }) => {

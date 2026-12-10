@@ -33,6 +33,7 @@ import { withPaymentWriteLockOrSkip, isLockSkipped } from './payment-write-lock'
 import type { XeroResponse } from './api'
 import { readSingleXeroDocument } from './single-document'
 import { parseXeroDateOrNull } from './xero-date'
+import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
 export type XeroReconcileInvoice = {
   InvoiceID: string
@@ -267,12 +268,16 @@ export async function reconcileXeroPayments(opts: { apply: boolean }): Promise<R
         // payment first, guarded on still-unpaid AND not fully refunded — re-checking the candidate
         // invariants at write time captures the payment regardless of a concurrent status move and
         // refuses a full refund that committed since selection.
-        const paid = await db.salesOrder.updateMany({
+        const paid = await db.$transaction(async (tx) => {
+        const res = await tx.salesOrder.updateMany({
           where: { id: doc.id, paidAt: null, refundStatus: { not: 'FULL' } },
           // o3d-psrx r2: NULL — a LEDGER-sourced paid flag (Xero re-read as PAID, moments ago). See
           // SalesOrder.unregisteredPaidAt: this is the provenance for which a later ledger zero really
           // does mean the payment was taken away.
           data: { paidAt: settled, unregisteredPaidAt: null },
+        })
+        if (res.count > 0) await recordPaidStateChange(tx, { orderId: doc.id, previousPaidAt: null, paidAt: settled, source: 'payment-reconcile' })
+        return res
         })
         if (paid.count === 0) {
           return { applied: false, reason: 'already paid concurrently, or fully refunded since selection' }
