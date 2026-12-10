@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { Loader2, AlertTriangle, Pencil, Undo2, Plug, CheckCircle2, XCircle } from 'lucide-react'
+import { Loader2, RefreshCw, AlertTriangle, Pencil, Undo2, Plug, CheckCircle2, XCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -12,6 +12,7 @@ import {
   setManualFxRate,
   clearManualFxRate,
   setFxRateSource,
+  fetchFxRatesNow,
   type FxRateRow,
   type FxPushLogRow,
   type FxHealth,
@@ -43,6 +44,8 @@ export function FxRatesTable({ baseCurrency, rates, pushLog, health }: Props) {
           until you clear it.
         </p>
 
+        <FetchRatesNowControl source={health.fxSource} />
+
         <Table className="text-sm">
           <TableHeader>
             <TableRow>
@@ -57,7 +60,7 @@ export function FxRatesTable({ baseCurrency, rates, pushLog, health }: Props) {
             {rates.length === 0 && (
               <TableRow>
                 <TableCell colSpan={5} className="text-muted-foreground py-6 text-center">
-                  No rates yet. Trigger an FX update or add a non-base currency to start tracking rates.
+                  No rates yet. Use Fetch rates now above to read them from the exchange-rate source. A currency the source cannot rate stays blocked on purchase and sales orders until it has a rate.
                 </TableCell>
               </TableRow>
             )}
@@ -93,6 +96,44 @@ export function FxRatesTable({ baseCurrency, rates, pushLog, health }: Props) {
           baseCurrency={baseCurrency}
           onClose={() => setEditing(null)}
         />
+      )}
+    </div>
+  )
+}
+
+function FetchRatesNowControl({ source }: { source: 'ecb' | 'aelia' }) {
+  const router = useRouter()
+  const [isPending, startTransition] = useTransition()
+  const [outcome, setOutcome] = useState<{ ok: boolean; message: string } | null>(null)
+
+  function run() {
+    setOutcome(null)
+    startTransition(async () => {
+      try {
+        const result = await fetchFxRatesNow()
+        setOutcome({ ok: result.success && result.failed.length === 0, message: result.message })
+        router.refresh()
+      } catch (e) {
+        setOutcome({ ok: false, message: e instanceof Error ? e.message : 'Could not fetch rates.' })
+      }
+    })
+  }
+
+  return (
+    <div className="mb-3 space-y-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <Button variant="outline" size="sm" onClick={run} disabled={isPending}>
+          {isPending ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5 mr-1" />}
+          Fetch rates now
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          {source === 'aelia'
+            ? 'Reads the rates from Aelia on the store (read-only) and stores them.'
+            : 'Fetches the current ECB rates and stores them.'}
+        </span>
+      </div>
+      {outcome && (
+        <p role="status" className={`text-xs whitespace-pre-line ${outcome.ok ? 'text-green-700 dark:text-green-400' : 'text-amber-700 dark:text-amber-300'}`}>{outcome.message}</p>
       )}
     </div>
   )
