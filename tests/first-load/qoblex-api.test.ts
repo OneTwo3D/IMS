@@ -4,7 +4,7 @@
  * Every record here is invented; nothing is read from a real Qoblex account and no request leaves the process (the transport is injected).
  */
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { after } from 'node:test'
@@ -13,10 +13,10 @@ import {
   DEFAULT_MAX_ATTEMPTS, QOBLEX_KEY_HEADER, QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, assertReadOnlyMethod, createQoblexClient, defaultTransport, normaliseBaseUrl,
   type QoblexTransport,
 } from '../../lib/first-load/qoblex-api/client.ts'
-import { MANIFEST_FILE, NATIVE_FILE_NAMES, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
+import { MANIFEST_FILE, NATIVE_FILE_NAMES, assertVariantsComplete, changedDuringPull, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
 import { QOBLEX_BUNDLES_MAP, QOBLEX_CONTACTS_MAP, QOBLEX_INCOMING_STOCK_MAP, QOBLEX_STOCK_ON_HAND_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
 import {
-  businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, weightText, exportDateText, incomingStatusText, productStateText, renderNative, type QoblexPull,
+  businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, weightText, exportDateText, costCell, incomingRefusals, incomingStatusText, productStateText, renderNative, type QoblexPull,
 } from '../../lib/first-load/qoblex-api/native.ts'
 import { parseCsvStrict } from '../../lib/first-load/csv.ts'
 
@@ -37,25 +37,43 @@ const noSleep = async () => {}
 
 interface Seen { method: string; path: string; query: URLSearchParams; headers: Record<string, string> }
 
-function fakeQoblex(pull: QoblexPull, options: { pageSize?: number } = {}): { transport: QoblexTransport; seen: Seen[] } {
+function fakeQoblex(pull: QoblexPull, options: { pageSize?: number; afterFirstPage?: (path: string) => void; hideVariantId?: number } = {}): { transport: QoblexTransport; seen: Seen[] } {
   const pageSize = options.pageSize ?? 2
   const seen: Seen[] = []
+  const served = new Set<string>()
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-  const paged = (all: unknown[], field: string, query: URLSearchParams) => {
+  const byId = <T extends { id: number }>(all: T[], query: URLSearchParams): T[] => (query.get('sort_by') === 'id' ? [...all].sort((x, y) => x.id - y.id) : [...all])
+  const paged = (pathName: string, all: Array<{ id: number }>, field: string, query: URLSearchParams) => {
     const page = Number(query.get('page') ?? '0')
-    return json({ [field]: all.slice(page * pageSize, page * pageSize + pageSize), count: all.length })
+    const rows = byId(all, query)
+    const body = json({ [field]: rows.slice(page * pageSize, page * pageSize + pageSize), count: rows.length })
+    if (!served.has(pathName)) { served.add(pathName); options.afterFirstPage?.(pathName) }
+    return body
   }
   const transport: QoblexTransport = async (url, init) => {
     const parsed = new URL(url)
     seen.push({ method: init.method, path: parsed.pathname, query: parsed.searchParams, headers: init.headers })
     if (init.headers[QOBLEX_KEY_HEADER] !== SECRET) return json({ title: 'Unauthorized' }, 401)
+    const q = parsed.searchParams
     switch (parsed.pathname) {
       case '/v1/account/locations': return json(pull.locations)
       case '/v1/tax_classes': return json(pull.taxClasses)
-      case '/v1/products': return paged(pull.products, 'products', parsed.searchParams)
-      case '/v1/variants': return paged(pull.variants, 'variants', parsed.searchParams)
-      case '/v1/purchase_orders': return paged(pull.purchaseOrders, 'lines', parsed.searchParams)
-      case '/v1/suppliers': return paged(pull.suppliers.map(({ id, name, is_deleted, currency }) => ({ id, name, is_deleted, currency })), 'lines', parsed.searchParams)
+      case '/v1/products': return paged(parsed.pathname, pull.products, 'products', q)
+      case '/v1/products/overview': {
+        const offset = Number(q.get('offset') ?? '0')
+        const counts = new Map<number, number>()
+        for (const v of pull.variants) counts.set(v.product_id!, (counts.get(v.product_id!) ?? 0) + 1)
+        const rows = byId(pull.products, q).map((p) => ({ id: p.id, variants_count: counts.get(p.id) ?? 0 }))
+        return json({ data: rows.slice(offset, offset + pageSize), limit: pageSize, offset, total_count: rows.length })
+      }
+      case '/v1/variants': {
+        const expand = (q.get('expand') ?? '').split(',')
+        // the real API returns locations and components only when they are asked for
+        const rows = pull.variants.filter((v) => v.id !== options.hideVariantId).map((v) => ({ ...v, locations: expand.includes('locations') ? v.locations : [], components: expand.includes('components') ? v.components : [] }))
+        return paged(parsed.pathname, rows, 'variants', q)
+      }
+      case '/v1/purchase_orders': return paged(parsed.pathname, pull.purchaseOrders, 'lines', q)
+      case '/v1/suppliers': return paged(parsed.pathname, pull.suppliers.map(({ id, name, is_deleted, currency }) => ({ id, name, is_deleted, currency })), 'lines', q)
       default: {
         const match = /^\/v1\/suppliers\/(\d+)$/.exec(parsed.pathname)
         const supplier = match ? pull.suppliers.find((s) => String(s.id) === match[1]) : undefined
@@ -79,7 +97,7 @@ test('the read-only guard refuses every method but GET, and nothing is sent', as
 
 test('the client exposes no way to send anything but a GET', () => {
   const client = createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: SECRET, transport: async () => new Response('{}'), sleep: noSleep })
-  assert.deepEqual(Object.keys(client).sort(), ['get', 'getPaged', 'requestCount'])
+  assert.deepEqual(Object.keys(client).sort(), ['get', 'getOffsetPaged', 'getPaged', 'requestCount'])
 })
 
 test('every request is a GET carrying the key in the qoblex-x-api-key header and nowhere else', async () => {
@@ -88,6 +106,9 @@ test('every request is a GET carrying the key in the qoblex-x-api-key header and
   await client.get('/v1/account/locations')
   await client.getPaged('/v1/variants', 'variants', { expand: 'locations,components' })
   assert.ok(seen.length >= 2)
+  const variants = seen.filter((s) => s.path === '/v1/variants')
+  assert.ok(variants.every((s) => s.query.get('expand') === 'locations,components'), 'variants are always asked with their locations and components, or the stock would be blank')
+  assert.ok(variants.every((s) => s.query.get('sort_by') === 'id'), 'every paged list is sorted by id')
   for (const request of seen) {
     assert.equal(request.method, 'GET')
     assert.equal(request.headers[QOBLEX_KEY_HEADER], SECRET)
@@ -121,22 +142,49 @@ test('pagination is zero-based, stops on the list\'s count, and reports pages an
   assert.deepEqual(result.records.map((r) => r.id), pull.variants.map((v) => v.id))
 })
 
-test('a walk that reads more than the list\'s count, or sees a record twice, is refused; one that ends short after an empty page is accepted and reports the shortfall', async () => {
-  const serve = (pages: unknown[][], count: number): QoblexTransport => async (url) => {
+test('a walk is refused unless it is complete and consistent: short, count moving, out of order, repeated or over; only a named list may end short', async () => {
+  const serve = (pages: unknown[][], counts: number | number[]): QoblexTransport => async (url) => {
     const page = Number(new URL(url).searchParams.get('page'))
+    const count = Array.isArray(counts) ? counts[Math.min(page, counts.length - 1)] : counts
     return new Response(JSON.stringify({ variants: pages[page] ?? [], count }))
   }
   const options = { baseUrl: 'https://api.qoblex.com', apiKey: SECRET, sleep: noSleep, minIntervalMs: 0 }
-  // the real /v1/variants count is above what the pages hold: accepted, and the shortfall is returned
-  const short = await createQoblexClient({ ...options, transport: serve([[{ id: 1 }, { id: 2 }]], 5) }).getPaged('/v1/variants', 'variants')
-  assert.equal(short.records.length, 2)
-  assert.equal(short.count, 5)
-  assert.equal(short.shortfall, 3)
-  const exact = await createQoblexClient({ ...options, transport: serve([[{ id: 1 }, { id: 2 }], [{ id: 3 }]], 3) }).getPaged('/v1/variants', 'variants')
-  assert.equal(exact.shortfall, 0)
-  await assert.rejects(() => createQoblexClient({ ...options, transport: serve([[{ id: 1 }, { id: 2 }, { id: 3 }]], 2) }).getPaged('/v1/variants', 'variants'), QoblexInconsistentError)
-  await assert.rejects(() => createQoblexClient({ ...options, transport: serve([[{ id: 1 }, { id: 2 }], [{ id: 2 }, { id: 3 }]], 4) }).getPaged('/v1/variants', 'variants'), /read twice/)
+  const walk = (transport: QoblexTransport, allow = false) => createQoblexClient({ ...options, transport }).getPaged('/v1/variants', 'variants', {}, { allowShortfall: allow })
+  // short: refused by default (a record was missed), accepted only for a list the caller names, with the shortfall reported
+  await assert.rejects(() => walk(serve([[{ id: 1 }, { id: 2 }]], 5)), /a record was missed/)
+  const short = await walk(serve([[{ id: 1 }, { id: 2 }]], 5), true)
+  assert.deepEqual([short.records.length, short.count, short.shortfall], [2, 5, 3])
+  assert.equal((await walk(serve([[{ id: 1 }, { id: 2 }], [{ id: 3 }]], 3))).shortfall, 0)
+  // a record deleted mid-walk moves the count: refused, even for the list that may end short
+  await assert.rejects(() => walk(serve([[{ id: 1 }, { id: 2 }], [{ id: 4 }]], [4, 3]), true), /count moved/)
+  await assert.rejects(() => walk(serve([[{ id: 1 }, { id: 2 }, { id: 3 }]], 2)), QoblexInconsistentError)
+  await assert.rejects(() => walk(serve([[{ id: 1 }, { id: 2 }], [{ id: 2 }, { id: 3 }]], 4)), /read twice/)
+  await assert.rejects(() => walk(serve([[{ id: 3 }, { id: 2 }]], 2)), /not in id order/)
   await assert.rejects(() => createQoblexClient({ ...options, transport: async () => new Response(JSON.stringify({ variants: [] })) }).getPaged('/v1/variants', 'variants'), /no "count"/)
+})
+
+test('the variant list is proved complete per product against the product overview', () => {
+  const products = [{ id: 1 }, { id: 2 }]
+  const variants = [{ id: 10, product_id: 1 }, { id: 11, product_id: 1 }, { id: 12, product_id: 2 }]
+  const overview = [{ id: 1, variants_count: 2 }, { id: 2, variants_count: 1 }]
+  assert.doesNotThrow(() => assertVariantsComplete(products, variants, overview))
+  assert.throws(() => assertVariantsComplete(products, variants.slice(0, 2), overview), /different number of variants/, 'a variant missing from the list')
+  assert.throws(() => assertVariantsComplete(products, variants, [overview[0], { id: 2, variants_count: 2 }]), /different number of variants/)
+  assert.throws(() => assertVariantsComplete(products, [...variants, { id: 13, product_id: 99 }], overview), /belong to no listed product/)
+  assert.throws(() => assertVariantsComplete(products, variants, [overview[0]]), /different products/)
+})
+
+test('a refused redirect is final and not retried', async () => {
+  let calls = 0
+  const client = createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: SECRET, minIntervalMs: 0, sleep: noSleep, transport: async () => { calls++; throw new QoblexApiError('redirect refused', null, '/v1/products') } })
+  await assert.rejects(() => client.get('/v1/products'), QoblexApiError)
+  assert.equal(calls, 1)
+})
+
+test('the key is trimmed before it is sent', async () => {
+  const { transport, seen } = fakeQoblex(loadPull())
+  await createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: `  ${SECRET}\n`, transport, sleep: noSleep, minIntervalMs: 0 }).get('/v1/account/locations')
+  assert.equal(seen[0].headers[QOBLEX_KEY_HEADER], SECRET)
 })
 
 test('requests are spaced by the minimum interval', async () => {
@@ -213,10 +261,16 @@ test('numbers render as the export prints them: no binary noise, cost at 4 decim
   assert.equal(costText(0.00004), '0')
   assert.equal(costText(null), '')
   assert.equal(costText(2.00005), '2.0001')
-  assert.equal(weightText(0.28464), '0.28')
+  assert.equal(weightText(0.28464), '0.2846', 'kilograms to 4 decimal places: a gram is not lost')
   assert.equal(weightText(0.30000000000000004), '0.3')
   assert.equal(weightText(2), '2')
   assert.equal(weightText(null), '')
+  assert.equal(weightText(284.64, 'g'), '0.2846')
+  assert.equal(weightText(1, 'lb'), '0.4536')
+  assert.equal(weightText(10, 'oz'), '0.2835')
+  assert.equal(weightText(5, 'stone'), '5 stone', 'an unknown unit is passed through as text the map refuses')
+  assert.equal(weightText(5, null), '5 (no unit)')
+  assert.equal(weightText(0, 'stone'), '0')
 })
 
 test('dates are the calendar date in the account zone (Europe/London), in the export\'s `ddd, MMM D YYYY`', () => {
@@ -236,7 +290,8 @@ test('product state and purchase order status are the export\'s closed-list valu
   assert.equal(productStateText(undefined), 'Unknown')
   assert.equal(incomingStatusText({ id: 1, status: 'Open', receiving_status: 'Pending' }), 'Approved')
   assert.equal(incomingStatusText({ id: 1, status: 'Open', receiving_status: 'PartiallyReceived' }), 'PartiallyReceived')
-  assert.equal(incomingStatusText({ id: 1, status: 'Open', receiving_status: 'FullyReceived' }), 'Open/FullyReceived')
+  assert.equal(incomingStatusText({ id: 1, status: 'Open', receiving_status: 'FullyReceived' }), 'PartiallyReceived', 'a line is open or not by its quantities; the reader sets aside a fully received one')
+  assert.equal(incomingStatusText({ id: 1, status: 'Open', receiving_status: 'Weird' }), 'Open/Weird')
   assert.equal(businessTypeText('Wholesale'), 'Wholesale')
   assert.equal(businessTypeText('Retailer'), 'Retail')
   assert.equal(businessTypeText(null), '')
@@ -292,25 +347,52 @@ test('bundles: a Bundle or BillOfMaterial header row followed by its Part rows; 
   ])
 })
 
-test('incoming stock: open regular orders\' lines with a quantity still to receive; the rest is counted, never loaded', () => {
+test('incoming stock: every line of an open regular order is written (the reader sets aside a fully received one); draft, closed, freight and drop-ship orders are counted, never loaded', () => {
   const file = buildIncomingStock(loadPull())
   const parsed = parseCsvStrict(file.text.slice(1))
   assert.deepEqual(parsed.rows.map((r) => [r.cells[5], r.cells[1], r.cells[6], r.cells[7], r.cells[8], r.cells[2], r.cells[4]]), [
     ['PO900', 'SYN-1001', 'Approved', '16', '0', 'Thu, Sep 24 2026', 'Thu, Oct 8 2026'],
     ['PO900', 'SYN-1002', 'Approved', '20', '0', 'Thu, Sep 24 2026', 'Thu, Oct 8 2026'],
     ['PO901', 'SYN-3001', 'PartiallyReceived', '10', '4', 'Wed, Apr 22 2026', 'Wed, Oct 14 2026'],
+    ['PO901', 'SYN-3002', 'PartiallyReceived', '5', '5', 'Wed, Apr 22 2026', 'Wed, Oct 14 2026'],
   ])
-  assert.deepEqual(file.excluded, { fullyReceivedLine: 1, closedOrder: 1, draftOrder: 1 })
+  assert.deepEqual(file.excluded, { closedOrder: 1, draftOrder: 1 })
+})
+
+test('incoming stock: facts of an open order the report cannot see (tax inclusive, a currency that is not the supplier\'s, an order discount, not shipped to MIL1) make its status one the reader refuses', () => {
+  const cases: Array<[string, (o: QoblexPull['purchaseOrders'][number]) => void]> = [
+    ['TaxInclusive', (o) => { o.is_tax_inclusive = true }],
+    ['CurrencyNotSupplierCurrency', (o) => { o.currency = 'GBP' }],
+    ['OrderDiscount', (o) => { o.total_discount = 12.5 }],
+    ['NotShippedToMIL1', (o) => { o.shipping_location_id = 19195 }],
+  ]
+  for (const [reason, change] of cases) {
+    const pull = loadPull()
+    change(pull.purchaseOrders[0])
+    const parsed = parseCsvStrict(buildIncomingStock(pull).text.slice(1))
+    assert.deepEqual(parsed.rows.slice(0, 2).map((r) => r.cells[6]), [`Open/Refused:${reason}`, `Open/Refused:${reason}`], reason)
+    assert.equal(parsed.rows[2].cells[6], 'PartiallyReceived', 'another order is not affected')
+  }
+  // a line discount already accounted for in total_discount is not an order discount
+  const pull = loadPull()
+  pull.purchaseOrders[0].line_items![0].discount = 10
+  pull.purchaseOrders[0].total_discount = 16 * 18.5 * 0.1
+  assert.deepEqual(incomingRefusals(pull.purchaseOrders[0], pull, 19301), [])
+  // an order with nothing outstanding is not judged (its lines are set aside by the reader)
+  const done = loadPull()
+  done.purchaseOrders[1].line_items![0].received_quantity = 10
+  done.purchaseOrders[1].shipping_location_id = 19195
+  assert.equal(parseCsvStrict(buildIncomingStock(done).text.slice(1)).rows[2].cells[6], 'PartiallyReceived')
 })
 
 test('incoming stock: a line\'s SKU is found through the variants when the order carries only the variant id; a discount and a foreign status reach the map unchanged', () => {
   const pull = loadPull()
   pull.purchaseOrders[0].line_items![0].discount = 15
-  pull.purchaseOrders[1].receiving_status = 'FullyReceived'
+  pull.purchaseOrders[1].receiving_status = 'Weird'
   const parsed = parseCsvStrict(buildIncomingStock(pull).text.slice(1))
   assert.equal(parsed.rows[0].cells[1], 'SYN-1001')
   assert.equal(parsed.rows[0].cells[10], '15')
-  assert.equal(parsed.rows[2].cells[6], 'Open/FullyReceived')
+  assert.equal(parsed.rows[2].cells[6], 'Open/Weird')
 })
 
 test('contacts: class name from the class id, payment term by name, business type in the export\'s words, shipping address; a deleted supplier is counted, not listed', () => {
@@ -333,8 +415,8 @@ test('contacts: class name from the class id, payment term by name, business typ
 // The command
 // ---------------------------------------------------------------------------------------------------------------------
 
-async function snapshotCli(args: string[], pull: QoblexPull, env: Record<string, string | undefined> = { QOBLEX_API_KEY: SECRET }) {
-  const fake = fakeQoblex(pull)
+async function snapshotCli(args: string[], pull: QoblexPull, env: Record<string, string | undefined> = { QOBLEX_API_KEY: SECRET }, fakeOptions: Parameters<typeof fakeQoblex>[1] = {}) {
+  const fake = fakeQoblex(pull, fakeOptions)
   let stdout = ''
   let stderr = ''
   const code = await runQoblexSnapshotCli(args, { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) }, { env, transport: fake.transport, sleep: noSleep, minIntervalMs: 0, now: () => Date.parse('2026-10-08T12:00:00Z') })
@@ -361,10 +443,10 @@ test('the command pulls with GET requests only, writes native files, maps, a pre
   assert.equal(provenance.origin, 'https://api.qoblex.com')
   assert.equal(provenance.requests, result.seen.length)
   assert.deepEqual(provenance.endpoints.map((e: { path: string; records: number }) => [e.path, e.records]), [
-    ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
+    ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/products/overview', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
   ])
-  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'] })
-  assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 3, contacts: 3 })
+  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [] })
+  assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 4, contacts: 3 })
   assert.ok(!JSON.stringify(provenance).includes(SECRET))
   // a sha256 for every file but the record itself, and --verify agrees
   assert.ok(provenance.files.length >= 10)
@@ -411,6 +493,13 @@ test('credentials: a missing key, an origin that is not allowlisted, or a bad UR
   assert.equal(bad.code, QOBLEX_SNAPSHOT_EXIT_CODES.CREDENTIALS)
 })
 
+test('an unknown argument never has its value echoed (only the part before =)', async () => {
+  const result = await snapshotCli(['--out', fresh('snap-eq'), `--api-key=${SECRET}`], loadPull())
+  assert.equal(result.code, QOBLEX_SNAPSHOT_EXIT_CODES.USAGE)
+  assert.ok(!result.stderr.includes(SECRET))
+  assert.match(result.stderr, /unknown argument "--api-key"/)
+})
+
 test('usage: a key on the command line is refused and --out is required', async () => {
   const withKey = await snapshotCli(['--out', fresh('snap-usage'), '--api-key', SECRET], loadPull())
   assert.equal(withKey.code, QOBLEX_SNAPSHOT_EXIT_CODES.USAGE)
@@ -451,13 +540,18 @@ async function prepare(manifest: string, extra: string[]) {
   return { code, stdout, stderr }
 }
 
-/** The CSV fixtures made equivalent to the API fixture: the fully received line the API report never lists is not in the incoming file (the stock report has no kit row in either). */
+/** The CSV fixtures: equivalent to the API fixture as it stands (the stock report has no kit row in either, and every line of an open order is in both). */
+/** The owner-confirmed zero-cost list the parity runs use: the fixture's 'no cost' product is a CSV cell of 0, which the API path only writes when the SKU is listed. */
+function zeroCostFile(): string {
+  const file = path.join(fresh('zero'), 'zero-cost.txt')
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, '# confirmed by the owner\nSYN-8001\n')
+  return file
+}
+
 function equivalentCsvDir(): string {
   const dir = fresh('csv-equivalent')
   cpSync(NATIVE, dir, { recursive: true })
-  const incoming = path.join(dir, 'incoming-stock.csv')
-  const kept = readFileSync(incoming, 'utf8').split('\r\n').filter((l) => !l.includes('"SYN-3002"'))
-  writeFileSync(incoming, kept.join('\r\n'))
   return dir
 }
 
@@ -466,7 +560,7 @@ const reportBody = (markdown: string): string => markdown.replace(/## Inputs[\s\
 
 test('PARITY, refusals: over equivalent data the API path and the CSV path produce the same report (every check, row accounting line, finding and refusal code)', async () => {
   const api = fresh('parity-api')
-  assert.equal((await snapshotCli(['--out', api, ...imsArgs(), '--as-of', '2026-10-08'], loadPull())).code, 0)
+  assert.equal((await snapshotCli(['--out', api, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], loadPull())).code, 0)
   const csv = equivalentCsvDir()
   const viaApi = await prepare(path.join(api, MANIFEST_FILE), ['--dry-run'])
   const viaCsv = await prepare(path.join(csv, 'manifest.json'), ['--dry-run'])
@@ -484,7 +578,7 @@ test('PARITY, datasets: with the refused rows taken out of both, the import file
   const pull = loadPull()
   pull.variants = pull.variants.filter((v) => !drop.includes(v.sku!))
   const api = fresh('parity-clean-api')
-  assert.equal((await snapshotCli(['--out', api, ...imsArgs(), '--as-of', '2026-10-08'], pull)).code, 0)
+  assert.equal((await snapshotCli(['--out', api, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], pull)).code, 0)
   const csv = equivalentCsvDir()
   for (const name of ['stock-on-hand.csv']) {
     const file = path.join(csv, name)
@@ -508,13 +602,13 @@ test('PARITY, rules: a rule the CSV path refuses is refused the same way when th
     { label: 'a contact with no currency', code: 'MISSING_CURRENCY', api: (p) => { p.suppliers[0].currency = '' } },
     { label: 'a purchase tax class outside the pinned map', code: 'UNMAPPED_VALUE', api: (p) => { p.taxClasses[0].name = 'Reverse Charge' } },
     { label: 'a contact with no purchase tax class', code: 'MISSING_PURCHASE_TAX_TYPE', api: (p) => { p.suppliers[0].purchase_tax_class_id = null } },
-    { label: 'a non-zero line discount on an open line', code: 'PO_LINE_DISCOUNT_NOT_SUPPORTED', api: (p) => { p.purchaseOrders[0].line_items![0].discount = 10 } },
+    { label: 'a non-zero line discount on an open line', code: 'PO_LINE_DISCOUNT_NOT_SUPPORTED', api: (p) => { p.purchaseOrders[0].line_items![0].discount = 10; p.purchaseOrders[0].total_discount = 16 * 18.5 * 0.1 } },
     { label: 'a product status outside Active and Archived', code: 'UNMAPPED_VALUE', api: (p) => { p.products[0].status = 'draft' } },
     { label: 'a product type outside the closed list', code: 'UNMAPPED_VALUE', api: (p) => { p.variants[0].product_type = 'gadget' } },
     { label: 'a stock total that its warehouse blocks do not add up to', code: 'WIDE_TOTAL_MISMATCH', api: (p) => { p.variants[0].quantity = 99 } },
-    { label: 'a positive quantity with no cost on a variant', code: 'MISSING_UNIT_COST', api: (p) => { p.variants[0].moving_average_cost = null } },
-    { label: 'an open order status that is neither Approved nor PartiallyReceived', code: 'UNMAPPED_VALUE', api: (p) => { p.purchaseOrders[0].receiving_status = 'FullyReceived' } },
-    { label: 'an open order from a supplier that is not in the contacts', code: 'SUPPLIER_NOT_IN_FILE', api: (p) => { p.purchaseOrders[0].supplier = { name: 'Nobody Ltd' } } },
+    { label: 'a positive quantity with no cost on a variant (the API says 0 or nothing: a BLANK cost is written)', code: 'MISSING_UNIT_COST', api: (p) => { p.variants[0].moving_average_cost = 0 } },
+    { label: 'an open order status that is neither Approved nor PartiallyReceived', code: 'UNMAPPED_VALUE', api: (p) => { p.purchaseOrders[0].receiving_status = 'Weird' } },
+    { label: 'an open order from a supplier that is not in the contacts', code: 'SUPPLIER_NOT_IN_FILE', api: (p) => { p.purchaseOrders[0].supplier = { id: 9001, name: 'Nobody Ltd' } } },
   ]
   for (const item of cases) {
     const pull = loadPull()
@@ -537,4 +631,130 @@ test('PARITY, Deleted and Unknown: an Unknown product type is rejected for an ow
   // the snapshot names those products itself, before the dry run: the owner needs the list
   const provenance = JSON.parse(readFileSync(path.join(dir, PROVENANCE_FILE), 'utf8'))
   assert.deepEqual(provenance.crossChecks.unknownProductTypeSkus, ['SYN-6001'])
+})
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Completeness, point in time, and the facts the API states differently
+// ---------------------------------------------------------------------------------------------------------------------
+
+test('a record deleted in the middle of a walk is refused, for every list, and nothing is written', async () => {
+  for (const [list, remove] of [
+    ['/v1/products', (p: QoblexPull) => { p.products.splice(5, 1) }],
+    ['/v1/purchase_orders', (p: QoblexPull) => { p.purchaseOrders.splice(3, 1) }],
+    ['/v1/suppliers', (p: QoblexPull) => { p.suppliers.splice(2, 1) }],
+    ['/v1/variants', (p: QoblexPull) => { p.variants.splice(6, 1) }],
+  ] as const) {
+    const pull = loadPull()
+    const out = fresh('midwalk')
+    const result = await snapshotCli(['--out', out], pull, undefined, { afterFirstPage: (served) => { if (served === list) remove(pull) } })
+    assert.equal(result.code, QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED, `${list}: ${result.stderr}`)
+    assert.ok(!existsSync(out), `${list}: nothing is written`)
+  }
+})
+
+test('a variant the variant list leaves out while the product overview counts it is refused', async () => {
+  const out = fresh('hidden-variant')
+  const result = await snapshotCli(['--out', out], loadPull(), undefined, { hideVariantId: 5 })
+  assert.equal(result.code, QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED)
+  assert.match(result.stderr, /different number of variants/)
+  assert.ok(!existsSync(out))
+})
+
+test('a variant list whose own count is above what its pages hold is accepted when every product\'s variants are all there', async () => {
+  const result = await snapshotCli(['--out', fresh('count-above')], loadPull())
+  assert.equal(result.code, 0)
+  // the real account: count 2215, pages hold 2175, overview agrees with the pages (the client-level case is in the walk test above)
+})
+
+test('a pull is a point in time: anything changed in Qoblex after it began is refused', async () => {
+  const late = '2026-10-08T12:00:01Z'
+  const started = Date.parse('2026-10-08T12:00:00Z')
+  assert.deepEqual(changedDuringPull(loadPull(), started), { variants: 0, purchaseOrders: 0 })
+  const pull = loadPull()
+  pull.variants[0].stock_changed_at = late
+  pull.variants[1].last_updated_time = late
+  pull.purchaseOrders[0].last_updated_at = late
+  assert.deepEqual(changedDuringPull(pull, started), { variants: 2, purchaseOrders: 1 })
+  const out = fresh('changed')
+  const result = await snapshotCli(['--out', out], pull)
+  assert.equal(result.code, QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED)
+  assert.match(result.stderr, /changed during the pull/)
+  assert.ok(!existsSync(out))
+})
+
+test('cost: no cost with stock on hand is a BLANK cell, so MISSING_UNIT_COST is raised exactly as for a blank in the export; only an owner-listed SKU is written 0', async () => {
+  const variant = loadPull().variants.find((v) => v.sku === 'SYN-8001')!
+  assert.equal(costCell(variant, new Set()), '')
+  assert.equal(costCell({ ...variant, moving_average_cost: null }, new Set()), '')
+  assert.equal(costCell(variant, new Set(['SYN-8001'])), '0')
+  assert.equal(costCell(variant, new Set(['SYN-OTHER'])), '')
+  assert.equal(costCell({ ...variant, quantity: 0 }, new Set()), '0', 'no stock: the cost is not needed')
+  assert.equal(costCell({ ...variant, moving_average_cost: 1.23456 }, new Set()), '1.2346')
+  // API path, no list: refused
+  const refused = fresh('cost-blank')
+  assert.equal((await snapshotCli(['--out', refused, ...imsArgs(), '--as-of', '2026-10-08'], loadPull())).code, 0)
+  const viaApi = await prepare(path.join(refused, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(viaApi.stdout.includes('MISSING_UNIT_COST'))
+  assert.ok(!viaApi.stdout.includes('ZERO_COST_OPENING_STOCK'))
+  // CSV path, the same fact as a blank cell: the same refusal
+  const csv = equivalentCsvDir()
+  editFileText(path.join(csv, 'stock-on-hand.csv'), /("SYN-8001",[^\r\n]*?"Active",[^\r\n]*?,"simple",[^\r\n]*?,"[^"]*"),"0"/, '$1,""')
+  const viaCsv = await prepare(path.join(csv, 'manifest.json'), ['--dry-run'])
+  assert.ok(viaCsv.stdout.includes('MISSING_UNIT_COST'))
+  // the owner's list turns it into the warning, and the provenance lists the SKU
+  const listed = fresh('cost-listed')
+  assert.equal((await snapshotCli(['--out', listed, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], loadPull())).code, 0)
+  const withList = await prepare(path.join(listed, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(withList.stdout.includes('ZERO_COST_OPENING_STOCK'))
+  assert.ok(!withList.stdout.includes('MISSING_UNIT_COST'))
+  const provenance = JSON.parse(readFileSync(path.join(listed, PROVENANCE_FILE), 'utf8'))
+  assert.deepEqual(provenance.crossChecks.zeroCostSkusApplied, ['SYN-8001'])
+  assert.equal(provenance.crossChecks.blankCostWithStock, 0)
+  assert.match(provenance.zeroCostSkusFileSha256, /^[0-9a-f]{64}$/)
+})
+
+function editFileText(file: string, pattern: RegExp, replacement: string): void {
+  const text = readFileSync(file, 'utf8')
+  assert.ok(pattern.test(text), `precondition not reached: ${pattern} matches ${file}`)
+  writeFileSync(file, text.replace(pattern, replacement))
+}
+
+test('an untracked variant is written non-inventory and counted; the Product column is the variant\'s own name', () => {
+  const pull = loadPull()
+  pull.variants[0].is_tracked = false
+  const file = buildStockOnHand(pull)
+  const parsed = parseCsvStrict(file.text.slice(1))
+  const header = parsed.rows[0].cells
+  const row = (sku: string) => parsed.rows.slice(1).find((r) => r.cells[header.indexOf('Sku')] === sku)!.cells
+  assert.equal(row('SYN-1001')[header.indexOf('Product Type')], 'non-inventory')
+  assert.equal(row('SYN-1002')[header.indexOf('Product Type')], 'simple')
+  // checked against a real export: the Product column is the variant's name, not the parent's product_name
+  assert.equal(row('SYN-1002')[header.indexOf('Product')], 'Synthetic widget B')
+  assert.notEqual(pull.variants[1].product_name, pull.variants[1].name)
+  assert.equal(row('SYN-2000-01')[header.indexOf('Product')], 'Synthetic variant red')
+})
+
+test('a bundle or BOM whose product is archived or not listed is not written as a KIT or BOM, and is counted', () => {
+  const pull = loadPull()
+  pull.products.find((p) => p.id === pull.variants.find((v) => v.sku === 'SYN-4001')!.product_id)!.is_archived = true
+  pull.variants.find((v) => v.sku === 'SYN-5001')!.product_id = 424242
+  const file = renderNative(pull).bundles
+  assert.equal(file.rows, 0)
+  assert.deepEqual(file.excluded, { bundleNotActive: 1, bundleWithoutProduct: 1 })
+})
+
+test('bundle weights are kilograms: grams, pounds and ounces are converted, an unknown unit is passed through for the map to refuse', async () => {
+  const pull = loadPull()
+  const kit = pull.variants.find((v) => v.sku === 'SYN-4001')!
+  kit.weight = 250
+  kit.weight_unit = 'g'
+  const bom = pull.variants.find((v) => v.sku === 'SYN-5001')!
+  bom.weight = 3
+  bom.weight_unit = 'stone'
+  const rows = parseCsvStrict(renderNative(pull).bundles.text.slice(1)).rows
+  assert.equal(rows.find((r) => r.cells[1] === 'SYN-4001' && r.cells[8] === 'Bundle')!.cells[7], '0.25')
+  assert.equal(rows.find((r) => r.cells[1] === 'SYN-5001' && r.cells[8] === 'BillOfMaterial')!.cells[7], '3 stone')
+  const dir = fresh('weight')
+  assert.equal((await snapshotCli(['--out', dir, ...imsArgs()], pull)).code, 0)
+  assert.ok((await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])).stdout.includes('BAD_NUMBER'))
 })

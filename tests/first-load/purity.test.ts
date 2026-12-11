@@ -64,8 +64,8 @@ function walk(dir: string): string[] {
   })
 }
 
-test('only lib/first-load/woo-snapshot/ and lib/first-load/qoblex-api/ import the connector layer (universal absence over every other file under lib/first-load)', (t) => {
-  const outside = walk('lib/first-load').filter((file) => !file.startsWith('lib/first-load/woo-snapshot/') && !file.startsWith('lib/first-load/qoblex-api/'))
+test('only lib/first-load/woo-snapshot/ and lib/first-load/qoblex-api/client.ts import the connector layer (universal absence over every other file under lib/first-load)', (t) => {
+  const outside = walk('lib/first-load').filter((file) => !file.startsWith('lib/first-load/woo-snapshot/') && file !== 'lib/first-load/qoblex-api/client.ts')
   const inside = walk('lib/first-load/woo-snapshot')
   precondition(t, 'files outside the snapshot directory', outside.length)
   precondition(t, 'files inside the snapshot directory', inside.length)

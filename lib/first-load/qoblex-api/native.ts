@@ -11,7 +11,11 @@
  *
  * WHAT THE API SPELLS DIFFERENTLY (each is covered by a test and written up in docs/first-load-input-spec.md):
  *   - Which variants: every variant but the BUNDLES (a kit holds no stock of its own and the stock report does not list one); a bill of materials is listed.
- *   - Weight: at most 2 decimal places, like the export.
+ *   - Weight: in kilograms (grams, pounds and ounces are converted; any other unit is passed through as text the map refuses), to 4 decimal places (the importer's limit; the export printed 2).
+ *   - Cost: a variant with no cost (0 or absent) and stock on hand has a BLANK cost cell, so the reader refuses it (MISSING_UNIT_COST) exactly as it does a blank in the export; only a SKU the owner
+ *     confirmed in the zero-cost list is written 0.
+ *   - Untracked variants (`is_tracked` false) are written `non-inventory`: they hold no stock of their own.
+ *   - Name: the variant's `name` (checked against a real export: it equals the Product column for simple and variant rows alike; `product_name` is only the parent's).
  *   - Product Type: the variant's `product_type` (`simple`, `variable`); an absent type is `Unknown`, which the map rejects for an owner decision. Bundles and
  *     bills of materials are `simple` here, exactly as the stock report has them: the bundles file carries their type.
  *   - State: `Archived` when the product is archived (`is_archived`, or status `archived`), `Active` for status `active`; any other status (`draft`) is
@@ -23,9 +27,9 @@
  *     reconciliation exactly as it does in the export.
  *   - Dates: Qoblex stores instants; the export shows the calendar date in the account's zone, Europe/London (checked against real exports: every created and due
  *     date agrees), rendered `ddd, MMM D YYYY`.
- *   - Incoming stock: the lines of open (`Open`) regular purchase orders with a quantity still to receive, which is what the Incoming report lists. Status:
- *     receiving `Pending` is `Approved`, receiving `PartiallyReceived` is `PartiallyReceived`; any other combination is passed through as `Open/<receiving status>`
- *     for the map to refuse. Draft and drop-ship orders, Closed orders and fully received lines are not part of the report and are counted, not loaded.
+ *   - Incoming stock: every line of open (`Open`) regular purchase orders (the reader sets aside a fully received one). Status:
+ *     receiving `Pending` is `Approved`, `PartiallyReceived` and `FullyReceived` are `PartiallyReceived`; any other combination is passed through as `Open/<receiving status>`
+ *     for the map to refuse. Draft, Closed, freight and drop-ship orders are not part of the report and are counted, not loaded.
  *   - Contacts: `business_type` `Wholesale` is `Wholesale`, `Retailer` is `Retail`; the purchase tax class is the class NAME of `purchase_tax_class_id`.
  */
 import { serializeCsv } from '../csv'
@@ -45,6 +49,7 @@ export interface ApiVariant {
   id: number
   sku?: string | null
   name?: string | null
+  product_name?: string | null
   barcode?: string | null
   product_id?: number | null
   product_type?: string | null
@@ -62,6 +67,9 @@ export interface ApiVariant {
   incoming_quantity?: number | null
   buffer_quantity?: number | null
   weight?: number | null
+  weight_unit?: string | null
+  is_tracked?: boolean | null
+  stock_changed_at?: string | null
   locations?: ApiVariantLocation[] | null
   components?: ApiVariantComponent[] | null
 }
@@ -96,13 +104,18 @@ export interface ApiPurchaseOrderLine {
 }
 export interface ApiPurchaseOrder {
   id: number
+  last_updated_at?: string | null
+  is_tax_inclusive?: boolean | null
+  currency?: string | null
+  total_discount?: number | null
+  shipping_location_id?: number | null
   number?: string | null
   status?: string | null
   receiving_status?: string | null
   type?: string | null
   created_at?: string | null
   due_date?: string | null
-  supplier?: { name?: string | null } | null
+  supplier?: { id?: number | null; name?: string | null } | null
   supplier_reference?: string | null
   line_items?: ApiPurchaseOrderLine[] | null
 }
@@ -144,11 +157,17 @@ export function quantityText(value: number | null | undefined): string {
   return text.startsWith('-0.000000') ? '0.000000' : text
 }
 
-/** A weight the way the export prints it: at most 2 decimal places (checked against real exports: never more), no trailing zeros. Absent stays blank. */
-export function weightText(value: number | null | undefined): string {
+const KG_PER_UNIT: Record<string, number> = { kg: 1, g: 0.001, lb: 0.45359237, oz: 0.028349523125 }
+
+/** A weight in kilograms to at most 4 decimal places (the importer's limit), no trailing zeros. A unit that is not known is passed through as text for the map to refuse; never guessed. */
+export function weightText(value: number | null | undefined, unit: string | null | undefined = 'kg'): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return ''
-  const text = (Math.round(Number(value.toPrecision(15)) * 100) / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')
-  return text === '-0' ? '0' : text
+  if (value === 0) return '0'
+  const factor = KG_PER_UNIT[text(unit).trim().toLowerCase()]
+  if (factor === undefined) return `${decimalText(value)} ${text(unit) === '' ? '(no unit)' : text(unit)}`
+  const kg = Math.round(Number((value * factor).toPrecision(15)) * 10000) / 10000
+  const out = kg.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
+  return out === '-0' ? '0' : out
 }
 
 export function costText(value: number | null | undefined): string {
@@ -195,14 +214,31 @@ export function productStateText(product: ApiProduct | undefined): string {
 
 export function productTypeText(variant: ApiVariant): string {
   const type = text(variant.product_type).trim()
-  return type === '' ? 'Unknown' : type
+  if (type === '') return 'Unknown'
+  return variant.is_tracked === false ? 'non-inventory' : type
+}
+
+/** The cost cell: the API's number to 4 dp; no cost (0 or absent) with stock on hand is BLANK unless the owner listed the SKU. */
+export function costCell(variant: ApiVariant, zeroCostSkus: ReadonlySet<string>): string {
+  const cost = variant.moving_average_cost
+  const noCost = cost === null || cost === undefined || cost === 0
+  if (!noCost) return costText(cost)
+  const onHand = variant.quantity !== null && variant.quantity !== undefined && variant.quantity !== 0
+  if (!onHand) return cost === 0 ? '0' : ''
+  return zeroCostSkus.has(text(variant.sku)) ? '0' : ''
+}
+
+export interface RenderOptions {
+  /** SKUs the owner confirmed may load at a cost of zero. Only these get a 0 where the API has no cost and stock is on hand. */
+  zeroCostSkus?: ReadonlySet<string>
 }
 
 export function warehouseLocations(locations: ApiLocation[]): ApiLocation[] {
   return locations.filter((l) => l.type === 'Warehouse').sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id))
 }
 
-export function buildStockOnHand(pull: QoblexPull): NativeFile {
+export function buildStockOnHand(pull: QoblexPull, options: RenderOptions = {}): NativeFile {
+  const zeroCostSkus = options.zeroCostSkus ?? new Set<string>()
   const warehouses = warehouseLocations(pull.locations)
   const productsById = new Map(pull.products.map((p) => [p.id, p]))
   const base = stockHeaderBase()
@@ -219,7 +255,7 @@ export function buildStockOnHand(pull: QoblexPull): NativeFile {
     const available = variant.quantity === null || variant.quantity === undefined ? undefined : variant.quantity - (variant.allocated_quantity ?? 0) - (variant.buffer_quantity ?? 0)
     const cells = [
       text(variant.name), text(variant.sku), text(variant.barcode), productStateText(productsById.get(variant.product_id ?? -1)), text(variant.brand), productTypeText(variant), '',
-      text(variant.last_updated_time), costText(variant.moving_average_cost), decimalText(variant.purchase_price), decimalText(variant.wholesale_price), decimalText(variant.retail_price),
+      text(variant.last_updated_time), costCell(variant, zeroCostSkus), decimalText(variant.purchase_price), decimalText(variant.wholesale_price), decimalText(variant.retail_price),
       decimalText(variant.retail_compare_at_price), decimalText(variant.wholesale_compare_at_price), '',
       quantityText(total[0]), quantityText(total[1] ?? 0), quantityText(available), quantityText(total[3] ?? 0), quantityText(total[4] ?? 0), '0',
     ]
@@ -240,15 +276,21 @@ export const BUNDLE_LINE_TYPE: Record<string, string> = { bundle: 'Bundle', bill
 export function buildBundles(pull: QoblexPull): NativeFile {
   const header = ['Product Name', 'SKU', 'Bundled Quantity', 'Total in Stock', 'Allocated', 'Available', 'Cost', 'Weight', 'Line Type']
   const rows: string[][] = []
+  const productsById = new Map(pull.products.map((p) => [p.id, p]))
+  const excluded: Record<string, number> = {}
   for (const variant of pull.variants) {
     const lineType = BUNDLE_LINE_TYPE[text(variant.type)]
     if (lineType === undefined) continue
-    rows.push([text(variant.name), text(variant.sku), '', quantityText(variant.quantity), '', '', costText(variant.moving_average_cost), weightText(variant.weight), lineType])
+    // A bundle or BOM whose product is archived or not listed is not loaded as a KIT or BOM: counted, for the owner to see.
+    const product = productsById.get(variant.product_id ?? -1)
+    if (!product) { excluded.bundleWithoutProduct = (excluded.bundleWithoutProduct ?? 0) + 1; continue }
+    if (productStateText(product) !== 'Active') { excluded.bundleNotActive = (excluded.bundleNotActive ?? 0) + 1; continue }
+    rows.push([text(variant.name), text(variant.sku), '', quantityText(variant.quantity), '', '', costText(variant.moving_average_cost), weightText(variant.weight, variant.weight_unit), lineType])
     for (const component of variant.components ?? []) {
       rows.push([text(component.variant?.name), text(component.variant?.sku), decimalText(component.quantity), '', '', '', '', '', 'Part'])
     }
   }
-  return { text: BOM_BYTE_ORDER_MARK + serializeCsv(header, rows), rows: rows.length, excluded: {} }
+  return { text: BOM_BYTE_ORDER_MARK + serializeCsv(header, rows), rows: rows.length, excluded }
 }
 
 // ---- incoming stock ----
@@ -256,13 +298,27 @@ export function buildBundles(pull: QoblexPull): NativeFile {
 export function incomingStatusText(order: ApiPurchaseOrder): string {
   const receiving = text(order.receiving_status)
   if (order.status === 'Open' && receiving === 'Pending') return 'Approved'
-  if (order.status === 'Open' && receiving === 'PartiallyReceived') return 'PartiallyReceived'
+  // Whether a LINE is still open is its quantities' business (the reader sets aside a fully or over received line), so a fully received order reads like a part received one.
+  if (order.status === 'Open' && (receiving === 'PartiallyReceived' || receiving === 'FullyReceived')) return 'PartiallyReceived'
   return `${text(order.status)}/${receiving}`
+}
+
+/** Facts of an order the Incoming report (and so the reader) cannot see and that would load it wrongly. Each becomes a status the status list refuses. */
+export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milLocationId: number | null): string[] {
+  const reasons: string[] = []
+  if (order.is_tax_inclusive === true) reasons.push('TaxInclusive')
+  const supplier = pull.suppliers.find((s) => s.id === order.supplier?.id)
+  if (!supplier || text(order.currency) === '' || text(order.currency) !== text(supplier.currency)) reasons.push('CurrencyNotSupplierCurrency')
+  const lineDiscount = (order.line_items ?? []).reduce((sum, l) => sum + (l.quantity ?? 0) * (l.price ?? 0) * ((l.discount ?? 0) / 100), 0)
+  if (order.total_discount !== null && order.total_discount !== undefined && Math.abs(order.total_discount - lineDiscount) > 0.01) reasons.push('OrderDiscount')
+  if (milLocationId === null || order.shipping_location_id !== milLocationId) reasons.push('NotShippedToMIL1')
+  return reasons
 }
 
 export function buildIncomingStock(pull: QoblexPull): NativeFile {
   const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference']
   const skuByVariant = new Map(pull.variants.map((v) => [v.id, text(v.sku)]))
+  const mil = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '1 MIL1')
   const rows: string[][] = []
   const excluded: Record<string, number> = {}
   const count = (reason: string) => { excluded[reason] = (excluded[reason] ?? 0) + 1 }
@@ -272,15 +328,16 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
     if (order.status === 'Closed') { if (lines.length > 0) count('closedOrder'); continue }
     if (order.type === 'FreightPO') { if (lines.length > 0) count('freightOrder'); continue }
     if (order.type === 'DropShipPo') { if (lines.length > 0) count('dropShipOrder'); continue }
+    const outstanding = lines.some((l) => (l.quantity ?? 0) > (l.received_quantity ?? 0))
+    const refusals = outstanding ? incomingRefusals(order, pull, mil?.id ?? null) : []
+    const status = refusals.length > 0 ? `Open/Refused:${refusals.join('+')}` : incomingStatusText(order)
     for (const line of lines) {
-      const ordered = line.quantity ?? 0
-      const received = line.received_quantity ?? 0
-      if (!(ordered > received)) { count('fullyReceivedLine'); continue }
       const variantId = line.product_variant?.id ?? null
       const sku = text(line.product_variant?.sku) || (variantId === null ? '' : skuByVariant.get(variantId) ?? '')
+      // Every line of an open order is written, fully received ones too: the reader sets those aside and reports them.
       rows.push([
-        text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), incomingStatusText(order),
-        decimalText(ordered), decimalText(received), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference),
+        text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), status,
+        decimalText(line.quantity ?? 0), decimalText(line.received_quantity ?? 0), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference),
       ])
     }
   }
@@ -321,6 +378,6 @@ export function buildContacts(pull: QoblexPull): NativeFile {
   return { text: BOM_BYTE_ORDER_MARK + serializeCsv(header, rows), rows: rows.length, excluded }
 }
 
-export function renderNative(pull: QoblexPull): { 'stock-on-hand': NativeFile; bundles: NativeFile; 'incoming-stock': NativeFile; contacts: NativeFile } {
-  return { 'stock-on-hand': buildStockOnHand(pull), bundles: buildBundles(pull), 'incoming-stock': buildIncomingStock(pull), contacts: buildContacts(pull) }
+export function renderNative(pull: QoblexPull, options: RenderOptions = {}): { 'stock-on-hand': NativeFile; bundles: NativeFile; 'incoming-stock': NativeFile; contacts: NativeFile } {
+  return { 'stock-on-hand': buildStockOnHand(pull, options), bundles: buildBundles(pull), 'incoming-stock': buildIncomingStock(pull), contacts: buildContacts(pull) }
 }

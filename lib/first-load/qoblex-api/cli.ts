@@ -39,7 +39,7 @@ export const NATIVE_FILE_NAMES = { 'stock-on-hand': 'stock-on-hand.csv', bundles
 export const QOBLEX_SNAPSHOT_EXIT_CODES = { OK: 0, REFUSED: 1, USAGE: 2, CREDENTIALS: 3, OUTPUT_FAILED: 4, INTERNAL: 5 } as const
 export const QOBLEX_SNAPSHOT_EXIT_CODE_TABLE: ReadonlyArray<{ code: number; name: keyof typeof QOBLEX_SNAPSHOT_EXIT_CODES; meaning: string }> = [
   { code: 0, name: 'OK', meaning: 'The snapshot was read completely and written (or --verify found every file as recorded).' },
-  { code: 1, name: 'REFUSED', meaning: 'Qoblex refused a request, the data changed while it was read (a list did not add up to its own count), or --verify found a file that differs from the record. Nothing was written (or, with --verify, nothing is trusted).' },
+  { code: 1, name: 'REFUSED', meaning: 'Qoblex refused a request, or the pull cannot be trusted: a list missed, repeated or reordered a record or its count moved, the variant list disagrees with the product overview, or something in Qoblex changed during the pull; or --verify found a file that differs from the record. Nothing was written (or, with --verify, nothing is trusted).' },
   { code: 2, name: 'USAGE', meaning: 'Bad command line. Nothing was requested.' },
   { code: 3, name: 'CREDENTIALS', meaning: 'QOBLEX_API_KEY or QOBLEX_API_URL is missing or unusable, or the origin is not on the allowlist. Nothing was requested.' },
   { code: 4, name: 'OUTPUT_FAILED', meaning: 'The output directory is unusable (it exists and is not empty, or a write failed). Files this run had created were removed again.' },
@@ -51,7 +51,7 @@ class CredentialsError extends Error {}
 
 export function usageText(): string {
   return [
-    'Usage: first-load-qoblex-snapshot --out <dir> [--as-of YYYY-MM-DD] [--ims-tax-rates <csv>] [--ims-fx-rates <csv>] [--allow-origin <origin>] [--max-purchase-tax-rate <fraction>]',
+    'Usage: first-load-qoblex-snapshot --out <dir> [--as-of YYYY-MM-DD] [--ims-tax-rates <csv>] [--ims-fx-rates <csv>] [--zero-cost-skus <file>] [--allow-origin <origin>] [--max-purchase-tax-rate <fraction>]',
     '       first-load-qoblex-snapshot --verify <dir>',
     '',
     'Reads Qoblex through its public API (GET requests only) and writes, into a new directory: stock-on-hand.csv, bundles.csv, incoming-stock.csv and contacts.csv (the native export layouts),',
@@ -61,6 +61,7 @@ export function usageText(): string {
     '  --as-of <date>          the manifest\'s asOf (default: today in Europe/London)',
     '  --ims-tax-rates <csv>   an ims-tax-rates canonical file to copy into the run and list in the manifest (IMS side; the API does not carry it)',
     '  --ims-fx-rates <csv>    an ims-fx-rates canonical file to copy into the run and list in the manifest (IMS side)',
+    '  --zero-cost-skus <file> SKUs (one per line, # comments) the owner CONFIRMED may load at a cost of zero. Without it a product with stock and no cost gets a blank cost, which the reader refuses (MISSING_UNIT_COST); only listed SKUs are written 0, and the provenance lists them',
     '  --max-purchase-tax-rate <fraction>  the manifest\'s maxPurchaseTaxRate (default 0.25)',
     `  --allow-origin <origin> an API origin other than ${DEFAULT_QOBLEX_ORIGIN} the key may be sent to; repeatable`,
     '  --verify <dir>          offline: recompute the sha256 of every file in a snapshot and compare with qoblex-snapshot.json; no request, no credentials',
@@ -79,6 +80,7 @@ interface Args {
   asOf: string | null
   imsTaxRates: string | null
   imsFxRates: string | null
+  zeroCostSkus: string | null
   maxPurchaseTaxRate: string
   allowOrigins: string[]
   verify: string | null
@@ -86,7 +88,7 @@ interface Args {
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { out: null, asOf: null, imsTaxRates: null, imsFxRates: null, maxPurchaseTaxRate: '0.25', allowOrigins: [], verify: null, help: false }
+  const args: Args = { out: null, asOf: null, imsTaxRates: null, imsFxRates: null, zeroCostSkus: null, maxPurchaseTaxRate: '0.25', allowOrigins: [], verify: null, help: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     const value = () => {
@@ -99,14 +101,15 @@ function parseArgs(argv: string[]): Args {
     else if (arg === '--as-of') args.asOf = value()
     else if (arg === '--ims-tax-rates') args.imsTaxRates = value()
     else if (arg === '--ims-fx-rates') args.imsFxRates = value()
+    else if (arg === '--zero-cost-skus') args.zeroCostSkus = value()
     else if (arg === '--max-purchase-tax-rate') args.maxPurchaseTaxRate = value()
     else if (arg === '--allow-origin') args.allowOrigins.push(value())
     else if (arg === '--verify') args.verify = value()
-    else throw new UsageError(`unknown argument ${JSON.stringify(arg)} (credentials are never accepted on the command line: set ${QOBLEX_ENV_KEYS.key} and ${QOBLEX_ENV_KEYS.url} in the environment)`)
+    else throw new UsageError(`unknown argument ${JSON.stringify(arg.split('=')[0])} (credentials are never accepted on the command line: set ${QOBLEX_ENV_KEYS.key} and ${QOBLEX_ENV_KEYS.url} in the environment)`)
   }
   if (args.help) return args
   if (args.verify !== null) {
-    if (args.out !== null || args.asOf !== null || args.imsTaxRates !== null || args.imsFxRates !== null || args.allowOrigins.length > 0) throw new UsageError('--verify reads one directory and takes no other option')
+    if (args.out !== null || args.asOf !== null || args.imsTaxRates !== null || args.imsFxRates !== null || args.zeroCostSkus !== null || args.allowOrigins.length > 0) throw new UsageError('--verify reads one directory and takes no other option')
     return args
   }
   if (args.out === null) throw new UsageError('--out <dir> is required')
@@ -144,7 +147,10 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
   const locations = await list<ApiLocation>('/v1/account/locations', '/v1/account/locations')
   const taxClasses = await list<ApiTaxClass>('/v1/tax_classes', '/v1/tax_classes')
   const products = await measure<ApiProduct>('/v1/products', () => client.getPaged<ApiProduct>('/v1/products', 'products'))
-  const variants = await measure<ApiVariant>('/v1/variants', () => client.getPaged<ApiVariant>('/v1/variants', 'variants', { expand: 'locations,components' }))
+  // The variant list's count is above what its pages hold (the real account: 40), so completeness is proved per product against the overview instead (below).
+  const variants = await measure<ApiVariant>('/v1/variants', () => client.getPaged<ApiVariant>('/v1/variants', 'variants', { expand: 'locations,components' }, { allowShortfall: true }))
+  const overview = await measure<{ id: number; variants_count?: number | null }>('/v1/products/overview', () => client.getOffsetPaged<{ id: number; variants_count?: number | null }>('/v1/products/overview'))
+  assertVariantsComplete(products, variants, overview)
   const purchaseOrders = await measure<ApiPurchaseOrder>('/v1/purchase_orders', () => client.getPaged<ApiPurchaseOrder>('/v1/purchase_orders', 'lines', { expand: 'supplier' }))
   const listed = await measure<ApiSupplier>('/v1/suppliers', () => client.getPaged<ApiSupplier>('/v1/suppliers', 'lines'))
   const before = client.requestCount()
@@ -159,23 +165,56 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
   return { pull: { locations, taxClasses, products, variants, suppliers, purchaseOrders }, endpoints }
 }
 
+/**
+ * The variant list is proved complete PER PRODUCT: the product overview states each product's variant count, and the variants the list returned must add up to exactly
+ * that, for exactly the same products. (Checked on the real account: the overview's counts sum to the 2175 variants the pages hold, while the list's own `count` says 2215.)
+ */
+export function assertVariantsComplete(products: ApiProduct[], variants: ApiVariant[], overview: Array<{ id: number; variants_count?: number | null }>): void {
+  const listed = new Map<number, number>()
+  for (const v of variants) if (typeof v.product_id === 'number') listed.set(v.product_id, (listed.get(v.product_id) ?? 0) + 1)
+  const overviewIds = new Set(overview.map((o) => o.id))
+  const problems: string[] = []
+  if (products.length !== overview.length || products.some((p) => !overviewIds.has(p.id))) problems.push('the product list and the product overview hold different products')
+  const wrong = overview.filter((o) => (o.variants_count ?? 0) !== (listed.get(o.id) ?? 0)).length
+  if (wrong > 0) problems.push(`${wrong} product(s) have a different number of variants in the variant list than the overview states`)
+  const orphan = variants.filter((v) => typeof v.product_id !== 'number' || !overviewIds.has(v.product_id)).length
+  if (orphan > 0) problems.push(`${orphan} variant(s) belong to no listed product`)
+  if (problems.length > 0) throw new QoblexInconsistentError(`the variant list is not complete or not consistent (${problems.join('; ')}). Nothing was used; run it again`)
+}
+
+/** Something in Qoblex changed after the pull began: a variant's stock or data, or a purchase order. A snapshot is a point in time, so it is refused rather than used. */
+export function changedDuringPull(pull: QoblexPull, pulledAtMs: number): { variants: number; purchaseOrders: number } {
+  const late = (iso: string | null | undefined) => typeof iso === 'string' && iso !== '' && !Number.isNaN(Date.parse(iso)) && Date.parse(iso) >= pulledAtMs
+  return {
+    variants: pull.variants.filter((v) => late(v.stock_changed_at) || late(v.last_updated_time)).length,
+    purchaseOrders: pull.purchaseOrders.filter((o) => late(o.last_updated_at)).length,
+  }
+}
+
 /** What the pulled lists say about each other: a truncated variant walk would leave products with no variant. Recorded, not judged (the readers judge what they read). */
-export function crossChecks(pull: QoblexPull): { productsWithoutListedVariant: number; variantsWithoutProduct: number; unknownProductTypeSkus: string[] } {
+export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> = new Set()): { productsWithoutListedVariant: number; variantsWithoutProduct: number; unknownProductTypeSkus: string[]; untrackedVariants: number; blankCostWithStock: number; zeroCostSkusApplied: string[]; zeroCostSkusUnused: string[] } {
   const productIds = new Set(pull.products.map((p) => p.id))
   const variantProducts = new Set(pull.variants.map((v) => v.product_id))
+  const noCostWithStock = pull.variants.filter((v) => v.type !== 'bundle' && (v.moving_average_cost === null || v.moving_average_cost === undefined || v.moving_average_cost === 0) && (v.quantity ?? 0) !== 0)
+  const applied = noCostWithStock.filter((v) => zeroCostSkus.has(v.sku ?? '')).map((v) => v.sku ?? '').sort()
   return {
     productsWithoutListedVariant: pull.products.filter((p) => !variantProducts.has(p.id)).length,
     variantsWithoutProduct: pull.variants.filter((v) => v.product_id === null || v.product_id === undefined || !productIds.has(v.product_id)).length,
     // The products the reader will refuse as an Unknown product type (an owner decision), listed here so the owner has them before the dry run.
     unknownProductTypeSkus: pull.variants.filter((v) => productTypeText(v) === 'Unknown').map((v) => v.sku ?? '').sort(),
+    untrackedVariants: pull.variants.filter((v) => v.is_tracked === false).length,
+    // Variants with stock and no cost: written with a BLANK cost (the reader refuses them) unless the owner listed the SKU.
+    blankCostWithStock: noCostWithStock.length - applied.length,
+    zeroCostSkusApplied: applied,
+    zeroCostSkusUnused: [...zeroCostSkus].filter((sku) => !applied.includes(sku)).sort(),
   }
 }
 
 export interface SnapshotFiles { files: Array<{ name: string; text: string }>; provenance: Record<string, unknown>; manifest: Record<string, unknown> }
 
 /** Pure: the files of a snapshot (everything but the directory handling), so a test can compare them without a filesystem. */
-export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates'; name: string; text: string }> }): SnapshotFiles {
-  const native = renderNative(input.pull)
+export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; zeroCostSkus?: ReadonlySet<string>; zeroCostSkusFileSha256?: string | null; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates'; name: string; text: string }> }): SnapshotFiles {
+  const native = renderNative(input.pull, { zeroCostSkus: input.zeroCostSkus })
   const files: Array<{ name: string; text: string }> = []
   for (const entry of Object.values(QOBLEX_NATIVE_MAP_FILES)) files.push({ name: entry.file, text: entry.text })
   for (const key of Object.keys(NATIVE_FILE_NAMES) as Array<keyof typeof NATIVE_FILE_NAMES>) files.push({ name: NATIVE_FILE_NAMES[key], text: native[key].text })
@@ -210,9 +249,10 @@ export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointReco
     records: {
       variants: input.pull.variants.length, products: input.pull.products.length, locations: input.pull.locations.length, suppliers: input.pull.suppliers.length, purchaseOrders: input.pull.purchaseOrders.length,
     },
-    crossChecks: crossChecks(input.pull),
+    crossChecks: crossChecks(input.pull, input.zeroCostSkus),
+    zeroCostSkusFileSha256: input.zeroCostSkusFileSha256 ?? null,
     rows: { 'stock-on-hand': native['stock-on-hand'].rows, bundles: native.bundles.rows, 'incoming-stock': native['incoming-stock'].rows, contacts: native.contacts.rows },
-    excluded: { 'stock-on-hand': native['stock-on-hand'].excluded, 'incoming-stock': native['incoming-stock'].excluded, contacts: native.contacts.excluded },
+    excluded: { 'stock-on-hand': native['stock-on-hand'].excluded, bundles: native.bundles.excluded, 'incoming-stock': native['incoming-stock'].excluded, contacts: native.contacts.excluded },
     files: hashed.map((f) => ({ name: f.name, sha256: sha256Hex(f.text), bytes: Buffer.byteLength(f.text) })),
   }
   return { files: [...hashed], provenance, manifest }
@@ -286,6 +326,8 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
   const now = deps.now ?? (() => Date.now())
   const out = path.resolve(args.out!)
   let imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates'; name: string; text: string }>
+  let zeroCostSkus = new Set<string>()
+  let zeroCostSha: string | null = null
   let baseUrl: string
   let apiKey: string
   try {
@@ -293,8 +335,14 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
       ...(args.imsTaxRates !== null ? [readImsFile(args.imsTaxRates, 'ims-tax-rates')] : []),
       ...(args.imsFxRates !== null ? [readImsFile(args.imsFxRates, 'ims-fx-rates')] : []),
     ]
-    apiKey = env[QOBLEX_ENV_KEYS.key] ?? ''
-    if (apiKey.trim() === '') throw new CredentialsError(`${QOBLEX_ENV_KEYS.key} is not set`)
+    if (args.zeroCostSkus !== null) {
+      let raw: string
+      try { raw = readFileSync(args.zeroCostSkus, 'utf8') } catch (error) { throw new UsageError(`cannot read ${args.zeroCostSkus}: ${error instanceof Error ? error.message : String(error)}`) }
+      zeroCostSkus = new Set(raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '' && !l.startsWith('#')))
+      zeroCostSha = sha256Hex(raw)
+    }
+    apiKey = (env[QOBLEX_ENV_KEYS.key] ?? '').trim()
+    if (apiKey === '') throw new CredentialsError(`${QOBLEX_ENV_KEYS.key} is not set`)
     try {
       baseUrl = normaliseBaseUrl(env[QOBLEX_ENV_KEYS.url]?.trim() || DEFAULT_QOBLEX_ORIGIN)
     } catch (error) {
@@ -338,9 +386,15 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
     throw error
   }
 
+  const changed = changedDuringPull(pulled.pull, Date.parse(pulledAt))
+  if (changed.variants > 0 || changed.purchaseOrders > 0) {
+    io.stderr(`first-load-qoblex-snapshot: Qoblex changed during the pull (${changed.variants} variant(s) with stock or data changed, ${changed.purchaseOrders} purchase order(s) updated after ${pulledAt}). A snapshot is a point in time: keep Qoblex quiet while it runs. Nothing was written.\n`)
+    return QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED
+  }
+
   const snapshot = buildSnapshot({
     pull: pulled.pull, endpoints: pulled.endpoints, pulledAt, asOf: args.asOf ?? londonToday(now()), origin: new URL(baseUrl).origin,
-    requests: client.requestCount(), maxPurchaseTaxRate: args.maxPurchaseTaxRate, imsFiles,
+    requests: client.requestCount(), maxPurchaseTaxRate: args.maxPurchaseTaxRate, imsFiles, zeroCostSkus, zeroCostSkusFileSha256: zeroCostSha,
   })
   const written: string[] = []
   try {
@@ -364,6 +418,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
     `  requests ${client.requestCount()} (GET only); ` + pulled.endpoints.map((e) => `${e.path} ${e.records}`).join(', ') + '\n' +
     `  rows: ` + Object.entries(rows).map(([k, v]) => `${k} ${v}`).join(', ') + '\n' +
     `  products with no product type (the reader refuses them as Unknown, for an owner decision): ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[] }).unknownProductTypeSkus.length}\n` +
+    `  variants with stock and no cost, written with a blank cost (refused by the reader unless listed with --zero-cost-skus): ${(snapshot.provenance.crossChecks as { blankCostWithStock: number }).blankCostWithStock}; untracked variants written as non-inventory: ${(snapshot.provenance.crossChecks as { untrackedVariants: number }).untrackedVariants}\n` +
     (pulled.endpoints.some((e) => e.apiCount !== undefined) ? `  note: ` + pulled.endpoints.filter((e) => e.apiCount !== undefined).map((e) => `${e.path} lists ${e.records} records and reports a count of ${e.apiCount}`).join('; ') + ` (recorded in ${PROVENANCE_FILE})\n` : '') +
     `  next: npm run first-load:prepare -- --manifest ${path.join(out, MANIFEST_FILE)} --dry-run\n`,
   )
