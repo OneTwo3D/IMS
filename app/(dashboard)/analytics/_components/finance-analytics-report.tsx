@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
+import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
 import { appendParams, currentParams, toneClass, type SummaryTone } from './report-utils'
 
 export type FinanceAnalyticsReportKey = 'vat' | 'ar-aging' | 'ap-aging' | 'fx-gain-loss' | 'currency-summary' | 'grir'
@@ -102,11 +103,11 @@ export function FinanceAnalyticsReportPage<Row>({
         <input type="hidden" name="page" value="1" />
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           <div className="space-y-1.5">
-            <Label htmlFor="dateFrom">From (UTC)</Label>
+            <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
             <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="dateTo">To (UTC)</Label>
+            <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
             <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
           </div>
           {showAgingBuckets && (

@@ -85,7 +85,7 @@ test('inventory aging reconstructs as-of quantity from remaining cost layers plu
     },
   )
 
-  assert.equal(report.asOf, '2026-06-01T23:59:59.999Z')
+  assert.equal(report.asOf, '2026-06-01T22:59:59.999Z')
   assert.equal(report.pageInfo.totalRows, 2)
   assert.deepEqual(report.totals, { qty: '17', valueBase: '39' })
   assert.deepEqual(report.rows.map((row) => [row.bucket, row.qty, row.valueBase]), [
@@ -267,7 +267,7 @@ test('collapsing warehouse-less demand is EXACT — identical velocity to clonin
     { ...base, qty: 3, cogsBase: 15, revenueBase: 30, categoryName: null, supplierNames: undefined, occurredAt: new Date('2026-05-15T00:00:00.000Z') },
     { ...base, qty: 1, cogsBase: 5, revenueBase: 10, categoryName: 'Last', supplierNames: ['B'], occurredAt: new Date('2026-01-10T00:00:00.000Z') },
   ]
-  const window = { dateFrom: new Date('2025-06-02T00:00:00.000Z'), dateTo: new Date('2026-06-01T23:59:59.999Z') }
+  const window = { dateFrom: new Date('2025-06-02T00:00:00.000Z'), dateTo: new Date('2026-06-01T22:59:59.999Z') }
 
   const collapsed = calculateDailyVelocity(attributeWarehouseLessDemand(sales, positions), window)
   // The naive approach this replaces: one clone per (movement, position).
@@ -563,7 +563,7 @@ test('dead stock report sources current stocked rows and sale-dispatch velocity'
     },
   )
 
-  assert.equal(report.asOf, '2026-06-01T23:59:59.999Z')
+  assert.equal(report.asOf, '2026-06-01T22:59:59.999Z')
   assert.equal(report.thresholdDays, 90)
   assert.equal(report.velocityWindowDateFrom, '2025-06-02')
   assert.equal(report.velocityWindowDateTo, '2026-06-01')

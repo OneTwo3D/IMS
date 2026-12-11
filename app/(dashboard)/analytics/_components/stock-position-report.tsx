@@ -13,6 +13,7 @@ import { ReportPageTitle } from './report-page-title'
 import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
 import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
+import { BUSINESS_DAY_ZONE_LABEL, businessDateYmd } from '@/lib/business-date'
 import { appendParams, currentParams, toneClass, type SummaryTone, reportCsvHref } from './report-utils'
 
 export type StockPositionColumn<Row> = {
@@ -103,7 +104,7 @@ type StockPositionReportPageProps<Row> = {
 }
 
 function today(): string {
-  return new Date().toISOString().slice(0, 10)
+  return businessDateYmd(new Date())
 }
 
 export function StockPositionReportPage<Row>({
@@ -166,18 +167,18 @@ export function StockPositionReportPage<Row>({
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           {dateMode === 'as-of' && (
             <div className="space-y-1.5">
-              <Label htmlFor="asOf">As of (UTC)</Label>
+              <Label htmlFor="asOf">As of ({BUSINESS_DAY_ZONE_LABEL})</Label>
               <Input id="asOf" name="asOf" type="date" defaultValue={filters.asOf ?? today()} className="h-9" />
             </div>
           )}
           {dateMode === 'range' && (
             <>
               <div className="space-y-1.5">
-                <Label htmlFor="dateFrom">From (UTC)</Label>
+                <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
                 <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="dateTo">To (UTC)</Label>
+                <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
                 <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
               </div>
             </>

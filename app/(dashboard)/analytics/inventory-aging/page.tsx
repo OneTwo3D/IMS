@@ -102,7 +102,7 @@ export default async function InventoryAgingPage({ searchParams }: { searchParam
   return (
     <StockPositionReportPage
       title="Inventory Aging"
-      description="Open FIFO cost-layer quantity and value bucketed by receipt age as of the selected UTC date."
+      description="Open FIFO cost-layer quantity and value bucketed by receipt age as of the selected London date."
       reportKey="inventory-aging"
       filters={filtersForUi}
       filterOptions={filterOptions}

@@ -34,3 +34,6 @@ export function businessDateOfStamp(stamp: string, timeZone: string = DEFAULT_TI
  */
 export const POSTED_DAY_CONVENTION_FIELD = 'dateConvention'
 export const LONDON_POSTED_DAY_CONVENTION = 'london'
+
+/** The zone name report filters show beside their date inputs ("From (London)"): the business days every report period and as-of date is measured in. */
+export const BUSINESS_DAY_ZONE_LABEL = 'London'
