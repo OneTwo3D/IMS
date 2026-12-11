@@ -24,6 +24,8 @@ export const stockDiscrepancyWhere = (connector: string) => ({ connector, status
 export const ANNOUNCE_BATCH_LIMIT = 200
 /** Page size when walking an open set or the announcement table, so no query carries an unbounded id list. */
 export const ID_PAGE_SIZE = 500
+/** Pages one pass reads of an open set and of the announcement table, per category: the bound on a pass. */
+export const SCAN_PAGES_PER_PASS = 4
 
 type IdRow = { id: string }
 
@@ -119,14 +121,19 @@ export async function stillOpenAmong(deps: SourceDeps, key: AnnouncedCategoryKey
   return (await query.run({ id: { in: announced } })).map((row) => row.id)
 }
 
-/** Ids of open rows with an id greater than `afterId` (null = from the start), oldest first, at most `take`. */
+/**
+ * Ids of open rows with an id greater than `afterId` (null = from the start) and, when `upToId` is given,
+ * at most `upToId`, oldest first, at most `take`.
+ */
 export async function listOpenAfter(
   deps: SourceDeps,
   key: AnnouncedCategoryKey,
   afterId: string | null,
   take = ID_PAGE_SIZE,
+  upToId: string | null = null,
 ): Promise<string[]> {
   const query = await openQuery(deps, key)
   if (!query) return []
-  return (await query.run(afterId === null ? {} : { id: { gt: afterId } }, take)).map((row) => row.id)
+  const id = { ...(afterId === null ? {} : { gt: afterId }), ...(upToId === null ? {} : { lte: upToId }) }
+  return (await query.run(afterId === null && upToId === null ? {} : { id }, take)).map((row) => row.id)
 }

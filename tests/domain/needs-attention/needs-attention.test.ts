@@ -30,25 +30,28 @@ type Rows = {
 
 type Notif = { userId: string; title: string; message: string; actionUrl: string }
 
-function makeDb(rows: Rows, announcements = new Set<string>(), calls = { counts: 0 }) {
+function makeDb(rows: Rows, announcements = new Set<string>(), calls = { counts: 0, listed: 0 }) {
   const notifications: Notif[] = []
   let lock: Promise<void> = Promise.resolve()
   const failures = { notificationInsert: 0 }
   // The fake does not evaluate the real WHERE; it honours only the id filters the announcer adds.
-  const list = (ids: string[]) => async (args: { where?: { AND?: Array<{ id?: { in?: string[]; gt?: string } }> }; take?: number }) => {
+  const list = (ids: string[]) => async (args: { where?: { AND?: Array<{ id?: { in?: string[]; gt?: string; lte?: string } }> }; take?: number }) => {
     const idFilter = args.where?.AND?.[1]?.id
     let out = [...ids].sort()
     if (idFilter?.in) out = out.filter((id) => idFilter.in!.includes(id))
     if (idFilter?.gt !== undefined) out = out.filter((id) => id > idFilter.gt!)
+    if (idFilter?.lte !== undefined) out = out.filter((id) => id <= idFilter.lte!)
+    calls.listed += 1
     return (args.take === undefined ? out : out.slice(0, args.take)).map((id) => ({ id }))
   }
   const count = (ids: string[]) => async () => { calls.counts += 1; return ids.length }
   const key = (category: string, sourceId: string) => `${category}|${sourceId}`
   const announcementApi = (store: Set<string>) => ({
-    async findMany({ where, take }: { where: { category: string; sourceId: { in?: string[]; gt?: string } }; take?: number }) {
+    async findMany({ where, take }: { where: { category: string; sourceId: { in?: string[]; gt?: string; lte?: string } }; take?: number }) {
       let ids = [...store].filter((k) => k.startsWith(`${where.category}|`)).map((k) => k.slice(where.category.length + 1)).sort()
       if (where.sourceId.in) ids = ids.filter((id) => where.sourceId.in!.includes(id))
       if (where.sourceId.gt !== undefined) ids = ids.filter((id) => id > where.sourceId.gt!)
+      if (where.sourceId.lte !== undefined) ids = ids.filter((id) => id <= where.sourceId.lte!)
       return (take === undefined ? ids : ids.slice(0, take)).map((sourceId) => ({ sourceId }))
     },
     async deleteMany({ where }: { where: { category: string; sourceId: { in: string[] } } }) {
@@ -125,6 +128,7 @@ function announceHarness(rows: Rows, connector: string | null = 'xero') {
     db: fake.db,
     activeAccountingConnector: async () => connector,
     activeWmsConnector: async () => 'wms-a',
+    cursors: new Map(),
   } as unknown as AnnounceDeps
   return { deps, sent: fake.notifications, announcements: fake.announcements, fake }
 }
@@ -371,6 +375,41 @@ test('announce: 5,001 open items already announced do not block a new failure (n
   assert.equal(adminMsg.length, 1)
   assert.match(adminMsg[0].message, /^1 accounting sync row failed/)
   assert.equal(announcements.size, 5002)
+})
+
+test('announce: a pass reads a bounded window of a huge open set, and successive passes still announce every row once', async () => {
+  const ids = Array.from({ length: 6000 }, (_, i) => `a${String(i).padStart(5, '0')}`)
+  const rows = { ...emptyRows(), failed: [...ids] }
+  const { deps, sent, announcements, fake } = announceHarness(rows)
+  fake.calls.listed = 0
+  await announceNeedsAttention(deps)
+  assert.ok(fake.calls.listed <= 4 + 4 + 4, `one pass read ${fake.calls.listed} pages, expected a bound independent of the 6,000 open rows`)
+  for (let i = 0; i < 40; i += 1) await announceNeedsAttention(deps)
+  assert.equal(announcements.size, 6000, 'the backlog drained across passes')
+  assert.equal(sent.filter((n) => n.userId === 'admin').length, 30, '6,000 rows at 200 per notification, each row announced once')
+})
+
+test('announce: a row that opens behind the cursor is found within a lap', async () => {
+  const ids = Array.from({ length: 6000 }, (_, i) => `b${String(i).padStart(5, '0')}`)
+  const rows = { ...emptyRows(), failed: [...ids] }
+  const { deps, announcements } = announceHarness(rows)
+  for (let i = 0; i < 10; i += 1) await announceNeedsAttention(deps)
+  rows.failed.push('a-early')
+  for (let i = 0; i < 40 && !announcements.has('failedAccounting|a-early'); i += 1) await announceNeedsAttention(deps)
+  assert.ok(announcements.has('failedAccounting|a-early'))
+})
+
+test('announce: cleared rows beyond the window are deleted over successive passes', async () => {
+  const ids = Array.from({ length: 5000 }, (_, i) => `c${String(i).padStart(5, '0')}`)
+  const rows = { ...emptyRows(), failed: [...ids] }
+  const { deps, announcements } = announceHarness(rows)
+  for (let i = 0; i < 30; i += 1) await announceNeedsAttention(deps)
+  assert.equal(announcements.size, 5000)
+  rows.failed.length = 0
+  await announceNeedsAttention(deps)
+  assert.ok(announcements.size >= 5000 - 4 * 500 && announcements.size > 0, `one pass deleted at most ${4 * 500} rows, left ${announcements.size}`)
+  for (let i = 0; i < 5; i += 1) await announceNeedsAttention(deps)
+  assert.equal(announcements.size, 0)
 })
 
 test('announce: dispatch dead-letters are not re-announced (the sweep already bells them)', () => {
