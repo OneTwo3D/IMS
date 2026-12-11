@@ -4,19 +4,97 @@
 
 | Unit | Purpose | Status |
 |------|---------|--------|
-| `systemd/ims-stage.service` | Production build (`next start`) as a non-root, loopback-only, sandboxed service | **Current** |
-| `systemd/ims-stage-dev.service` | The stage host's installed unit: hardened `next dev` (hot reload) as `ims` from `/opt/ims/onetwo3d-ims`, systemd sandboxing, `HOSTNAME=0.0.0.0` because the ingress proxy reaches it over the LAN. Installed by `scripts/install-stage-dev-service.sh` from this file | **Current on stage** (dev mode; `ims-stage.service` is the production-build target) |
+| `systemd/ims-stage.service` | **Stage in production mode**: `next build` + `next start` as `ims` from `/opt/ims/onetwo3d-ims`, port 3000, `HOSTNAME=0.0.0.0` (the ingress proxy reaches the host over the LAN), `ProtectSystem=strict`, `NODE_ENV=production`. Installed by `scripts/install-stage-service.sh` | **Current target for stage** (owner ruling: `next dev` grew to ~6 GB in ~10 days) |
+| `systemd/ims-stage-dev.service` | The previous stage unit: hardened `next dev` (hot reload) as `ims`, `HOSTNAME=0.0.0.0`. Installed by `scripts/install-stage-dev-service.sh`. Now the **rollback** unit; the two units share port 3000, so exactly one is enabled | Rollback only once stage is cut over |
 | `systemd/ims-e2e-dev.service` | Full-chain E2E rig: `next start` as `ims` on port 3002 with its own database; see [`docs/ops/full-chain-e2e-runbook.md`](../docs/ops/full-chain-e2e-runbook.md) | Current |
 
-The dev unit used to run the Next.js development server as **root**, from `/root`, bound to `0.0.0.0` behind the
-public staging hostname. It was hardened in place on the stage host (`User=ims`, `/opt/ims/onetwo3d-ims`, systemd
-sandboxing) and that installed unit is now the copy in `deploy/systemd/ims-stage-dev.service`; change the unit there and
-re-run `scripts/install-stage-dev-service.sh` as root to apply it (it verifies the unit, installs it, enables it and
-restarts the service; it refuses a checkout other than `/opt/ims/onetwo3d-ims` unless given `--force`). It still runs `next dev` in `NODE_ENV=development`,
-which shows stack traces and source to clients and is not DoS-hardened, so `ims-stage.service` (a production build)
-remains the target for any host exposed beyond staging.
+`ims-stage.service` already existed as the hardened production-build unit that stage had not moved to (it bound `127.0.0.1`, which the LAN ingress proxy cannot reach). It is now the stage unit: the bind is `0.0.0.0` as in the dev unit, and `HOME`/`NPM_CONFIG_CACHE` point at the private `/tmp` so `npm run start` has a writable cache under `ProtectSystem=strict`. `next start` writes only `.next/cache` (image optimisation, fetch cache) at run time, which is inside the unit's `ReadWritePaths=.../.next`. The dev unit (`next dev`, `NODE_ENV=development`) shows stack traces and source to clients and its memory grows without bound, which is why stage leaves it.
 
-## One-time migration to `ims-stage.service`
+Behaviour differences to expect after the cutover: no hot reload (every code change needs a build and a restart, below); and stage keeps the host crontab out of the app's reach: `ims-stage.service` carries `SupplementaryGroups=crontab`, but the cutover script writes `/etc/systemd/system/ims-stage.service.d/no-crontab.conf` (`SupplementaryGroups=` empty, which resets the list), so the in-app Scheduler still cannot write the stage crontab, as under the dev unit. Stage drives LIVE Mintsoft and its crontab is set by hand with the order push OFF; remove that drop-in only on an owner decision.
+
+## Stage cutover: `next dev` to production mode
+
+Do this once, as root on the stage host, with the tree at the commit to serve. The tree is served live, so use a quiet window: stage is down from the stop of the dev server until the new unit is healthy. The dev server is stopped *before* the build because `next dev` and `next build` both use `.next`.
+
+```bash
+cd /opt/ims/onetwo3d-ims
+# Nothing else may be running tsc, `next build` or the test gates: check  pgrep -af "next build|tsc"
+sudo systemctl stop ims-stage-dev
+E='env HOME=/tmp/ims-home NPM_CONFIG_CACHE=/tmp/ims-npm'
+sudo -u ims $E npm ci
+sudo -u ims $E npx prisma generate
+sudo -u ims $E NODE_OPTIONS=--max-old-space-size=8192 npm run build
+# Swap units: installs ims-stage.service + a MemoryHigh=3G/MemoryMax=4G drop-in, disables ims-stage-dev,
+# enables and starts ims-stage. Refuses if .next is not a production build (nothing is changed then).
+sudo bash scripts/install-stage-service.sh
+# Verify
+systemctl is-active ims-stage; curl -sf http://127.0.0.1:3000/api/health && echo OK
+```
+
+If the build fails, nothing has been swapped: `sudo systemctl start ims-stage-dev` restores the old server (its `.next` is rebuilt on demand).
+
+The same, by hand (what the script does):
+
+```bash
+sudo install -m 0644 deploy/systemd/ims-stage.service /etc/systemd/system/ims-stage.service
+sudo install -d /etc/systemd/system/ims-stage.service.d
+printf '[Service]\nMemoryHigh=3G\nMemoryMax=4G\n' | sudo tee /etc/systemd/system/ims-stage.service.d/memory.conf
+printf '[Service]\nSupplementaryGroups=\n' | sudo tee /etc/systemd/system/ims-stage.service.d/no-crontab.conf
+sudo systemctl daemon-reload
+sudo systemctl disable --now ims-stage-dev
+sudo systemctl enable --now ims-stage
+```
+
+The dev unit's existing `MemoryHigh`/`MemoryMax` drop-in (6G/7G, under `ims-stage-dev.service.d`) is **not** carried over by name; a production `next start` normally sits well under 2 GB, so 3G/4G is a ceiling that catches a leak early. If `systemctl show ims-stage -p MemoryCurrent` approaches `MemoryHigh` during normal use, raise it rather than removing it. Do not set `MemoryDenyWriteExecute`.
+
+**Rollback to the dev unit** (any time; needs no build):
+
+```bash
+cd /opt/ims/onetwo3d-ims
+sudo bash scripts/install-stage-service.sh --rollback
+# by hand:  sudo systemctl disable --now ims-stage && sudo systemctl enable --now ims-stage-dev
+```
+
+## Stage update procedure (production mode)
+
+`next start` serves the `.next` directory it was started on, and `next build` rewrites that directory. A build run while the server is up can leave it serving chunk ids that no longer exist (500s on pages, broken client bundles) and a build that fails part-way leaves `.next` unusable. So on stage the sequence is **stop, build, migrate, start**, which `scripts/deploy.sh` implements (`build -> validate -> stop and drain every writer -> migrate -> verify -> start`; it builds first with the old server still up, which is acceptable for it because it re-verifies the build id it started). Use it as the default:
+
+```bash
+sudo -u ims git -C /opt/ims/onetwo3d-ims pull --ff-only        # never git as root in this tree
+cd /opt/ims/onetwo3d-ims
+sudo IMS_SERVICE_UNIT=ims-stage.service IMS_BUILD_MAX_OLD_SPACE_MB=8192 bash scripts/deploy.sh --dry-run   # read the plan
+sudo IMS_SERVICE_UNIT=ims-stage.service IMS_BUILD_MAX_OLD_SPACE_MB=8192 bash scripts/deploy.sh
+```
+
+`scripts/deploy.sh` needs `DEPLOY_ADMIN_DATABASE_URL` when a migration is pending (its header lists the flags). The manual equivalent, when it cannot be used:
+
+```bash
+cd /opt/ims/onetwo3d-ims
+sudo -u ims git pull --ff-only
+sudo systemctl stop ims-stage                                   # old server must not run during build or migration
+E='env HOME=/tmp/ims-home NPM_CONFIG_CACHE=/tmp/ims-npm'
+sudo -u ims $E npm ci
+sudo -u ims $E npx prisma generate
+sudo -u ims $E npx prisma migrate deploy                        # only when the schema changed
+sudo -u ims $E NODE_OPTIONS=--max-old-space-size=8192 npm run build
+sudo systemctl start ims-stage
+curl -sf http://127.0.0.1:3000/api/health && echo OK
+```
+
+- **Memory**: `next build` runs a TypeScript pass whose heap outgrows Node's default limit. `--max-old-space-size=8192` suits the 24 GB stage host. Measured on this host (idle, 24 GB): `next build` took 102 s and its largest process peaked at about 5.2 GB RSS; do not go below 6144.
+- **Never run the build concurrently with `tsc`, `next build` in a worktree, or the test gates** on the same host (they are each several GB; the build is OOM-killed first). Check `pgrep -af "next build|tsc"` first.
+- **Downtime** of the manual sequence is the build plus the start, because the server is stopped for the build. `scripts/deploy.sh` keeps the old server up while it builds and stops it only for the migration and start.
+- **Roll back a bad deploy**: put the tree on the previous commit and rebuild, then restart; a rebuilt `.next` is the only artefact (`next start` cannot serve an older build from a newer tree).
+  ```bash
+  cd /opt/ims/onetwo3d-ims
+  sudo -u ims git log --oneline -5                  # pick the last good commit
+  sudo systemctl stop ims-stage
+  sudo -u ims git checkout <good-sha>               # detached is fine; `git switch development` afterwards
+  # then: npm ci, prisma generate, npm run build as above, and  systemctl start ims-stage
+  ```
+  A **schema** migration is not undone by this: roll the code back only across commits with no migration between them, or restore the database from backup (see the migration's own notes). To fall back to hot-reload serving instead of rebuilding, use the dev-unit rollback above.
+
+## First-time install of `ims-stage.service` on a new host
 
 1. **Create the service user** (no login shell, no home):
    ```bash
@@ -47,16 +125,9 @@ remains the target for any host exposed beyond staging.
    (o3d-esha).
 
 5. **Confirm the reverse proxy** terminates TLS for the public hostname and
-   forwards to `127.0.0.1:3000`. The app no longer listens on `0.0.0.0`.
+   forwards to the app on port 3000. The unit binds `0.0.0.0` (LAN proxy); on a host with a local proxy change `HOSTNAME` and `--hostname` in the unit to `127.0.0.1`.
 
-6. **Cut over**:
-   ```bash
-   sudo systemctl disable --now ims-stage-dev
-   sudo cp deploy/systemd/ims-stage.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now ims-stage
-   sudo systemctl status ims-stage
-   ```
+6. **Cut over**: `sudo bash scripts/install-stage-service.sh` (see "Stage cutover" above).
 
 7. **Verify** login and `/api/health` recover after a restart:
    ```bash
@@ -65,6 +136,8 @@ remains the target for any host exposed beyond staging.
    ```
 
 ## Redeploying after code changes
+
+On stage follow "Stage update procedure" above. For another host running this unit:
 
 ```bash
 sudo -u ims bash -lc 'cd /opt/ims/onetwo3d-ims && git pull && npm ci && npm run build'
