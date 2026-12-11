@@ -2567,6 +2567,34 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
   return written === 'treated' ? { outcome: 'treated', recheck } : { outcome: 'not-needed', recheck }
 }
 
+/**
+ * o3d-wetyh — A PERMANENT HELD-RELEASE REFUSAL IS OUTSTANDING WORK, NOT A LOG LINE.
+ *
+ * A hold that nothing can release (its payload cannot be read, or it does not say which connector's chart it was built from) is never
+ * queued: the sweep re-reads it on every run and refuses it again. The recoverable refusal (the enqueue produced no row) was already
+ * recorded in the exception inbox; this, the more permanent debt, was not. Recorded under the kind `sales_invoice_import` (nothing in IMS
+ * raises this posting again, so a person raises it by hand and marks the row handled). The key is derived from the release's own
+ * identity. IMS offers NO "queue the sales invoice from the order" action, and no text here may name one.
+ */
+async function recordPermanentHeldReleaseRefusal(posting: ReturnType<typeof accountingPostingKey>, orderId: string, wcOrder: HeldReleaseOrderRef, invoiceNumber: string, idempotencyKey: string, rowId: string, reason: 'held_release_payload_unreadable' | 'held_release_chart_unknown'): Promise<void> {
+  try {
+    await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
+      kind: 'sales_invoice_import',
+      chartConnector: null,
+      activeConnector: await activeAccountingConnectorForReport(),
+      reason,
+      committed: `WooCommerce order ${wcOrder.externalOrderNumber} is imported and holds invoice number ${invoiceNumber}`,
+      remedy:
+        'No sales invoice will post for this order, and IMS has no action that queues it: the held invoice cannot be released '
+        + (reason === 'held_release_payload_unreadable' ? 'because its payload cannot be read' : 'because it does not record which accounting connector\u2019s chart of accounts it was built from')
+        + ', and the sweep will not change that. Raise the invoice by hand in the books it belongs to, then mark this row handled.',
+      detail: { invoiceNumber, idempotencyKey, shoppingSyncLogId: rowId },
+    })
+  } catch (error) {
+    console.error(`[wc-import] could not record the permanent held-release refusal for ${orderId}:`, error)
+  }
+}
+
 async function releaseHeldWcSalesInvoice(
   orderId: string,
   wcOrder: HeldReleaseOrderRef,
@@ -2588,6 +2616,15 @@ async function releaseHeldWcSalesInvoice(
   }
   if (!row) return 'no-hold'
 
+  // The release's posting identity, ONCE, ahead of every refusal below: the permanent-refusal rows, the in-transaction enqueue and the
+  // recoverable refusal's fallback key all read it, so none of them can name a different posting.
+  const idempotencyKey = `wc-held-sales-invoice:${orderId}:${invoiceNumber}`
+  const releaseIdentity = {
+    type: 'SALES_INVOICE' as const,
+    referenceType: 'SalesOrder',
+    referenceId: orderId,
+    idempotencyKey,
+  }
   if (!isHeldSalesInvoicePayload(row.payload)) {
     // Not releasable and not silently droppable: this order will never be invoiced until somebody
     // acts, so it becomes a FAILED row with a reason rather than a PENDING row nobody reads.
@@ -2607,15 +2644,15 @@ async function releaseHeldWcSalesInvoice(
       level: 'WARNING',
       description:
         `WooCommerce order ${wcOrder.externalOrderNumber} has its invoice number (${invoiceNumber}) but the held accounting `
-        + 'payload could not be read, so the sales invoice was NOT queued. Queue it from the order.',
+        + 'payload could not be read, so the sales invoice was NOT queued and IMS has no action that queues it. The exception inbox item for this order says what is owed.',
       metadata: { connector: 'woocommerce', externalOrderId: wcOrder.externalOrderId, invoiceNumber },
       resolveUser: false,
     }).catch(() => {})
+    await recordPermanentHeldReleaseRefusal(accountingPostingKey(releaseIdentity), orderId, wcOrder, invoiceNumber, idempotencyKey, row.id, 'held_release_payload_unreadable')
     return 'unreadable'
   }
 
   const held: HeldSalesInvoicePayload = row.payload
-  const idempotencyKey = `wc-held-sales-invoice:${orderId}:${invoiceNumber}`
   // o3d-j625 r2 (Codex HIGH 1/HIGH 2) — A HOLD THAT CANNOT NAME ITS CHART IS NOT RELEASED.
   //
   // `chartConnector` is now REQUIRED on the enqueue, and `undefined` here means exactly one thing: the
@@ -2634,8 +2671,8 @@ async function releaseHeldWcSalesInvoice(
       row.id,
       `WooCommerce numbered this invoice ${invoiceNumber}, but this hold was parked before IMS recorded `
       + 'which accounting connector its frozen account codes came from, so releasing it could post one '
-      + 'ledger\u2019s codes into the other\u2019s books. NOTHING was queued and nothing will be: queue the '
-      + 'sales invoice from the order instead.',
+      + 'ledger\u2019s codes into the other\u2019s books. NOTHING was queued and nothing will be, and IMS has no '
+      + 'action that queues it. The exception inbox item for this order says what is owed.',
     )
     if (logFailure) {
       await logActivity({
@@ -2647,11 +2684,12 @@ async function releaseHeldWcSalesInvoice(
         description:
           `WooCommerce order ${wcOrder.externalOrderNumber} has its invoice number (${invoiceNumber}) but the held `
           + 'accounting payload does not say which connector\u2019s chart of accounts it was built from, so the '
-          + 'sales invoice was NOT queued. Queue it from the order.',
+          + 'sales invoice was NOT queued and IMS has no action that queues it. The exception inbox item for this order says what is owed.',
         metadata: { connector: 'woocommerce', externalOrderId: wcOrder.externalOrderId, invoiceNumber },
         resolveUser: false,
       }).catch(() => {})
     }
+    await recordPermanentHeldReleaseRefusal(accountingPostingKey(releaseIdentity), orderId, wcOrder, invoiceNumber, idempotencyKey, row.id, 'held_release_chart_unknown')
     return 'not-queued'
   }
   // NEVER RELEASE A DOCUMENT STAMPED `_taxUnreconciled`: the poster refuses it, so releasing it would mark the hold SYNCED over an invoice that never posts. It stays PENDING with the stamp's reason until a re-import re-evaluates it.
@@ -2697,12 +2735,6 @@ async function releaseHeldWcSalesInvoice(
   const enqueueOutcome: { outcome?: EnqueueOutcomeLike } = {}
   // The release's posting identity, ONCE: the in-transaction enqueue below and the refusal row's fallback key both read it, so
   // the two cannot name different postings. (The payload actually queued is built inside the locked transaction.)
-  const releaseIdentity = {
-    type: 'SALES_INVOICE' as const,
-    referenceType: 'SalesOrder',
-    referenceId: orderId,
-    idempotencyKey,
-  }
   // o3d-j625 r6 (review M1): the release's enqueue identity, ONCE — the enqueue below and the refusal row's
   // fallback key both read it, so the two cannot name different postings.
   try {

@@ -301,7 +301,17 @@ test('o3d-j625 r2: a LEGACY hold that cannot name its chart is NOT released, and
     /which accounting connector its frozen account codes came from/,
     `the row must say what is undecidable about it. Got: ${state.held[0].errorMessage}`,
   )
-  assert.match(state.held[0].errorMessage ?? '', /queue the\s+sales invoice from the order instead/)
+  // o3d-wetyh: the refusal is PERMANENT (nothing in IMS ever queues this invoice), so it is outstanding work in the inbox, not just a log line.
+  assert.doesNotMatch(state.held[0].errorMessage ?? '', /queue the\s+sales invoice from the order/i, 'no remedy may name an action IMS does not offer')
+  assert.match(state.held[0].errorMessage ?? '', /IMS has no\s+action that queues it/)
+  const owed = outstanding()
+  assert.equal(owed.length, 1, `the permanent refusal is selectable as outstanding work. Rows: ${JSON.stringify(state.refusals)}`)
+  assert.equal(owed[0].kind, 'sales_invoice_import', 'a posting nothing in IMS raises again is a manual kind')
+  assert.equal(owed[0].referenceId, 'so-1')
+  assert.doesNotMatch(String(owed[0].remedy), /queue the\s+sales invoice from the order/i)
+  assert.match(String(owed[0].remedy), /by hand/)
+  await sweep()
+  assert.equal(outstanding().length, 1, 'a second sweep does not stack a second row')
 
   // THE CONTROL: the same row WITH a chart releases. Without it this test would pass for a sweep that
   // released nothing at all.

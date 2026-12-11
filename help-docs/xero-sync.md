@@ -3105,7 +3105,10 @@ every one of them is refused rather than mis-routed.
   the account numbers are frozen when the order is imported. A hold parked by an older version of IMS,
   before it recorded which connector those numbers came from, cannot be released automatically: the
   hold stays PENDING, the reason is shown on the row and in the activity log
-  (`sales_invoice_release_failed`), and the remedy is to queue the sales invoice from the order.
+  (`sales_invoice_release_failed`), and the order is listed in the exception inbox as a sales invoice IMS
+  will never queue. IMS has no action that queues the sales invoice from the order: raise the invoice by
+  hand in the books it belongs to (after checking the ledger for it), then mark the inbox item handled.
+  The same applies to a hold whose parked payload cannot be read.
 * **Retrying a refund's accounting.** A refund whose reversals were staged by an older version of IMS,
   before it recorded the chart, cannot be replayed automatically either. **Retry accounting** reports
   the refund as still owing, logs `refund_accounting_replay_unchartered`, and leaves the flag set —
