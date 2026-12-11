@@ -2088,7 +2088,9 @@ function loadPurchaseOrders(run: Run): void {
   //      ordered quantity is not above its received quantity (fully or over received), takes no part in the duplicate check. It is reported further down as
   //      NOT_OPEN, FULLY_RECEIVED or OVER_RECEIVED, never as a duplicate. A finished line repeated in the export cannot block the run.
   //   2. The duplicate check (DUPLICATE_PO_LINE / DUPLICATE_PO_LINE_CONFLICT), over OPEN lines only: a repeated open line still refuses every copy.
-  //   3. The loop below: identity and format checks, status, quantities, NOT_OPEN / OVER_RECEIVED / FULLY_RECEIVED, the product, the supplier, the rate.
+  //   3. The loop below: the order key and supplier checks, then a fully or over received line of an OPEN order is set aside (FULLY_RECEIVED, or with the sub-codes
+  //      FULLY_RECEIVED_SKU_NOT_VALID / FULLY_RECEIVED_COST_NOT_VALID when its SKU or unit cost would have been refused, or OVER_RECEIVED) BEFORE its SKU and unit cost are judged;
+  //      then the SKU, duplicates, status, quantities, unit cost and the rest, then NOT_OPEN, the discount guard, the product, the supplier and the rate.
   // A line whose status or quantities cannot be read is not "known non-open", so it stays in the duplicate check and is rejected for its bad value as before.
   const notOpenBeforeDuplicateCheck = (row: CanonRow): boolean => {
     const v = row.values
@@ -2199,18 +2201,8 @@ function loadPurchaseOrders(run: Run): void {
       run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'NOT_OPEN', `status ${status}: not an open purchase order`)
       continue
     }
+    // Nothing-outstanding lines (fully or over received) were set aside above, before the SKU and cost checks, so a line that reaches here has a quantity still to receive.
     const outstanding = ordered.value.sub(received.value)
-    if (outstanding.lt(0)) {
-      run.find('WARNING', 'PO_OVER_RECEIVED', `order ${v.orderKey} line ${sku.sku}: received ${fmt(received.value)} exceeds ordered ${fmt(ordered.value)}; treated as nothing outstanding`, 'purchase-order-lines', [`${v.orderKey}/${sku.sku}`])
-      run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'OVER_RECEIVED', 'received exceeds ordered: the outstanding quantity is never negative, so nothing is loaded')
-      tally.closed++
-      continue
-    }
-    if (outstanding.isZero()) {
-      run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'FULLY_RECEIVED', 'ordered and received quantities are equal: nothing is outstanding (the received portion stays with the incumbent)')
-      tally.closed++
-      continue
-    }
     // THE LINE DISCOUNT IS NEVER APPLIED (owner ruling 2026-10-26). The export's per-line Discount (%) would have to reduce the unit price; the load takes the price
     // as written, so an OPEN line that carries a discount would import the GROSS price as its unit cost and overstate the order's value, landed cost and stock value
     // (and the reconciliation would compare gross with gross). The line is refused instead. Only a line that is actually imported (open, quantity outstanding) is

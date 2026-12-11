@@ -10,12 +10,12 @@
  *
  * LIMITS (the API documents 30 requests per 60 seconds per key): requests are spaced `minIntervalMs` apart (default 2100 ms, so a full pull stays under the
  * limit and never needs to be refused), a 429 waits the `Retry-After` it names (capped) and tries again, a 5xx or a network error is retried with a doubling
- * delay, and every attempt is bounded: `maxAttempts` per request, a per-request timeout. Pagination is zero-based, pages of up to 50, SORTED BY ID on every list
- * (`sort_by=id`, so a record deleted mid-walk cannot move another across a page boundary unseen), and a list ends at the first empty page or when `count` records are
- * read. A walk is accepted only if it is complete and consistent (`getPaged`): `count` must be the same on every page, ids must rise strictly, no record may repeat, and
- * the records read must equal `count`. The ONE exception is a list the caller names (`allowShortfall`: `/v1/variants`, whose `count` is above what its pages hold, 40 on
- * the real account; the caller proves the list complete another way: per product against `/v1/products/overview`'s `variants_count`). Any other mismatch is refused,
- * never used: the data moved while it was being read, or a page is missing.
+ * delay, and every attempt is bounded: `maxAttempts` per request, a per-request timeout. Pagination is zero-based, pages of up to 50, sorted by id (`sort_by=id`; the
+ * product list is the exception: `sort_by=id` is not honoured on `/v1/products`, whose default order is by id, so no sort is sent there). A list ends at the first empty
+ * page or when `count` records are read, and a walk is accepted only if it is complete and consistent (`getPaged`): `count` must be the same on every page, every record
+ * must have a numeric id, ids must rise strictly, no record may repeat, and the records read must equal `count`. Any mismatch is refused, never used: the data moved while
+ * it was being read, or a page is missing. (The variant list's own `count` includes soft-deleted variants that no page ever returns; the caller asks for
+ * `is_deleted==false`, whose count is exact, instead of tolerating a shortfall.)
  */
 
 export class QoblexReadOnlyError extends Error {}
@@ -52,7 +52,7 @@ export interface QoblexClient {
   /** GET a path (`/v1/...`) with query parameters; returns the parsed JSON. */
   get<T = unknown>(path: string, query?: Record<string, string | number>): Promise<T>
   /** GET every page of a list endpoint whose records are under `field` and whose total is `count`. */
-  getPaged<T = unknown>(path: string, field: string, query?: Record<string, string | number>, options?: { allowShortfall?: boolean; sortBy?: string | null }): Promise<{ records: T[]; pages: number; count: number; shortfall: number }>
+  getPaged<T = unknown>(path: string, field: string, query?: Record<string, string | number>, options?: { sortBy?: string | null }): Promise<{ records: T[]; pages: number; count: number }>
   /** GET every page of an offset-paged list (`offset`, the records under `data`, the total in `total_count`); refused unless it adds up exactly. */
   getOffsetPaged<T = unknown>(path: string, query?: Record<string, string | number>): Promise<{ records: T[]; pages: number; count: number }>
   /** How many HTTP requests were sent, retries included. */
@@ -87,7 +87,7 @@ function assertIdsRiseStrictly(path: string, records: unknown[]): void {
   let previous: number | null = null
   for (const record of records) {
     const id = (record as { id?: unknown } | null)?.id
-    if (typeof id !== 'number') continue
+    if (typeof id !== 'number') throw new QoblexInconsistentError(`GET ${path}: a record has no numeric id, so the walk cannot be checked. Nothing was used.`)
     if (previous !== null && id === previous) throw new QoblexInconsistentError(`GET ${path}: record ${id} was read twice; the data changed while it was read. Nothing was used; run it again.`)
     if (previous !== null && id < previous) throw new QoblexInconsistentError(`GET ${path}: records are not in id order (${id} after ${previous}). Nothing was used; run it again.`)
     previous = id
@@ -164,7 +164,7 @@ export function createQoblexClient(options: QoblexClientOptions): QoblexClient {
 
   return {
     get: async <T>(path: string, query?: Record<string, string | number>) => (await send('GET', path, query)) as T,
-    async getPaged<T>(path: string, field: string, query: Record<string, string | number> = {}, options: { allowShortfall?: boolean; sortBy?: string | null } = {}) {
+    async getPaged<T>(path: string, field: string, query: Record<string, string | number> = {}, options: { sortBy?: string | null } = {}) {
       const records: T[] = []
       let count: number | null = null
       let pages = 0
@@ -184,8 +184,8 @@ export function createQoblexClient(options: QoblexClientOptions): QoblexClient {
       if (count === null) throw new QoblexInconsistentError(`GET ${path}: no page was read`)
       assertIdsRiseStrictly(path, records)
       if (records.length > count) throw new QoblexInconsistentError(`GET ${path}: the list said ${count} records and the walk read ${records.length}; the data changed while it was read. Nothing was used; run it again.`)
-      if (records.length < count && options.allowShortfall !== true) throw new QoblexInconsistentError(`GET ${path}: the list said ${count} records and the walk read ${records.length}; a record was missed (deleted or moved during the walk, or a page is missing). Nothing was used; run it again.`)
-      return { records, pages, count, shortfall: count - records.length }
+      if (records.length < count) throw new QoblexInconsistentError(`GET ${path}: the list said ${count} records and the walk read ${records.length}; a record was missed (deleted or moved during the walk, or a page is missing). Nothing was used; run it again.`)
+      return { records, pages, count }
     },
     async getOffsetPaged<T>(path: string, query: Record<string, string | number> = {}) {
       const records: T[] = []

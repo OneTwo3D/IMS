@@ -16,12 +16,12 @@
  *     confirmed in the zero-cost list is written 0.
  *   - Untracked variants (`is_tracked` false) are written `non-inventory`: they hold no stock of their own.
  *   - Name: the variant's `name` (checked against a real export: it equals the Product column for simple and variant rows alike; `product_name` is only the parent's).
- *   - Product Type: the variant's `product_type` (`simple`, `variable`); an absent type is `Unknown`, which the map rejects for an owner decision. Bundles and
- *     bills of materials are `simple` here, exactly as the stock report has them: the bundles file carries their type.
+ *   - Product Type: the variant's `product_type` (`simple`, `variable`); an absent type is `Unknown`, which the map rejects for an owner decision. A bill
+ *     of materials is `simple` here, exactly as the stock report has it (bundles are not in the stock report): the bundles file carries the type of both.
  *   - State: `Archived` when the product is archived (`is_archived`, or status `archived`), `Active` for status `active`; any other status (`draft`) is
- *     passed through as written, which the map rejects. A `Deleted` product is not listed by the API at all, so there is nothing to skip.
- *   - Moving Average Cost: the API's float, rounded to 4 decimal places like the export (the export has never shown more). The API has no blank cost: a product
- *     with no cost reads 0, where the export left the cell blank, so a positive quantity at no cost is the ZERO_COST_OPENING_STOCK warning, not MISSING_UNIT_COST.
+ *     passed through as written, which the map rejects. A `Deleted` product or variant is not listed by the API at all, so there is nothing to skip.
+ *   - Moving Average Cost: the API's float, rounded to 4 decimal places like the export (the export has never shown more). The API has no blank cost (a product with
+ *     no cost reads 0, and the export's blank and its explicit 0 cannot be told apart), so see `Cost` above: stock with no cost is a blank cell.
  *   - Warehouses: the account's locations of type `Warehouse`, one block each, in name order, labelled with the location's name (the export's own labels). The
  *     all-warehouses total is the variant's `quantity`, so stock held in a location that has no block (a billing location, a seventh warehouse) breaks the
  *     reconciliation exactly as it does in the export.
@@ -29,7 +29,8 @@
  *     date agrees), rendered `ddd, MMM D YYYY`.
  *   - Incoming stock: every line of open (`Open`) regular purchase orders (the reader sets aside a fully received one). Status:
  *     receiving `Pending` is `Approved`, `PartiallyReceived` and `FullyReceived` are `PartiallyReceived`; any other combination is passed through as `Open/<receiving status>`
- *     for the map to refuse. Draft, Closed, freight and drop-ship orders are not part of the report and are counted, not loaded.
+ *     for the map to refuse. Draft, Closed, Cancelled, Deleted, freight and drop-ship orders are not part of the report and are counted, not loaded. A quantity the API
+ *     leaves null is written as a BLANK cell (the reader refuses it, BAD_QTY), never as 0.
  *   - Contacts: `business_type` `Wholesale` is `Wholesale`, `Retailer` is `Retail`; the purchase tax class is the class NAME of `purchase_tax_class_id`.
  */
 import { serializeCsv } from '../csv'
@@ -149,7 +150,6 @@ export function decimalText(value: number | null | undefined): string {
   return text === '-0' ? '0' : text
 }
 
-/** Moving average cost the way the export prints it: at most 4 decimal places (round half away from zero), no trailing zeros. Absent stays blank. */
 /** A stock quantity the way the report prints it: six decimal places (`15.000000`). Absent stays blank. */
 export function quantityText(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return ''
@@ -170,6 +170,7 @@ export function weightText(value: number | null | undefined, unit: string | null
   return out === '-0' ? '0' : out
 }
 
+/** Moving average cost the way the export prints it: at most 4 decimal places (round half away from zero), no trailing zeros. Absent stays blank. */
 export function costText(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return ''
   const scaled = Math.round(Math.abs(Number(value.toPrecision(15))) * 10000) / 10000
@@ -281,10 +282,11 @@ export function buildBundles(pull: QoblexPull): NativeFile {
   for (const variant of pull.variants) {
     const lineType = BUNDLE_LINE_TYPE[text(variant.type)]
     if (lineType === undefined) continue
-    // A bundle or BOM whose product is archived or not listed is not loaded as a KIT or BOM: counted, for the owner to see.
+    // A bundle (kit) whose product is archived or not listed is not loaded as a KIT. A bill of materials is kept whatever its product's state (the stock report lists it, and the
+    // reader keeps its Archived state when the bundles file supersedes its row), unless its product is not listed at all: counted, for the owner to see.
     const product = productsById.get(variant.product_id ?? -1)
     if (!product) { excluded.bundleWithoutProduct = (excluded.bundleWithoutProduct ?? 0) + 1; continue }
-    if (productStateText(product) !== 'Active') { excluded.bundleNotActive = (excluded.bundleNotActive ?? 0) + 1; continue }
+    if (lineType === 'Bundle' && productStateText(product) !== 'Active') { excluded.bundleNotActive = (excluded.bundleNotActive ?? 0) + 1; continue }
     rows.push([text(variant.name), text(variant.sku), '', quantityText(variant.quantity), '', '', costText(variant.moving_average_cost), weightText(variant.weight, variant.weight_unit), lineType])
     for (const component of variant.components ?? []) {
       rows.push([text(component.variant?.name), text(component.variant?.sku), decimalText(component.quantity), '', '', '', '', '', 'Part'])
@@ -310,9 +312,19 @@ export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milL
   const supplier = pull.suppliers.find((s) => s.id === order.supplier?.id)
   if (!supplier || text(order.currency) === '' || text(order.currency) !== text(supplier.currency)) reasons.push('CurrencyNotSupplierCurrency')
   const lineDiscount = (order.line_items ?? []).reduce((sum, l) => sum + (l.quantity ?? 0) * (l.price ?? 0) * ((l.discount ?? 0) / 100), 0)
-  if (order.total_discount !== null && order.total_discount !== undefined && Math.abs(order.total_discount - lineDiscount) > 0.01) reasons.push('OrderDiscount')
+  // each line's discount may be rounded by Qoblex to the cent: the tolerance is a cent plus half a cent per line
+  if (order.total_discount !== null && order.total_discount !== undefined && Math.abs(order.total_discount - lineDiscount) > 0.01 + 0.005 * (order.line_items ?? []).length) reasons.push('OrderDiscount')
   if (milLocationId === null || order.shipping_location_id !== milLocationId) reasons.push('NotShippedToMIL1')
   return reasons
+}
+
+/** Order statuses that are not an open order, and the counter each is booked under. Anything else is passed through for the status list to refuse. */
+export const NON_OPEN_ORDER_STATUSES: Record<string, string> = { Draft: 'draftOrder', Closed: 'closedOrder', Cancelled: 'cancelledOrder', Canceled: 'cancelledOrder', Deleted: 'deletedOrder' }
+
+/** A line has a quantity still to receive, or its quantities are not both numbers (then it is not set aside: the reader refuses it). */
+export function lineStillOpen(line: ApiPurchaseOrderLine): boolean {
+  if (typeof line.quantity !== 'number' || typeof line.received_quantity !== 'number') return true
+  return line.quantity > line.received_quantity
 }
 
 export function buildIncomingStock(pull: QoblexPull): NativeFile {
@@ -324,11 +336,13 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
   const count = (reason: string) => { excluded[reason] = (excluded[reason] ?? 0) + 1 }
   for (const order of pull.purchaseOrders) {
     const lines = order.line_items ?? []
-    if (order.status === 'Draft') { if (lines.length > 0) count('draftOrder'); continue }
-    if (order.status === 'Closed') { if (lines.length > 0) count('closedOrder'); continue }
+    const nonOpen = NON_OPEN_ORDER_STATUSES[text(order.status)]
+    if (nonOpen !== undefined) { if (lines.length > 0) count(nonOpen); continue }
     if (order.type === 'FreightPO') { if (lines.length > 0) count('freightOrder'); continue }
     if (order.type === 'DropShipPo') { if (lines.length > 0) count('dropShipOrder'); continue }
-    const outstanding = lines.some((l) => (l.quantity ?? 0) > (l.received_quantity ?? 0))
+    if (order.status === 'Open' && lines.length === 0) count('openOrderWithoutLines')
+    // A line whose quantity is unknown (null) is judged as still open, so the order is checked and the reader refuses the line (BAD_QTY).
+    const outstanding = lines.some((l) => lineStillOpen(l))
     const refusals = outstanding ? incomingRefusals(order, pull, mil?.id ?? null) : []
     const status = refusals.length > 0 ? `Open/Refused:${refusals.join('+')}` : incomingStatusText(order)
     for (const line of lines) {
@@ -337,7 +351,7 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
       // Every line of an open order is written, fully received ones too: the reader sets those aside and reports them.
       rows.push([
         text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), status,
-        decimalText(line.quantity ?? 0), decimalText(line.received_quantity ?? 0), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference),
+        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference),
       ])
     }
   }

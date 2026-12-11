@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
-import { renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
+import { lineStillOpen, renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
 
 export interface CliIo {
@@ -108,7 +108,7 @@ function parseArgs(argv: string[]): Args {
     else if (arg === '--max-purchase-tax-rate') args.maxPurchaseTaxRate = value()
     else if (arg === '--allow-origin') args.allowOrigins.push(value())
     else if (arg === '--verify') args.verify = value()
-    else throw new UsageError(`unknown argument ${JSON.stringify(arg.split('=')[0])} (credentials are never accepted on the command line: set ${QOBLEX_ENV_KEYS.key} and ${QOBLEX_ENV_KEYS.url} in the environment)`)
+    else throw new UsageError(`unknown argument ${arg.startsWith('--') ? JSON.stringify(arg.split('=')[0]) : `at position ${i + 1} (its value is not echoed)`} (credentials are never accepted on the command line: set ${QOBLEX_ENV_KEYS.key} and ${QOBLEX_ENV_KEYS.url} in the environment)`)
   }
   if (args.help) return args
   if (args.verify !== null) {
@@ -127,19 +127,19 @@ function originOf(raw: string): string {
   try {
     return new URL(raw).origin
   } catch {
-    throw new UsageError(`${JSON.stringify(raw)} is not an origin`)
+    throw new UsageError('--allow-origin is not an origin (its value is not echoed)')
   }
 }
 
-interface EndpointRecord { path: string; records: number; pages: number; requests: number; apiCount?: number }
+interface EndpointRecord { path: string; records: number; pages: number; requests: number }
 
 /** Reads everything the four exports carry. Every call is a GET through the read-only client. */
-export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPull; endpoints: EndpointRecord[] }> {
+export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPull; endpoints: EndpointRecord[]; deletedVariantsNotListed: number }> {
   const endpoints: EndpointRecord[] = []
-  const measure = async <T>(label: string, run: () => Promise<{ records: T[]; pages: number; count?: number }>): Promise<T[]> => {
+  const measure = async <T>(label: string, run: () => Promise<{ records: T[]; pages: number }>): Promise<T[]> => {
     const before = client.requestCount()
     const result = await run()
-    endpoints.push({ path: label, records: result.records.length, pages: result.pages, requests: client.requestCount() - before, ...(result.count !== undefined && result.count !== result.records.length ? { apiCount: result.count } : {}) })
+    endpoints.push({ path: label, records: result.records.length, pages: result.pages, requests: client.requestCount() - before })
     return result.records
   }
   const list = async <T>(label: string, pathName: string): Promise<T[]> => measure<T>(label, async () => {
@@ -150,8 +150,12 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
   const locations = await list<ApiLocation>('/v1/account/locations', '/v1/account/locations')
   const taxClasses = await list<ApiTaxClass>('/v1/tax_classes', '/v1/tax_classes')
   const products = await measure<ApiProduct>('/v1/products', () => client.getPaged<ApiProduct>('/v1/products', 'products', {}, { sortBy: null }))
-  // The variant list's count is above what its pages hold (the real account: 40), so completeness is proved per product against the overview instead (below).
-  const variants = await measure<ApiVariant>('/v1/variants', () => client.getPaged<ApiVariant>('/v1/variants', 'variants', { expand: 'locations,components' }, { allowShortfall: true }))
+  // The unfiltered variant count includes soft-deleted variants no page returns (the real account: 2215 against 2175, and `is_deleted==true` counts exactly those 40, listing none), so the
+  // walk asks for `is_deleted==false`, whose count is exact. Deleted variants are not loaded (the export's Deleted state is skipped): the count is recorded and printed.
+  const variants = await measure<ApiVariant>('/v1/variants', () => client.getPaged<ApiVariant>('/v1/variants', 'variants', { expand: 'locations,components', filters: 'is_deleted==false' }))
+  const deletedProbe = await client.get<{ count?: unknown; variants?: unknown }>('/v1/variants', { filters: 'is_deleted==true', page: 0 })
+  if (typeof deletedProbe.count !== 'number') throw new QoblexApiError('GET /v1/variants: the deleted-variant probe has no count', 200, '/v1/variants')
+  const deletedVariantsNotListed = deletedProbe.count
   const overview = await measure<{ id: number; variants_count?: number | null }>('/v1/products/overview', () => client.getOffsetPaged<{ id: number; variants_count?: number | null }>('/v1/products/overview'))
   assertVariantsComplete(products, variants, overview)
   const purchaseOrders = await measure<ApiPurchaseOrder>('/v1/purchase_orders', () => client.getPaged<ApiPurchaseOrder>('/v1/purchase_orders', 'lines', { expand: 'supplier' }))
@@ -165,7 +169,14 @@ export async function pullQoblex(client: QoblexClient): Promise<{ pull: QoblexPu
     suppliers.push({ ...entry, ...detail })
   }
   endpoints.push({ path: '/v1/suppliers/{id}', records: suppliers.filter((s) => s.is_deleted !== true).length, pages: 0, requests: client.requestCount() - before })
-  return { pull: { locations, taxClasses, products, variants, suppliers, purchaseOrders }, endpoints }
+  assertOpenOrdersHaveLines(purchaseOrders)
+  return { pull: { locations, taxClasses, products, variants, suppliers, purchaseOrders }, endpoints, deletedVariantsNotListed }
+}
+
+/** An open order that is not fully received but lists no line cannot be told from a list that lost them: refused, never loaded as an order with nothing to receive. */
+export function assertOpenOrdersHaveLines(orders: ApiPurchaseOrder[]): void {
+  const bad = orders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo' && o.receiving_status !== 'FullyReceived' && (o.line_items ?? []).length === 0).length
+  if (bad > 0) throw new QoblexInconsistentError(`${bad} open purchase order(s) that are not fully received list no line items, so their lines may have been lost. Nothing was used; run it again`)
 }
 
 /**
@@ -185,23 +196,35 @@ export function assertVariantsComplete(products: ApiProduct[], variants: ApiVari
   if (problems.length > 0) throw new QoblexInconsistentError(`the variant list is not complete or not consistent (${problems.join('; ')}). Nothing was used; run it again`)
 }
 
-/** Something in Qoblex changed after the pull began: a variant's stock or data, or a purchase order. A snapshot is a point in time, so it is refused rather than used. */
-export function changedDuringPull(pull: QoblexPull, pulledAtMs: number): { variants: number; purchaseOrders: number } {
-  const late = (iso: string | null | undefined) => typeof iso === 'string' && iso !== '' && !Number.isNaN(Date.parse(iso)) && Date.parse(iso) >= pulledAtMs
-  return {
-    variants: pull.variants.filter((v) => late(v.stock_changed_at) || late(v.last_updated_time)).length,
-    purchaseOrders: pull.purchaseOrders.filter((o) => late(o.last_updated_at)).length,
+const HAS_ZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i
+
+/**
+ * Something in Qoblex changed after the pull began: a variant's stock or data, or a purchase order. A snapshot is a point in time, so it is refused rather than used.
+ * A timestamp that is present but cannot be read (not a date, or no zone) cannot be compared and is counted as `invalid`; `variantsWithTimestamp` lets the caller refuse a pull
+ * in which no variant carries any timestamp at all (the check would then be vacuous).
+ */
+export function changedDuringPull(pull: QoblexPull, pulledAtMs: number): { variants: number; purchaseOrders: number; invalid: number; variantsWithTimestamp: number } {
+  let invalid = 0
+  const present = (iso: string | null | undefined) => iso !== null && iso !== undefined && iso !== ''
+  const late = (iso: string | null | undefined): boolean => {
+    if (!present(iso)) return false
+    if (typeof iso !== 'string' || Number.isNaN(Date.parse(iso)) || !HAS_ZONE.test(iso)) { invalid++; return false }
+    return Date.parse(iso) >= pulledAtMs
   }
+  const variants = pull.variants.filter((v) => { const a = late(v.stock_changed_at); const b = late(v.last_updated_time); return a || b }).length
+  const purchaseOrders = pull.purchaseOrders.filter((o) => late(o.last_updated_at)).length
+  const variantsWithTimestamp = pull.variants.filter((v) => present(v.stock_changed_at) || present(v.last_updated_time)).length
+  return { variants, purchaseOrders, invalid, variantsWithTimestamp }
 }
 
 /** What the pulled lists say about each other: a truncated variant walk would leave products with no variant. Recorded, not judged (the readers judge what they read). */
 export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> = new Set()): { productsWithoutListedVariant: number; variantsWithoutProduct: number; unknownProductTypeSkus: string[]; untrackedVariants: number; blankCostWithStock: number; zeroCostSkusApplied: string[]; zeroCostSkusUnused: string[]; fullyReceivedVariantNotListed: number; fullyReceivedCostNotValid: number } {
   const productIds = new Set(pull.products.map((p) => p.id))
   const variantProducts = new Set(pull.variants.map((v) => v.product_id))
-  const noCostWithStock = pull.variants.filter((v) => v.type !== 'bundle' && (v.moving_average_cost === null || v.moving_average_cost === undefined || v.moving_average_cost === 0) && (v.quantity ?? 0) !== 0)
+  const noCostWithStock = pull.variants.filter((v) => v.type !== 'bundle' && v.is_tracked !== false && (v.moving_average_cost === null || v.moving_average_cost === undefined || v.moving_average_cost === 0) && (v.quantity ?? 0) !== 0)
   // Fully received lines of open orders are set aside by the reader whatever their SKU or price; these two counts keep the ones it would otherwise have refused visible.
   const variantIds = new Set(pull.variants.map((v) => v.id))
-  const received = pull.purchaseOrders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo').flatMap((o) => (o.line_items ?? []).filter((l) => (l.quantity ?? 0) <= (l.received_quantity ?? 0)))
+  const received = pull.purchaseOrders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo').flatMap((o) => (o.line_items ?? []).filter((l) => !lineStillOpen(l)))
   const fullyReceivedVariantNotListed = received.filter((l) => !(l.product_variant?.sku) && !variantIds.has(l.product_variant?.id ?? -1)).length
   const fullyReceivedCostNotValid = received.filter((l) => typeof l.price === 'number' && (decimalText(l.price).split('.')[1] ?? '').length > 6).length
   const applied = noCostWithStock.filter((v) => zeroCostSkus.has(v.sku ?? '')).map((v) => v.sku ?? '').sort()
@@ -210,7 +233,8 @@ export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> 
     variantsWithoutProduct: pull.variants.filter((v) => v.product_id === null || v.product_id === undefined || !productIds.has(v.product_id)).length,
     // The products the reader will refuse as an Unknown product type (an owner decision), listed here so the owner has them before the dry run.
     unknownProductTypeSkus: pull.variants.filter((v) => productTypeText(v) === 'Unknown').map((v) => v.sku ?? '').sort(),
-    untrackedVariants: pull.variants.filter((v) => v.is_tracked === false).length,
+    // Variants written as non-inventory because they are untracked (one with no product type stays Unknown, for the owner).
+    untrackedVariants: pull.variants.filter((v) => v.is_tracked === false && productTypeText(v) === 'non-inventory').length,
     // Variants with stock and no cost: written with a BLANK cost (the reader refuses them) unless the owner listed the SKU.
     blankCostWithStock: noCostWithStock.length - applied.length,
     zeroCostSkusApplied: applied,
@@ -223,7 +247,7 @@ export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> 
 export interface SnapshotFiles { files: Array<{ name: string; text: string }>; provenance: Record<string, unknown>; manifest: Record<string, unknown> }
 
 /** Pure: the files of a snapshot (everything but the directory handling), so a test can compare them without a filesystem. */
-export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; zeroCostSkus?: ReadonlySet<string>; zeroCostSkusFileSha256?: string | null; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'; name: string; text: string }> }): SnapshotFiles {
+export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; deletedVariantsNotListed?: number; zeroCostSkus?: ReadonlySet<string>; zeroCostSkusFileSha256?: string | null; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'; name: string; text: string }> }): SnapshotFiles {
   const native = renderNative(input.pull, { zeroCostSkus: input.zeroCostSkus })
   const files: Array<{ name: string; text: string }> = []
   for (const entry of Object.values(QOBLEX_NATIVE_MAP_FILES)) files.push({ name: entry.file, text: entry.text })
@@ -261,6 +285,7 @@ export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointReco
     },
     crossChecks: crossChecks(input.pull, input.zeroCostSkus),
     zeroCostSkusFileSha256: input.zeroCostSkusFileSha256 ?? null,
+    deletedVariantsNotListed: input.deletedVariantsNotListed ?? 0,
     rows: { 'stock-on-hand': native['stock-on-hand'].rows, bundles: native.bundles.rows, 'incoming-stock': native['incoming-stock'].rows, contacts: native.contacts.rows },
     excluded: { 'stock-on-hand': native['stock-on-hand'].excluded, bundles: native.bundles.excluded, 'incoming-stock': native['incoming-stock'].excluded, contacts: native.contacts.excluded },
     files: hashed.map((f) => ({ name: f.name, sha256: sha256Hex(f.text), bytes: Buffer.byteLength(f.text) })),
@@ -398,6 +423,10 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
   }
 
   const changed = changedDuringPull(pulled.pull, Date.parse(pulledAt))
+  if (changed.invalid > 0 || (pulled.pull.variants.length > 0 && changed.variantsWithTimestamp === 0)) {
+    io.stderr(`first-load-qoblex-snapshot: the point-in-time check cannot be made (${changed.invalid} timestamp(s) are present but unreadable or have no zone; ${changed.variantsWithTimestamp} of ${pulled.pull.variants.length} variants carry a timestamp). Nothing was written.\n`)
+    return QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED
+  }
   if (changed.variants > 0 || changed.purchaseOrders > 0) {
     io.stderr(`first-load-qoblex-snapshot: Qoblex changed during the pull (${changed.variants} variant(s) with stock or data changed, ${changed.purchaseOrders} purchase order(s) updated after ${pulledAt}). A snapshot is a point in time: keep Qoblex quiet while it runs. Nothing was written.\n`)
     return QOBLEX_SNAPSHOT_EXIT_CODES.REFUSED
@@ -405,7 +434,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
 
   const snapshot = buildSnapshot({
     pull: pulled.pull, endpoints: pulled.endpoints, pulledAt, asOf: args.asOf ?? londonToday(now()), origin: new URL(baseUrl).origin,
-    requests: client.requestCount(), maxPurchaseTaxRate: args.maxPurchaseTaxRate, imsFiles, zeroCostSkus, zeroCostSkusFileSha256: zeroCostSha,
+    requests: client.requestCount(), maxPurchaseTaxRate: args.maxPurchaseTaxRate, imsFiles, zeroCostSkus, zeroCostSkusFileSha256: zeroCostSha, deletedVariantsNotListed: pulled.deletedVariantsNotListed,
   })
   const written: string[] = []
   try {
@@ -428,9 +457,10 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
     `first-load-qoblex-snapshot: wrote ${out}\n` +
     `  requests ${client.requestCount()} (GET only); ` + pulled.endpoints.map((e) => `${e.path} ${e.records}`).join(', ') + '\n' +
     `  rows: ` + Object.entries(rows).map(([k, v]) => `${k} ${v}`).join(', ') + '\n' +
-    `  products with no product type (the reader refuses them as Unknown, for an owner decision): ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[] }).unknownProductTypeSkus.length}\n` +
-    `  variants with stock and no cost, written with a blank cost (refused by the reader unless listed with --zero-cost-skus): ${(snapshot.provenance.crossChecks as { blankCostWithStock: number }).blankCostWithStock}; untracked variants written as non-inventory: ${(snapshot.provenance.crossChecks as { untrackedVariants: number }).untrackedVariants}\n` +
-    (pulled.endpoints.some((e) => e.apiCount !== undefined) ? `  note: ` + pulled.endpoints.filter((e) => e.apiCount !== undefined).map((e) => `${e.path} lists ${e.records} records and reports a count of ${e.apiCount}`).join('; ') + ` (recorded in ${PROVENANCE_FILE})\n` : '') +
+    `  variants with no product type (the reader refuses each as Unknown, for an owner decision): ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).unknownProductTypeSkus.length}\n` +
+    `  tracked variants with stock and no cost, written with a BLANK cost (the reader refuses each unless listed with --zero-cost-skus): ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).blankCostWithStock}; untracked variants written as non-inventory: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).untrackedVariants}\n` +
+    `  soft-deleted variants the API counts but never lists (not loaded, like the export's Deleted state): ${pulled.deletedVariantsNotListed}\n` +
+    ((snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.length > 0 ? `  WARNING: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.length} SKU(s) in the --zero-cost-skus list matched no variant with stock and no cost: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.join(', ')}\n` : '') +
     `  next: npm run first-load:prepare -- --manifest ${path.join(out, MANIFEST_FILE)} --dry-run\n`,
   )
   return QOBLEX_SNAPSHOT_EXIT_CODES.OK
