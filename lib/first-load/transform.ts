@@ -2133,6 +2133,22 @@ function loadPurchaseOrders(run: Run): void {
     if (hasInvisibleKeyChars(v.orderKey)) { reject('KEY_HAS_INVISIBLE_CHARS', 'orderKey contains a control, space-like or zero-width character, which makes visually equal references differ'); continue }
     if (v.orderKey.startsWith('#')) { reject('KEY_STARTS_WITH_HASH', 'the importers\' CSV reader silently skips a row whose first value starts with "#"'); continue }
     if (v.supplierName === '') { reject('MISSING_SUPPLIER', 'supplierName is empty'); continue }
+    // A FULLY (or over) RECEIVED line of an open order is SET ASIDE FIRST, before the SKU and unit cost are judged: nothing of it is loaded, so a SKU the catalogue no
+    // longer lists or a price the importer could not hold must not block the run. It is still counted, with the reason it would otherwise have been refused for.
+    if ((v.status === '' ? 'OPEN' : v.status.toUpperCase()) === 'OPEN') {
+      const orderedEarly = parseDecimal(v.qtyOrdered, 'qtyOrdered', NUMERIC_LIMITS.lineQty)
+      const receivedEarly = parseDecimal(v.qtyReceived, 'qtyReceived', NUMERIC_LIMITS.lineQty)
+      if (orderedEarly.ok && receivedEarly.ok && orderedEarly.value.sub(receivedEarly.value).lte(0)) {
+        const costEarly = parseDecimal(v.unitCostForeign, 'unitCostForeign', NUMERIC_LIMITS.unitCost)
+        const over = orderedEarly.value.sub(receivedEarly.value).lt(0)
+        if (over) run.find('WARNING', 'PO_OVER_RECEIVED', `order ${v.orderKey} line ${sku.ok ? sku.sku : v.sku}: received ${fmt(receivedEarly.value)} exceeds ordered ${fmt(orderedEarly.value)}; treated as nothing outstanding`, 'purchase-order-lines', [`${v.orderKey}/${sku.ok ? sku.sku : v.sku}`])
+        const code = over ? 'OVER_RECEIVED' : !sku.ok ? 'FULLY_RECEIVED_SKU_NOT_VALID' : !costEarly.ok ? 'FULLY_RECEIVED_COST_NOT_VALID' : 'FULLY_RECEIVED'
+        const note = !sku.ok ? ` (set aside without judging its SKU: ${sku.reason})` : !costEarly.ok ? ` (set aside without judging its unit cost: ${costEarly.reason})` : ''
+        run.add('purchase-order-lines', row.line, label, 'EXCLUDED', code, `ordered and received quantities leave nothing outstanding (the received portion stays with the incumbent)${note}`)
+        tally.closed++
+        continue
+      }
+    }
     if (!sku.ok) { reject('BAD_SKU', sku.reason); continue }
     const dup = dupInfo.get(row)
     if (dup) {

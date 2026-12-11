@@ -13,7 +13,7 @@ import {
   DEFAULT_MAX_ATTEMPTS, QOBLEX_KEY_HEADER, QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, assertReadOnlyMethod, createQoblexClient, defaultTransport, normaliseBaseUrl,
   type QoblexTransport,
 } from '../../lib/first-load/qoblex-api/client.ts'
-import { MANIFEST_FILE, NATIVE_FILE_NAMES, assertVariantsComplete, changedDuringPull, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
+import { MANIFEST_FILE, NATIVE_FILE_NAMES, assertVariantsComplete, crossChecks, changedDuringPull, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
 import { QOBLEX_BUNDLES_MAP, QOBLEX_CONTACTS_MAP, QOBLEX_INCOMING_STOCK_MAP, QOBLEX_STOCK_ON_HAND_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
 import {
   businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, weightText, exportDateText, costCell, incomingRefusals, incomingStatusText, productStateText, renderNative, type QoblexPull,
@@ -447,7 +447,7 @@ test('the command pulls with GET requests only, writes native files, maps, a pre
   assert.deepEqual(provenance.endpoints.map((e: { path: string; records: number }) => [e.path, e.records]), [
     ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/products/overview', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
   ])
-  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [] })
+  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [], fullyReceivedVariantNotListed: 0, fullyReceivedCostNotValid: 0 })
   assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 4, contacts: 3 })
   assert.ok(!JSON.stringify(provenance).includes(SECRET))
   // a sha256 for every file but the record itself, and --verify agrees
@@ -771,4 +771,39 @@ test('--non-stock-skus: the owner\'s decision list is copied into the run and na
   const result = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
   assert.ok(!result.stdout.includes('| products | REJECTED | UNMAPPED_VALUE |'), 'the Unknown product is no longer refused')
   assert.ok(!result.stdout.includes('UNLISTED_ROW_KIND'))
+})
+
+test('a fully received line is set aside whatever its SKU or price, and counted by what it would have been refused for; an open line keeps every check', async () => {
+  const run = async (edit: (text: string) => string) => {
+    const dir = equivalentCsvDir()
+    const file = path.join(dir, 'incoming-stock.csv')
+    const before = readFileSync(file, 'utf8')
+    const after = edit(before)
+    assert.notEqual(after, before, 'precondition not reached: the edit changed the file')
+    writeFileSync(file, after)
+    return (await prepare(path.join(dir, 'manifest.json'), ['--dry-run'])).stdout
+  }
+  // SYN-3002 is the fixture's fully received line (5 of 5); SYN-3001 is open (4 of 10)
+  const noSku = await run((t) => t.replace('"Synthetic SYN-3002","SYN-3002"', '"Synthetic SYN-3002",""'))
+  assert.ok(noSku.includes('| purchase-order-lines | EXCLUDED | FULLY_RECEIVED_SKU_NOT_VALID | 1 |'))
+  assert.ok(!noSku.includes('| purchase-order-lines | REJECTED | BAD_SKU |'), 'a set-aside line never blocks')
+  const badCost = await run((t) => t.replace('"Wed, Oct 14 2026","PO901","PartiallyReceived","5","5","0.2"', '"Wed, Oct 14 2026","PO901","PartiallyReceived","5","5","0.123456789"'))
+  assert.ok(badCost.includes('| purchase-order-lines | EXCLUDED | FULLY_RECEIVED_COST_NOT_VALID | 1 |'))
+  assert.ok(!badCost.includes('BAD_UNIT_COST'))
+  const plain = await run((t) => t.replace('"5","5","0.2"', '"5","5","0.21"'))
+  assert.ok(plain.includes('| purchase-order-lines | EXCLUDED | FULLY_RECEIVED | 1 |'))
+  // the same faults on a line that still has a quantity to receive are refused, unchanged
+  const openNoSku = await run((t) => t.replace('"Synthetic SYN-3001","SYN-3001"', '"Synthetic SYN-3001",""'))
+  assert.ok(openNoSku.includes('| purchase-order-lines | REJECTED | BAD_SKU | 1 |'))
+  const openBadCost = await run((t) => t.replace('"10","4","0.4"', '"10","4","0.123456789"'))
+  assert.ok(openBadCost.includes('| purchase-order-lines | REJECTED | BAD_UNIT_COST | 1 |'))
+})
+
+test('the snapshot counts the fully received lines whose variant is not listed or whose price the importer could not hold', () => {
+  const pull = loadPull()
+  pull.purchaseOrders[1].line_items![1].product_variant = { id: 999999 }
+  pull.purchaseOrders[1].line_items![1].price = 0.123456789
+  const checks = crossChecks(pull)
+  assert.equal(checks.fullyReceivedVariantNotListed, 1)
+  assert.equal(checks.fullyReceivedCostNotValid, 1)
 })

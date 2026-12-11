@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
-import { renderNative, exportDateText, productTypeText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
+import { renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
 
 export interface CliIo {
@@ -195,10 +195,15 @@ export function changedDuringPull(pull: QoblexPull, pulledAtMs: number): { varia
 }
 
 /** What the pulled lists say about each other: a truncated variant walk would leave products with no variant. Recorded, not judged (the readers judge what they read). */
-export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> = new Set()): { productsWithoutListedVariant: number; variantsWithoutProduct: number; unknownProductTypeSkus: string[]; untrackedVariants: number; blankCostWithStock: number; zeroCostSkusApplied: string[]; zeroCostSkusUnused: string[] } {
+export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> = new Set()): { productsWithoutListedVariant: number; variantsWithoutProduct: number; unknownProductTypeSkus: string[]; untrackedVariants: number; blankCostWithStock: number; zeroCostSkusApplied: string[]; zeroCostSkusUnused: string[]; fullyReceivedVariantNotListed: number; fullyReceivedCostNotValid: number } {
   const productIds = new Set(pull.products.map((p) => p.id))
   const variantProducts = new Set(pull.variants.map((v) => v.product_id))
   const noCostWithStock = pull.variants.filter((v) => v.type !== 'bundle' && (v.moving_average_cost === null || v.moving_average_cost === undefined || v.moving_average_cost === 0) && (v.quantity ?? 0) !== 0)
+  // Fully received lines of open orders are set aside by the reader whatever their SKU or price; these two counts keep the ones it would otherwise have refused visible.
+  const variantIds = new Set(pull.variants.map((v) => v.id))
+  const received = pull.purchaseOrders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo').flatMap((o) => (o.line_items ?? []).filter((l) => (l.quantity ?? 0) <= (l.received_quantity ?? 0)))
+  const fullyReceivedVariantNotListed = received.filter((l) => !(l.product_variant?.sku) && !variantIds.has(l.product_variant?.id ?? -1)).length
+  const fullyReceivedCostNotValid = received.filter((l) => typeof l.price === 'number' && (decimalText(l.price).split('.')[1] ?? '').length > 6).length
   const applied = noCostWithStock.filter((v) => zeroCostSkus.has(v.sku ?? '')).map((v) => v.sku ?? '').sort()
   return {
     productsWithoutListedVariant: pull.products.filter((p) => !variantProducts.has(p.id)).length,
@@ -210,6 +215,8 @@ export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> 
     blankCostWithStock: noCostWithStock.length - applied.length,
     zeroCostSkusApplied: applied,
     zeroCostSkusUnused: [...zeroCostSkus].filter((sku) => !applied.includes(sku)).sort(),
+    fullyReceivedVariantNotListed,
+    fullyReceivedCostNotValid,
   }
 }
 
