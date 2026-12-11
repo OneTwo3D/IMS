@@ -1,0 +1,5 @@
+### Needs-attention bell: bounded per-pass scan (notifications)
+- The bell announcer no longer walks the whole open set and the whole announced set on every pass. Each pass now reads at most four pages (500 ids each) of the open rows and of the announcement table per category, resuming where the previous pass stopped and wrapping round, and still announces at most 200 rows per notification. Sets that fit the window are covered in full by every pass exactly as before; a larger backlog drains over successive passes. Cleared announcements are removed up to the same bound per pass.
+- Behaviour change on very large backlogs only: a row that turns open behind the cursor, or a cleared row that is pruned late, is picked up within one lap of the set rather than on the next pass. Exactly-once announcement under concurrent passes is unchanged (unique key plus insert-and-return in one transaction).
+
+Docs: none — internal scan bounding of the bell announcer; no user-visible setting, page or message changed.
