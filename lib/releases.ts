@@ -14,6 +14,25 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.11.0',
+    date: '2026-12-11',
+    title: 'Stage runs in production mode, and the despatch quantity check ignores hand shipments',
+    summary: 'Release with two operator actions and no migrations. Stage now runs a production build under ims-stage.service, so updating it needs a build and a restart. The despatch quantity check (still OFF) now leaves out units shipped by hand before the last push.',
+    userMessage: 'IMS 5.11 changes how the stage environment is run (production build) and makes the warehouse despatch quantity check ignore units shipped by hand before the last push. The check is still off; turning it on is an owner decision. No migrations.',
+    userHighlights: [
+      'WMS: the despatch quantity check (still OFF) no longer counts units shipped by hand before the last send against what the warehouse despatched.',
+    ],
+    technicalHighlights: [
+      'Stage: ims-stage.service now runs next start with NODE_ENV=production; scripts/install-stage-service.sh performs the cutover from the dev unit and --rollback reverses it.',
+      'The pre-shipped push counts hand shipments net of returned (restocked) units; new real-database tests cover returned-not-refunded and refunded-without-return.',
+      'No migrations.',
+    ],
+    operatorActions: [
+      'Stage now runs a production build under ims-stage.service. Updating stage needs npm run build (never concurrently with the tsc or test gates) and then systemctl restart ims-stage. Rollback with scripts/install-stage-service.sh --rollback.',
+      'Despatch quantity check change. The despatch quantity check (wms_despatch_quantity_check_enabled, still OFF) now leaves out units shipped by hand before the last push. Enabling it remains an owner decision.',
+    ],
+  },
+  {
     version: '5.10.0',
     date: '2026-12-10',
     title: 'Warranty replacement orders book to the warranty account, historical receivables stay right after a paid state is cleared, and faster order list search',
