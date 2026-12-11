@@ -52,7 +52,7 @@ export interface QoblexClient {
   /** GET a path (`/v1/...`) with query parameters; returns the parsed JSON. */
   get<T = unknown>(path: string, query?: Record<string, string | number>): Promise<T>
   /** GET every page of a list endpoint whose records are under `field` and whose total is `count`. */
-  getPaged<T = unknown>(path: string, field: string, query?: Record<string, string | number>, options?: { allowShortfall?: boolean }): Promise<{ records: T[]; pages: number; count: number; shortfall: number }>
+  getPaged<T = unknown>(path: string, field: string, query?: Record<string, string | number>, options?: { allowShortfall?: boolean; sortBy?: string | null }): Promise<{ records: T[]; pages: number; count: number; shortfall: number }>
   /** GET every page of an offset-paged list (`offset`, the records under `data`, the total in `total_count`); refused unless it adds up exactly. */
   getOffsetPaged<T = unknown>(path: string, query?: Record<string, string | number>): Promise<{ records: T[]; pages: number; count: number }>
   /** How many HTTP requests were sent, retries included. */
@@ -164,11 +164,12 @@ export function createQoblexClient(options: QoblexClientOptions): QoblexClient {
 
   return {
     get: async <T>(path: string, query?: Record<string, string | number>) => (await send('GET', path, query)) as T,
-    async getPaged<T>(path: string, field: string, query: Record<string, string | number> = {}, options: { allowShortfall?: boolean } = {}) {
+    async getPaged<T>(path: string, field: string, query: Record<string, string | number> = {}, options: { allowShortfall?: boolean; sortBy?: string | null } = {}) {
       const records: T[] = []
       let count: number | null = null
       let pages = 0
-      const sorted = { sort_by: 'id', ...query }
+      // `sortBy: null` sends no sort: on the real /v1/products `sort_by=id` is NOT honoured (it returns the list in another order), while its default order is by id; the strict id check below guards either way.
+      const sorted = options.sortBy === null ? query : { sort_by: options.sortBy ?? 'id', ...query }
       for (let page = 0; page < MAX_PAGES; page++) {
         const body = (await send('GET', path, { ...sorted, page })) as Record<string, unknown> | null
         const list = body?.[field]

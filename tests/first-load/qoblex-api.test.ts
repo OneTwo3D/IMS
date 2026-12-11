@@ -58,7 +58,7 @@ function fakeQoblex(pull: QoblexPull, options: { pageSize?: number; afterFirstPa
     switch (parsed.pathname) {
       case '/v1/account/locations': return json(pull.locations)
       case '/v1/tax_classes': return json(pull.taxClasses)
-      case '/v1/products': return paged(parsed.pathname, pull.products, 'products', q)
+      case '/v1/products': return paged(parsed.pathname, [...pull.products].sort((x, y) => x.id - y.id), 'products', new URLSearchParams([...q].filter(([k]) => k !== 'sort_by')))
       case '/v1/products/overview': {
         const offset = Number(q.get('offset') ?? '0')
         const counts = new Map<number, number>()
@@ -109,6 +109,8 @@ test('every request is a GET carrying the key in the qoblex-x-api-key header and
   const variants = seen.filter((s) => s.path === '/v1/variants')
   assert.ok(variants.every((s) => s.query.get('expand') === 'locations,components'), 'variants are always asked with their locations and components, or the stock would be blank')
   assert.ok(variants.every((s) => s.query.get('sort_by') === 'id'), 'every paged list is sorted by id')
+  await createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: SECRET, transport, sleep: noSleep, minIntervalMs: 0 }).getPaged('/v1/products', 'products', {}, { sortBy: null })
+  assert.ok(seen.filter((s) => s.path === '/v1/products').every((s) => !s.query.has('sort_by')), 'the product list is read in its default (id) order: sort_by=id is not honoured there')
   for (const request of seen) {
     assert.equal(request.method, 'GET')
     assert.equal(request.headers[QOBLEX_KEY_HEADER], SECRET)
@@ -757,4 +759,16 @@ test('bundle weights are kilograms: grams, pounds and ounces are converted, an u
   const dir = fresh('weight')
   assert.equal((await snapshotCli(['--out', dir, ...imsArgs()], pull)).code, 0)
   assert.ok((await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])).stdout.includes('BAD_NUMBER'))
+})
+
+test('--non-stock-skus: the owner\'s decision list is copied into the run and named in the manifest, and the Unknown product loads as NON_INVENTORY', async () => {
+  const list = path.join(fresh('nonstock'), 'non-stock-skus.csv')
+  mkdirSync(path.dirname(list), { recursive: true })
+  writeFileSync(list, 'sku,reason\nSYN-6001,"Licence fee, intangible (owner decision)"\n')
+  const dir = fresh('nonstock-run')
+  assert.equal((await snapshotCli(['--out', dir, ...imsArgs(), '--non-stock-skus', list], loadPull())).code, 0)
+  assert.ok(JSON.parse(readFileSync(path.join(dir, MANIFEST_FILE), 'utf8')).inputs.some((i: { dataset: string; file: string }) => i.dataset === 'non-stock-skus' && i.file === 'non-stock-skus.csv'))
+  const result = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(!result.stdout.includes('| products | REJECTED | UNMAPPED_VALUE |'), 'the Unknown product is no longer refused')
+  assert.ok(!result.stdout.includes('UNLISTED_ROW_KIND'))
 })
