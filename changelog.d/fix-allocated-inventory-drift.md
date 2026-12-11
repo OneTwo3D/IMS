@@ -1,0 +1,2 @@
+### Allocated Inventory is reconciled on its own (accounting)
+- The daily accounting check now reads the Allocated Inventory account separately from Inventory and reports a negative balance (`allocated_inventory_negative`), a gap between the Xero balance and what IMS has open on it (`allocated_inventory_gl_subledger_mismatch`), and shipped orders that still hold an Allocated Inventory amount (`allocated_inventory_shipped_order_residue`). Report only: nothing is posted and no existing posting changed.

@@ -1786,6 +1786,14 @@ entry carry the exact total. **Read the count, not only the list:** because the 
 first, a row that broke *today* will not appear in the list while 500 older ones remain unresolved —
 it shows up only as the total going up by one.
 
+**Allocated Inventory checks (daily accounting check).** The Inventory reconciliation adds Inventory and Allocated Inventory together, so a drift that moves pounds between the two nets out there. The daily accounting check therefore also reads the Allocated Inventory account on its own, and reports:
+
+* **`allocated_inventory_negative`** (critical): the Allocated Inventory balance in Xero is below zero. More has been credited out of it (dispatch, refund, reversal) than Group A2 ever debited into it. Find the orders behind it with the next finding, then post the correcting journal by hand, an accounting decision.
+* **`allocated_inventory_gl_subledger_mismatch`** (critical): the Xero balance differs, by more than £1, from what IMS has open on the account (Group A2 debits less every dispatch, refund and reversal credit). Typical causes are an A2 or Group B journal that never reached Xero, or a hand-posted journal. The comparison is skipped (never a false finding) while a daily-batch journal is still queued or when IMS posted or shipped after the Xero balance was read; the next day's check compares again.
+* **`allocated_inventory_shipped_order_residue`** (warning, critical if any order was credited more than debited): COMPLETED or DELIVERED orders whose shipments are all journaled but that still hold a non-zero Allocated Inventory amount. The usual cause is that A2 valued the units at their pinned layer cost while dispatch relieved them at the cost at dispatch, so the difference stays in the account. The finding lists the largest orders with their amounts. IMS does not clear it automatically; do not post DR Inventory / CR Allocated Inventory until the accounting treatment is agreed.
+
+Nothing is posted by these checks: they only report.
+
 ### Tax Rate Sync (Multi-Component Profiles) — retired
 
 **Xero is the master for tax rates, and IMS does not write them to Xero.** Saving a multi-component IMS VAT rate used to

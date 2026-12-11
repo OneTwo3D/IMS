@@ -6,6 +6,7 @@ import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 import { SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { loadInventoryGlReconciliation } from '@/lib/domain/accounting/inventory-gl-reconciliation'
+import { loadAllocatedInventoryGlReconciliation, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
@@ -1653,6 +1654,47 @@ export function inventoryGlReconciliationFinding(
   }
 }
 
+/**
+ * ACC-M6: findings for the Allocated Inventory account read ON ITS OWN (the Inventory reconciliation only sees it added to
+ * Inventory). Negative balance and a GL vs allocation-subledger gap are critical (a real misstatement the combined check hides);
+ * stranded pounds on shipped orders are a warning (they sit in the account until someone decides how to clear them).
+ */
+export function allocatedInventoryReconciliationFindings(
+  reconciliation: AllocatedInventoryGlReconciliationResult,
+  residue: ShippedOrderAllocatedResidueScan | null,
+): AccountingInvariantFinding[] {
+  const findings: AccountingInvariantFinding[] = []
+  if (reconciliation.available) {
+    if (reconciliation.negative) {
+      findings.push({
+        severity: 'critical',
+        code: 'allocated_inventory_negative',
+        message: `The Allocated Inventory account (${reconciliation.accountCode}) is NEGATIVE (${reconciliation.glBalance.toFixed(2)}) on ${reconciliation.balanceDate}: more has been credited out of it (dispatch, refund, reversal) than Group A2 debited into it. The Inventory check cannot see this because it adds the two accounts together; see the shipped-order residue finding for the orders behind it`,
+        details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, glBalance: reconciliation.glBalance, glProvenance: reconciliation.glProvenance },
+      })
+    }
+    if (reconciliation.comparison?.action === 'flag') {
+      const c = reconciliation.comparison
+      findings.push({
+        severity: 'critical',
+        code: 'allocated_inventory_gl_subledger_mismatch',
+        message: `The Allocated Inventory GL balance (${c.glBalance.toFixed(2)}) does not match what IMS has open on it (${c.subledgerValue.toFixed(2)}: Group A2 debits less dispatch, refund and reversal credits) by ${c.delta.toFixed(2)}, beyond rounding tolerance. A journal that never reached the ledger, one posted to another account, or a hand posting would show here`,
+        details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, glBalance: c.glBalance, subledgerValue: c.subledgerValue, delta: c.delta, sweepLimit: c.sweepLimit, glProvenance: reconciliation.glProvenance },
+      })
+    }
+  }
+  if (residue && residue.orders.length > 0) {
+    const worst = [...residue.orders].sort((a, b) => Math.abs(b.open) - Math.abs(a.open))
+    findings.push({
+      severity: residue.overCreditedTotal > 0 ? 'critical' : 'warning',
+      code: 'allocated_inventory_shipped_order_residue',
+      message: `${residue.orders.length} shipped order(s) still hold a non-zero Allocated Inventory amount although every shipment is journaled: £${residue.strandedTotal.toFixed(2)} left in the account and £${residue.overCreditedTotal.toFixed(2)} credited out more than was debited. The usual cause is Group A2 valuing the units at their pinned layer cost while dispatch relieved them at the cost at dispatch; no automatic path clears it, a journal needs an accounting decision`,
+      details: { strandedTotal: residue.strandedTotal, overCreditedTotal: residue.overCreditedTotal, orders: worst.slice(0, 50) },
+    })
+  }
+  return findings
+}
+
 export async function runAccountingInvariantReport(options: {
   client?: AccountingInvariantClient
 } = {}): Promise<AccountingInvariantReport> {
@@ -1689,6 +1731,15 @@ export async function runAccountingInvariantReport(options: {
   const inventoryReconciliation = await loadInventoryGlReconciliation()
   const inventoryFinding = inventoryGlReconciliationFinding(inventoryReconciliation)
   if (inventoryFinding) findings.push(inventoryFinding)
+  // ACC-M6: the Allocated Inventory account on its own, which the combined check above cannot see drift in. A failure of this one
+  // check is reported as its own finding and must not take the nightly report down.
+  try {
+    const allocatedReconciliation = await loadAllocatedInventoryGlReconciliation()
+    const residue = await scanShippedOrderAllocatedResidue()
+    findings.push(...allocatedInventoryReconciliationFindings(allocatedReconciliation, residue))
+  } catch (error) {
+    findings.push({ severity: 'warning', code: 'allocated_inventory_check_failed', message: 'the Allocated Inventory check could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
+  }
   // ACC-M12: a transfer with an unvalued dispatch or receipt movement is left out of the comparison (and the date is not swept), and
   // named on its own finding, so one legacy transfer cannot switch the whole reconciliation off.
   if (inventoryReconciliation.available && inventoryReconciliation.unvaluedTransitTransfers?.length) {
