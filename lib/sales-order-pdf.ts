@@ -123,7 +123,7 @@ export async function renderSalesOrderPdf(
   const tpl = await loadDocumentTemplate(quote ? 'quote' : 'sales_order')
   const tz = await getDisplayTimeZone()
   const orderRef = getSalesOrderReference(so)
-  const { doc } = createPdfDocument({ title: quote ? `${QUOTE_DOCUMENT_TITLE} ${orderRef}` : `Order ${orderRef}` })
+  const { doc } = createPdfDocument({ title: quote ? `${QUOTE_DOCUMENT_TITLE} ${orderRef}` : `Order ${orderRef}`, customFooter: tpl?.customFooter })
   const longDate = { day: 'numeric', month: 'long', year: 'numeric' } as const
   const date = formatDateTime(so.createdAt, longDate, tz)
   const shipAddr = so.shippingAddress as Record<string, string> | null

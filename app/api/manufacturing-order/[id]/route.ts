@@ -84,7 +84,7 @@ export async function GET(
 
   const isDisassembly = order.orderType === 'DISASSEMBLY'
   const title = isDisassembly ? 'Disassembly Order' : 'Manufacturing Order'
-  const { doc } = createPdfDocument({ title: `${title} ${order.reference}` })
+  const { doc } = createPdfDocument({ title: `${title} ${order.reference}`, customFooter: tpl?.customFooter })
 
   const dateStr = formatDateTime(order.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz)
 

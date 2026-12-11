@@ -20,7 +20,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 
   const ctx = await loadPackingSlipContext()
   const orderNum = packingSlipOrderNumber(loaded.data.so)
-  const { doc } = createPdfDocument({ title: `Packing Slip ${orderNum}` })
+  const { doc } = createPdfDocument({ title: `Packing Slip ${orderNum}`, customFooter: ctx.tpl?.customFooter })
   await drawPackingSlip(doc, loaded.data, ctx)
 
   const buffer = await pdfToBuffer(doc)

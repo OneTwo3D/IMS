@@ -129,7 +129,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const billAddr = so.billingAddress as Record<string, string> | null
   const recipientAddr = billAddr ? [billAddr.line1, billAddr.line2, billAddr.city, billAddr.postcode, formatCountryDisplay(billAddr.country)].filter(Boolean).join('\n') : ''
 
-  const { doc } = createPdfDocument({ title: `${posted ? 'Credit Note' : 'Draft Credit Note'} ${reference}` })
+  const { doc } = createPdfDocument({ title: `${posted ? 'Credit Note' : 'Draft Credit Note'} ${reference}`, customFooter: tpl?.customFooter })
   await drawHeader(doc, branding, {
     title: posted ? 'Credit Note' : 'Draft Credit Note',
     reference,

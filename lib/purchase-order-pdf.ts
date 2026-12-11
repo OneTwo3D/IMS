@@ -167,7 +167,7 @@ export async function renderPurchaseOrderPdf(
   const showCosts = opts.showCosts !== false
   const long = { day: 'numeric', month: 'long', year: 'numeric' } as const
   const money = (n: number) => formatMoneyDocument(n, po.currencySymbol, po.currencySymbolPosition)
-  const { doc } = createPdfDocument({ title: opts.title ?? `Purchase Order — ${po.reference}` })
+  const { doc } = createPdfDocument({ title: opts.title ?? `Purchase Order — ${po.reference}`, customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Purchase Order',
