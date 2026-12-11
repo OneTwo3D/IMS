@@ -176,7 +176,7 @@ test('purchase stats: the supplier-aging table stays aligned under a view saved 
   assertAligned(table, 'purchase aging')
   assert.deepEqual(table.headings, ['Supplier', 'Billed', 'No marker 0-30d', 'Due (withheld)'])
   // The figures under the headings that survived, which is what the shift used to corrupt.
-  assert.equal(under(table, 'Billed'), '£1500.00')
+  assert.equal(under(table, 'Billed'), '£1,500.00')
   assert.equal(under(table, 'No marker 0-30d'), '£300.00')
   assert.equal(under(table, 'Due (withheld)'), 'Withheld')
 })
@@ -196,8 +196,8 @@ test('purchase stats: the products totals row keeps one cell per heading (o3d-8u
   assert.equal(table.headings.length, 4)
   assert.ok(table.footer)
   assert.equal(table.footer!.length, 4)
-  assert.equal(under(table, 'Total (GBP)'), '£1000.00')
-  assert.equal(table.footer![table.headings.indexOf('Total (GBP)')], '£1000.00')
+  assert.equal(under(table, 'Total (GBP)'), '£1,000.00')
+  assert.equal(table.footer![table.headings.indexOf('Total (GBP)')], '£1,000.00')
 })
 
 test('purchase stats: a filter on a renamed field does not empty the report (o3d-8u4h round 2)', async () => {

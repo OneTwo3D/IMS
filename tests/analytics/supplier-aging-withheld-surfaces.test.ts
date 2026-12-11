@@ -184,7 +184,7 @@ test('supplier aging: the headings name the MARKER, and never a settlement (o3d-
   assert.ok(!headings.some((h) => /overdue/i.test(h)))
 
   // And the two halves are still checkable against Billed by a reader, in the rendered row.
-  assert.equal(underHeading(html, 'Billed'), '£1500.00')
-  assert.equal(underHeading(html, 'Billed w/ payment marker'), '£1200.00')
+  assert.equal(underHeading(html, 'Billed'), '£1,500.00')
+  assert.equal(underHeading(html, 'Billed w/ payment marker'), '£1,200.00')
   assert.equal(underHeading(html, 'Billed w/o payment marker'), '£300.00')
 })
