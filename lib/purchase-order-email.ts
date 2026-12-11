@@ -11,7 +11,7 @@ import { assertPoApprovedForSend, PO_APPROVAL_FACTS_SELECT, PoApprovalRequiredEr
 import { renderEmailHtml } from '@/lib/email-template'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
-import { formatMoney } from '@/lib/utils'
+import { formatMoneyDocument } from '@/lib/utils'
 import { getBranding } from '@/lib/pdf'
 import { loadPurchaseOrderDocument, loadPurchaseOrderTemplate, renderPurchaseOrderPdf } from '@/lib/purchase-order-pdf'
 
@@ -55,7 +55,7 @@ export async function buildPurchaseOrderEmail(id: string) {
     date: formatDateTime(po.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz),
     subject,
     bodyLines: [
-      `Please find attached our purchase order ${po.reference} for ${formatMoney(po.totals.total, po.currencySymbol, po.currencySymbolPosition)}.`,
+      `Please find attached our purchase order ${po.reference} for ${formatMoneyDocument(po.totals.total, po.currencySymbol, po.currencySymbolPosition)}.`,
       'Please confirm receipt and your expected delivery date at your earliest convenience, and quote the PO reference on all delivery notes and invoices.',
     ],
   }, 'purchase_order')

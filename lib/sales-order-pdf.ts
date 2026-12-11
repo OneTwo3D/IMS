@@ -17,7 +17,7 @@ import {
 } from '@/lib/pdf'
 import { drawTotalsRows, orderDocumentMoney } from '@/lib/pdf-order-money'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
-import { formatMoney, type SymbolPos } from '@/lib/utils'
+import { formatMoneyDocument, type SymbolPos } from '@/lib/utils'
 import { formatCalendarDate, formatDateTime } from '@/lib/format-datetime'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { DEFAULT_QUOTE_TEMPLATE, QUOTE_DOCUMENT_TITLE, quoteDateToYmd, quoteValidityLine } from '@/lib/domain/sales/sales-quote'
@@ -92,7 +92,7 @@ export async function getCurrencyFormat(code: string): Promise<{ sym: string; sy
   const row = await db.currency.findUnique({ where: { code } })
   const sym = row?.symbol ?? (code === 'GBP' ? '£' : code)
   const symPos: SymbolPos = row?.symbolPosition ?? 'PREFIX'
-  return { sym, symPos, money: (n: number) => formatMoney(n, sym, symPos) }
+  return { sym, symPos, money: (n: number) => formatMoneyDocument(n, sym, symPos) }
 }
 
 type TemplateFields = { headerNote: string | null; footerNote: string | null; termsText: string | null; customFooter: string | null; showPaymentTerms: boolean; paymentTermsText: string | null }
@@ -181,7 +181,7 @@ export async function renderSalesOrderPdf(
     view.lines[i].total.toFixed(2),
   ])
   drawTable(doc, columns, rows, branding)
-  drawTotalsRows(doc, totalsRows, (v) => formatMoney(v, sym, symPos), columns)
+  drawTotalsRows(doc, totalsRows, (v) => formatMoneyDocument(v, sym, symPos), columns)
 
   if (tpl?.footerNote) {
     doc.y += 10
