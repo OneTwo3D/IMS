@@ -22,6 +22,9 @@ const state = {
   updateManys: [] as Row[],
   registered: [] as Row[],
   asOfs: [] as Date[],
+  activity: [] as Row[],
+  settingsReadThrows: false,
+  armSettingsThrowAfterRegistration: false,
 }
 
 function foreignOrder(overrides: Row = {}): Row {
@@ -65,11 +68,11 @@ mock.module('@/lib/auth/server', {
     freshAuthFailureResult: () => null,
   },
 })
-mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, redactActivityLogText: (value: string) => value } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async (entry: Row) => { state.activity.push(entry) }, redactActivityLogText: (value: string) => value } })
 mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyCode: async () => 'GBP', resolveBaseCurrencyCode: async () => 'GBP' } })
 mock.module('@/lib/domain/accounting/invoice-payment-enqueue', {
   namedExports: {
-    registerInvoicePaymentWithLedger: async (args: Row) => { state.registered.push(args); return null },
+    registerInvoicePaymentWithLedger: async (args: Row) => { state.registered.push(args); if (state.armSettingsThrowAfterRegistration) state.settingsReadThrows = true; return null },
     loadInvoicePaymentSyncRows: async () => [],
     payloadPaymentId: () => null,
   },
@@ -79,7 +82,10 @@ mock.module('@/lib/db', {
     db: {
       ...tx,
       $transaction: async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
-      setting: { findUnique: async () => null },
+      setting: {
+        findUnique: async () => { if (state.settingsReadThrows) throw new Error('settings read failed'); return null },
+        findMany: async () => { if (state.settingsReadThrows) throw new Error('settings read failed'); return [] },
+      },
     },
   },
 })
@@ -97,6 +103,9 @@ test.beforeEach(() => {
   state.updateManys = []
   state.registered = []
   state.asOfs = []
+  state.activity = []
+  state.settingsReadThrows = false
+  state.armSettingsThrowAfterRegistration = false
 })
 
 const usd = (rate: string, at: string): FakeFxRow => ({ fromCurrency: 'GBP', toCurrency: 'USD', rate, fetchedAt: new Date(at) })
@@ -188,4 +197,18 @@ test('the stored receipt records whether paidAt was a date-only input or an expl
   assert.equal(stored.paidAt.toISOString(), '2026-08-20T00:00:00.000Z')
   assert.equal(stored.paidAtExplicitInstant?.toISOString(), '2026-08-20T00:00:00.000Z', 'an explicit midnight instant is kept as one')
   assert.equal(state.asOfs[1].toISOString(), '2026-08-20T00:00:00.000Z', 'and its journal rate was looked up AT that instant, which is what the report must read')
+})
+
+test('[rjh93] a THROW while building the realised-FX journal does not fail the captured receipt, but is reported at ERROR', async () => {
+  state.rates = [usd('1.60', '2026-08-19T09:00:00Z')]
+  // Arms only once the receipt is committed: the settings read the FX block makes is the first read after registration.
+  state.armSettingsThrowAfterRegistration = true
+  const result = await addPayment(receipt())
+  assert.equal(result.success, true, JSON.stringify(result))
+  assert.equal(state.created.length, 1, 'the payment stays recorded')
+  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_not_queued')
+  assert.ok(logged, `the lost journal is reported, not swallowed: ${JSON.stringify(state.activity.map((a) => a.action))}`)
+  assert.equal(logged.level, 'ERROR')
+  assert.equal(logged.tag, 'accounting')
+  assert.equal((logged.metadata as Row).error, 'settings read failed')
 })

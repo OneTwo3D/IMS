@@ -3449,9 +3449,14 @@ async function queueRefundAccountingActions(input: {
         // o3d-j625 r2: `chartConnector` restated rather than left inside the spread — the staged
         // request's own value (staging's chart read, possibly days old), never this hand-off's
         // `settings.connector`. Named as an own property so the o3d-j625 census can see this site.
+        // The connector PIN is passed too (rjh93): the adapter takes one, and omitting it left the lock-held ledger fence
+        // and the "does the pinned connector still post this type" verdict off for this one type while every other
+        // pinned caller has them. Pinned to the chart the staged codes came from (or the request's own pin, which the
+        // enqueue refuses if it disagrees with the chart); `null` = nothing was switched on at staging, so unpinned.
         const outcome = await queueAccountingSyncTxWithOutcome(tx, {
           ...sync,
           chartConnector,
+          connector: sync.connector ?? chartConnector ?? undefined,
         })
         outcomeInTx = outcome
         await recordRefundCogsReversalFromSync(tx, sync, outcome.queued)
@@ -5780,8 +5785,22 @@ export async function addPayment(input: {
             }
           }
         }
-      } catch {
-        // FX journal queueing must not block payment capture.
+      } catch (fxError) {
+        // FX journal queueing must not block payment capture — but a THROWN failure (the settings read, the build, the enqueue itself)
+        // used to vanish here with no row and no warning, so the gain or loss on this payment left the books unseen. The refusal branch
+        // above reports a RETURNED decline; this reports the throw the same way (an ERROR activity row, the bare "not queued" outcome,
+        // which postingIsOwed reads as owed). It never throws, so it cannot turn the captured payment into a failure.
+        await reportPostingNotQueued({
+          entityType: 'SALES_ORDER',
+          entityId: input.orderId,
+          action: 'realised_fx_journal_not_queued',
+          kind: 'realised_fx_receipt',
+          posting: `the realised FX journal for the payment on ${input.orderId}`,
+          committed: 'the payment is recorded in IMS',
+          remedy: 'The realised gain/loss on this settlement is NOT in the ledger. Raise it by hand.',
+          outcome: { queued: false },
+          metadata: { paymentId: txResult.paymentId, error: fxError instanceof Error ? fxError.message : String(fxError) },
+        }).catch(() => { /* reporting must not turn a captured payment into a failure */ })
       }
     }
     return { success: true }

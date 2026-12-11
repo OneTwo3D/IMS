@@ -342,3 +342,17 @@ test('[o3d-j625 r5 M-1] the orphan allocation reversal ASKS its in-transaction e
   assert.match(calls[0], /^\s*recordRefusalAsOutstanding: true,$/m,
     'without it a refused reversal leaves pounds in Allocated Inventory recorded only on the Activity page')
 })
+
+// A refund's staged COGS_REVERSAL is queued through the WithOutcome adapter, which takes the connector pin. It used
+// to be handed none, so this one type skipped the lock-held ledger fence every other pinned caller has. Source-level,
+// like the ALLOCATION_REVERSAL check above: the enqueue call that sits inside the `sync.type === 'COGS_REVERSAL'`
+// branch must pass `connector`.
+test('[rjh93] the refund hand-off COGS_REVERSAL enqueue passes the connector pin', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(`${process.cwd()}/app/actions/sales.ts`, 'utf8')
+  const branch = src.slice(src.indexOf("if (sync.type === 'COGS_REVERSAL') {"))
+  const call = branch.match(/await queueAccountingSyncTxWithOutcome\(tx, \{\n([\s\S]*?)\n\s*\}\)/)
+  assert.ok(call, 'PRECONDITION: the COGS_REVERSAL enqueue located')
+  assert.match(call[1], /^\s*chartConnector,$/m)
+  assert.match(call[1], /^\s*connector: sync\.connector \?\? chartConnector \?\? undefined,$/m)
+})
