@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Filter, X, Plus, ArrowUp, ArrowDown, Download, Settings2, Save, Loader2, FileText } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -454,6 +455,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
 
   return (
     <div className="space-y-4">
+      <StatPageHeader title="Purchase Statistics" period="all dates (no date filter is applied)" />
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">Total Spend</p><p className="text-xl font-bold">{fmtBase(totalSpend)}</p></div>
         <div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">Landed Cost</p><p className="text-xl font-bold">{fmtBase(totalLanded)}</p></div>
@@ -505,6 +507,7 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
             </tr>
           </tfoot>
         </Table>
+        {fp.length === 0 && <StatEmptyState filtered={products.length > 0} />}
       </div>)
       })()}
 
