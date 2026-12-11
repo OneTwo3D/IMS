@@ -14,7 +14,7 @@ import {
   pdfToBuffer,
   type PdfTableColumn,
 } from '@/lib/pdf'
-import { formatMoney, type SymbolPos } from '@/lib/utils'
+import { formatMoneyDocument, type SymbolPos } from '@/lib/utils'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { orderDocumentMoney, drawTotalsRows, invoiceDocumentIdentity, invoiceLineVatDetail } from '@/lib/pdf-order-money'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
@@ -120,7 +120,7 @@ async function generateInvoicePdf(so: SoForPdf, branding: Awaited<ReturnType<typ
   // A wrapped description column can leave the table ending near the page bottom;
   // keep the totals block together rather than splitting it across the page break.
   if (doc.y + 90 > 780) doc.addPage()
-  drawTotalsRows(doc, totalsRows, (v) => formatMoney(v, sym, symPos), columns)
+  drawTotalsRows(doc, totalsRows, (v) => formatMoneyDocument(v, sym, symPos), columns)
   if (vatDetail.reverseChargeNote) doc.font('Helvetica-Bold').fontSize(8).fillColor('#444').text(vatDetail.reverseChargeNote, 50, doc.y + 6, { width: 495 })
 
   const base = await getBaseCurrencyDisplay()
@@ -128,7 +128,7 @@ async function generateInvoicePdf(so: SoForPdf, branding: Awaited<ReturnType<typ
     const tableRight = 50 + columns.reduce((s, c) => s + c.width, 0)
     const vW = columns[columns.length - 1].width
     const lW = 80
-    const baseMoney = (n: number) => formatMoney(n, base.symbol, base.symbolPosition)
+    const baseMoney = (n: number) => formatMoneyDocument(n, base.symbol, base.symbolPosition)
     // Total + VAT in the base currency on one line, e.g. "(GBP equivalent £80.73, 20% VAT £13.46)".
     const equivParts = [`${base.code} equivalent ${baseMoney(Number(so.totalBase))}`]
     if (Number(so.taxForeign) > 0) {

@@ -10,7 +10,7 @@ import { getBranding, createPdfDocument, drawHeader, drawTable, drawFooter, pdfT
 import { orderDocumentMoney, drawTotalsRows, invoiceLineVatDetail } from '@/lib/pdf-order-money'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { invoiceDocumentIdentity } from '@/lib/pdf-order-money'
-import { formatMoney } from '@/lib/utils'
+import { formatMoneyDocument } from '@/lib/utils'
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
@@ -102,9 +102,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const currencyRow = await db.currency.findUnique({ where: { code: so.currency } })
   const sym = currencyRow?.symbol ?? (so.currency === 'GBP' ? '£' : so.currency)
   const symPos: 'PREFIX' | 'POSTFIX' = currencyRow?.symbolPosition ?? 'PREFIX'
-  const money = (n: number) => formatMoney(n, sym, symPos)
+  const money = (n: number) => formatMoneyDocument(n, sym, symPos)
   const base = await getBaseCurrencyDisplay()
-  const baseMoney = (n: number) => formatMoney(n, base.symbol, base.symbolPosition)
+  const baseMoney = (n: number) => formatMoneyDocument(n, base.symbol, base.symbolPosition)
   // Show base-currency equivalents (VAT + total) when the order is in a foreign currency.
   const showBaseEquivalent = so.currency !== base.code
   // ONE basis for every figure on the document (lib/domain/sales/sales-order-money-view.ts), labelled, and reconciling with the stored total.

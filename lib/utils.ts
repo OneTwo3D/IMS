@@ -29,19 +29,41 @@ const CANONICAL_POSITIONS = new Map<string, SymbolPos>([
 ])
 
 /**
- * Format a numeric amount with its currency symbol in the correct position.
+ * THE screen money formatter: en-GB grouping, symbol always in front, a leading minus.
  *
- * Pass `position` explicitly whenever it's available on the current Currency
- * row (that's the source of truth). If not provided, we fall back to a small
- * hard-coded hint so literal "£" / "$" / "€" call sites still work.
+ *   formatMoney(12345.67, '£')  -> "£12,345.67"
+ *   formatMoney(23.99, '€')     -> "€23.99"      (same as formatMoneyCode(23.99, 'EUR'))
+ *   formatMoney(-5, '£')        -> "-£5.00"
+ *   formatMoney(null, '£')      -> "—"
  *
- * Examples:
- *   formatMoney(23.99, '£', 'PREFIX')   → "£23.99"
- *   formatMoney(23.99, '€', 'POSTFIX')  → "23.99€"
- *   formatMoney(-5,    '£')             → "-£5.00"
- *   formatMoney(23.99, '€')             → "23.99€"  (fallback)
+ * The digits are the caller's (`digits`, default 2); pass the currency's own precision for JPY (0) or KWD (3),
+ * or use `formatMoneyCode`, which reads it from the currency code. `position` is accepted so existing call
+ * sites keep compiling and is ignored: the screens print one style. Documents (PDF, e-mail, invoice) keep
+ * the stored symbol position and plain digits through `formatMoneyDocument`.
  */
 export function formatMoney(
+  amount: number | null | undefined,
+  symbol: string,
+  _position?: SymbolPos,
+  digits: number = 2,
+): string {
+  if (amount === null || amount === undefined || !Number.isFinite(amount)) return '\u2014'
+  const abs = new Intl.NumberFormat('en-GB', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(Math.abs(amount))
+  const isZero = Number(abs.replace(/,/g, '')) === 0
+  return `${amount < 0 && !isZero ? '-' : ''}${symbol}${abs}`
+}
+
+/**
+ * The DOCUMENT money formatter (PDF, e-mail, invoice, credit note): ungrouped digits, symbol position from the
+ * stored Currency row. Output is part of the issued document, so it is deliberately NOT the screen style.
+ *
+ * Pass `position` explicitly whenever it's available on the current Currency row. If not provided, we fall
+ * back to a small hard-coded hint so literal "£" / "$" / "€" call sites still work.
+ */
+export function formatMoneyDocument(
   amount: number,
   symbol: string,
   position?: SymbolPos,

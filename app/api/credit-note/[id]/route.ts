@@ -14,7 +14,7 @@ import { refusedCreditNoteError } from '@/lib/domain/accounting/eu-vat-credit-no
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { getAccountingSettings } from '@/lib/accounting'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
-import { formatMoney } from '@/lib/utils'
+import { formatMoneyDocument } from '@/lib/utils'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
 
@@ -123,7 +123,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 
   const sym = currencyRow?.symbol ?? (so.currency === 'GBP' ? '£' : so.currency)
   const digits = model.digits
-  const money = (n: number) => formatMoney(n, sym, currencyRow?.symbolPosition ?? 'PREFIX', digits)
+  const money = (n: number) => formatMoneyDocument(n, sym, currencyRow?.symbolPosition ?? 'PREFIX', digits)
   const reference = refund.creditNoteNumber ?? (typeof payload?.creditNoteNumber === 'string' ? payload.creditNoteNumber : null) ?? 'Not yet numbered'
   const against = so.invoiceNumber ?? getSalesOrderReference(so)
   const billAddr = so.billingAddress as Record<string, string> | null

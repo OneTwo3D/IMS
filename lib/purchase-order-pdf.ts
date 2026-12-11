@@ -7,7 +7,7 @@ import { db } from '@/lib/db'
 import { formatCountryDisplay } from '@/lib/countries'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatCalendarDate, formatDateTime } from '@/lib/format-datetime'
-import { formatMoney, type SymbolPos } from '@/lib/utils'
+import { formatMoneyDocument, type SymbolPos } from '@/lib/utils'
 import {
   createPdfDocument,
   drawFooter,
@@ -166,7 +166,7 @@ export async function renderPurchaseOrderPdf(
 ): Promise<Buffer> {
   const showCosts = opts.showCosts !== false
   const long = { day: 'numeric', month: 'long', year: 'numeric' } as const
-  const money = (n: number) => formatMoney(n, po.currencySymbol, po.currencySymbolPosition)
+  const money = (n: number) => formatMoneyDocument(n, po.currencySymbol, po.currencySymbolPosition)
   const { doc } = createPdfDocument({ title: opts.title ?? `Purchase Order — ${po.reference}` })
 
   await drawHeader(doc, branding, {
