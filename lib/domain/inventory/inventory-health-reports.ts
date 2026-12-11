@@ -14,6 +14,7 @@ import {
 import type { PageInfo, StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { HISTORICAL_IMPORT_REFERENCE_TYPES } from '@/lib/domain/inventory/stock-movement-value'
+import { startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
 import { exclusiveEndOfUtcDay, subtractUtcDays } from '@/lib/domain/math/date-window'
 import { SourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
@@ -255,7 +256,9 @@ export function paginate<T>(rows: T[], filters: Pick<StockPositionFilters, 'page
 function parseAsOf(value: string | undefined, fallback: Date): Date {
   if (!value) return fallback
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return new Date(`${value}T23:59:59.999Z`)
+    // A date-only as-of is the end of that LONDON business day (22:59:59.999Z in BST), the same convention as as-of valuation.
+    const label = new Date(`${value}T00:00:00.000Z`)
+    return Number.isNaN(label.getTime()) ? fallback : new Date(startOfNextBusinessDay(label).getTime() - 1)
   }
   const parsed = new Date(value)
   return Number.isNaN(parsed.getTime()) ? fallback : parsed
