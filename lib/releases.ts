@@ -14,6 +14,22 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.14.0',
+    date: '2026-12-11',
+    title: 'Report dates are labelled and measured in London days, and statistics pages show a title, the period and an empty-state message',
+    summary: 'Release with no operator actions and no migrations. Analytics report date filters now say London and measure London days, and the statistics pages show a page title, the period covered and an empty-state message.',
+    userMessage: 'IMS 5.14 labels the analytics report date filters (London) and measures a date-only As of date at the end of that London day for Inventory Aging and Dead Stock. Sales Statistics, Purchase Statistics, Inventory Report and Product Profitability now show a title, the period covered and a "No data for this period" message on empty tables. No migrations and nothing to do on deploy.',
+    userHighlights: [
+      'Analytics: From / To / As of inputs say (London) and the periods are London business days; Inventory Aging and Dead Stock treat an As of date as the end of that London day.',
+      'Statistics pages: a visible title, the period and time zone covered, and "No data for this period" on empty tables. Display only; no figures change.',
+    ],
+    technicalHighlights: [
+      'Report date inputs relabelled from UTC to London; Stock Position as-of default is today London day; aging as-of end-of-day computed in London time (22:59:59.999Z in summer).',
+      'Page header and empty-state message added to Sales Statistics, Purchase Statistics, Inventory Report and Product Profitability; no query, figure or CSV export changed.',
+      'No migrations.',
+    ],
+  },
+  {
     version: '5.13.0',
     date: '2026-12-11',
     title: 'A custom document footer prints on every page, and Email RFQ sends the RFQ with its PDF attached',

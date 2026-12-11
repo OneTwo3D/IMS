@@ -10,6 +10,26 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.14.0 - 2026-12-11
+
+No operator actions and no migrations in this release.
+
+### Report date filters labelled and measured in London days (analytics)
+
+- The From / To / As of inputs on the analytics reports said "(UTC)" although the periods are already London business days; they now say "(London)", and the Stock Position as-of default is today's London day.
+- Inventory Aging and Dead Stock: a date-only As of date now means the end of that London day (22:59:59.999Z in summer), matching as-of valuation, instead of the end of the UTC day.
+- Tests: summer-time and winter quarter boundaries, non-UK zone day rollover, as-of end-of-day.
+
+Docs: analytics.md and help-docs/analytics.md updated.
+
+### Statistics pages show a title, the period and an empty-state message (analytics)
+
+- Sales Statistics, Purchase Statistics, Inventory Report and Product Profitability now start with a visible page title and a line stating the period the figures cover and the time zone dates are shown in.
+- Tables on those pages that had no empty-state message now say "No data for this period" and what to change (remove a filter rule) instead of showing only zero counts.
+- Display only: no query, figure, CSV export or calculation changed.
+
+Docs: help-docs/analytics.md notes the header and empty-state message.
+
 ## 5.13.0 - 2026-12-11
 
 No operator actions and no migrations in this release.
