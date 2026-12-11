@@ -5787,18 +5787,19 @@ export async function addPayment(input: {
         }
       } catch (fxError) {
         // FX journal queueing must not block payment capture — but a THROWN failure (the settings read, the build, the enqueue itself)
-        // used to vanish here with no row and no warning, so the gain or loss on this payment left the books unseen. The refusal branch
-        // above reports a RETURNED decline; this reports the throw the same way (an ERROR activity row, the bare "not queued" outcome,
-        // which postingIsOwed reads as owed). It never throws, so it cannot turn the captured payment into a failure.
-        await reportPostingNotQueued({
+        // used to vanish here with no row and no warning, so the gain or loss on this payment left the books unseen. The branch above
+        // reports a RETURNED decline through the inbox (which needs the enqueue's own posting key, so it cannot be used for a throw
+        // that produced no answer); a throw is recorded at ERROR in the activity log, naming what stands and what a human must do.
+        // `logActivity` does not throw, so this cannot turn the captured payment into a failure.
+        await logActivity({
           entityType: 'SALES_ORDER',
           entityId: input.orderId,
-          action: 'realised_fx_journal_not_queued',
-          kind: 'realised_fx_receipt',
-          posting: `the realised FX journal for the payment on ${input.orderId}`,
-          committed: 'the payment is recorded in IMS',
-          remedy: 'The realised gain/loss on this settlement is NOT in the ledger. Raise it by hand.',
-          outcome: { queued: false },
+          action: 'realised_fx_journal_enqueue_failed',
+          tag: 'accounting',
+          level: 'ERROR',
+          description: withLedgerCheck(
+            `NOTHING WAS QUEUED for the realised FX journal on the payment for ${input.orderId}: building or queueing it threw (${fxError instanceof Error ? fxError.message : String(fxError)}). `
+            + 'The payment is recorded in IMS, but the realised gain/loss on this settlement is NOT in the ledger and nothing retries it. Raise it by hand.'),
           metadata: { paymentId: txResult.paymentId, error: fxError instanceof Error ? fxError.message : String(fxError) },
         }).catch(() => { /* reporting must not turn a captured payment into a failure */ })
       }

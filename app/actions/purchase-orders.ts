@@ -5997,17 +5997,17 @@ export async function markBillPaid(
       }
     } catch (fxError) {
       // FX journal queueing must not block bill payment capture — but a THROWN failure used to vanish here with no row and no
-      // warning. The refusal branch above reports a RETURNED decline; this reports the throw the same way (see addPayment in
-      // app/actions/sales.ts). It never throws.
-      await reportPostingNotQueued({
+      // warning. A RETURNED decline is reported through the inbox above; a throw has no enqueue answer to key an inbox row on, so
+      // it is recorded at ERROR in the activity log (see addPayment in app/actions/sales.ts). It cannot throw.
+      await logActivity({
         entityType: 'PURCHASE_ORDER',
         entityId: invoice.poId,
-        action: 'realised_fx_journal_not_queued',
-        kind: 'realised_fx_bill_payment',
-        posting: `the realised FX journal for the payment on bill ${invoice.invoiceNumber ?? invoice.po.reference}`,
-        committed: 'the bill is marked paid in IMS',
-        remedy: 'The realised gain/loss on this settlement is NOT in the ledger. Raise it by hand.',
-        outcome: { queued: false },
+        action: 'realised_fx_journal_enqueue_failed',
+        tag: 'accounting',
+        level: 'ERROR',
+        description: withLedgerCheck(
+          `NOTHING WAS QUEUED for the realised FX journal on the payment for bill ${invoice.invoiceNumber ?? invoice.po.reference}: building or queueing it threw (${fxError instanceof Error ? fxError.message : String(fxError)}). `
+          + 'The bill is marked paid in IMS, but the realised gain/loss on this settlement is NOT in the ledger and nothing retries it. Raise it by hand.'),
         metadata: { invoiceId: invoice.id, error: fxError instanceof Error ? fxError.message : String(fxError) },
       }).catch(() => { /* reporting must not turn a captured payment into a failure */ })
     }

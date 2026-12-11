@@ -206,7 +206,7 @@ test('[rjh93] a THROW while building the realised-FX journal does not fail the c
   const result = await addPayment(receipt())
   assert.equal(result.success, true, JSON.stringify(result))
   assert.equal(state.created.length, 1, 'the payment stays recorded')
-  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_not_queued')
+  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_enqueue_failed')
   assert.ok(logged, `the lost journal is reported, not swallowed: ${JSON.stringify(state.activity.map((a) => a.action))}`)
   assert.equal(logged.level, 'ERROR')
   assert.equal(logged.tag, 'accounting')

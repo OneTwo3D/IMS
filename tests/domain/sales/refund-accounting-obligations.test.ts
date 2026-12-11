@@ -281,7 +281,7 @@ test('o3d-2sm1 r7: every enqueue in the refund hand-off is accounted for, and it
   // so the o3d-j625 census can see this site, and because TypeScript drops the narrowing that
   // distinguishes a staged `null` chart from an absent one once the property is read inside this
   // closure. The fact being asserted is unchanged: the ADAPTER, carrying `sync`, not a bare boolean.
-  assert.match(handoff, /queueAccountingSyncTxWithOutcome\(tx, \{\n\s*\.\.\.sync,\n\s*chartConnector,\n\s*\}\)/)
+  assert.match(handoff, /queueAccountingSyncTxWithOutcome\(tx, \{\n\s*\.\.\.sync,\n\s*chartConnector,\n\s*connector: sync\.connector \?\? chartConnector \?\? undefined,\n\s*\}\)/)
   assert.ok(
     !/await queueAccountingSyncTx\(tx, /.test(handoff),
     'the bare-boolean enqueue must not be what this hand-off accounts for',

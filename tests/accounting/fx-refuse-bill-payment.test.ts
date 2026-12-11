@@ -205,7 +205,7 @@ test('[rjh93] a realised-FX journal enqueue that THROWS does not undo the paid b
   assert.equal(result.success, true, JSON.stringify(result))
   assert.equal(state.committedPaid.length, 1, 'the bill stays paid')
   assert.equal(state.fxJournals.length, 0)
-  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_not_queued')
+  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_enqueue_failed')
   assert.ok(logged, 'the lost journal is recorded in the activity log')
   assert.equal((logged as { level?: string }).level, 'ERROR')
   assert.equal((logged as { tag?: string }).tag, 'accounting')
