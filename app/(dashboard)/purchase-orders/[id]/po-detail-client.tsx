@@ -46,6 +46,7 @@ import { createWmsPurchaseOrderAsn } from '@/app/actions/wms-asn'
 import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
 import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { getTrackingUrl } from '@/lib/tracking'
+import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
@@ -2277,7 +2278,11 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
     setNotice('')
     startTransition(async () => {
       const result = await sendRfqEmail(po.id)
-      if (result.success) {
+      if (result.send?.status === 'disabled' && supplier?.email) {
+        // Emailing from IMS is switched off: open the operator's mail client. A mailto: cannot attach, so the text says to attach the PDF.
+        setNotice('Emailing from IMS is switched off, so your mail client was opened. Attach the RFQ PDF downloaded from this page before sending.')
+        window.location.href = buildRfqMailtoLink({ email: supplier.email, reference: po.reference, supplierName: supplier.contactName || supplier.name || 'Supplier' })
+      } else if (result.success) {
         setNotice(result.send?.message ?? 'The RFQ email is queued.')
         router.refresh()
       } else setError(result.error ?? 'Failed')
