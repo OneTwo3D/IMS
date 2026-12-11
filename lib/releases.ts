@@ -14,6 +14,23 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.12.0',
+    date: '2026-12-11',
+    title: 'Amounts on screens use one money format, the error page Try again works, and the needs-attention bell scans in bounded passes',
+    summary: 'Release with no operator actions and no migrations. Screen amounts now show thousands separators and the currency symbol first (documents unchanged), the error page Try again re-fetches and clears the error, and the needs-attention announcer reads bounded pages per pass.',
+    userMessage: 'IMS 5.12 shows amounts on screens with thousands separators and the currency symbol first (for example the pound sign then 12,345.67); PDFs, e-mails and other documents are unchanged. The error page Try again button now works and the page renders again once the cause is gone. No migrations and nothing to do on deploy.',
+    userHighlights: [
+      'Screens: purchase-order, sales-order, inventory and dashboard amounts show thousands separators and the symbol in front; documents keep their own format.',
+      'Error pages: Try again now re-fetches the page and clears the error; the page shows a short reference code instead of the raw error, and offers Back to dashboard.',
+    ],
+    technicalHighlights: [
+      'One screen money formatter (formatMoney); documents use formatMoneyDocument. Display only: stored values, calculations and API payloads are unchanged.',
+      'Error boundary: reset plus router refresh, global fallback, not-found page, and error pages for Sync, sales-order detail and purchase-order detail.',
+      'Needs-attention bell announcer: at most four pages of 500 ids per category per pass, resuming with a cursor and wrapping; exactly-once announcement unchanged.',
+      'No migrations.',
+    ],
+  },
+  {
     version: '5.11.0',
     date: '2026-12-11',
     title: 'Stage runs in production mode, and the despatch quantity check ignores hand shipments',

@@ -10,6 +10,30 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.12.0 - 2026-12-11
+
+No operator actions and no migrations in this release.
+
+### Needs-attention bell: bounded per-pass scan (notifications)
+- The bell announcer no longer walks the whole open set and the whole announced set on every pass. Each pass now reads at most four pages (500 ids each) of the open rows and of the announcement table per category, resuming where the previous pass stopped and wrapping round, and still announces at most 200 rows per notification. Sets that fit the window are covered in full by every pass exactly as before; a larger backlog drains over successive passes. Cleared announcements are removed up to the same bound per pass.
+- Behaviour change on very large backlogs only: a row that turns open behind the cursor, or a cleared row that is pruned late, is picked up within one lap of the set rather than on the next pass. Exactly-once announcement under concurrent passes is unchanged (unique key plus insert-and-return in one transaction).
+
+Docs: none — internal scan bounding of the bell announcer; no user-visible setting, page or message changed.
+
+### Error pages: working "Try again", honest actions, global fallback (ui)
+- "Try again" on an error page now re-fetches the page data and clears the error, so the page renders again once the cause is gone (before, the error screen could stay up).
+- The error page no longer offers "Go to Login" and no longer guesses an expired session from words in the error message (a Xero "token" error used to bounce users to login in development). Its actions are "Try again" and "Back to dashboard"; sign-in redirects are still done by the server.
+- The error page shows a short Reference code for support, never the raw error message.
+- New: a fallback page for failures of the whole app shell, a branded "Page not found" page, and error pages for Sync, sales-order detail and purchase-order detail so a failure there stays inside that area with a way back.
+
+Docs: help-docs/troubleshooting.md "An error page says Something went wrong".
+
+### One money formatter on screens (UI)
+- Purchase-order, sales-order, inventory and dashboard screens now print amounts the way the analytics reports do: thousands separators and the symbol in front, so 12345.67 shows as £12,345.67 and a euro amount as €23.99 (it was 23.99€ on those screens). Negatives stay -£5.00; a missing amount shows an em dash.
+- Display only: stored values, calculations, API payloads and issued documents (PDF, e-mail, invoice, credit note) are unchanged; documents keep their own formatter, now named formatMoneyDocument.
+
+Docs: none — display-only number formatting on screens; no help page describes the previous separator-less style.
+
 ## 5.11.0 - 2026-12-11
 
 ### Operator actions (breaking)
