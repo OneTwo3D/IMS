@@ -14,6 +14,22 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.13.0',
+    date: '2026-12-11',
+    title: 'A custom document footer prints on every page, and Email RFQ sends the RFQ with its PDF attached',
+    summary: 'Release with no operator actions and no migrations. A custom document footer now prints on every page of documents, and Email RFQ queues the RFQ with its PDF attached on the email outbox.',
+    userMessage: 'IMS 5.13 prints a custom document footer on every page of a document (documents without a custom footer are laid out as before). Email RFQ now sends the RFQ with its PDF attached when "Email purchase orders to suppliers" is on; otherwise it opens your mail client asking you to attach the downloaded PDF. No migrations and nothing to do on deploy.',
+    userHighlights: [
+      'Documents: the custom page footer prints on every page, not only the last; documents without one are laid out as before.',
+      'Email RFQ: sends the RFQ with its PDF attached when "Email purchase orders to suppliers" is on; otherwise opens your mail client asking you to attach the downloaded PDF.',
+    ],
+    technicalHighlights: [
+      'Custom footer rendered on every page of invoices, credit notes, sales orders, quotes, packing slips, purchase orders, RFQs and manufacturing orders; line-item tables leave room when a footer is set.',
+      'RFQ email queued on the email outbox with the PDF attached (same permission, SMTP settings, suppression list and switch as the purchase order email); one shared RFQ PDF renderer for download and email.',
+      'No migrations.',
+    ],
+  },
+  {
     version: '5.12.0',
     date: '2026-12-11',
     title: 'Amounts on screens use one money format, the error page Try again works, and the needs-attention bell scans in bounded passes',
