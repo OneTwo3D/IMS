@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Filter, X, Plus, ArrowUp, ArrowDown, Settings2, Save, Loader2, Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -731,8 +732,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-      </div>
+      <StatPageHeader title="Sales Statistics" period="all dates (no date filter is applied)" />
 
       {/* Summary cards. Three of the five are derived from net revenue, so when a refund could not
           be placed on the net basis they are UPPER BOUNDS and say so (o3d-iigc round 2). COGS and
@@ -821,6 +821,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
               </tr>
             </tfoot>
           </Table>
+          {filteredProducts.length === 0 && <StatEmptyState filtered={rows.length > 0} />}
         </div>
         )
       })()}

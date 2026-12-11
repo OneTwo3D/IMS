@@ -52,7 +52,7 @@ mock.module('@/components/providers/base-currency-provider', {
   namedExports: { useBaseCurrency: () => ({ code: 'GBP', symbol: '£', symbolPosition: 'PREFIX' }) },
 })
 mock.module('@/components/providers/timezone-provider', {
-  namedExports: { useFormatDateTime: () => () => '1 Jan 2026' },
+  namedExports: { useFormatDateTime: () => () => '1 Jan 2026', useTimeZone: () => 'UTC' },
 })
 mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh: () => {} }) } })
 

@@ -3,6 +3,7 @@
 import { useState, useMemo, useEffect } from 'react'
 import { Target, ArrowUp, ArrowDown, TrendingUp, TrendingDown, Minus, Download, Settings2, ChevronLeft, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
@@ -584,6 +585,7 @@ export function ProductProfitabilityClient({ data }: Props) {
 
   return (
     <div className="space-y-4">
+      <StatPageHeader title="Product Profitability" period={`financial year ${summary.fyLabel}, compared with ${summary.prevFyLabel}`} />
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" className="h-8" onClick={openColPicker} title="Column settings">
@@ -768,7 +770,7 @@ export function ProductProfitabilityClient({ data }: Props) {
             </tr>
           </tfoot>
         </Table>
-        {filtered.length === 0 && <p className="text-center text-sm text-muted-foreground py-8">No products match the current filters.</p>}
+        {filtered.length === 0 && <StatEmptyState filtered={rows.length > 0} />}
         {/* Bottom pagination */}
         {totalPages > 1 && (
           <div className="flex items-center justify-between px-3 py-1.5 bg-muted/30 border-t">

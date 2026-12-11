@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Filter, X, Plus, ArrowUp, ArrowDown, Download, Settings2, Save, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -351,7 +352,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
 
   return (
     <div className="space-y-4">
-
+      <StatPageHeader title="Inventory Report" period="stock as it stands now; movements are the most recent entries (not a date range)" />
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">Total Quantity</p><p className="text-xl font-bold">{totalQty.toLocaleString()}</p></div>
         <div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">Reserved</p><p className="text-xl font-bold text-orange-600">{totalReserved.toLocaleString()}</p></div>
@@ -406,6 +407,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
               </tr>
             </tfoot>
           </Table>
+          {filteredOnHand.length === 0 && <StatEmptyState filtered={stockOnHand.length > 0} />}
         </div>
         )
       })()}
@@ -480,6 +482,7 @@ export function InventoryStatsClient({ stockOnHand, movements, allocations, reor
               ))}
             </TableBody>
           </Table>
+          {filteredReorder.length === 0 && <StatEmptyState filtered={reorder.length > 0} />}
           {reorder.length === 0 && <p className="text-center text-sm text-muted-foreground py-8">All products above reorder point.</p>}
         </div>
         )
