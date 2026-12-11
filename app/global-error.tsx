@@ -15,13 +15,13 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
 
   return (
     <html lang="en">
-      <body style={{ fontFamily: 'system-ui, sans-serif', margin: 0 }}>
+      <body style={{ fontFamily: 'system-ui, sans-serif', padding: 0 }}>
         <div role="alert" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16, padding: 32, textAlign: 'center' }}>
-          <h1 style={{ fontSize: 20, margin: 0 }}>One Two Inventory could not load</h1>
-          <p style={{ maxWidth: 420, fontSize: 14, color: '#666', margin: 0 }}>
+          <h1 style={{ fontSize: 20, padding: 0 }}>One Two Inventory could not load</h1>
+          <p style={{ maxWidth: 420, fontSize: 14, color: '#666', padding: 0 }}>
             An unexpected error occurred. Try again, or go back to the dashboard. If it keeps happening, quote the reference below to support.
           </p>
-          {reference ? <p style={{ fontSize: 12, color: '#666', margin: 0 }}>Reference: <code>{reference}</code></p> : null}
+          {reference ? <p style={{ fontSize: 12, color: '#666', padding: 0 }}>Reference: <code>{reference}</code></p> : null}
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" onClick={() => reset()} style={{ padding: '8px 16px', fontSize: 14, borderRadius: 6, border: 0, background: '#111', color: '#fff', cursor: 'pointer' }}>
               Try again
