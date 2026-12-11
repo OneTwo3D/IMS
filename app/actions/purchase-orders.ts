@@ -2701,9 +2701,9 @@ function rfqSendMessage(send: PoSendResult): string {
   switch (send.status) {
     case 'queued': return `The RFQ PDF is queued to be emailed to ${send.to}.`
     case 'already_queued': return `An RFQ email to ${send.to} is already queued and not yet delivered, so no second one was added.`
-    case 'disabled': return 'Emailing suppliers is switched off (Settings > Documents), so nothing was sent. Download the RFQ PDF and email it to the supplier yourself.'
-    case 'no_supplier_email': return 'The supplier has no email address, so nothing was sent. Add one on the supplier, or download the RFQ PDF and send it yourself.'
-    case 'invalid_supplier_email': return 'The supplier\'s email address is not valid, so nothing was sent. Correct it on the supplier.'
+    case 'disabled': return 'Emailing suppliers is switched off (Settings > Documents), so nothing was sent. The RFQ PDF can still be downloaded and emailed to the supplier by hand.'
+    case 'no_supplier_email': return 'The supplier has no email address, so nothing was sent. An address on the supplier record, or the downloaded RFQ PDF sent by hand, is needed.'
+    case 'invalid_supplier_email': return 'The supplier\'s email address is not valid, so nothing was sent.'
     default: return `The RFQ email could not be queued (${send.message.replace(/^.*\(([^)]*)\).*$/, '$1')}).`
   }
 }

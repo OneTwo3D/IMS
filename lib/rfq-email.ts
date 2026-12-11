@@ -14,7 +14,7 @@ import { renderEmailHtml } from '@/lib/email-template'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
 import { getBranding } from '@/lib/pdf'
-import { loadRfqDocumentTemplate, renderRfqPdfBuffer, RFQ_PO_SELECT } from '@/lib/rfq-pdf'
+import { loadRfqDocumentTemplate, renderRfqPdfBuffer, RFQ_PO_SELECT } from '@/lib/purchase-rfq-pdf'
 
 export const RFQ_EMAIL_KIND = 'RFQ'
 export const RFQ_EMAIL_REFERENCE_TYPE = PURCHASE_ORDER_EMAIL_REFERENCE_TYPE

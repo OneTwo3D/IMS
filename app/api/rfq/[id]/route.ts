@@ -3,7 +3,7 @@ import { requireApiAuth, type AuthSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { db } from '@/lib/db'
 import { supplierSentPurchaseOrderWhere } from '@/lib/domain/purchasing/supplier-portal-visibility'
-import { renderRfqPdfBuffer, loadRfqDocumentTemplate, RFQ_PO_SELECT, type RfqPurchaseOrder, type RfqDocumentTemplate } from '@/lib/rfq-pdf'
+import { renderRfqPdfBuffer, loadRfqDocumentTemplate, RFQ_PO_SELECT, type RfqPurchaseOrder, type RfqDocumentTemplate } from '@/lib/purchase-rfq-pdf'
 
 type RfqSession = AuthSession | NextResponse
 type RfqRouteDependencies = {
