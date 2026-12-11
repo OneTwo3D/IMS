@@ -3449,9 +3449,14 @@ async function queueRefundAccountingActions(input: {
         // o3d-j625 r2: `chartConnector` restated rather than left inside the spread — the staged
         // request's own value (staging's chart read, possibly days old), never this hand-off's
         // `settings.connector`. Named as an own property so the o3d-j625 census can see this site.
+        // The connector PIN is passed too (rjh93): the adapter takes one, and omitting it left the lock-held ledger fence
+        // and the "does the pinned connector still post this type" verdict off for this one type while every other
+        // pinned caller has them. Pinned to the chart the staged codes came from (or the request's own pin, which the
+        // enqueue refuses if it disagrees with the chart); `null` = nothing was switched on at staging, so unpinned.
         const outcome = await queueAccountingSyncTxWithOutcome(tx, {
           ...sync,
           chartConnector,
+          connector: sync.connector ?? chartConnector ?? undefined,
         })
         outcomeInTx = outcome
         await recordRefundCogsReversalFromSync(tx, sync, outcome.queued)
@@ -5780,8 +5785,23 @@ export async function addPayment(input: {
             }
           }
         }
-      } catch {
-        // FX journal queueing must not block payment capture.
+      } catch (fxError) {
+        // FX journal queueing must not block payment capture — but a THROWN failure (the settings read, the build, the enqueue itself)
+        // used to vanish here with no row and no warning, so the gain or loss on this payment left the books unseen. The branch above
+        // reports a RETURNED decline through the inbox (which needs the enqueue's own posting key, so it cannot be used for a throw
+        // that produced no answer); a throw is recorded at ERROR in the activity log, naming what stands and what a human must do.
+        // `logActivity` does not throw, so this cannot turn the captured payment into a failure.
+        await logActivity({
+          entityType: 'SALES_ORDER',
+          entityId: input.orderId,
+          action: 'realised_fx_journal_enqueue_failed',
+          tag: 'accounting',
+          level: 'ERROR',
+          description: withLedgerCheck(
+            `NOTHING WAS QUEUED for the realised FX journal on the payment for ${input.orderId}: building or queueing it threw (${fxError instanceof Error ? fxError.message : String(fxError)}). `
+            + 'The payment is recorded in IMS, but the realised gain/loss on this settlement is NOT in the ledger and nothing retries it. Raise it by hand.'),
+          metadata: { paymentId: txResult.paymentId, error: fxError instanceof Error ? fxError.message : String(fxError) },
+        }).catch(() => { /* reporting must not turn a captured payment into a failure */ })
       }
     }
     return { success: true }

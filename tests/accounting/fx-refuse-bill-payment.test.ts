@@ -23,6 +23,7 @@ const state = {
   activity: [] as Array<{ action: string; metadata?: Record<string, unknown> }>,
   transactions: 0,
   rateReads: 0,
+  fxEnqueueThrows: null as Error | null,
 }
 
 mock.module('@/lib/auth', {
@@ -49,7 +50,10 @@ mock.module('@/lib/accounting', {
     isAccountingSyncTypeEnabled: async () => true,
     asRoutableAccountingConnector: (value: string | null | undefined) => (value === 'xero' ? value : null),
     queueAccountingSync: async (params: { type: string; payload: Record<string, unknown> }) => {
-      if (params.type === 'REALISED_FX_JOURNAL') state.fxJournals.push(params)
+      if (params.type === 'REALISED_FX_JOURNAL') {
+        if (state.fxEnqueueThrows) throw state.fxEnqueueThrows
+        state.fxJournals.push(params)
+      }
       return { queued: true, connector: 'xero' }
     },
     queueAccountingSyncTx: async (_tx: unknown, params: unknown) => { state.enqueuedTx.push(params); return true },
@@ -112,6 +116,7 @@ test.beforeEach(() => {
   state.activity = []
   state.transactions = 0
   state.rateReads = 0
+  state.fxEnqueueThrows = null
 })
 
 const usd = (rate: string, at: string): FakeFxRow => ({ fromCurrency: 'GBP', toCurrency: 'USD', rate, fetchedAt: new Date(at) })
@@ -191,4 +196,19 @@ test('the paid write records whether paymentDate was a date-only input or an exp
   assert.equal(data.paidAt.toISOString(), '2026-08-20T00:00:00.000Z')
   assert.equal(data.paidAtExplicitInstant?.toISOString(), '2026-08-20T00:00:00.000Z')
   assert.equal((state.enqueuedTx[0] as { payload: Record<string, unknown> }).payload.settlementRateToBase, 1.25, 'the payment used the midnight rate, as the report now will')
+})
+
+test('[rjh93] a realised-FX journal enqueue that THROWS does not undo the paid bill, but is reported at ERROR, not swallowed', async () => {
+  state.rates = [usd('1.60', '2026-08-19T09:00:00.000Z')] // differs from the booked 1.25, so there is a gain/loss to journal
+  state.fxEnqueueThrows = new Error('queue connection lost')
+  const result = await pay('2026-08-20')
+  assert.equal(result.success, true, JSON.stringify(result))
+  assert.equal(state.committedPaid.length, 1, 'the bill stays paid')
+  assert.equal(state.fxJournals.length, 0)
+  const logged = state.activity.find((a) => a.action === 'realised_fx_journal_enqueue_failed')
+  assert.ok(logged, 'the lost journal is recorded in the activity log')
+  assert.equal((logged as { level?: string }).level, 'ERROR')
+  assert.equal((logged as { tag?: string }).tag, 'accounting')
+  assert.match(String((logged as { description?: string }).description), /NOTHING WAS QUEUED/)
+  assert.equal(logged?.metadata?.error, 'queue connection lost')
 })
