@@ -4,14 +4,17 @@ This is the technical reference for `scripts/first-load-prepare.ts` (`npm run fi
 incumbent systems' exports into files the **existing** CSV importers can load, and says in a report what it did to every row.
 
 `first-load:prepare` is pure: **no database, no network**. It reads the files named in a run manifest and writes into an output directory. It never loads anything
-anywhere; uploading the files through the importers (dry-run preview first) is a separate, deliberate step. The one command that makes requests is the separate, read-only
-`first-load:woo-snapshot` (see "WooCommerce snapshot command"), which only produces an input file for it.
+anywhere; uploading the files through the importers (dry-run preview first) is a separate, deliberate step. The commands that make requests are the separate, read-only
+`first-load:qoblex-snapshot` (see "Qoblex snapshot command") and `first-load:woo-snapshot` (see "WooCommerce snapshot command"), which only produce input files for it.
 
 Scope of this tool and what is still open:
 
-- Built: the canonical input datasets, the validators and transforms, the report, the CLI, and the **real column maps for the four Qoblex exports**
-  (`tests/first-load/fixtures/qoblex-native/maps/`, see "Qoblex native exports").
-- **Where each system's data comes from.** Qoblex has no API, so **Qoblex is the one file-based load, and it goes through this tool.** Xero (chart of accounts,
+- Built: the canonical input datasets, the validators and transforms, the report, the CLI, the **real column maps for the four Qoblex exports**
+  (`tests/first-load/fixtures/qoblex-native/maps/`, see "Qoblex native exports") and the **Qoblex API snapshot** that produces those four files (see "Qoblex snapshot command").
+- **Where each system's data comes from.** **Qoblex is read through its public API, by a separate read-only command, `npm run first-load:qoblex-snapshot`**, which writes the four
+  native export files this tool reads (stock on hand, bundles, incoming stock, contacts), the column maps for them and a ready run manifest. Nobody downloads CSVs from Qoblex by hand
+  any more; **the same four exports, downloaded by hand, remain a supported fallback** (see "Qoblex native exports"), because the snapshot cannot carry two small things (see "What the
+  API does not give"). Either way the files go through this tool, so every closed-list rule and refusal applies to both. Xero (chart of accounts,
   tax rates, trial balance), Mintsoft (products, stock) and WooCommerce (products, orders, tax rates, order statuses) are read **through the existing read-only
   connectors, as separate steps**; this tool has no column maps for them and none are planned. The `wms-*` and `woo-products` datasets stay in the tool only so the R14
   coverage check can be rehearsed offline from files (the maps under `tests/first-load/fixtures/maps/` use **invented headers** to prove the mechanism; do not copy a
@@ -27,6 +30,11 @@ Scope of this tool and what is still open:
 ## Quick start
 
 ```bash
+# 1. Read Qoblex through its API (read-only; needs QOBLEX_API_KEY, see "Qoblex snapshot command") into a NEW directory, with the IMS-side lists the manifest needs
+npm run first-load:qoblex-snapshot -- --out path/to/qoblex-snapshot --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv
+# 2. Validate what it wrote (the snapshot's manifest is a first-load run manifest; add the WooCommerce inputs to it as the sections below describe)
+npm run first-load:prepare -- --manifest path/to/qoblex-snapshot/first-load.manifest.json --dry-run
+# Without the API (the fallback): download the four exports by hand and write the manifest yourself, as in "The run manifest"
 npm run first-load:prepare -- --manifest path/to/run.json --dry-run
 npm run first-load:prepare -- --manifest path/to/run.json --out path/to/new-empty-dir --run-id load-2026-10-01
 npm run first-load:prepare -- --help
@@ -594,8 +602,10 @@ Only the outstanding quantity (shipped minus received) of an IN_TRANSIT or PARTI
 
 ## Qoblex native exports
 
-Qoblex is read from four files. Their maps and a manifest are in `tests/first-load/fixtures/qoblex-native/` over **synthetic** data with the real headers (every file starts with a byte-order mark, as the real exports do, and `expectedHeaders` pins each header row).
-Copy the maps, keep `expectedHeaders` as they are, and point the manifest at the real files. Real exports, supplier names and customer data are never committed.
+Qoblex is read from four files in its native export layout. **By default `first-load:qoblex-snapshot` writes them from the API** (see "Qoblex snapshot command"); they can also be **downloaded by hand from Qoblex (the fallback)**,
+and a hand-downloaded file and a snapshot file are read by the same maps and the same code, so every rule below applies to both. The maps and a manifest are in `tests/first-load/fixtures/qoblex-native/` over **synthetic** data with the real headers
+(every file starts with a byte-order mark, as the real exports do, and `expectedHeaders` pins each header row). The snapshot command writes these same maps next to its files (they are pinned byte for byte to the fixture maps by a test).
+For the fallback, copy the maps, keep `expectedHeaders` as they are, and point the manifest at the real files. Real exports, supplier names and customer data are never committed.
 
 | Qoblex export | Map | Datasets |
 | --- | --- | --- |
@@ -621,6 +631,66 @@ How each fact the export states is read, and what is a decision for the owner:
 - **Supplier currency and tax rate.** `Currency` is required: a blank is `MISSING_CURRENCY` (the supplier importer's silent GBP default is refused; a GBP supplier must say GBP). `Purchase Tax Class Name` becomes the supplier's default tax rate through the **pinned** value map in `qoblex-contacts.map.json` (also pinned in code as `QOBLEX_PURCHASE_TAX_CLASS_TYPES` and by a test): `Purchase Tax` is `INPUT2` (20% VAT on expenses), `Zero Rated Purchase` is `ZERORATEDINPUT`, `No VAT` is `NONE` (Xero built-in tax types). Any other class is `UNMAPPED_VALUE`, a blank class is `MISSING_PURCHASE_TAX_TYPE`. Each type must then resolve to exactly one active purchase-capable IMS tax rate carrying it (`NO_IMS_PURCHASE_TAX_RATE` / `AMBIGUOUS_IMS_PURCHASE_TAX_RATE`; the rate is never chosen by name), so IMS tax rates must be mapped to Xero types (`INPUT2`, `ZERORATEDINPUT`, `NONE`) before the load.
 - **Suppliers** come from the contact export. **The contact export holds suppliers only** (owner ruling 2026-11-20), so every contact row is a supplier; there is no supplier/customer flag. `Wholesale or Retail` is a closed list (`Wholesale` only): a `Retail` contact is rejected as `UNLISTED_ROW_KIND` for an owner decision. Every other contact is loaded as a supplier. Whether a contact is a supplier is read from its use: the suppliers named in the stock report's `Supplier` column and in the incoming-stock file's `Supplier` column should all be present (a purchase order line naming an absent supplier is rejected).
   Payment terms are a closed list (`NONE` and blank are no terms, `30 days net` is 30). The shipping address columns feed the supplier address; the billing columns are not read.
+
+## Qoblex snapshot command
+
+`npm run first-load:qoblex-snapshot` (`scripts/first-load-qoblex-snapshot.ts`) reads Qoblex through its public API (`https://api.qoblex.com`, paths under `/v1`) and writes the four native export files, so nobody has to download them by hand. Like `first-load:woo-snapshot`, it is a **separate, read-only command that only writes input files**: it never writes to Qoblex or to IMS, registers no webhook and creates nothing. Qoblex is the live master system, and the read-only rule is enforced in code, not by habit: the client has one operation, GET (any other method is refused before anything is sent, and the transport refuses a non-GET hop again), and a test pins it.
+
+```bash
+set -a; . /path/to/.env; set +a      # QOBLEX_API_KEY (and QOBLEX_API_URL) from the environment; never on the command line
+npm run first-load:qoblex-snapshot -- --out path/to/new-dir --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv
+npm run first-load:qoblex-snapshot -- --verify path/to/new-dir
+npm run first-load:qoblex-snapshot -- --help
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `QOBLEX_API_KEY` | The Qoblex API key (sent only in the `qoblex-x-api-key` header). It is never printed, logged, written to a file or put in an error message, and never accepted as an argument. The command only reads, so a key limited to viewing is enough. |
+| `QOBLEX_API_URL` | The API base URL; default `https://api.qoblex.com`. The key is sent only to an allowlisted origin: `https://api.qoblex.com`, or one named with `--allow-origin`. Anything else stops the run before the first request. |
+
+An unknown or empty key stops the run before the first request. **Rate limit.** Qoblex allows 30 requests per 60 seconds per key, so requests are spaced 2.1 seconds apart (a full pull is a few hundred requests and takes several minutes); a `429` waits the `Retry-After` it names and tries again, a 5xx or network error is retried with a doubling delay, up to six attempts per request, with a 30-second timeout each. Redirects are refused. **Pagination** is zero-based, pages of up to 50. A list ends at its first empty page; the list's `count` is a ceiling, not a promise (the real variant count is above what the pages hold, 40 at the first live run), so a walk that ends short of it is accepted and the shortfall is recorded in the provenance (`apiCount`), while a walk that reads more than `count`, or one record twice, is refused. `crossChecks` in the provenance records the products with no listed variant and the variants with no product, so a truncated walk is visible.
+
+**What is read.** Every call is a GET: `/v1/account/locations`, `/v1/tax_classes`, `/v1/products`, `/v1/variants?expand=locations,components`, `/v1/purchase_orders?expand=supplier`, `/v1/suppliers` and each supplier's `/v1/suppliers/{id}`.
+
+| File | Meaning |
+| --- | --- |
+| `stock-on-hand.csv` | The stock report: one row per variant, one block per warehouse location, in the export's own layout. |
+| `bundles.csv` | Bundles and bills of materials with their component quantities. |
+| `incoming-stock.csv` | The open purchase order lines. |
+| `contacts.csv` | The suppliers. |
+| `maps/*.map.json` | The four column maps (the CSV path's own). |
+| `first-load.manifest.json` | A `first-load:prepare` run manifest naming the files above (and the IMS-side lists, when given), with the same datasets, maps and order as the CSV fixture manifest. Add the WooCommerce inputs to it as described elsewhere on this page. |
+| `ims-tax-rates.csv`, `ims-fx-rates.csv` | Copies of the lists given with `--ims-tax-rates` and `--ims-fx-rates` (IMS-side facts the API does not carry); only when given. |
+| `qoblex-snapshot.json` | The run's provenance: `source` (`qoblex-api`), the origin, `pulledAt`, the number of requests (all GET), the record count and page count per endpoint, the rows written per file, what was left out and why, `crossChecks` (including the SKUs of products with no product type) and the SHA-256 and size of every other file. `--verify <dir>` recomputes them offline. |
+
+The directory must not exist or must be empty, is created with mode 700 and its files mode 600. It holds supplier contact details: keep it out of git and off shared storage.
+
+**Why native files.** The closed lists and refusals live in the maps and transforms, and the API data is rendered into the export's own layout so the same reader applies them: Unknown product type rejected, `Deleted` skipped, the open-order status list, a non-zero discount on an open line refused, `MISSING_CURRENCY`, the pinned purchase tax class map, a Retail contact rejected, the warehouse labels to codes, the blank and zero cost rules, the wide-block total reconciliation. A test runs equivalent synthetic data through both paths and requires the same report, and, with the refused rows removed, byte-identical import files.
+
+**How the API spells each fact** (each is covered by a test):
+
+- **Product Type** is the variant's `product_type` (`simple`, `variable`); an absent type is written `Unknown`, which the map rejects for an owner decision (the snapshot also lists those SKUs in its provenance and its output, before any dry run). Bundles and bills of materials are `simple` here, as in the stock report; `bundles.csv` carries their type from the variant's `type` (`bundle` is `Bundle`, `bill_of_material` is `BillOfMaterial`).
+- **State** is `Archived` when the product is archived (`is_archived`, or status `archived`) and `Active` for status `active` (checked against a real export: every Archived row had `is_archived`); any other status, such as `draft`, is passed through and refused. The API does not list `Deleted` products at all, so none is loaded.
+- **Moving Average Cost** is the API's number rounded to 4 decimal places, as the export prints it.
+- **Warehouses** are the locations of type `Warehouse`, in name order, labelled with the location's name (`1 MIL1`, ...); the all-warehouses total is the variant's `quantity`, so stock in a location with no block (a billing location, a sixth warehouse) fails the total reconciliation exactly as in the export. A changed number of warehouses changes the header and the map refuses it; a new or renamed warehouse needs the map's `warehouses` list updated deliberately.
+- **Dates** are the calendar date in Europe/London (the account's zone; every created and due date of a real export agrees), written `Thu, Sep 24 2026`.
+- **Incoming stock** is the lines of `Open` regular purchase orders with a quantity still to receive, which is what the Incoming report lists. Receiving status `Pending` is written `Approved` and `PartiallyReceived` stays `PartiallyReceived`; any other combination is written `Open/<receiving status>` and refused by the status list. Draft, Closed, freight and drop-ship orders and fully received lines are not part of the report: they are counted under `excluded` in the provenance and not loaded. The order's due date (`due_date`) is `Due On`; the price is the line's gross price and `Discount (%)` its `discount`, so the non-zero discount refusal applies unchanged.
+- **Contacts** take the purchase tax class by the NAME of `purchase_tax_class_id` (an id the account does not list is written `Unknown tax class <id>` and refused), the payment term by name, `Wholesale or Retail` from `business_type` (`Wholesale` is `Wholesale`, `Retailer` is `Retail`, which is rejected), and the first shipping address. A deleted supplier is not listed.
+
+**What the API does not give.** Two small differences from the hand-downloaded export, both reported rather than hidden: (1) the export leaves a blank Moving Average Cost for some products; the API has no blank (it reads 0), so a positive quantity at no cost is the `ZERO_COST_OPENING_STOCK` warning, not the `MISSING_UNIT_COST` error. Review that warning's SKUs before loading. (2) The export can carry several rows for one SKU (the ghost `Unknown` rows); the API lists a variant once, so the ghost rule has nothing to drop, and an `Unknown` variant is refused for an owner decision. The snapshot also holds MORE bundles than the by-hand Bundles export used to (that export was often filtered); the API lists every bundle and bill of materials. The reconciliation pack reads the same layouts (`--qoblex-export`); name the snapshot's files in its export manifest as for a hand-downloaded export.
+
+### Qoblex snapshot exit codes
+
+One table, defined once in `lib/first-load/qoblex-api/cli.ts` (`QOBLEX_SNAPSHOT_EXIT_CODE_TABLE`) and printed by `--help`.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | OK | The snapshot was read completely and written (or --verify found every file as recorded). |
+| 1 | REFUSED | Qoblex refused a request, the data changed while it was read (a list did not add up to its own count), or --verify found a file that differs from the record. Nothing was written (or, with --verify, nothing is trusted). |
+| 2 | USAGE | Bad command line. Nothing was requested. |
+| 3 | CREDENTIALS | QOBLEX_API_KEY or QOBLEX_API_URL is missing or unusable, or the origin is not on the allowlist. Nothing was requested. |
+| 4 | OUTPUT_FAILED | The output directory is unusable (it exists and is not empty, or a write failed). Files this run had created were removed again. |
+| 5 | INTERNAL | A defect in this tool. Nothing was written. |
 
 ## WooCommerce snapshot command
 
@@ -770,7 +840,7 @@ These are keys of the credentials file, not environment variables of the applica
 **Operator steps.**
 
 0. **Once, before the real generation: a read-only probe of the live Mintsoft API** (with the owner's OK; GET only, the fixed key, never `/api/Auth`). Run `first-load:lifecycle-review` once with `--mintsoft-env-file` into a scratch folder (not the shared one) and confirm it is not refused on the warehouse coverage or the stock rows: `GET /api/Warehouse` must list every warehouse in `FIRST_LOAD_MINTSOFT_WAREHOUSE_IDS` with one usable id per row, and `GET /api/Product/StockLevels?WarehouseId=<id>` for every listed warehouse must answer rows that name that warehouse, the client and a product of the list. A refusal names what Mintsoft answered differently: report it before the real generation, do not work around it. Check the request budget too: the listing takes 2 x (pages + 1) product-list requests (100 products a page), one warehouse-list request and one stock request per listed warehouse, at most 500 in all, about 0.35 s apart; for a catalogue of N products that is about 2 x (N / 100 + 2) + 1 + warehouses requests. Delete the scratch folder afterwards.
-1. Take a fresh WooCommerce snapshot (`first-load:woo-snapshot`) and ask the owner for a fresh Qoblex stock-on-hand export (plus bundles, and contacts if they changed); update the run manifest.
+1. Take a fresh WooCommerce snapshot (`first-load:woo-snapshot`) and take a fresh Qoblex snapshot (`first-load:qoblex-snapshot`; the by-hand stock-on-hand, bundles and contacts exports are the fallback); update the run manifest.
 2. Run `first-load:lifecycle-review` with `--mintsoft-env-file` (a read-only use of the fixed key) into a new folder in the owner-facing shared folder. Check the output line: the number of rows to review, how many hold stock, the SKU mismatches, and that Mintsoft was read.
 3. Send `lifecycle-review.xlsx` to the owner. The owner picks a New IMS status for every decidable Review row, writes an override reason for any Archived product that holds stock, does not edit the SKU or Sheet id columns or delete the hidden tab, and saves it as `.xlsx` (or exports the Review tab as CSV UTF-8). The SKU mismatches tab lists what to fix in Qoblex or Mintsoft.
 4. Add to the run manifest `"lifecycleReview": {"generation": "<folder>/lifecycle-review.generation.json"}` and the input `{"dataset": "lifecycle-decisions", "file": "<the filled file>"}`.
@@ -965,7 +1035,7 @@ The rules the tool does prove: required fields, quantity and cost signs and scal
 ## Known gaps
 
 - WooCommerce, Mintsoft and Xero have no file maps: they are read through the connectors in separate steps (see the scope above).
-- The Qoblex stock report has no parent products for its variants (see "Qoblex native exports"); the VARIABLE parents come from WooCommerce through `first-load:woo-snapshot`. Until the owner has run it against the real store, no variant can load. Variants that match no WooCommerce variation, and WooCommerce variable products with no Qoblex variant, are reported and never guessed. Whether a read-only key can list the variations of private and draft products is not yet established: the completeness proof would refuse the snapshot if it could not.
+- The Qoblex stock report (and the API's variant list, which the snapshot renders into it) has no parent products for its variants (see "Qoblex native exports"); the VARIABLE parents come from WooCommerce through `first-load:woo-snapshot`. Until the owner has run it against the real store, no variant can load. Variants that match no WooCommerce variation, and WooCommerce variable products with no Qoblex variant, are reported and never guessed. Whether a read-only key can list the variations of private and draft products is not yet established: the completeness proof would refuse the snapshot if it could not.
 - A run that supplies `woo-product-status` without `variant-parents` can be prepared but not applied (the apply manifest requires the variant-parents binding); the real load always supplies both.
 - `externalProductId` (the WooCommerce link) is not set by the products import file; the connector link step does that after the first load.
 - Supplier product costs (`SupplierProduct`): the importer exists (`importSupplierProductsCsv`) but this tool produces no file for it and the apply runner has no step for it, so it is loaded by hand from a file you write (see "Supplier product costs file"). They are a backfill and may follow go-live.

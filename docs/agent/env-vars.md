@@ -83,6 +83,13 @@ Copy `.env.example` to `.env` and configure. Uses **NextAuth.js v5** variable na
 > tokens are persisted **encrypted in Postgres** (settings/connector rows, decrypted with
 > `SETTINGS_ENCRYPTION_KEY`).
 
+### Qoblex API (first load only, read-only)
+
+| Variable | Required | Description | Example |
+|----------|----------|-------------|---------|
+| `QOBLEX_API_URL` | No | Base URL of the Qoblex API read by `npm run first-load:qoblex-snapshot`; blank means `https://api.qoblex.com`. The key is sent only to that origin or one named with the command's `--allow-origin`. Never read by the running application. | `https://api.qoblex.com` |
+| `QOBLEX_API_KEY` | For the snapshot command only | The Qoblex API key. The snapshot sends GET requests only (the client refuses any other method), sends the key only in the `qoblex-x-api-key` header and never prints or writes it; use a key limited to viewing. See `docs/first-load-input-spec.md` ("Qoblex snapshot command"). | |
+
 ### Foreign Exchange Rates
 
 > The base currency is `Organisation.baseCurrency`, set once in Settings -> Company and read by

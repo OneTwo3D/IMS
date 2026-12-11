@@ -1,0 +1,7 @@
+### First load reads Qoblex through its API (first load)
+- New `npm run first-load:qoblex-snapshot`: a separate, read-only command (GET requests only, enforced in the client and by a test) that pulls products, stock per warehouse, bundles and BOMs, open purchase order lines and supplier contacts from the Qoblex API and writes the four native export files, the column maps, a `first-load:prepare` run manifest and a provenance record (source, pull time, per-endpoint counts, SHA-256 of every file). Qoblex is no longer a by-hand CSV download.
+- Every closed-list rule and refusal of the CSV path still applies, because the API data is rendered into the export's own layout and read by the same maps; a test runs equivalent synthetic data through both paths and requires the same report and byte-identical import files. The by-hand exports remain a supported fallback.
+- Paced to Qoblex's 30 requests per 60 seconds, 429 and 5xx retried with bounded backoff, the key sent only in its header and never printed or written, and only to an allowlisted origin. New `QOBLEX_API_URL` and `QOBLEX_API_KEY` (first load only, never read by the running app).
+- Differences from the hand export, reported rather than hidden: the API has no blank moving average cost (a positive quantity at no cost is the zero-cost warning), and it lists every bundle and bill of materials.
+
+Docs: first-load-input-spec.md ("Qoblex snapshot command", intro and quick start), first-load-apply.md, `.env.example` and docs/agent/env-vars.md updated.
