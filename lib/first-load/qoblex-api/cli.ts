@@ -212,7 +212,7 @@ export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointReco
     },
     crossChecks: crossChecks(input.pull),
     rows: { 'stock-on-hand': native['stock-on-hand'].rows, bundles: native.bundles.rows, 'incoming-stock': native['incoming-stock'].rows, contacts: native.contacts.rows },
-    excluded: { 'incoming-stock': native['incoming-stock'].excluded, contacts: native.contacts.excluded },
+    excluded: { 'stock-on-hand': native['stock-on-hand'].excluded, 'incoming-stock': native['incoming-stock'].excluded, contacts: native.contacts.excluded },
     files: hashed.map((f) => ({ name: f.name, sha256: sha256Hex(f.text), bytes: Buffer.byteLength(f.text) })),
   }
   return { files: [...hashed], provenance, manifest }

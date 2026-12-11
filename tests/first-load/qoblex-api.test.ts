@@ -16,7 +16,7 @@ import {
 import { MANIFEST_FILE, NATIVE_FILE_NAMES, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
 import { QOBLEX_BUNDLES_MAP, QOBLEX_CONTACTS_MAP, QOBLEX_INCOMING_STOCK_MAP, QOBLEX_STOCK_ON_HAND_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
 import {
-  businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, exportDateText, incomingStatusText, productStateText, renderNative, type QoblexPull,
+  businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, weightText, exportDateText, incomingStatusText, productStateText, renderNative, type QoblexPull,
 } from '../../lib/first-load/qoblex-api/native.ts'
 import { parseCsvStrict } from '../../lib/first-load/csv.ts'
 
@@ -213,6 +213,10 @@ test('numbers render as the export prints them: no binary noise, cost at 4 decim
   assert.equal(costText(0.00004), '0')
   assert.equal(costText(null), '')
   assert.equal(costText(2.00005), '2.0001')
+  assert.equal(weightText(0.28464), '0.28')
+  assert.equal(weightText(0.30000000000000004), '0.3')
+  assert.equal(weightText(2), '2')
+  assert.equal(weightText(null), '')
 })
 
 test('dates are the calendar date in the account zone (Europe/London), in the export\'s `ddd, MMM D YYYY`', () => {
@@ -258,7 +262,9 @@ test('the stock report carries the pinned header, the label row, one block per w
   assert.deepEqual(parsed.rows[0].cells, map.datasets.products.expectedHeaders, 'the second row is exactly the header the map pins')
   const labels = parsed.header!.filter((cell) => cell !== '')
   assert.deepEqual(labels, ['1 MIL1', '2 Cambridge Warehouse', '3 Restock', '4 Quarantaine Cambridge', '5 RXT2'], 'the labels are the account\'s location names (the reader trims them, as it does the export\'s)')
-  assert.equal(file.rows, loadPull().variants.length)
+  assert.equal(file.rows, loadPull().variants.length - 1, 'every variant but the bundle')
+  assert.deepEqual(file.excluded, { bundleVariant: 1 })
+  assert.ok(!file.text.includes('SYN-4001'), 'a kit is not in the stock report')
 })
 
 test('a warehouse the variant has no record in is a blank cell, a billing location is not a block, and the total stays the variant\'s own quantity', () => {
@@ -358,7 +364,7 @@ test('the command pulls with GET requests only, writes native files, maps, a pre
     ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
   ])
   assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'] })
-  assert.deepEqual(provenance.rows, { 'stock-on-hand': 11, bundles: 5, 'incoming-stock': 3, contacts: 3 })
+  assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 3, contacts: 3 })
   assert.ok(!JSON.stringify(provenance).includes(SECRET))
   // a sha256 for every file but the record itself, and --verify agrees
   assert.ok(provenance.files.length >= 10)
@@ -445,19 +451,10 @@ async function prepare(manifest: string, extra: string[]) {
   return { code, stdout, stderr }
 }
 
-/** The CSV fixtures made equivalent to the API fixture: the kit also has its own (zero) row in the stock report, as every Qoblex product has, and the fully received line the API report never lists is not in the incoming file. */
+/** The CSV fixtures made equivalent to the API fixture: the fully received line the API report never lists is not in the incoming file (the stock report has no kit row in either). */
 function equivalentCsvDir(): string {
   const dir = fresh('csv-equivalent')
   cpSync(NATIVE, dir, { recursive: true })
-  const stock = path.join(dir, 'stock-on-hand.csv')
-  const stockText = readFileSync(stock, 'utf8')
-  const lines = stockText.split('\r\n')
-  const model = lines.find((l) => l.includes('"SYN-1003"'))
-  assert.ok(model, 'precondition not reached: the zero-stock model row is in the fixture')
-  const before = lines.findIndex((l) => l.includes('"SYN-5001"'))
-  assert.ok(before > 0, 'precondition not reached: the BOM row is in the fixture')
-  lines.splice(before, 0, model!.replace('"Synthetic zero stock","SYN-1003"', '"Synthetic kit","SYN-4001"').replace(',"0","0.000000"', ',"1","0.000000"'))
-  writeFileSync(stock, lines.join('\r\n'))
   const incoming = path.join(dir, 'incoming-stock.csv')
   const kept = readFileSync(incoming, 'utf8').split('\r\n').filter((l) => !l.includes('"SYN-3002"'))
   writeFileSync(incoming, kept.join('\r\n'))

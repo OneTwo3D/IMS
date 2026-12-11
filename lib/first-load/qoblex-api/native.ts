@@ -10,6 +10,8 @@
  * does not carry a closed-list value the export did (or carries a value outside it) the value is passed through so the map refuses it, never defaulted.
  *
  * WHAT THE API SPELLS DIFFERENTLY (each is covered by a test and written up in docs/first-load-input-spec.md):
+ *   - Which variants: every variant but the BUNDLES (a kit holds no stock of its own and the stock report does not list one); a bill of materials is listed.
+ *   - Weight: at most 2 decimal places, like the export.
  *   - Product Type: the variant's `product_type` (`simple`, `variable`); an absent type is `Unknown`, which the map rejects for an owner decision. Bundles and
  *     bills of materials are `simple` here, exactly as the stock report has them: the bundles file carries their type.
  *   - State: `Archived` when the product is archived (`is_archived`, or status `archived`), `Active` for status `active`; any other status (`draft`) is
@@ -142,6 +144,13 @@ export function quantityText(value: number | null | undefined): string {
   return text.startsWith('-0.000000') ? '0.000000' : text
 }
 
+/** A weight the way the export prints it: at most 2 decimal places (checked against real exports: never more), no trailing zeros. Absent stays blank. */
+export function weightText(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return ''
+  const text = (Math.round(Number(value.toPrecision(15)) * 100) / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')
+  return text === '-0' ? '0' : text
+}
+
 export function costText(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return ''
   const scaled = Math.round(Math.abs(Number(value.toPrecision(15))) * 10000) / 10000
@@ -200,7 +209,12 @@ export function buildStockOnHand(pull: QoblexPull): NativeFile {
   const header = [...base, ...warehouses.flatMap(() => BLOCK_HEADER)]
   const labelRow = header.map(() => '')
   warehouses.forEach((warehouse, index) => { labelRow[base.length + index * BLOCK_HEADER.length] = warehouse.name })
-  const rows = pull.variants.map((variant) => {
+  const excluded: Record<string, number> = {}
+  const rows = pull.variants.filter((variant) => {
+    // A bundle (kit) holds no stock of its own and is not in the stock report (checked against a real export: none of its bundles is). Its stock figure in the API is computed from its components.
+    if (variant.type === 'bundle') { excluded.bundleVariant = (excluded.bundleVariant ?? 0) + 1; return false }
+    return true
+  }).map((variant) => {
     const total = [variant.quantity, variant.allocated_quantity, undefined, variant.incoming_quantity, variant.buffer_quantity]
     const available = variant.quantity === null || variant.quantity === undefined ? undefined : variant.quantity - (variant.allocated_quantity ?? 0) - (variant.buffer_quantity ?? 0)
     const cells = [
@@ -216,7 +230,7 @@ export function buildStockOnHand(pull: QoblexPull): NativeFile {
     }
     return cells
   })
-  return { text: BOM_BYTE_ORDER_MARK + serializeCsv(labelRow, [header, ...rows]), rows: rows.length, excluded: {} }
+  return { text: BOM_BYTE_ORDER_MARK + serializeCsv(labelRow, [header, ...rows]), rows: rows.length, excluded }
 }
 
 // ---- bundles ----
@@ -229,7 +243,7 @@ export function buildBundles(pull: QoblexPull): NativeFile {
   for (const variant of pull.variants) {
     const lineType = BUNDLE_LINE_TYPE[text(variant.type)]
     if (lineType === undefined) continue
-    rows.push([text(variant.name), text(variant.sku), '', quantityText(variant.quantity), '', '', costText(variant.moving_average_cost), decimalText(variant.weight), lineType])
+    rows.push([text(variant.name), text(variant.sku), '', quantityText(variant.quantity), '', '', costText(variant.moving_average_cost), weightText(variant.weight), lineType])
     for (const component of variant.components ?? []) {
       rows.push([text(component.variant?.name), text(component.variant?.sku), decimalText(component.quantity), '', '', '', '', '', 'Part'])
     }
