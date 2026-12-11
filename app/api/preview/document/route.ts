@@ -40,7 +40,7 @@ async function getTemplate(type: string) {
 
 async function generateInvoicePreview(branding: Branding, today: string) {
   const tpl = await getTemplate('invoice')
-  const { doc } = createPdfDocument({ title: 'Invoice Preview' })
+  const { doc } = createPdfDocument({ title: 'Invoice Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Invoice',
@@ -84,7 +84,7 @@ async function generateInvoicePreview(branding: Branding, today: string) {
 
 async function generateSalesOrderPreview(branding: Branding, today: string) {
   const tpl = await getTemplate('sales_order')
-  const { doc } = createPdfDocument({ title: 'Sales Order Preview' })
+  const { doc } = createPdfDocument({ title: 'Sales Order Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Sales Order',
@@ -132,7 +132,7 @@ async function generateQuotePreview(branding: Branding, today: string) {
   // The saved Quote template, or the built-in default until one is saved; a quote prints no payment terms.
   const saved = await loadDocumentTemplate('quote')
   const tpl = saved ? { ...saved, showPaymentTerms: false } : null
-  const { doc } = createPdfDocument({ title: 'Quote Preview' })
+  const { doc } = createPdfDocument({ title: 'Quote Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: QUOTE_DOCUMENT_TITLE,
@@ -213,7 +213,7 @@ async function generatePurchaseOrderPreview(branding: Branding, _today: string) 
 
 async function generateRfqPreview(branding: Branding, today: string) {
   const tpl = await getTemplate('rfq')
-  const { doc } = createPdfDocument({ title: 'RFQ Preview' })
+  const { doc } = createPdfDocument({ title: 'RFQ Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Request for Quotation',
@@ -246,7 +246,7 @@ async function generateRfqPreview(branding: Branding, today: string) {
 
 async function generatePackingSlipPreview(branding: Branding, today: string) {
   const tpl = await getTemplate('packing_slip')
-  const { doc } = createPdfDocument({ title: 'Packing Slip Preview' })
+  const { doc } = createPdfDocument({ title: 'Packing Slip Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Packing Slip',
@@ -274,7 +274,7 @@ async function generatePackingSlipPreview(branding: Branding, today: string) {
 
 async function generateCreditNotePreview(branding: Branding, today: string) {
   const tpl = await getTemplate('credit_note')
-  const { doc } = createPdfDocument({ title: 'Credit Note Preview' })
+  const { doc } = createPdfDocument({ title: 'Credit Note Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Credit Note',
@@ -309,7 +309,7 @@ async function generateCreditNotePreview(branding: Branding, today: string) {
 
 async function generateManufacturingOrderPreview(branding: Branding, today: string) {
   const tpl = await getTemplate('manufacturing_order')
-  const { doc } = createPdfDocument({ title: 'Manufacturing Order Preview' })
+  const { doc } = createPdfDocument({ title: 'Manufacturing Order Preview', customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Manufacturing Order',

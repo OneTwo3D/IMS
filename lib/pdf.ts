@@ -122,7 +122,18 @@ export function registerUnicodeFonts(doc: PDFKit.PDFDocument): boolean {
   return true
 }
 
-export function createPdfDocument(options?: { title?: string }) {
+/** Custom footer text per document, set at creation so drawTable knows how much bottom room to keep. */
+const reservedFooters = new WeakMap<object, string>()
+
+/** y below which a table row must start a new page: 780 without a custom footer, else just above the footer block. */
+function tablePageBottom(doc: PDFKit.PDFDocument): number {
+  const footer = reservedFooters.get(doc)
+  if (!footer) return 780
+  const { top } = customFooterBox(doc, footer)
+  return Math.min(780, top - 10)
+}
+
+export function createPdfDocument(options?: { title?: string; /** The template's custom page footer, if any: tables then leave room for it on every page. */ customFooter?: string | null }) {
   const doc = new PDFDocument({
     size: 'A4',
     margins: { top: 50, bottom: 50, left: 50, right: 50 },
@@ -130,6 +141,7 @@ export function createPdfDocument(options?: { title?: string }) {
     bufferPages: true,
   })
   registerUnicodeFonts(doc)
+  if (options?.customFooter) reservedFooters.set(doc, options.customFooter)
 
   const pageWidth = 595.28 - 100 // A4 width minus margins
 
@@ -291,7 +303,7 @@ export function drawTable(
 
   // Check if we need a new page
   const estimatedHeight = headerHeight + rows.length * rowHeight
-  if (doc.y + estimatedHeight > TABLE_PAGE_BOTTOM) doc.addPage()
+  if (doc.y + estimatedHeight > tablePageBottom(doc)) doc.addPage()
 
   let y = doc.y
 
@@ -333,7 +345,7 @@ export function drawTable(
       thisRowHeight = Math.max(thisRowHeight, Math.ceil(textHeight) + 10)
     }
 
-    if (y + thisRowHeight > TABLE_PAGE_BOTTOM) {
+    if (y + thisRowHeight > tablePageBottom(doc)) {
       doc.addPage()
       y = 50
     }
@@ -370,9 +382,6 @@ export function drawTable(
  * Draw a footer note. If customFooter is provided it appears as a separate
  * free-text block at the very bottom of the page.
  */
-/** Table rows break to a new page below this y, leaving room for the custom footer block printed on every page. */
-const TABLE_PAGE_BOTTOM = 740
-
 export function drawFooter(doc: PDFKit.PDFDocument, text: string, branding: Branding, opts?: { customFooter?: string | null; contactEmail?: string | null }) {
   if (doc.y > 720) doc.addPage()
   doc.y += 10

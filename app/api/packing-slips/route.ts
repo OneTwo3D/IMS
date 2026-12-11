@@ -46,7 +46,7 @@ export async function GET(req: Request) {
   }
 
   const ctx = await loadPackingSlipContext()
-  const { doc } = createPdfDocument({ title: `Packing slips (${printable.length} orders)` })
+  const { doc } = createPdfDocument({ title: `Packing slips (${printable.length} orders)`, customFooter: ctx.tpl?.customFooter })
   let first = true
   for (const id of printable) {
     const loaded = await loadPackingSlipOrder(id, null)

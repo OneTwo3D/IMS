@@ -175,7 +175,7 @@ async function renderRfqPdf(po: RfqPurchaseOrder, tpl: RfqDocumentTemplate | nul
   }, tz)
 
   // Build PDF
-  const { doc } = createPdfDocument({ title: `RFQ — ${po.reference}` })
+  const { doc } = createPdfDocument({ title: `RFQ — ${po.reference}`, customFooter: tpl?.customFooter })
 
   await drawHeader(doc, branding, {
     title: 'Request for Quotation',

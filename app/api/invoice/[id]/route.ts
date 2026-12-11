@@ -72,7 +72,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   })
   const identity = invoiceDocumentIdentity(so)
   const invNum = identity.reference
-  const { doc } = createPdfDocument({ title: `${identity.title} ${invNum}` })
+  const { doc } = createPdfDocument({ title: `${identity.title} ${invNum}`, customFooter: tpl?.customFooter })
 
   const billAddr = so.billingAddress as Record<string, string> | null
   const recipientAddr = billAddr ? [billAddr.line1, billAddr.line2, billAddr.city, billAddr.postcode, formatCountryDisplay(billAddr.country)].filter(Boolean).join('\n') : ''
