@@ -41,6 +41,7 @@ export const EXCLUDED_OPERATIONS: Readonly<Record<string, string>> = {
   'internal.refund-reservation-release': 'Internal outbox sales/refund.reservation-release: releases a stock reservation, no destination write.',
   'internal.refund-unmatched-warning': 'Internal outbox sales/refund.unmatched-warning: raises an operator warning, no destination write.',
   'internal.supplier-purchase-order-email': 'Operator-triggered e-mail of the purchase order PDF to a SUPPLIER (not a customer e-mail, so not in the ownership map): it only inserts a row on the local e-mail outbox, delivered by the drain under the installation\'s SMTP settings and suppression list; no destination (WooCommerce, Mintsoft, Xero) is written.',
+  'internal.supplier-rfq-email': 'Operator-triggered e-mail of the request-for-quotation PDF to a SUPPLIER (not a customer e-mail, so not in the ownership map): it only inserts a row on the local e-mail outbox, delivered by the drain under the installation\'s SMTP settings and suppression list; no destination (WooCommerce, Mintsoft, Xero) is written.',
   'woocommerce.generic-write-reexport': 'Re-export of the raw WooCommerce write helpers: the operation is chosen at each caller of wcPost or wcPut, which are declared.',
 }
 
@@ -212,6 +213,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push the stock of the products a draft finalisation just allocated (after the finalisation commits).'),
   d('app/actions/purchase-orders.ts::queuePurchaseOrderEmail::queueEmail#1', 'internal', 'supplier-purchase-order-email', 'operator-action', 'not-applicable',
     'Operator button (Confirm & Send PO, Email PO): queues the purchase order PDF e-mail to the supplier on the local outbox.'),
+  d('app/actions/purchase-orders.ts::sendRfqEmail::queueEmail#1', 'internal', 'supplier-rfq-email', 'operator-action', 'not-applicable',
+    'Operator button (Email RFQ): queues the request-for-quotation PDF e-mail to the supplier on the local outbox (behind the purchase order email switch).'),
   d('app/actions/sales.ts::applySalesOrderStatusTransition::queueDispatchEmailIfEligible#1', 'customer-email', 'despatch', 'queue-producer', 'not-applicable',
     'Queues the despatch e-mail on an order status transition (setting-gated).'),
   d('app/actions/sales.ts::applySalesOrderStatusTransition::claimAndQueueConfirmationOnReleaseInTx#1', 'customer-email', 'order-confirmation', 'queue-producer', 'not-applicable',
