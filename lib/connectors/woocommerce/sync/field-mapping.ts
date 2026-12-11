@@ -236,6 +236,11 @@ export type MappedLine = {
   taxForeign: number
   forceNoTax?: boolean
   /**
+   * True on a goods line the storefront plugin marked as a multi-purpose voucher / gift card (`_o3d_is_voucher` = yes on every reading) that carries NO WooCommerce tax rate id and no tax.
+   * A multi-purpose voucher is not a supply for VAT when it is issued (owner ruling: vouchers = No VAT), so such a line posts on the explicit no-tax code, never on the order default.
+   */
+  giftCardNoTax?: boolean
+  /**
    * WC's own tax rate id for this line (from `line_items[].taxes[0].id`).
    * Null when the WC payload doesn't include a per-line tax entry — in that
    * case the IMS resolver is used as a fallback.
@@ -349,6 +354,15 @@ export async function logWcUnmatchedLines(
   }
 }
 
+/**
+ * A line the storefront plugin marked as a voucher / gift card: it carries `_o3d_is_voucher` item meta and EVERY entry for the key reads as yes (the same flag the EU VAT regime reads,
+ * eu-vat-facts.ts readGoodsLines). A missing, unreadable or disagreeing flag is not a gift card here.
+ */
+export function isWcVoucherLine(item: Pick<WcLineItem, 'meta_data'>): boolean {
+  const entries = (item.meta_data ?? []).filter((entry) => entry.key === '_o3d_is_voucher')
+  return entries.length > 0 && entries.every((entry) => wcMetaFlag(entry.value))
+}
+
 export async function mapWcLineItems(
   lineItems: WcLineItem[],
   _fxRate: number,
@@ -408,6 +422,7 @@ export async function mapWcLineItems(
     const lineDiscount = Math.max(0, subtotal - total)
     const tax = parseFloat(item.total_tax) || 0
     const externalTaxRateId = item.taxes?.[0]?.id ?? null
+    const hasTaxRateId = typeof externalTaxRateId === 'number' && externalTaxRateId > 0
 
     return {
       productId: resolveProductId(item),
@@ -418,8 +433,9 @@ export async function mapWcLineItems(
       discountAmount: roundDecimalNumber(lineDiscount, 4),
       discountStr: lineDiscount > 0 ? lineDiscount.toFixed(2) : null,
       taxForeign: roundDecimalNumber(tax, 4),
-      externalTaxRateId: typeof externalTaxRateId === 'number' && externalTaxRateId > 0 ? externalTaxRateId : null,
+      externalTaxRateId: hasTaxRateId ? externalTaxRateId : null,
       externalLineItemId: item.id,
+      ...(!hasTaxRateId && tax <= 0.000001 && isWcVoucherLine(item) ? { giftCardNoTax: true } : {}),
       wcCustomsUnitValue: readWcLineCustomsUnitValue(item),
     }
   })
