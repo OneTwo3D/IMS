@@ -10,6 +10,28 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.11.0 - 2026-12-11
+
+### Operator actions (breaking)
+
+- **Stage now runs a production build under `ims-stage.service`.** Updating stage needs `npm run build` (never concurrently with the tsc or test gates) and then `systemctl restart ims-stage`. Rollback with `scripts/install-stage-service.sh --rollback`.
+- **Despatch quantity check change.** The despatch quantity check (`wms_despatch_quantity_check_enabled`, still OFF) now leaves out units shipped by hand before the last push. Enabling it remains an owner decision.
+No migrations in this release.
+
+### Stage runs in production mode (ops)
+- `deploy/systemd/ims-stage.service` is now the stage unit: `next start`, `NODE_ENV=production`, bound to `0.0.0.0:3000` for the LAN ingress proxy, with a private-tmp `HOME`/npm cache so it runs under `ProtectSystem=strict`. `ims-stage-dev.service` stays as the rollback unit.
+- New `scripts/install-stage-service.sh` performs the cutover from the dev unit (and `--rollback` back), with a `MemoryHigh=3G`/`MemoryMax=4G` drop-in.
+- `deploy/README.md` documents the cutover, the stage update procedure (stop, build with a sized heap, migrate, start; or `scripts/deploy.sh`) and the rollback.
+
+Docs: deploy/README.md and CLAUDE.md describe the production-mode stage procedure.
+
+### Despatch quantity check ignores hand shipments (WMS push)
+
+- The (default OFF) despatch quantity check no longer counts units shipped by hand before the last send against what the warehouse despatched: those units were never in the warehouse order. Hand shipments after the last send and the warehouse order's own despatches are still counted. The switch stays OFF.
+- The pre-shipped push already counts hand shipments net of returned (restocked) units, so ordered 5, 2 hand-shipped and both returned and refunded pushes 3; new real-database tests cover returned-not-refunded and refunded-without-return.
+
+Docs: updated docs/mintsoft.md (despatch quantity check no longer needs the "stay OFF until hand shipments are excluded" warning).
+
 ## 5.10.0 - 2026-12-10
 
 ### Operator actions (breaking)
