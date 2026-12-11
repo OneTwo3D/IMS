@@ -1,6 +1,6 @@
 # First-load apply runner
 
-The first-load tool (`npm run first-load:prepare`, see [first-load-input-spec.md](first-load-input-spec.md)) turns the owner's exports into importer files and proves what it can without a database. The **apply runner** loads those files into an empty installation through the application's own importers. This page documents the runner as it exists today: **the core**, which reads and verifies a prepared run from bytes, works out which rows still have to be loaded, and drives the steps (plan, apply, resume) through ports; **the database side**, the real implementations of those ports; **the verification and census** that decide whether a finished load is a success; and **the command** (`npm run first-load:apply`) with its rehearsal, restore point and report publication.
+The first-load tool (`npm run first-load:prepare`, see [first-load-input-spec.md](first-load-input-spec.md)) turns the incumbent systems' data (Qoblex through `npm run first-load:qoblex-snapshot`, the read-only API snapshot, or the four exports downloaded by hand as the fallback; WooCommerce through `first-load:woo-snapshot`) into importer files and proves what it can without a database. The **apply runner** loads those files into an empty installation through the application's own importers. This page documents the runner as it exists today: **the core**, which reads and verifies a prepared run from bytes, works out which rows still have to be loaded, and drives the steps (plan, apply, resume) through ports; **the database side**, the real implementations of those ports; **the verification and census** that decide whether a finished load is a success; and **the command** (`npm run first-load:apply`) with its rehearsal, restore point and report publication.
 
 > **PRECONDITION: THE APPLICATION IS STOPPED.** The first load must run against a database that **no other writer is connected to**. The runner's step lock excludes only other first-load runners; an ordinary request, worker or cron job could create or change a row between the runner's read and the importer's write, and the importer would overwrite it from the file while the read-back reported it as created.
 >
@@ -36,7 +36,7 @@ The runner applies these steps, in this order only. The apply manifest lists the
 | opening-stock | opening-stock | products |
 | purchase-orders | purchase-orders | suppliers, products |
 
-Transfers are refused: the prepared run may not contain a transfers file. Open purchase orders are normally loaded later, from a fresh export; the runner supports the step so it can be rehearsed, but a first-load manifest leaves it out.
+Transfers are refused: the prepared run may not contain a transfers file. Open purchase orders are normally loaded later, from a fresh Qoblex snapshot (or export); the runner supports the step so it can be rehearsed, but a first-load manifest leaves it out.
 
 ## The apply manifest
 

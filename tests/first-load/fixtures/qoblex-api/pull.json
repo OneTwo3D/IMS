@@ -1,0 +1,1484 @@
+{
+ "locations": [
+  {
+   "id": 19195,
+   "name": "2 Cambridge Warehouse",
+   "type": "Warehouse",
+   "available_in_purchase_orders": true,
+   "address": null
+  },
+  {
+   "id": 19196,
+   "name": "Cambridge",
+   "type": "Billing",
+   "available_in_purchase_orders": false,
+   "address": null
+  },
+  {
+   "id": 19301,
+   "name": "1 MIL1",
+   "type": "Warehouse",
+   "available_in_purchase_orders": true,
+   "address": null
+  },
+  {
+   "id": 19510,
+   "name": "4 Quarantaine Cambridge ",
+   "type": "Warehouse",
+   "available_in_purchase_orders": true,
+   "address": null
+  },
+  {
+   "id": 20273,
+   "name": "3 Restock",
+   "type": "Warehouse",
+   "available_in_purchase_orders": true,
+   "address": null
+  },
+  {
+   "id": 24481,
+   "name": "5 RXT2",
+   "type": "Warehouse",
+   "available_in_purchase_orders": true,
+   "address": null
+  }
+ ],
+ "taxClasses": [
+  {
+   "id": 501,
+   "name": "No VAT",
+   "tax_type": "PURCHASES",
+   "accounting_reference_id": "NONE",
+   "is_active": true,
+   "flat_rate": 0
+  },
+  {
+   "id": 502,
+   "name": "Purchase Tax",
+   "tax_type": "PURCHASES",
+   "accounting_reference_id": "INPUT2",
+   "is_active": true,
+   "flat_rate": 20
+  }
+ ],
+ "products": [
+  {
+   "id": 1001,
+   "name": "Synthetic widget A",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1002,
+   "name": "Synthetic widget B",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1003,
+   "name": "Synthetic variant red",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "variable",
+   "variants": []
+  },
+  {
+   "id": 1004,
+   "name": "Synthetic zero stock",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1005,
+   "name": "Synthetic part one",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1006,
+   "name": "Synthetic part two",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1007,
+   "name": "Synthetic kit",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1008,
+   "name": "Synthetic bom item",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1009,
+   "name": "Synthetic twin",
+   "status": "active",
+   "is_archived": false,
+   "product_type": null,
+   "variants": []
+  },
+  {
+   "id": 1010,
+   "name": "Synthetic negative",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  },
+  {
+   "id": 1011,
+   "name": "Synthetic no cost",
+   "status": "active",
+   "is_archived": false,
+   "product_type": "simple",
+   "variants": []
+  }
+ ],
+ "variants": [
+  {
+   "id": 1,
+   "sku": "SYN-1001",
+   "name": "Synthetic widget A",
+   "product_name": "Synthetic widget A",
+   "barcode": "",
+   "product_id": 1001,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 1.5,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 15,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 1,
+     "location_id": 19301,
+     "quantity": 10,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 10,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 1,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 1,
+     "location_id": 20273,
+     "quantity": 5,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 5,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 1,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 1,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 1,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 2,
+   "sku": "SYN-1002",
+   "name": "Synthetic widget B",
+   "product_name": "Synthetic parent product",
+   "barcode": "",
+   "product_id": 1002,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 2.25,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 3,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 2,
+     "location_id": 19301,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 2,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 2,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 2,
+     "location_id": 19510,
+     "quantity": 3,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 3,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 2,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 2,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 3,
+   "sku": "SYN-2000-01",
+   "name": "Synthetic variant red",
+   "product_name": "Synthetic parent product",
+   "barcode": "",
+   "product_id": 1003,
+   "product_type": "variable",
+   "type": "simple",
+   "moving_average_cost": 0.8,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 7,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 3,
+     "location_id": 19301,
+     "quantity": 7,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 7,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 3,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 3,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 3,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 3,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 3,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 4,
+   "sku": "SYN-1003",
+   "name": "Synthetic zero stock",
+   "product_name": "Synthetic zero stock",
+   "barcode": "",
+   "product_id": 1004,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 0,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 0,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 4,
+     "location_id": 19301,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 4,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 4,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 4,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 4,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 4,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 5,
+   "sku": "SYN-3001",
+   "name": "Synthetic part one",
+   "product_name": "Synthetic part one",
+   "barcode": "",
+   "product_id": 1005,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 0.5,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 100,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 5,
+     "location_id": 19301,
+     "quantity": 100,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 100,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 5,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 5,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 5,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 5,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 5,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 6,
+   "sku": "SYN-3002",
+   "name": "Synthetic part two",
+   "product_name": "Synthetic part two",
+   "barcode": "",
+   "product_id": 1006,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 0.25,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 200,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 6,
+     "location_id": 19301,
+     "quantity": 200,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 200,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 6,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 6,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 6,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 6,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 6,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 7,
+   "sku": "SYN-4001",
+   "name": "Synthetic kit",
+   "product_name": "Synthetic kit",
+   "barcode": "",
+   "product_id": 1007,
+   "product_type": "simple",
+   "type": "bundle",
+   "moving_average_cost": 1,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 0,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 7,
+     "location_id": 19301,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 7,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 7,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 7,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 7,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 7,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [
+    {
+     "variant": {
+      "sku": "SYN-3001",
+      "name": "Synthetic part one"
+     },
+     "quantity": 2
+    },
+    {
+     "variant": {
+      "sku": "SYN-3002",
+      "name": "Synthetic part two"
+     },
+     "quantity": 1
+    }
+   ],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 8,
+   "sku": "SYN-5001",
+   "name": "Synthetic bom item",
+   "product_name": "Synthetic bom item",
+   "barcode": "5012345678900",
+   "product_id": 1008,
+   "product_type": "simple",
+   "type": "bill_of_material",
+   "moving_average_cost": 4,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 12,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 8,
+     "location_id": 19301,
+     "quantity": 12,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 12,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 8,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 8,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 8,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 8,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 8,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [
+    {
+     "variant": {
+      "sku": "SYN-3001",
+      "name": "Synthetic part one"
+     },
+     "quantity": 5
+    }
+   ],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 9,
+   "sku": "SYN-6001",
+   "name": "Synthetic twin",
+   "product_name": "Synthetic twin",
+   "barcode": "",
+   "product_id": 1009,
+   "product_type": null,
+   "type": "simple",
+   "moving_average_cost": 1,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 25,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 9,
+     "location_id": 19301,
+     "quantity": 25,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 25,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 9,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 9,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 9,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 9,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 9,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 10,
+   "sku": "SYN-7001",
+   "name": "Synthetic negative",
+   "product_name": "Synthetic negative",
+   "barcode": "",
+   "product_id": 1010,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 1,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": -5,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 10,
+     "location_id": 19301,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 10,
+     "location_id": 19195,
+     "quantity": -5,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": -5,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 10,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 10,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 10,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 10,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  },
+  {
+   "id": 11,
+   "sku": "SYN-8001",
+   "name": "Synthetic no cost",
+   "product_name": "Synthetic no cost",
+   "barcode": "",
+   "product_id": 1011,
+   "product_type": "simple",
+   "type": "simple",
+   "moving_average_cost": 0,
+   "purchase_price": 0,
+   "wholesale_price": 0,
+   "retail_price": 0,
+   "retail_compare_at_price": 0,
+   "wholesale_compare_at_price": 0,
+   "quantity": 9,
+   "allocated_quantity": 0,
+   "incoming_quantity": 0,
+   "buffer_quantity": 0,
+   "weight": 0,
+   "weight_unit": "kg",
+   "brand": null,
+   "last_updated_time": "2026-10-01T10:00:00.000Z",
+   "is_tracked": true,
+   "option_values": [],
+   "tags": [],
+   "price_lists": [],
+   "locations": [
+    {
+     "product_variant_id": 11,
+     "location_id": 19301,
+     "quantity": 9,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 9,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 11,
+     "location_id": 19195,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 11,
+     "location_id": 20273,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 11,
+     "location_id": 19510,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 11,
+     "location_id": 24481,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    },
+    {
+     "product_variant_id": 11,
+     "location_id": 19196,
+     "quantity": 0,
+     "allocated_quantity": 0,
+     "incoming_quantity": 0,
+     "buffer_quantity": 0,
+     "available_quantity": 0,
+     "bin_number": null
+    }
+   ],
+   "components": [],
+   "stock_changed_at": "2026-10-01T10:00:00.000Z"
+  }
+ ],
+ "suppliers": [
+  {
+   "id": 9001,
+   "name": "Supplier Alpha",
+   "is_deleted": false,
+   "primary_contact": "Synthetic Contact",
+   "default_email": "contact@example.invalid",
+   "land_line_phone": "000",
+   "country": "United Kingdom",
+   "currency": "USD",
+   "purchase_tax_class_id": 501,
+   "payment_term": {
+    "id": 3411,
+    "name": "NONE",
+    "type": "days_net",
+    "days": 0,
+    "months": 0
+   },
+   "minimum_order_value": null,
+   "business_type": "Wholesale",
+   "tax_number": null,
+   "notes": null,
+   "addresses": [
+    {
+     "address_type": "ShippingAddress",
+     "line_one": "1 Example Street",
+     "line_two": null,
+     "city": "Exampletown",
+     "state": null,
+     "zip_post_code": "EX1 1AA",
+     "country": "United Kingdom"
+    }
+   ]
+  },
+  {
+   "id": 9002,
+   "name": "Supplier Beta",
+   "is_deleted": false,
+   "primary_contact": "Synthetic Contact",
+   "default_email": "contact@example.invalid",
+   "land_line_phone": "000",
+   "country": "United Kingdom",
+   "currency": "GBP",
+   "purchase_tax_class_id": 501,
+   "payment_term": {
+    "id": 3411,
+    "name": "30 days net",
+    "type": "days_net",
+    "days": 30,
+    "months": 0
+   },
+   "minimum_order_value": null,
+   "business_type": "Wholesale",
+   "tax_number": null,
+   "notes": null,
+   "addresses": [
+    {
+     "address_type": "ShippingAddress",
+     "line_one": "1 Example Street",
+     "line_two": null,
+     "city": "Exampletown",
+     "state": null,
+     "zip_post_code": "EX1 1AA",
+     "country": "United Kingdom"
+    }
+   ]
+  },
+  {
+   "id": 9003,
+   "name": "Supplier Gamma",
+   "is_deleted": false,
+   "primary_contact": "Synthetic Contact",
+   "default_email": "contact@example.invalid",
+   "land_line_phone": "000",
+   "country": "United Kingdom",
+   "currency": "EUR",
+   "purchase_tax_class_id": 501,
+   "payment_term": {
+    "id": 3411,
+    "name": "NONE",
+    "type": "days_net",
+    "days": 0,
+    "months": 0
+   },
+   "minimum_order_value": null,
+   "business_type": "Wholesale",
+   "tax_number": null,
+   "notes": null,
+   "addresses": [
+    {
+     "address_type": "ShippingAddress",
+     "line_one": "1 Example Street",
+     "line_two": null,
+     "city": "Exampletown",
+     "state": null,
+     "zip_post_code": "EX1 1AA",
+     "country": "United Kingdom"
+    }
+   ]
+  }
+ ],
+ "purchaseOrders": [
+  {
+   "id": 7001,
+   "number": "PO900",
+   "status": "Open",
+   "receiving_status": "Pending",
+   "type": "RegularPO",
+   "created_at": "2026-09-24T13:00:00Z",
+   "due_date": "2026-10-07T23:00:00Z",
+   "supplier": {
+    "id": 9001,
+    "name": "Supplier Alpha"
+   },
+   "supplier_reference": "REF-1",
+   "line_items": [
+    {
+     "id": 10,
+     "name": "Synthetic SYN-1001",
+     "product_variant": {
+      "id": 1
+     },
+     "quantity": 16,
+     "received_quantity": 0,
+     "price": 18.5,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": false
+    },
+    {
+     "id": 20,
+     "name": "Synthetic SYN-1002",
+     "product_variant": {
+      "id": 2
+     },
+     "quantity": 20,
+     "received_quantity": 0,
+     "price": 7.93,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": false
+    }
+   ],
+   "currency": "USD",
+   "is_tax_inclusive": false,
+   "total_discount": 0,
+   "shipping_location_id": 19301,
+   "last_updated_at": "2026-10-01T10:00:00Z"
+  },
+  {
+   "id": 7002,
+   "number": "PO901",
+   "status": "Open",
+   "receiving_status": "PartiallyReceived",
+   "type": "RegularPO",
+   "created_at": "2026-04-22T09:00:00Z",
+   "due_date": "2026-10-13T23:00:00Z",
+   "supplier": {
+    "id": 9003,
+    "name": "Supplier Gamma"
+   },
+   "supplier_reference": null,
+   "line_items": [
+    {
+     "id": 50,
+     "name": "Synthetic SYN-3001",
+     "product_variant": {
+      "id": 5
+     },
+     "quantity": 10,
+     "received_quantity": 4,
+     "price": 0.4,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": false
+    },
+    {
+     "id": 60,
+     "name": "Synthetic SYN-3002",
+     "product_variant": {
+      "id": 6
+     },
+     "quantity": 5,
+     "received_quantity": 5,
+     "price": 0.2,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": true
+    }
+   ],
+   "currency": "EUR",
+   "is_tax_inclusive": false,
+   "total_discount": 0,
+   "shipping_location_id": 19301,
+   "last_updated_at": "2026-10-01T10:00:00Z"
+  },
+  {
+   "id": 7003,
+   "number": "PO902",
+   "status": "Closed",
+   "receiving_status": "FullyReceived",
+   "type": "RegularPO",
+   "created_at": "2026-03-01T09:00:00Z",
+   "due_date": "2026-03-10T00:00:00Z",
+   "supplier": {
+    "id": 9002,
+    "name": "Supplier Beta"
+   },
+   "supplier_reference": null,
+   "line_items": [
+    {
+     "id": 10,
+     "name": "Synthetic SYN-1001",
+     "product_variant": {
+      "id": 1
+     },
+     "quantity": 4,
+     "received_quantity": 4,
+     "price": 1,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": true
+    }
+   ],
+   "currency": "GBP",
+   "is_tax_inclusive": false,
+   "total_discount": 0,
+   "shipping_location_id": 19301,
+   "last_updated_at": "2026-10-01T10:00:00Z"
+  },
+  {
+   "id": 7004,
+   "number": "PO903",
+   "status": "Draft",
+   "receiving_status": "Pending",
+   "type": "RegularPO",
+   "created_at": "2026-10-01T09:00:00Z",
+   "due_date": "2026-10-20T23:00:00Z",
+   "supplier": {
+    "id": 9002,
+    "name": "Supplier Beta"
+   },
+   "supplier_reference": null,
+   "line_items": [
+    {
+     "id": 20,
+     "name": "Synthetic SYN-1002",
+     "product_variant": {
+      "id": 2
+     },
+     "quantity": 3,
+     "received_quantity": 0,
+     "price": 2,
+     "discount": 0,
+     "eta": null,
+     "is_fully_received": false
+    }
+   ],
+   "currency": "GBP",
+   "is_tax_inclusive": false,
+   "total_discount": 0,
+   "shipping_location_id": 19301,
+   "last_updated_at": "2026-10-01T10:00:00Z"
+  },
+  {
+   "id": 7005,
+   "number": "FR100",
+   "status": "Open",
+   "receiving_status": "NotApplicable",
+   "type": "FreightPO",
+   "created_at": "2026-10-01T09:00:00Z",
+   "due_date": "2026-10-20T23:00:00Z",
+   "supplier": {
+    "id": 9002,
+    "name": "Supplier Beta"
+   },
+   "supplier_reference": null,
+   "line_items": [],
+   "custom_lines": [
+    {
+     "id": 1,
+     "name": "Freight",
+     "quantity": 1,
+     "price": 10
+    }
+   ],
+   "currency": "GBP",
+   "is_tax_inclusive": false,
+   "total_discount": 0,
+   "shipping_location_id": 19301,
+   "last_updated_at": "2026-10-01T10:00:00Z"
+  }
+ ]
+}

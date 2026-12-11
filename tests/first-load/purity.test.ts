@@ -64,8 +64,8 @@ function walk(dir: string): string[] {
   })
 }
 
-test('only lib/first-load/woo-snapshot/ imports the connector layer (universal absence over every other file under lib/first-load)', (t) => {
-  const outside = walk('lib/first-load').filter((file) => !file.startsWith('lib/first-load/woo-snapshot/'))
+test('only lib/first-load/woo-snapshot/ and lib/first-load/qoblex-api/client.ts import the connector layer (universal absence over every other file under lib/first-load)', (t) => {
+  const outside = walk('lib/first-load').filter((file) => !file.startsWith('lib/first-load/woo-snapshot/') && file !== 'lib/first-load/qoblex-api/client.ts')
   const inside = walk('lib/first-load/woo-snapshot')
   precondition(t, 'files outside the snapshot directory', outside.length)
   precondition(t, 'files inside the snapshot directory', inside.length)
@@ -77,4 +77,7 @@ test('only lib/first-load/woo-snapshot/ imports the connector layer (universal a
   assert.ok(connectorImport.test("import { wcFetch } from '@/lib/connectors/woocommerce/api'"), 'and a static one')
   const dynamic = inside.filter((file) => /@\/lib\/connectors\/woocommerce\/(?:api|url-safety)/.test(readFileSync(path.join(process.cwd(), file), 'utf8')))
   precondition(t, 'snapshot-directory files that use the connector (the control: the scan can find one)', dynamic.length)
+  // The Qoblex snapshot reads through the connector transport (DNS and redirect protections, timeout, size cap) and nothing else.
+  const qoblex = walk('lib/first-load/qoblex-api').filter((file) => /@\/lib\/security\/connector-fetch/.test(readFileSync(path.join(process.cwd(), file), 'utf8')))
+  precondition(t, 'Qoblex snapshot files that use the connector transport (the control)', qoblex.length)
 })
