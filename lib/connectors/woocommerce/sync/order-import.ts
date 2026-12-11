@@ -2577,22 +2577,19 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
  * identity. IMS offers NO "queue the sales invoice from the order" action, and no text here may name one.
  */
 async function recordPermanentHeldReleaseRefusal(posting: ReturnType<typeof accountingPostingKey>, orderId: string, wcOrder: HeldReleaseOrderRef, invoiceNumber: string, idempotencyKey: string, rowId: string, reason: 'held_release_payload_unreadable' | 'held_release_chart_unknown'): Promise<void> {
-  try {
-    await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
-      kind: 'sales_invoice_import',
-      chartConnector: null,
-      activeConnector: await activeAccountingConnectorForReport(),
-      reason,
-      committed: `WooCommerce order ${wcOrder.externalOrderNumber} is imported and holds invoice number ${invoiceNumber}`,
-      remedy:
-        'No sales invoice will post for this order, and IMS has no action that queues it: the held invoice cannot be released '
-        + (reason === 'held_release_payload_unreadable' ? 'because its payload cannot be read' : 'because it does not record which accounting connector\u2019s chart of accounts it was built from')
-        + ', and the sweep will not change that. Raise the invoice by hand in the books it belongs to, then mark this row handled.',
-      detail: { invoiceNumber, idempotencyKey, shoppingSyncLogId: rowId },
-    })
-  } catch (error) {
-    console.error(`[wc-import] could not record the permanent held-release refusal for ${orderId}:`, error)
-  }
+  // Not wrapped in a catch: a failed write must surface (the recoverable refusal below is written the same way), never be swallowed on a cron path.
+  await recordAccountingPostingRefusal(db as unknown as PostingRefusalClient, posting, {
+    kind: 'sales_invoice_import',
+    chartConnector: null,
+    activeConnector: await activeAccountingConnectorForReport(),
+    reason,
+    committed: `WooCommerce order ${wcOrder.externalOrderNumber} is imported and holds invoice number ${invoiceNumber}`,
+    remedy:
+      'No sales invoice will post for this order, and IMS has no action that queues it: the held invoice cannot be released '
+      + (reason === 'held_release_payload_unreadable' ? 'because its payload cannot be read' : 'because it does not record which accounting connector\u2019s chart of accounts it was built from')
+      + ', and the sweep will not change that. Raise the invoice by hand in the books it belongs to, then mark this row handled.',
+    detail: { invoiceNumber, idempotencyKey, shoppingSyncLogId: rowId },
+  })
 }
 
 async function releaseHeldWcSalesInvoice(
