@@ -1711,12 +1711,10 @@ export function allocatedInventoryReconciliationFindings(
     const w = reconciliation.withheld
     if (w) {
       const stalled = !isStructuralWithholdReason(w.reason) && w.consecutiveWithheld >= ALLOCATED_COMPARISON_STALLED_NIGHTS
-      findings.push({
-        severity: stalled ? 'critical' : 'warning',
-        code: stalled ? 'allocated_inventory_comparison_stalled' : 'allocated_inventory_comparison_withheld',
-        message: `The Allocated Inventory movement could not be compared with the journals for ${w.consecutiveWithheld} balance date(s) running (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); last compared ${w.lastComparedDate ?? 'not within the look-back'}`,
-        details: { balanceDate: reconciliation.balanceDate, reason: w.reason, lastComparedDate: w.lastComparedDate, consecutiveWithheld: w.consecutiveWithheld },
-      })
+      const message = `The Allocated Inventory movement could not be compared with the journals for ${w.consecutiveWithheld} balance date(s) running (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); last compared ${w.lastComparedDate ?? 'not within the look-back'}`
+      const details = { balanceDate: reconciliation.balanceDate, reason: w.reason, lastComparedDate: w.lastComparedDate, consecutiveWithheld: w.consecutiveWithheld }
+      if (stalled) findings.push({ severity: 'critical', code: 'allocated_inventory_comparison_stalled', message, details })
+      else findings.push({ severity: 'warning', code: 'allocated_inventory_comparison_withheld', message, details })
     }
   }
   if (residue && residue.total > 0) {

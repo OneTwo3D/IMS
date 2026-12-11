@@ -581,9 +581,13 @@ test('the baseline step takes the registered advisory lock BEFORE it reads the b
   assert.deepEqual(store.order.slice(0, 2), [`lock:${INVARIANT_WARNING_BASELINE_LOCK_KEY}`, 'read'])
 })
 
-test('the named warning list is exactly the six reviewed codes', () => {
+test('the named warning list is exactly the reviewed codes', () => {
   assert.deepEqual([...NOTIFIABLE_WARNING_CODES].sort(), [
     'accounting_sync_failed',
+    'allocated_inventory_check_failed',
+    'allocated_inventory_comparison_withheld',
+    'allocated_inventory_residue_check_failed',
+    'allocated_inventory_shipped_order_residue',
     'refund_missing_credit_note_sync',
     'refund_missing_reversal_sync',
     'refund_reversal_record_undecidable',
