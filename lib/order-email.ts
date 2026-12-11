@@ -71,7 +71,7 @@ async function generateInvoicePdf(so: SoForPdf, branding: Awaited<ReturnType<typ
   const tz = await getDisplayTimeZone()
   const identity = invoiceDocumentIdentity(so)
   const invNum = identity.reference
-  const { doc } = createPdfDocument({ title: `${identity.title} ${invNum}` })
+  const { doc } = createPdfDocument({ title: `${identity.title} ${invNum}`, customFooter: tpl?.customFooter })
   const billAddr = so.billingAddress as Record<string, string> | null
   const recipientAddr = billAddr ? [billAddr.line1, billAddr.line2, billAddr.city, billAddr.postcode, formatCountryDisplay(billAddr.country)].filter(Boolean).join('\n') : ''
   const date = formatDateTime(so.invoicedAt ?? so.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz)

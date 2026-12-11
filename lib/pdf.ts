@@ -122,7 +122,18 @@ export function registerUnicodeFonts(doc: PDFKit.PDFDocument): boolean {
   return true
 }
 
-export function createPdfDocument(options?: { title?: string }) {
+/** Custom footer text per document, set at creation so drawTable knows how much bottom room to keep. */
+const reservedFooters = new WeakMap<object, string>()
+
+/** y below which a table row must start a new page: 780 without a custom footer, else just above the footer block. */
+function tablePageBottom(doc: PDFKit.PDFDocument): number {
+  const footer = reservedFooters.get(doc)
+  if (!footer) return 780
+  const { top } = customFooterBox(doc, footer)
+  return Math.min(780, top - 10)
+}
+
+export function createPdfDocument(options?: { title?: string; /** The template's custom page footer, if any: tables then leave room for it on every page. */ customFooter?: string | null }) {
   const doc = new PDFDocument({
     size: 'A4',
     margins: { top: 50, bottom: 50, left: 50, right: 50 },
@@ -130,6 +141,7 @@ export function createPdfDocument(options?: { title?: string }) {
     bufferPages: true,
   })
   registerUnicodeFonts(doc)
+  if (options?.customFooter) reservedFooters.set(doc, options.customFooter)
 
   const pageWidth = 595.28 - 100 // A4 width minus margins
 
@@ -291,7 +303,7 @@ export function drawTable(
 
   // Check if we need a new page
   const estimatedHeight = headerHeight + rows.length * rowHeight
-  if (doc.y + estimatedHeight > 780) doc.addPage()
+  if (doc.y + estimatedHeight > tablePageBottom(doc)) doc.addPage()
 
   let y = doc.y
 
@@ -333,7 +345,7 @@ export function drawTable(
       thisRowHeight = Math.max(thisRowHeight, Math.ceil(textHeight) + 10)
     }
 
-    if (y + thisRowHeight > 780) {
+    if (y + thisRowHeight > tablePageBottom(doc)) {
       doc.addPage()
       y = 50
     }
@@ -384,15 +396,39 @@ export function drawFooter(doc: PDFKit.PDFDocument, text: string, branding: Bran
     doc.text(`Contact: ${email}`, { width: pw, align: 'center' })
   }
   const customFooter = opts?.customFooter
-  // Custom footer — free text at the bottom
+  // Custom footer (registered address, company/VAT number, legal text) is stamped on EVERY page.
   if (customFooter) {
-    const pageBottom = 842 - 50 // A4 height minus bottom margin
-    const footerHeight = 30
-    const footerY = Math.max(doc.y + 20, pageBottom - footerHeight)
-    doc.moveTo(50, footerY - 5).lineTo(545, footerY - 5).lineWidth(0.25).strokeColor('#dddddd').stroke()
-    doc.font('Helvetica').fontSize(7).fillColor('#888888')
-      .text(customFooter, 50, footerY, { width: 595.28 - 100, align: 'center' })
+    const { top } = customFooterBox(doc, customFooter)
+    // Keep the last page's own content clear of the footer block.
+    if (doc.y + 10 > top - 5) doc.addPage()
+    stampCustomFooter(doc, customFooter)
   }
+}
+
+const PAGE_HEIGHT = 842
+const PAGE_BOTTOM_MARGIN = 50
+
+function customFooterBox(doc: PDFKit.PDFDocument, customFooter: string) {
+  doc.font('Helvetica').fontSize(7)
+  const height = Math.ceil(doc.heightOfString(customFooter, { width: 595.28 - 100, align: 'center' }))
+  return { height, top: PAGE_HEIGHT - PAGE_BOTTOM_MARGIN - height }
+}
+
+/** Print the custom footer text at the bottom of every buffered page (document must use bufferPages). */
+function stampCustomFooter(doc: PDFKit.PDFDocument, customFooter: string) {
+  const range = doc.bufferedPageRange()
+  const { top } = customFooterBox(doc, customFooter)
+  for (let i = range.start; i < range.start + range.count; i++) {
+    doc.switchToPage(i)
+    const margins = doc.page.margins
+    const savedBottom = margins.bottom
+    margins.bottom = 0 // stamping inside the bottom margin must not trigger a new page
+    doc.moveTo(50, top - 5).lineTo(545, top - 5).lineWidth(0.25).strokeColor('#dddddd').stroke()
+    doc.font('Helvetica').fontSize(7).fillColor('#888888')
+      .text(customFooter, 50, top, { width: 595.28 - 100, align: 'center' })
+    margins.bottom = savedBottom
+  }
+  doc.switchToPage(range.start + range.count - 1)
 }
 
 /**
