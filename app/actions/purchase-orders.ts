@@ -28,6 +28,7 @@ import {
 } from '@/lib/domain/purchasing/margin-threshold-guard'
 import { runPostCommit } from '@/lib/domain/post-commit'
 import { queueEmail } from '@/lib/email-outbox'
+import { getRfqQueueData, RFQ_EMAIL_KIND, RFQ_EMAIL_REFERENCE_TYPE } from '@/lib/rfq-email'
 import { getPurchaseOrderQueueData, isPurchaseOrderEmailEnabled, savePurchaseOrderEmailEnabled, PURCHASE_ORDER_EMAIL_KIND, PURCHASE_ORDER_EMAIL_REFERENCE_TYPE } from '@/lib/purchase-order-email'
 import { runPoSend, type PoSendResult } from '@/lib/domain/purchasing/po-document'
 import { requirePermission } from '@/lib/auth/server'
@@ -2649,6 +2650,61 @@ export async function sendPurchaseOrderEmail(id: string): Promise<{ success: boo
   } catch (e) {
     if (e instanceof PoApprovalRequiredError) return { success: false, error: e.message }
     return { success: false, error: String(e) }
+  }
+}
+
+/**
+ * Email the RFQ PDF of an order still at the quotation stage to the supplier. Queued on the outbox like the PO email (same switch, same
+ * SMTP, same suppression list); nothing is sent from here. The result says what happened, including "switched off".
+ */
+export async function sendRfqEmail(id: string): Promise<{ success: boolean; error?: string; send?: PoSendResult }> {
+  try {
+    await requirePermission('purchasing.create')
+    const po = await getRfqQueueData(id)
+    if (!['DRAFT', 'RFQ_SENT'].includes(po.status)) {
+      return { success: false, error: 'An RFQ can only be emailed while the order is a draft or RFQ sent.' }
+    }
+    const send = await runPoSend(po.supplierEmail, {
+      isEnabled: isPurchaseOrderEmailEnabled,
+      queue: async (to) => queueEmail({
+        kind: RFQ_EMAIL_KIND,
+        to,
+        subject: po.subject,
+        html: 'queued',
+        referenceType: RFQ_EMAIL_REFERENCE_TYPE,
+        referenceId: id,
+      }),
+    })
+    const ok = send.status === 'queued' || send.status === 'already_queued'
+    const message = rfqSendMessage(send)
+    try {
+      await logActivity({
+        entityType: 'PURCHASE_ORDER',
+        entityId: id,
+        action: ok ? 'rfq_email_queued' : 'rfq_email_not_queued',
+        tag: 'purchase',
+        level: send.status === 'failed' ? 'WARNING' : 'INFO',
+        description: `RFQ ${po.reference}: ${message}`,
+        metadata: { reference: po.reference, sendStatus: send.status },
+      })
+    } catch (logError) {
+      console.error('Failed to log RFQ email outcome:', logError)
+    }
+    return { success: ok, ...(ok ? {} : { error: message }), send: { ...send, message } }
+  } catch (e) {
+    return { success: false, error: String(e) }
+  }
+}
+
+/** The PO send messages talk about a confirmed order; an RFQ's own wording. */
+function rfqSendMessage(send: PoSendResult): string {
+  switch (send.status) {
+    case 'queued': return `The RFQ PDF is queued to be emailed to ${send.to}.`
+    case 'already_queued': return `An RFQ email to ${send.to} is already queued and not yet delivered, so no second one was added.`
+    case 'disabled': return 'Emailing suppliers is switched off (Settings > Documents), so nothing was sent. The RFQ PDF can still be downloaded and emailed to the supplier by hand.'
+    case 'no_supplier_email': return 'The supplier has no email address, so nothing was sent. An address on the supplier record, or the downloaded RFQ PDF sent by hand, is needed.'
+    case 'invalid_supplier_email': return 'The supplier\'s email address is not valid, so nothing was sent.'
+    default: return `The RFQ email could not be queued (${send.message.replace(/^.*\(([^)]*)\).*$/, '$1')}).`
   }
 }
 

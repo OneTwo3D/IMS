@@ -32,6 +32,7 @@ import {
 } from '@/lib/domain/storefront-customer-email/constants'
 import { buildSalesQuoteEmail } from '@/lib/sales-quote-email'
 import { buildPurchaseOrderEmail, PURCHASE_ORDER_EMAIL_KIND, PURCHASE_ORDER_EMAIL_REFERENCE_TYPE } from '@/lib/purchase-order-email'
+import { buildRfqEmail, RFQ_EMAIL_KIND } from '@/lib/rfq-email'
 
 type EmailAttachment = { filename: string; content: Buffer; contentType?: string }
 export type SendGuardOutcome<T> = { refused: string; unknown?: undefined } | { unknown: string; refused?: undefined } | { refused?: undefined; unknown?: undefined; value: T }
@@ -467,6 +468,7 @@ export async function getAccountingInvoiceQueueData(orderId: string): Promise<Qu
 
 export async function prepareQueuedEmail(kind: string, referenceType: string | null, referenceId: string | null): Promise<PreparedEmail | null> {
   if (referenceType === PURCHASE_ORDER_EMAIL_REFERENCE_TYPE && kind === PURCHASE_ORDER_EMAIL_KIND && referenceId) return buildPurchaseOrderEmail(referenceId)
+  if (referenceType === PURCHASE_ORDER_EMAIL_REFERENCE_TYPE && kind === RFQ_EMAIL_KIND && referenceId) return buildRfqEmail(referenceId)
   if (referenceType !== 'SalesOrder' || !referenceId) return null
   // ERASURE GATE, before the kind is even looked at: a kind this function does not prepare returns null and the drain
   // then sends to the STORED address, so the refusal cannot live inside the per-kind builders.
