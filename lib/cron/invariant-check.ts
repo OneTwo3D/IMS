@@ -34,6 +34,7 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *  - accounting_sync_failed: a posting that failed and is held in the backlog.
  *  - refund_missing_credit_note_sync / refund_missing_reversal_sync: refund money not yet mirrored in the ledger.
  *  - refund_reversal_record_undecidable: a refund that still owes accounting and must be decided by hand.
+ *  - allocated_inventory_*: the Allocated Inventory cost spread on shipped orders, a comparison that could not be made, or a check that failed.
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
  */
@@ -44,6 +45,10 @@ export const NOTIFIABLE_WARNING_CODES: readonly string[] = [
   'refund_missing_credit_note_sync',
   'refund_missing_reversal_sync',
   'refund_reversal_record_undecidable',
+  'allocated_inventory_shipped_order_residue',
+  'allocated_inventory_comparison_withheld',
+  'allocated_inventory_check_failed',
+  'allocated_inventory_residue_check_failed',
 ]
 
 export type NotifiableWarningCounts = Record<string, number>

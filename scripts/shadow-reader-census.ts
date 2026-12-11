@@ -65,8 +65,8 @@ const RELATIONS: Partial<Record<Family, readonly string[]>> = {
   stockState: ['stockSyncStates', 'stockSyncJobs'],
 }
 /** The order columns the daily batch stamps. */
-const BATCH_STAMP_COLUMNS = ['revenueDeferredDate', 'inventoryAllocatedDate', 'revenueDeferredBatchRef', 'allocationBatchSyncLogId'] as const
-const BATCH_STAMP_SQL = ['accounting_revenue_deferred_date', 'accounting_inventory_allocated_date', 'accounting_revenue_deferred_batch_ref', 'accounting_allocation_batch_sync_log_id']
+const BATCH_STAMP_COLUMNS = ['revenueDeferredDate', 'inventoryAllocatedDate', 'revenueDeferredBatchRef', 'allocationBatchSyncLogId', 'allocationBatchAmount', 'allocationBatchPasses', 'allocatedReliefAmount', 'allocatedReliefSyncLogId'] as const
+const BATCH_STAMP_SQL = ['accounting_revenue_deferred_date', 'accounting_inventory_allocated_date', 'accounting_revenue_deferred_batch_ref', 'accounting_allocation_batch_sync_log_id', 'accounting_allocation_batch_amount', 'accounting_allocation_batch_passes', 'accounting_allocated_relief_amount', 'accounting_allocated_relief_sync_log_id']
 
 const WRITE_METHODS = new Set(['create', 'createMany', 'createManyAndReturn', 'update', 'updateMany', 'updateManyAndReturn', 'upsert', 'delete', 'deleteMany'])
 const DATA_KEYS = new Set(['data', 'create', 'update', 'set'])
