@@ -18,7 +18,7 @@
  * by the code that builds the line - never inferred from the rate. A kind is added here only together with the
  * producer that sets it, so the list is exactly the set of lines IMS can currently emit on `NONE`. The EU
  * IOSS/VOEC/DDP invoice treatment (lib/domain/accounting/eu-vat-treatment.ts) added the recovered-VAT line and the
- * rounding line; the store-credit and gift-card lines join in the changes that start producing them.
+ * rounding line; the store-credit lines and the gift-card line (below) joined with the producers that emit them.
  *
  * Shipping and the order-level discount can never be a named kind: they must carry a real tax type.
  *
@@ -44,8 +44,11 @@ export const NO_TAX_TYPE = 'NONE'
  *     a real difference.
  *   - `store-credit-no-tax`: a marked store-credit liability line (813 issued credit, 816 gift card) or the exchange-difference line carried with an allocated credit note
  *     (lib/domain/accounting/store-credit-settlement.ts). The credit settles an invoice that already carries the VAT on the goods, so the line carries none.
+
+ *   - `gift-card-no-tax`: a WooCommerce goods line the plugin marked as a multi-purpose voucher / gift card (`_o3d_is_voucher` yes) with no tax rate id and no tax. A multi-purpose voucher is not a supply for VAT
+ *     when issued (owner ruling: vouchers = No VAT), so it posts on NONE instead of falling to the order default (field-mapping.ts `giftCardNoTax`).
  */
-export const SALES_NO_TAX_LINE_KINDS = ['fee-no-tax', 'eu-vat-recovery', 'rounding-difference', 'store-credit-no-tax'] as const
+export const SALES_NO_TAX_LINE_KINDS = ['fee-no-tax', 'eu-vat-recovery', 'rounding-difference', 'store-credit-no-tax', 'gift-card-no-tax'] as const
 export type SalesNoTaxLineKind = (typeof SALES_NO_TAX_LINE_KINDS)[number]
 
 export function isSalesNoTaxLineKind(value: unknown): value is SalesNoTaxLineKind {

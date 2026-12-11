@@ -798,7 +798,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   const taxFallbackLines: WcTaxRateFallbackLine[] = []
   const lineSources: WcLineRateSource[] = []
   const lineTaxResolved = mappedLines.map((l, idx) => {
-    if (l.forceNoTax) {
+    if (l.forceNoTax || l.giftCardNoTax) {
       lineSources.push('no-tax')
       return {
         taxRateId: null,
@@ -885,7 +885,7 @@ export async function resolveWcInvoiceTaxTypes(params: {
     const resolved = lineTaxResolved[idx]
     const rateNow = lineIds[idx] ? ratesNow.get(lineIds[idx]!) : undefined
     const type = resolveWcLineAccountingTaxType({
-      forceNoTax: l.isFeeLine === true ? l.forceNoTax : undefined,
+      forceNoTax: (l.isFeeLine === true ? l.forceNoTax : undefined) || l.giftCardNoTax || undefined,
       baseTaxType: rateNow?.accountingTaxType ?? resolved?.accountingTaxType ?? accountingTaxType,
       reverseCharge: rateNow?.reverseCharge ?? resolved?.reverseCharge,
       reverseChargeSalesTaxType: params.reverseChargeSalesTaxType,
@@ -2192,10 +2192,10 @@ export function buildWcInvoiceCore(p: {
       taxType: lineTaxType,
       // The rate that code was read from (never sent), with the basis the code was derived on (a sales goods line, lib/accounting/reverse-charge.ts): the guard recomputes the type from the rate as
       // it is now. A forced no-tax fee line has no rate-derived code and is not bound.
-      ...(mappedLines[idx]?.isFeeLine === true && mappedLines[idx]?.forceNoTax ? {} : rateBinding(rateNow?.id, 'sales_line')),
+      ...((mappedLines[idx]?.isFeeLine === true && mappedLines[idx]?.forceNoTax) || mappedLines[idx]?.giftCardNoTax ? {} : rateBinding(rateNow?.id, 'sales_line')),
       // The ONE line kind this importer may post on NONE: it says why, so the connector accepts it (lib/domain/accounting/sales-document-tax-types.ts).
       // Any other line that resolves to NONE - a mapped rate whose own code is NONE, such as WooCommerce rate 182 - is refused.
-      ...(mappedLines[idx]?.isFeeLine === true && mappedLines[idx]?.forceNoTax ? { noTaxKind: 'fee-no-tax' as const } : {}),
+      ...(mappedLines[idx]?.isFeeLine === true && mappedLines[idx]?.forceNoTax ? { noTaxKind: 'fee-no-tax' as const } : mappedLines[idx]?.giftCardNoTax ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
       discountAmount: l.discountAmount > 0 ? roundDecimalNumber(l.discountAmount, 4) : undefined,
       }
     }),
