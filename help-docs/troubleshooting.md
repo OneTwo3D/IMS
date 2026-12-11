@@ -277,3 +277,7 @@ On the Xero connector's **Daily Batch** tab, an amber box above the preview figu
 4. The daily invariant check also scans inventory, accounting and sales for drift; ask your system administrator to run it by hand if you suspect a data problem.
 5. If the issue is sync-related, retry the failed entry from the Sync Log, after checking the other system (see above).
 6. Capture the error message, the activity-log entry ID, and the affected entity (order ID, product SKU, etc.) before opening a support ticket.
+
+## An error page says "Something went wrong"
+
+Choose **Try again** first; it reloads the page data and clears the error. If it comes back, choose **Back to dashboard** (or the back link shown for that area). The page shows a **Reference** code when one is available: quote it when you contact support so the matching server log entry can be found. The page never shows the technical error text.
