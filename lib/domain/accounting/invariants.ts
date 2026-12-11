@@ -1657,10 +1657,9 @@ export function inventoryGlReconciliationFinding(
 /**
  * ACC-M6: findings for the Allocated Inventory account read ON ITS OWN (the Inventory reconciliation only sees it added to Inventory).
  *
- * Critical findings block the go-live gate, so a critical is raised only for what is certain: a negative balance, or a day's movement in
- * the ledger that the journals IMS posted do not explain (and no failed journal could). The cost spread on shipped orders (A2 values at the
- * pinned layer cost, Group B relieves at the cost at dispatch, by design) has no agreed treatment: it is a notifiable warning in both
- * directions, and is named in the negative-balance finding so a spread-driven negative is not left unexplained.
+ * ADVISORY ONLY until the full level reconciliation of the account lands: critical findings block the go-live gate, and this check
+ * cannot yet tell every benign gap from a real one. So NOTHING here is critical. Every finding is a notifiable warning with a stable
+ * code (or an info note while the producer hold stands). A test pins that this function never returns a critical.
  */
 export function allocatedInventoryReconciliationFindings(
   reconciliation: AllocatedInventoryGlReconciliationResult,
@@ -1670,9 +1669,9 @@ export function allocatedInventoryReconciliationFindings(
   if (!reconciliation.available) {
     if (reconciliation.reason !== 'no_account_configured') {
       findings.push({
-        severity: 'info',
+        severity: 'warning',
         code: 'allocated_inventory_check_unavailable',
-        message: `The Allocated Inventory check did not run: ${reconciliation.reason.replace(/_/g, ' ')}`,
+        message: `The Allocated Inventory check did not run, so a negative balance or a gap would not be reported: ${reconciliation.reason.replace(/_/g, ' ')}. If this stands for more than a day the account is not being checked; look at the Xero balance sync`,
         details: { reason: reconciliation.reason },
       })
     }
@@ -1689,7 +1688,7 @@ export function allocatedInventoryReconciliationFindings(
         ? ` Shipped orders carry £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited (the cost spread: A2 values at the pinned layer cost, dispatch relieves at the cost at dispatch), which can by itself drive the balance negative.`
         : ''
       findings.push({
-        severity: 'critical',
+        severity: 'warning',
         code: 'allocated_inventory_negative',
         message: `The Allocated Inventory account (${reconciliation.accountCode}) is NEGATIVE (${reconciliation.glBalance.toFixed(2)}) on ${reconciliation.balanceDate}: more has been credited out of it than debited into it.${spread} The Inventory check cannot see this because it adds the two accounts together`,
         details: {
@@ -1701,34 +1700,36 @@ export function allocatedInventoryReconciliationFindings(
     const c = reconciliation.comparison
     if (c?.action === 'flag') {
       const failed = c.failedJournals
+      const failedNet = failed.reduce((sum, f) => sum + (f.amount ?? 0), 0)
       findings.push({
-        severity: failed.length > 0 ? 'warning' : 'critical',
+        severity: 'warning',
         code: 'allocated_inventory_gl_subledger_mismatch',
-        message: `The Allocated Inventory account moved by ${c.glBalance.toFixed(2)} in the ledger on ${reconciliation.balanceDate}, but the journals IMS posted for that day net to ${c.subledgerValue.toFixed(2)} (difference ${c.delta.toFixed(2)}, beyond rounding tolerance).${failed.length > 0 ? ` ${failed.length} journal(s) dated in the window FAILED to post and may explain it: ${failed.slice(0, 5).map((f) => `${f.type} ${f.referenceId}`).join(', ')}.` : ' A journal posted to another account, or a hand posting in the ledger, would show here.'}`,
-        details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, windowOpening: c.windowOpening, glMovement: c.glBalance, journalMovement: c.subledgerValue, delta: c.delta, sweepLimit: c.sweepLimit, journalCount: c.journalCount, failedJournals: failed.slice(0, 50), glProvenance: reconciliation.glProvenance },
+        message: `The Allocated Inventory account moved by ${c.glBalance.toFixed(2)} in the ledger over ${c.spanDays === 1 ? reconciliation.balanceDate : `the ${c.spanDays} days to ${reconciliation.balanceDate}`}, but the journals IMS posted for that window net to ${c.subledgerValue.toFixed(2)} (difference ${c.delta.toFixed(2)}, beyond rounding tolerance).${failed.length > 0 ? ` ${failed.length} journal(s) dated in the window that move the account FAILED or are unproven and may explain it (net ${failedNet.toFixed(2)}): ${failed.slice(0, 5).map((f) => `${f.type} ${f.referenceId}${f.amount === null ? '' : ` ${f.amount.toFixed(2)}`}`).join(', ')}.` : ' A journal posted to another account, or a hand posting in the ledger, would show here.'}`,
+        details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, windowOpening: c.windowOpening, spanDays: c.spanDays, glMovement: c.glBalance, journalMovement: c.subledgerValue, delta: c.delta, sweepLimit: c.sweepLimit, journalCount: c.journalCount, failedJournals: failed.slice(0, 50), failedNet, glProvenance: reconciliation.glProvenance },
       })
     }
     const w = reconciliation.withheld
     if (w) {
       const stalled = !isStructuralWithholdReason(w.reason) && w.consecutiveWithheld >= ALLOCATED_COMPARISON_STALLED_NIGHTS
-      const message = `The Allocated Inventory movement could not be compared with the journals for ${w.consecutiveWithheld} balance date(s) running (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); last compared ${w.lastComparedDate ?? 'not within the look-back'}`
-      const details = { balanceDate: reconciliation.balanceDate, reason: w.reason, lastComparedDate: w.lastComparedDate, consecutiveWithheld: w.consecutiveWithheld }
-      if (stalled) findings.push({ severity: 'critical', code: 'allocated_inventory_comparison_stalled', message, details })
+      const message = `The Allocated Inventory movement could not be compared with the journals (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); ${stalled ? `${w.consecutiveWithheld} window lengths tried and all withheld: the account has gone unchecked, the ledger or a posting is stuck` : 'a later night compares the dates withheld'}`
+      const details = { balanceDate: reconciliation.balanceDate, reason: w.reason, consecutiveWithheld: w.consecutiveWithheld }
+      if (stalled) findings.push({ severity: 'warning', code: 'allocated_inventory_comparison_stalled', message, details })
       else findings.push({ severity: 'warning', code: 'allocated_inventory_comparison_withheld', message, details })
     }
   }
   if (residue && residue.total > 0) {
+    const spreadOrders = residue.total - residue.unshippedOrders
     findings.push({
       severity: 'warning',
       code: 'allocated_inventory_shipped_order_residue',
-      message: `${residue.total} shipped order(s) journaled in the last ${residue.windowDays} days still hold a non-zero Allocated Inventory amount although every shipment is journaled: £${residue.strandedTotal.toFixed(2)} left in the account and £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited. This is the cost spread between the pinned layer cost A2 debited and the cost at dispatch Group B relieved; it has no automatic clearing and needs an accounting decision. Orders whose allocation or dispatch journal is not a proved posting (shadowed, failed, expired: ${residue.excludedUnproven}) and orders touched by a refund or reversal (${residue.excludedRefundedOrReversed}) are not counted`,
-      details: { total: residue.total, strandedTotal: residue.strandedTotal, overCreditedTotal: residue.overCreditedTotal, windowDays: residue.windowDays, excludedUnproven: residue.excludedUnproven, excludedRefundedOrReversed: residue.excludedRefundedOrReversed, newestOrders: residue.orders },
+      message: `${residue.total} shipped order(s) journaled in the last ${residue.windowDays} days still hold a non-zero Allocated Inventory amount although every shipment is journaled: £${residue.strandedTotal.toFixed(2)} left in the account and £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited. ${residue.unshippedOrders} of them (£${residue.unshippedStrandedTotal.toFixed(2)} left) have ordered units that were never shipped: that is the unshipped units' debit, not a cost spread. The other ${spreadOrders} show the spread between the pinned layer cost A2 debited and the cost at dispatch Group B relieved; it has no automatic clearing and needs an accounting decision. Not counted: orders whose allocation or dispatch journal is not a proved posting (shadowed, failed, expired: ${residue.excludedUnproven}) and orders touched by a refund or an order reversal (${residue.excludedRefundedOrReversed}, named here rather than netted)`,
+      details: { total: residue.total, strandedTotal: residue.strandedTotal, overCreditedTotal: residue.overCreditedTotal, unshippedOrders: residue.unshippedOrders, unshippedStrandedTotal: residue.unshippedStrandedTotal, windowDays: residue.windowDays, excludedUnproven: residue.excludedUnproven, excludedRefundedOrReversed: residue.excludedRefundedOrReversed, newestOrders: residue.orders },
     })
   }
   return findings
 }
 
-/** Balance dates running the comparison may be withheld for before it is a critical (the ledger or the posting is stuck, not just late). */
+/** Window lengths (days) tried and withheld, for non-structural reasons, before the message says the account has gone unchecked. */
 export const ALLOCATED_COMPARISON_STALLED_NIGHTS = 3
 
 export async function runAccountingInvariantReport(options: {

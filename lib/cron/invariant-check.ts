@@ -46,7 +46,11 @@ export const NOTIFIABLE_WARNING_CODES: readonly string[] = [
   'refund_missing_reversal_sync',
   'refund_reversal_record_undecidable',
   'allocated_inventory_shipped_order_residue',
+  'allocated_inventory_negative',
+  'allocated_inventory_gl_subledger_mismatch',
   'allocated_inventory_comparison_withheld',
+  'allocated_inventory_comparison_stalled',
+  'allocated_inventory_check_unavailable',
   'allocated_inventory_check_failed',
   'allocated_inventory_residue_check_failed',
 ]

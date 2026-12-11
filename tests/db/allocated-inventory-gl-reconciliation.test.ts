@@ -35,22 +35,25 @@ async function loadOnce() {
 
 after(async () => { if (loaded) await (await loaded).db.$disconnect() })
 
-test('[db] day movement: shadowed journal ignored, late-posted journal in the next window, failed journal named, refund reversal counted', { skip }, async (t) => {
+test('[db] day movement: shadowed journal withholds, late-posted journal in the next window, failed journal named, refund reversal counted', { skip }, async (t) => {
   const { db, mod } = await load()
+  // Dates in 2031 and our own account id keep other tests' rows (made now, dated now) out of every window this reads.
   const createdToken = !(await db.accountingToken.findUnique({ where: { connector: 'xero' } }))
   if (createdToken) await db.accountingToken.create({ data: { connector: 'xero', accessToken: 'x', expiresAt: new Date(Date.now() + 3600_000), tenantId: `t-${RUN}` } })
   const tenantId = (await db.accountingToken.findUniqueOrThrow({ where: { connector: 'xero' } })).tenantId
   await db.accountingAccount.create({ data: { connector: 'xero', externalAccountId: EXT, code: CODE, name: 'Allocated', type: 'CURRENT', active: true } })
   const snap = (date: string, amount: number, fetchedAt: string) => db.accountingAccountBalanceSnapshot.create({
-    data: { connector: 'xero', externalAccountId: EXT, accountCode: CODE, accountName: 'Allocated', balanceDate: day(date), currency: 'GBP', amountForeign: amount, amountBase: amount, sourcePayloadRef: `xero:trial-balance:${date}`, tenantId, parserVersion: 2, fetchedAt: day(fetchedAt) },
+    data: { connector: 'xero', externalAccountId: EXT, accountCode: CODE, accountName: 'Allocated', balanceDate: day(date), currency: 'GBP', amountForeign: amount, amountBase: amount, sourcePayloadRef: `xero:trial-balance:${date}`, tenantId, parserVersion: 2, fetchedAt: new Date(fetchedAt) },
   })
-  // Balance dates 05-08 (0), 05-09 (100), 05-10 (160), each read at 01:00 the next morning.
-  await snap('2026-05-08', 0, '2026-05-09'); await snap('2026-05-09', 100, '2026-05-10'); await snap('2026-05-10', 160, '2026-05-11')
+  // Balance dates 2031-05-08 (0), 05-09 (100), 05-10 (160), each READ at 01:00 UTC on the next morning.
+  await snap('2031-05-08', 0, '2031-05-09T01:00:00Z'); await snap('2031-05-09', 100, '2031-05-10T01:00:00Z'); await snap('2031-05-10', 160, '2031-05-11T01:00:00Z')
+  const NOW = day('2031-05-11')
   const ids: string[] = []
   const log = async (type: string, date: string, debit: number, syncedAt: string | null, extra: Record<string, unknown> = {}) => {
     const lines = debit >= 0 ? [{ accountCode: CODE, debit }, { accountCode: 'x', credit: debit }] : [{ accountCode: CODE, credit: -debit }, { accountCode: 'x', debit: -debit }]
-    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: type as never, status: 'SYNCED', referenceType: 'DailyBatch', referenceId: `${RUN}-${randomUUID()}`, payload: { date, lines }, syncedAt: syncedAt ? new Date(syncedAt) : null, ...extra } as never, select: { id: true } })
+    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: type as never, status: 'SYNCED', referenceType: 'DailyBatch', referenceId: `${RUN}-${randomUUID()}`, payload: { date, lines }, createdAt: new Date(`${date}T20:00:00Z`), syncedAt: syncedAt ? new Date(syncedAt) : null, remoteAttemptedAt: syncedAt ? new Date(syncedAt) : null, ...extra } as never, select: { id: true } })
     ids.push(row.id)
+    return row.id
   }
   t.after(async () => {
     await db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } })
@@ -58,26 +61,34 @@ test('[db] day movement: shadowed journal ignored, late-posted journal in the ne
     await db.accountingAccount.deleteMany({ where: { externalAccountId: EXT } })
     if (createdToken) await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId } })
   })
-  // 05-09: A2 100 posted that night. 05-10: A2 100 + refund reversal -40 posted before the 05-10 balance was read. A shadowed A2 of 999 for 05-04 and a journal dated 05-10 that
-  // posted AFTER the 05-10 balance was read (it belongs to 05-11).
-  await log('DAILY_BATCH_INVENTORY_ALLOC', '2026-05-09', 100, '2026-05-09T23:00:00Z')
-  await log('DAILY_BATCH_INVENTORY_ALLOC', '2026-05-10', 100, '2026-05-10T23:00:00Z')
-  await log('UNEARNED_REV_REVERSAL', '2026-05-10', -40, '2026-05-10T23:10:00Z')
-  await log('DAILY_BATCH_INVENTORY_ALLOC', '2026-05-04', 999, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })
-  await log('DAILY_BATCH_INVENTORY_ALLOC', '2026-05-10', 77, '2026-05-11T02:00:00Z')
+  // 05-09: A2 100 posted that night. 05-10: A2 100 + refund reversal -40 posted before the 05-10 balance was read. A journal dated 05-10 that posted AFTER the 05-10 balance was
+  // read (it belongs to 05-11), and a shadowed A2 of 999 dated 05-04 (outside the window).
+  await log('DAILY_BATCH_INVENTORY_ALLOC', '2031-05-09', 100, '2031-05-09T23:00:00Z')
+  await log('DAILY_BATCH_INVENTORY_ALLOC', '2031-05-10', 100, '2031-05-10T23:00:00Z')
+  await log('UNEARNED_REV_REVERSAL', '2031-05-10', -40, '2031-05-10T23:10:00Z')
+  await log('DAILY_BATCH_INVENTORY_ALLOC', '2031-05-10', 77, '2031-05-11T02:00:00Z')
+  await log('DAILY_BATCH_INVENTORY_ALLOC', '2031-05-04', 999, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })
 
-  const r = await mod.loadAllocatedInventoryGlReconciliation({ now: day('2026-05-10') })
+  const r = await mod.loadAllocatedInventoryGlReconciliation({ now: NOW })
   assert.ok(r.available)
   assert.equal(r.comparison?.action, 'balanced', JSON.stringify(r.comparison ?? r.withheld))
   assert.equal(r.comparison?.journalCount, 2)
 
-  // A FAILED journal dated in the window, with the ledger short of what IMS meant to post: named on the mismatch.
-  await log('DAILY_BATCH_GROUP_B', '2026-05-10', -25, null, { status: 'FAILED' })
-  await db.accountingAccountBalanceSnapshot.updateMany({ where: { externalAccountId: EXT, balanceDate: day('2026-05-10') }, data: { amountBase: 130, amountForeign: 130 } })
-  const bad = await mod.loadAllocatedInventoryGlReconciliation({ now: day('2026-05-10') })
+  // A shadow dated INSIDE the window, beside the confirmed twin that balances it: withheld by name, so the assertion above is not vacuous.
+  const shadowId = await log('DAILY_BATCH_INVENTORY_ALLOC', '2031-05-10', 60, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })
+  const held = await mod.loadAllocatedInventoryGlReconciliation({ now: NOW })
+  assert.ok(held.available)
+  assert.equal(held.comparison, undefined)
+  assert.equal(held.withheld?.reason, 'producer_shadow')
+  await db.accountingSyncLog.deleteMany({ where: { id: shadowId } })
+
+  // A FAILED journal dated in the window, with the ledger short of what IMS meant to post: named, with its amount.
+  await log('DAILY_BATCH_GROUP_B', '2031-05-10', -25, null, { status: 'FAILED' })
+  await db.accountingAccountBalanceSnapshot.updateMany({ where: { externalAccountId: EXT, balanceDate: day('2031-05-10') }, data: { amountBase: 130, amountForeign: 130 } })
+  const bad = await mod.loadAllocatedInventoryGlReconciliation({ now: NOW })
   assert.ok(bad.available)
   assert.equal(bad.comparison?.action, 'flag')
-  assert.equal(bad.comparison?.failedJournals.length, 1)
+  assert.deepEqual(bad.comparison?.failedJournals.map((f) => f.amount), [-25])
 })
 
 test('[db] residue scan pages over real rows, excludes shadowed and refunded orders, and bounds its list', { skip }, async (t) => {
@@ -119,10 +130,13 @@ test('[db] residue scan pages over real rows, excludes shadowed and refunded ord
   const refunded = await order('g', 100, 90)
   await db.salesOrderRefund.create({ data: { orderId: refunded, totalForeign: 1, totalBase: 1, reason: 'x' } as never })
 
-  const scan = await mod.scanShippedOrderAllocatedResidue({ batchSize: 2, listLimit: 2 })
+  const capped = await mod.scanShippedOrderAllocatedResidue({ batchSize: 2, listLimit: 2 })
+  assert.equal(capped.orders.length, 2, 'the list is capped')
+  assert.ok(capped.total >= 3, 'the total counts every order')
+  const scan = await mod.scanShippedOrderAllocatedResidue({ batchSize: 2, listLimit: 1000 }) // pages of 2 over 6+ orders
   const mine = scan.orders.filter((o) => o.orderRef.startsWith(RUN))
-  assert.deepEqual(mine.map((o) => o.orderRef), [`${RUN}-a`, `${RUN}-b`], 'newest journaled first, capped at the list limit')
-  assert.ok(scan.total >= 3, 'a, b and f are counted')
+  assert.deepEqual(mine.map((o) => o.orderRef), [`${RUN}-a`, `${RUN}-b`, `${RUN}-f`], 'exactly a, b and f: not the clean c, shadowed d, 400-day e or refunded g; newest journaled first')
+  assert.equal(mine.find((o) => o.orderRef === `${RUN}-a`)?.open, 10)
   assert.ok(scan.excludedRefundedOrReversed >= 1, 'the refunded order is counted as excluded')
   assert.ok(scan.excludedUnproven >= 1, 'the shadowed order is counted as excluded, not as residue')
 })

@@ -5,13 +5,14 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import {
   AccountBalanceMovementWithheldError,
   MissingAccountBalanceSnapshotError,
+  type AccountBalanceMovementWithheldReason,
   balanceDateString,
   findLatestConfiguredAccountBalanceSnapshot,
   getAccountBalancePeriodMovement,
   glLegProvenance,
 } from './account-balance-snapshots'
 import { DEFAULT_GL_SWEEP_LIMIT, evaluateAccountGlReconciliation, type AccountGlReconciliation, type GlLegProvenance } from './account-gl-reconciliation'
-import { JOURNAL_PAYLOAD_SYNC_TYPES, journalNetMovement } from './journal-account-nets'
+import { JOURNAL_PAYLOAD_SYNC_TYPES, journalNetMovement, payloadLinesLegible } from './journal-account-nets'
 import { parseAllocationDebitPasses, sumAllocationDebitPasses } from './allocation-debit-passes'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, ledgerStanding } from './ledger-standing'
 import { xeroProducerSeamVerdict } from './xero-producer-seam'
@@ -35,6 +36,11 @@ import { xeroProducerSeamVerdict } from './xero-producer-seam'
  *     the pin-vs-dispatch cost spread (by design: Group B relieves at the cost at dispatch). A warning, never a critical.
  *
  * Nothing here posts: it reports. A correcting journal is an accounting decision.
+ *
+ * ADVISORY ONLY (for now). Critical findings block the go-live gate, and this movement-based check cannot yet tell every benign gap
+ * (a journal whose posting instant is unknowable, a posting by another system, a re-bound account) from a real one. Until the full
+ * level reconciliation of the account lands, NO finding derived from this module is critical: each is a notifiable warning with a
+ * stable code.
  */
 
 export type AllocatedInventoryGlReconciliationUnavailableReason =
@@ -48,16 +54,23 @@ export type AllocatedInventoryComparisonWithheldReason =
   | 'producer_shadow'
   | 'no_opening_snapshot'
   | 'balance_not_comparable'
+  | 'balance_stale'
+  | 'snapshots_out_of_order'
+  | 'account_code_changed'
   | 'journal_posting_at_balance_time'
+  | 'journal_posting_instant_unknown'
   | 'journals_not_readable'
 
 /** Reasons that are about timing or missing data, which a stalled run should escalate; the others are structural and stand by name. */
 const STRUCTURAL_REASONS: readonly AllocatedInventoryComparisonWithheldReason[] = ['producer_shadow']
 
-export type AllocatedFailedJournal = { id: string; type: string; referenceId: string; date: string }
+/** A journal dated in the window that may or may not have reached the ledger and moves the Allocated account (`amount` null: its lines cannot be read). */
+export type AllocatedFailedJournal = { id: string; type: string; referenceId: string; date: string; amount: number | null }
 
 export type AllocatedInventoryComparison = AccountGlReconciliation & {
   windowOpening: string
+  /** How many balance dates the window spans (1 = the day itself; longer when earlier dates could not be compared on their own). */
+  spanDays: number
   journalCount: number
   failedJournals: AllocatedFailedJournal[]
 }
@@ -77,18 +90,16 @@ export type AllocatedInventoryGlReconciliationResult =
       withheld?: {
         reason: AllocatedInventoryComparisonWithheldReason
         detail?: string
-        /** The most recent balance date (within the look-back) the comparison could be made for, or null. */
-        lastComparedDate: string | null
-        /** Consecutive balance dates, newest first, the comparison could not be made for (this one included). */
+        /** Window spans (1, 2, 3, 4 days) tried and withheld for a non-structural reason; structural ones are not counted. */
         consecutiveWithheld: number
       }
     }
 
 const LOOKBACK_DAYS = 40
 const POSTING_GRACE_MS = 10 * 60_000
-const MAX_STEP_BACK = 4
+const MAX_SPAN_DAYS = 4
 
-type SyncRow = { id: string; createdAt: Date; type: string; status: string; externalTransactionId: string | null; abandonedBeforeRemoteCall: boolean | null; syncedAt: Date | null; referenceId: string; settlementBasis: string | null; payload: unknown; payloadAccountNets: unknown }
+type SyncRow = { id: string; createdAt: Date; remoteAttemptedAt: Date | null; createDispatchedAt: Date | null; type: string; status: string; externalTransactionId: string | null; abandonedBeforeRemoteCall: boolean | null; syncedAt: Date | null; referenceId: string; settlementBasis: string | null; payload: unknown; payloadAccountNets: unknown }
 
 const ymd = (date: Date) => date.toISOString().slice(0, 10)
 const addDays = (iso: string, n: number) => ymd(new Date(new Date(`${iso}T00:00:00.000Z`).getTime() + n * 86_400_000))
@@ -100,65 +111,115 @@ function payloadDate(payload: unknown): string | null {
 
 type DayOutcome = { kind: 'compared'; comparison: AllocatedInventoryComparison } | { kind: 'withheld'; reason: AllocatedInventoryComparisonWithheldReason; detail?: string }
 
-/** The comparison for ONE balance date: the ledger's movement over the day against the net of the journals visible in it. */
-async function compareDay(input: { connector: string; accountCode: string; currency: string; balanceDate: Date; sweepLimit: number }): Promise<DayOutcome> {
+/** The date in London now, as YYYY-MM-DD. */
+function londonToday(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
+}
+
+function movementWithheldReason(reason: AccountBalanceMovementWithheldReason): AllocatedInventoryComparisonWithheldReason {
+  switch (reason) {
+    case 'window_crosses_financial_year_start':
+    case 'financial_year_end_unproven':
+    case 'account_identity_unproven':
+    case 'account_identity_changed':
+    case 'organisation_unproven':
+    case 'balance_provenance_unproven':
+      return 'balance_not_comparable'
+    default: {
+      const exhaustive: never = reason
+      return exhaustive
+    }
+  }
+}
+
+/**
+ * The comparison over the window `(closing - spanDays, closing]`: the ledger's movement (closing balance minus the balance `spanDays` earlier) against
+ * the net of every journal visible in the closing balance and not already in the opening one. A window of several days covers dates that could not be
+ * compared on their own; the £1 tolerance is applied once to the window.
+ */
+async function compareWindow(input: { connector: string; accountCode: string; currency: string; balanceDate: Date; spanDays: number; sweepLimit: number; now: Date }): Promise<DayOutcome> {
+  const closingIso = balanceDateString(input.balanceDate)
+  if (closingIso < addDays(londonToday(input.now), -1)) return { kind: 'withheld', reason: 'balance_stale', detail: `the latest balance is for ${closingIso}` }
   let movement
   try {
-    movement = await getAccountBalancePeriodMovement({ connector: input.connector, accountCode: input.accountCode, currency: input.currency, dateFrom: input.balanceDate, dateTo: input.balanceDate })
+    movement = await getAccountBalancePeriodMovement({ connector: input.connector, accountCode: input.accountCode, currency: input.currency, dateFrom: addDays(closingIso, -(input.spanDays - 1)), dateTo: closingIso })
   } catch (error) {
-    if (error instanceof MissingAccountBalanceSnapshotError) return { kind: 'withheld', reason: 'no_opening_snapshot', detail: `no ${error.reason === 'missing_closing_snapshot' ? 'closing' : 'previous-day'} balance for the account` }
-    if (error instanceof AccountBalanceMovementWithheldError) return { kind: 'withheld', reason: 'balance_not_comparable', detail: error.reason }
+    if (error instanceof MissingAccountBalanceSnapshotError) return { kind: 'withheld', reason: 'no_opening_snapshot', detail: `no ${error.reason === 'missing_closing_snapshot' ? 'closing' : 'opening'} balance for the account` }
+    if (error instanceof AccountBalanceMovementWithheldError) return { kind: 'withheld', reason: movementWithheldReason(error.reason), detail: error.reason }
     throw error
   }
   const closingDate = balanceDateString(movement.closing.balanceDate)
   const openingDate = balanceDateString(movement.opening.balanceDate)
-  const tCur = movement.closing.fetchedAt
-  const tPrev = movement.opening.fetchedAt
+  const tCur = movement.closing.fetchedAt.getTime()
+  const tPrev = movement.opening.fetchedAt.getTime()
+  if (tPrev >= tCur) return { kind: 'withheld', reason: 'snapshots_out_of_order', detail: 'the opening balance was read at or after the closing one' }
 
+  const windowStart = new Date(new Date(`${openingDate}T00:00:00.000Z`).getTime() - LOOKBACK_DAYS * 86_400_000)
   const rows = await db.accountingSyncLog.findMany({
-    where: { connector: input.connector, type: { in: [...JOURNAL_PAYLOAD_SYNC_TYPES] as never }, createdAt: { gte: new Date(new Date(`${closingDate}T00:00:00.000Z`).getTime() - LOOKBACK_DAYS * 86_400_000) } },
-    select: { ...LEDGER_STANDING_SELECT, id: true, createdAt: true, type: true, syncedAt: true, referenceId: true, payload: true, payloadAccountNets: true },
+    where: {
+      connector: input.connector,
+      type: { in: [...JOURNAL_PAYLOAD_SYNC_TYPES] as never },
+      // A row queued long ago and posted lately (a retried or recovered one) is in the window by when it POSTED, not when it was created.
+      OR: [{ createdAt: { gte: windowStart } }, { syncedAt: { gte: new Date(tPrev - POSTING_GRACE_MS) } }],
+    },
+    select: { ...LEDGER_STANDING_SELECT, id: true, createdAt: true, type: true, syncedAt: true, remoteAttemptedAt: true, createDispatchedAt: true, referenceId: true, payload: true, payloadAccountNets: true },
   }) as SyncRow[]
 
   let journalNet = toDecimal(0)
   let journalCount = 0
   let unreadable = 0
-  let nearSnapshot = 0
+  let ambiguousInstant = 0
+  let unknownInstant = 0
   let shadowInWindow = 0
+  let accountCodeChanged = 0
   const failed: AllocatedFailedJournal[] = []
+  const near = (instant: number, from: number, to: number) => from - POSTING_GRACE_MS <= instant && instant <= to + POSTING_GRACE_MS
   for (const row of rows) {
     const date = payloadDate(row.payload)
     const inWindow = date !== null && date > openingDate && date <= closingDate
+    // A row that moves the Allocated account at all: the grace and the shadow rules concern only those. Null: its lines cannot be read.
+    const net = journalNetMovement(row, input.accountCode, 'debit')
     // A shadow is a posting IMS did not send: the ledger's side of that day belongs to another writer.
-    if (isShadowedObligation(row)) { if (inWindow) shadowInWindow += 1; continue }
+    if (isShadowedObligation(row)) { if (inWindow && net !== 0) shadowInWindow += 1; continue }
     const standing = ledgerStanding(row)
     if (standing === 'LIVE_WORK' || standing === 'PROVEN_NOT_POSTED') continue // not in the ledger (yet); a later syncedAt places it in a later window
     if (standing !== 'CONFIRMED_POSTED') {
-      // FAILED, cancelled without proof, or a person's say-so: it MAY have reached the ledger, and nothing here can prove an amount from it.
-      if (inWindow) failed.push({ id: row.id, type: row.type, referenceId: row.referenceId, date: date as string })
+      // FAILED, cancelled without proof, or a person's say-so: it MAY have reached the ledger. Only a row that moves the account can explain a gap.
+      if (inWindow && net !== 0) failed.push({ id: row.id, type: row.type, referenceId: row.referenceId, date: date as string, amount: net })
       continue
     }
-    if (!row.syncedAt) { if (row.createdAt.getTime() > tPrev.getTime()) unreadable += 1; continue }
+    if (!row.syncedAt) { if (row.createdAt.getTime() > tPrev) unreadable += 1; continue }
     const at = row.syncedAt.getTime()
-    if (Math.abs(at - tCur.getTime()) < POSTING_GRACE_MS || Math.abs(at - tPrev.getTime()) < POSTING_GRACE_MS) nearSnapshot += 1
-    // Visible in the closing balance: dated on or before it AND posted before it was read; already in the opening balance: the same, a day earlier.
-    if (at > tCur.getTime()) continue
-    if (date === null) { if (at > tPrev.getTime()) unreadable += 1; continue }
+    // The posting instant lies between the attempt (stamped before the remote call) and the writeback; a row recovered by id long after its call, or one
+    // with no attempt stamp, is only known to lie between its creation and its writeback.
+    const attemptStamp = row.remoteAttemptedAt ?? row.createDispatchedAt
+    const from = (attemptStamp ?? row.createdAt).getTime()
+    if (net !== 0 && (near(tCur, from, at) || near(tPrev, from, at))) {
+      if (attemptStamp) ambiguousInstant += 1
+      else unknownInstant += 1
+    }
+    // Visible in the closing balance: dated on or before it AND posted before it was read; already in the opening balance: the same, earlier.
+    if (at > tCur) continue
+    if (date === null) { if (at > tPrev) unreadable += 1; continue }
     if (date > closingDate) continue
-    if (date <= openingDate && at <= tPrev.getTime()) continue
-    const net = journalNetMovement(row, input.accountCode, 'debit')
+    if (date <= openingDate && at <= tPrev) continue
     if (net === null) { unreadable += 1; continue }
+    // An allocation or reversal journal always touches the account: lines that name accounts but never this one mean the code was re-bound since.
+    if (net === 0 && (row.type === 'DAILY_BATCH_INVENTORY_ALLOC' || row.type === 'ALLOCATION_REVERSAL') && payloadLinesLegible(row.payload)) accountCodeChanged += 1
     if (net !== 0) { journalNet = journalNet.add(net); journalCount += 1 }
   }
   if (shadowInWindow > 0) return { kind: 'withheld', reason: 'producer_shadow', detail: `${shadowInWindow} journal(s) dated in the window were held for another system` }
-  if (nearSnapshot > 0) return { kind: 'withheld', reason: 'journal_posting_at_balance_time', detail: `${nearSnapshot} journal(s) posted within ten minutes of a balance being read` }
-  if (unreadable > 0) return { kind: 'withheld', reason: 'journals_not_readable', detail: `${unreadable} posted journal(s) could not be placed or read (compacted, undated, or settled on a basis that does not prove a posting)` }
+  if (accountCodeChanged > 0) return { kind: 'withheld', reason: 'account_code_changed', detail: `${accountCodeChanged} allocation journal(s) in the window carry no line for account ${input.accountCode}` }
+  if (ambiguousInstant > 0) return { kind: 'withheld', reason: 'journal_posting_at_balance_time', detail: `${ambiguousInstant} journal(s) that move the account may have posted either side of a balance being read (within ten minutes, or recovered after the attempt)` }
+  if (unknownInstant > 0) return { kind: 'withheld', reason: 'journal_posting_instant_unknown', detail: `${unknownInstant} journal(s) that move the account carry no attempt stamp and were created and written back around a balance being read` }
+  if (unreadable > 0) return { kind: 'withheld', reason: 'journals_not_readable', detail: `${unreadable} posted journal(s) could not be placed or read (compacted or undated)` }
 
   const evaluated = evaluateAccountGlReconciliation({ subledgerValue: journalNet.toNumber(), glBalance: movement.movementBase.toNumber(), sweepLimit: input.sweepLimit })
-  return { kind: 'compared', comparison: { ...evaluated, windowOpening: openingDate, journalCount, failedJournals: failed } }
+  return { kind: 'compared', comparison: { ...evaluated, windowOpening: openingDate, spanDays: input.spanDays, journalCount, failedJournals: failed } }
 }
 
 export async function loadAllocatedInventoryGlReconciliation(options?: { now?: Date; sweepLimit?: number }): Promise<AllocatedInventoryGlReconciliationResult> {
+  const now = options?.now ?? new Date()
   const connectorInfo = await getActiveAccountingConnectorInfo()
   if (!connectorInfo) return { available: false, reason: 'no_account_configured' }
   const connector = connectorInfo.id
@@ -167,19 +228,13 @@ export async function loadAllocatedInventoryGlReconciliation(options?: { now?: D
   if (!accountCode) return { available: false, reason: 'no_account_configured' }
   const currency = await getBaseCurrencyCode()
 
-  const latest = async (on: Date | string) => {
-    try {
-      return { snapshot: await findLatestConfiguredAccountBalanceSnapshot({ connector, accountCode, balanceDate: on, currency }) }
-    } catch (error) {
-      if (error instanceof AccountBalanceMovementWithheldError) {
-        return { reason: (error.reason === 'balance_provenance_unproven' ? 'gl_balance_unproven' : error.reason === 'organisation_unproven' ? 'organisation_unproven' : 'account_identity_unproven') as AllocatedInventoryGlReconciliationUnavailableReason }
-      }
-      throw error
-    }
+  let snapshot
+  try {
+    snapshot = await findLatestConfiguredAccountBalanceSnapshot({ connector, accountCode, balanceDate: now, currency })
+  } catch (error) {
+    if (error instanceof AccountBalanceMovementWithheldError) return { available: false, reason: unavailableReason(error.reason) }
+    throw error
   }
-  const first = await latest(options?.now ?? new Date())
-  if ('reason' in first && first.reason) return { available: false, reason: first.reason }
-  const snapshot = first.snapshot
   if (!snapshot) return { available: false, reason: 'no_gl_snapshot' }
 
   const balanceDate = balanceDateString(snapshot.balanceDate)
@@ -189,26 +244,38 @@ export async function loadAllocatedInventoryGlReconciliation(options?: { now?: D
 
   // While the producer hold is in force another system writes this account in the ledger: its balance and its movement say nothing about IMS.
   if (xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date: balanceDate } }).kind === 'shadow') {
-    return { ...base, producerShadow: true, negative: false, withheld: { reason: 'producer_shadow', detail: 'the Xero producer hold is in force for the allocation journal', lastComparedDate: null, consecutiveWithheld: 1 } }
+    return { ...base, producerShadow: true, negative: false, withheld: { reason: 'producer_shadow', detail: 'the Xero producer hold is in force for the allocation journal', consecutiveWithheld: 1 } }
   }
   const negative = Math.round(glBalance * 100) / 100 < -0.005
 
-  const today = await compareDay({ connector, accountCode, currency, balanceDate: snapshot.balanceDate, sweepLimit })
-  if (today.kind === 'compared') return { ...base, producerShadow: false, negative, comparison: today.comparison }
-
-  // Not comparable today: walk back to say when it last was, and how many nights it has stood.
-  let consecutive = 1
-  let lastCompared: string | null = null
-  let cursor = balanceDate
-  for (let step = 0; step < MAX_STEP_BACK; step += 1) {
-    const earlier = await latest(addDays(cursor, -1))
-    if (('reason' in earlier && earlier.reason) || !earlier.snapshot) break
-    cursor = balanceDateString(earlier.snapshot.balanceDate)
-    const outcome = await compareDay({ connector, accountCode, currency, balanceDate: earlier.snapshot.balanceDate, sweepLimit })
-    if (outcome.kind === 'compared') { lastCompared = cursor; break }
+  // The day itself first; if it cannot be compared (a missing or late balance, a journal posted at the moment a balance was read), a longer window whose
+  // ends are other balances covers the same dates, so a withheld date is compared by the next night that can be. A structural reason stops the walk.
+  let first: Extract<DayOutcome, { kind: 'withheld' }> | null = null
+  let consecutive = 0
+  for (let span = 1; span <= MAX_SPAN_DAYS; span += 1) {
+    const outcome = await compareWindow({ connector, accountCode, currency, balanceDate: snapshot.balanceDate, spanDays: span, sweepLimit, now })
+    if (outcome.kind === 'compared') return { ...base, producerShadow: false, negative, comparison: outcome.comparison }
+    first ??= outcome
+    if (isStructuralWithholdReason(outcome.reason)) break
     consecutive += 1
   }
-  return { ...base, producerShadow: false, negative, withheld: { reason: today.reason, ...(today.detail ? { detail: today.detail } : {}), lastComparedDate: lastCompared, consecutiveWithheld: consecutive } }
+  const w = first!
+  return { ...base, producerShadow: false, negative, withheld: { reason: w.reason, ...(w.detail ? { detail: w.detail } : {}), consecutiveWithheld: Math.max(consecutive, 1) } }
+}
+
+function unavailableReason(reason: AccountBalanceMovementWithheldReason): AllocatedInventoryGlReconciliationUnavailableReason {
+  switch (reason) {
+    case 'balance_provenance_unproven': return 'gl_balance_unproven'
+    case 'organisation_unproven': return 'organisation_unproven'
+    case 'account_identity_unproven':
+    case 'account_identity_changed': return 'account_identity_unproven'
+    case 'window_crosses_financial_year_start':
+    case 'financial_year_end_unproven': return 'account_identity_unproven' // a lifetime balance account never raises these; named rather than defaulted
+    default: {
+      const exhaustive: never = reason
+      return exhaustive
+    }
+  }
 }
 
 export function isStructuralWithholdReason(reason: AllocatedInventoryComparisonWithheldReason): boolean {
@@ -233,7 +300,7 @@ export function openAllocatedForOrder(row: AllocatedOpenRow): number {
   return Math.round(open.toNumber() * 100) / 100
 }
 
-export type ShippedOrderAllocatedResidue = { orderId: string; orderRef: string; open: number; lastJournaled: string }
+export type ShippedOrderAllocatedResidue = { orderId: string; orderRef: string; open: number; lastJournaled: string; /** True when ordered units were never shipped: the remainder is their debit, not a cost spread. */ unshipped: boolean }
 
 export type ShippedOrderAllocatedResidueScan = {
   /** Orders with a residue beyond the tolerance, newest journaled first, capped at `listLimit`. */
@@ -243,6 +310,9 @@ export type ShippedOrderAllocatedResidueScan = {
   /** Σ of the positive residues (left in the account) and of the negative ones (credited out beyond what was debited). */
   strandedTotal: number
   overCreditedTotal: number
+  /** Of the orders above, those with ordered units never shipped (their open debit is the unshipped units', not a spread), and the pounds left on them. */
+  unshippedOrders: number
+  unshippedStrandedTotal: number
   /** Orders read and left out: their A2 debit or Group B relief is not proved to have posted (shadowed, failed, expired), or a refund or reversal touched them. */
   excludedUnproven: number
   excludedRefundedOrReversed: number
@@ -266,6 +336,8 @@ export async function scanShippedOrderAllocatedResidue(options?: { tolerance?: n
   const found: ShippedOrderAllocatedResidue[] = []
   let stranded = 0
   let over = 0
+  let unshippedOrders = 0
+  let unshippedStranded = 0
   let excludedUnproven = 0
   let excludedRefundedOrReversed = 0
   let cursor: string | undefined
@@ -277,8 +349,9 @@ export async function scanShippedOrderAllocatedResidue(options?: { tolerance?: n
       },
       select: {
         id: true, orderNumber: true, externalOrderNumber: true, allocationBatchAmount: true, allocationReversalAmount: true, allocationBatchPasses: true,
-        shipments: { where: { status: 'SHIPPED' }, select: { allocatedReliefAmount: true, allocatedReliefSyncLogId: true, shipmentJournalDate: true } },
+        shipments: { where: { status: 'SHIPPED' }, select: { allocatedReliefAmount: true, allocatedReliefSyncLogId: true, shipmentJournalDate: true, lines: { select: { qty: true } } } },
         refunds: { where: { deletedAt: null }, select: { id: true } },
+        lines: { select: { qty: true } },
       },
       orderBy: { id: 'asc' },
       take: batchSize,
@@ -311,9 +384,14 @@ export async function scanShippedOrderAllocatedResidue(options?: { tolerance?: n
       const open = openAllocatedForOrder({ allocationBatchAmount: row.allocationBatchAmount, allocationReversalAmount: row.allocationReversalAmount, shipments: row.shipments })
       if (Math.abs(open) <= tolerance) continue
       const lastJournaled = row.shipments.reduce((max, s) => (s.shipmentJournalDate && s.shipmentJournalDate.getTime() > max ? s.shipmentJournalDate.getTime() : max), 0)
-      found.push({ orderId: row.id, orderRef: row.orderNumber ?? row.externalOrderNumber ?? row.id.slice(0, 8), open, lastJournaled: new Date(lastJournaled).toISOString().slice(0, 10) })
+      // Ordered units that were never shipped hold their own debit: that remainder is not the per-shipment cost spread. (A kit's components are counted on both sides.)
+      const ordered = row.lines.reduce((sum, l) => sum + Number(l.qty ?? 0), 0)
+      const shippedQty = row.shipments.reduce((sum, sh) => sum + sh.lines.reduce((n, l) => n + Number(l.qty ?? 0), 0), 0)
+      const unshipped = ordered - shippedQty > 0.0001
+      found.push({ orderId: row.id, orderRef: row.orderNumber ?? row.externalOrderNumber ?? row.id.slice(0, 8), open, lastJournaled: new Date(lastJournaled).toISOString().slice(0, 10), unshipped })
       if (open > 0) stranded += open
       else over += -open
+      if (unshipped) { unshippedOrders += 1; if (open > 0) unshippedStranded += open }
     }
     if (rows.length < batchSize) break
   }
@@ -323,6 +401,8 @@ export async function scanShippedOrderAllocatedResidue(options?: { tolerance?: n
     total: found.length,
     strandedTotal: Math.round(stranded * 100) / 100,
     overCreditedTotal: Math.round(over * 100) / 100,
+    unshippedOrders,
+    unshippedStrandedTotal: Math.round(unshippedStranded * 100) / 100,
     excludedUnproven,
     excludedRefundedOrReversed,
     windowDays,
