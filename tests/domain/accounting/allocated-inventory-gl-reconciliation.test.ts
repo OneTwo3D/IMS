@@ -20,6 +20,7 @@ let refundRecords: Row[] = []
 let refundLogs: Row[] = []
 let shadowedSyncIds: string[] = []
 let shadowedRefundIds: string[] = []
+let creditNoteShadowedRefundIds: string[] = []
 
 const matches = (row: Row, where: Row) => Object.entries(where).every(([k, v]) => (v === null ? row[k] === null : typeof v === 'object' && v !== null ? true : row[k] === v))
 mock.module('@/lib/db', {
@@ -45,8 +46,10 @@ mock.module('@/lib/db', {
       salesOrderRefund: { findMany: async () => refundRecords },
       $queryRaw: async (q: { sql?: string; strings?: string[]; values: unknown[] }) => {
         const text = String(q.sql ?? q.strings?.join('?'))
-        if (text.includes('accounting_sync_log_id')) return shadowedSyncIds.includes(String(q.values[0])) ? [{ id: 'sh' }] : []
-        return shadowedRefundIds.filter((id) => q.values.includes(id)).map((id) => ({ id: `sh-${id}`, operation: 'x', subject_type: 'SalesOrderRefund', subject_id: id, occurrences: 1 }))
+        if (text.includes('accounting_sync_log_id')) return shadowedSyncIds.filter((id) => q.values.includes(id)).map((id) => ({ accounting_sync_log_id: id }))
+        // The credit-note shadow is a record of ANOTHER operation: it answers only a query that does not filter by operation.
+        const ops = q.values.includes('inventory.journals')
+        return [...shadowedRefundIds, ...(ops ? [] : creditNoteShadowedRefundIds)].filter((id) => q.values.includes(id)).map((id) => ({ id: `sh-${id}`, operation: 'x', subject_type: 'SalesOrderRefund', subject_id: id, occurrences: 1 }))
       },
       salesOrder: { findMany: async ({ cursor }: { cursor?: unknown }) => (cursor ? [] : orderRows) },
       allocatedHandPosting: {
@@ -83,7 +86,7 @@ const load = async (record = false) => (await mod()).loadAllocatedInventoryGlRec
 const snap = (date: string, amount: string, fetched?: string): Snap => ({ date, amount, fetchedAt: at(fetched ?? `${new Date(new Date(`${date}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10)}T01:00:00.000Z`) })
 const reset = () => {
   snaps = [snap('2026-07-10', '0')]
-  logs = []; orderRows = []; posted = []; handRows = []; items = []; itemSeq = 0; refundRecords = []; refundLogs = []; shadowedSyncIds = []; shadowedRefundIds = []
+  logs = []; orderRows = []; posted = []; handRows = []; items = []; itemSeq = 0; refundRecords = []; refundLogs = []; shadowedSyncIds = []; shadowedRefundIds = []; creditNoteShadowedRefundIds = []
   delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
 }
 const syncRow = (id: string, extra: Row = {}) => ({ id, status: 'SYNCED', settlementBasis: null, externalTransactionId: null, abandonedBeforeRemoteCall: null, syncedAt: at('2026-07-09T22:00:00Z'), payload: { date: '2026-07-09' }, ...extra })
@@ -597,3 +600,35 @@ test('residue list is capped and newest first while the total counts every order
   assert.deepEqual(scan.orders.map((o) => o.orderRef), ['SO-o4', 'SO-o3'])
 })
 
+
+test('H-A: a credit-note shadow of a refund (a different operation) does not drop its relief once the journal row has expired; an inventory-journal shadow does', async () => {
+  reset(); orderRows = [lorder('r', '100')]; posted = postedA('r'); snaps = [snap('2026-07-10', '75')]
+  refundRecords = [{ id: 'rf1', allocatedReliefAmount: '25', accountingRetryRequired: false }]
+  creditNoteShadowedRefundIds = ['rf1']
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 75, 'the credit-note shadow is not the journal\'s')
+  assert.deepEqual(r.level.breakdown.refundsAssumedPostedIds, ['rf1'], 'M-B: the assumed refunds are named')
+  snaps = [snap('2026-07-10', '100')]; shadowedRefundIds = ['rf1']
+  assert.equal(((await load()) as { level: { expected: number } }).level.expected, 100)
+})
+
+test('M-A: an operator-asserted posting withholds the night by name; a confirmed row with no writeback instant is placed by its attempt stamp', async () => {
+  reset(); snaps = [snap('2026-07-10', '100')]; orderRows = [lorder('as', '100')]
+  posted = [syncRow('a-as', { settlementBasis: 'OPERATOR_ASSERTION', externalTransactionId: 'DOC1' })]
+  const asserted = await load()
+  assert.ok(asserted.available)
+  assert.equal(asserted.withheld?.reason, 'journal_asserted_by_operator')
+  posted = [syncRow('a-as', { syncedAt: null, remoteAttemptedAt: at('2026-07-09T22:00:00Z'), createdAt: at('2026-07-09T21:00:00Z') })]
+  const placed = await load()
+  assert.ok(placed.available && placed.level)
+  assert.equal(placed.level.expected, 100)
+})
+
+test('L-3: a journal dated after the balance date is not ambiguous even if it posted at the moment the balance was read; it is simply not in the balance', async () => {
+  reset(); snaps = [snap('2026-07-10', '0')]; orderRows = [lorder('fut', '100')]
+  posted = [syncRow('a-fut', { payload: { date: '2026-07-11' }, syncedAt: at('2026-07-11T01:03:00Z'), remoteAttemptedAt: at('2026-07-11T00:58:00Z') })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 0)
+})

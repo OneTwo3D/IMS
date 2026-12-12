@@ -4,7 +4,8 @@ import { DEFAULT_GL_SWEEP_LIMIT } from './account-gl-reconciliation'
 import { parseAllocationDebitPasses } from './allocation-debit-passes'
 import { journalNetMovement } from './journal-account-nets'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, ledgerStanding } from './ledger-standing'
-import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
+import { Prisma } from '@/app/generated/prisma/client'
+import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 
 /**
  * Allocated Inventory LEVEL reconciliation: what the ledger balance of the account should be, built from IMS's own records, from a £0 opening.
@@ -24,10 +25,12 @@ import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain
  *
  *   - an A2 debit or Group B relief is counted per PASS / per SHIPMENT, by the journal its own record names (a pass or shipment that names no
  *     journal raised nothing and counts nothing); a journal that is not a confirmed posting visible in the balance (queued, failed, shadowed
- *     for another system, dated after D, posted after the read) is left out. A journal row the retention job has since deleted was terminal
- *     and old, and is read as posted: the record that outlives it is the order's own.
- *   - the order-level reversal and the refund relief figures carry no journal id, so the three reversal journal types are read instead and the
- *     net of every one that was NOT yet visible is taken back out.
+ *     for another system, dated after D, posted after the read) is left out. A journal row the retention job has since deleted is NOT read as
+ *     posted (only shadowed or never-posted rows are deleted): it is left out and counted. A journal an operator asserted as posted is not
+ *     a ledger fact: the night is withheld by name.
+ *   - order reversals and refund reliefs are read from their OWN journals (the order's running total counts every attempt, a refund's figure is
+ *     what its journal will raise), counted only when visible in the balance; a refund whose journal row has expired is read at its recorded
+ *     relief unless a retry is owed or a durable shadow record of the inventory-journal operation names it.
  *
  * Nothing here posts anything and nothing here is a window: a night that cannot be compared (a journal posted at the moment the balance was
  * read) is withheld by name, and the next night compares the whole lifetime again, so no date is ever skipped.
@@ -41,7 +44,7 @@ const REFUND_REVERSAL_TYPES = ['ALLOCATION_REVERSAL', 'COGS_REVERSAL', 'UNEARNED
 const round2 = (n: number) => Math.round(n * 100) / 100
 const ymd = (date: Date) => date.toISOString().slice(0, 10)
 
-export type AllocatedLevelWithheldReason = 'journal_posting_at_balance_time' | 'journals_not_readable'
+export type AllocatedLevelWithheldReason = 'journal_posting_at_balance_time' | 'journals_not_readable' | 'journal_asserted_by_operator'
 
 export type AllocatedLevelJournal = { id: string; type: string; referenceId: string; date: string | null; amount: number | null; standing: string }
 
@@ -59,6 +62,8 @@ export type AllocatedLevelBreakdown = {
   creditsNotYetInLedgerCount: number
   /** Refunds whose journal row is gone (retention) and that owe nothing and have no shadow record: their recorded relief is read as posted. */
   refundsAssumedPosted: number
+  /** Which refunds (up to 50) were read at their recorded relief, so an operator can check them. */
+  refundsAssumedPostedIds: string[]
   /** Net of the operator-recorded hand postings visible in the balance. */
   handPostings: number
   handPostingCount: number
@@ -95,22 +100,33 @@ function payloadDate(payload: unknown): string | null {
   return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null
 }
 
+type PostingStamps = { createdAt?: Date; remoteAttemptedAt?: Date | null; createDispatchedAt?: Date | null }
+
 /** The journal is a confirmed posting, dated on or before the balance date and posted before the balance was read. Shadowed (held for another system) journals are never IMS postings. */
-export function journalVisibleInBalance(row: VisibilityRow, input: { balanceDate: string; fetchedAt: Date }): boolean {
+export function journalVisibleInBalance(row: VisibilityRow & PostingStamps, input: { balanceDate: string; fetchedAt: Date }): boolean {
   if (isShadowedObligation(row as never)) return false
   if (ledgerStanding(row as never) !== 'CONFIRMED_POSTED') return false
-  if (!row.syncedAt || row.syncedAt.getTime() > input.fetchedAt.getTime()) return false
+  // A confirmed row with no writeback instant is placed by its attempt stamp, else its creation.
+  const instant = row.syncedAt ?? row.remoteAttemptedAt ?? row.createDispatchedAt ?? row.createdAt ?? null
+  if (!instant || instant.getTime() > input.fetchedAt.getTime()) return false
   const date = payloadDate(row.payload)
   return date === null || date <= input.balanceDate
 }
 
-/** A confirmed posting whose instant lies within ten minutes of the balance being read (or between its attempt and its writeback) may or may not be in it. */
-export function journalPostingAmbiguous(row: VisibilityRow & { createdAt?: Date; remoteAttemptedAt?: Date | null; createDispatchedAt?: Date | null }, fetchedAt: Date): boolean {
-  if (isShadowedObligation(row as never) || ledgerStanding(row as never) !== 'CONFIRMED_POSTED' || !row.syncedAt) return false
+/**
+ * A confirmed posting whose instant lies within ten minutes of the balance being read (or between its attempt and its writeback) may or may not be in
+ * it. One dated after the balance date is in no case in that balance, so it is not ambiguous. A row with no writeback instant is placed by its stamps.
+ */
+export function journalPostingAmbiguous(row: VisibilityRow & PostingStamps, fetchedAt: Date, balanceDate?: string): boolean {
+  if (isShadowedObligation(row as never) || ledgerStanding(row as never) !== 'CONFIRMED_POSTED') return false
+  const date = payloadDate(row.payload)
+  if (balanceDate && date !== null && date > balanceDate) return false
   const attemptStamp = row.remoteAttemptedAt ?? row.createDispatchedAt
-  const from = (attemptStamp ?? row.createdAt ?? row.syncedAt).getTime()
+  const end = row.syncedAt ?? attemptStamp ?? row.createdAt
+  if (!end) return false
+  const from = (attemptStamp ?? row.createdAt ?? end).getTime()
   const tCur = fetchedAt.getTime()
-  return from - POSTING_GRACE_MS <= tCur && tCur <= row.syncedAt.getTime() + POSTING_GRACE_MS
+  return from - POSTING_GRACE_MS <= tCur && tCur <= end.getTime() + POSTING_GRACE_MS
 }
 
 type OrderLevelRow = {
@@ -156,7 +172,7 @@ export function orderRecordedOpen(row: OrderLevelRow, visible: (journalId: strin
   return { open: open.toNumber(), leftOut, unshipped: ordered - shippedQty > 0.0001 }
 }
 
-type OrderScan = Pick<AllocatedLevelBreakdown, 'openOnUnshippedOrders' | 'unshippedOrderCount' | 'shippedSpread' | 'shippedSpreadOrderCount' | 'journalsLeftOut' | 'journalRowsMissing' | 'journalRowsMissingShadowed'> & { ambiguous: number }
+type OrderScan = Pick<AllocatedLevelBreakdown, 'openOnUnshippedOrders' | 'unshippedOrderCount' | 'shippedSpread' | 'shippedSpreadOrderCount' | 'journalsLeftOut' | 'journalRowsMissing' | 'journalRowsMissingShadowed'> & { ambiguous: number; asserted: number }
 
 /** Every order that ever carried an A2 debit, paged by id (no date window: the spread is lifetime). */
 export async function scanOrderLevel(input: { balanceDate: string; fetchedAt: Date; connector?: string; batchSize?: number; client?: typeof db }): Promise<OrderScan> {
@@ -170,6 +186,7 @@ export async function scanOrderLevel(input: { balanceDate: string; fetchedAt: Da
   let missing = 0
   let missingShadowed = 0
   let ambiguous = 0
+  let asserted = 0
   let cursor: string | undefined
   for (;;) {
     const rows = await client.salesOrder.findMany({
@@ -201,17 +218,19 @@ export async function scanOrderLevel(input: { balanceDate: string; fetchedAt: Da
       })
       for (const log of logs) {
         present.set(log.id, journalVisibleInBalance(log as never, input))
-        if (journalPostingAmbiguous(log as never, input.fetchedAt)) ambiguous += 1
+        if (ledgerStanding(log as never) === 'ASSERTED_POSTED') asserted += 1
+        if (journalPostingAmbiguous(log as never, input.fetchedAt, input.balanceDate)) ambiguous += 1
       }
     }
     // A journal row that is GONE is not read as posted: retention deletes only terminal rows that carry no claim on the ledger (a shadowed or
     // proven-never-posted CANCELLED row), while a confirmed posting keyed to an order, shipment or batch is kept. Not in the balance, counted, and
     // the ones a durable shadow record names are counted apart.
-    for (const id of ids) {
-      if (present.has(id)) continue
+    const gone = [...ids].filter((id) => !present.has(id))
+    const shadowedGone = await shadowedSyncLogIds(client, gone)
+    for (const id of gone) {
       present.set(id, false)
       missing += 1
-      if (await shadowRecordNamesSyncLog(client as never, id)) missingShadowed += 1
+      if (shadowedGone.has(id)) missingShadowed += 1
     }
     const visible = (id: string) => present.get(id) ?? false
 
@@ -232,7 +251,19 @@ export async function scanOrderLevel(input: { balanceDate: string; fetchedAt: Da
     journalRowsMissing: missing,
     journalRowsMissingShadowed: missingShadowed,
     ambiguous,
+    asserted,
   }
+}
+
+/** Which of these sync rows (already gone) a durable shadow record names, in one query per chunk. */
+async function shadowedSyncLogIds(client: typeof db, ids: readonly string[]): Promise<Set<string>> {
+  const found = new Set<string>()
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500)
+    const rows = await (client as never as { $queryRaw<T>(q: Prisma.Sql): Promise<T> }).$queryRaw<Array<{ accounting_sync_log_id: string }>>(Prisma.sql`SELECT accounting_sync_log_id FROM outbound_shadow_writes WHERE accounting_sync_log_id IN (${Prisma.join(chunk)})`)
+    for (const row of rows) found.add(row.accounting_sync_log_id)
+  }
+  return found
 }
 
 type ReversalRow = VisibilityRow & { id: string; createdAt: Date; remoteAttemptedAt: Date | null; createDispatchedAt: Date | null; type: string; referenceType?: string; referenceId: string; payloadAccountNets: unknown }
@@ -245,7 +276,9 @@ export type ReversalCredits = {
   pendingCount: number
   ambiguous: number
   unreadable: number
+  asserted: number
   refundsAssumedPosted: number
+  assumedRefundIds: string[]
   uncertain: AllocatedLevelJournal[]
 }
 
@@ -271,15 +304,18 @@ export function reversalCreditsFromJournals(input: {
   let ambiguous = 0
   let unreadable = 0
   let assumed = 0
+  let asserted = 0
+  const assumedRefundIds: string[] = []
   const uncertain: AllocatedLevelJournal[] = []
   const visibleArgs = { balanceDate: input.balanceDate, fetchedAt: input.fetchedAt }
   const read = (row: ReversalRow): void => {
     const standing = ledgerStanding(row as never)
     if (isShadowedObligation(row as never) || standing === 'PROVEN_NOT_POSTED') return // dead: never in the ledger
+    if (standing === 'ASSERTED_POSTED') { asserted += 1; return } // a person's say-so, not a ledger fact
     const net = journalNetMovement(row as never, input.accountCode, 'debit')
     if (net === null) { unreadable += 1; return }
     if (net === 0) return
-    if (journalPostingAmbiguous(row, input.fetchedAt)) { ambiguous += 1; return }
+    if (journalPostingAmbiguous(row, input.fetchedAt, input.balanceDate)) { ambiguous += 1; return }
     if (journalVisibleInBalance(row, visibleArgs)) { credit = credit.sub(net); return }
     pending = pending.sub(net)
     pendingCount += 1
@@ -297,8 +333,9 @@ export function reversalCreditsFromJournals(input: {
     if (refund.accountingRetryRequired || input.shadowedRefundIds.has(refund.id)) continue
     credit = credit.add(Math.abs(num(refund.allocatedReliefAmount)))
     assumed += 1
+    assumedRefundIds.push(refund.id)
   }
-  return { credit: round2(credit.toNumber()), pendingCredit: round2(pending.toNumber()), pendingCount, ambiguous, unreadable, refundsAssumedPosted: assumed, uncertain }
+  return { credit: round2(credit.toNumber()), pendingCredit: round2(pending.toNumber()), pendingCount, ambiguous, unreadable, asserted, refundsAssumedPosted: assumed, assumedRefundIds, uncertain }
 }
 
 const CHUNK = 500
@@ -317,7 +354,7 @@ async function scanReversalCredits(input: { client: typeof db; connector: string
   const missing = refunds.filter((r) => !withRows.has(r.id) && !r.accountingRetryRequired).map((r) => r.id)
   const shadowedRefundIds = new Set<string>()
   for (let i = 0; i < missing.length; i += CHUNK) {
-    const found = await findDurableShadowRecords(client as never, input.connector, [{ subjectType: 'SalesOrderRefund', exactIds: missing.slice(i, i + CHUNK) }], { onePerSubject: true })
+    const found = await findDurableShadowRecords(client as never, input.connector, [{ subjectType: 'SalesOrderRefund', exactIds: missing.slice(i, i + CHUNK), operations: ['inventory.journals'] }], { onePerSubject: true })
     for (const record of found) shadowedRefundIds.add(record.subjectId)
   }
   return reversalCreditsFromJournals({ orderRows, refunds, refundRows, shadowedRefundIds, balanceDate: input.balanceDate, fetchedAt: input.fetchedAt, accountCode: input.accountCode })
@@ -348,18 +385,22 @@ export async function computeAllocatedLevel(input: AllocatedLevelInputs & { clie
   const reversals = await scanReversalCredits({ client, connector: input.connector, accountCode: input.accountCode, balanceDate: input.balanceDate, fetchedAt: input.fetchedAt })
   const ambiguous = orders.ambiguous + reversals.ambiguous
   if (ambiguous > 0) return { kind: 'withheld', reason: 'journal_posting_at_balance_time', detail: `${ambiguous} journal(s) that move the account may have posted either side of the balance being read (within ten minutes of it, or recovered after the attempt)` }
+  const asserted = orders.asserted + reversals.asserted
+  if (asserted > 0) return { kind: 'withheld', reason: 'journal_asserted_by_operator', detail: `${asserted} journal(s) were settled as posted by an operator typing in a document id: that is a claim, not a ledger fact, so the level is not compared until it is checked in the ledger` }
   if (reversals.unreadable > 0) return { kind: 'withheld', reason: 'journals_not_readable', detail: `${reversals.unreadable} reversal journal(s) could not be read (compacted without a per-account summary)` }
 
   const hand = await client.allocatedHandPosting.findMany({ where: { connector: input.connector, accountCode: input.accountCode }, select: { amount: true, postingDate: true, postedAt: true } })
   const handIn = handPostingsInBalance(hand, input)
-  const { ambiguous: _ambiguous, ...orderParts } = orders
+  const { ambiguous: _ambiguous, asserted: _asserted, ...orderParts } = orders
   void _ambiguous
+  void _asserted
   const breakdown: AllocatedLevelBreakdown = {
     ...orderParts,
     reversalCredits: reversals.credit,
     creditsNotYetInLedger: reversals.pendingCredit,
     creditsNotYetInLedgerCount: reversals.pendingCount,
     refundsAssumedPosted: reversals.refundsAssumedPosted,
+    refundsAssumedPostedIds: reversals.assumedRefundIds.slice(0, 50),
     handPostings: handIn.net,
     handPostingCount: handIn.count,
   }

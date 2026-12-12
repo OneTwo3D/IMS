@@ -39,6 +39,8 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
   const orderIds: string[] = []
   const logIds: string[] = []
   t.after(async () => {
+    await db.outboundShadowWrite.deleteMany({ where: { payloadDigest: 'a'.repeat(64), subjectType: 'SalesOrderRefund' } })
+    await db.salesOrderRefund.deleteMany({ where: { orderId: { in: orderIds } } })
     await db.shipment.deleteMany({ where: { orderId: { in: orderIds } } })
     await db.salesOrder.deleteMany({ where: { id: { in: orderIds } } })
     await db.accountingSyncLog.deleteMany({ where: { id: { in: logIds } } })
@@ -49,8 +51,8 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
   const fetchedAt = new Date('2031-05-11T01:00:00Z')
   // The scan reads EVERY order in the database, so the test measures what its own rows add.
   const before = await lvl.scanOrderLevel({ balanceDate: BALANCE_DATE, fetchedAt, batchSize: 2 })
-  const journal = async (status: string, syncedAt: string | null, settlementBasis: string | null = null) => {
-    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', status: status as never, settlementBasis, referenceType: 'DailyBatch', referenceId: `${RUN}-${randomUUID()}`, payload: { date: '2031-05-09', lines: [] }, syncedAt: syncedAt ? new Date(syncedAt) : null } as never, select: { id: true } })
+  const journal = async (status: string, syncedAt: string | null, settlementBasis: string | null = null, attemptedAt: string | null = null) => {
+    const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', status: status as never, settlementBasis, referenceType: 'DailyBatch', referenceId: `${RUN}-${randomUUID()}`, payload: { date: '2031-05-09', lines: [] }, syncedAt: syncedAt ? new Date(syncedAt) : null, remoteAttemptedAt: attemptedAt ? new Date(attemptedAt) : null, createdAt: new Date('2031-05-09T20:00:00Z') } as never, select: { id: true } })
     logIds.push(row.id)
     return row.id
   }
@@ -73,7 +75,7 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
   const okRelief = await journal('SYNCED', '2031-05-09T23:30:00Z')
   const queued = await journal('PENDING', null)
   const shadowed = await journal('CANCELLED', null, 'HELD_SHADOW')
-  const lateRead = await journal('SYNCED', '2031-05-11T03:00:00Z') // posted after the balance was read
+  const lateRead = await journal('SYNCED', '2031-05-11T03:00:00Z', null, '2031-05-11T02:59:00Z') // posted after the balance was read
   await order('unshipped', 100, ok)                                          // no shipment: open 100 on an unshipped order
   await order('spread', 100, ok, { amount: 90, logId: okRelief, shippedLongAgo: true }) // a shipped-order spread, journaled 400 days ago: still read, 10 (but its lines are empty so it reads as unshipped)
   const okRelief2 = await journal('SYNCED', '2031-05-09T23:40:00Z')
@@ -94,6 +96,22 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
   await t0(-3, '2031-05-12', '2031-05-09T10:00:00Z') // dated after the balance date
   const rows = await db.allocatedHandPosting.findMany({ where: { accountCode: CODE }, select: { amount: true, postingDate: true, postedAt: true } })
   assert.deepEqual(lvl.handPostingsInBalance(rows, { balanceDate: BALANCE_DATE, fetchedAt }), { net: -74.5, count: 2 })
+
+  // H-A: a credit-note shadow names the refund but is not the inventory journal's: the refund's recorded relief still counts once its journal row has expired.
+  const wh = await db.warehouse.findFirst({ select: { id: true } })
+  void wh
+  const refundOrder = await db.salesOrder.create({ data: { orderNumber: `${RUN}-refundorder`, status: 'COMPLETED', currency: 'GBP', subtotalForeign: 10, totalForeign: 12, subtotalBase: 10, totalBase: 12 } as never, select: { id: true } })
+  orderIds.push(refundOrder.id)
+  const refund = await db.salesOrderRefund.create({ data: { orderId: refundOrder.id, totalForeign: 1, totalBase: 1, reason: 'x', allocatedReliefAmount: 25, accountingRetryRequired: false } as never, select: { id: true } })
+  const shadow = (operation: string) => db.outboundShadowWrite.create({ data: { destination: 'xero', operation, subjectType: 'SalesOrderRefund', subjectId: refund.id, payloadDigest: 'a'.repeat(64), reason: 'x', owner: 'xeroom', phase: 'P1', grantState: 'none' } })
+  const creditNote = await shadow('sales.credit-note')
+  const reversals = async () => (await lvl.computeAllocatedLevel({ connector: 'xero', accountCode: CODE, balanceDate: BALANCE_DATE, fetchedAt })) as { kind: 'compared'; breakdown: { refundsAssumedPostedIds: string[] } }
+  const firstLevel = await lvl.computeAllocatedLevel({ connector: 'xero', accountCode: CODE, balanceDate: BALANCE_DATE, fetchedAt })
+  assert.equal(firstLevel.kind, 'compared', JSON.stringify(firstLevel))
+  assert.ok((await reversals()).breakdown.refundsAssumedPostedIds.includes(refund.id), 'the credit-note shadow does not drop the relief')
+  await db.outboundShadowWrite.delete({ where: { id: creditNote.id } })
+  await shadow('inventory.journals')
+  assert.ok(!(await reversals()).breakdown.refundsAssumedPostedIds.includes(refund.id), 'the inventory-journal shadow does')
 
   // The open item: one OPEN per account (the partial unique index), carried over a clean night, closed only by an acknowledgement.
   const record = (balanceDate: string, gl: number) => lvl.recordAllocatedLevelObservation({ connector: 'xero', accountCode: CODE, balanceDate, glBalance: gl, expected: 0, details: { test: true } })
