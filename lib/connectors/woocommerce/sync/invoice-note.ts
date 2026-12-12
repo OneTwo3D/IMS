@@ -98,23 +98,28 @@ export async function pushInvoiceNoteToWc(orderId: string): Promise<{ success: b
         note: `Accounting invoice: <a href="${accountingInvoiceUrl}">View Invoice</a>`,
         customer_note: false,
       })
-      // Only a HELD write is turned into a failure here: it did not reach WooCommerce, and reporting
-      // success would let the caller mark the notification done and lose it. (Other returned errors keep
-      // their existing, non-critical handling.)
-      if (noteResult.held) {
+      // ANY returned error is a failure, not only a HELD one: a held write did not leave IMS, an HTTP 4xx/5xx or an unconfigured store was not
+      // accepted. Reporting success would let the caller settle the Xero WC_INVOICE_NOTE row SYNCED with the note lost. Reported as a failure
+      // the row stays retryable; no marker is saved, so the retry posts the note (after the notes read adopts one a lost response left).
+      if (noteResult.error) {
         failure = `Failed to add the invoice note to the WooCommerce order: ${noteResult.error}`
-      } else if (!noteResult.error) {
+        if (!noteResult.held) await logNoteFailure(orderId, 'wc_invoice_note_failed', `Failed to add the invoice note to WC order #${wcOrderLabel}: ${noteResult.error}`)
+      } else {
         await recordNoteWritten(orderId, so.accountingInvoiceId!, (noteResult.data as { id?: unknown } | null)?.id)
       }
-    } catch {
-      // Non-critical — admin note failure is not logged
+    } catch (e) {
+      failure = `Failed to add the invoice note to the WooCommerce order: ${String(e)}`
+      await logNoteFailure(orderId, 'wc_invoice_note_failed', `Failed to add the invoice note to WC order #${wcOrderLabel}: ${String(e)}`)
     }
   }
 
   // Link meta on the WC order for the order screen. Absolute, so a repeat is harmless.
   try {
     const metaResult = await wcPut(`/orders/${wcLink.externalOrderId}`, { meta_data: [{ key: '_accounting_invoice_url', value: accountingInvoiceUrl }] })
-    if (metaResult.held && !failure) failure = `Failed to store invoice metadata on WooCommerce order: ${metaResult.error}`
+    if (metaResult.error) {
+      if (!metaResult.held) await logNoteFailure(orderId, 'wc_order_meta_failed', `Failed to store invoice meta on WC order #${wcOrderLabel}: ${metaResult.error}`)
+      if (!failure) failure = `Failed to store invoice metadata on WooCommerce order: ${metaResult.error}`
+    }
   } catch (e) {
     await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_order_meta_failed', tag: 'sync', level: 'WARNING',
@@ -127,6 +132,11 @@ export async function pushInvoiceNoteToWc(orderId: string): Promise<{ success: b
 
   if (failure) return { success: false, error: failure }
   return { success: true }
+}
+
+/** The operator trail of a rejected write (the Xero row's own error is the retry signal; this is the per-order warning). Best effort. */
+async function logNoteFailure(orderId: string, action: string, description: string): Promise<void> {
+  await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action, tag: 'sync', level: 'WARNING', description, resolveUser: false }).catch(() => undefined)
 }
 
 type OrderNote = { id?: unknown; note?: unknown; customer_note?: unknown }
