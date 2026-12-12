@@ -232,8 +232,22 @@ export function buildAccountingSettingsPayload(
   }
   // The GR/IR posting switch is a Xero daily-batch setting with no connector prefix (grir_xero_posting_enabled).
   if (connectorId === 'xero') payload[GRIR_POSTING_SETTING_KEY] = state[GRIR_POSTING_SETTING_KEY] ?? ''
+  // The reverse-charge tax types are Xero tax codes with no connector prefix (accounting_reverse_charge_*), like the GR/IR switch.
+  if (connectorId === 'xero') {
+    for (const key of REVERSE_CHARGE_TAX_TYPE_SETTING_KEYS) payload[key] = state[key] ?? ''
+  }
   return payload
 }
 
 /** The setting that switches the daily batch's GR/IR reclass journal on. Default off. */
 export const GRIR_POSTING_SETTING_KEY = 'grir_xero_posting_enabled'
+
+/**
+ * The reverse-charge tax-type settings (accounting tax codes, org-keyed, shared row names). Edited on Sync > Xero > Accounts > "Reverse-charge tax types".
+ * The sales one is what a reverse-charge SALES line posts on; empty holds a WooCommerce order / refuses a native sales invoice with a reverse-charge line.
+ */
+export const REVERSE_CHARGE_SALES_SETTING_KEY = 'accounting_reverse_charge_sales_tax_type'
+export const REVERSE_CHARGE_PURCHASE_SETTING_KEY = 'accounting_reverse_charge_purchase_tax_type'
+export const REVERSE_CHARGE_TAX_TYPE_SETTING_KEYS = [REVERSE_CHARGE_SALES_SETTING_KEY, REVERSE_CHARGE_PURCHASE_SETTING_KEY] as const
+/** The screen and field label the hold message and docs name. */
+export const REVERSE_CHARGE_SALES_FIELD_LABEL = 'Reverse-charge sales tax type'

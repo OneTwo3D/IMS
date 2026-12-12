@@ -60,7 +60,7 @@ test('Xero payload uses xero_ prefix and includes both Xero-only account keys', 
   assert.equal(payload.xero_sales_account, '200')
   assert.equal(payload.xero_inventory_revaluation_account, '310')
   assert.equal(payload.xero_rounding_difference_account, '860')
-  assert.ok(Object.keys(payload).every((k) => k.startsWith('xero_') || k === 'grir_xero_posting_enabled'), 'all keys xero_-prefixed, except the one unprefixed GR/IR posting switch')
+  assert.ok(Object.keys(payload).every((k) => k.startsWith('xero_') || k === 'grir_xero_posting_enabled' || k.startsWith('accounting_reverse_charge_')), 'all keys xero_-prefixed, except the unprefixed GR/IR posting switch and the two reverse-charge tax types')
 })
 
 // [mutation: drop the GR/IR account field, its Xero-only restriction, or the posting switch from the save payload]
@@ -235,4 +235,11 @@ test('the purchase price variance account is a Xero-only field, saved with the m
     assert.deepEqual(validateAccountingAccountMapping({ [other]: '511', xero_purchase_price_variance_account: '510' }), [], other)
   }
   assert.deepEqual(validateAccountingAccountMapping({ xero_transit_account: '631', xero_purchase_price_variance_account: '' }), [], 'blank is unmapped, not a collision')
+})
+
+test('the reverse-charge tax types are saved with the Xero payload (the operator-settable swap) and with no other connector\'s', () => {
+  const payload = buildAccountingSettingsPayload('xero', { accounting_reverse_charge_sales_tax_type: 'ECOUTPUTSERVICES' })
+  assert.equal(payload.accounting_reverse_charge_sales_tax_type, 'ECOUTPUTSERVICES')
+  assert.equal(payload.accounting_reverse_charge_purchase_tax_type, '')
+  assert.equal('accounting_reverse_charge_sales_tax_type' in buildAccountingSettingsPayload(OTHER_CONNECTOR, { accounting_reverse_charge_sales_tax_type: 'X' }), false)
 })

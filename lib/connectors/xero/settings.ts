@@ -62,6 +62,10 @@ export type XeroSettings = {
    * Every Xero write it makes goes through the ordinary outbox and the outbound-write hold.
    */
   xero_document_delete_enabled: string
+  /** The Xero tax code a reverse-charge SALES line posts on instead of its rate's own code (typical `ECOUTPUTSERVICES`). Empty = no swap: a WooCommerce order with a reverse-charge line is then held, a native sales invoice refused. Unprefixed (shared with the other connectors' reader, `getAccountingSettingsFor`). */
+  accounting_reverse_charge_sales_tax_type: string
+  /** The Xero tax code a reverse-charge PURCHASE line posts on (typical `REVERSECHARGES`). Empty = the bill line keeps its rate's own code. */
+  accounting_reverse_charge_purchase_tax_type: string
   /**
    * Last LOCKED day in Xero (`YYYY-MM-DD`), IMPORTED from the Organisation endpoint (books-lock-date.ts); empty = none
    * read or none set. Read-only: deliberately not in XERO_SETTING_KEYS, so the settings save cannot write it.
@@ -97,6 +101,7 @@ export const XERO_SETTING_KEYS = [
   'xero_daily_batch_enabled', 'xero_payment_polling_enabled',
   'grir_xero_posting_enabled',
   'xero_document_delete_enabled',
+  'accounting_reverse_charge_sales_tax_type', 'accounting_reverse_charge_purchase_tax_type',
 ]
 
 /** Imported from Xero, never saved from the settings form: read by getXeroSettings, absent from the save allowlist above. */
@@ -148,6 +153,8 @@ const XERO_DEFAULTS: XeroSettings = {
   xero_payment_polling_enabled: 'false',
   grir_xero_posting_enabled: 'false',
   xero_document_delete_enabled: 'false',
+  accounting_reverse_charge_sales_tax_type: '',
+  accounting_reverse_charge_purchase_tax_type: '',
   xero_books_lock_date: '',
   xero_books_lock_date_read_at: '',
 }

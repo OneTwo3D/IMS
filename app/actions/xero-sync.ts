@@ -39,6 +39,7 @@ import { getPublicAppUrl } from '@/lib/public-app-url'
 import { getSettingValue, maskSettingSecret, serializeSettingValue } from '@/lib/settings-store'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
 import {
+  REVERSE_CHARGE_TAX_TYPE_KEYS,
   XERO_ACCOUNT_ROLE_KEYS,
   confirmMappingOwnership,
   gateMappingSave,
@@ -248,7 +249,7 @@ export async function saveXeroSettings(
     // and then the rows in one `ORDER BY key` statement — the same order the plugin-selection writers
     // and `queueAccountingSyncTx` already use, because it is the same lock. This transaction holds no
     // other lock before it, so it cannot invert anything.
-    const writesMapping = entries.some(([k]) => XERO_ACCOUNT_ROLE_KEYS.includes(k))
+    const writesMapping = entries.some(([k]) => XERO_ACCOUNT_ROLE_KEYS.includes(k) || (REVERSE_CHARGE_TAX_TYPE_KEYS as readonly string[]).includes(k))
     const refusal = await db.$transaction(async (tx) => {
       await lockAccountingMappingSelection(tx, 'xero')
       // o3d-6thk1: under the SAME lock the binding takes, decide whether this save may proceed (a page

@@ -1918,15 +1918,23 @@ stays as configured (usually `0` for B2B services), and only the connector-side 
 the reverse-charge **purchase** setting is empty, IMS falls back to the parent `TaxRate.accountingTaxType` so
 the bill still posts, just without the reverse-charge classification.
 
+The two codes are set on **Sync > Xero > Accounts** tab, in the **Reverse-charge tax types** card (fields
+**Reverse-charge sales tax type** and **Reverse-charge purchase tax type**, each a dropdown of the Xero tax
+codes; saved with **Save Settings**).
+
 An empty reverse-charge **sales** setting no longer lets a reverse-charge sales line post on its taxable
-code (Xero would add VAT that IMS models at 0%). A native sales invoice is refused, and a
-**WooCommerce order import holds the invoice**: nothing is sent to Xero, no payment is registered, and
-the order's activity log carries an error saying to set the reverse-charge sales tax type
-(`accounting_reverse_charge_sales_tax_type`, Settings > Accounting) and re-import the order. Once the setting is set, the
-re-import rebuilds the held invoice's tax codes from the settings as they are then, posts the
+code (Xero would add VAT that IMS models at 0%). A native sales invoice is refused, and, while the Sales
+Invoices switch is on, a **WooCommerce order import holds the invoice**: nothing is sent to Xero, no payment
+is registered, and the order's activity log carries an error saying to set the **Reverse-charge sales tax
+type** field (Sync > Xero > Accounts tab > Reverse-charge tax types) and re-import the order. Once the setting
+is set, the re-import rebuilds the held invoice's tax codes from the settings as they are then, posts the
 reverse-charge lines on the swapped code and releases it; this is not treated as the order having changed.
-An order the EU VAT treatment posts on its zero-rated type (scheme or B2B zero-rated route) is not held:
-its lines never post on the taxable code, so the empty setting changes nothing for it.
+That holds for any invoice that was parked on the taxable code (held for this reason, parked while the Sales
+Invoices switch was off, held because its tax did not total the order, or parked before this check existed);
+a rate that really changed while it waited is still refused as an order change. An order that also carries store
+credit is withheld like any unsettled credit order (IMS refuses it at posting, so it never posts on the
+taxable code). An order the EU VAT treatment posts on its zero-rated type (scheme or B2B zero-rated route) is
+not held: its lines never post on the taxable code, so the empty setting changes nothing for it.
 
 The swap applies symmetrically to **credit notes**: refunding a reverse-charged sale posts each
 product line's credit under the same reverse-charge code the original invoice used, so the VAT
