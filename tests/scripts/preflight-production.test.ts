@@ -37,6 +37,7 @@ function baseEnv(storage: Record<string, string>): Record<string, string> {
   return {
     ...storage,
     NODE_ENV: 'production',
+    IMS_INSTANCE_ROLE: 'production',
     AUTH_SECRET: 'auth_secret_value_with_32_chars_ok',
     DATABASE_URL: 'postgresql://imsuser:password@localhost:5432/ims',
     NEXT_PUBLIC_APP_URL: 'https://localhost:3001',

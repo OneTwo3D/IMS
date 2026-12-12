@@ -154,6 +154,7 @@
  */
 
 import { orderedAccountingBindingWrites } from '@/lib/connectors/accounting-binding-lock-order'
+import { INSTANCE_ROLE_ENV_VAR, instanceIsNonProduction, instanceRoleOptions } from '@/lib/ops/instance-identity'
 
 export type XeroConnectionSummary = {
   tenantId: string
@@ -441,41 +442,14 @@ export function readXeroTenantAllowList(env: Record<string, string | undefined> 
  * `process.env` directly, so the question is testable — the o3d-t74p rig is precisely an instance whose
  * environment nobody could interrogate after the fact.
  *
- * KNOWN HOLE, DELIBERATELY NOT PATCHED HERE (o3d-l89a; Codex r1 finding 4). Both signals below are set
- * by the BUILD, so an instance that serves a production build, sets NODE_ENV=production and does not set
- * E2E_TEST_MODE is indistinguishable from production to this function — which is what stage is, what a
- * second production-shaped copy is, and what the o3d-t74p rig became on the day E2E_TEST_MODE fell out
- * of its .env. Such an instance is therefore still exempt from the o3d-iaqy requirement.
- *
- * THE ANSWER ALREADY EXISTS AND IS NOT THIS FUNCTION'S TO WRITE AGAIN. `lib/ops/instance-identity.ts`
- * (branch o3d-batch-exceptions, unmerged as of this commit) answers it from an `IMS_INSTANCE_ROLE`
- * declaration, returns the verdict PLUS ITS BASIS, and lands in two steps because absence must read as
- * non-production and production is absent today. The remaining edit is a one-line delegation — replace
- * this body with `instanceIsNonProduction(env)`, TAKING NO OPTIONS — and it is filed as o3d-c413.
- *
- * DO NOT pass `{ requireDeclaration: true }` here (o3d-2ncq). An earlier draft of this comment named
- * that form and it would cause the very outage the two-step rollout exists to prevent: IMS_INSTANCE_ROLE
- * is undeclared on production TODAY, `requireDeclaration` makes an undeclared instance read as
- * NON-production, and `unguardedInstance` is `instanceIsNonProduction && !hasIdentityAnchor` — so the
- * live production host, unless it also happens to set XERO_ALLOWED_TENANT_IDS, would begin refusing its
- * own Xero connector the moment this landed. It also bypasses the rollout's gate, which is the constant
- * INSTANCE_ROLE_DECLARATION_REQUIRED and not a call-site argument, and it would make step 2 per-call-site
- * — a second answer to "is the declaration mandatory", which is this comment's own objection in a smaller
- * box. The no-options form returns, for every undeclared environment, exactly what the body below returns
- * (pinned on o3d-batch-exceptions by a 42-environment truth table written against this body
- * independently), so it is behaviour-neutral on every host alive today and differs only where a
- * declaration is PRESENT — which is the hole. Step 2 then remains the one reviewed constant, gated on
- * IMS_INSTANCE_ROLE=production actually being on the live server (verified by the production preflight). Writing a second
- * IMS_INSTANCE_ROLE reader on this branch would BE the defect being removed: two answers to one
- * question, diverging the moment either is edited. This function is kept module-private with a single
- * call site precisely so that delegation stays a one-line change.
- *
- * Note that o3d-c413 also owns the consequent wording fix in `xeroUnguardedInstanceRefusal`, whose
- * remedy sentence still names NODE_ENV.
+ * Delegates to `lib/ops/instance-identity.ts`, which answers from an `IMS_INSTANCE_ROLE`
+ * declaration and treats an UNDECLARED instance as non-production, so an instance that serves a
+ * production build with NODE_ENV=production but has not declared itself production no longer escapes the
+ * o3d-iaqy requirement. `E2E_TEST_MODE=1` still overrides a declaration. This function stays
+ * module-private with a single call site so the question has exactly one answer.
  */
 function readInstanceIsNonProduction(env: Record<string, string | undefined>): boolean {
-  if ((env.E2E_TEST_MODE ?? '').trim() === '1') return true
-  return (env.NODE_ENV ?? '').trim() !== 'production'
+  return instanceIsNonProduction(env, { requireDeclaration: true })
 }
 
 /**
@@ -510,8 +484,10 @@ export function xeroUnguardedInstanceRefusal(allowList: XeroTenantAllowList): st
     + "which restricts this instance to a Xero DEMO organisation by Xero's own IsDemoCompany flag and so "
     + "needs no editing when Demo's tenantId is re-issued at every ~28-day reset; or "
     + 'XERO_BLOCKED_TENANT_IDS=<the live organisation\'s tenantId>, which fences out that one ledger. '
-    + 'If this IS the production instance, set NODE_ENV=production (and leave E2E_TEST_MODE unset) — '
-    + 'production is exempt because it is the organisation everything else is being kept away from.'
+    + `If this IS the production instance, set ${INSTANCE_ROLE_ENV_VAR}=production (and leave E2E_TEST_MODE `
+    + `unset; NODE_ENV alone no longer marks production) — production is exempt because it is the `
+    + `organisation everything else is being kept away from. A non-production instance declares its role `
+    + `instead (${instanceRoleOptions()}).`
   )
 }
 

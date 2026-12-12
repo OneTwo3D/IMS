@@ -755,6 +755,7 @@ beforeEach(() => {
   // instance, which is the whole subject of o3d-iaqy, is asked for explicitly by the tests that mean it
   // (see `nonProductionInstance()`), so a test that does not say so cannot silently be exercising it.
   setNodeEnv('production')
+  process.env.IMS_INSTANCE_ROLE = 'production'
   delete process.env.E2E_TEST_MODE
 })
 
@@ -772,10 +773,12 @@ function setNodeEnv(value: string) {
 function nonProductionInstance(via: 'node-env' | 'e2e-flag' = 'node-env') {
   if (via === 'e2e-flag') {
     setNodeEnv('production')
+    process.env.IMS_INSTANCE_ROLE = 'e2e'
     process.env.E2E_TEST_MODE = '1'
     return
   }
   setNodeEnv('development')
+  delete process.env.IMS_INSTANCE_ROLE
   delete process.env.E2E_TEST_MODE
 }
 
