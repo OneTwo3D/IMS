@@ -33,7 +33,7 @@ export type HeartbeatOptions = { slugPrefix: string }
 
 const PREFIX_RE = /^[a-z0-9][a-z0-9-]{0,19}-$/
 
-/** Pure. A usable prefix (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters), or null. */
+/** Pure. Whether the prefix is usable (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters). */
 export function validHeartbeatPrefix(prefix: string): boolean {
   return PREFIX_RE.test(prefix)
 }
@@ -62,17 +62,42 @@ export function heartbeatCheckSlug(prefix: string, jobSlug: string): string {
 }
 
 /**
- * Pure. Heartbeat options from the environment, or null (off). On when IMS_CRON_HEARTBEATS is `1`/`true`. The prefix is
- * IMS_CRON_HEARTBEATS_PREFIX when set (and valid; an invalid one turns heartbeats off rather than guessing), else `ims-` in container
- * mode (the production cron.d layout) and `ims-stage-` everywhere else, so stage and production checks are distinct.
+ * The ONE parser of IMS_CRON_HEARTBEATS (deploy/bin/lib.sh `heartbeats_flag` accepts exactly the same set; a deploy test greps both).
+ * Trimmed and case-folded: `1`/`true`/`yes` = on, `0`/`false`/`no` or empty/unset = off. Anything else is a configuration error,
+ * never read as "off": a typo must not silently install plain lines while the operator believes heartbeats are running.
  */
-export function resolveHeartbeatsFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): HeartbeatOptions | null {
-  const flag = env[HEARTBEATS_ENV]?.trim().toLowerCase()
-  if (flag !== '1' && flag !== 'true') return null
+export const HEARTBEAT_FLAG_ON = ['1', 'true', 'yes'] as const
+export const HEARTBEAT_FLAG_OFF = ['0', 'false', 'no'] as const
+
+export function parseHeartbeatFlag(raw: string | undefined): { ok: true; on: boolean } | { ok: false; error: string } {
+  const flag = (raw ?? '').trim().toLowerCase()
+  if (flag === '') return { ok: true, on: false }
+  if ((HEARTBEAT_FLAG_ON as readonly string[]).includes(flag)) return { ok: true, on: true }
+  if ((HEARTBEAT_FLAG_OFF as readonly string[]).includes(flag)) return { ok: true, on: false }
+  return { ok: false, error: `${HEARTBEATS_ENV} must be one of 1, true, yes, 0, false, no (or empty), not ${JSON.stringify(raw)}; the crontab was NOT written.` }
+}
+
+export type HeartbeatConfig = { ok: true; heartbeats: HeartbeatOptions | null } | { ok: false; error: string }
+
+/**
+ * Pure. Heartbeat options from the environment: `heartbeats` null when off. The prefix is IMS_CRON_HEARTBEATS_PREFIX when set, else
+ * `ims-` in container mode (the production cron.d layout) and `ims-stage-` everywhere else, so stage and production checks are
+ * distinct. A malformed flag, or an invalid prefix while heartbeats are on, is a config error (`ok: false`) so callers refuse the
+ * crontab write instead of guessing. An invalid prefix is ignored while heartbeats are off.
+ */
+export function resolveHeartbeatConfig(env: Readonly<Record<string, string | undefined>> = process.env): HeartbeatConfig {
+  const flag = parseHeartbeatFlag(env[HEARTBEATS_ENV])
+  if (!flag.ok) return flag
+  if (!flag.on) return { ok: true, heartbeats: null }
   const explicit = env[HEARTBEATS_PREFIX_ENV]?.trim()
-  if (explicit) return validHeartbeatPrefix(explicit) ? { slugPrefix: explicit } : null
+  if (explicit) {
+    if (!validHeartbeatPrefix(explicit)) {
+      return { ok: false, error: `${HEARTBEATS_PREFIX_ENV} ${JSON.stringify(explicit)} is not a valid prefix (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters); the crontab was NOT written.` }
+    }
+    return { ok: true, heartbeats: { slugPrefix: explicit } }
+  }
   const containerMode = Boolean(env[SCHEDULER_CRONTAB_FILE_ENV]?.trim()) && env[SCHEDULER_CRONTAB_FORMAT_ENV]?.trim() === 'cron.d'
-  return { slugPrefix: containerMode ? PRODUCTION_HEARTBEAT_PREFIX : STAGE_HEARTBEAT_PREFIX }
+  return { ok: true, heartbeats: { slugPrefix: containerMode ? PRODUCTION_HEARTBEAT_PREFIX : STAGE_HEARTBEAT_PREFIX } }
 }
 
 /**

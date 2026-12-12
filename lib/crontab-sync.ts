@@ -24,7 +24,7 @@ import { isCrontabSafeBaseUrl } from '@/lib/domain/settings/public-app-url-input
 import {
   heartbeatCheckSlug,
   heartbeatChecksFor,
-  resolveHeartbeatsFromEnv,
+  resolveHeartbeatConfig,
   unwrapJobLine,
   wrapJobCommand,
   type HeartbeatCheck,
@@ -368,7 +368,14 @@ export function buildOtiCrontabBlock(params: {
 }): BuildOtiCrontabBlockResult {
   const { jobs, settings, secretRef, baseUrl } = params
   const logPath = params.logPath ?? DEFAULT_CRON_LOG_PATH
-  const heartbeats = params.heartbeats === undefined ? resolveHeartbeatsFromEnv() : params.heartbeats
+  let heartbeats: HeartbeatOptions | null
+  if (params.heartbeats === undefined) {
+    const config = resolveHeartbeatConfig()
+    if (!config.ok) return { ok: false, error: config.error }
+    heartbeats = config.heartbeats
+  } else {
+    heartbeats = params.heartbeats
+  }
 
   if (secretRef.kind === 'env-file' && !isCronSafePath(secretRef.envFilePath)) {
     return { ok: false, error: 'App .env path contains characters cron cannot carry safely (quote, %, or control characters).' }

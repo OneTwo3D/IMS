@@ -39,9 +39,11 @@ async function main(): Promise<number> {
     process.stderr.write('--format must be user or cron.d\n')
     return 2
   }
-  const heartbeatPrefix = arg('--heartbeat-prefix') ?? defaultHeartbeatPrefix(format)
+  // --heartbeat-prefix, else IMS_CRON_HEARTBEATS_PREFIX from the environment (pass it with `-e` or --env-file ims.env), else the layout's default,
+  // so --print-heartbeat-checks names the checks the installed jobs actually ping.
+  const heartbeatPrefix = arg('--heartbeat-prefix') ?? (process.env.IMS_CRON_HEARTBEATS_PREFIX?.trim() || defaultHeartbeatPrefix(format))
   if (!validHeartbeatPrefix(heartbeatPrefix)) {
-    process.stderr.write('--heartbeat-prefix must be lowercase letters, digits and hyphens, end in a hyphen, and be at most 20 characters\n')
+    process.stderr.write('the heartbeat prefix (--heartbeat-prefix or IMS_CRON_HEARTBEATS_PREFIX) must be lowercase letters, digits and hyphens, end in a hyphen, and be at most 20 characters\n')
     return 2
   }
   const heartbeats = process.argv.includes('--heartbeats') ? { slugPrefix: heartbeatPrefix } : null
