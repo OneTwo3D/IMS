@@ -375,6 +375,7 @@ export async function runInitialImport(
           }),
         )
         if (guarded.outcome !== 'imported') {
+          // 'hand-linked' too: handled outside import.
           progress.activeOrdersSkipped++
           continue
         }

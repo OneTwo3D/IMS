@@ -32,6 +32,7 @@
  *   - the sweep's release pass skips the link.
  */
 
+import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
 import { isWcOrderAnonymised } from './anonymisation'
 import { withdrawalOutcomeKey, writeWithdrawalOutcomeForEvent } from './withdrawal-outcome'
 import { recordWcErasureObligation } from './erasure-obligation'
@@ -615,9 +616,15 @@ export async function importWcOrderGuarded<R extends { success: boolean }>(
   runImport: () => Promise<R>,
 ): Promise<
   | { outcome: 'skipped-withdrawal' }
+  | { outcome: 'hand-linked' }
   | { outcome: 'unresolved' }
   | { outcome: 'imported'; result: R; suppressionHandled: boolean; compensationFailed: boolean }
 > {
+  // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT: nothing below (no import, no withdrawal transition) may touch it. See hand-link.ts.
+  if (await isWcOrderHandLinked(wcOrder.id)) {
+    noteHandLinkedSkip('import', wcOrder.id)
+    return { outcome: 'hand-linked' }
+  }
   // A WOOCOMMERCE-ANONYMISED DELIVERY IS NEVER SKIPPED ON AN UNLOCKED READ (Codex R5). The skip below decides "this order has never been imported"
   // from a link read; an unmarked first import of the same order can be in flight and not yet committed, so the read says no, the marked delivery is
   // skipped and acknowledged, and the order then commits identifiable with nothing left to erase it. A marked delivery therefore takes the
@@ -644,6 +651,7 @@ async function importWcOrderGuardedLocked<R extends { success: boolean }>(
   runImport: () => Promise<R>,
 ): Promise<
   | { outcome: 'skipped-withdrawal' }
+  | { outcome: 'hand-linked' }
   | { outcome: 'unresolved' }
   | { outcome: 'imported'; result: R; suppressionHandled: boolean; compensationFailed: boolean }
 > {
@@ -842,6 +850,7 @@ export async function sweepWithdrawalSuppressions(limit = 50): Promise<{
       // admission-refusal row importWcOrder writes. Tick the status and the next sweep imports it.
       const guarded = await importWcOrderGuarded(live, () => importWcOrder(live))
       if (guarded.outcome === 'skipped-withdrawal') result.stillWithdrawn++
+      else if (guarded.outcome === 'hand-linked') result.stillWithdrawn++
       else if (guarded.outcome === 'unresolved') result.unresolved++
       else if (guarded.outcome === 'imported' && guarded.result.skipped) result.notAdmitted++
       else if (guarded.result.success && !guarded.compensationFailed) result.imported++
@@ -1474,6 +1483,8 @@ async function retireSuppression(externalOrderId: string, claim: SuppressionClai
 export async function recordWithdrawalSuppressionIfWithdrawn(
   wcOrder: Pick<WcFullOrder, 'id' | 'number' | 'status'>,
 ): Promise<boolean> {
+  // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
+  if (await isWcOrderHandLinked(wcOrder.id)) return true
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)
   if (status !== submitted && status !== approved) return false
@@ -1548,10 +1559,11 @@ async function applyConfirmedWithdrawalApproval(
 export async function applyWithdrawalToLinkedOrder(
   wcOrder: WcFullOrder,
 ): Promise<boolean> {
+  // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
+  if (await isWcOrderHandLinked(wcOrder.id)) return true
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)
   if (status !== submitted && status !== approved) return false
-
   const link = await db.shoppingOrderLink.findUnique({
     where: { connector_externalOrderId: { connector: 'woocommerce', externalOrderId: String(wcOrder.id) } },
     select: { orderId: true },
@@ -1592,9 +1604,10 @@ export async function reconcileSuppressionAfterImport(
   const externalOrderId = String(wcOrder.id)
   const link = await db.shoppingOrderLink.findUnique({
     where: { connector_externalOrderId: { connector: 'woocommerce', externalOrderId } },
-    select: { orderId: true },
+    select: { orderId: true, handLinked: true },
   })
   if (!link?.orderId) return { handled: false, failed: false }
+  if (link.handLinked) return { handled: true, failed: false }
 
   const claim = await claimSuppression(externalOrderId)
   if (claim === 'absent') return { handled: false, failed: false }

@@ -66,9 +66,10 @@ export async function pushWmsOrderStatusToWc(
 ): Promise<{ success: boolean; skipped?: boolean; error?: string }> {
   const link = await db.shoppingOrderLink.findFirst({
     where: { order: { id: orderId }, connector: 'woocommerce' },
-    select: { externalOrderId: true },
+    select: { externalOrderId: true, handLinked: true },
   })
   if (!link?.externalOrderId) return { success: true, skipped: true }
+  if (link.handLinked) return { success: true, skipped: true } // managed entirely in IMS: no write to the storefront order
 
   const current = await wcFetch(`/orders/${link.externalOrderId}`)
   if (current.error) return { success: false, error: current.error }

@@ -70,9 +70,9 @@ export async function scheduleWcInvoiceDocument(
 ): Promise<string | null> {
   const link = await tx.shoppingOrderLink.findFirst({
     where: { orderId: input.orderId, connector: CONNECTOR },
-    select: { id: true },
+    select: { id: true, handLinked: true },
   })
-  if (!link) return null
+  if (!link || link.handLinked) return null
   const key = wcInvoiceDocumentIdempotencyKey(input.orderId, input.documentId)
   const enqueued = await enqueueIntegrationOutbox({
     connector: CONNECTOR,

@@ -155,7 +155,7 @@ import {
 } from '@/lib/connectors/wms/enabled-connector'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { loadOpenWcCompletionRefusals } from '@/lib/connectors/woocommerce/sync/completion-refusal'
-import { isWcAdmissionRefusalPayload, linkHandMadeOrderToWcRefusal, wcBlockedOrderQueueWhere } from '@/lib/connectors/woocommerce/sync/order-admission'
+import { isWcAdmissionRefusalPayload, linkHandMadeOrderToWcRefusal, previewHandLinkToWcRefusal, wcBlockedOrderQueueWhere, type WcHandLinkPreview } from '@/lib/connectors/woocommerce/sync/order-admission'
 import { countConfirmedDeletedDirtyOrders } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 
 // q66in.4.2: the dead-letter / exception inbox. One aggregated read model over
@@ -631,7 +631,7 @@ export type BlockedWcOrderRow = {
    * Set when the strict store-credit reconcile refused the order: it will NOT import by itself and needs a MANUAL import.
    * Carries the order's currency and the figures the refusal was decided on.
    */
-  manualImport: { kind: 'credit_reconcile' | 'total_shortfall'; difference: string; tolerance: string; currency: string } | null
+  manualImport: { kind: 'credit_reconcile' | 'total_shortfall'; difference: string; tolerance: string; currency: string; orderTotal: string | null; customerName: string | null; customerEmail: string | null } | null
 }
 
 /**
@@ -1313,7 +1313,7 @@ async function loadBlockedWcOrders(): Promise<BlockedWcOrderRow[]> {
       attempts: payload?.attempts ?? 0,
       blockedAt: payload?.refusedAt ?? row.createdAt.toISOString(),
       manualImport: payload?.manualImport
-        ? { kind: payload.manualImport.kind, difference: payload.manualImport.difference, tolerance: payload.manualImport.tolerance, currency: payload.manualImport.currency }
+        ? { kind: payload.manualImport.kind, difference: payload.manualImport.difference, tolerance: payload.manualImport.tolerance, currency: payload.manualImport.currency, orderTotal: payload.manualImport.orderTotal ?? null, customerName: payload.manualImport.customerName ?? null, customerEmail: payload.manualImport.customerEmail ?? null }
         : null,
     }
   })
@@ -5004,12 +5004,31 @@ export async function clearDoublePostageFlag(orderId: string): Promise<MutationR
 }
 
 /**
- * Link the sales order an operator created BY HAND to a WooCommerce order the exact store-credit check refused. Sync permission and a
- * fresh sign-in (it decides that WooCommerce order is already in IMS). Refused when the sales order already carries a storefront link.
+ * Side-by-side check before linking: the WooCommerce order (number, currency, total, customer, from the refusal row) against the chosen sales order,
+ * and what would make the link refuse. Read-only. Same permissions as the link.
+ */
+export async function previewHandMadeOrderLink(rowId: string, salesOrderId: string): Promise<WcHandLinkPreview> {
+  try {
+    await requireFreshPermission('sync')
+    await requirePermission('sales.create')
+    return await previewHandLinkToWcRefusal({ rowId, salesOrderId })
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Link the sales order an operator created BY HAND to a WooCommerce order the exact store-credit check refused. The order is handled OUTSIDE
+ * import from then on (no WooCommerce delivery changes it). Needs the sync permission AND the sales-order write permission (`sales.create`, the one
+ * editing an order takes), plus a fresh sign-in. Refused when the sales order already carries a storefront link or is not the same sale
+ * (currency, total within 0.01, customer email).
  */
 export async function linkHandMadeOrderToBlockedWcOrder(rowId: string, salesOrderId: string): Promise<MutationResult> {
   try {
     const session = await requireFreshPermission('sync')
+    await requirePermission('sales.create')
     const result = await linkHandMadeOrderToWcRefusal({ rowId, salesOrderId, userId: session.user.id })
     if (!result.success) return { success: false, error: result.error }
     revalidatePath('/sync/exceptions')

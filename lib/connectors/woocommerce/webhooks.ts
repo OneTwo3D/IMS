@@ -422,6 +422,10 @@ async function handleOrderWebhook(payload: unknown, topic: string | null) {
     if (guarded.outcome === 'skipped-withdrawal') {
       return NextResponse.json({ ok: true, skipped: 'unlinked-withdrawal' })
     }
+    if (guarded.outcome === 'hand-linked') {
+      // Handled outside import: acknowledged, nothing of status, refunds or receipts runs for it.
+      return NextResponse.json({ ok: true, skipped: 'linked-by-hand' })
+    }
     if (guarded.outcome === 'unresolved') {
       // 503, not 409: the shared inbox classifies only 408/429/5xx as
       // retryable, so anything else is DEAD-LETTERED on the first attempt —

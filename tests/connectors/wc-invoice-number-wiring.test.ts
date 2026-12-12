@@ -231,7 +231,7 @@ test('generateInvoiceNumber refuses to mint over a storefront-supplied number', 
   const start = src.indexOf('export async function generateInvoiceNumber(')
   const body = src.slice(start, src.indexOf('\nexport async function', start + 10))
   assert.ok(
-    body.includes('if (invoiceNumberIsExternallySupplied(so.shoppingLinks.map((l) => l.connector))) {'),
+    body.includes('if (invoiceNumberIsExternallySupplied(so.shoppingLinks.filter((l) => !l.handLinked).map((l) => l.connector))) {'),
     'must check whether the storefront supplies the number before minting one — unconditionally',
   )
   assert.ok(

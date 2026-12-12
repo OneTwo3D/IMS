@@ -349,7 +349,7 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
     const resolution = await importer.resolveWcOrderTaxResolution(wcOrder, mapped)
     const lineDiscountTotal = mapped.reduce((sum, l) => sum.plus(toDecimal(l.discountAmount)), toDecimal(0))
     const couponPlan = coupons.planWcOrderCoupons({
-      couponLines: wcOrder.coupon_lines ?? [], orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency: pre.currency,
+      couponLines: wcOrder.coupon_lines ?? [], orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency: pre.currency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
       resolveResidual: ({ couponTotalForeign, lineDiscountTotalForeign, currency }) => fieldMapping.resolveWcOrderLevelDiscount({ couponTotalForeign, lineDiscountTotalForeign, currency }),
     })
     // The importer's own rule for the header rate (order-import.ts): a header name that matches no ACTIVE rate (free text, a deactivated legacy name) is allowed to be missing; one that does is locked and must still be there.

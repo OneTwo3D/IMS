@@ -50,7 +50,7 @@ import {
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
 import { deriveWarrantyStamp, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
-import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview } from './coupon-classification'
+import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview, type WcCouponCurrencies } from './coupon-classification'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { buildWcStoreCreditSettlementPlan, wcCouponPostReader } from './store-credit-origin'
@@ -71,6 +71,7 @@ import {
   releasedSalesInvoiceQueueWhere,
 } from './held-sales-invoice'
 import { syncRefundsForOrder } from './refund-sync'
+import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
 import { refundDispositionForStatus } from '@/lib/domain/sales/refund-disposition'
 import { recomputeSalesOrderInvoicingState, type InvoicingStateClient } from '@/lib/domain/sales/invoicing-state-sites'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
@@ -1082,6 +1083,14 @@ async function markPendingFxRetryLogSynced(logId: string, orderId: string): Prom
   })
 }
 
+/** A pending-FX retry row for an order an operator linked by hand: retired WITHOUT the receipt redrive `markPendingFxRetryLogSynced` runs (nothing is recorded for a hand-linked order). */
+async function retireHandLinkedFxRetryRow(logId: string): Promise<void> {
+  await db.shoppingSyncLog.updateMany({
+    where: { id: logId, status: 'PENDING' },
+    data: { status: 'SYNCED', errorMessage: 'Linked to a sales order by hand; handled outside import', syncedAt: new Date() },
+  })
+}
+
 async function markPendingFxRetryLogFailed(logId: string, error: unknown): Promise<void> {
   // A ROW THAT HOLDS A PAID ORDER'S RECEIPT OBLIGATION IS NOT FAILED BY AN UNRELATED EXCEPTION (a transient database or registration error): it stays PENDING, the attempt is counted, and it
   // is retired FAILED only when the same bound the mismatch retry has is spent, which goes through the same terminal announcement. Every other row is failed as before. The read and the
@@ -1479,6 +1488,13 @@ async function warnWhenWclcComponentsMoved(
 }
 
 export async function updateExistingWcOrderFromPayload(orderId: string, wcOrder: WcFullOrder, receiptPaymentId?: string, retryLogId?: string, snapshotVersion?: string): Promise<PaidBlockOutcome> {
+  // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT (hand-link.ts). Every route onto a held order reaches this function, so this one test covers the
+  // webhook, the by-id drain, the poll, the initial import and the pending-FX replay: no update, no receipt, no store-credit review, no
+  // "edited in WooCommerce" exception, no address or note overwrite, no invoice-number capture.
+  if (await isWcOrderHandLinked(wcOrder.id)) {
+    noteHandLinkedSkip('update', wcOrder.id)
+    return { blocked: false }
+  }
   // WOOCOMMERCE HAS ANONYMISED THIS ORDER (positive marker): mirror it FIRST, so the update below reads the erasure marker under the order lock
   // and withholds the placeholder values WooCommerce now holds. Idempotent (an erased order is a no-op); a failure throws and the delivery retries.
   // Every route onto a held order reaches this function, including the loser of a concurrent first-import create.
@@ -1572,7 +1588,15 @@ async function updateExistingWcOrderCore(
   // credit, that the row does not account for (an order older than the credit-aware import, a coupon changed
   // in WooCommerce after import), the order is put in REVIEW_REQUIRED, which every posting boundary and the
   // warehouse push refuse. Nothing is restated.
-  const reclassified = classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines)
+  let reclassified = classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines)
+  // The base-currency fallback of the contribution check applies only to an order in a currency other than the shop's base: re-read with it only
+  // when the strict reading found a problem (the steady state reads nothing extra).
+  let couponCurrencies: WcCouponCurrencies | undefined
+  const statedCurrency = readWcOrderCurrency(wcOrder)
+  if (reclassified.signalProblems.length > 0 && statedCurrency !== null) {
+    couponCurrencies = { orderCurrency: statedCurrency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode() }
+    reclassified = classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines, couponCurrencies)
+  }
   const payloadCredit = reclassified.creditGross
   const payloadHasCreditConflict = reclassified.signalProblems.length > 0
   let reviewFlagged = false
@@ -1586,7 +1610,7 @@ async function updateExistingWcOrderCore(
         where: { id: orderId },
         select: { storeCreditForeign: true, storeCreditAssessment: true },
       })
-      if (stored && wcUpdateNeedsStoreCreditReview(wcOrder, stored)) {
+      if (stored && wcUpdateNeedsStoreCreditReview(wcOrder, stored, couponCurrencies)) {
         // The order row lock first, then a CONDITIONAL write that only ever moves to REVIEW_REQUIRED: idempotent,
         // so concurrent deliveries agree, and only the one that wrote logs.
         await lockSalesOrder(tx, orderId)
@@ -2305,7 +2329,7 @@ async function readFreshWcInvoiceInputs(wcOrder: WcFullOrder): Promise<{ ok: tru
   const mappedLines = [...(await mapWcLineItems(wcOrder.line_items, 1)), ...mapWcFeeLines(wcOrder.fee_lines)]
   const lineDiscountTotal = mappedLines.reduce((sum, line) => addMoney(sum, toDecimal(line.discountAmount)), toDecimal(0))
   const coupons = planWcOrderCoupons({
-    couponLines: wcOrder.coupon_lines, orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency,
+    couponLines: wcOrder.coupon_lines, orderMeta: wcOrder.meta_data, feeLines: wcOrder.fee_lines, lineDiscountTotalForeign: lineDiscountTotal, currency, baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
     resolveResidual: ({ couponTotalForeign, lineDiscountTotalForeign: lineTotal, currency: cur }) => resolveWcOrderLevelDiscount({ couponTotalForeign, lineDiscountTotalForeign: lineTotal, currency: cur }),
   })
   if (coupons.storeCreditForeign.gt(0)) return { ok: false, code: 'store_credit' }
@@ -3416,6 +3440,12 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     if (payloadMarked && !wcFirstImportLockHeld(wcOrder.id)) releaseFirstImportLock = await acquireWcFirstImportLock(wcOrder.id)
     // An order IMS holds: the UPDATE path (never gated). A closure because the first-import lock below re-asks the same question.
     const updateHeldOrder = async (heldOrderId: string): Promise<ImportWcOrderResult> => {
+      // Handled outside import: nothing of the update path runs (not even the post-update checks), and a pending-FX retry row is retired.
+      if (await isWcOrderHandLinked(wcOrder.id)) {
+        noteHandLinkedSkip('import', wcOrder.id)
+        if (options.pendingFxRetryLogId) await retireHandLinkedFxRetryRow(options.pendingFxRetryLogId)
+        return { success: true, orderId: heldOrderId }
+      }
       const updated = await updateExistingWcOrderFromPayload(heldOrderId, wcOrder, options.receiptPaymentId, options.pendingFxRetryLogId, options.pendingFxSnapshotVersion)
       // A PAID ORDER WHOSE RECEIPT COULD NOT BE RECORDED keeps its obligation row: never retired as done, the scheduled run replays it.
       if (updated.blocked) {
@@ -3646,6 +3676,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       // o3d-5tf: the allocation tolerance is half a MINOR UNIT of this order's currency, not a
       // hard-coded half-penny — a WooCommerce store can run a 0- or 3-decimal currency.
       currency,
+      baseCurrency: await (await import('@/lib/base-currency')).getBaseCurrencyCode(),
       resolveResidual: ({ couponTotalForeign, lineDiscountTotalForeign: lineTotal, currency: cur }) =>
         resolveWcOrderLevelDiscount({ couponTotalForeign, lineDiscountTotalForeign: lineTotal, currency: cur }),
     })
@@ -3761,6 +3792,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           tolerance: reconciled.tolerance.toString(),
           currency,
           storeCredit: storeCreditForeign.toString(),
+          // What the operator confirms the hand-made order against before linking it.
+          ...(typeof wcOrder.total === 'string' && wcOrder.total.trim() !== '' ? { orderTotal: wcOrder.total.trim() } : {}),
+          ...(wcOrder.billing?.email?.trim() ? { customerEmail: wcOrder.billing.email.trim() } : {}),
+          ...((() => { const name = [wcOrder.billing?.first_name, wcOrder.billing?.last_name].map((v) => v?.trim()).filter(Boolean).join(' ') || wcOrder.billing?.company?.trim() || ''; return name ? { customerName: name } : {} })()),
         }
         return refuseWcOrderCreate(wcOrder, 'coupon_refused', [], options, description, async () => {
           await logActivity({
@@ -4697,6 +4732,12 @@ export async function retryPendingWcOrdersWaitingForFx(
         queuedOrder,
         () => importWcOrder(queuedOrder, { pendingFxRetryLogId: row.id, pendingFxSnapshotVersion: pendingFxSnapshotVersion(row.payload), ...(queuedPayload.receiptPaymentId ? { receiptPaymentId: queuedPayload.receiptPaymentId } : {}) }),
       )
+      if (guarded.outcome === 'hand-linked') {
+        // The order was linked by hand while it waited: handled outside import, so the retry row is retired.
+        await retireHandLinkedFxRetryRow(row.id)
+        result.failed++
+        continue
+      }
       if (guarded.outcome === 'skipped-withdrawal') {
         // TERMINAL, not pending. This queue selects the oldest fixed prefix, so a
         // row whose order is withdrawn would sit at the head forever and, once
@@ -5470,7 +5511,7 @@ export async function syncNewWcOrders(
         order,
         () => importWcOrder(order, { createAdmission: 'preauthorised-by-status-query' }),
       )
-      if (guarded.outcome === 'skipped-withdrawal') {
+      if (guarded.outcome === 'skipped-withdrawal' || guarded.outcome === 'hand-linked') {
         result.skipped++
         return
       }

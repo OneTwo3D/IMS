@@ -32,6 +32,7 @@ function plan(couponLines: WcCouponLine[], orderMeta: WcMeta[], lineDiscountTota
     orderMeta,
     lineDiscountTotalForeign: toDecimal(lineDiscountTotal),
     currency,
+    baseCurrency: 'GBP',
     resolveResidual: (args) => resolveWcOrderLevelDiscount(args),
   })
 }
@@ -81,6 +82,19 @@ test('a base-currency (GBP) order keeps the 0.0025 rule: base figures equal to t
   const gbp = { id: metaId++, code: 'sc-gbp', discount: '52.06', discount_tax: '10.41', meta_data: [meta('coupon_info', '[11,"sc-gbp","smart_coupon","62.47"]'), meta('discount_amount_base_currency', '52.06'), meta('discount_amount_tax_base_currency', '10.41')] } as WcCouponLine
   assert.equal(plan([gbp], [meta('smart_coupons_contribution', { 'sc-gbp': 62.46 })], 0, 'GBP').refusal?.kind, 'CREDIT_SIGNAL_CONFLICT', '0.01 off is refused')
   assert.equal(plan([gbp], [meta('smart_coupons_contribution', { 'sc-gbp': 62.47 })], 0, 'GBP').refusal, null)
+})
+
+test('a base-currency (GBP) order with STALE or per-component-rounded base figures is still held to 0.0025 (decided by currency, not by the size of the difference)', () => {
+  // Base figures 0.006 away from the line (stale Aelia meta): the old size heuristic took them for a conversion and widened the allowance to 0.01.
+  const gbp = { id: metaId++, code: 'sc-gbp', discount: '52.06', discount_tax: '10.41', meta_data: [meta('coupon_info', '[11,"sc-gbp","smart_coupon","62.47"]'), meta('discount_amount_base_currency', '52.06'), meta('discount_amount_tax_base_currency', '10.416')] } as WcCouponLine
+  assert.equal(plan([gbp], [meta('smart_coupons_contribution', { 'sc-gbp': 62.476 })], 0, 'GBP').refusal?.kind, 'CREDIT_SIGNAL_CONFLICT')
+  // A GBP order on a GBP shop whose contribution is 0.01 off its line is refused, base figures or none.
+  assert.equal(plan([{ ...gbp, meta_data: [meta('coupon_info', '[11,"sc-gbp","smart_coupon","62.47"]')] } as WcCouponLine], [meta('smart_coupons_contribution', { 'sc-gbp': 62.46 })], 0, 'GBP').refusal?.kind, 'CREDIT_SIGNAL_CONFLICT')
+})
+
+test('without the base currency the fallback never applies (fail closed)', () => {
+  const p = planWcOrderCoupons({ couponLines: [eurCredit('37.98', '7.59')], orderMeta: GBP_CONTRIBUTION, lineDiscountTotalForeign: toDecimal(0), currency: 'EUR', resolveResidual: (args) => resolveWcOrderLevelDiscount(args) })
+  assert.equal(p.refusal?.kind, 'CREDIT_SIGNAL_CONFLICT')
 })
 
 // --- 3. the reconcile tolerance is unchanged ----------------------------------------------------------

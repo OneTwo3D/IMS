@@ -70,7 +70,7 @@ function matchLogs(where: Row) {
 }
 
 const dbDelegates = () => ({
-      shoppingOrderLink: { updateMany: async () => ({ count: 1 }) },
+      shoppingOrderLink: { findUnique: async () => null, updateMany: async () => ({ count: 1 }) },
       setting: {
         findUnique: async ({ where }: { where: { key: string } }) => {
           const value = store.settings.get(where.key)

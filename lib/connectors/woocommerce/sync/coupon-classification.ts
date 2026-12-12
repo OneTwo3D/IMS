@@ -361,7 +361,21 @@ function classifyOne(line: WcCouponLine, contributionCodes: Set<string>, problem
  * `meta_data`. A non-empty `signalProblems` means the order is not cleanly assessable: refuse it on import, hold it
  * for review on update.
  */
-export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: WcMeta[], feeLines?: WcFeeLine[]): ClassifiedWcCoupons {
+export type WcCouponCurrencies = { orderCurrency: string; baseCurrency: string }
+
+/** True only for an order placed in a currency other than the shop's base currency (both known): the one case Aelia's base-currency figures are a conversion. */
+function isForeignCurrencyOrder(currencies: WcCouponCurrencies | undefined): boolean {
+  if (!currencies) return false
+  const order = currencies.orderCurrency.trim().toUpperCase()
+  const base = currencies.baseCurrency.trim().toUpperCase()
+  return order !== '' && base !== '' && order !== base
+}
+
+/**
+ * `currencies` (the order's currency and the shop's base currency) gates the AMOUNT RULE's base-currency fallback: without it, or when the order is
+ * in the base currency, a contribution must match the coupon line gross within WC_CONTRIBUTION_AMOUNT_TOLERANCE and nothing wider is allowed.
+ */
+export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: WcMeta[], feeLines?: WcFeeLine[], currencies?: WcCouponCurrencies): ClassifiedWcCoupons {
   const problems: Problem[] = []
   const record = readStoreCreditContributionRecord(orderMeta)
   const contributionCodes = new Set(record.entries.map((c) => c.code))
@@ -388,11 +402,10 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
     // currency. Each coupon line also carries its own base-currency figures; when every matching line has both, the contribution
     // is compared against those. The credit amount itself is still proved independently, in the order's currency, by the strict
     // reconcile against the order total, so this only stops a currency mismatch being read as a disagreement about the amount.
-    const baseGross = baseCurrencyGross(couponLines, c.code)
-    // Only when the base-currency figures are a REAL conversion of the line: on a base-currency order they equal the line gross, so the
-    // fallback would only add the wider 0.01 allowance to a comparison that is meant to stay at 0.0025.
-    const isConversion = baseGross !== null && !roundQuantity(baseGross.sub(lineGross), 4).abs().lt(WC_CONTRIBUTION_AMOUNT_TOLERANCE)
-    if (baseGross !== null && isConversion && roundQuantity(baseGross.sub(c.amount), 4).abs().lte(WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE)) continue
+    // ONLY for an order whose currency differs from the shop's base currency: decided by the CURRENCY, never by how far the base figures sit from the line
+    // (on a base-currency order Aelia writes base figures equal to the line, and stale or per-component-rounded ones must not widen the allowance).
+    const baseGross = isForeignCurrencyOrder(currencies) ? baseCurrencyGross(couponLines, c.code) : null
+    if (baseGross !== null && roundQuantity(baseGross.sub(c.amount), 4).abs().lte(WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE)) continue
     problems.push({
       code: c.code,
       why: `smart_coupons_contribution records ${c.amount.toString()} for it but its coupon line(s) carry ${lineGross.toString()} (discount + discount_tax); IMS will not choose which is the amount paid by store credit`,
@@ -451,9 +464,10 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
 export function wcUpdateNeedsStoreCreditReview(
   payload: { coupon_lines?: WcCouponLine[]; meta_data?: WcMeta[]; fee_lines?: WcFeeLine[] },
   stored: { storeCreditForeign: unknown; storeCreditAssessment: unknown },
+  currencies?: WcCouponCurrencies,
 ): boolean {
   if (stored.storeCreditAssessment === 'REVIEW_REQUIRED') return false // already held
-  const classified = classifyWcCouponLines(payload.coupon_lines ?? [], payload.meta_data, payload.fee_lines)
+  const classified = classifyWcCouponLines(payload.coupon_lines ?? [], payload.meta_data, payload.fee_lines, currencies)
   if (classified.signalProblems.length > 0) return true
   const credit = roundQuantity(classified.creditGross, 4)
   if (!credit.gt(0)) return false
@@ -515,12 +529,14 @@ export function planWcOrderCoupons(input: {
   feeLines?: WcFeeLine[]
   lineDiscountTotalForeign: Decimal
   currency: string
+  /** The shop's base currency: with `currency` it decides whether the AMOUNT RULE's base-currency fallback applies (only when they differ). */
+  baseCurrency?: string
   resolveResidual: (args: { couponTotalForeign: Decimal; lineDiscountTotalForeign: Decimal; currency: string }) => {
     orderLevelDiscount: number
     unallocated: number
   }
 }): WcCouponPlan {
-  const classified = classifyWcCouponLines(input.couponLines, input.orderMeta, input.feeLines)
+  const classified = classifyWcCouponLines(input.couponLines, input.orderMeta, input.feeLines, input.baseCurrency ? { orderCurrency: input.currency, baseCurrency: input.baseCurrency } : undefined)
   const { orderLevelDiscount, unallocated } = input.resolveResidual({
     couponTotalForeign: classified.genuineNet,
     lineDiscountTotalForeign: input.lineDiscountTotalForeign,

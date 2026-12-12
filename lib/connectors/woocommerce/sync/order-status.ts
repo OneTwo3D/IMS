@@ -16,6 +16,7 @@ import type { WcStatusPushTarget } from './completion-eligibility'
 import { normaliseWcOrderStatus } from '../order-status-filter'
 import { canTransitionSalesOrder, SALES_ORDER_TRANSITIONS } from '@/lib/domain/workflows/sales-order-state'
 import type { SalesOrderStatus as WorkflowSalesOrderStatus } from '@/lib/domain/workflows/status-types'
+import { noteHandLinkedSkip } from './hand-link'
 
 type SalesOrderStatus = string
 
@@ -97,6 +98,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
         },
       },
       select: {
+        handLinked: true,
         order: {
           select: {
             id: true, externalOrderNumber: true, status: true,
@@ -107,6 +109,11 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     })
     const so = link?.order ?? null
     if (!so) return { success: false, error: `Order not found for WC #${wcOrder.id}` }
+    // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT: a storefront status never moves it (nor starts a withdrawal transition or the fulfilment flow).
+    if (link?.handLinked) {
+      noteHandLinkedSkip('status', wcOrder.id)
+      return { success: true }
+    }
 
     // EU right-of-withdrawal (o3d-e1yb). Runs BEFORE the status mapping: the
     // withdrawal statuses have no mapping and would simply be ignored, and —
@@ -305,7 +312,7 @@ export async function pushImsStatusToWc(orderId: string, newStatus: WcStatusPush
         shippingService: true,
         shoppingLinks: {
           where: { connector: 'woocommerce' },
-          select: { externalOrderId: true, externalOrderNumber: true },
+          select: { externalOrderId: true, externalOrderNumber: true, handLinked: true },
           take: 1,
         },
       },
@@ -313,6 +320,11 @@ export async function pushImsStatusToWc(orderId: string, newStatus: WcStatusPush
     const wcLink = order?.shoppingLinks[0]
     if (!order) return { kind: 'not-applicable' }
     if (!wcLink?.externalOrderId) return { kind: 'not-applicable' } // not a WC order
+    // A hand-linked order is managed entirely in IMS: no completion write-back to the storefront order.
+    if (wcLink.handLinked) {
+      noteHandLinkedSkip('status-push', wcLink.externalOrderId)
+      return { kind: 'not-applicable' }
+    }
     const wcRef = wcLink.externalOrderNumber ?? order.externalOrderNumber
 
     // Idempotent: skip the PUT when WooCommerce is already at the target status.

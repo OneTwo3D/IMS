@@ -5305,7 +5305,7 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
           invoiceNumber: true,
           accountingInvoiceId: true,
           isQuote: true,
-          shoppingLinks: { select: { connector: true } },
+          shoppingLinks: { select: { connector: true, handLinked: true } },
         },
       })
       if (!so) throw new Error('Order not found')
@@ -5317,7 +5317,8 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
       // the real one. Refuse rather than fill the gap. Returned as a plain refusal, not thrown:
       // the on-shipped trigger calls this for every order and a WooCommerce order having no IMS
       // number is the normal case, not a failure to log.
-      if (invoiceNumberIsExternallySupplied(so.shoppingLinks.map((l) => l.connector))) {
+      // A hand-linked order is handled outside import: no storefront number will ever arrive for it, so IMS mints one as for any hand-made order.
+      if (invoiceNumberIsExternallySupplied(so.shoppingLinks.filter((l) => !l.handLinked).map((l) => l.connector))) {
         return { externallySupplied: true as const, orderNumber: getSalesOrderReference({ id, ...so }) }
       }
       // o3d-hqvrp.69: an invoice already queued (or posted) for this order owns the number it was queued under; minting another is what the

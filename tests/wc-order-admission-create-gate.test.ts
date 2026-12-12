@@ -81,7 +81,7 @@ function txDelegates() {
     create: async () => { state.createdOrders++; return { id: 'so-new' } },
     update: async () => ({}),
   },
-  shoppingOrderLink: { updateMany: async () => ({ count: 1 }), findFirst: async () => null },
+  shoppingOrderLink: { findUnique: async () => null, updateMany: async () => ({ count: 1 }), findFirst: async () => null },
   // Models the r5 lookup: canonical slug OR its `wc-` spelling, case-insensitively.
   shoppingStatusMapping: {
     findMany: async ({ where }: { where: { OR?: Array<{ externalStatus?: { equals?: string } }> } }) => {

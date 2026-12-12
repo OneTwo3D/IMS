@@ -113,6 +113,8 @@ mock.module('@/app/actions/sales', {
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      // The hand-link read every import route makes first (hand-link.ts): an ordinary link.
+      shoppingOrderLink: { findUnique: async () => null },
       setting: {
         findUnique: async ({ where }: { where: { key: string } }) => (
           where.key === 'wc_initial_import_completed' ? { value: 'true' } : where.key === 'wc_url' ? { value: 'https://shop.example.com' } : null
