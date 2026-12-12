@@ -44,7 +44,7 @@ import { logActivity, logActivityInTransaction, logActivityPersisted, redactActi
 import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import { pushSalesInvoice, updateSalesInvoice, type BeforeRemoteWrite } from './invoices'
 import { pushPurchaseBill, updatePurchaseBill } from './bills'
-import { allocatePurchaseCreditNote, creditNoteAllocationAlreadyComplete, pushCreditNote, pushPurchaseCreditNote, readCreditNoteSettlementBalances, refundSalesCreditNote, resolveCreditNoteAllocationAmount, voidCreditNote, readCreditNoteStatus } from './credit-notes'
+import { allocatePurchaseCreditNote, purchaseCreditNoteAllocationCompletionProof, pushCreditNote, pushPurchaseCreditNote, readCreditNoteSettlementBalances, refundSalesCreditNote, resolveCreditNoteAllocationAmount, voidCreditNote, readCreditNoteStatus } from './credit-notes'
 import {
   CREDIT_NOTE_ALLOCATION_CONNECTOR,
   decideXeroCreditNoteWitness,
@@ -8567,13 +8567,14 @@ export async function processClaimedEntry(
         // the fence must authorise against the very day the call below creates, and a second
         // wall-clock read here is a second day whenever the two straddle a UTC midnight.
         postingDate: allocationDate,
-        // A RETRY whose earlier PUT was applied but not confirmed by its response is COMPLETION, proven by a
+        // A RETRY of a row whose earlier PUT was sent and came back unconfirmed is COMPLETION, proven by a
         // fresh read of the credit note, taken before the ledger fence would refuse the retry as a duplicate.
-        completionProof: async () => {
-          const sentBefore = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true } })
-          if (!sentBefore?.remoteAttemptedAt) return false
-          return creditNoteAllocationAlreadyComplete({ creditNoteId, invoiceId: accountingInvoiceId, amount, date: allocationDate })
-        },
+        completionProof: purchaseCreditNoteAllocationCompletionProof({
+          db, connector: XERO_CONNECTOR, entryId, referenceType, referenceId, payload,
+          creditNoteId, invoiceId: accountingInvoiceId, amount, date: allocationDate,
+          // The claim fence for the proof's success path; a .then() rather than a second fenced mutation site.
+          fence: () => lease.fenceBeforeRemoteWrite('purchase-credit-note-allocation-proof').then((f) => f.ok),
+        }),
       }, async () => {
         // BOTH FENCES, CLAIM FENCE LAST — see the INVOICE_PAYMENT case for why it sits inside this
         // callback rather than outside it. Two reads and a write happen inside
