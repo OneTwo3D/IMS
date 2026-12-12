@@ -1566,3 +1566,47 @@ test('the stranded read stops after a short page and after an exactly full last 
     assert.equal(reads, total === STRANDED_DEFERRAL_PAGE ? 2 : 1)
   }
 })
+
+test('o3d-9su94: the loader stamps allocationDebitStanding from the ledger standing of EVERY A2 pass journal', async () => {
+  const synced = { status: 'SYNCED', externalTransactionId: 'MJ-1', abandonedBeforeRemoteCall: null, settlementBasis: null }
+  const shadow = { status: 'CANCELLED', externalTransactionId: null, abandonedBeforeRemoteCall: null, settlementBasis: 'HELD_SHADOW' }
+  const logsById: Record<string, Record<string, unknown>> = {
+    'log-posted': { id: 'log-posted', ...synced },
+    'log-shadow': { id: 'log-shadow', ...shadow },
+    'log-posted-2': { id: 'log-posted-2', ...synced },
+  }
+  const pass = (syncLogId: string | null, amount: number) => ({ amount, syncLogId, connector: 'xero', accountCode: '631', batchRef: 'A2-x', at: null })
+  const base = { shipments: [], refunds: [], inventoryAllocatedDate: A2_DATE }
+  const orders = [
+    { ...base, id: 'o-posted', allocationBatchAmount: '40', allocationBatchPasses: [pass('log-posted', 40)], allocationBatchSyncLogId: 'log-posted' },
+    { ...base, id: 'o-shadow', allocationBatchAmount: '40', allocationBatchPasses: [pass('log-shadow', 40)], allocationBatchSyncLogId: 'log-shadow' },
+    { ...base, id: 'o-mixed', allocationBatchAmount: '50', allocationBatchPasses: [pass('log-posted', 40), pass('log-shadow', 10)], allocationBatchSyncLogId: 'log-shadow' },
+    { ...base, id: 'o-two-posted', allocationBatchAmount: '50', allocationBatchPasses: [pass('log-posted', 40), pass('log-posted-2', 10)], allocationBatchSyncLogId: 'log-posted-2' },
+    { ...base, id: 'o-no-history', allocationBatchAmount: '40', allocationBatchPasses: null, allocationBatchSyncLogId: 'log-posted' },
+    { ...base, id: 'o-unnamed', allocationBatchAmount: '40', allocationBatchPasses: [pass(null, 40)], allocationBatchSyncLogId: null },
+    { ...base, id: 'o-missing-log', allocationBatchAmount: '40', allocationBatchPasses: [pass('log-gone', 40)], allocationBatchSyncLogId: 'log-gone' },
+    { ...base, id: 'o-sum-mismatch', allocationBatchAmount: '60', allocationBatchPasses: [pass('log-posted', 40)], allocationBatchSyncLogId: 'log-posted' },
+  ]
+  const client = {
+    salesOrder: { async findMany(args: { where?: { revenueDeferralBasis?: string }; cursor?: unknown }) { return args.where?.revenueDeferralBasis === 'INVOICE' && !args.cursor ? orders : [] } },
+    shipment: { async findMany() { return [] } },
+    accountingSyncLog: {
+      async findMany(args: { where?: { id?: { in: string[] } } }) {
+        return args.where?.id ? args.where.id.in.flatMap((id) => (logsById[id] ? [logsById[id]] : [])) : []
+      },
+    },
+    salesOrderRefund: { async findMany() { return [] } },
+  }
+  const rows = await collectAccountingInvariantRows(client as never, { now: new Date('2026-08-31T00:00:00.000Z'), syncLogRetentionMonths: 6 })
+  const standing = Object.fromEntries((rows.strandedInvoiceBasisDeferrals ?? []).map((r) => [r.id, r.allocationDebitStanding]))
+  assert.deepEqual(standing, {
+    'o-posted': 'CONFIRMED_POSTED',
+    'o-shadow': 'NOT_POSTED',
+    'o-mixed': 'NOT_POSTED',
+    'o-two-posted': 'CONFIRMED_POSTED',
+    'o-no-history': 'CONFIRMED_POSTED',
+    'o-unnamed': 'NOT_POSTED',
+    'o-missing-log': 'NOT_POSTED',
+    'o-sum-mismatch': 'NOT_POSTED',
+  })
+})

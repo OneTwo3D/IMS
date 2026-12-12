@@ -1,10 +1,10 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
-import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
-import { SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
+import { LEDGER_STANDING_SELECT, SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { loadInventoryGlReconciliation } from '@/lib/domain/accounting/inventory-gl-reconciliation'
 import { isStructuralWithholdReason, loadAllocatedInventoryGlReconciliation, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
@@ -285,6 +285,12 @@ export type StrandedInvoiceBasisDeferralRow = OpenDeferralInputs & {
   noRefundClosedAt?: Date | string | null
   inventoryAllocatedDate?: Date | string | null
   allocationBatchAmount?: DecimalLike | null
+  /**
+   * o3d-9su94: whether the A2 journal(s) carrying `allocationBatchAmount` are proved posted to the ledger (CONFIRMED_POSTED). Under the
+   * producer hold the batch still stamps the amount while the journal is only a HELD_SHADOW, so the amount alone proves no debit. The loader
+   * always sets it; the stranded-Allocated arithmetic counts the order only on 'CONFIRMED_POSTED' (absent reads as not proved).
+   */
+  allocationDebitStanding?: 'CONFIRMED_POSTED' | 'NOT_POSTED'
   allocationReversalAmount?: DecimalLike | null
   allocationShipmentRelief?: ReadonlyArray<{ allocatedReliefAmount: DecimalLike | null }>
   allocationRefundRelief?: ReadonlyArray<{ allocatedReliefAmount: DecimalLike | null }>
@@ -1193,6 +1199,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // ever release it (no shipment of a voided invoice, or of a cancelled order, recognises revenue), so Unearned Revenue
   // is overstated by it until the daily batch's unwind posts (when the invoice was deleted or voided) or an operator
   // credits the order (a cancellation with its invoice still standing).
+  const allocationShadowExcluded: string[] = []
   for (const order of rows.strandedInvoiceBasisDeferrals ?? []) {
     if (order.revenueDeferralBasis !== 'INVOICE') continue
     // ALLOCATED INVENTORY: a CANCELLED order whose invoice is gone will neither ship nor be refunded, so whatever of A2's
@@ -1213,7 +1220,12 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     const owedSince = unwindStillOwed ? new Date(order.revenueDeferralUnwindOwedAt as Date | string) : null
     // Bounded: an unwind that has been owed longer than the window is not "about to run", it is failing (see its error).
     const unwindOverdue = owedSince != null && (options.now ?? new Date()).getTime() - owedSince.getTime() > UNWIND_OWED_SUPPRESSION_DAYS * 86_400_000
-    if (invoiceGone && (order.status === 'CANCELLED' || unwound) && order.inventoryAllocatedDate != null) {
+    const allocationCandidate = invoiceGone && (order.status === 'CANCELLED' || unwound) && order.inventoryAllocatedDate != null
+    // o3d-9su94: the stamped amount counts only when its A2 journal(s) are CONFIRMED_POSTED. A held (shadow) journal sent nothing to the ledger, so
+    // the order carries no debit there to strand; it is left out and COUNTED (reported once after the loop), never silently dropped.
+    if (allocationCandidate && order.allocationDebitStanding !== 'CONFIRMED_POSTED' && Math.abs(decimalToNumber(order.allocationBatchAmount ?? 0)) > 0.01) {
+      allocationShadowExcluded.push(order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8))
+    } else if (allocationCandidate) {
       const relieved = [...(order.allocationShipmentRelief ?? []), ...(order.allocationRefundRelief ?? [])]
         .reduce((sum, row) => sum + decimalToNumber(row.allocatedReliefAmount ?? 0), 0)
       const openAllocated = Math.round((decimalToNumber(order.allocationBatchAmount ?? 0) - decimalToNumber(order.allocationReversalAmount ?? 0) - relieved) * 100) / 100
@@ -1287,6 +1299,17 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     })
   }
 
+  // o3d-9su94: orders left out of the stranded-Allocated arithmetic above because their A2 journal is not proved posted (a HELD_SHADOW under the
+  // producer hold, or a failed / expired / unnamed journal). Stated, not dropped: one info finding names how many and which.
+  if (allocationShadowExcluded.length > 0) {
+    findings.push({
+      severity: 'info',
+      code: 'invoice_basis_allocation_unposted_excluded',
+      message: `${allocationShadowExcluded.length} cancelled or unwound order(s) with a recorded Allocated Inventory debit were left out of the stranded-Allocated check because the A2 journal carrying that debit is not confirmed as posted to the ledger (held by the parallel run as a shadow, or failed, expired or unrecorded): no debit reached the ledger for them, so none can be stranded there. Orders: ${allocationShadowExcluded.slice(0, 20).join(', ')}${allocationShadowExcluded.length > 20 ? `, and ${allocationShadowExcluded.length - 20} more` : ''}.`,
+      details: { excludedOrders: allocationShadowExcluded.length, orderRefs: allocationShadowExcluded.slice(0, 50) },
+    })
+  }
+
   return findings
 }
 
@@ -1320,6 +1343,42 @@ async function resolveSyncLogRetentionMonths(
 
 /** Orders read per page by the stranded invoice-basis deferral read. */
 export const STRANDED_DEFERRAL_PAGE = 500
+
+/**
+ * o3d-9su94: sets `allocationDebitStanding` on each row. 'CONFIRMED_POSTED' only when EVERY pass that made up the cumulative
+ * `allocationBatchAmount` names a journal whose ledger standing is CONFIRMED_POSTED (the same rule the shipped-order residue scan applies:
+ * allocated-inventory-gl-reconciliation.ts, `ledgerStanding(log) === 'CONFIRMED_POSTED'`). With no readable pass history the latest-pass
+ * journal (`allocationBatchSyncLogId`) is the only evidence there is; a history that does not sum to the amount proves nothing. A shadow
+ * is a CANCELLED row with settlementBasis HELD_SHADOW, so it is never CONFIRMED_POSTED.
+ */
+async function stampAllocationDebitStanding(
+  client: AccountingInvariantClient,
+  rows: Array<StrandedInvoiceBasisDeferralRow & { allocationBatchPasses?: unknown; allocationBatchSyncLogId?: string | null }>,
+): Promise<void> {
+  const needed = (row: StrandedInvoiceBasisDeferralRow) => row.inventoryAllocatedDate != null && Math.abs(decimalToNumber(row.allocationBatchAmount ?? 0)) > 0.01
+  const passIds = (row: (typeof rows)[number]): { ids: string[]; provable: boolean } => {
+    const passes = parseAllocationDebitPasses(row.allocationBatchPasses)
+    if (passes === null) return row.allocationBatchSyncLogId ? { ids: [row.allocationBatchSyncLogId], provable: true } : { ids: [], provable: false }
+    const contributing = passes.filter((pass) => Math.abs(pass.amount) > 0.005)
+    const sumsToAmount = Math.abs(sumAllocationDebitPasses(contributing) - decimalToNumber(row.allocationBatchAmount ?? 0)) <= 0.005
+    if (contributing.length === 0 || !sumsToAmount || contributing.some((pass) => pass.syncLogId === null)) return { ids: [], provable: false }
+    return { ids: contributing.map((pass) => pass.syncLogId as string), provable: true }
+  }
+  const wanted = new Set<string>()
+  for (const row of rows) if (needed(row)) for (const id of passIds(row).ids) wanted.add(id)
+  const posted = new Set<string>()
+  const ids = [...wanted]
+  for (let i = 0; i < ids.length; i += 200) {
+    const logs = await client.accountingSyncLog.findMany({ where: { id: { in: ids.slice(i, i + 200) } }, select: { ...LEDGER_STANDING_SELECT, id: true } })
+    for (const log of logs as unknown as Array<LedgerStandingRowWithId>) if (ledgerStanding(log) === 'CONFIRMED_POSTED') posted.add(log.id)
+  }
+  for (const row of rows) {
+    const proof = needed(row) ? passIds(row) : { ids: [], provable: false }
+    row.allocationDebitStanding = proof.provable && proof.ids.every((id) => posted.has(id)) ? 'CONFIRMED_POSTED' : 'NOT_POSTED'
+  }
+}
+
+type LedgerStandingRowWithId = Parameters<typeof ledgerStanding>[0] & { id: string }
 
 export async function collectAccountingInvariantRows(
   client: AccountingInvariantClient = db as unknown as AccountingInvariantClient,
@@ -1376,6 +1435,8 @@ export async function collectAccountingInvariantRows(
         noRefundClosedAt: true,
         inventoryAllocatedDate: true,
         allocationBatchAmount: true,
+        allocationBatchPasses: true,
+        allocationBatchSyncLogId: true,
         allocationReversalAmount: true,
         shipments: { select: { status: true, shipmentJournalDate: true, revenueRecognizedAmount: true, allocatedReliefAmount: true } },
         refunds: { where: { deletedAt: null }, select: { id: true, deferralAdjustmentRef: true, unearnedReversedAmount: true, reversalStagingState: true, accountingRetryRequired: true, allocatedReliefAmount: true } },
@@ -1388,6 +1449,7 @@ export async function collectAccountingInvariantRows(
     if (page.length < STRANDED_DEFERRAL_PAGE) break
     cursor = page[page.length - 1].id
   }
+  await stampAllocationDebitStanding(client, strandedInvoiceBasisDeferrals)
   const [salesOrders, postedShipments, syncLogs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds] = await Promise.all([
     client.salesOrder.findMany({
       where: {
