@@ -2105,88 +2105,6 @@ publish_trust_root() {
 # cap — E2BIG, which arrives as a spawn error carrying no status and no output at all. The rig now
 # writes the script to a file, so the cliff is gone; the habit is still the right one.
 
-# THE REFUSAL ITSELF, IN ONE PLACE (o3d-secops r7, Codex CRITICAL).
-#
-# It was four printf lines inside pin_dir_beneath_root(). scripts/install.sh applies the identical
-# rule to ${APP_DIR}, ${DATA_DIR} and ${LOG_DIR} at the top of its run, before anything creates or
-# enters them, and an operator who meets one wording at pre-flight and a different one at the first
-# publication has met two rules. There is one rule, so there is one text — and this copy is held
-# byte-identical to install.sh's by the same parity test that holds the rest of the publisher.
-#
-# AND THE REMEDY IS NO LONGER PRINTED AT ALL (o3d-secops r8, Codex HIGH). It was a five-step
-# `rm && mkdir -p && mount --bind` procedure with an apparatus in front of it deciding whether it
-# was safe to print, and that apparatus produced a finding in every review it survived — the last
-# of them being that the procedure itself is raceable for ${LOG_DIR}, whose /var/log parent this
-# same script recognises as group-writable and non-sticky. The refusal stays, the reason stays, the
-# resolved target stays; the commands moved to docs/installation.md, where a human reads them,
-# checks their own parent directory and their own target, and is not handed a paste. The body
-# below says why in full.
-refuse_symlinked_root() {
-  local root="$1" target="" qtarget=""
-  # THE TARGET IS RESOLVED HERE AND PRINTED, not left to the operator to retype. Its status is
-  # taken so that this stays out of the unchecked-substitution census: a `readlink` that fails is a
-  # dangling or unreadable link, which the branch below covers.
-  target="$(readlink -f "$root" 2>/dev/null)" || target=""
-  # NO "NOTHING HAS BEEN CHANGED" IN HERE (o3d-secops r7 sixth pass, Codex MEDIUM). This text is
-  # printed by TWO callers: the pre-flight gate, where nothing has happened yet, and
-  # pin_dir_beneath_root(), which is reached at the first publication — by which time packages are
-  # installed, directories are created, uploads are migrated and the checkout is in place. A shared
-  # helper that asserted "nothing has been changed" was telling half its callers' operators
-  # something false, and telling them not to look. The claim belongs to whoever can make it, so the
-  # gate's own `die` carries it and this function states only what is true wherever it is printed.
-  printf 'ERROR: %s is a symbolic link, and a root this run writes into may not be one: nothing here proves the path its target resolves through.\n' "$root" >&2
-  printf 'ERROR: WHY: every later run of these scripts rsyncs into this root with --delete and chowns it RECURSIVELY. A root that is an ALIAS for another directory hands both of those to whatever the alias resolves to at that moment, and any account that can rename a directory on the way to the target chooses what that is. Stopping the service does not remove that account.\n' >&2
-  printf 'ERROR: To keep %s on another disk, replace the link with a real directory and bind-mount the disk onto it — no data has to move, because the bind exposes the same filesystem at the same path.\n' "$root" >&2
-  # THE RESOLVED TARGET IS A DIAGNOSTIC, AND IT IS STILL QUOTED. It is no longer part of a command
-  # anybody is told to paste, but it is still a value an account this script does not trust can
-  # name: a newline in it would forge an ERROR line of its own, and a control byte would corrupt
-  # the terminal it is printed to. `printf %q` is a bash builtin over a value this function already
-  # holds; its status is taken, and a value it cannot quote is simply not printed.
-  qtarget="$(printf '%q' "$target")" || qtarget=""
-  # A LINK THAT DOES NOT RESOLVE TO A DIRECTORY GETS A DIFFERENT ANSWER AND STOPS HERE, because
-  # there is nothing to bind yet. `readlink -f` canonicalises a DANGLING link too — it answers with
-  # a path that does not exist — so the test is on what is there, not on whether the resolution
-  # produced a string.
-  if [[ -z "$target" || ! -d "$target" ]]; then
-    printf 'ERROR: That link does not resolve to a directory%s, so there is no bind mount to make yet. Fix or remove it by hand — this run will not guess what it was meant to point at.\n' "${qtarget:+ (it resolves to ${qtarget})}" >&2
-    return 0
-  fi
-  if [[ -z "$qtarget" ]]; then
-    printf 'ERROR: This run could not render that link'"'"'s target safely for a terminal, so it is not printed here. Read it with: readlink -f -- THE-LINK\n' >&2
-  else
-    printf 'ERROR: This run resolved that link to: %s\n' "$qtarget" >&2
-  fi
-  # AND THE PROCEDURE IS IN THE DOCUMENTATION, NOT ON THIS SCREEN (o3d-secops r8, Codex HIGH).
-  #
-  # THE FINDING, AND WHY IT IS ANSWERED BY DELETION. This function used to print a five-step
-  # `rm && mkdir -p && mount --bind` recipe, gated by a growing apparatus whose only job was to
-  # decide whether the recipe was safe to print: an ancestry walk over the target, a device/inode
-  # capture, a system-directory exclusion, and containment checks in both directions against every
-  # root these scripts write into.
-  #
-  # THAT APPARATUS PRODUCED A FINDING IN EVERY REVIEW IT SURVIVED — a fail-open descriptor
-  # acquisition, an ancestry gate that proved an adjacent property, a fail-open identity capture, an
-  # identity that was not globally unique, and finally the recipe itself: `rm ROOT && mkdir -p ROOT
-  # && mount --bind TARGET ROOT`, printed for ${LOG_DIR} among others — whose /var/log parent THIS
-  # SAME SCRIPT recognises as group-writable and non-sticky, so the `syslog` account can take the
-  # name between the `rm` and the `mount` and the operator binds their disk onto somebody else's
-  # directory entry. Five findings from one operator convenience.
-  #
-  # SO IT IS DELETED, NOT HARDENED AGAIN. The precondition the recipe rests on — that the target
-  # holds nothing but this application's data — is not a question a filesystem can be asked, so no
-  # amount of checking here reaches it; and a sequence that must be weighed against the operator's
-  # own parent directory, their own target and their own service state is a sequence that belongs
-  # where a human reads it and decides, not in a copy-pasteable block printed by a program that has
-  # just said it cannot prove the thing the block depends on.
-  #
-  # NOTHING IS LOST BUT THE PASTE. The substance is kept in full in docs/installation.md: the
-  # precondition, the order the writers must be stopped in, the checks to make on the target and on
-  # every directory above it, the identity check to make after the mount, the command that puts the
-  # link back if the mount does not take, and the /etc/fstab line.
-  printf 'ERROR: THE BIND-MOUNT PROCEDURE IS IN THE DOCUMENTATION, NOT ON THIS SCREEN: docs/installation.md, "Putting a state root on another disk". It is not printed here because it cannot be pasted safely without checks only you can make: the target must hold NOTHING BUT this application'"'"'s data, every directory from / down to it must be one only root can replace, and the parent of this root may not be. The documentation names all of those, the order to stop the writers in, the identity check to make after the mount, how to put the link back if the mount does not take, and the fstab line that makes the bind survive a reboot.\n' >&2
-  return 0
-}
-
 pin_dir_beneath_root() {
   local root="$1" path="$2" rel comp here entry base
   [[ "$root" == /* && "$path" == /* ]] || return 1
@@ -4856,6 +4774,19 @@ header "Preflight"
 # Validated before the lock, the fence or the pull: a malformed override found at the build step
 # is found after the pull. See build_node_options().
 BUILD_NODE_OPTIONS="$(build_node_options)" || die "Nothing has been changed."
+
+# THE ROOTS THIS RUN WRITES INTO AS ROOT ARE PROVED BEFORE ANYTHING IS CREATED, TAKEN OR CHANGED
+# (the same gate scripts/install.sh runs at the top of its own run, from the same definition in
+# scripts/lib/cutover-namespace.sh). The lock below and the fence marker, the cron backup and the
+# cutover state that follow all create and write inside these directories, and a root whose own
+# name is a symbolic link would send every one of those writes to whatever the link resolves to. It
+# only READS, so it runs in a dry run too: a dry run is how an operator learns the real one refuses.
+# A refusal says nothing has been changed, and nothing has.
+require_real_service_root "${APP_DIR}"  "the application directory"
+require_real_service_root "${DATA_DIR}" "the state directory"
+if [[ "${CUTOVER_STATE_DIR}" != "${DATA_DIR}" ]]; then
+  require_real_service_root "${CUTOVER_STATE_DIR}" "the cutover state directory"
+fi
 
 if ! $DRY_RUN; then
   acquire_cutover_lock

@@ -51,6 +51,7 @@ const NS_LIB = join(process.cwd(), 'scripts/lib/cutover-namespace.sh')
  *  its author can re-type them. */
 const CUTOVER_NS_LIB = readFileSync(join(process.cwd(), 'scripts/lib/cutover-namespace.sh'), 'utf8')
 const CUTOVER_NS_FUNCTIONS = new Set([
+  'refuse_symlinked_root',
   'enter_service_subdir',
   'mkdir_service_subdir',
   'own_service_subdir',
@@ -349,7 +350,7 @@ function durabilityFunctions(source: string): string {
     shellFunction(source, 'publish_root_anchored'),
     shellFunction(source, 'publish_trust_root'),
     // o3d-secops r7: the shared refusal pin_dir_beneath_root() prints a symlinked root through.
-    shellFunction(source, 'refuse_symlinked_root'),
+    shellFunction(CUTOVER_NS_LIB, 'refuse_symlinked_root'),
     shellFunction(source, 'pin_dir_beneath_root'),
     shellFunction(source, 'publish_durable_file'),
     // The drop-in publisher is one of these too (o3d-2sm1.5, Codex r11): install_reboot_fence()
@@ -5432,7 +5433,6 @@ test('all three entrypoints carry the same durability and namespace primitives, 
     'pin_publish_root_parent',
     'publish_root_anchored',
     'publish_trust_root',
-    'refuse_symlinked_root',
     'pin_dir_beneath_root',
     'publish_durable_file',
     'publish_durable_dropin',

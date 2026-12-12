@@ -46,9 +46,13 @@ export const UNIT_ENV_FUNCTIONS: ReadonlySet<string> = new Set([
   'env_file_is_sole_database_url_source',
 ])
 
+export const CUTOVER_NS_SOURCE = readFileSync(join(REPO, 'scripts/lib/cutover-namespace.sh'), 'utf8')
+/** The service-root refusal is defined once, in the cutover namespace library. */
+export const CUTOVER_NS_FUNCTIONS: ReadonlySet<string> = new Set(['refuse_symlinked_root'])
+
 /** Lift `name` out of whichever shipped file defines it. */
 export function shippedFromDefiner(name: string): string {
-  return shippedFunction(UNIT_ENV_FUNCTIONS.has(name) ? UNIT_ENV_SOURCE : INSTALL_SOURCE, name)
+  return shippedFunction(UNIT_ENV_FUNCTIONS.has(name) ? UNIT_ENV_SOURCE : CUTOVER_NS_FUNCTIONS.has(name) ? CUTOVER_NS_SOURCE : INSTALL_SOURCE, name)
 }
 
 /**

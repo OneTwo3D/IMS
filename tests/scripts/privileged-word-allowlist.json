@@ -234,41 +234,6 @@
   },
   {
    "file": "scripts/install.sh",
-   "line": "# root — nothing is published under it — and it is still subject to `chown -R`, which dereferences",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# `rm && mkdir -p && mount --bind` procedure with an apparatus in front of it deciding whether it",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# `rm && mkdir -p && mount --bind` recipe, gated by a growing apparatus whose only job was to",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# identity that was not globally unique, and finally the recipe itself: `rm ROOT && mkdir -p ROOT",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# name between the `rm` and the `mount` and the operator binds their disk onto somebody else's",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
    "line": "# HIGH). ${APP_DIR}/.env has to reach the application account readable, and a `chown` issued AFTER",
    "count": 1,
    "class": "comment",
@@ -364,55 +329,6 @@
    "count": 1,
    "class": "single-inode",
    "reason": "the `mv` is a census PUBLISH row; the `rm -f` beside it removes that same single mktemp staging file on failure"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# the root. So on a host where /var/lib/one-two-inventory is a link, this script's `useradd",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# backup, its `rsync`, its `git clone` and its `chown -R` all landed through the link — and the",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "#   • It CREATES nothing and must not: ${APP_DIR} is created by `useradd --create-home` a few",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "#     first-install `git clone`, which runs as ${APP_USER}, unable to write into it.",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# `chown -R … \"${LOG_DIR}\"` would then hand that subtree to ${APP_USER}. NO SYMLINK IS INVOLVED, so",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# installer can pin from here. `chmod +t /var/log` closes it host-wide, and docs/installation.md",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/install.sh",
-   "line": "# rename another /var/log subtree into its name; the `chown -R \"${LOG_DIR}\"` that used to follow",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
   },
   {
    "file": "scripts/install.sh",
@@ -1327,34 +1243,6 @@
   },
   {
    "file": "scripts/update.sh",
-   "line": "# `rm && mkdir -p && mount --bind` procedure with an apparatus in front of it deciding whether it",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/update.sh",
-   "line": "# `rm && mkdir -p && mount --bind` recipe, gated by a growing apparatus whose only job was to",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/update.sh",
-   "line": "# identity that was not globally unique, and finally the recipe itself: `rm ROOT && mkdir -p ROOT",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/update.sh",
-   "line": "# name between the `rm` and the `mount` and the operator binds their disk onto somebody else's",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/update.sh",
    "line": "# HIGH). ${APP_DIR}/.env has to reach the application account readable, and a `chown` issued AFTER",
    "count": 1,
    "class": "comment",
@@ -1902,34 +1790,6 @@
   {
    "file": "scripts/deploy.sh",
    "line": "# `chown -h ${APP_USER}` it runs over ${DATA_DIR}: half this function's targets live under that",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/deploy.sh",
-   "line": "# `rm && mkdir -p && mount --bind` procedure with an apparatus in front of it deciding whether it",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/deploy.sh",
-   "line": "# `rm && mkdir -p && mount --bind` recipe, gated by a growing apparatus whose only job was to",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/deploy.sh",
-   "line": "# identity that was not globally unique, and finally the recipe itself: `rm ROOT && mkdir -p ROOT",
-   "count": 1,
-   "class": "comment",
-   "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
-  },
-  {
-   "file": "scripts/deploy.sh",
-   "line": "# name between the `rm` and the `mount` and the operator binds their disk onto somebody else's",
    "count": 1,
    "class": "comment",
    "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
