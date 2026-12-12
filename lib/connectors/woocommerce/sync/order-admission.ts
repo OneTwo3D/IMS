@@ -656,7 +656,7 @@ export type WcHandLinkResult = { success: true; orderId: string; externalOrderNu
  */
 export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; salesOrderId: string; userId?: string }): Promise<WcHandLinkResult> {
   const salesOrderId = input.salesOrderId.trim()
-  if (!salesOrderId) return { success: false, error: 'Enter the IMS sales order you created by hand.' }
+  if (!salesOrderId) return { success: false, error: 'A sales order id is required to link.' }
   try {
     const outcome = await db.$transaction(async (tx) => {
       const row = await tx.shoppingSyncLog.findUnique({ where: { id: input.rowId } })
