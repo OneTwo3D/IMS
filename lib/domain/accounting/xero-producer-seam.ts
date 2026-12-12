@@ -2,6 +2,8 @@ import { producerBeforeCutoffNotice, producerHeldNotice, producerShadowNotice } 
 import type { ProducerDecision } from '@/lib/security/producer-disposition'
 import { createdBeforeCutoffFloor, producerCutoffFloor, producerOperationCutoffFloor, producerOperationEgressVerdict, producerSeamVerdict, readProducerEnforcement } from '@/lib/security/producer-seam'
 import { AccountingSyncType } from '@/app/generated/prisma/client'
+import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { explainProducerDisposition } from '@/lib/security/producer-disposition'
 import type { OutboundConnector } from '@/lib/security/outbound-write-hold-constants'
 import {
   ACCOUNTING_SYNC_TYPE_EXCLUSIONS,
@@ -232,10 +234,37 @@ function obligationAtOf(input: { type: string; payload: unknown; obligationAt?: 
   return input.obligationAt ?? declaredObligationAt(input.type, input.payload)
 }
 
+/**
+ * THE ONE EXCEPTION TO "XEROOM OWNS sales.invoice": an IMS parallel-phase DRAFT (lib/domain/accounting/parallel-draft-invoice.ts).
+ *
+ * It holds only when ALL of these do: the type is SALES_INVOICE; the caller says the admin switch is ON (`parallelDraftSwitchOn === true`: absent is off, so a
+ * caller that never asked can never be exempted); the payload is a well-formed draft (stamp, draft mode, prefixed number); and the destination's outbound-write
+ * grant is in force for this installation (the transport would refuse the write without it, so queueing work that can never be sent helps nobody). It never
+ * applies to any other type, and never turns a legacy verdict into anything. The stamp alone is not enough: the switch is asked again at every boundary.
+ */
+export function parallelDraftSalesInvoiceExempt(input: {
+  type: string
+  payload: unknown
+  parallelDraftSwitchOn?: boolean
+  env?: Record<string, string | undefined>
+  now?: Date
+}): boolean {
+  if (input.type !== 'SALES_INVOICE' || input.parallelDraftSwitchOn !== true || !isParallelDraftPayload(input.payload)) return false
+  return parallelDraftGrantInForce(input)
+}
+
+/** The destination grant for Xero reads in force (granted), asked of the one decision that reads it. Never throws. */
+function parallelDraftGrantInForce(input: { env?: Record<string, string | undefined>; now?: Date }): boolean {
+  const context = { ...(input.env ? { env: input.env } : {}), ...(input.now ? { now: input.now } : {}) }
+  return explainProducerDisposition('xero', 'sales.invoice', undefined, context).grant === 'granted'
+}
+
 export function xeroProducerSeamVerdict(input: {
   connector: string
   type: string
   payload: unknown
+  /** True only when the admin switch for parallel-phase DRAFT sales invoices is ON (see {@link parallelDraftSalesInvoiceExempt}). Absent is off. */
+  parallelDraftSwitchOn?: boolean
   /** The business-event time when it is not in the payload (a follow-up's parent: {@link xeroResolveObligationAt}). Wins over the payload. */
   obligationAt?: Date
   env?: Record<string, string | undefined>
@@ -260,6 +289,10 @@ export function xeroProducerSeamVerdict(input: {
   )
   if (verdict.kind === 'legacy') return { kind: 'legacy' }
   if (verdict.kind === 'live') return { kind: 'live', destination: target.destination, operation: target.operation, decision: verdict.decision }
+  if (parallelDraftSalesInvoiceExempt({ type: input.type, payload: input.payload, ...(input.parallelDraftSwitchOn !== undefined ? { parallelDraftSwitchOn: input.parallelDraftSwitchOn } : {}), ...(input.env ? { env: input.env } : {}), ...(input.now ? { now: input.now } : {}) })) {
+    // A DRAFT beside the incumbent: produced and delivered although Xeroom owns the operation. The decision keeps the real phase, cut-off and grant.
+    return { kind: 'live', destination: target.destination, operation: target.operation, decision: { ...verdict.decision, disposition: 'LIVE', reason: 'live' } }
+  }
   return {
     kind: 'shadow',
     destination: target.destination,
@@ -298,6 +331,9 @@ export const RETIRED_WRITER_SYNC_TYPES: readonly string[] = ['TAX_RATE_SYNC']
  */
 export function xeroRowDeliveryHold(input: {
   type: string
+  /** The row's payload and the admin switch, so a parallel-phase DRAFT sales invoice is let through (see {@link parallelDraftSalesInvoiceExempt}). */
+  payload?: unknown
+  parallelDraftSwitchOn?: boolean
   env?: Record<string, string | undefined>
   now?: Date
   attestations?: ReadonlySet<string>
@@ -307,6 +343,7 @@ export function xeroRowDeliveryHold(input: {
   if (RETIRED_WRITER_SYNC_TYPES.includes(input.type)) return null
   const target = destinationAndOperationForSyncType(input.type)
   if (!target) return null
+  if (parallelDraftSalesInvoiceExempt({ type: input.type, payload: input.payload, ...(input.parallelDraftSwitchOn !== undefined ? { parallelDraftSwitchOn: input.parallelDraftSwitchOn } : {}), ...(input.env ? { env: input.env } : {}), ...(input.now ? { now: input.now } : {}) })) return null
   const context = {
     ...(input.env ? { env: input.env } : {}),
     ...(input.now ? { now: input.now } : {}),
@@ -321,8 +358,14 @@ export function xeroRowDeliveryHold(input: {
 }
 
 /** Every accounting sync type whose delivery gate holds right now (see {@link xeroRowDeliveryHold}): a selection leaves these out so held rows cannot fill a bounded batch. */
-export function xeroHeldDeliveryTypes(input: Omit<Parameters<typeof xeroRowDeliveryHold>[0], 'type'> = {}): AccountingSyncType[] {
-  return Object.values(AccountingSyncType).filter((type) => xeroRowDeliveryHold({ ...input, type }) !== null)
+export function xeroHeldDeliveryTypes(input: Omit<Parameters<typeof xeroRowDeliveryHold>[0], 'type' | 'payload'> = {}): AccountingSyncType[] {
+  return Object.values(AccountingSyncType).filter((type) => {
+    if (xeroRowDeliveryHold({ ...input, type }) === null) return false
+    // With the parallel-draft switch ON and the grant in force, SALES_INVOICE rows are not left out of a selection: each row is judged on its own payload at the
+    // claim boundary (a SALES_INVOICE row that is not a draft is still held there), so only the drafts are ever delivered.
+    if (type === 'SALES_INVOICE' && input.parallelDraftSwitchOn === true && parallelDraftGrantInForce(input)) return false
+    return true
+  })
 }
 
 /**

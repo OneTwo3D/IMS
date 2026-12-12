@@ -109,7 +109,19 @@ export async function queueXeroSync(params: {
   // whose toggle is off, whoever is asking, so there is no row for a switch to strand.
   const gate = connectorSyncGate(settings.xero_sync_enabled, settingKey ? settings[settingKey] : 'submitted')
   if (!gate.posts) return await notConfiguredUnderPinnedLedgerFence(params.pinnedLedger)
-  const postingMode = gate.postingMode
+  let postingMode = gate.postingMode
+  // PARALLEL PHASE (see lib/domain/accounting/parallel-draft-invoice.ts): while Xeroom owns the sales invoice, IMS may queue it only as an IMS-prefixed DRAFT, behind an
+  // admin switch that is OFF by default. After the gate above, so a switched-off type or sync queues nothing; null (and so no change at all) in every other case.
+  let parallelDraft = false
+  if (params.type === 'SALES_INVOICE' && params.referenceType === 'SalesOrder') {
+    const { buildParallelDraftEnqueue } = await import('@/lib/domain/accounting/parallel-draft-enqueue')
+    const draft = await buildParallelDraftEnqueue(params)
+    if (draft) {
+      params = { ...params, payload: draft.payload, ...(draft.idempotencyKey !== undefined ? { idempotencyKey: draft.idempotencyKey } : {}) }
+      postingMode = 'draft'
+      parallelDraft = true
+    }
+  }
 
   // o3d-19gy: which CONNECTION this payload was composed for, recorded beside the posting mode because
   // it is the same kind of fact — something about the queueing, not about the document. Read here, at
@@ -257,7 +269,7 @@ export async function queueXeroSync(params: {
           // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
           // money-attempt-provenance.ts. A row created without it is never recycled again.
           ...stampingCustodyOnCreate(),
-        }, priorShadowSyncLogId ? { priorShadowSyncLogId } : undefined)
+        }, priorShadowSyncLogId || parallelDraft ? { ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true } : {}) } : undefined)
       } catch (error) {
         // Thrown before anything is written: the transaction is intact and commits as a no-op.
         if (!(error instanceof HeldShadowOccupiedError)) throw error

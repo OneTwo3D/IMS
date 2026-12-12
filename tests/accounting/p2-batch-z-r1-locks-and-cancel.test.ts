@@ -28,7 +28,7 @@ function stubTx(rows: { sync?: { id: string; connector: string; type: string } |
   return {
     calls,
     tx: {
-      accountingSyncLog: { findFirst: async (args: FindFirstArgs) => { calls.push(args); return rows.sync ?? null } },
+      accountingSyncLog: { findMany: async (args: FindFirstArgs) => { calls.push(args); return rows.sync ? [rows.sync] : [] } },
       salesOrder: { findUnique: async () => rows.order ?? null },
     } as never,
   }

@@ -19,6 +19,7 @@
  * not already refunded. The first N such credit notes (the owner's ruling) are queued as a refused, settle-by-hand row for a person to check (`refund182HeldRefusal`); after that they post. A refund whose figures fail either check refuses. `easRefundRefusal` remains the wording
  * for a rate-182 refund whose tax figure cannot be read at all.
  */
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { withLedgerCheck } from './hand-post-instruction'
 import { ledgerStanding, type LedgerStandingRow } from './ledger-standing'
 import { currencyMinorUnits, roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -363,7 +364,8 @@ export function wholeOrderReversalFigures(input: { invoice: Record<string, unkno
  * Anything else first (queued or in-flight work, a failed attempt whose outcome is unknown, an operator's typed id, a shadow) means the newest version's state is unknown, so it refuses: reversing an older version could differ from what Xero holds.
  */
 export function invoiceToReverse<T extends LedgerStandingRow & { createdAt: Date; payload: unknown }>(rows: readonly T[]): { ok: true; payload: Record<string, unknown> | null } | { ok: false; reason: string } {
-  const newestFirst = [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+  // An IMS parallel-phase DRAFT is never the invoice to reverse: it is not in Xero's ledger as the order's invoice (Xeroom's is).
+  const newestFirst = rows.filter((row) => !isParallelDraftSyncRow(row)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
   for (const row of newestFirst) {
     const standing = ledgerStanding(row)
     if (standing === 'PROVEN_NOT_POSTED') continue

@@ -955,6 +955,28 @@ rolling daily call limit (see *Call budget* under Cron Endpoints).
 > re-imported, backfilled or re-queued, and treat a refusal as the system working. Switch xeroom off
 > for the orders IMS will handle before enabling Sales Invoices against the live organisation.
 
+## Draft invoices beside Xeroom (parallel phase, switch off by default)
+
+During the parallel run Xeroom keeps raising the real sales invoices in Xero, and IMS only records what it would have sent. With the system switch `xero_parallel_draft_sales_invoices_enabled` on (off by default; set it with `npm run settings:set`, ADMIN), IMS also posts each new sales invoice to Xero as a **draft**, so the two can be compared without any risk to the ledger. Off, nothing changes: IMS records its sales invoices as before and posts nothing.
+
+**What IMS posts.**
+- A **draft** only. The status is draft whatever the Sales Invoices setting under Settings > Integrations > Xero says (Submitted or Draft); a draft never reaches the ledger, so it moves no balance and appears in no report.
+- Under the number **prefix + the number the order would have posted under**: `IMS-` followed by the WooCommerce invoice number (for example `IMS-12345` beside Xeroom's `12345`). The prefix is the system setting `xero_parallel_draft_invoice_prefix` (`IMS-`, `IMS/` or `IMS_`; default `IMS-`). The number check described above asks Xero about the prefixed number only, so a draft never meets, and can never replace, the document Xeroom posted under the plain number. A plain number that Xeroom already holds is still refused as always.
+- Only while the Xero outbound write permission for this organisation is set (`XERO_WRITE_ALLOWED_TENANT`). Without it IMS keeps recording shadows exactly as before.
+- Only for orders raised **after** the switch went on. An order IMS already recorded before then gets no draft.
+
+**What a draft never does.**
+- It posts **no payment** and settles nothing: a recorded payment is not sent against a draft (Xero refuses it anyway), and a credit note is never applied to one.
+- It sends **no PDF, no e-mail and no invoice note** to the customer or the shop.
+- It is **not the order's invoice in IMS**: the order is not linked to the draft, shows no Xero invoice number from it, and its Invoicing state is not changed by it. Sync shows the row as an ordinary Sales Invoice entry; its number starts with the prefix and its status in Xero is draft.
+- It does **not block a cancellation** and raises no credit-note task: IMS reads a draft as no invoice at all, so cancelling an order, editing it, or an unpaid-order rewrite behave as if only Xeroom's invoice existed. A draft is also never picked as the invoice a chargeback credit note reverses, and its `IMS-` number is never recorded on the order as its invoice number.
+- **Store credit is not represented on a draft.** An order that used store credit gets its draft at the full value, without the credit applied (Xero cannot apply a credit note to a draft). That is expected, not an error.
+- If the EU VAT regime settings change while a draft is queued, the draft is simply retired (it is not parked as a held invoice and not re-raised); nothing needs posting by hand.
+- The draft marker survives data retention, so an old draft is still recognised as one.
+- Turning the switch off again stops delivery: a draft that was queued but not yet sent is held, not sent. Drafts already in Xero stay there.
+
+**When IMS takes over sales invoicing.** At the cut-over IMS stops recording and starts posting the real invoices (authorised, under the plain WooCommerce number, with payments and the customer's invoice document), and the drafts are no longer needed. IMS does **not** delete or void them. Turn the switch off first, then clear them in Xero by hand: filter Invoices > Draft for numbers starting with the prefix and delete them (a draft can simply be deleted in Xero; nothing needs reversing). IMS's real invoices use different posting keys and plain numbers, so a leftover draft can never block or duplicate a real invoice. Orders that were invoiced by Xeroom before the cut-over stay Xeroom's: IMS does not raise a second invoice for them.
+
 ## Order attachments are not sent to Xero
 
 Files attached to purchase and sales orders (the **Attachments** card on the order page) are **never** pushed to Xero in this version. They stay in IMS. The existing bill-attachment follow-up (`BILL_ATTACHMENT`, which attaches a supplier invoice PDF to the bill) is unchanged and does not read order attachments. Whether supplier documents should follow the bill into Xero is an open decision for the owner; until it is made, attach the document in Xero by hand if the accountant needs it there.

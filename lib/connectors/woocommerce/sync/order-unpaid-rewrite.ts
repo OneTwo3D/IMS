@@ -19,6 +19,7 @@
  *
  * `planUnpaidRewrite` is pure (every input is passed in); `rewriteUnpaidOrderFromWc` reads, plans and writes.
  */
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { currencyMinorUnits, ledgerMatchEpsilon, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -382,7 +383,8 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       // (an update of a posted invoice is not built here: refused, never left out of step).
       const [accountingSyncLogs, unpostedInvoices, productlessLines, committedShipments, shippedShipments] = await Promise.all([
         tx.accountingSyncLog.count({ where: { referenceType: 'SalesOrder', referenceId: orderId } }),
-        tx.accountingSyncLog.count({ where: { referenceType: 'SalesOrder', referenceId: orderId, type: 'SALES_INVOICE', externalTransactionId: null, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } } }),
+        // (a parallel-phase DRAFT is not the order's invoice: it never holds a rewrite)
+        tx.accountingSyncLog.findMany({ where: { referenceType: 'SalesOrder', referenceId: orderId, type: 'SALES_INVOICE', externalTransactionId: null, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } }, select: { payload: true } }).then((rows) => rows.filter((row) => !isParallelDraftSyncRow(row)).length),
         tx.salesOrderLine.count({ where: { orderId, productId: null } }),
         tx.shipment.count({ where: { orderId, status: { not: 'PENDING' } } }),
         tx.shipment.count({ where: { orderId, status: 'SHIPPED' } }),

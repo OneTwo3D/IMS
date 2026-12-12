@@ -7,6 +7,7 @@
  * policy, and releases it with the current policy recorded, or refuses it with the reason. One transaction, under the order lock: a concurrent post or retry that moved the row on makes the compare-and-set fail and nothing is parked.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { db } from '@/lib/db'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { orderIsErasedInTx, scrubContactInAccountingPayload } from '@/lib/domain/erasure/erase-personal-data'
@@ -41,6 +42,7 @@ export const REGIME_POLICY_HOLD_NOTE = (invoiceNumber: string): string =>
 export type RegimePolicyHoldOutcome =
   | { kind: 'unaffected' }                          // not a treated payload, or its policy still matches
   | { kind: 'held' }                                // superseded and parked as a held invoice
+  | { kind: 'draft_retired' }                       // a parallel-phase DRAFT: retired, and NOT parked (see below)
   | { kind: 'lost' }                                // the claim or attempt moved on: nothing was changed
   | { kind: 'refuse'; problem: string }             // changed, but it cannot be parked (not a WooCommerce order): the poster refuses it
   | { kind: 'account_changed'; problem: string; accounts: string[] }  // an ACCOUNT setting changed: the stamped regime and the treated lines keep their old accounts, so a re-import cannot adopt it; not superseded, refused with steps that work
@@ -109,6 +111,10 @@ export async function holdInvoiceOnRegimePolicyChange(params: {
     // Superseded as an ATTEMPT (its mirrored event is voided revivably), never as a cancelled sale.
     const retired = await retireSalesInvoiceForCancelledOrder(tx, params.attempt, params.referenceId, params.held, REGIME_POLICY_SUPERSEDED_NOTE, true)
     if (!retired) return { kind: 'lost' }
+    // A parallel-phase DRAFT (IMS beside Xeroom) is retired and NEVER parked as a held invoice. A held invoice is released later as an ORDINARY posting: it would carry
+    // the draft's stamp and IMS- number (and, released before the cut-over, quietly become no draft at all), and released AFTER the cut-over it would post a real invoice
+    // for an order Xeroom already invoiced. The draft is a comparison document only; a draft for this order is simply not raised again.
+    if (isParallelDraftSyncRow({ payload: params.payload })) return { kind: 'draft_retired' }
     const erased = await orderIsErasedInTx(tx, params.referenceId)
     // What the queue adds is not part of the held payload: the number comes back from the order at release, and the release builds its own idempotency key.
     const { invoiceNumber: _number, _idempotencyKey: _key, ...built } = params.payload
