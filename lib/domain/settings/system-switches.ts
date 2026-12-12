@@ -100,11 +100,11 @@ export const PURCHASE_EVENT_FX_SWITCH_KEY = 'purchase_event_fx_rates_enabled'
  * bill at the locked rate, the price-variance line and the FX-difference journal). Steps 1 and 2 alone value the stock at the prepayment rate while the
  * bill still goes to Xero at the PO rate, so turning the switch on before step 3 would leave a foreign purchase half-way through the policy. Turning it on
  * is refused while this is false, and the switch READS off while it is false (purchase-event-fx-settings.ts). Step 3 is installed in two parts (the bill side,
- * then supplier returns and credit notes). Both parts are installed, but it stays FALSE: it is flipped by its own small change once the owner has ruled
- * on bills IMS did not post (`--in-flight` "no journal") and the demo-tenant probe in docs/xero-sync.md has been run. Even then the switch itself stays
- * off until an admin turns it on with `npm run settings:set`.
+ * then supplier returns and credit notes). Both parts are installed and the interlock is RELEASED (true): the owner has ruled on bills IMS did not post
+ * (`npm run purchase-fx:non-ims-bills`) and the demo-tenant probe (help-docs/xero-sync.md, 2026-12-12) passed. Releasing it does NOT turn the switch on: it
+ * stays off by default until an admin turns it on with `npm run settings:set`, which still runs every other turn-on check (accounts mapped, bill writer).
  */
-export const PURCHASE_EVENT_FX_STEPS_COMPLETE = false
+export const PURCHASE_EVENT_FX_STEPS_COMPLETE = true
 /** Refund, credit-note, chargeback and invoice-update support for the discount-account shape: INSTALLED. The coupon-discount switch stays OFF by default and still needs `xero_coupon_reclass_journals_posted`; this constant only keeps the block's hook in place. */
 export const COUPON_DISCOUNT_REFUND_SUPPORT_BUILT = true
 export const PURCHASE_PRICE_VARIANCE_ACCOUNT_KEY = 'xero_purchase_price_variance_account'
