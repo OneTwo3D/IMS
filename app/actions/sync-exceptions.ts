@@ -155,7 +155,7 @@ import {
 } from '@/lib/connectors/wms/enabled-connector'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { loadOpenWcCompletionRefusals } from '@/lib/connectors/woocommerce/sync/completion-refusal'
-import { isWcAdmissionRefusalPayload, wcBlockedOrderQueueWhere } from '@/lib/connectors/woocommerce/sync/order-admission'
+import { isWcAdmissionRefusalPayload, linkHandMadeOrderToWcRefusal, wcBlockedOrderQueueWhere } from '@/lib/connectors/woocommerce/sync/order-admission'
 import { countConfirmedDeletedDirtyOrders } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 
 // q66in.4.2: the dead-letter / exception inbox. One aggregated read model over
@@ -627,6 +627,11 @@ export type BlockedWcOrderRow = {
   detail: string | null
   attempts: number
   blockedAt: string
+  /**
+   * Set when the strict store-credit reconcile refused the order: it will NOT import by itself and needs a MANUAL import.
+   * Carries the order's currency and the figures the refusal was decided on.
+   */
+  manualImport: { kind: 'credit_reconcile' | 'total_shortfall'; difference: string; tolerance: string; currency: string } | null
 }
 
 /**
@@ -1307,6 +1312,9 @@ async function loadBlockedWcOrders(): Promise<BlockedWcOrderRow[]> {
       detail: payload?.detail ?? row.errorMessage,
       attempts: payload?.attempts ?? 0,
       blockedAt: payload?.refusedAt ?? row.createdAt.toISOString(),
+      manualImport: payload?.manualImport
+        ? { kind: payload.manualImport.kind, difference: payload.manualImport.difference, tolerance: payload.manualImport.tolerance, currency: payload.manualImport.currency }
+        : null,
     }
   })
 }
@@ -4986,6 +4994,24 @@ export async function clearDoublePostageFlag(orderId: string): Promise<MutationR
       return true
     })
     if (!cleared) return { success: false, error: 'The flag was already cleared.' }
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Link the sales order an operator created BY HAND to a WooCommerce order the exact store-credit check refused. Sync permission and a
+ * fresh sign-in (it decides that WooCommerce order is already in IMS). Refused when the sales order already carries a storefront link.
+ */
+export async function linkHandMadeOrderToBlockedWcOrder(rowId: string, salesOrderId: string): Promise<MutationResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    const result = await linkHandMadeOrderToWcRefusal({ rowId, salesOrderId, userId: session.user.id })
+    if (!result.success) return { success: false, error: result.error }
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {

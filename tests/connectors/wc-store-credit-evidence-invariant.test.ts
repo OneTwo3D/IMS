@@ -125,7 +125,9 @@ const setData = (value: unknown) => (p: Payload) => {
 const INFO_SHAPES: Array<[string, unknown, boolean]> = [
   ['valid smart_coupon', INFO_OK, true], ['absent (contribution lists it)', undefined, true],
   ['null', null, false], ["''", '', false], ["'abc'", 'abc', false], ["'[]'", '[]', false], ["'[1,\"sc\"]'", '[1,"sc"]', false],
-  ["'{}'", '{}', false], ['123', 123, false], ["empty type", '[1,"sc","","50"]', false],
+  ["'{}'", '{}', false], ['123', 123, false],
+  // A null or blank type slot records NO TYPE (same as absent): clean only when the contribution lists the code, which it does on the credit baseline.
+  ['null type slot', '[1,"sc",null,"50"]', true], ["empty type", '[1,"sc","","50"]', true], ['type slot of a number', '[1,"sc",5,"50"]', false],
   ['says percent', '[1,"sc","percent","50"]', false], ['says fixed_cart', '[1,"sc","fixed_cart","50"]', false], ['says unknown type', '[1,"sc","acme","50"]', false],
 ]
 for (const [label, value, ok] of INFO_SHAPES) add('coupon_info', label, setInfo(value), (b) => b === NONE || ok)

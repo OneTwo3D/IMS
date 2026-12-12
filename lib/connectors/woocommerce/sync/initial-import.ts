@@ -41,6 +41,13 @@ export type InitialImportProgress = {
    * Optional because progress saved before this field existed does not carry it.
    */
   ordersBlocked?: number
+  /**
+   * The blocked orders that need a MANUAL import (the strict store-credit reconcile refused them and will keep refusing them): order
+   * number, reason and the difference, for the first-load report. A subset of `ordersBlocked`, capped at MANUAL_IMPORT_REPORT_CAP
+   * entries (`manualImportTotal` is the uncapped count). Optional because progress saved before this field existed does not carry it.
+   */
+  manualImportOrders?: Array<{ orderNumber: string; reason: string; difference: string; tolerance: string; currency: string }>
+  manualImportTotal?: number
   totalOrders: number
   currentPage: number
   totalPages: number
@@ -135,12 +142,19 @@ export function decideInitialImportOutcome(input: {
   return input.errorCount > 0 && !madeProgress ? 'failed' : 'complete'
 }
 
+/** How many manual-import orders the progress record lists by name; the rest are counted and live under Sync > Exceptions. */
+export const MANUAL_IMPORT_REPORT_CAP = 200
+/** How many of them the one-line completion message names. */
+const MANUAL_IMPORT_MESSAGE_NAMES = 10
+
 const INITIAL_PROGRESS: InitialImportProgress = {
   status: 'idle',
   message: '',
   activeOrdersImported: 0,
   activeOrdersSkipped: 0,
   ordersBlocked: 0,
+  manualImportOrders: [],
+  manualImportTotal: 0,
   totalOrders: 0,
   currentPage: 0,
   totalPages: 0,
@@ -179,6 +193,7 @@ export async function startInitialImport(): Promise<void> {
 
   const progress: InitialImportProgress = {
     ...INITIAL_PROGRESS,
+    manualImportOrders: [],
     status: 'running',
     message: 'Preparing active order import\u2026',
   }
@@ -378,6 +393,22 @@ export async function runInitialImport(
           // the pass. So by this line the order is not lost: it is in the queue the fifteen-minute
           // drain re-reads, and under Sync > Exceptions, and the cursor may move past it.
           progress.ordersBlocked = (progress.ordersBlocked ?? 0) + 1
+          if (importResult.manualImport) {
+            const note = importResult.manualImport
+            progress.manualImportTotal = (progress.manualImportTotal ?? 0) + 1
+            const list = progress.manualImportOrders ?? (progress.manualImportOrders = [])
+            if (list.length < MANUAL_IMPORT_REPORT_CAP) {
+              list.push({
+                orderNumber: String(order.number),
+                reason: note.kind === 'credit_reconcile'
+                  ? 'store credit does not reconcile with the order total'
+                  : 'order total is below its lines, tax and shipping with no credit to explain it',
+                difference: note.difference,
+                tolerance: note.tolerance,
+                currency: note.currency,
+              })
+            }
+          }
         } else if (importResult.success) {
           progress.activeOrdersSkipped++
         } else {
@@ -493,7 +524,15 @@ export async function runInitialImport(
     if (progress.activeOrdersImported > 0) parts.push(`${progress.activeOrdersImported} active orders imported`)
     if (progress.activeOrdersSkipped > 0) parts.push(`${progress.activeOrdersSkipped} already imported`)
     if ((progress.ordersBlocked ?? 0) > 0) {
-      parts.push(`${progress.ordersBlocked} blocked and listed under Sync > Exceptions (they import by themselves once the cause is fixed)`)
+      const manual = progress.manualImportTotal ?? 0
+      const selfClearing = (progress.ordersBlocked ?? 0) - manual
+      if (selfClearing > 0) parts.push(`${selfClearing} blocked and listed under Sync > Exceptions (they import by themselves once the cause is fixed)`)
+      if (manual > 0) {
+        const named = (progress.manualImportOrders ?? []).slice(0, MANUAL_IMPORT_MESSAGE_NAMES)
+          .map((o) => `#${o.orderNumber} (${o.reason}; difference ${o.difference} ${o.currency})`)
+        const more = manual - named.length
+        parts.push(`${manual} need a MANUAL import, listed under Sync > Exceptions: ${named.join(', ')}${more > 0 ? `, and ${more} more` : ''}`)
+      }
     }
     if (progress.errors.length > 0) parts.push(`${progress.errors.length} errors`)
     if (parts.length === 0) parts.push('No active orders found')
