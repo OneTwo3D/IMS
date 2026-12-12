@@ -19,6 +19,7 @@ import {
   type AllocatedLevelBreakdown,
   type AllocatedLevelJournal,
   type AllocatedLevelWithheldReason,
+  type LevelItemState,
   type LevelObservationDecision,
 } from './allocated-level'
 import { parseAllocationDebitPasses, sumAllocationDebitPasses } from './allocation-debit-passes'
@@ -72,9 +73,11 @@ export type AllocatedInventoryLevelComparison = {
 }
 
 export type AllocatedInventoryGlReconciliationResult =
-  | { available: false; reason: AllocatedInventoryGlReconciliationUnavailableReason }
+  | { available: false; reason: AllocatedInventoryGlReconciliationUnavailableReason; /** The stored open item, whatever tonight's comparison could or could not do. */ openItem?: LevelItemState | null }
   | {
       available: true
+      /** The stored open item, read independently of tonight's comparison: an open difference stays reported on a night that cannot be compared. */
+      openItem?: LevelItemState | null
       balanceDate: string
       accountCode: string
       glBalance: number
@@ -94,6 +97,15 @@ function londonToday(now: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
 }
 
+/** The stored OPEN item of the configured account (read only), or null: for a night when the comparison itself failed or could not run. */
+export async function loadStoredAllocatedOpenItem(): Promise<LevelItemState | null> {
+  const connectorInfo = await getActiveAccountingConnectorInfo()
+  if (!connectorInfo) return null
+  const accountCode = (await getAccountingSettingsFor(connectorInfo.id)).allocatedInventoryAccount?.trim()
+  if (!accountCode) return null
+  return (await readLevelItems({ connector: connectorInfo.id, accountCode })).open
+}
+
 export async function loadAllocatedInventoryGlReconciliation(options?: { now?: Date; tolerance?: number; /** A WRITE: store the night's comparison on the open item. Only the scheduled check passes it. */ record?: boolean }): Promise<AllocatedInventoryGlReconciliationResult> {
   const now = options?.now ?? new Date()
   const tolerance = options?.tolerance ?? ALLOCATED_LEVEL_TOLERANCE
@@ -103,16 +115,18 @@ export async function loadAllocatedInventoryGlReconciliation(options?: { now?: D
   const settings = await getAccountingSettingsFor(connector)
   const accountCode = settings.allocatedInventoryAccount?.trim()
   if (!accountCode) return { available: false, reason: 'no_account_configured' }
+  // Every outcome below carries the stored open item, read AFTER any recording, so the gate sees it whether or not tonight could be compared.
+  const withItem = async (result: AllocatedInventoryGlReconciliationResult): Promise<AllocatedInventoryGlReconciliationResult> => ({ ...result, openItem: (await readLevelItems({ connector, accountCode })).open })
   const currency = await getBaseCurrencyCode()
 
   let snapshot
   try {
     snapshot = await findLatestConfiguredAccountBalanceSnapshot({ connector, accountCode, balanceDate: now, currency })
   } catch (error) {
-    if (error instanceof AccountBalanceMovementWithheldError) return { available: false, reason: unavailableReason(error.reason) }
+    if (error instanceof AccountBalanceMovementWithheldError) return withItem({ available: false, reason: unavailableReason(error.reason) })
     throw error
   }
-  if (!snapshot) return { available: false, reason: 'no_gl_snapshot' }
+  if (!snapshot) return withItem({ available: false, reason: 'no_gl_snapshot' })
 
   const balanceDate = balanceDateString(snapshot.balanceDate)
   const glBalance = Math.round(Number(snapshot.amountBase) * 100) / 100
@@ -120,20 +134,20 @@ export async function loadAllocatedInventoryGlReconciliation(options?: { now?: D
   const base = { available: true as const, balanceDate, accountCode, glBalance: Number(snapshot.amountBase), glProvenance: glLegProvenance(snapshot), producerHold, negative: glBalance < -0.005 }
 
   // A balance older than yesterday in London describes a past the ledger has since moved on from: the next pull compares it.
-  if (balanceDate < addDays(londonToday(now), -1)) return { ...base, withheld: { reason: 'balance_stale', detail: `the latest balance is for ${balanceDate}` } }
+  if (balanceDate < addDays(londonToday(now), -1)) return withItem({ ...base, withheld: { reason: 'balance_stale', detail: `the latest balance is for ${balanceDate}` } })
 
   const computed = await computeAllocatedLevel({ connector, accountCode, balanceDate, fetchedAt: snapshot.fetchedAt })
-  if (computed.kind === 'withheld') return { ...base, withheld: { reason: computed.reason, detail: computed.detail } }
+  if (computed.kind === 'withheld') return withItem({ ...base, withheld: { reason: computed.reason, detail: computed.detail } })
 
   const difference = Math.round((glBalance - computed.expected) * 100) / 100
   const details = { balanceDate, producerHold, breakdown: computed.breakdown, uncertainJournals: computed.uncertainJournals, glProvenance: base.glProvenance }
   const decision = options?.record
     ? await recordAllocatedLevelObservation({ connector, accountCode, balanceDate, glBalance, expected: computed.expected, details, now, tolerance })
     : decideLevelObservation({ difference, balanceDate, tolerance, ...(await readLevelItems({ connector, accountCode })) })
-  return {
+  return withItem({
     ...base,
     level: { expected: computed.expected, glBalance, difference, tolerance, beyondTolerance: Math.abs(difference) > tolerance, breakdown: computed.breakdown, uncertainJournals: computed.uncertainJournals, decision },
-  }
+  })
 }
 
 function unavailableReason(reason: AccountBalanceMovementWithheldReason): AllocatedInventoryGlReconciliationUnavailableReason {

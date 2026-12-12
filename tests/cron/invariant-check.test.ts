@@ -542,7 +542,7 @@ test('every named warning code exists as a warning in the domain it is read from
   for (const code of NOTIFIABLE_WARNING_CODES) {
     const at = sources.indexOf(`code: '${code}'`)
     assert.ok(at > 0, `${code} is emitted`)
-    assert.match(sources.slice(Math.max(0, at - 160), at), /severity: 'warning'/, `${code} is a warning`)
+    assert.match(sources.slice(Math.max(0, at - 160), at), /severity: ('warning'|ALLOCATED_LEVEL_DIFFERENCE_SEVERITY)/, `${code} is a warning (or the one severity constant for the Allocated level difference, pinned warning until the operator UI lands)`)
   }
 })
 
@@ -587,6 +587,8 @@ test('the named warning list is exactly the reviewed codes', () => {
     'allocated_inventory_check_failed',
     'allocated_inventory_check_unavailable',
     'allocated_inventory_comparison_withheld',
+    'allocated_inventory_foreign_posting_while_held',
+    'allocated_inventory_level_difference',
     'allocated_inventory_residue_check_failed',
     'allocated_inventory_shipped_order_residue',
     'refund_missing_credit_note_sync',

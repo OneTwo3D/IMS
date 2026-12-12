@@ -54,7 +54,7 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
     logIds.push(row.id)
     return row.id
   }
-  const order = async (label: string, debit: number, logId: string, relief?: { amount: number; logId: string; shippedLongAgo?: boolean }) => {
+  const order = async (label: string, debit: number, logId: string, relief?: { amount: number; logId: string; shippedLongAgo?: boolean; status?: string }) => {
     const row = await db.salesOrder.create({
       data: {
         orderNumber: `${RUN}-${label}`, status: 'COMPLETED', currency: 'GBP', subtotalForeign: 10, totalForeign: 12, subtotalBase: 10, totalBase: 12,
@@ -66,7 +66,7 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
     orderIds.push(row.id)
     if (relief) {
       const wh = await db.warehouse.findFirst({ select: { id: true } }) ?? await db.warehouse.create({ data: { name: `w ${RUN}`, code: `W${RUN}` }, select: { id: true } })
-      await db.shipment.create({ data: { orderId: row.id, warehouseId: wh.id, status: 'SHIPPED', shipmentJournalDate: new Date(Date.now() - (relief.shippedLongAgo ? 400 : 1) * 86_400_000), allocatedReliefAmount: relief.amount, allocatedReliefSyncLogId: relief.logId, allocatedReliefConnector: 'xero', allocatedReliefAccountCode: CODE } as never })
+      await db.shipment.create({ data: { orderId: row.id, warehouseId: wh.id, status: (relief.status ?? 'SHIPPED') as never, shipmentJournalDate: new Date(Date.now() - (relief.shippedLongAgo ? 400 : 1) * 86_400_000), allocatedReliefAmount: relief.amount, allocatedReliefSyncLogId: relief.logId, allocatedReliefConnector: 'xero', allocatedReliefAccountCode: CODE } as never })
     }
   }
   const ok = await journal('SYNCED', '2031-05-09T23:00:00Z')
@@ -76,12 +76,14 @@ test('[db] level: order amounts read per journal (lifetime), the open item is ca
   const lateRead = await journal('SYNCED', '2031-05-11T03:00:00Z') // posted after the balance was read
   await order('unshipped', 100, ok)                                          // no shipment: open 100 on an unshipped order
   await order('spread', 100, ok, { amount: 90, logId: okRelief, shippedLongAgo: true }) // a shipped-order spread, journaled 400 days ago: still read, 10 (but its lines are empty so it reads as unshipped)
+  const okRelief2 = await journal('SYNCED', '2031-05-09T23:40:00Z')
+  await order('journaledNotShipped', 50, ok, { amount: 20, logId: okRelief2, status: 'PACKED' }) // journaled by Group B though not SHIPPED (M5): its relief counts, 30 left
   await order('queued', 40, queued)
   await order('shadowed', 30, shadowed)
   await order('late', 20, lateRead)
   const after = await lvl.scanOrderLevel({ balanceDate: BALANCE_DATE, fetchedAt, batchSize: 2 }) // pages of 2 over many orders
   const added = Math.round((after.openOnUnshippedOrders + after.shippedSpread - before.openOnUnshippedOrders - before.shippedSpread) * 100) / 100
-  assert.equal(added, 110, 'only the two proven postings count: 100 (unshipped) + 10 (the order that shows 90 relieved of 100)')
+  assert.equal(added, 140, 'only the proven postings count: 100 (unshipped) + 10 (90 relieved of 100) + 30 (a journaled, not SHIPPED shipment relieves 20 of 50)')
   assert.equal(after.journalsLeftOut - before.journalsLeftOut, 3, 'the queued, shadowed and late debits are left out and counted')
 
   // Hand postings: by posting date and by the instant against the balance read.

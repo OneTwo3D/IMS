@@ -6,7 +6,8 @@ import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 import { LEDGER_STANDING_SELECT, SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { loadInventoryGlReconciliation } from '@/lib/domain/accounting/inventory-gl-reconciliation'
-import { loadAllocatedInventoryGlReconciliation, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
+import type { LevelItemState } from '@/lib/domain/accounting/allocated-level'
+import { loadAllocatedInventoryGlReconciliation, loadStoredAllocatedOpenItem, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
@@ -1717,14 +1718,14 @@ export function inventoryGlReconciliationFinding(
 }
 
 /**
- * SEVERITY OF THE LEVEL DIFFERENCE. The one place it is set, so the change that restored it is one line to review.
+ * SEVERITY OF THE LEVEL DIFFERENCE. The one place it is set.
  *
- * It was held at 'warning' while the Allocated Inventory check could only compare a day's movement, which could not tell a benign gap from a
- * real one and showed a real drift for one night only. The level reconciliation has an expected level that includes the by-design spread and the
- * recorded hand postings, and it carries an unexplained difference forward as an open item until an operator acknowledges it, so the gate can
- * no longer miss it and no longer cries wolf: it blocks the go-live gate again.
+ * It is a WARNING for now and becomes 'critical' (blocking the go-live gate) the day the operator UI for acknowledging a difference and recording
+ * a hand posting lands: a gate-blocking finding nobody can clear from the application has no remedy. Everything else about it is already as it
+ * will be: the expected level includes the by-design spread and the recorded hand postings, and an unexplained difference is carried forward as an
+ * open item until an operator acknowledges it, so it cannot show once and vanish. Changing this one line (and its pin test) restores critical.
  */
-export const ALLOCATED_LEVEL_DIFFERENCE_SEVERITY = 'critical' as const
+export const ALLOCATED_LEVEL_DIFFERENCE_SEVERITY = 'warning' as const
 
 /**
  * ACC-M6: findings for the Allocated Inventory account read ON ITS OWN (the Inventory reconciliation only sees it added to Inventory), as a
@@ -1735,8 +1736,11 @@ export const ALLOCATED_LEVEL_DIFFERENCE_SEVERITY = 'critical' as const
 export function allocatedInventoryReconciliationFindings(
   reconciliation: AllocatedInventoryGlReconciliationResult,
   residue: ShippedOrderAllocatedResidueScan | null,
+  /** The stored open item, for a night when the comparison could not even run (the check failed): it is reported whatever tonight did. */
+  storedOpenItem?: LevelItemState | null,
 ): AccountingInvariantFinding[] {
   const findings: AccountingInvariantFinding[] = []
+  let openReported = false
   if (!reconciliation.available) {
     if (reconciliation.reason !== 'no_account_configured') {
       findings.push({
@@ -1757,6 +1761,7 @@ export function allocatedInventoryReconciliationFindings(
         tolerance: level.tolerance, breakdown: b, uncertainJournals: level.uncertainJournals.slice(0, 50), glProvenance: reconciliation.glProvenance, producerHold: reconciliation.producerHold,
       }
       if (d.kind === 'open') {
+        openReported = true
         const standing = d.withinToleranceNow
           ? `The difference is back within the tolerance (${level.difference.toFixed(2)}) but the item stays open until an operator acknowledges it.`
           : `Difference ${level.difference.toFixed(2)} (ledger ${level.glBalance.toFixed(2)} against expected ${level.expected.toFixed(2)}).`
@@ -1801,6 +1806,17 @@ export function allocatedInventoryReconciliationFindings(
         details: { balanceDate: reconciliation.balanceDate, reason: w.reason, glBalance: reconciliation.glBalance },
       })
     }
+  }
+  // An item that is still open is reported on EVERY night, including one on which the level could not be compared, was unavailable or failed.
+  const carried = reconciliation.openItem ?? storedOpenItem ?? null
+  if (carried && !openReported) {
+    const hold = (carried.details as { producerHold?: boolean } | null)?.producerHold === true
+    findings.push({
+      severity: ALLOCATED_LEVEL_DIFFERENCE_SEVERITY,
+      code: hold ? 'allocated_inventory_foreign_posting_while_held' : 'allocated_inventory_level_difference',
+      message: `An Allocated Inventory difference stays OPEN (since ${carried.firstBalanceDate}, last compared ${carried.lastBalanceDate}: ledger ${carried.glBalance.toFixed(2)} against expected ${carried.expectedBalance.toFixed(2)}, difference ${carried.difference.toFixed(2)}, peak ${carried.peakAbsDifference.toFixed(2)}) and tonight's comparison could not confirm or clear it. Only an operator's acknowledgement closes it`,
+      details: { itemId: carried.id, firstBalanceDate: carried.firstBalanceDate, lastBalanceDate: carried.lastBalanceDate, glBalance: carried.glBalance, expectedBalance: carried.expectedBalance, difference: carried.difference, peakAbsDifference: carried.peakAbsDifference, observationCount: carried.observationCount, comparedTonight: false },
+    })
   }
   if (residue && residue.total > 0) {
     const spreadOrders = residue.total - residue.unshippedOrders
@@ -1855,6 +1871,7 @@ export async function runAccountingInvariantReport(options: {
   // ACC-M6: the Allocated Inventory account on its own. Two separate reads: a failure of either is a NOTIFIABLE warning of its own (never silent),
   // and one failing does not hide the other.
   let allocatedReconciliation: AllocatedInventoryGlReconciliationResult | null = null
+  let storedAllocatedItem: LevelItemState | null = null
   try {
     allocatedReconciliation = await loadAllocatedInventoryGlReconciliation({ record: options.recordAllocatedLevel === true })
   } catch (error) {
@@ -1866,8 +1883,10 @@ export async function runAccountingInvariantReport(options: {
   } catch (error) {
     findings.push({ severity: 'warning', code: 'allocated_inventory_residue_check_failed', message: 'the shipped-order Allocated Inventory residue scan could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
   }
+  // The check failed outright: the stored open item is still read on its own, so a failed night cannot hide an open difference.
+  if (!allocatedReconciliation) storedAllocatedItem = await loadStoredAllocatedOpenItem().catch(() => null)
   if (allocatedReconciliation) findings.push(...allocatedInventoryReconciliationFindings(allocatedReconciliation, allocatedResidue))
-  else if (allocatedResidue) findings.push(...allocatedInventoryReconciliationFindings({ available: false, reason: 'no_account_configured' }, allocatedResidue))
+  else if (allocatedResidue || storedAllocatedItem) findings.push(...allocatedInventoryReconciliationFindings({ available: false, reason: 'no_account_configured' }, allocatedResidue, storedAllocatedItem))
   // ACC-M12: a transfer with an unvalued dispatch or receipt movement is left out of the comparison (and the date is not swept), and
   // named on its own finding, so one legacy transfer cannot switch the whole reconciliation off.
   if (inventoryReconciliation.available && inventoryReconciliation.unvaluedTransitTransfers?.length) {

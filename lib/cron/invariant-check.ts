@@ -35,7 +35,7 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *  - refund_missing_credit_note_sync / refund_missing_reversal_sync: refund money not yet mirrored in the ledger.
  *  - refund_reversal_record_undecidable: a refund that still owes accounting and must be decided by hand.
  *  - allocated_inventory_*: the Allocated Inventory cost spread on shipped orders, a comparison that could not be made, or a check that failed.
- *    (A level difference or a foreign posting while the producer hold stands is CRITICAL, so it is notified as a critical finding, not here.)
+ *    A level difference (and a foreign posting while the producer hold stands) is a warning until the operator UI lands, then critical; it notifies here meanwhile.
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
  */
@@ -48,6 +48,8 @@ export const NOTIFIABLE_WARNING_CODES: readonly string[] = [
   'refund_reversal_record_undecidable',
   'allocated_inventory_shipped_order_residue',
   'allocated_inventory_comparison_withheld',
+  'allocated_inventory_level_difference',
+  'allocated_inventory_foreign_posting_while_held',
   'allocated_inventory_check_unavailable',
   'allocated_inventory_check_failed',
   'allocated_inventory_residue_check_failed',
