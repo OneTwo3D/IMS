@@ -1419,6 +1419,8 @@ test('[unmark] reverses a mark: suppression cleared, row reopened, cancelled row
   assert.equal(refusals[0]!.resolution, null)
   assert.equal(refusals[0]!.resolvedBy, null)
   assert.equal(refusals[0]!.resolutionNote, null)
+  assert.equal(refusals[0]!.handPostClaimedBy, 'user-1', 'H1: the reopened row is claimed by the unmarking user')
+  assert.ok(refusals[0]!.handPostClaimedAt, 'H1: with a claim stamp')
   assert.equal(syncRows[0]!.status, 'CANCELLED', 'owner ruling: the cancelled row is NOT revived')
   assert.ok(permissionsAsked.includes('fresh:sync'), 'same fresh permission as the mark')
   assert.equal(locks.length >= 3, true, 'taken under the per-posting-key lock')
@@ -1468,4 +1470,33 @@ test('[unmark] a user without the permission (fresh sign-in denied) is refused a
   const result = await unmark('u4')
   assert.equal((result as { freshAuthRequired?: boolean }).freshAuthRequired, true)
   assert.deepEqual(refusals[0], before)
+})
+
+test('[unmark] H1: unmark -> claimed by the unmarker -> enqueue refused -> Release -> enqueue allowed; and unmark -> re-mark by the same user needs no separate claim', async () => {
+  const { readPostingSuppression } = await import('@/lib/domain/accounting/posting-suppression')
+  const r = refusal('u5', 'stock_receipt_journal')
+  refusals.push(r)
+  const key = { type: r.type, referenceType: r.referenceType, referenceId: r.referenceId, scope: r.scope }
+  const client = { accountingPostingRefusal: refusalTable } as never
+  assert.equal(ok(await mark('u5', 'x')), true)
+  assert.equal((await readPostingSuppression(client, key)).suppressed, true, 'PRECONDITION: handled_by_hand')
+
+  assert.equal(ok(await unmark('u5')), true)
+  assert.equal(refusals[0]!.resolvedAt, null)
+  const held = await readPostingSuppression(client, key)
+  assert.deepEqual({ suppressed: held.suppressed, basis: (held as { basis?: string }).basis, by: (held as { by?: string | null }).by },
+    { suppressed: true, basis: 'hand_post_claim', by: 'user-1' }, 'the enqueue guard refuses it exactly as for a normal claim')
+
+  assert.equal(ok(await releaseClaim('u5')), true)
+  assert.equal(refusals[0]!.handPostClaimedAt, null)
+  assert.equal((await readPostingSuppression(client, key)).suppressed, false, 'after Release IMS may queue it again')
+
+  // The other branch: unmark, then re-mark by the same user with NO separate claim step.
+  refusals.push(refusal('u6', 'stock_receipt_journal'))
+  assert.equal(ok(await mark('u6', 'y')), true)
+  assert.equal(ok(await unmark('u6')), true)
+  assert.equal(refusals[1]!.handPostClaimedBy, 'user-1')
+  assert.equal(ok(await markOnly('u6', 'y again')), true, 're-mark succeeds on the claim the unmark left')
+  assert.ok(refusals[1]!.resolvedAt && refusals[1]!.suppressedAt, 'handled and suppressed again')
+  assert.equal(refusals[1]!.handPostClaimedAt, null, 'and the mark gave the claim back, as always')
 })

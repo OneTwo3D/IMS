@@ -123,11 +123,12 @@ export const ACCOUNTING_POSTING_HAND_POST_CLAIM_LONGEST_HELD_DETAIL =
 
 /**
  * Owner ruling Q5 (2026-10-01): the UNMARK dialog and toast. States only what the action does at the moment it
- * runs (the "no predictions" rule of hand-post-instruction.ts): the queued rows the mark cancelled are NOT
- * revived, and reviving them is a separate operator decision.
+ * runs (the "no predictions" rule of hand-post-instruction.ts): the posting goes back to "taken for hand posting"
+ * by the person unmarking, so IMS does not post it; queued rows the mark cancelled stay cancelled.
  */
 export const UNMARK_HANDLED_WARNING =
-  'Use this only if the posting was marked handled by mistake. It reverses the handled status and shows the refusal as outstanding again. '
-  + 'Queued rows the mark cancelled remain cancelled and nothing is queued by this action; reviving a cancelled row is a separate action in the accounting sync log. '
+  'Use this only if the posting was marked handled by mistake. It reverses the handled status and shows the refusal as outstanding again, '
+  + 'and the posting goes back to "taken for hand posting" by you: IMS does not post it while you hold it. '
+  + 'Cancelled sync entries remain cancelled and are not revived; the posting is queued again only after you Release it. '
   + 'Check the ledger first: if the posting IS in the ledger, leave it marked.'
-export const UNMARKED_TOAST = 'Unmarked. The refusal is outstanding again. Cancelled rows were not revived.'
+export const UNMARKED_TOAST = 'Unmarked. The posting is taken for hand posting by you again, and IMS does not post it while you hold it. Cancelled sync entries were not revived.'

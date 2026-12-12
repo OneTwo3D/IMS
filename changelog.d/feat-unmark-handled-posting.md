@@ -1,4 +1,5 @@
 ### Unmark a refused posting that was marked handled by mistake (exception inbox)
 - New **Unmark** button on the "Refused postings resolved in the last 30 days" list of Sync > Exceptions, for rows marked as handled. After a confirmation it clears the suppression and reopens the refusal, under the same per-posting lock the mark takes, and logs who reversed it. Same permission as marking.
-- Queued rows the mark cancelled are NOT revived (owner ruling): reviving one is a separate action, and the next normal attempt to post is judged afresh. Unmarking a row that is not marked is refused with a clear message.
+- The reopened posting goes back to **taken for hand posting** by the person who unmarked it, so IMS keeps standing back: it will not queue or post it (no duplicate in Xero if the mark was right) unless that person marks it handled again or presses **Release**. If the posting IS in the ledger, leave it marked.
+- Cancelled sync entries stay cancelled (owner ruling; a cancellation is never revived). IMS only queues the posting again after you Release it. Unmarking a row that is not marked is refused with a clear message.
 - Tests: concurrency tier (mark, unmark, re-raise, race on the lock) and the mark-handled unit suite.

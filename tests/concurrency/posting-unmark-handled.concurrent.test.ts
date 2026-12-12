@@ -87,7 +87,8 @@ test('[unmark] mark -> unmark: suppression cleared, row reopened, cancelled rows
     assert.equal(reopened.resolution, null)
     assert.equal(reopened.resolvedBy, null)
     assert.equal(reopened.resolutionNote, null)
-    assert.equal(reopened.handPostClaimedAt, null)
+    assert.ok(reopened.handPostClaimedAt, 'H1: reopened CLAIMED, so IMS stands back')
+    assert.equal(reopened.handPostClaimedBy, 'op-B', 'H1: held by the unmarking user')
 
     // Owner ruling: the cancelled row is NOT revived.
     const stillCancelled = await db.accountingSyncLog.findUniqueOrThrow({ where: { id: pending.id }, select: { status: true } })
@@ -101,9 +102,13 @@ test('[unmark] mark -> unmark: suppression cleared, row reopened, cancelled rows
     const raised = await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
     assert.equal(raised.resolvedAt, null)
     assert.ok(raised.refusedCount > countBefore, 'and counted')
-    // ... and an enqueue is no longer refused as handled-by-hand.
+    // ... and an enqueue is still refused while the unmarker holds the posting (H1) ...
+    assert.equal(await enqueue(db, createAccountingSyncLogRow, referenceId), null, 'H1: enqueue refused while claimed by the unmarker')
+    // ... until it is Released, the existing warned and audited act.
+    const released = await db.$transaction((tx) => mark.releasePostingHandPostClaim(tx as never, { id }), TX)
+    assert.equal(released.ok, true)
     const queued = await enqueue(db, createAccountingSyncLogRow, referenceId)
-    assert.ok(queued, 'the unmarked key is no longer suppressed')
+    assert.ok(queued, 'after Release the unmarked key is no longer suppressed')
   })
 
 test('[unmark] unmark of a row that is not marked is a clear error and writes nothing',
@@ -146,13 +151,43 @@ test('[unmark] two concurrent unmarks reopen the row once; a concurrent unmark a
     assert.equal(results.filter((r) => r.ok).length, 1, 'exactly one unmark wins')
     assert.equal(results.filter((r) => !r.ok && r.code === 'not_marked').length, 1, 'the other finds nothing marked (it queued on the lock and read the committed state)')
 
-    // Unmark racing a fresh claim+mark cycle: whatever order the lock yields, the end state is one of the two
-    // consistent ones (never resolved with the suppression missing, never reopened with it set).
-    await Promise.all([
+    // The winner of that race holds the reopened row (H1); the loser holds nothing. Re-mark it as the holder.
+    const winner = results[0].ok ? 'op-B' : 'op-C'
+    assert.equal((await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })).handPostClaimedBy, winner, 'the unmark that won holds the claim')
+    const remarked = await db.$transaction((tx) => mark.markPostingHandled(tx as never, { id, userId: winner, note: null }), TX)
+    assert.equal(remarked.ok, true, 'the holder re-marks without a separate claim')
+
+    // Unmark racing a claim by the SAME user (H1: the unmark reopens the row claimed by its user). Which side the
+    // lock admits first is not controlled, so the assertion follows the winner and the END STATE is the same:
+    //   claim won  -> the row was still marked, the claim is refused 'already_resolved', then the unmark
+    //                 reopens it claimed by op-A;
+    //   unmark won -> the unmark reopens it claimed by op-A, and the claim is the idempotent re-take (ok).
+    const [claimRace, unmarkRace] = await Promise.all([
       db.$transaction((tx) => mark.claimPostingForHandPosting(tx as never, { id, userId: 'op-A' }), TX),
+      db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-A' }), TX),
+    ])
+    assert.equal(unmarkRace.ok, true, 'the unmark succeeds whichever side wins the lock')
+    if (!claimRace.ok) {
+      assert.equal(claimRace.code, 'already_resolved', 'claim lost the lock: it saw the still-marked (resolved) row')
+    }
+    const afterRace = await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
+    assert.equal(afterRace.resolvedAt, null)
+    assert.equal(afterRace.suppressedAt, null)
+    assert.equal(afterRace.handPostClaimedBy, 'op-A', 'either way the row ends held by the unmarker')
+    assert.ok(afterRace.handPostClaimedAt)
+
+    // The same race with a DIFFERENT user's claim can never win: it is refused whichever side is first.
+    const markedAgain = await db.$transaction((tx) => mark.markPostingHandled(tx as never, { id, userId: 'op-A', note: null }), TX)
+    assert.equal(markedAgain.ok, true, 'a re-mark by the holder needs no separate claim')
+    const [otherClaim, unmarkB] = await Promise.all([
+      db.$transaction((tx) => mark.claimPostingForHandPosting(tx as never, { id, userId: 'op-C' }), TX),
       db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' }), TX),
     ])
-    const marker = await db.$transaction((tx) => mark.markPostingHandled(tx as never, { id, userId: 'op-A', note: null }), TX)
+    assert.equal(unmarkB.ok, true)
+    assert.equal(otherClaim.ok, false, 'another operator cannot claim the row in either order')
+    assert.ok(['already_resolved', 'claimed_by_other'].includes((otherClaim as { code: string }).code))
+    assert.equal((await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })).handPostClaimedBy, 'op-B', 'the unmarker holds it')
+    const marker = await db.$transaction((tx) => mark.markPostingHandled(tx as never, { id, userId: 'op-B', note: null }), TX)
     assert.equal(marker.ok, true)
     const [u1, u2] = await Promise.all([
       db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' }), TX),

@@ -2795,8 +2795,9 @@ export async function markAccountingPostingRefusalHandledAction(id: string, note
 /**
  * UNMARK a refused posting that was marked handled by mistake (owner ruling Q5, 2026-10-01). Same permission
  * as the mark (fresh `sync`). The work — clearing the suppression and reopening the row under the posting
- * key's lock — is lib/domain/accounting/posting-mark-handled.ts. It does NOT revive the queued rows the mark
- * cancelled: they stay cancelled, and the next normal attempt to post is judged afresh.
+ * key's lock — is lib/domain/accounting/posting-mark-handled.ts. The row is reopened HELD by the unmarking user
+ * (a hand-posting claim), so IMS keeps standing back until they re-mark it or Release it. It does NOT revive
+ * the queued rows the mark cancelled: they stay cancelled.
  */
 export async function unmarkAccountingPostingRefusalHandledAction(id: string): Promise<MutationResult> {
   try {
@@ -2822,11 +2823,12 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
       action: 'accounting_posting_refusal_unmarked_handled',
       level: 'WARNING',
       description: `${who} reversed the "marked as handled" on ${result.type} ${result.referenceType}/${result.referenceId}`
-        + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again. `
-        + 'Queued rows the mark cancelled remain cancelled; nothing was re-queued.',
+        + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
+        + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; nothing was re-queued.',
       metadata: {
         refusalId: id, kind: result.kind, unmarkedBy: session.user.id,
         markedBy: result.markedBy, markNote: result.markNote, suppressionCleared: result.wasSuppressed,
+        claimedBy: session.user.id, claimedAt: result.claimedAt.toISOString(),
       },
       resolveUser: false,
     })

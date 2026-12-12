@@ -838,10 +838,16 @@ export async function markPostingHandled(
  *      (outstanding, closed by IMS as `queued`, or already unmarked) is a clear no-op error, never a write.
  *   2. CLEARS `suppressedAt` and REOPENS the row (resolvedAt / resolution / resolvedBy / resolutionNote
  *      cleared), conditional on exactly the state read, so two submits reopen it once.
- *   3. Does NOT touch any sync row. The PENDING rows the mark cancelled stay CANCELLED: reviving them is a
- *      separate, explicit operator decision (owner ruling), and the cancellation was recorded with a
- *      source-cancelled void that is never revivable by design. The next normal attempt to post is judged
- *      afresh: it queues, or it is refused again and the refusal is recorded on the reopened row.
+ *   3. REOPENS IT *CLAIMED*, BY THE USER WHO UNMARKS (handPostClaimedAt = now, handPostClaimedBy = them), in
+ *      that same conditional write. The mark may have been right (the posting IS in the ledger), and for a
+ *      kind IMS retries on its own a reopened-but-unclaimed row would be queued and posted by the next sweep:
+ *      a duplicate. The claim is exactly what stops that, through every reader that already honours it (the
+ *      enqueue guard, the sweeps, the follow-ups, the refund retry). IMS stands back until the unmarker
+ *      re-marks it handled (a mark needs the claim they now hold) or Releases it, which is the existing
+ *      warned and audited act that lets IMS queue it again.
+ *   4. Does NOT touch any sync row. The PENDING rows the mark cancelled stay CANCELLED: cancellations are
+ *      never revivable (the cancellation was recorded with a source-cancelled void, by design), so IMS
+ *      queues the posting AFRESH, and only after a Release.
  *
  * The caller writes the ActivityLog entry naming who reversed it; `markedBy` and `markNote` are returned so
  * that entry can say whose assertion was reversed.
@@ -866,6 +872,8 @@ export type UnmarkHandledResult =
       referenceId: string
       /** Whether a suppression was actually cleared (false on a reused posting key, where the mark wrote none). */
       wasSuppressed: boolean
+      /** The reopened row is held by the unmarker (see UNMARK, point 3). */
+      claimedAt: Date
       markedBy: string | null
       markNote: string | null
     }
@@ -893,6 +901,7 @@ export async function unmarkPostingHandled(
       message: 'This posting is not marked as handled (it is outstanding, was closed by IMS, or has already been unmarked), so there is nothing to unmark.',
     }
   }
+  const now = params.now ?? new Date()
   const reopened = await tx.accountingPostingRefusal.updateMany({
     where: { id: row.id, resolvedAt: { not: null }, resolution: 'handled_manually' },
     data: {
@@ -901,9 +910,11 @@ export async function unmarkPostingHandled(
       resolvedBy: null,
       resolutionNote: null,
       suppressedAt: null,
-      // A resolved row cannot hold a claim (both mark exits give it back), so the claim columns are deliberately
-      // NOT written here: the claim census counts exactly the writes that clear one. The postponement record is
-      // restated so a leftover can never start the reopened episode already "in debt".
+      // A resolved row cannot hold a claim (both mark exits give it back), so there is nothing to collide with;
+      // the write TAKES the claim for the unmarker, with the same fields as `claimPostingForHandPosting`. The
+      // postponement record is restated so a leftover can never start the reopened episode already "in debt".
+      handPostClaimedAt: now,
+      handPostClaimedBy: params.userId,
       handPostDeferredCount: 0,
       handPostDeferredAt: null,
       handPostDeclineUncountedAt: null,
@@ -917,6 +928,7 @@ export async function unmarkPostingHandled(
     referenceType: row.referenceType,
     referenceId: row.referenceId,
     wasSuppressed: row.suppressedAt != null,
+    claimedAt: now,
     markedBy: row.resolvedBy,
     markNote: row.resolutionNote,
   }
