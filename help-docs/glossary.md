@@ -160,7 +160,7 @@ Closing a part-received purchase order: the unreceived balance is dropped, recei
 A second badge on a sales order showing whether it has been refunded, separate from its order status. An order can be Shipped and Partially refunded at the same time.
 
 **HS code / CN8**
-The customs commodity code for a product. The warehouse push needs a declarable 8-digit 2026 CN8 code; the HS Code Review queue (Inventory > HS Code Review) is where suggested codes are approved.
+The customs commodity code for a product. The warehouse push needs a declarable 8-digit 2026 CN8 code; the HS Code Review queue (Inventory > Products > **HS codes to review**) is where suggested codes are approved.
 
 **Save & Apply**
 The button on Settings > System > Scheduler that writes the schedule to the server. Use it once after an upgrade that adds or changes a scheduled job.
