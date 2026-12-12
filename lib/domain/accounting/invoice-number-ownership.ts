@@ -400,9 +400,9 @@ export function decideInvoiceNumberPost(params: {
       code: 'NUMBER_HELD_BY_FOREIGN_DOCUMENT',
       retryable: false,
       reason:
-        `Refusing to send the comparison draft ${invoiceNumber} for ${params.orderLabel}: the ledger already holds that number on a document IMS did not create for this attempt `
+        withLedgerCheck(`Refusing to send the comparison draft ${invoiceNumber} for ${params.orderLabel}: the ledger already holds that number on a document IMS did not create for this attempt `
         + `(${describeClaim(holder)}). It is a parallel-phase draft only (the other system's invoice is the real one): do NOT link that document to the order and do NOT post anything by hand. `
-        + 'Cancel this sync row, or void the document in the accounting system and re-queue.',
+        + 'Cancel this sync row, or void the document in the accounting system and re-queue.'),
     }
   }
   if (owned && owned === holder.invoiceId) {
