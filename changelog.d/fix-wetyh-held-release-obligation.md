@@ -1,3 +1,0 @@
-### Permanent held-invoice release refusals now reach the exception inbox (WooCommerce import / accounting)
-- A held WooCommerce sales invoice that can never be released (its parked payload cannot be read, or it does not record which accounting connector's chart it was built from) now records an outstanding item in the posting-refusal exception inbox, as the recoverable refusal already did. Before, only a log line and a warning were written, so the more permanent debt was missing from the inbox.
-- The wording no longer says to "queue the sales invoice from the order", an action IMS does not offer: it says plainly that IMS cannot queue the invoice, and that a person raises it by hand in the ledger and marks the item handled.

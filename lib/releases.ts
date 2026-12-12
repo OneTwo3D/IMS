@@ -14,6 +14,27 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.15.0',
+    date: '2026-12-12',
+    title: 'First load can read Qoblex through its API, Allocated Inventory is reconciled on its own, and several accounting fixes',
+    summary: 'Release with no operator actions and no migrations. First load can pull a Qoblex snapshot through its API, the daily accounting check reconciles Allocated Inventory separately, gift-card lines post on No VAT, and three accounting fixes make failures visible instead of silent.',
+    userMessage: 'IMS 5.15 adds a read-only command that pulls the first-load data from the Qoblex API instead of hand-downloaded CSVs, and the daily accounting check now reports problems on the Allocated Inventory account as warnings. Gift-card lines from WooCommerce now post to Xero on No VAT. A failed realised-FX journal now shows in the Activity log, and permanent held-invoice release refusals now appear in the exception inbox. No migrations and nothing to do on deploy.',
+    userHighlights: [
+      'First load: new read-only Qoblex snapshot command replaces the by-hand CSV download; the CSV path remains as a fallback.',
+      'Accounting check: Allocated Inventory is reconciled on its own and reports warnings only; nothing is posted.',
+      'Gift-card (multi-purpose voucher) order lines with no tax rate post to Xero on No VAT.',
+      'A failed realised-FX journal is logged at ERROR in the Activity log, and permanent held-invoice release refusals reach the exception inbox.',
+    ],
+    technicalHighlights: [
+      'npm run first-load:qoblex-snapshot: GET-only, paced to 30 requests per 60 seconds, completeness and point-in-time checks, new QOBLEX_API_URL and QOBLEX_API_KEY (first load only).',
+      'Allocated Inventory daily check: allocated_inventory_negative, _gl_subledger_mismatch, _comparison_withheld, _stalled and _shipped_order_residue, all notifiable warnings, none critical.',
+      'Credit-note settlement probe: unresolved negative refund readings widen the interval instead of inverting it.',
+      'Realised-FX journal enqueue failures are logged; refund COGS reversal enqueue is pinned to the connector its account codes came from.',
+      'Permanent held-release refusals record an item in the posting-refusal exception inbox.',
+      'No migrations.',
+    ],
+  },
+  {
     version: '5.14.0',
     date: '2026-12-11',
     title: 'Report dates are labelled and measured in London days, and statistics pages show a title, the period and an empty-state message',

@@ -10,6 +10,48 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.15.0 - 2026-12-12
+
+No operator actions and no migrations in this release.
+
+### First load reads Qoblex through its API (first load)
+
+- New `npm run first-load:qoblex-snapshot`: a separate, read-only command (GET requests only, enforced in the client and by a test) that pulls products, stock per warehouse, bundles and BOMs, open purchase order lines and supplier contacts from the Qoblex API and writes the four native export files, the column maps, a `first-load:prepare` run manifest and a provenance record (source, pull time, per-endpoint counts, SHA-256 of every file). Qoblex is no longer a by-hand CSV download.
+- Every closed-list rule and refusal of the CSV path still applies, because the API data is rendered into the export's own layout and read by the same maps; a test runs equivalent synthetic data through both paths and requires the same report and byte-identical import files. The by-hand exports remain a supported fallback.
+- Paced to Qoblex's 30 requests per 60 seconds, 429 and 5xx retried with bounded backoff, the key sent only in its header and never printed or written, and only to an allowlisted origin. New `QOBLEX_API_URL` and `QOBLEX_API_KEY` (first load only, never read by the running app).
+- Completeness and point in time: every list is sorted by id and refused unless it adds up exactly; the variant list is proved complete per product against the product overview; the pull is refused if anything in Qoblex changed while it ran.
+- Differences from the hand export, reported rather than hidden: no cost with stock is written as a blank cost (refused as `MISSING_UNIT_COST`; the owner confirms genuinely costless SKUs with `--zero-cost-skus`), and the API lists every bundle and bill of materials.
+
+Docs: first-load-input-spec.md ("Qoblex snapshot command", intro and quick start), first-load-apply.md, `.env.example` and docs/agent/env-vars.md updated.
+
+### Gift-card lines post on No VAT (WooCommerce import / Xero)
+
+- A WooCommerce order line the storefront plugin marks as a multi-purpose voucher / gift card (`_o3d_is_voucher` = yes) that carries no tax rate and no tax now posts to Xero on No VAT (`NONE`), as a multi-purpose voucher is not a supply for VAT when it is issued. Before, such a line took the order's default tax code, so Xero could add VAT to it. A gift card that names a WooCommerce tax rate, and every other goods line, is unchanged.
+
+Docs: none — an import fix that matches the existing voucher ruling; no screen, setting or workflow changes.
+
+### Allocated Inventory is reconciled on its own (accounting, advisory)
+
+- The daily accounting check now reads the Allocated Inventory account separately from Inventory and reports a negative balance (`allocated_inventory_negative`), a window's movement in Xero that the journals IMS posted do not explain (`allocated_inventory_gl_subledger_mismatch`), a comparison that could not be made or has stalled (`allocated_inventory_comparison_withheld`, `_stalled`), an unavailable check, and shipped orders that still hold an Allocated Inventory amount (`allocated_inventory_shipped_order_residue`). **All are notifiable warnings, none critical, until the full level reconciliation of the account lands.** Journals held for another system are never counted and the check stands down while the producer hold is in force. Report only: nothing is posted and no existing posting changed.
+
+### A failed realised-FX journal is no longer lost silently (payments, bill payments, refunds)
+
+- Recording a customer payment or marking a supplier bill paid keeps the payment (as before) when the realised FX gain/loss journal cannot be queued, but a thrown failure there used to disappear with no warning, so the gain or loss never reached the ledger unseen. It is now written to the Activity log at ERROR (tag accounting) saying nothing was queued and the journal must be raised by hand, the same as a declined journal already was.
+- A refund's COGS reversal now goes through the accounting queue pinned to the connector whose chart its account codes came from, like the other pinned postings, so it is refused instead of written if that connector is no longer the active one.
+
+Docs: none — error reporting and an internal enqueue pin; no screen, setting or workflow changes.
+
+### Permanent held-invoice release refusals now reach the exception inbox (WooCommerce import / accounting)
+
+- A held WooCommerce sales invoice that can never be released (its parked payload cannot be read, or it does not record which accounting connector's chart it was built from) now records an outstanding item in the posting-refusal exception inbox, as the recoverable refusal already did. Before, only a log line and a warning were written, so the more permanent debt was missing from the inbox.
+- The wording no longer says to "queue the sales invoice from the order", an action IMS does not offer: it says plainly that IMS cannot queue the invoice, and that a person raises it by hand in the ledger and marks the item handled.
+
+### Credit-note settlement probe: unresolved negative refunds widen the interval (accounting)
+
+- An admitted unresolved negative refund reading no longer inverts the interval the Xero credit-note probe checks. The upper end now uses only the non-negative unresolved readings and the lower end subtracts the negative ones, so a note that is merely unproved is held rather than refused, and an allocation that already landed is recognised instead of stranded. Nothing newly clears: any unresolved refund still forces the proof to be withheld.
+
+Docs: none — internal probe arithmetic; no operator-visible workflow or setting changes.
+
 ## 5.14.0 - 2026-12-11
 
 No operator actions and no migrations in this release.
