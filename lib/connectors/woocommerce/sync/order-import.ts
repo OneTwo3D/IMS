@@ -905,6 +905,51 @@ export async function resolveWcInvoiceTaxTypes(params: {
   }
 }
 
+/** The reason a held invoice carries when it was parked because a line needs the reverse-charge swap and the reverse-charge sales tax type setting is empty. */
+export const WC_RC_SWAP_HOLD_REASON = 'reverse_charge_swap_not_set'
+
+/**
+ * THE OPERATOR MESSAGE for a WooCommerce order whose invoice is held because a reverse-charge line has nothing to swap to. The remedy is the setting, then a re-import (the re-import rebuilds the tax codes from the setting as it is then).
+ */
+export function wcReverseChargeSwapUnsetMessage(orderNumber: string | number): string {
+  return `WooCommerce order ${orderNumber} has a reverse-charge line, but no reverse-charge sales tax type is set (setting accounting_reverse_charge_sales_tax_type, under Settings, Accounting; typical Xero code ECOUTPUTSERVICES), `
+    + 'so the line would post on its taxable code while the reconciliation models it at 0%. '
+    + 'Set the reverse-charge sales tax type, then re-import the order from WooCommerce: the held invoice is rebuilt with the reverse-charge code and released. Nothing was sent to the accounting system and no payment was registered.'
+}
+
+/**
+ * The indexes (into `mappedLines`) of the lines that need the reverse-charge swap: the rate the line stands on NOW (a re-key's replacement, else the resolution's) is flagged reverse-charge, and the line is not one that posts on the explicit no-tax code.
+ * The same rate-and-flag read `resolveWcInvoiceTaxTypes` makes, so the lines named here are exactly the lines whose posted type the swap changes.
+ */
+export async function resolveWcReverseChargeLines(params: {
+  mappedLines: MappedLine[]
+  resolution: WcOrderTaxResolution
+  lineRateIds?: ReadonlyArray<string | null | undefined>
+}): Promise<number[]> {
+  const { mappedLines, resolution } = params
+  const lineIds = mappedLines.map((_, idx) => params.lineRateIds?.[idx] ?? resolution.lineTaxResolved[idx]?.taxRateId)
+  const ratesNow = await currentTaxRates(db, lineIds)
+  const needing: number[] = []
+  mappedLines.forEach((l, idx) => {
+    const forceNoTax = (l.isFeeLine === true ? l.forceNoTax : undefined) || l.giftCardNoTax || undefined
+    const rateNow = lineIds[idx] ? ratesNow.get(lineIds[idx]!) : undefined
+    if (!forceNoTax && (rateNow?.reverseCharge ?? resolution.lineTaxResolved[idx]?.reverseCharge) === true) needing.push(idx)
+  })
+  return needing
+}
+
+/** True when a line needs the reverse-charge swap and the setting that supplies it is empty. */
+export function wcReverseChargeSwapMissing(reverseChargeLines: ReadonlyArray<number>, reverseChargeSalesTaxType: string | null | undefined): boolean {
+  return reverseChargeLines.length > 0 && !reverseChargeSalesTaxType?.trim()
+}
+
+/** True when the EU IOSS/VOEC/DDP treatment re-typed the goods lines (a scheme or B2B zero-rate route): those lines post on the treatment's zero-rated type, so an empty swap setting changes nothing about them. */
+export function wcEuTreatmentRetypedLines(outcome: { kind: string; payload?: Record<string, unknown> }): boolean {
+  if (outcome.kind !== 'treated') return false
+  const route = (outcome.payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] as { route?: unknown } | null | undefined)?.route
+  return route === 'scheme' || route === 'b2b_zero_rate'
+}
+
 export function reconcileWcDocumentTax(
   components: WcDocumentTaxComponent[],
   /**
@@ -2526,6 +2571,16 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     void _stamp
     parkedPayload = { ...clean, _registerPayment: !!wcOrder.date_paid_gmt, _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: true }) }
   }
+  // A HOLD PARKED BECAUSE A REVERSE-CHARGE LINE HAD NO SWAP TO POST ON (marker `reverseChargeSwapUnset`): its lines carry the taxable code they would have posted on. With the setting now set, each such line is re-typed to the code the order's own function resolves to now
+  // (only a line whose type is exactly the swap now, so a rate change is still caught below), so the setting being set is the release, not a change of the order. Everything after this compares the re-typed payload with a fresh build as for any other hold.
+  const reverseChargeLinesNow = await resolveWcReverseChargeLines({ mappedLines, resolution: await resolveWcOrderTaxResolution(wcOrder, mappedLines) })
+  const swapNow = settings.reverseChargeSalesTaxType?.trim() ?? ''
+  if ((marker as { reverseChargeSwapUnset?: unknown } | null | undefined)?.reverseChargeSwapUnset === true && swapNow !== '' && Array.isArray(parkedPayload.lines)) {
+    const retyped = (parkedPayload.lines as Array<Record<string, unknown>>).map((line, idx) => (
+      reverseChargeLinesNow.includes(idx) && currentInvoiceTypes.lines[idx]?.type === swapNow && line.taxType !== swapNow ? { ...line, taxType: swapNow } : line
+    ))
+    parkedPayload = { ...parkedPayload, lines: retyped }
+  }
   // An UNTREATED hold: the parked lines must be the order's lines before the treatment is put on them.
   const difference = heldInvoiceDifference(parkedPayload, expected, false)
   if (difference !== null) return await refuseChanged(difference)
@@ -2548,6 +2603,8 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
   })
   if (outcome.kind === 'refused') return await refuse(`the EU IOSS/VOEC/DDP treatment refused it: ${outcome.reason}. Fix that, then re-import the order from WooCommerce to try again`)
   if (outcome.kind === 'skipped') return await refuse(`the EU IOSS/VOEC/DDP treatment was skipped (${outcome.why}) on a hold that needs it`)
+  // A reverse-charge line with no swap to post on is released only where the EU treatment has re-typed it (an order the EU VAT treatment posts on its zero-rated type is not affected by the setting). Otherwise it stays PENDING and says what to set.
+  if (wcReverseChargeSwapMissing(reverseChargeLinesNow, swapNow) && !wcEuTreatmentRetypedLines(outcome)) return await refuse(wcReverseChargeSwapUnsetMessage(wcOrder.number))
   const treated = withRegimePolicy(outcome.payload[EU_VAT_TREATMENT_PAYLOAD_KEY] !== undefined
     ? outcome.payload
     : { ...outcome.payload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: true, route: 'none', regime: null, vatAccount: null, feesRecoded: 0, roundingAdjustment: null, orderTotal: String(wcOrder.total ?? ''), taxBinding: recordWcTaxBinding(outcome.taxBinding) } }, outcome.regimePolicy)
@@ -2704,7 +2761,9 @@ async function releaseHeldWcSalesInvoice(
     const refusedMarker = held.accountingPayload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { reason?: unknown; refusal?: unknown } | null | undefined
     await noteHeldReleaseFailure(
       row.id,
-      refusedMarker?.reason === 'treatment_refused'
+      refusedMarker?.reason === WC_RC_SWAP_HOLD_REASON
+        ? `This held invoice was not released: ${String((refusedMarker as { refusal?: unknown }).refusal ?? wcReverseChargeSwapUnsetMessage(wcOrder.externalOrderNumber))}`
+        : refusedMarker?.reason === 'treatment_refused'
         // A refused hold keeps its refusal's reason (the sweep must not replace it with the generic note).
         ? `This held invoice was not released: the EU IOSS/VOEC/DDP treatment refused it: ${String(refusedMarker.refusal ?? 'no reason recorded')}. NOTHING was queued. Fix that, then re-import the order from WooCommerce to try again.`
         : `WooCommerce numbered this invoice ${invoiceNumber}, but this hold was parked before the EU IOSS/VOEC/DDP treatment ran on it (before it existed, or while the Sales Invoices switch was off), so it was built without the EU IOSS/VOEC/DDP treatment. `
@@ -4397,6 +4456,27 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         ...(storeCreditSettlementPlan !== null ? { settledCreditForeign: storeCreditForeign } : {}),
         now: new Date(),
       })
+      // A REVERSE-CHARGE LINE WITH NO SWAP TO POST ON. The swap setting is empty, so the line would keep its taxable code while the reconciliation models it at 0% and Xero would add the VAT. The invoice is held (never queued, no payment registered), exactly as a treatment refusal is, until
+      // the setting is set and the order re-imported: the release re-derives every code from the settings then, so the held lines are re-typed to the swap and it is not read as an order change. An order the EU VAT treatment re-typed (a scheme or B2B zero-rated route) posts on the
+      // treatment's type and is NOT held; one the treatment left alone (route none) or did not run on (the connector is not the one it serves) is.
+      const reverseChargeSwapLines = await resolveWcReverseChargeLines({ mappedLines, resolution: taxResolution, lineRateIds: lineData.map((l) => l.taxRateId) })
+      const reverseChargeSwapUnset = wcReverseChargeSwapMissing(reverseChargeSwapLines, settings.reverseChargeSalesTaxType)
+      const reverseChargeSwapHold = reverseChargeSwapUnset
+        && !wcEuTreatmentRetypedLines(euVatOutcome)
+        && (euVatOutcome.kind === 'treated' || (euVatOutcome.kind === 'skipped' && euVatOutcome.why === 'switch_off'))
+        && settings.connector !== null
+        && (await (await import('@/lib/accounting')).isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))
+      if (reverseChargeSwapHold) {
+        await logActivity({
+          entityType: 'SALES_ORDER',
+          entityId: so.id,
+          action: 'wc_invoice_reverse_charge_swap_not_set',
+          tag: 'accounting',
+          level: 'ERROR',
+          description: `${wcReverseChargeSwapUnsetMessage(wcOrder.number)} The invoice is held.`,
+          metadata: { connector: 'woocommerce', externalOrderId: String(wcOrder.id), externalOrderNumber: wcOrder.number, orderTotal: wcOrder.total, documentPosted: false, reverseChargeLineCount: reverseChargeSwapLines.length },
+        })
+      }
       // What is queued, or parked, from here on: `accountingPayload` as built, or the treated copy of it (or the refused one).
       let invoicePayload: Record<string, unknown> = accountingPayload
       if (euVatOutcome.kind === 'treated') {
@@ -4423,8 +4503,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       }
 
       // The payload as it is PARKED when the invoice is held (below), built once: a failed enqueue parks the same bytes, so the release sweep posts what this import would have.
-      const parkedPayload: Record<string, unknown> = withRegimePolicy(euVatOutcome.kind === 'refused'
-      ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: 'treatment_refused', refusal: euVatOutcome.reason, ...(euVatOutcome.giftCardLineIds && euVatOutcome.giftCardLineIds.length > 0 ? { giftCardLineIds: euVatOutcome.giftCardLineIds, giftCardUnsettled: true } : {}) } }
+      const parkedPayload: Record<string, unknown> = withRegimePolicy(reverseChargeSwapHold
+      ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: WC_RC_SWAP_HOLD_REASON, refusal: wcReverseChargeSwapUnsetMessage(wcOrder.number), reverseChargeSwapUnset: true } }
+      : euVatOutcome.kind === 'refused'
+      ? { ...accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: 'treatment_refused', refusal: euVatOutcome.reason, ...(reverseChargeSwapUnset ? { reverseChargeSwapUnset: true } : {}), ...(euVatOutcome.giftCardLineIds && euVatOutcome.giftCardLineIds.length > 0 ? { giftCardLineIds: euVatOutcome.giftCardLineIds, giftCardUnsettled: true } : {}) } }
       : euVatOutcome.kind === 'skipped'
       ? (euVatOutcome.why === 'store_credit' ? { ...invoicePayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: false, reason: 'store_credit' } } : invoicePayload)
       : invoicePayload[EU_VAT_TREATMENT_PAYLOAD_KEY] !== undefined
@@ -4432,7 +4514,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
         : { ...invoicePayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { applied: true, route: 'none', regime: null, vatAccount: null, feesRecoded: 0, roundingAdjustment: null, orderTotal: String(wcOrder.total ?? ''), taxBinding: euVatOutcome.kind === 'treated' ? recordWcTaxBinding(euVatOutcome.taxBinding) : null } }, euVatOutcome.kind === 'treated' ? euVatOutcome.regimePolicy : undefined)
       // A TREATMENT REFUSAL IS NEVER QUEUED, NUMBERED OR NOT: the poster always refuses the stamped payload, and a re-import of an existing order only reconciles HELD invoices, so a queued refused invoice would never be rebuilt.
       // It is parked as a hold instead (applied:false, reason treatment_refused, the original payload), which the re-import repair path recovers once the cause is fixed: verify against the order, retry the treatment, release only on success.
-      if (invoiceNumberResolution.ok && euVatOutcome.kind !== 'refused') {
+      if (invoiceNumberResolution.ok && euVatOutcome.kind !== 'refused' && !reverseChargeSwapHold) {
         parkForRetry = () => holdWcSalesInvoiceForMissingNumber({
           salesOrderId: so.id,
           wcOrder,

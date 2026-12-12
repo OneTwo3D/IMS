@@ -1,0 +1,5 @@
+### WooCommerce import holds a reverse-charge order when the swap tax type is empty (accounting)
+- A WooCommerce-imported order with a reverse-charge line no longer posts that line on its taxable code when the reverse-charge sales tax type setting is empty (the reconciliation models the line at 0%, so Xero would have added VAT). The invoice is held instead: nothing is sent, no payment is registered, and the order's activity log says to set the reverse-charge sales tax type (Settings, Accounting) and re-import the order.
+- Once the setting is set, the re-import rebuilds the held invoice's tax codes from the current settings, posts the reverse-charge lines on the swapped code and releases it; it is not read as an order change.
+- Orders the EU VAT treatment posts on its zero-rated type (scheme and B2B routes) are not held. Behaviour with the swap setting set is unchanged.
+- Tests: concurrency tier (hold when empty, numbered and unnumbered, EU-treatment exemption, release after setting, unchanged when set).

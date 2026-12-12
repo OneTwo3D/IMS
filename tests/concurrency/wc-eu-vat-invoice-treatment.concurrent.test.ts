@@ -857,6 +857,116 @@ test('[eu vat] an UNTREATED hold: the reverse-charge setting and flag change so 
   assert.match(after.errorMessage ?? '', /line 1: the parked tax type is OUTPUT2, the order's line now resolves to ECOUTPUTSERVICES/)
 })
 
+// ---- a reverse-charge line with the reverse-charge sales tax type EMPTY: the invoice is held with the setting named, never posted on the taxable code ----
+type RcCountry = 'GB' | 'DE'
+/** A reverse-charge order: the goods and the shipping carry NO tax (WooCommerce charged none), the rate they name is flagged reverse-charge, base type OUTPUT2. DE adds the B2B VAT-exempt flag the EU treatment re-types on. */
+function rcPayload(externalId: number, wcRateId: number, country: RcCountry, meta: Meta) {
+  const address = country === 'GB' ? GB_ADDRESS : ADDRESS
+  return {
+    ...payload(externalId, wcRateId, meta), billing: address, shipping: address,
+    line_items: [{ id: 1, name: 'Widget', product_id: 1, variation_id: 0, quantity: 1, tax_class: '', subtotal: '100.00', subtotal_tax: '0.00', total: '100.00', total_tax: '0.00', sku: `NOSKU-${externalId}`, price: 100, taxes: [{ id: wcRateId, total: '0.00', subtotal: '0.00' }], meta_data: [] }],
+    fee_lines: [],
+    tax_lines: [{ id: 21, rate_code: `${country}-RC-1`, rate_id: wcRateId, label: 'Reverse charge', compound: false, tax_total: '0.00', shipping_tax_total: '0.00', meta_data: [] }],
+    shipping_lines: [{ id: 31, method_title: 'Flat', method_id: 'flat_rate', total: '10.00', total_tax: '0.00', taxes: [{ id: wcRateId, total: '0.00' }], meta_data: [] }],
+    total: '110.00', total_tax: '0.00', shipping_tax: '0.00',
+  }
+}
+async function seedRc(db: Awaited<ReturnType<typeof loadDb>>, wcRateId: number, country: RcCountry) {
+  const rate = await db.taxRate.create({ data: { name: `${country} RC ${randomUUID()}`, rate: 0, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', reverseCharge: true, countryCode: country, taxCategory: 'STANDARD', active: true } })
+  await db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: String(wcRateId), externalName: 'RC', externalCountry: country, externalRatePct: 0, taxRateId: rate.id } })
+  const warehouse = await db.warehouse.create({ data: { code: `RC-${randomUUID().slice(0, 8)}`, name: 'Reverse-charge swap test warehouse', syncToStore: true, availableForSale: true } })
+  if (country === 'DE') await seedXeroList(db, {})
+  return { rate, warehouse }
+}
+async function rcOrder(t: test.TestContext, country: RcCountry, setting: string, numbered: boolean) {
+  const db = await loadDb()
+  await mockAccounting()
+  switchOn = true
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { heldSalesInvoiceQueueWhere } = await import('@/lib/connectors/woocommerce/sync/held-sales-invoice')
+  const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
+  const externalId = Math.floor(Math.random() * 2_000_000_000)
+  const ctx = await seedRc(db, wcRateId, country)
+  t.after(async () => { switchOn = false; rcSetting = ''; await cleanup(db, externalId, ctx) })
+  const meta: Meta = [{ id: 2, key: 'is_vat_exempt', value: country === 'DE' ? 'yes' : 'no' }]
+  const withNumber: Meta = [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...meta]
+  const send = async (m: Meta) => importWcOrder(rcPayload(externalId, wcRateId, country, m) as never)
+  rcSetting = setting
+  const first = await send(numbered ? withNumber : meta)
+  assert.equal(first.success, true, `import succeeded: ${JSON.stringify(first)}`)
+  const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
+  const rows = () => db.accountingSyncLog.findMany({ where: { type: 'SALES_INVOICE', referenceId: orderId } })
+  const hold = () => db.shoppingSyncLog.findFirst({ where: heldSalesInvoiceQueueWhere({ salesOrderId: orderId }), orderBy: { createdAt: 'desc' } })
+  return { db, orderId, send, withNumber, rows, hold }
+}
+const WC_RC_HOLD_MARKER = (held: { payload: unknown } | null) => ((held?.payload as { accountingPayload?: Invoice } | undefined)?.accountingPayload?._euVatTreatment ?? {}) as Record<string, unknown>
+
+test('[rc swap] an ordinary reverse-charge order with the swap setting EMPTY is held, not posted on its taxable code, and the log names the setting', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'GB', '', false)
+  assert.equal((await rows()).length, 0, 'nothing is queued')
+  const held = await hold()
+  assert.ok(held, 'the invoice is parked')
+  const marker = WC_RC_HOLD_MARKER(held)
+  assert.deepEqual([marker.applied, marker.reason, marker.reverseChargeSwapUnset], [false, 'reverse_charge_swap_not_set', true])
+  assert.match(String(marker.refusal), /accounting_reverse_charge_sales_tax_type/)
+  assert.equal(((held!.payload as { accountingPayload: Invoice }).accountingPayload).lines[0]!.taxType, 'OUTPUT2', 'parked as built')
+  const logged = await db.activityLog.findFirst({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } })
+  assert.ok(logged, 'the operator is told')
+  assert.match(logged!.description ?? '', /reverse-charge sales tax type.*Settings, Accounting.*re-import the order from WooCommerce/s)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_eu_vat_treatment_refused' } }), 0, 'the advice is not the treatment refusal\'s')
+})
+
+test('[rc swap] a NUMBERED reverse-charge order with the swap setting empty is held too: no invoice row, no payment', { skip }, async (t) => {
+  const { orderId, db, rows, hold } = await rcOrder(t, 'GB', '', true)
+  assert.equal((await rows()).length, 0)
+  assert.equal(WC_RC_HOLD_MARKER(await hold()).reason, 'reverse_charge_swap_not_set')
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 1)
+})
+
+test('[rc swap] once the swap is set, the re-import RELEASES the held order on the swapped code, and it is not read as an order change', { skip }, async (t) => {
+  const { db, rows, hold, send, withNumber } = await rcOrder(t, 'GB', '', false)
+  const held = (await hold())!
+  // Still empty: it stays PENDING with the reason, and is NOT marked order_changed.
+  await send(withNumber)
+  const stillHeld = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.equal(stillHeld.status, 'PENDING')
+  assert.match(stillHeld.errorMessage ?? '', /reverse-charge sales tax type.*re-import the order from WooCommerce/s)
+  assert.equal((await rows()).length, 0)
+  assert.notEqual(WC_RC_HOLD_MARKER(await hold()).reason, 'order_changed')
+  // The setting is set; the order is re-imported.
+  rcSetting = 'ECOUTPUTSERVICES'
+  await send(withNumber)
+  const after = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.equal(after.status, 'SYNCED', `released (${after.errorMessage ?? 'no message'})`)
+  assert.doesNotMatch(after.errorMessage ?? '', /changed/)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(invoice.shippingTaxType, 'OUTPUT2', 'shipping is never swapped')
+  assert.equal(invoice._taxUnreconciled, undefined)
+})
+
+test('[rc swap] a reverse-charge order imported with the swap SET posts on the swapped code, as before: no hold', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'GB', 'ECOUTPUTSERVICES', true)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  assert.deepEqual((queued[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(await hold(), null)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 0)
+})
+
+test('[rc swap] an order the EU VAT treatment posts on ZERORATEDOUTPUT is EXEMPT: the empty swap holds nothing and the invoice posts', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'DE', '', true)
+  const queued = await rows()
+  assert.equal(queued.length, 1, 'queued, not held')
+  const invoice = queued[0]!.payload as unknown as Invoice
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ZERORATEDOUTPUT'])
+  assert.equal(invoice._euVatTreatment?.route, 'b2b_zero_rate')
+  assert.equal(await hold(), null)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 0)
+})
+
 // ---- a line that names NO WooCommerce rate still resolves to a rate (category resolver, else the order default): that selection is compared too ----
 const ZZ_ADDRESS = { ...ADDRESS, city: 'Zed', postcode: '00000', country: 'ZZ' }
 type ZzRate = { id: string }

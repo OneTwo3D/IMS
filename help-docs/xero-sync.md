@@ -1915,8 +1915,18 @@ type swapped to a configurable reverse-charge code:
 This ensures the VAT return classifies the line under reverse-charge (box 1 / box 8 in the UK)
 instead of as a normal output / input VAT entry. The IMS-side tax math is unaffected — the rate
 stays as configured (usually `0` for B2B services), and only the connector-side tag changes. When
-the reverse-charge settings are empty, IMS falls back to the parent `TaxRate.accountingTaxType` so
-the bill or invoice still posts, just without the reverse-charge classification.
+the reverse-charge **purchase** setting is empty, IMS falls back to the parent `TaxRate.accountingTaxType` so
+the bill still posts, just without the reverse-charge classification.
+
+An empty reverse-charge **sales** setting no longer lets a reverse-charge sales line post on its taxable
+code (Xero would add VAT that IMS models at 0%). A native sales invoice is refused, and a
+**WooCommerce order import holds the invoice**: nothing is sent to Xero, no payment is registered, and
+the order's activity log carries an error saying to set the reverse-charge sales tax type
+(`accounting_reverse_charge_sales_tax_type`, Settings > Accounting) and re-import the order. Once the setting is set, the
+re-import rebuilds the held invoice's tax codes from the settings as they are then, posts the
+reverse-charge lines on the swapped code and releases it; this is not treated as the order having changed.
+An order the EU VAT treatment posts on its zero-rated type (scheme or B2B zero-rated route) is not held:
+its lines never post on the taxable code, so the empty setting changes nothing for it.
 
 The swap applies symmetrically to **credit notes**: refunding a reverse-charged sale posts each
 product line's credit under the same reverse-charge code the original invoice used, so the VAT
