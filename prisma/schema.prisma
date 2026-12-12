@@ -6147,6 +6147,11 @@ model EmailOutbox {
   /// Stamped by the drain immediately before it enters the SMTP sender, cleared at every claim. A stale PROCESSING row with NULL here never reached the sender, so nothing was sent and it is safe to retry; one with a value may have been sent.
   sendEnteredAt       DateTime?
   sentAt              DateTime?
+  /// A LIFETIME dispatch key: unlike `email_outbox_undelivered_reference_uq` (whose predicate ends at delivery) this unique index
+  /// survives SENT, so an enqueue replayed after the first copy was delivered is refused instead of inserted. Minted by the caller that
+  /// CHOOSES the effect (the Xero INVOICE_EMAIL handler uses its AccountingSyncLog id), never by queueEmail. NULL for every deliberate
+  /// send (an operator's "email invoice" click, dispatch and storefront mail), and NULLs never collide.
+  dispatchKey         String?          @unique
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   attemptEvents       EmailOutboxAttempt[]

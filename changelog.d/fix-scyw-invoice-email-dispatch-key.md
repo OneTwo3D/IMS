@@ -1,0 +1,3 @@
+### Fixed: an accounting invoice email can no longer be sent twice when the accounting sync is retried after the first copy was delivered
+- When the accounting sync entry that emails an invoice was picked up a second time (for example after a stalled worker's lock went stale) and the first copy had already been delivered, the customer could be emailed the same invoice again. The email queue now remembers, for good, which accounting entry already queued its invoice email, and refuses the repeat.
+- Your own "Email invoice" button is unchanged: you can still send an invoice again on purpose, as many times as you like.

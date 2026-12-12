@@ -805,16 +805,21 @@ test(
     // (1) THE UNIQUENESS THAT NOW EXISTS IS THE UNDELIVERED-REFERENCE INDEX, AND NOTHING ELSE. If a
     // later branch adds a unique key this argument has not been told about — one covering SENT, or an
     // idempotency key — this fails, and the entry is due the same re-read round 3 asked for.
+    // o3d-scyw added the second, LIFETIME key (`dispatchKey`, no predicate). It only binds an enqueue that carries a key, which the
+    // keyless replay below does not, so the gap this test drives is still open for a keyless row (an operator's deliberate resend).
     const nonPrimary = uniques.filter((index) => !index.indexname.endsWith('_pkey'))
     assert.deepEqual(
-      nonPrimary.map((index) => index.indexname),
-      ['email_outbox_undelivered_reference_uq'],
-      'the only uniqueness on email_outbox should be o3d-alnk\'s partial undelivered-reference index',
+      nonPrimary.map((index) => index.indexname).sort(),
+      ['email_outbox_dispatchKey_key', 'email_outbox_undelivered_reference_uq'],
+      'the only uniqueness on email_outbox should be the partial undelivered-reference index and the lifetime dispatch key',
     )
+    const dispatchIndex = nonPrimary.find((index) => index.indexname === 'email_outbox_dispatchKey_key')
+    assert.ok(dispatchIndex && !/WHERE/.test(dispatchIndex.indexdef),
+      `the dispatch-key index must have no status predicate, or it would be released at delivery; got ${dispatchIndex?.indexdef}`)
 
     // (2) AND IT IS PARTIAL, SCOPED TO THE UNDELIVERED STATUSES. This is the claim the verdict rests
     // on, so it is read off the catalogue rather than trusted from the migration file.
-    const [undeliveredIndex] = nonPrimary
+    const undeliveredIndex = nonPrimary.find((index) => index.indexname === 'email_outbox_undelivered_reference_uq')!
     assert.match(undeliveredIndex.indexdef, /WHERE .*status = ANY \(ARRAY\['PENDING'.*'PROCESSING'/,
       `the index must be scoped to the undelivered statuses; got ${undeliveredIndex.indexdef}`)
 

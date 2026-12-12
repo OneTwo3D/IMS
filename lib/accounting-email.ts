@@ -12,7 +12,12 @@ import { logActivity } from '@/lib/activity-log'
 import { queueEmail } from '@/lib/email-outbox'
 import { getAccountingInvoiceQueueData } from '@/lib/order-email'
 
-export async function sendAccountingInvoiceEmailInternal(orderId: string): Promise<{ success: boolean; error?: string }> {
+export async function sendAccountingInvoiceEmailInternal(
+  orderId: string,
+  // o3d-scyw: only the replayable producer (the Xero INVOICE_EMAIL handler) passes a key. An operator's click passes none, so a
+  // deliberate second send of the same invoice stays possible.
+  options: { dispatchKey?: string } = {},
+): Promise<{ success: boolean; error?: string }> {
   try {
     const so = await db.salesOrder.findUnique({ where: { id: orderId }, select: { id: true } })
     if (!so) return { success: false, error: 'Order not found' }
@@ -29,6 +34,7 @@ export async function sendAccountingInvoiceEmailInternal(orderId: string): Promi
       html: 'queued',
       referenceType: 'SalesOrder',
       referenceId: orderId,
+      dispatchKey: options.dispatchKey,
     })
 
     if (!outcome.queued && outcome.reason === 'recipient_erased') return { success: false, error: 'This order\'s personal data was erased, so no invoice email is sent for it.' }
@@ -37,7 +43,9 @@ export async function sendAccountingInvoiceEmailInternal(orderId: string): Promi
       entityType: 'SALES_ORDER', entityId: orderId, action: 'invoice_email_queued', tag: 'sales', level: 'INFO',
       description: outcome.queued
         ? `Queued invoice ${queued.reference}`
-        : `Invoice ${queued.reference} was already queued and undelivered — not duplicated`,
+        : outcome.reason === 'already_dispatched'
+          ? `Invoice ${queued.reference} was already dispatched by an earlier attempt of this accounting entry — not duplicated`
+          : `Invoice ${queued.reference} was already queued and undelivered — not duplicated`,
       resolveUser: false,
     })
 
