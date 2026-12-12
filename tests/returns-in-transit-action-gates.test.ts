@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 
 // The write-off moves money, so it needs BOTH stock_control.adjust and sales.refund; the list needs stock_control. Doubles only: no database, no network.
@@ -37,7 +38,7 @@ mock.module('@/lib/domain/sales/return-expectation-writeoff', {
   },
 })
 
-const valid = { expectationId: 'e1', requestKey: 'key-12345678', reason: 'parcel lost in the post', confirm: true, lines: [{ lineId: 'l1', qty: 1 }] }
+const valid = { expectationId: 'e1', requestKey: randomUUID(), reason: 'parcel lost in the post', confirm: true, lines: [{ lineId: 'l1', qty: 1 }] }
 
 test('write-off is denied (and touches nothing) unless the role holds stock_control.adjust AND sales.refund', async () => {
   const { writeOffReturnInTransit } = await import('../app/actions/returns-in-transit.ts')
