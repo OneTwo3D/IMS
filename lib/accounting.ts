@@ -1982,7 +1982,7 @@ export async function readStockReceiptAccountsTx(
   }
 }
 
-/** The Cost of goods sold account code of the named connector, read through the caller's transaction (empty when unmapped). Hold `lockAccountingMappingSelection` first. */
+/** The Cost of goods sold account code of the named connector, read through the caller's transaction (empty when unmapped). Read it after `lockAccountingMappingSelection` (that lock covers the inventory and transit rows, not this one). */
 export async function readCogsAccountTx(
   tx: SettingValueReadClient,
   connector: AccountingConnectorInfo['id'],

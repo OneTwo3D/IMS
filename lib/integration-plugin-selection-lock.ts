@@ -128,6 +128,7 @@ export async function lockIntegrationPluginSelection(
  *     INSIDE the receipt transaction, which already holds this advisory lock by then, so its
  *     acquisition is a no-op re-entry rather than a second ordering.
  */
+/** `cogs` is read by the return write-off alongside the locked pair; it is not part of the lock statement (the lock's rows are exactly inventory and transit). */
 export const ACCOUNTING_MAPPING_SETTING_KEYS: Record<AccountingConnectorId, { inventory: string; transit: string; cogs: string }> = {
   xero: { inventory: 'xero_inventory_account', transit: 'xero_transit_account', cogs: 'xero_cogs_account' },
 }
@@ -135,7 +136,7 @@ export const ACCOUNTING_MAPPING_SETTING_KEYS: Record<AccountingConnectorId, { in
 /** The same keys, flat and sorted, for the lock statement. ONE definition, derived not copied. */
 export function accountingMappingSettingKeys(connector: AccountingConnectorId): string[] {
   const keys = ACCOUNTING_MAPPING_SETTING_KEYS[connector]
-  return [keys.inventory, keys.transit, keys.cogs].sort()
+  return [keys.inventory, keys.transit].sort()
 }
 
 /**

@@ -112,7 +112,7 @@ export const POSTING_REFUSAL_KINDS = {
   },
   return_writeoff_journal: {
     type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff', clearing: 'manual',
-    how: 'The journal (DR Cost of goods sold / CR Stock in Transit) is queued once, with the write-off; a journal the accounting system rejects afterwards is not queued again. Post it by hand (the same amounts and accounts), then mark it handled.',
+    how: 'The journal (DR Cost of goods sold / CR Stock in Transit) is queued once, with the write-off, and IMS does not queue it again if the accounting system rejects it afterwards; the write-off itself cannot be repeated.',
   },
   refund_adoption_reclass_journal: {
     type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', clearing: 'manual',
