@@ -38,7 +38,7 @@ async function seed(env: Awaited<ReturnType<typeof load>>) {
   const standard = await wh('STD', 'STANDARD')
   const quarantine = await wh('QUA', 'QUARANTINE')
   const restockTyped = await wh('RST', 'RESTOCK')
-  const restockNamed = await db.warehouse.create({ data: { code: `RN-${sfx}`, name: `proofres-${sfx}`, type: 'STANDARD', active: true }, select: { id: true } })
+  const restockNamed = await db.warehouse.create({ data: { code: `RN-${sfx}`, name: 'Restock', type: 'STANDARD', active: true }, select: { id: true } })
   const mk = (n: string) => db.product.create({ data: { sku: `PRF-${n}-${sfx}`, name: `proof ${n} ${sfx}`, type: 'SIMPLE' }, select: { id: true } })
   const [pA, pB] = await Promise.all([mk('A'), mk('B')])
   const order = await db.salesOrder.create({
@@ -57,7 +57,6 @@ async function cleanup(env: Awaited<ReturnType<typeof load>>, fx: Fx) {
   await db.salesOrder.deleteMany({ where: { id: fx.orderId } })
   await db.product.deleteMany({ where: { id: { in: [fx.pA, fx.pB] } } })
   await db.warehouse.deleteMany({ where: { id: { in: [fx.standard, fx.quarantine, fx.restockTyped, fx.restockNamed] } } })
-  await db.setting.deleteMany({ where: { key: env.proof.PHYSICAL_RETURN_RESTOCK_WAREHOUSE_SETTING } })
 }
 
 test('[db] refund alone proves nothing: no booking and no logged return leaves the product unproven', { skip }, async (t) => {
@@ -69,21 +68,17 @@ test('[db] refund alone proves nothing: no booking and no logged return leaves t
   assert.equal(split.proven.size, 0)
 })
 
-test('[db] quarantine booking proves, restock-warehouse booking proves (by type and by configured name), another warehouse does not', { skip }, async (t) => {
+test('[db] quarantine booking proves, a Restock-TYPE warehouse proves, a warehouse merely named Restock (Standard type) or any other does not', { skip }, async (t) => {
   const env = await load()
   const fx = await seed(env)
   t.after(() => cleanup(env, fx))
-  const { db, proof } = env
-  const split = (warehouseId: string) => proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId, productIds: [fx.pA] })
+  const { proof } = env
+  const split = (warehouseId: string) => proof.splitReturnedProductsByProof(env.db, { orderId: fx.orderId, warehouseId, productIds: [fx.pA] })
 
   assert.equal((await split(fx.quarantine)).proven.get(fx.pA), 'quarantine_booking')
   assert.equal((await split(fx.restockTyped)).proven.get(fx.pA), 'restock_warehouse_booking')
   assert.deepEqual((await split(fx.standard)).unproven, [fx.pA], 'booking into another warehouse is not proof')
-
-  // a warehouse that is not typed RESTOCK is recognised by the setting naming it, never by chance
-  assert.deepEqual((await split(fx.restockNamed)).unproven, [fx.pA])
-  await db.setting.upsert({ where: { key: proof.PHYSICAL_RETURN_RESTOCK_WAREHOUSE_SETTING }, create: { key: proof.PHYSICAL_RETURN_RESTOCK_WAREHOUSE_SETTING, value: `proofres-${fx.sfx}` }, update: { value: `proofres-${fx.sfx}` } })
-  assert.equal((await split(fx.restockNamed)).proven.get(fx.pA), 'restock_warehouse_booking')
+  assert.deepEqual((await split(fx.restockNamed)).unproven, [fx.pA], 'named "Restock" but typed Standard is not proof')
 })
 
 test('[db] a logged Mintsoft return proves the product it names, only for that order, and not when dismissed or erased', { skip }, async (t) => {

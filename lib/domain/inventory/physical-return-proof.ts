@@ -12,20 +12,16 @@
  * Anything else (a booking into any other warehouse, a bare refund quantity) is NOT proven, and unproven units
  * stay in transit / unavailable: they must not be handed to backorders.
  *
- * HOW THE RESTOCK WAREHOUSE IS RECOGNISED. Not by a display name alone. A warehouse is the restock warehouse when
- *   - its type is RESTOCK (the existing WarehouseType value, no new column), OR
- *   - its code, or failing that its name, equals (trimmed, case-insensitive) the setting
- *     `physical_return_restock_warehouse` (default "restock").
- * The setting names the warehouse the owner means; set it to the warehouse CODE when the warehouse is not typed
- * RESTOCK. Matching is equality, never "contains".
+ * HOW THE RESTOCK WAREHOUSE IS RECOGNISED (owner ruling 2026-12-12). By its TYPE only: a warehouse whose type is RESTOCK (the existing
+ * WarehouseType value, set in Settings > Warehouses). Not by code, not by name: a warehouse merely named "Restock" but typed
+ * Standard proves nothing. The first load declares the Qoblex "Restock" warehouse (code RESTOCK) with type RESTOCK in the apply manifest's
+ * expectWarehouses, which the apply run verifies. No setting is involved.
  *
  * Pure parts first (no database), then the readers that gather the facts for them.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse'
 
-export const PHYSICAL_RETURN_RESTOCK_WAREHOUSE_SETTING = 'physical_return_restock_warehouse'
-export const DEFAULT_PHYSICAL_RETURN_RESTOCK_WAREHOUSE = 'restock'
 export const RESTOCK_WAREHOUSE_TYPE = 'RESTOCK' as const
 
 export type ProofWarehouse = {
@@ -40,27 +36,15 @@ export type PhysicalReturnProof =
   | { proven: true; basis: PhysicalReturnProofBasis }
   | { proven: false; basis: null }
 
-/** The configured restock warehouse name/code, normalised; blank or absent falls back to the default. */
-export function normaliseRestockWarehouseSetting(value: string | null | undefined): string {
-  const trimmed = (value ?? '').trim().toLowerCase()
-  return trimmed === '' ? DEFAULT_PHYSICAL_RETURN_RESTOCK_WAREHOUSE : trimmed
-}
-
-/** Is this warehouse the restock warehouse (rule b)? */
-export function isRestockWarehouse(warehouse: ProofWarehouse, configured: string | null | undefined): boolean {
-  if (warehouse.type === RESTOCK_WAREHOUSE_TYPE) return true
-  const want = normaliseRestockWarehouseSetting(configured)
-  if (warehouse.code.trim().toLowerCase() === want) return true
-  return (warehouse.name ?? '').trim().toLowerCase() === want
+/** Is this warehouse the restock warehouse (rule b)? Type RESTOCK only; code and name play no part. */
+export function isRestockWarehouse(warehouse: ProofWarehouse): boolean {
+  return warehouse.type === RESTOCK_WAREHOUSE_TYPE
 }
 
 /** Rules (a) and (b): does a booking into this warehouse prove a physical return? */
-export function warehouseBookingProofBasis(
-  warehouse: ProofWarehouse,
-  configuredRestockWarehouse: string | null | undefined,
-): PhysicalReturnProofBasis | null {
+export function warehouseBookingProofBasis(warehouse: ProofWarehouse): PhysicalReturnProofBasis | null {
   if (isQuarantineWarehouseType(warehouse.type)) return 'quarantine_booking'
-  if (isRestockWarehouse(warehouse, configuredRestockWarehouse)) return 'restock_warehouse_booking'
+  if (isRestockWarehouse(warehouse)) return 'restock_warehouse_booking'
   return null
 }
 
@@ -70,23 +54,17 @@ export function warehouseBookingProofBasis(
  */
 export function physicalReturnProof(input: {
   bookedInto: ProofWarehouse | null
-  configuredRestockWarehouse: string | null | undefined
   wmsReturnLogged: boolean
 }): PhysicalReturnProof {
   if (input.bookedInto) {
-    const basis = warehouseBookingProofBasis(input.bookedInto, input.configuredRestockWarehouse)
+    const basis = warehouseBookingProofBasis(input.bookedInto)
     if (basis) return { proven: true, basis }
   }
   if (input.wmsReturnLogged) return { proven: true, basis: 'wms_return_logged' }
   return { proven: false, basis: null }
 }
 
-type ProofReader = Pick<Prisma.TransactionClient, 'setting' | 'warehouse' | 'wmsReturnsInbox'>
-
-export async function readRestockWarehouseSetting(client: Pick<Prisma.TransactionClient, 'setting'>): Promise<string> {
-  const row = await client.setting.findUnique({ where: { key: PHYSICAL_RETURN_RESTOCK_WAREHOUSE_SETTING }, select: { value: true } })
-  return normaliseRestockWarehouseSetting(row?.value)
-}
+type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'>
 
 /**
  * Rule (c): which of these products have a Fulfillable (warehouse system) return logged for the order? A row counts when it
@@ -131,16 +109,15 @@ export async function splitReturnedProductsByProof(
   const proven = new Map<string, PhysicalReturnProofBasis>()
   if (productIds.length === 0) return { proven, unproven: [] }
 
-  const configured = await readRestockWarehouseSetting(client)
   const warehouse = params.warehouseId
     ? await client.warehouse.findUnique({ where: { id: params.warehouseId }, select: { code: true, name: true, type: true } })
     : null
-  const bookingBasis = warehouse ? warehouseBookingProofBasis(warehouse, configured) : null
+  const bookingBasis = warehouse ? warehouseBookingProofBasis(warehouse) : null
   const wmsLogged = bookingBasis ? new Set<string>() : await productsWithLoggedWmsReturn(client, { orderId: params.orderId, productIds })
 
   const unproven: string[] = []
   for (const productId of productIds) {
-    const verdict = physicalReturnProof({ bookedInto: bookingBasis ? warehouse : null, configuredRestockWarehouse: configured, wmsReturnLogged: wmsLogged.has(productId) })
+    const verdict = physicalReturnProof({ bookedInto: bookingBasis ? warehouse : null, wmsReturnLogged: wmsLogged.has(productId) })
     if (verdict.proven) proven.set(productId, verdict.basis)
     else unproven.push(productId)
   }

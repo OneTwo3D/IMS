@@ -478,12 +478,10 @@ A refund quantity, or a "restock" tick on a refund, is **never** proof that the 
 (chargebacks and goodwill refunds leave the goods with the customer). IMS counts a refunded unit as **physically returned** only when:
 
 1. it is **booked into a quarantine warehouse**, or
-2. it is **booked into the restock warehouse**, or
+2. it is **booked into the Restock warehouse**: a warehouse whose **Type** is **Restock** (Settings > Warehouses > edit the warehouse > Type). The Qoblex "Restock" warehouse (code `RESTOCK`) is declared with that type at the first load; mark any other warehouse you use for returned stock the same way, or
 3. a **Fulfillable (Mintsoft) return is logged** for it (a returns inbox arrival for the same order and product that has not been dismissed).
 
-Anything else, such as a booking into any other warehouse, is **not proven**. The restock warehouse is recognised by its **type** (Restock) or by
-the setting `physical_return_restock_warehouse`, which names it by warehouse code or name (default `restock`; matching is exact, ignoring
-case). Set it with `npm run settings:set` if your restock warehouse is not typed Restock and its code or name is not `restock`.
+Anything else, such as a booking into any other warehouse, is **not proven**. The Restock rule goes by the warehouse **type** only, never by its name or code: a warehouse that is merely *named* "Restock" but has type Standard proves nothing. In short: mark the restock warehouse as type Restock, and refunded units booked there count as physically returned. There is no setting for this.
 
 What changes:
 
