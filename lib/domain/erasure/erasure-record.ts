@@ -44,14 +44,55 @@ export type ErasureTrigger = (typeof ERASURE_TRIGGERS)[number]
  * What happened to an external system's copy. IMS makes NO write to any external system for an erasure (an erasure must never become an outbound write), so
  * `propagated` is reserved for a future propagation and is not written today.
  *   erased-at-source          the storefront anonymised the order first and IMS mirrored it (the trigger says so)
- *   refused-pending-legal     IMS holds a copy it deliberately left untouched until the accountant / DPO rules (the Xero contact: its name shows on every historical invoice)
+ *   retained-legal-obligation the copy is KEPT because the law requires it, a FINAL verdict (UK GDPR Art 17(3)(b): accounting records are kept 6 years). The Xero contact and documents: the name
+ *                             shows on every historical invoice. `retention.accounting.retainUntil` is the date after which the retention reason ends. Xero is never written or anonymised.
  *   refused                   the copy is still live and IMS did not write to the system (open warehouse orders: an operator handles them by hand)
  *   not-technically-possible  the system has no way to erase it (despatched warehouse orders)
  *   not-applicable            IMS holds nothing in that system for this subject
  *   not-attempted             nothing was done and nothing is recorded as decided
  */
-export const ERASURE_SYSTEM_VERDICTS = ['propagated', 'refused', 'refused-pending-legal', 'erased-at-source', 'not-technically-possible', 'not-applicable', 'not-attempted'] as const
+export const ERASURE_SYSTEM_VERDICTS = ['propagated', 'refused', 'retained-legal-obligation', 'erased-at-source', 'not-technically-possible', 'not-applicable', 'not-attempted'] as const
 export type ErasureSystemVerdict = (typeof ERASURE_SYSTEM_VERDICTS)[number]
+
+/**
+ * The verdict the writer used from 2026-11-08 until the owner's 2026-12-12 ruling ("refused pending legal advice"). It is NEVER written any more. Records already stored
+ * under it are proofs and are not rewritten: they are read as `retained-legal-obligation` (erasure-record-view.ts), with the conservative retain-until of the erasure date.
+ */
+export const LEGACY_PENDING_LEGAL_VERDICT = 'refused-pending-legal'
+
+/** Accounting records are kept six years (Companies Act 2006 s388, HMRC); UK GDPR Art 17(3)(b) lets them outlive an erasure request. */
+export const ACCOUNTING_RETENTION_YEARS = 6
+
+/**
+ * THE DELETE-BY DATE OF THE LEDGER'S COPY. Basis `financial-year-end`: the end of the financial year containing the latest Xero-posted document, plus six years.
+ * `document-date`: no usable financial-year end was stored, so the document's own date plus six years (earlier than the year-end rule only by part of a year,
+ * so it is the less cautious basis and is named in the record). `erasure-date`: only a legacy record, where the documents' dates were not kept.
+ * `financialYearEnd` is "MM-DD" (the same form the account-balance snapshots store). The date is a UTC calendar day, "YYYY-MM-DD".
+ */
+export type AccountingRetention = { retainUntil: string; basis: 'financial-year-end' | 'document-date' | 'erasure-date' }
+export type ErasureRetention = { accounting?: AccountingRetention }
+
+const pad = (n: number) => String(n).padStart(2, '0')
+/** A month/day in a year, clamping 29 Feb to 28 Feb in a non-leap year. */
+function dayInYear(year: number, month: number, day: number): string {
+  const last = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  return `${year}-${pad(month)}-${pad(Math.min(day, last))}`
+}
+
+export function computeAccountingRetainUntil(input: { documentDate: Date; financialYearEnd?: string | null }): { retainUntil: string; basis: 'financial-year-end' | 'document-date' } {
+  const d = input.documentDate
+  const match = typeof input.financialYearEnd === 'string' ? /^(\d{2})-(\d{2})$/.exec(input.financialYearEnd.trim()) : null
+  const month = match ? Number(match[1]) : 0
+  const day = match ? Number(match[2]) : 0
+  const valid = match !== null && month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(2024, month, 0)).getUTCDate()
+  const year = d.getUTCFullYear()
+  const iso = (y: number, m: number, dd: number) => dayInYear(y, m, dd)
+  if (!valid) return { retainUntil: iso(year + ACCOUNTING_RETENTION_YEARS, d.getUTCMonth() + 1, d.getUTCDate()), basis: 'document-date' }
+  const docDay = `${year}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
+  const endThisYear = dayInYear(year, month, day)
+  const endYear = docDay <= endThisYear ? year : year + 1
+  return { retainUntil: iso(endYear + ACCOUNTING_RETENTION_YEARS, month, day), basis: 'financial-year-end' }
+}
 
 export const ERASURE_EXTERNAL_SYSTEMS = ['storefront', 'accounting', 'warehouse', 'carrierPortal'] as const
 export type ErasureExternalSystem = (typeof ERASURE_EXTERNAL_SYSTEMS)[number]
@@ -142,6 +183,8 @@ export type ErasureRecordMetadata = {
   counts: ErasureCounts
   systems: Record<ErasureExternalSystem, ErasureSystemVerdict>
   warehouse: ErasureWarehouseSummary
+  /** When the ledger holds the subject: how long and why. Absent on records written before the 2026-12-12 ruling. */
+  retention?: ErasureRetention
 }
 
 /** The verdicts that follow from the trigger alone (nothing in the subject's data is read): used where no richer decision was made (an order created already erased). */
@@ -164,6 +207,7 @@ export function buildErasureRecordMetadata(input: {
   counts: ErasureCounts
   systems?: Record<ErasureExternalSystem, ErasureSystemVerdict>
   warehouse?: ErasureWarehouseSummary
+  retention?: ErasureRetention
 }): ErasureRecordMetadata {
   return {
     requestId: input.requestId,
@@ -174,6 +218,7 @@ export function buildErasureRecordMetadata(input: {
     counts: { ...input.counts },
     systems: input.systems ? { ...input.systems } : defaultSystemVerdicts(input.trigger),
     warehouse: input.warehouse ? { ...input.warehouse, openOrders: input.warehouse.openOrders.map((o) => ({ ...o })), ambiguousOrders: input.warehouse.ambiguousOrders.map((o) => ({ ...o })) } : { ...EMPTY_WAREHOUSE_SUMMARY, openOrders: [], ambiguousOrders: [] },
+    ...(input.retention?.accounting ? { retention: { accounting: { ...input.retention.accounting } } } : {}),
   }
 }
 

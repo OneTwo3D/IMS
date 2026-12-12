@@ -294,7 +294,7 @@ test('[erasure] the core erases every personal column, keeps the decided retenti
   assert.equal(meta.counts.outboxRowsClaimedFenced, 1)
   assert.ok(meta.counts.activityRowsScrubbed >= 3, 'earlier activity rows were scrubbed')
   assert.equal(meta.systems.storefront, 'not-attempted')
-  assert.ok(['not-applicable', 'refused-pending-legal'].includes(meta.systems.accounting!), 'the ledger verdict follows what is held')
+  assert.ok(['not-applicable', 'retained-legal-obligation'].includes(meta.systems.accounting!), 'the ledger verdict follows what is held')
   assert.equal(meta.systems.carrierPortal, 'not-attempted')
 
   // IDEMPOTENT: a second request refuses and writes nothing more.

@@ -108,7 +108,7 @@ test('[erasure record] the per-system verdicts and the warehouse enumeration are
   assert.deepEqual(p.warehouse.ambiguousOrders.map((o) => o.orderId).sort(), [fx.ids.ambiguousA, fx.ids.ambiguousB, fx.ids.notFoundCancel, fx.ids.legacyNoId, fx.ids.cancelledNoEvidence, fx.ids.validationAttempted, fx.ids.holdEvent, fx.ids.failedCancel].sort())
   assert.ok(p.warehouse.ambiguousOrders.some((o) => o.orderId === fx.ids.notFoundCancel && o.warehouseOrderNumber === 'MS-11'), 'a NOT_FOUND cancellation is listed with its warehouse number')
   assert.equal(p.systems.warehouse, 'refused', 'open orders: IMS wrote nothing to the live warehouse')
-  assert.equal(p.systems.accounting, 'refused-pending-legal', 'the Xero contact is left as it is, pending the accountant')
+  assert.equal(p.systems.accounting, 'retained-legal-obligation', 'the Xero contact is left as it is, pending the accountant')
   assert.equal(p.systems.storefront, 'not-attempted', 'an operator-requested erasure does not touch the storefront')
   assert.equal(p.systems.carrierPortal, 'not-attempted')
   assert.equal(net.calls(), 0, 'no external call of any kind')
@@ -125,7 +125,7 @@ test('[erasure record] the per-system verdicts and the warehouse enumeration are
   const rows = (await listErasureRecords({ onlyObligations: true, limit: 200 })).rows
   const mine = rows.find((r) => r.warehouse?.openOrders.some((o) => o.orderId === fx.ids.open))
   assert.ok(mine, 'the record is listed')
-  assert.equal(mine!.systems.accounting, 'refused-pending-legal')
+  assert.equal(mine!.systems.accounting, 'retained-legal-obligation')
   assert.equal(mine!.warehouse!.open, 4)
   assert.equal(mine!.warehouse!.ambiguousOrders.length, 8)
   assert.equal(mine!.orderCount, 16)
@@ -182,7 +182,7 @@ test('[erasure record] the trigger decides the storefront verdict: a mirrored er
   assert.ok(await db.notification.count({ where: { title: 'Personal data remains in the warehouse', createdAt: { gte: new Date(Date.now() - 60_000) } } }) >= 1)
 })
 
-test('[erasure record] an ambiguous create alone is never "nothing held"; a retained credit-note id alone is "refused-pending-legal"', { skip }, async (t) => {
+test('[erasure record] an ambiguous create alone is never "nothing held"; a retained credit-note id alone is "retained-legal-obligation"', { skip }, async (t) => {
   const db = await loadDb()
   const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const customer = await db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: `${randomUUID().slice(0, 8)}@example.test` } })
@@ -196,13 +196,13 @@ test('[erasure record] an ambiguous create alone is never "nothing held"; a reta
   assert.equal(p.warehouse.ambiguous, 1)
   assert.deepEqual(p.warehouse.ambiguousOrders, [{ orderId: order.id, warehouseOrderNumber: null }])
   assert.equal(p.systems.warehouse, 'refused', 'an ambiguous create is never read as "nothing held"')
-  assert.equal(p.systems.accounting, 'refused-pending-legal', 'a retained credit note id alone still means the ledger holds the document and its contact')
+  assert.equal(p.systems.accounting, 'retained-legal-obligation', 'a retained credit note id alone still means the ledger holds the document and its contact')
   // An ambiguous-only erasure still raises the operator notice (it is an obligation to verify).
   const notes = await db.notification.findMany({ where: { title: 'Personal data remains in the warehouse', message: { contains: '1 warehouse order may exist there' } } })
   assert.ok(notes.length >= 1, 'the notice is raised for an ambiguous-only erasure')
 })
 
-test('[erasure record] anonymiseCustomer warns for an ambiguous-only customer, and a retained invoice id alone is refused-pending-legal', { skip }, async (t) => {
+test('[erasure record] anonymiseCustomer warns for an ambiguous-only customer, and a retained invoice id alone is retained-legal-obligation', { skip }, async (t) => {
   const db = await loadDb()
   const { anonymiseCustomer } = await import('@/app/actions/customers')
   const customer = await db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: `${randomUUID().slice(0, 8)}@example.test` } })
@@ -214,10 +214,10 @@ test('[erasure record] anonymiseCustomer warns for an ambiguous-only customer, a
   assert.equal(result.openWarehouseOrders, 0)
   assert.equal(result.ambiguousWarehouseOrders, 1)
   assert.match(result.warning ?? '', /1 warehouse order may exist there/)
-  assert.equal((await proof(db, customer.id)).systems.accounting, 'refused-pending-legal', 'an invoice id alone means the ledger holds the document')
+  assert.equal((await proof(db, customer.id)).systems.accounting, 'retained-legal-obligation', 'an invoice id alone means the ledger holds the document')
 })
 
-test('[erasure record] an order erasure whose customer stays live still sees the customer\'s ledger contact: contact-only is refused-pending-legal', { skip }, async (t) => {
+test('[erasure record] an order erasure whose customer stays live still sees the customer\'s ledger contact: contact-only is retained-legal-obligation', { skip }, async (t) => {
   const db = await loadDb()
   const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const customer = await db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: `${randomUUID().slice(0, 8)}@example.test`, accountingContactId: `contact-${randomUUID()}` } as never })
@@ -228,7 +228,7 @@ test('[erasure record] an order erasure whose customer stays live still sees the
   assert.equal(result.success, true)
   if (result.success && !result.already) assert.equal(result.customerErased, false, 'PRECONDITION: the customer stays live (another live order)')
   const row = await db.activityLog.findFirstOrThrow({ where: { entityType: 'SALES_ORDER', entityId: target.id, action: 'gdpr_erasure_recorded' } })
-  assert.equal((row.metadata as { systems: Record<string, string> }).systems.accounting, 'refused-pending-legal', 'a contact the ledger holds for the live customer is never "nothing held"')
+  assert.equal((row.metadata as { systems: Record<string, string> }).systems.accounting, 'retained-legal-obligation', 'a contact the ledger holds for the live customer is never "nothing held"')
 })
 
 test('[erasure record view] a record beyond 200 newer ones is reachable by paging, by the obligations filter and by request id; it lists the IMS order numbers', { skip }, async (t) => {

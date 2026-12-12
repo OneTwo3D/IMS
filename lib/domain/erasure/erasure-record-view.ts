@@ -1,5 +1,5 @@
 import { db } from '@/lib/db'
-import { ERASURE_RECORD_ACTION, identityFreeOrderToken, type ErasureWarehouseSummary } from './erasure-record'
+import { ERASURE_RECORD_ACTION, LEGACY_PENDING_LEGAL_VERDICT, computeAccountingRetainUntil, identityFreeOrderToken, type AccountingRetention, type ErasureWarehouseSummary } from './erasure-record'
 
 /**
  * THE READ-ONLY VIEW OF THE ERASURE RECORDS (Settings > Erasure records): what an operator or an auditor reads to see that an erasure was done, when, under which
@@ -18,6 +18,8 @@ export type ErasureRecordRow = {
   counts: Record<string, number>
   systems: Record<string, string>
   warehouse: ErasureWarehouseSummary | null
+  /** Delete-by date of the ledger's copy. Stored on new records; derived (erasure date + 6 years) for a record written under the old pending verdict. */
+  retention?: { accounting?: AccountingRetention }
 }
 
 /** A stored order entry, re-validated on READ too: records written before the token rule, or by hand, never put a free-text number on the page. */
@@ -25,6 +27,19 @@ function listedOrder(o: Record<string, unknown>): { orderId: string; warehouseOr
   const token = identityFreeOrderToken(o.warehouseOrderNumber)
   const present = typeof o.warehouseOrderNumber === 'string' && o.warehouseOrderNumber !== ''
   return { orderId: String(o.orderId ?? ''), warehouseOrderNumber: token, ...(present && !token ? { numberWithheld: true } : o.numberWithheld === true ? { numberWithheld: true } : {}) }
+}
+
+function computeLegacyRetainUntil(erasedAt: Date): string {
+  return computeAccountingRetainUntil({ documentDate: erasedAt, financialYearEnd: null }).retainUntil
+}
+
+/** A stored retention block, re-validated on READ: only a real calendar day and a known basis reach the page. */
+function readAccountingRetention(v: unknown): AccountingRetention | undefined {
+  if (!isObject(v) || !isObject(v.accounting)) return undefined
+  const { retainUntil, basis } = v.accounting
+  if (typeof retainUntil !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(retainUntil) || new Date(`${retainUntil}T00:00:00Z`).toISOString().slice(0, 10) !== retainUntil) return undefined
+  if (basis !== 'financial-year-end' && basis !== 'document-date' && basis !== 'erasure-date') return undefined
+  return { retainUntil, basis }
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -45,16 +60,29 @@ export function readErasureRecord(metadata: unknown, fallbackDate: Date, logId =
         ambiguousOrders: Array.isArray(w.ambiguousOrders) ? w.ambiguousOrders.filter(isObject).map((o) => listedOrder(o)) : [],
       }
     : null
+  const erasedAt = typeof metadata.erasedAt === 'string' ? metadata.erasedAt : fallbackDate.toISOString()
+  const systems = strings(metadata.systems)
+  // A record is a proof and is never rewritten. One filed under the old "refused pending legal advice" verdict is READ as the final retained verdict (owner ruling
+  // 2026-12-12). Its documents' dates were not kept, so the delete-by date is the erasure date + 6 years: never earlier than the true date, so never too soon.
+  let legacyRetention: AccountingRetention | undefined
+  if (systems.accounting === LEGACY_PENDING_LEGAL_VERDICT) {
+    systems.accounting = 'retained-legal-obligation'
+    const at = new Date(erasedAt)
+    if (!Number.isNaN(at.getTime())) legacyRetention = { retainUntil: computeLegacyRetainUntil(at), basis: 'erasure-date' }
+  }
+  const stored = readAccountingRetention(metadata.retention)
+  const accounting = stored ?? legacyRetention
   return {
     logId,
     requestId: metadata.requestId,
-    erasedAt: typeof metadata.erasedAt === 'string' ? metadata.erasedAt : fallbackDate.toISOString(),
+    erasedAt,
     trigger: typeof metadata.trigger === 'string' ? metadata.trigger : 'unknown',
     customerId: typeof metadata.customerId === 'string' ? metadata.customerId : null,
     orderCount: Array.isArray(metadata.orderIds) ? metadata.orderIds.length : 0,
     counts: numbers(metadata.counts),
-    systems: strings(metadata.systems),
+    systems,
     warehouse,
+    ...(accounting ? { retention: { accounting } } : {}),
   }
 }
 

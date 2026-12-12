@@ -90,8 +90,9 @@ export function decideSystemVerdicts(input: { trigger: ErasureTrigger; warehouse
   const w = input.warehouse
   return {
     ...base,
-    // The Xero contact (name and email) is left as it is by owner ruling, pending the accountant / DPO: its name shows on every historical invoice.
-    accounting: input.accountingTraces ? 'refused-pending-legal' : 'not-applicable',
+    // The Xero contact (name and email) and documents are KEPT under a legal obligation (owner ruling 2026-12-12; UK GDPR Art 17(3)(b), accounting records six years):
+    // the name shows on every historical invoice. A final verdict, with a retain-until date in the record's `retention` block. Xero is never written.
+    accounting: input.accountingTraces ? 'retained-legal-obligation' : 'not-applicable',
     // An ambiguous link is never read as "nothing held": the order may be live in the warehouse, so it is the same verdict as an open one (not written; verify by hand).
     warehouse: (w.open > 0 || w.ambiguous > 0) ? 'refused' : (w.despatched > 0 || w.cancelled > 0) ? 'not-technically-possible' : 'not-applicable',
   }
