@@ -239,29 +239,42 @@ test('[db] OWNER RULE: a logged Fulfillable (Mintsoft) return proves the units b
   })
 })
 
-test('[db] OWNER RULE: units booked into quarantine, or into the restock warehouse (by type or by name), are proven back; booked into an ordinary warehouse by another connector they are NOT', { skip }, async () => {
+test('[db] OWNER RULE: units booked into quarantine or a RESTOCK-type warehouse (any name) are proven back; a warehouse merely NAMED Restock but STANDARD, an ordinary warehouse and a DISMISSED return row are NOT', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 5 })
+    const mk = async (data: { type?: 'STANDARD' | 'QUARANTINE' | 'RESTOCK'; name: string; code?: string }) =>
+      (await tx.warehouse.create({ data: { code: data.code ?? `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type ?? 'STANDARD' }, select: { id: true } })).id
+    const namedRestockButStandard = await mk({ name: 'Restock', code: `RESTOCK-${randomUUID().slice(0, 6)}` })
+    const ordinary = await mk({ name: 'Main' })
+    const inbox = (connector: string, warehouseId: string | null, status: 'RESTOCKED' | 'NEW' | 'DISMISSED') =>
+      tx.wmsReturnsInbox.create({ data: { connector, externalReturnId: `X-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status, warehouseId } })
+    const inTransit = async () => (await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0)
+
+    // Not proof: a booking into an ordinary warehouse, a booking into a STANDARD warehouse named Restock, a DISMISSED logged row.
+    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId: ordinary, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
+    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId: namedRestockButStandard, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
+    await inbox('mintsoft', null, 'DISMISSED')
+    assert.equal(await inTransit(), '5', 'nothing proven')
+    assert.equal((await writeOff(tx, fx, 5)).journalAmount, '50.00', 'unproven units can be written off')
+  })
+})
+
+test('[db] OWNER RULE: quarantine and RESTOCK-type bookings prove units back; a write-off of proven units is refused', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx, { qty: 4 })
-    const mk = async (data: { type?: 'STANDARD' | 'QUARANTINE' | 'RESTOCK'; name: string }) =>
-      (await tx.warehouse.create({ data: { code: `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type ?? 'STANDARD' }, select: { id: true } })).id
+    const mk = async (data: { type: 'QUARANTINE' | 'RESTOCK'; name: string }) =>
+      (await tx.warehouse.create({ data: { code: `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type }, select: { id: true } })).id
     const quarantine = await mk({ type: 'QUARANTINE', name: 'Quarantine' })
     const restockByType = await mk({ type: 'RESTOCK', name: 'Returns bay' })
-    const restockByName = await mk({ name: 'Restock' })
-    const ordinary = await mk({ name: 'Main' })
-    const inbox = (warehouseId: string, status: 'RESTOCKED' | 'NEW') => tx.wmsReturnsInbox.create({ data: { connector: 'shiphero', externalReturnId: `SH-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status, warehouseId } })
+    const book = (toWarehouseId: string) => tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
+    const inTransit = async () => (await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0)
 
-    // An ordinary warehouse (another connector): not proof. A not-yet-booked row of another connector: not proof either.
-    await inbox(ordinary, 'RESTOCKED')
-    await inbox(quarantine, 'NEW')
-    assert.equal((await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0), '4')
-
-    await inbox(quarantine, 'RESTOCKED')
-    assert.equal((await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0), '3', 'quarantine')
-    await inbox(restockByType, 'RESTOCKED')
-    assert.equal((await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0), '2', 'restock warehouse, by type')
-    // A direct RETURN_INBOUND referencing the order, into the warehouse NAMED restock.
-    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId: restockByName, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
-    assert.equal((await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0), '1', 'restock warehouse, by name')
+    await book(quarantine)
+    assert.equal(await inTransit(), '3', 'quarantine')
+    await book(restockByType)
+    assert.equal(await inTransit(), '2', 'RESTOCK-type warehouse under an arbitrary name')
+    await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `MS-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status: 'NEW' } })
+    assert.equal(await inTransit(), '1', 'a logged, not dismissed Fulfillable return')
 
     await assert.rejects(() => writeOff(tx, fx, 2), /writeoff_already_proven_returned/)
     assert.equal((await writeOff(tx, fx, 1)).journalAmount, '10.00')

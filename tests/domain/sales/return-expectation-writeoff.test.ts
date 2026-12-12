@@ -1,27 +1,28 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { ageInDays, isRestockWarehouse, isReturnProofWarehouse, provenUnitsByKey, proofKey, tailValue } from '../../../lib/domain/sales/return-expectation-writeoff'
+import { ageInDays, provenUnitsByKey, proofKey, tailValue } from '../../../lib/domain/sales/return-expectation-writeoff'
 
-test('the restock warehouse is recognised by type, name or code; quarantine by type; an ordinary warehouse is neither', () => {
-  assert.equal(isRestockWarehouse({ type: 'RESTOCK', name: 'Returns bay' }), true)
-  assert.equal(isRestockWarehouse({ type: 'STANDARD', name: ' Restock ' }), true)
-  assert.equal(isRestockWarehouse({ type: 'STANDARD', name: 'Main', code: 'RESTOCK' }), true)
-  assert.equal(isRestockWarehouse({ type: 'STANDARD', name: 'Main', code: 'MIL1' }), false)
-  assert.equal(isRestockWarehouse(null), false)
-  assert.equal(isReturnProofWarehouse({ type: 'QUARANTINE', name: 'Q' }), true)
-  assert.equal(isReturnProofWarehouse({ type: 'STANDARD', name: 'Main' }), false)
+test('proof by booking uses the shared rule: Restock TYPE counts under any name; a warehouse merely named Restock but STANDARD does not', () => {
+  const run = (warehouse: { type: string; name: string; code: string }) =>
+    provenUnitsByKey({
+      inboxRows: [],
+      movements: [{ referenceId: 'o1', productId: 'p1', qty: '3', toWarehouse: warehouse }],
+    }).get(proofKey('o1', 'p1'))?.toFixed(0)
+  assert.equal(run({ type: 'RESTOCK', name: 'Returns bay', code: 'RB' }), '3')
+  assert.equal(run({ type: 'QUARANTINE', name: 'Q', code: 'Q' }), '3')
+  assert.equal(run({ type: 'STANDARD', name: 'Restock', code: 'RESTOCK' }), undefined)
 })
 
-test('proof: every logged Mintsoft row counts; another connector only when booked into quarantine or restock; movements only into those warehouses', () => {
+test('proof: every non-dismissed logged row counts; a DISMISSED or erased row never does; a booking into an ordinary warehouse does not', () => {
   const quarantine = { type: 'QUARANTINE', name: 'Q' }
   const main = { type: 'STANDARD', name: 'Main' }
   const proven = provenUnitsByKey({
     inboxRows: [
       { orderId: 'o1', productId: 'p1', qty: '2', connector: 'mintsoft', status: 'NEW', warehouse: null },
       { orderId: 'o1', productId: 'p1', qty: '1', connector: 'shiphero', status: 'RESTOCKED', warehouse: quarantine },
-      { orderId: 'o1', productId: 'p1', qty: '5', connector: 'shiphero', status: 'RESTOCKED', warehouse: main },
-      { orderId: 'o1', productId: 'p1', qty: '5', connector: 'shiphero', status: 'NEW', warehouse: quarantine },
+      { orderId: 'o1', productId: 'p1', qty: '5', connector: 'mintsoft', status: 'DISMISSED', warehouse: null },
+      { orderId: 'o1', productId: 'p1', qty: '5', connector: 'mintsoft', status: 'NEW', erasedAt: new Date(), warehouse: null },
       { orderId: null, productId: 'p1', qty: '9', connector: 'mintsoft', status: 'NEW', warehouse: null },
     ],
     movements: [

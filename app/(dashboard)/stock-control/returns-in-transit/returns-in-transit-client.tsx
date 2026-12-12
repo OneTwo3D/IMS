@@ -52,7 +52,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
           <h1 className="text-lg font-semibold">Returns in transit</h1>
           <p className="text-sm text-muted-foreground">
             Goods a refund sent back whose parcel has not arrived. Their cost sits in Stock in Transit until the parcel is booked in from the returns inbox, or until you write the units off here.
-            A return counts as arrived once its units are booked into a quarantine warehouse or the restock warehouse, or logged as a Fulfillable return: those units are not shown as in transit and cannot be written off.
+            A return counts as arrived once its units are booked into a quarantine warehouse or a Restock-type warehouse, or logged as a Fulfillable return that was not dismissed: those units are not shown as in transit and cannot be written off.
             A return still in transit after {overview.alertDays} days raises an alert.
           </p>
         </div>

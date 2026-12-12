@@ -237,10 +237,10 @@ A return with some sellable and some unsellable items: record it with the condit
 **What counts as "back".** A physical return is proven only by any of these:
 
 1. units booked into a **quarantine** warehouse;
-2. units booked into the **restock** warehouse (the warehouse of type Restock, or one named or coded "restock");
-3. a **logged Fulfillable (Mintsoft) return** for the order and product, in any status of the returns inbox (a logged return is proof even before someone books it in).
+2. units booked into a warehouse whose **Type** is **Restock** (Settings > Inventory > Warehouses). Only the type counts: a warehouse that is merely named or coded "Restock" but has another type proves nothing;
+3. a **logged Fulfillable (Mintsoft) return** for the order and product that has **not been dismissed** (a logged return is proof even before someone books it in; a dismissed one is not).
 
-Units proven back this way are **not** shown as in transit and **cannot be written off**; book them in from the returns inbox (Sync > Mintsoft) instead. Nothing else proves a return: a refund, or a restock into an ordinary warehouse by another connector, does not. Units that the returns inbox already restocked against the document are counted as received, not as proven a second time.
+Units proven back this way are **not** shown as in transit and **cannot be written off**; book them in from the returns inbox (Sync > Mintsoft) instead. Nothing else proves a return: a refund quantity, or a booking into an ordinary (Standard) warehouse, does not. Units that the returns inbox already restocked against the document are counted as received, not as proven a second time.
 
 **The 30-day alert.** A return document still in transit after **30 days** (whole days since the refund; 30 alerts, 29 does not) raises the warning `return_in_transit_overdue` in the nightly accounting invariant check, one per document, and an administrator is notified when a new one appears or the count rises. Change the age with the setting `return_in_transit_alert_days` (a whole number of days; anything else reads as 30). Returns whose units are all proven back do not alert. The same age marks rows **overdue** on the list.
 

@@ -1,3 +1,4 @@
+import { LOGGED_WMS_RETURN_ROW_FILTER, isLoggedWmsReturnRow, warehouseBookingProofBasis } from '@/lib/domain/inventory/physical-return-proof'
 import { randomUUID } from 'node:crypto'
 import { Prisma } from '@/app/generated/prisma/client'
 import { businessDateYmd } from '@/lib/business-date'
@@ -23,8 +24,9 @@ import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expec
  *
  * OWNER RULE (2026-12-12): a physical return is proven only by
  *   (a) units booked into a QUARANTINE warehouse, or
- *   (b) units booked into the warehouse named "restock" (type RESTOCK, or a warehouse named/coded "restock"), or
- *   (c) a logged Fulfillable return (the 3PL's returns feed, the `wms_returns_inbox`).
+ *   (b) units booked into a warehouse of type RESTOCK (by type only, never by name or code), or
+ *   (c) a logged Fulfillable return that is not dismissed (the 3PL's returns feed, the `wms_returns_inbox`).
+ * All of it comes from lib/domain/inventory/physical-return-proof.ts, the one shared rule.
  * Anything proven that way is NOT "in transit": the panel leaves it out and a write-off of it is refused. Nothing else proves a
  * return (a refund, a restock into an ordinary warehouse, a customer's word).
  *
@@ -48,18 +50,6 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
 
 type Client = Pick<Prisma.TransactionClient, 'returnExpectationLine' | 'wmsReturnsInbox' | 'stockMovement' | 'setting'>
-
-export function isRestockWarehouse(warehouse: { type?: string | null; name?: string | null; code?: string | null } | null | undefined): boolean {
-  if (!warehouse) return false
-  if (warehouse.type === 'RESTOCK') return true
-  const norm = (value: string | null | undefined) => (value ?? '').trim().toLowerCase()
-  return norm(warehouse.name) === 'restock' || norm(warehouse.code) === 'restock'
-}
-
-/** A warehouse whose booking proves a physical return (owner rule): quarantine, or the restock warehouse. */
-export function isReturnProofWarehouse(warehouse: { type?: string | null; name?: string | null; code?: string | null } | null | undefined): boolean {
-  return warehouse?.type === 'QUARANTINE' || isRestockWarehouse(warehouse)
-}
 
 /** Days after which an open return raises the alert. A missing, non-numeric or non-positive setting reads as the default. */
 export async function readReturnInTransitAlertDays(client: Pick<Prisma.TransactionClient, 'setting'>): Promise<number> {
@@ -173,7 +163,7 @@ const LINE_SELECT = {
  * caller read; the SQL is in `loadProof`.
  */
 export type ProofInput = {
-  inboxRows: Array<{ orderId: string | null; productId: string | null; qty: DecimalInput | null; connector: string; status: string; warehouse: { type?: string | null; name?: string | null; code?: string | null } | null }>
+  inboxRows: Array<{ orderId: string | null; productId: string | null; qty: DecimalInput | null; connector: string; status: string; erasedAt?: Date | null; warehouse: { type?: string | null; name?: string | null; code?: string | null } | null }>
   movements: Array<{ referenceId: string | null; productId: string; qty: DecimalInput; toWarehouse: { type?: string | null; name?: string | null; code?: string | null } | null }>
 }
 
@@ -184,13 +174,13 @@ export function provenUnitsByKey(input: ProofInput): Map<string, Decimal> {
   const add = (key: string, qty: DecimalInput) => proven.set(key, (proven.get(key) ?? toDecimal(0)).add(toDecimal(qty)))
   for (const row of input.inboxRows) {
     if (!row.orderId || !row.productId || row.qty == null) continue
-    // The owner rule names the Fulfillable feed specifically; another connector's row only proves a return by its booking (below).
-    const logged = row.connector === 'mintsoft' // wms-connector-boundary-ok: 2026-12-12: owner rule 2026-12-12 names Fulfillable returns as proof
-    const bookedIntoProofWarehouse = row.status === 'RESTOCKED' && isReturnProofWarehouse(row.warehouse)
+    // Rule (c): a logged, non-dismissed returns-inbox row is proof (shared predicate). Rules (a)/(b): a restocked row proves by its booking.
+    const logged = isLoggedWmsReturnRow(row)
+    const bookedIntoProofWarehouse = row.status === 'RESTOCKED' && row.warehouse != null && warehouseBookingProofBasis(row.warehouse) != null
     if (logged || bookedIntoProofWarehouse) add(proofKey(row.orderId, row.productId), row.qty)
   }
   for (const movement of input.movements) {
-    if (!movement.referenceId || !isReturnProofWarehouse(movement.toWarehouse)) continue
+    if (!movement.referenceId || !movement.toWarehouse || !warehouseBookingProofBasis(movement.toWarehouse)) continue
     add(proofKey(movement.referenceId, movement.productId), movement.qty)
   }
   return proven
@@ -201,8 +191,8 @@ async function loadProof(client: Client, orderIds: string[], productIds: string[
   const warehouseSelect = { select: { type: true, name: true, code: true } } as const
   const [inboxRows, movements] = await Promise.all([
     client.wmsReturnsInbox.findMany({
-      where: { orderId: { in: orderIds }, productId: { in: productIds }, erasedAt: null },
-      select: { orderId: true, productId: true, qty: true, connector: true, status: true, warehouse: warehouseSelect },
+      where: { orderId: { in: orderIds }, productId: { in: productIds }, ...LOGGED_WMS_RETURN_ROW_FILTER },
+      select: { orderId: true, productId: true, qty: true, connector: true, status: true, erasedAt: true, warehouse: warehouseSelect },
     }),
     client.stockMovement.findMany({
       where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrder', referenceId: { in: orderIds }, productId: { in: productIds } },
