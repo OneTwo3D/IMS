@@ -123,6 +123,7 @@ const INLINE_SITES: Array<{ types: string[]; file: string; pattern: RegExp }> = 
   { types: ['STOCK_RECEIPT'], file: 'lib/connectors/mintsoft/sync/stock-sync.ts', pattern: /date: businessDateYmd\(now\),\n\s*reference: `Receipt: \$\{purchaseCost\.poReference\}`/ },
   { types: ['STOCK_RECEIPT'], file: 'lib/domain/wms/booked-in-service.ts', pattern: /date: businessDateYmd\(now\),\n\s*reference: `Receipt: \$\{po\.reference\}`/ },
   { types: ['STOCK_RECEIPT'], file: 'lib/domain/sales/return-expectation-receipt.ts', pattern: /date: businessDateYmd\(params\.arrivedAt\),\n\s*reference: `Return received: \$\{params\.expectation\.reference\}`/ },
+  { types: ['INVENTORY_ADJUSTMENT'], file: 'lib/domain/sales/return-expectation-writeoff.ts', pattern: /date: journalDate,\n\s*reference: `Return written off: \$\{expectation\.reference\}`/ },
   { types: ['INVENTORY_ADJUSTMENT'], file: 'app/actions/purchase-orders.ts', pattern: /date: businessDateYmd\(new Date\(\)\),\n\s*reference: returnRef,/ },
   { types: ['BILL_PAYMENT'], file: 'app/actions/purchase-orders.ts', pattern: /paymentDate: input\.paymentDate,/ },
   { types: ['INVOICE_PAYMENT'], file: 'lib/domain/accounting/invoice-payment-enqueue.ts', pattern: /paymentDate: businessDateYmd\(params\.paidAt\),/ },

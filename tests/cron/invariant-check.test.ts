@@ -594,6 +594,8 @@ test('the named warning list is exactly the reviewed codes', () => {
     'refund_missing_credit_note_sync',
     'refund_missing_reversal_sync',
     'refund_reversal_record_undecidable',
+    'return_in_transit_check_failed',
+    'return_in_transit_overdue',
     'stock_cost_layer_quantity_mismatch',
     'transfer_stranded_in_transit',
   ])

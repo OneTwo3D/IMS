@@ -18,7 +18,7 @@ import {
  *
  * WHAT IT DOES NOT DO. It creates no stock movement, no stock level change and no cost layer, so nothing returned
  * is on hand, allocatable or pushed to a storefront until it arrives. Arrival clears the document against the
- * returns inbox (return-expectation-receipt.ts); writing off units that never come back is a later slice.
+ * returns inbox (return-expectation-receipt.ts); the operator write-off of units that never come back is return-expectation-writeoff.ts.
  */
 export const REFUND_RETURNS_IN_TRANSIT_SETTING = 'refund_returns_in_transit_enabled'
 
@@ -50,7 +50,18 @@ export class ReturnExpectationError extends Error {
     | 'arrival_journal_refused'
     | 'awaiting_refund_valuation'
     | 'awaiting_refund_journal'
-    | 'awaiting_accounting') {
+    | 'awaiting_accounting'
+    | 'writeoff_reason_required'
+    | 'writeoff_nothing_selected'
+    | 'writeoff_quantity_invalid'
+    | 'writeoff_line_not_on_document'
+    | 'writeoff_document_not_valued'
+    | 'writeoff_document_closed'
+    | 'writeoff_exceeds_in_transit'
+    | 'writeoff_already_proven_returned'
+    | 'writeoff_request_key_reused'
+    | 'writeoff_accounts_not_configured'
+    | 'writeoff_journal_refused') {
     super(`return_expectation:${code}`)
     this.name = 'ReturnExpectationError'
   }

@@ -1,6 +1,6 @@
 # Stock Control
 
-Stock Control covers three key operations: **stock adjustments** (correcting quantities), **warehouse transfers** (moving stock between locations) and **stock counts** (a structured physical count that books its differences as adjustments). They are the three items under **Stock Control** in the sidebar.
+Stock Control covers three key operations (plus the Returns in transit list for refunded goods that have not come back): **stock adjustments** (correcting quantities), **warehouse transfers** (moving stock between locations) and **stock counts** (a structured physical count that books its differences as adjustments). They are the three items under **Stock Control** in the sidebar.
 
 
 ## Stock Adjustments
@@ -227,6 +227,30 @@ Filter any stock report by the quarantine warehouse to see what is waiting (**An
 - **Return it to stock**: make a **warehouse transfer** from the quarantine warehouse to a sellable warehouse in your own premises (dispatch and receive it as usual). The cost layers move with the units at their own cost, so nothing is revalued, and the units become available and are pushed to the store once received. Sending them on to the 3PL is a physical shipment: a transfer into a warehouse bound to Mintsoft raises its goods-in notice (ASN) as usual, and the units count there once Mintsoft books them in.
 
 A return with some sellable and some unsellable items: record it with the condition of most of them, then move the others with a transfer (sellable warehouse to quarantine, or back). A transfer takes the oldest layers of the source warehouse, which may not be the returned units' own layer.
+
+## Returns in transit (refunds of goods that have not come back)
+
+**Stock Control > Returns in transit** lists refunded goods whose parcel has not arrived. It only has rows when the system switch `refund_returns_in_transit_enabled` is on, so a refund of shipped goods holds the units in transit instead of restocking them (see the refund-in-transit notes in the technical docs). While a return is in transit its cost sits in the **Stock in Transit** account.
+
+**The list.** One row per refunded product line of an open return document: the order, the return reference (`RX-` plus the credit note number), the SKU, the units expected, received, written off and proven back, the units **in transit**, their **value at cost** (the cost the goods were originally dispatched at) and the **age in days** since the refund. Filters: order, credit note or SKU text; a minimum age; **Overdue only**; and **Show returns already proven back** (hidden by default).
+
+**What counts as "back".** A physical return is proven only by any of these:
+
+1. units booked into a **quarantine** warehouse;
+2. units booked into the **restock** warehouse (the warehouse of type Restock, or one named or coded "restock");
+3. a **logged Fulfillable (Mintsoft) return** for the order and product, in any status of the returns inbox (a logged return is proof even before someone books it in).
+
+Units proven back this way are **not** shown as in transit and **cannot be written off**; book them in from the returns inbox (Sync > Mintsoft) instead. Nothing else proves a return: a refund, or a restock into an ordinary warehouse by another connector, does not. Units that the returns inbox already restocked against the document are counted as received, not as proven a second time.
+
+**The 30-day alert.** A return document still in transit after **30 days** (whole days since the refund; 30 alerts, 29 does not) raises the warning `return_in_transit_overdue` in the nightly accounting invariant check, one per document, and an administrator is notified when a new one appears or the count rises. Change the age with the setting `return_in_transit_alert_days` (a whole number of days; anything else reads as 30). Returns whose units are all proven back do not alert. The same age marks rows **overdue** on the list.
+
+**Writing off a return that never arrives.** Click **Write off** on a row, enter the number of units (the in-transit quantity by default; a smaller number is a **partial write-off** and the rest stays in transit), give a **reason** (required, at least 5 characters) and tick the confirmation. It needs both the stock-adjust and the refund permissions (Admin and Manager). IMS then:
+
+* closes those units on the document (they can never be received afterwards, and the document status becomes Partially written off or Written off, or Received when the rest has arrived);
+* queues the journal **DR Cost of goods sold / CR Stock in Transit** at the in-transit cost (the last units of the refund's cost snapshot, so an arrival of the remaining units still takes the cost it should), through the same posting path as every other journal: while the outbound writer hold is in force the journal is recorded as a shadow and not sent, and the write-off says so in the activity log;
+* records the matching Stock in Transit sub-ledger row, so the daily transit reconciliation still ties, and an audit record with who, when, why, which units and what value.
+
+A write-off is refused, with nothing written, when: more units are chosen than are in transit; any of the units are already proven back (see above); the document is not valued yet (its refund accounting is still being staged); the reason is missing; accounting is off, or another ledger is active than the one the refund posted to; or the Stock in Transit or Cost of goods sold account is not mapped. Confirming the same dialog twice (a double click, a retried request) writes off once; a second, new confirmation finds the units already closed and is refused. A write-off cannot be undone.
 
 ## FIFO and Cost Layers
 
