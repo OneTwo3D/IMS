@@ -912,7 +912,7 @@ test('[rc swap] an ordinary reverse-charge order with the swap setting EMPTY is 
   assert.equal(((held!.payload as { accountingPayload: Invoice }).accountingPayload).lines[0]!.taxType, 'OUTPUT2', 'parked as built')
   const logged = await db.activityLog.findFirst({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } })
   assert.ok(logged, 'the operator is told')
-  assert.match(logged!.description ?? '', /reverse-charge sales tax type.*Settings, Accounting.*re-import the order from WooCommerce/s)
+  assert.match(logged!.description ?? '', /reverse-charge sales tax type[\s\S]*Settings, Accounting[\s\S]*re-import the order from WooCommerce/)
   assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_eu_vat_treatment_refused' } }), 0, 'the advice is not the treatment refusal\'s')
 })
 
@@ -930,7 +930,7 @@ test('[rc swap] once the swap is set, the re-import RELEASES the held order on t
   await send(withNumber)
   const stillHeld = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
   assert.equal(stillHeld.status, 'PENDING')
-  assert.match(stillHeld.errorMessage ?? '', /reverse-charge sales tax type.*re-import the order from WooCommerce/s)
+  assert.match(stillHeld.errorMessage ?? '', /reverse-charge sales tax type[\s\S]*re-import the order from WooCommerce/)
   assert.equal((await rows()).length, 0)
   assert.notEqual(WC_RC_HOLD_MARKER(await hold()).reason, 'order_changed')
   // The setting is set; the order is re-imported.
