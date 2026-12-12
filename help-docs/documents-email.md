@@ -215,7 +215,7 @@ the job's next run, not immediately.
 
 ### Invoice email after posting
 
-When a sales invoice has been posted to the accounting system, IMS queues the invoice email to the customer through the same outbox. It follows the rules above (one undelivered copy per order, retries, suppression). It is **not** queued for a **cancelled order**, and one that was queued before the cancellation is dropped as Cancelled when it comes to run, with the reason in the activity log; the invoice PDF copy is still saved. It is also refused for an order carrying store credit, until that is supported. The same applies to the invoice note written on the WooCommerce order.
+When a sales invoice has been posted to the accounting system, IMS queues the invoice email to the customer through the same outbox. It follows the rules above (one undelivered copy per order, retries, suppression). It is **not** queued for a **cancelled order**, and one that was queued before the cancellation is dropped as Cancelled when it comes to run, with the reason in the activity log; the invoice PDF copy is still saved. Each accounting entry queues its invoice email at most once, for good: if the accounting sync picks the same entry up again later (for example after a stalled run), even after the first copy was delivered, no second copy is queued. Pressing the email button yourself is not affected and can still send the invoice again. It is also refused for an order carrying store credit, until that is supported. The same applies to the invoice note written on the WooCommerce order.
 
 ### Dispatch Email (direct orders)
 

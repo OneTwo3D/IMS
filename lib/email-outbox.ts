@@ -208,6 +208,13 @@ type QueueEmailInput = {
   attachments?: { filename: string; content: Buffer; contentType?: string }[]
   referenceType?: string
   referenceId?: string
+  /**
+   * A LIFETIME idempotency key for a replayable producer (o3d-scyw). Unlike the undelivered-reference index it is never released by
+   * delivery, so a second enqueue carrying the same key is refused (`already_dispatched`) whether the first copy is still queued,
+   * SENT, or FAILED. Mint it where the effect is chosen, from something stable across a stale-lock reclaim. Leave it unset for a
+   * deliberate send (an operator's resend), which must stay possible.
+   */
+  dispatchKey?: string
 }
 
 /**
@@ -227,7 +234,12 @@ type QueueEmailInput = {
  * removed from the enqueue contract too rather than left as the one place it still reads as a
  * guarantee.
  */
-export type QueueEmailOutcome = { queued: true } | { queued: false; reason: 'already_queued' } | { queued: false; reason: 'recipient_erased' }
+export type QueueEmailOutcome =
+  | { queued: true }
+  | { queued: false; reason: 'already_queued' }
+  /** o3d-scyw: a row carrying this `dispatchKey` already exists in ANY status, so this enqueue is a replay and was refused. */
+  | { queued: false; reason: 'already_dispatched' }
+  | { queued: false; reason: 'recipient_erased' }
 
 export type EmailOutboxRow = {
   id: string
@@ -1505,6 +1517,15 @@ export function isUndeliveredEmailCollision(error: unknown): boolean {
   return reported.has('kind') && reported.has('referenceType') && reported.has('referenceId')
 }
 
+export const EMAIL_OUTBOX_DISPATCH_KEY_INDEX = 'email_outbox_dispatchKey_key'
+
+/** Is this P2002 the lifetime dispatch-key index (o3d-scyw)? Narrow like `isUndeliveredEmailCollision`. */
+export function isDispatchKeyCollision(error: unknown): boolean {
+  const names = uniqueConstraintFields(error)
+  if (!names) return false
+  return names.includes(EMAIL_OUTBOX_DISPATCH_KEY_INDEX) || (names.length === 1 && names[0] === 'dispatchKey')
+}
+
 /**
  * Enqueue an email.
  *
@@ -1539,6 +1560,7 @@ export async function queueEmail(
     attachments: attachments as never,
     referenceType: input.referenceType ?? null,
     referenceId: input.referenceId ?? null,
+    ...(input.dispatchKey ? { dispatchKey: input.dispatchKey } : {}),
   }
 
   try {
@@ -1562,6 +1584,8 @@ export async function queueEmail(
     await client.emailOutbox.create({ data })
     return { queued: true }
   } catch (error) {
+    // Checked first: with a key, a replay after delivery collides on the key alone, and one before delivery on both indexes.
+    if (input.dispatchKey && isDispatchKeyCollision(error)) return { queued: false, reason: 'already_dispatched' }
     if (isUndeliveredEmailCollision(error)) return { queued: false, reason: 'already_queued' }
     throw error
   }

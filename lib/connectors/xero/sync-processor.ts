@@ -8242,7 +8242,7 @@ export async function processClaimedEntry(
       // copy that HAS gone cannot be recalled.
       const fence = await lease.fenceBeforeRemoteWrite('invoice-email')
       if (!fence.ok) return fence.result
-      const emailResult = await sendAccountingInvoiceEmailInternal(orderId)
+      const emailResult = await sendAccountingInvoiceEmailInternal(orderId, { dispatchKey: `invoice-email:${entryId}` })
       return emailResult.success ? { success: true } : { success: false, error: emailResult.error ?? 'Failed to email invoice' }
     }
 
