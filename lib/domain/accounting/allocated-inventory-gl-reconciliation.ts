@@ -4,43 +4,49 @@ import { getActiveAccountingConnectorInfo, getAccountingSettingsFor } from '@/li
 import { toDecimal } from '@/lib/domain/math/decimal'
 import {
   AccountBalanceMovementWithheldError,
-  MissingAccountBalanceSnapshotError,
   type AccountBalanceMovementWithheldReason,
   balanceDateString,
   findLatestConfiguredAccountBalanceSnapshot,
-  getAccountBalancePeriodMovement,
   glLegProvenance,
 } from './account-balance-snapshots'
-import { DEFAULT_GL_SWEEP_LIMIT, evaluateAccountGlReconciliation, type AccountGlReconciliation, type GlLegProvenance } from './account-gl-reconciliation'
-import { JOURNAL_PAYLOAD_SYNC_TYPES, journalNetMovement, payloadLinesLegible } from './journal-account-nets'
+import type { GlLegProvenance } from './account-gl-reconciliation'
+import {
+  ALLOCATED_LEVEL_TOLERANCE,
+  computeAllocatedLevel,
+  decideLevelObservation,
+  readLevelItems,
+  recordAllocatedLevelObservation,
+  type AllocatedLevelBreakdown,
+  type AllocatedLevelJournal,
+  type AllocatedLevelWithheldReason,
+  type LevelItemState,
+  type LevelObservationDecision,
+} from './allocated-level'
 import { parseAllocationDebitPasses, sumAllocationDebitPasses } from './allocation-debit-passes'
-import { LEDGER_STANDING_SELECT, isShadowedObligation, ledgerStanding } from './ledger-standing'
+import { LEDGER_STANDING_SELECT, ledgerStanding } from './ledger-standing'
 import { xeroProducerSeamVerdict } from './xero-producer-seam'
 
 /**
- * Allocated Inventory on its own (ACC-M6).
+ * Allocated Inventory on its own (ACC-M6), as a LEVEL reconciliation.
  *
- * The Inventory reconciliation compares Inventory + Allocated Inventory COMBINED with the cost-layer subledger, so a drift that moves
- * value between the two accounts (Group A2 debits Allocated at the PINNED layer cost, Group B credits it at the cost at dispatch) nets
- * to nothing there. This reads the Allocated account by itself:
+ * The Inventory reconciliation compares Inventory + Allocated Inventory COMBINED with the cost-layer subledger, so a drift that moves value
+ * between the two accounts (Group A2 debits Allocated at the PINNED layer cost, Group B credits it at the cost at dispatch) nets to nothing
+ * there. This reads the Allocated account by itself, as a balance rather than a day's movement:
  *
- *  1. NEGATIVE BALANCE: judged on the GL balance alone.
- *  2. DAILY MOVEMENT vs THE JOURNALS IMS POSTED. The five journal types that touch the account (A2 debit, Group B relief, order
- *     reversal, refund reversals) carry their own Allocated line, so the day's movement of the account in the ledger is compared with
- *     the net of the journals that REACHED the ledger (status SYNCED) and were visible in the balance when it was read. Journals are
- *     placed by the DATE they are posted on and by WHEN they posted (syncedAt against the instant each GL balance was fetched), so a
- *     journal dated yesterday that posted after the morning balance is neither missing nor early. A shadowed (producer-held) journal is
- *     CANCELLED and never counts; while the producer hold is in force the ledger belongs to another system and the whole check stands
- *     down, by name.
- *  3. SHIPPED-ORDER RESIDUE: a shipped order's open Allocated amount should be nil once every shipment is journaled. A remainder is
- *     the pin-vs-dispatch cost spread (by design: Group B relieves at the cost at dispatch). A warning, never a critical.
+ *  1. THE LEVEL. The ledger balance for the latest balance date against the level IMS expects (allocated-level.ts): open A2 debits on unshipped
+ *     orders + the lifetime pin-vs-dispatch spread + the hand postings an operator recorded, from the £0 the account was opened at (owner ruling
+ *     2026-12-12: only IMS posts to it, so a posting by Xeroom, Qoblex or a person that nobody recorded is itself drift). A comparison every
+ *     night covers the whole lifetime, so a night that cannot be compared is withheld by name and the next night loses nothing.
+ *  2. THE OPEN ITEM. A difference beyond the tolerance is carried forward as an open item until an operator acknowledges it. It does not clear
+ *     because a later night looks clean, so the gate (which reads one run) cannot miss a drift that showed on one night only.
+ *  3. NEGATIVE BALANCE: judged against the expected level, which by design can itself be negative (the spread); a negative balance the level
+ *     explains is not a finding.
+ *  4. SHIPPED-ORDER RESIDUE (a listing of the orders behind the spread, 120 days): a warning, never a critical.
+ *
+ * While the producer hold is in force (Xeroom still writes the books) IMS posts nothing to this account, so the expected level is only what IMS
+ * posted before the hold and anything beyond it is a posting by another system: the same comparison is the switch-week check.
  *
  * Nothing here posts: it reports. A correcting journal is an accounting decision.
- *
- * ADVISORY ONLY (for now). Critical findings block the go-live gate, and this movement-based check cannot yet tell every benign gap
- * (a journal whose posting instant is unknowable, a posting by another system, a re-bound account) from a real one. Until the full
- * level reconciliation of the account lands, NO finding derived from this module is critical: each is a notifiable warning with a
- * stable code.
  */
 
 export type AllocatedInventoryGlReconciliationUnavailableReason =
@@ -50,217 +56,98 @@ export type AllocatedInventoryGlReconciliationUnavailableReason =
   | 'organisation_unproven'
   | 'gl_balance_unproven'
 
-export type AllocatedInventoryComparisonWithheldReason =
-  | 'producer_shadow'
-  | 'no_opening_snapshot'
-  | 'balance_not_comparable'
-  | 'balance_stale'
-  | 'snapshots_out_of_order'
-  | 'account_code_changed'
-  | 'journal_posting_at_balance_time'
-  | 'journal_posting_instant_unknown'
-  | 'journals_not_readable'
+export type AllocatedInventoryComparisonWithheldReason = 'balance_stale' | AllocatedLevelWithheldReason
 
-/** Reasons that are about timing or missing data, which a stalled run should escalate; the others are structural and stand by name. */
-const STRUCTURAL_REASONS: readonly AllocatedInventoryComparisonWithheldReason[] = ['producer_shadow']
-
-/** A journal dated in the window that may or may not have reached the ledger and moves the Allocated account (`amount` null: its lines cannot be read). */
-export type AllocatedFailedJournal = { id: string; type: string; referenceId: string; date: string; amount: number | null }
-
-export type AllocatedInventoryComparison = AccountGlReconciliation & {
-  windowOpening: string
-  /** How many balance dates the window spans (1 = the day itself; longer when earlier dates could not be compared on their own). */
-  spanDays: number
-  journalCount: number
-  failedJournals: AllocatedFailedJournal[]
+export type AllocatedInventoryLevelComparison = {
+  expected: number
+  glBalance: number
+  /** The ledger balance less the expected level. */
+  difference: number
+  tolerance: number
+  beyondTolerance: boolean
+  breakdown: AllocatedLevelBreakdown
+  /** Reversal journals whose standing is unproven (failed, asserted): candidates that may explain a difference. */
+  uncertainJournals: AllocatedLevelJournal[]
+  /** What the stored items say about this difference (open, acknowledged baseline, clean). */
+  decision: LevelObservationDecision
 }
 
 export type AllocatedInventoryGlReconciliationResult =
-  | { available: false; reason: AllocatedInventoryGlReconciliationUnavailableReason }
+  | { available: false; reason: AllocatedInventoryGlReconciliationUnavailableReason; /** The stored open item, whatever tonight's comparison could or could not do. */ openItem?: LevelItemState | null }
   | {
       available: true
+      /** The stored open item, read independently of tonight's comparison: an open difference stays reported on a night that cannot be compared. */
+      openItem?: LevelItemState | null
       balanceDate: string
       accountCode: string
       glBalance: number
       glProvenance: GlLegProvenance
-      /** The producer hold is in force for the A2 journal: the ledger is another system's, so no check here ran. */
-      producerShadow: boolean
+      /** The producer hold is in force for the allocation journal: another system writes the books, IMS posts nothing to this account. */
+      producerHold: boolean
       negative: boolean
-      comparison?: AllocatedInventoryComparison
-      withheld?: {
-        reason: AllocatedInventoryComparisonWithheldReason
-        detail?: string
-        /** Window spans (1, 2, 3, 4 days) tried and withheld for a non-structural reason; structural ones are not counted. */
-        consecutiveWithheld: number
-      }
+      level?: AllocatedInventoryLevelComparison
+      withheld?: { reason: AllocatedInventoryComparisonWithheldReason; detail?: string }
     }
-
-const LOOKBACK_DAYS = 40
-const POSTING_GRACE_MS = 10 * 60_000
-const MAX_SPAN_DAYS = 4
-
-type SyncRow = { id: string; createdAt: Date; remoteAttemptedAt: Date | null; createDispatchedAt: Date | null; type: string; status: string; externalTransactionId: string | null; abandonedBeforeRemoteCall: boolean | null; syncedAt: Date | null; referenceId: string; settlementBasis: string | null; payload: unknown; payloadAccountNets: unknown }
 
 const ymd = (date: Date) => date.toISOString().slice(0, 10)
 const addDays = (iso: string, n: number) => ymd(new Date(new Date(`${iso}T00:00:00.000Z`).getTime() + n * 86_400_000))
-
-function payloadDate(payload: unknown): string | null {
-  const date = (payload as { date?: unknown } | null)?.date
-  return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null
-}
-
-type DayOutcome = { kind: 'compared'; comparison: AllocatedInventoryComparison } | { kind: 'withheld'; reason: AllocatedInventoryComparisonWithheldReason; detail?: string }
 
 /** The date in London now, as YYYY-MM-DD. */
 function londonToday(now: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
 }
 
-function movementWithheldReason(reason: AccountBalanceMovementWithheldReason): AllocatedInventoryComparisonWithheldReason {
-  switch (reason) {
-    case 'window_crosses_financial_year_start':
-    case 'financial_year_end_unproven':
-    case 'account_identity_unproven':
-    case 'account_identity_changed':
-    case 'organisation_unproven':
-    case 'balance_provenance_unproven':
-      return 'balance_not_comparable'
-    default: {
-      const exhaustive: never = reason
-      return exhaustive
-    }
-  }
+/** The stored OPEN item of the configured account (read only), or null: for a night when the comparison itself failed or could not run. */
+export async function loadStoredAllocatedOpenItem(): Promise<LevelItemState | null> {
+  const connectorInfo = await getActiveAccountingConnectorInfo()
+  if (!connectorInfo) return null
+  const accountCode = (await getAccountingSettingsFor(connectorInfo.id)).allocatedInventoryAccount?.trim()
+  if (!accountCode) return null
+  return (await readLevelItems({ connector: connectorInfo.id, accountCode })).open
 }
 
-/**
- * The comparison over the window `(closing - spanDays, closing]`: the ledger's movement (closing balance minus the balance `spanDays` earlier) against
- * the net of every journal visible in the closing balance and not already in the opening one. A window of several days covers dates that could not be
- * compared on their own; the £1 tolerance is applied once to the window.
- */
-async function compareWindow(input: { connector: string; accountCode: string; currency: string; balanceDate: Date; spanDays: number; sweepLimit: number; now: Date }): Promise<DayOutcome> {
-  const closingIso = balanceDateString(input.balanceDate)
-  if (closingIso < addDays(londonToday(input.now), -1)) return { kind: 'withheld', reason: 'balance_stale', detail: `the latest balance is for ${closingIso}` }
-  let movement
-  try {
-    movement = await getAccountBalancePeriodMovement({ connector: input.connector, accountCode: input.accountCode, currency: input.currency, dateFrom: addDays(closingIso, -(input.spanDays - 1)), dateTo: closingIso })
-  } catch (error) {
-    if (error instanceof MissingAccountBalanceSnapshotError) return { kind: 'withheld', reason: 'no_opening_snapshot', detail: `no ${error.reason === 'missing_closing_snapshot' ? 'closing' : 'opening'} balance for the account` }
-    if (error instanceof AccountBalanceMovementWithheldError) return { kind: 'withheld', reason: movementWithheldReason(error.reason), detail: error.reason }
-    throw error
-  }
-  const closingDate = balanceDateString(movement.closing.balanceDate)
-  const openingDate = balanceDateString(movement.opening.balanceDate)
-  const tCur = movement.closing.fetchedAt.getTime()
-  const tPrev = movement.opening.fetchedAt.getTime()
-  if (tPrev >= tCur) return { kind: 'withheld', reason: 'snapshots_out_of_order', detail: 'the opening balance was read at or after the closing one' }
-
-  const windowStart = new Date(new Date(`${openingDate}T00:00:00.000Z`).getTime() - LOOKBACK_DAYS * 86_400_000)
-  const rows = await db.accountingSyncLog.findMany({
-    where: {
-      connector: input.connector,
-      type: { in: [...JOURNAL_PAYLOAD_SYNC_TYPES] as never },
-      // A row queued long ago and posted lately (a retried or recovered one) is in the window by when it POSTED, not when it was created.
-      OR: [{ createdAt: { gte: windowStart } }, { syncedAt: { gte: new Date(tPrev - POSTING_GRACE_MS) } }],
-    },
-    select: { ...LEDGER_STANDING_SELECT, id: true, createdAt: true, type: true, syncedAt: true, remoteAttemptedAt: true, createDispatchedAt: true, referenceId: true, payload: true, payloadAccountNets: true },
-  }) as SyncRow[]
-
-  let journalNet = toDecimal(0)
-  let journalCount = 0
-  let unreadable = 0
-  let ambiguousInstant = 0
-  let unknownInstant = 0
-  let shadowInWindow = 0
-  let accountCodeChanged = 0
-  const failed: AllocatedFailedJournal[] = []
-  const near = (instant: number, from: number, to: number) => from - POSTING_GRACE_MS <= instant && instant <= to + POSTING_GRACE_MS
-  for (const row of rows) {
-    const date = payloadDate(row.payload)
-    const inWindow = date !== null && date > openingDate && date <= closingDate
-    // A row that moves the Allocated account at all: the grace and the shadow rules concern only those. Null: its lines cannot be read.
-    const net = journalNetMovement(row, input.accountCode, 'debit')
-    // A shadow is a posting IMS did not send: the ledger's side of that day belongs to another writer.
-    if (isShadowedObligation(row)) { if (inWindow && net !== 0) shadowInWindow += 1; continue }
-    const standing = ledgerStanding(row)
-    if (standing === 'LIVE_WORK' || standing === 'PROVEN_NOT_POSTED') continue // not in the ledger (yet); a later syncedAt places it in a later window
-    if (standing !== 'CONFIRMED_POSTED') {
-      // FAILED, cancelled without proof, or a person's say-so: it MAY have reached the ledger. Only a row that moves the account can explain a gap.
-      if (inWindow && net !== 0) failed.push({ id: row.id, type: row.type, referenceId: row.referenceId, date: date as string, amount: net })
-      continue
-    }
-    if (!row.syncedAt) { if (row.createdAt.getTime() > tPrev) unreadable += 1; continue }
-    const at = row.syncedAt.getTime()
-    // The posting instant lies between the attempt (stamped before the remote call) and the writeback; a row recovered by id long after its call, or one
-    // with no attempt stamp, is only known to lie between its creation and its writeback.
-    const attemptStamp = row.remoteAttemptedAt ?? row.createDispatchedAt
-    const from = (attemptStamp ?? row.createdAt).getTime()
-    if (net !== 0 && (near(tCur, from, at) || near(tPrev, from, at))) {
-      if (attemptStamp) ambiguousInstant += 1
-      else unknownInstant += 1
-    }
-    // Visible in the closing balance: dated on or before it AND posted before it was read; already in the opening balance: the same, earlier.
-    if (at > tCur) continue
-    if (date === null) { if (at > tPrev) unreadable += 1; continue }
-    if (date > closingDate) continue
-    if (date <= openingDate && at <= tPrev) continue
-    if (net === null) { unreadable += 1; continue }
-    // An allocation or reversal journal always touches the account: lines that name accounts but never this one mean the code was re-bound since.
-    if (net === 0 && (row.type === 'DAILY_BATCH_INVENTORY_ALLOC' || row.type === 'ALLOCATION_REVERSAL') && payloadLinesLegible(row.payload)) accountCodeChanged += 1
-    if (net !== 0) { journalNet = journalNet.add(net); journalCount += 1 }
-  }
-  if (shadowInWindow > 0) return { kind: 'withheld', reason: 'producer_shadow', detail: `${shadowInWindow} journal(s) dated in the window were held for another system` }
-  if (accountCodeChanged > 0) return { kind: 'withheld', reason: 'account_code_changed', detail: `${accountCodeChanged} allocation journal(s) in the window carry no line for account ${input.accountCode}` }
-  if (ambiguousInstant > 0) return { kind: 'withheld', reason: 'journal_posting_at_balance_time', detail: `${ambiguousInstant} journal(s) that move the account may have posted either side of a balance being read (within ten minutes, or recovered after the attempt)` }
-  if (unknownInstant > 0) return { kind: 'withheld', reason: 'journal_posting_instant_unknown', detail: `${unknownInstant} journal(s) that move the account carry no attempt stamp and were created and written back around a balance being read` }
-  if (unreadable > 0) return { kind: 'withheld', reason: 'journals_not_readable', detail: `${unreadable} posted journal(s) could not be placed or read (compacted or undated)` }
-
-  const evaluated = evaluateAccountGlReconciliation({ subledgerValue: journalNet.toNumber(), glBalance: movement.movementBase.toNumber(), sweepLimit: input.sweepLimit })
-  return { kind: 'compared', comparison: { ...evaluated, windowOpening: openingDate, spanDays: input.spanDays, journalCount, failedJournals: failed } }
-}
-
-export async function loadAllocatedInventoryGlReconciliation(options?: { now?: Date; sweepLimit?: number }): Promise<AllocatedInventoryGlReconciliationResult> {
+export async function loadAllocatedInventoryGlReconciliation(options?: { now?: Date; tolerance?: number; /** A WRITE: store the night's comparison on the open item. Only the scheduled check passes it. */ record?: boolean }): Promise<AllocatedInventoryGlReconciliationResult> {
   const now = options?.now ?? new Date()
+  const tolerance = options?.tolerance ?? ALLOCATED_LEVEL_TOLERANCE
   const connectorInfo = await getActiveAccountingConnectorInfo()
   if (!connectorInfo) return { available: false, reason: 'no_account_configured' }
   const connector = connectorInfo.id
   const settings = await getAccountingSettingsFor(connector)
   const accountCode = settings.allocatedInventoryAccount?.trim()
   if (!accountCode) return { available: false, reason: 'no_account_configured' }
+  // Every outcome below carries the stored open item, read AFTER any recording, so the gate sees it whether or not tonight could be compared.
+  const withItem = async (result: AllocatedInventoryGlReconciliationResult): Promise<AllocatedInventoryGlReconciliationResult> => ({ ...result, openItem: (await readLevelItems({ connector, accountCode })).open })
   const currency = await getBaseCurrencyCode()
 
   let snapshot
   try {
     snapshot = await findLatestConfiguredAccountBalanceSnapshot({ connector, accountCode, balanceDate: now, currency })
   } catch (error) {
-    if (error instanceof AccountBalanceMovementWithheldError) return { available: false, reason: unavailableReason(error.reason) }
+    if (error instanceof AccountBalanceMovementWithheldError) return withItem({ available: false, reason: unavailableReason(error.reason) })
     throw error
   }
-  if (!snapshot) return { available: false, reason: 'no_gl_snapshot' }
+  if (!snapshot) return withItem({ available: false, reason: 'no_gl_snapshot' })
 
   const balanceDate = balanceDateString(snapshot.balanceDate)
-  const glBalance = Number(snapshot.amountBase)
-  const base = { available: true as const, balanceDate, accountCode, glBalance, glProvenance: glLegProvenance(snapshot) }
-  const sweepLimit = options?.sweepLimit ?? DEFAULT_GL_SWEEP_LIMIT
+  const glBalance = Math.round(Number(snapshot.amountBase) * 100) / 100
+  const producerHold = xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date: balanceDate } }).kind === 'shadow'
+  const base = { available: true as const, balanceDate, accountCode, glBalance: Number(snapshot.amountBase), glProvenance: glLegProvenance(snapshot), producerHold, negative: glBalance < -0.005 }
 
-  // While the producer hold is in force another system writes this account in the ledger: its balance and its movement say nothing about IMS.
-  if (xeroProducerSeamVerdict({ connector, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date: balanceDate } }).kind === 'shadow') {
-    return { ...base, producerShadow: true, negative: false, withheld: { reason: 'producer_shadow', detail: 'the Xero producer hold is in force for the allocation journal', consecutiveWithheld: 1 } }
-  }
-  const negative = Math.round(glBalance * 100) / 100 < -0.005
+  // A balance older than yesterday in London describes a past the ledger has since moved on from: the next pull compares it.
+  if (balanceDate < addDays(londonToday(now), -1)) return withItem({ ...base, withheld: { reason: 'balance_stale', detail: `the latest balance is for ${balanceDate}` } })
 
-  // The day itself first; if it cannot be compared (a missing or late balance, a journal posted at the moment a balance was read), a longer window whose
-  // ends are other balances covers the same dates, so a withheld date is compared by the next night that can be. A structural reason stops the walk.
-  let first: Extract<DayOutcome, { kind: 'withheld' }> | null = null
-  let consecutive = 0
-  for (let span = 1; span <= MAX_SPAN_DAYS; span += 1) {
-    const outcome = await compareWindow({ connector, accountCode, currency, balanceDate: snapshot.balanceDate, spanDays: span, sweepLimit, now })
-    if (outcome.kind === 'compared') return { ...base, producerShadow: false, negative, comparison: outcome.comparison }
-    first ??= outcome
-    if (isStructuralWithholdReason(outcome.reason)) break
-    consecutive += 1
-  }
-  const w = first!
-  return { ...base, producerShadow: false, negative, withheld: { reason: w.reason, ...(w.detail ? { detail: w.detail } : {}), consecutiveWithheld: Math.max(consecutive, 1) } }
+  const computed = await computeAllocatedLevel({ connector, accountCode, balanceDate, fetchedAt: snapshot.fetchedAt })
+  if (computed.kind === 'withheld') return withItem({ ...base, withheld: { reason: computed.reason, detail: computed.detail } })
+
+  const difference = Math.round((glBalance - computed.expected) * 100) / 100
+  const details = { balanceDate, producerHold, breakdown: computed.breakdown, uncertainJournals: computed.uncertainJournals, glProvenance: base.glProvenance }
+  const decision = options?.record
+    ? await recordAllocatedLevelObservation({ connector, accountCode, balanceDate, glBalance, expected: computed.expected, details, now, tolerance })
+    : decideLevelObservation({ difference, balanceDate, tolerance, ...(await readLevelItems({ connector, accountCode })) })
+  return withItem({
+    ...base,
+    level: { expected: computed.expected, glBalance, difference, tolerance, beyondTolerance: Math.abs(difference) > tolerance, breakdown: computed.breakdown, uncertainJournals: computed.uncertainJournals, decision },
+  })
 }
 
 function unavailableReason(reason: AccountBalanceMovementWithheldReason): AllocatedInventoryGlReconciliationUnavailableReason {
@@ -276,10 +163,6 @@ function unavailableReason(reason: AccountBalanceMovementWithheldReason): Alloca
       return exhaustive
     }
   }
-}
-
-export function isStructuralWithholdReason(reason: AllocatedInventoryComparisonWithheldReason): boolean {
-  return STRUCTURAL_REASONS.includes(reason)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
