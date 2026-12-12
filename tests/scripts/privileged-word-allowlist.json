@@ -3956,6 +3956,13 @@
    "count": 1,
    "class": "definition",
    "reason": "the definition of a helper the census classifies; its calls are census rows"
+  },
+  {
+   "file": "scripts/install.sh",
+   "line": "found=\"$(find -L \"${legacy}\" -type f -iname '*.pdf' -print -quit 2>/dev/null || true)\"",
+   "count": 1,
+   "class": "read-only",
+   "reason": "read-only: find with no action that writes (presence probe for legacy invoice PDFs)"
   }
  ]
 }
