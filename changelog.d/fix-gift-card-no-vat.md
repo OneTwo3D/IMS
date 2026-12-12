@@ -1,3 +1,0 @@
-### Gift-card lines post on No VAT (WooCommerce import / Xero)
-- A WooCommerce order line the storefront plugin marks as a multi-purpose voucher / gift card (`_o3d_is_voucher` = yes) that carries no tax rate and no tax now posts to Xero on No VAT (`NONE`), as a multi-purpose voucher is not a supply for VAT when it is issued. Before, such a line took the order's default tax code, so Xero could add VAT to it. A gift card that names a WooCommerce tax rate, and every other goods line, is unchanged.
-Docs: none — an import fix that matches the existing voucher ruling; no screen, setting or workflow changes.

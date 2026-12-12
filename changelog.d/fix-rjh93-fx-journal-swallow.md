@@ -1,4 +1,0 @@
-### A failed realised-FX journal is no longer lost silently (payments, bill payments, refunds)
-- Recording a customer payment or marking a supplier bill paid keeps the payment (as before) when the realised FX gain/loss journal cannot be queued, but a thrown failure there used to disappear with no warning, so the gain or loss never reached the ledger unseen. It is now written to the Activity log at ERROR (tag accounting) saying nothing was queued and the journal must be raised by hand, the same as a declined journal already was.
-- A refund's COGS reversal now goes through the accounting queue pinned to the connector whose chart its account codes came from, like the other pinned postings, so it is refused instead of written if that connector is no longer the active one.
-Docs: none — error reporting and an internal enqueue pin; no screen, setting or workflow changes.
