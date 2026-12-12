@@ -298,6 +298,12 @@ export function decideInvoiceNumberPost(params: {
   attemptedInvoiceNumber?: string | null
   /** How to name the local order in the refusal (order number, or id). */
   orderLabel: string
+  /**
+   * The document is an IMS parallel-phase DRAFT (its number is the IMS- prefix on the Woo number). A draft is never the order's invoice, so an order is never linked to it:
+   * a DRAFT holder of this number that this very row already set out to post under is the draft itself (a lost response) and is adopted (updated in place); any other holder is
+   * refused with wording that never suggests linking it to the order or posting anything by hand.
+   */
+  draft?: boolean
 }): InvoiceNumberPostDecision {
   const invoiceNumber = params.invoiceNumber?.trim()
   if (!invoiceNumber) {
@@ -384,6 +390,21 @@ export function decideInvoiceNumberPost(params: {
   }
 
   const holder = live[0]
+  if (params.draft) {
+    const attemptedDraft = params.attemptedInvoiceNumber?.trim() || null
+    if (holder.status.toUpperCase() === 'DRAFT' && attemptedDraft === invoiceNumber) {
+      return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
+    }
+    return {
+      post: false,
+      code: 'NUMBER_HELD_BY_FOREIGN_DOCUMENT',
+      retryable: false,
+      reason:
+        withLedgerCheck(`Refusing to send the comparison draft ${invoiceNumber} for ${params.orderLabel}: the ledger already holds that number on a document IMS did not create for this attempt `
+        + `(${describeClaim(holder)}). It is a parallel-phase draft only (the other system's invoice is the real one): do NOT link that document to the order and do NOT post anything by hand. `
+        + 'Cancel this sync row, or void the document in the accounting system and re-queue.'),
+    }
+  }
   if (owned && owned === holder.invoiceId) {
     return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
   }

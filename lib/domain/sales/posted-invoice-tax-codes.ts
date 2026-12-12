@@ -14,6 +14,7 @@
  * change it): `ratesByCode` holds those pairs (a reverse-charged rate is left out: its code is the swap code, priced from its own mapping) and `withPostedCodeRates` unions them into a rate index, so a code
  * mapped on both sides to different rates still reads as ambiguous.
  */
+import { PARALLEL_DRAFT_PAYLOAD_KEY, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import type { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-connection-provenance'
@@ -51,6 +52,8 @@ const PROJECTED_SCALAR_KEYS = [
   'discountAmount', 'discountAccountCode', 'discountTaxType', 'discountTaxRateId', 'discountTaxRateBasis', 'discountPostedFromRateId', 'discountPostedFromRateBasis',
   // The row's origin stamp (a compacted row's origin check reads it from the payload beside the column), the EU treatment record and the posting mode: none of them personal.
   ACCOUNTING_PAYLOAD_CONNECTION_KEY, '_euVatTreatment', '_postingMode', COUPON_DISCOUNT_PAYLOAD_KEY,
+  // The parallel-phase draft stamp (prefix and source number: nothing personal): a compacted draft must still read as a draft.
+  PARALLEL_DRAFT_PAYLOAD_KEY,
 ] as const
 
 function pick(source: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -92,8 +95,8 @@ export function invoiceRowTombstonePayload(row: { connector?: string | null; ref
     ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, ...pick(record, ['discountAccountCode']) }
     : {}
   const hasId = typeof id === 'string' && id.trim() !== ''
-  if (!hasId && Object.keys(shape).length === 0) return null
-  return { ...(hasId ? { accountingInvoiceId: id } : {}), ...pick(record, [ACCOUNTING_PAYLOAD_CONNECTION_KEY]), ...shape }
+  if (!hasId && Object.keys(shape).length === 0 && !isParallelDraftSyncRow({ payload: record })) return null
+  return { ...(hasId ? { accountingInvoiceId: id } : {}), ...pick(record, [ACCOUNTING_PAYLOAD_CONNECTION_KEY, PARALLEL_DRAFT_PAYLOAD_KEY]), ...shape }
 }
 
 export type PostedInvoiceTaxCodes = {

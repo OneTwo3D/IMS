@@ -90,7 +90,7 @@ export const WRITER_OWNERSHIP_MAP = [
     step: 'never',
     obligationTime: 'required',
     accountingSyncTypes: ['SALES_INVOICE'],
-    note: 'Xeroom posts sales invoices; o3d-ioss-xero only filters Xeroom\'s payloads, so it stays with Xeroom. IMS shadows for ever.',
+    note: 'Xeroom posts sales invoices; o3d-ioss-xero only filters Xeroom\'s payloads, so it stays with Xeroom. IMS shadows for ever, except for the parallel-phase DRAFT (lib/domain/accounting/parallel-draft-invoice.ts): with the admin switch xero_parallel_draft_sales_invoices_enabled ON (default off) and the destination grant in force, IMS queues and posts its sales invoice as a DRAFT under an IMS-prefixed number beside Xeroom\'s real one. That exemption is in the seam, not in this row: the owner here stays Xeroom.',
   }),
   row('xero', 'sales.invoice-update', { P1: 'xeroom', P2: 'xeroom' }, {
     step: 'never',

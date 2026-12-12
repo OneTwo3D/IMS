@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -74,15 +75,26 @@ export async function findLiveSalesInvoicePostingClaim(
   now: Date,
 ): Promise<{ id: string; connector: string; type: string; processingStartedAt: Date | null } | null> {
   const staleProcessingCutoff = new Date(now.getTime() - STALE_PROCESSING_MS)
-  return tx.accountingSyncLog.findFirst({
-    where: {
-      referenceId: orderId,
-      type: { in: [...SALES_INVOICE_SYNC_TYPES] },
-      status: 'PROCESSING',
-      processingStartedAt: { gte: staleProcessingCutoff },
-    },
-    select: { id: true, connector: true, type: true, processingStartedAt: true },
-  })
+  // An IMS parallel-phase DRAFT being posted is no receivable (it has no ledger effect): it must not block a cancellation with a credit-note message that does not apply.
+  // Drafts are skipped one at a time (the order has at most a handful of invoice rows), so the read stays a findFirst.
+  const skipped: string[] = []
+  for (let guard = 0; guard < 20; guard += 1) {
+    const claim = await tx.accountingSyncLog.findFirst({
+      where: {
+        referenceId: orderId,
+        type: { in: [...SALES_INVOICE_SYNC_TYPES] },
+        status: 'PROCESSING',
+        processingStartedAt: { gte: staleProcessingCutoff },
+        ...(skipped.length > 0 ? { id: { notIn: skipped } } : {}),
+      },
+      select: { id: true, connector: true, type: true, processingStartedAt: true, payload: true },
+    })
+    if (!claim) return null
+    if (!isParallelDraftSyncRow(claim)) return { id: claim.id, connector: claim.connector, type: claim.type, processingStartedAt: claim.processingStartedAt }
+    skipped.push(claim.id)
+  }
+  // More than twenty PROCESSING invoice rows is not a state this order can be in; fail closed rather than let a cancellation through.
+  return { id: skipped[0] ?? 'unknown', connector: 'unknown', type: 'SALES_INVOICE', processingStartedAt: null }
 }
 
 /**
@@ -123,7 +135,7 @@ export async function findPostedSalesInvoiceSync(
   tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
   orderId: string,
 ): Promise<{ id: string; connector: string; type: string } | null> {
-  return tx.accountingSyncLog.findFirst({
+  const rows = await tx.accountingSyncLog.findMany({
     where: {
       referenceId: orderId,
       type: { in: [...SALES_INVOICE_SYNC_TYPES] },
@@ -132,8 +144,11 @@ export async function findPostedSalesInvoiceSync(
         { OR: [{ settlementBasis: null }, { settlementBasis: { not: VERIFIED_REVERSAL_SETTLEMENT_BASIS } }] },
       ],
     },
-    select: { id: true, connector: true, type: true },
+    select: { id: true, connector: true, type: true, payload: true },
   })
+  // An IMS parallel-phase DRAFT (beside Xeroom) is not the order's invoice: it has no ledger effect and must neither block a cancellation nor raise a credit-note task.
+  const real = rows.find((row) => !isParallelDraftSyncRow(row))
+  return real ? { id: real.id, connector: real.connector, type: real.type } : null
 }
 
 /** What a MANUAL cancellation of an order with a posted invoice is told. Every step named here is one the operator can take. */

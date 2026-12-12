@@ -118,6 +118,7 @@ import {
   mayHaveReachedLedger,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { xeroCutoffFloor, xeroNotNeverDeliverablePendingWhere } from '@/lib/domain/accounting/xero-producer-seam'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
@@ -1333,9 +1334,10 @@ async function readLiveInvoiceEvidence(
       referenceId: orderId,
       type: { in: [...SALES_INVOICE_SYNC_TYPES] },
     },
-    select: LEDGER_STANDING_SELECT,
+    select: { ...LEDGER_STANDING_SELECT, payload: true },
   })
-  const invoiceDocuments = classifyPostedDocumentRows(invoiceRows)
+  // An IMS parallel-phase DRAFT (beside Xeroom) is not the order's live invoice.
+  const invoiceDocuments = classifyPostedDocumentRows(invoiceRows.filter((row) => !isParallelDraftSyncRow(row)))
   return {
     accountingInvoiceId: order.accountingInvoiceId,
     postedInvoiceExternalIds: invoiceDocuments.ids,

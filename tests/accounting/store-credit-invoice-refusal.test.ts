@@ -271,3 +271,27 @@ test('SETTLEMENT ON: the customer payment registers for a credit order; the invo
   state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '0.0000', storeCreditAssessment: 'REVIEW_REQUIRED' }
   assert.equal((await guardStoreCreditFollowUp('order-1', 'payment registration'))?.error, storeCreditFollowUpPosterError('payment registration', 'REVIEW'))
 })
+
+// ---- PARALLEL-PHASE DRAFT: the store-credit guard does not apply ------------------------------------------------------------------------------------
+// A draft beside Xeroom is full value with no credit applied and no payment. Refusing it told the operator to post the invoice by hand, which would create a SECOND REAL invoice.
+
+test('a parallel-phase DRAFT of an order that carries store credit is NOT refused (the guard is driven with a draft row)', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.row = { customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: '12.0000', storeCreditAssessment: null }
+  // control: the same order, same call, not a draft - still refused (the guard still works for a real invoice)
+  const real = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: null })
+  assert.equal(real.post, false)
+  for (const settings of [{} as Record<string, string>, { xero_store_credit_settlement_enabled: 'true' }]) {
+    state.settings = settings
+    const draft = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: null }, true)
+    assert.equal(draft.post, true, JSON.stringify(settings))
+    if (draft.post) assert.equal(draft.customerId, 'cust-1')
+  }
+})
+
+test('a DRAFT of a CANCELLED order is still retired by the guard, never posted', async () => {
+  const { guardCancelledSalesOrderInvoice } = await processor()
+  state.row = { customerId: 'cust-1', status: 'CANCELLED', storeCreditForeign: '12.0000', storeCreditAssessment: null }
+  const result = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: null }, true)
+  assert.equal(result.post, false)
+})

@@ -1,3 +1,5 @@
+
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { heldSalesInvoiceQueueWhere } from './held-sales-invoice'
 
 /**
@@ -16,7 +18,7 @@ export type HeldOrderInvoiceObligationClient = {
     updateMany: (args: { where: { id: string; salesInvoiceOwedAt: { not: null } }; data: { salesInvoiceOwedAt: null } }) => Promise<unknown>
   }
   shoppingSyncLog: { findFirst: (args: { where: object; select: { id: true } }) => Promise<{ id: string } | null> }
-  accountingSyncLog: { findFirst: (args: { where: object; select: { id: true } }) => Promise<{ id: string } | null> }
+  accountingSyncLog: { findMany: (args: { where: object; select: { id: true; payload: true } }) => Promise<Array<{ id: string; payload?: unknown }>> }
 }
 
 /** 'met': nothing is owed, or an invoice obligation stands (and the mark is cleared). 'unmet': an invoice is owed and nothing stands for it. */
@@ -26,10 +28,11 @@ export async function heldOrderInvoiceObligation(
 ): Promise<'met' | 'unmet'> {
   const owed = await client.salesOrder.findUnique({ where: { id: order.orderId }, select: { salesInvoiceOwedAt: true } })
   if (!owed?.salesInvoiceOwedAt) return 'met'
-  const ledgerRow = await client.accountingSyncLog.findFirst({
+  // A parallel-phase DRAFT does not meet the obligation: the invoice owed is the real one.
+  const ledgerRow = (await client.accountingSyncLog.findMany({
     where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: order.orderId },
-    select: { id: true },
-  })
+    select: { id: true, payload: true },
+  })).find((row) => !isParallelDraftSyncRow(row)) ?? null
   const held = ledgerRow ? null : await client.shoppingSyncLog.findFirst({ where: heldSalesInvoiceQueueWhere({ salesOrderId: order.orderId }), select: { id: true } })
   if (!ledgerRow && !held) return 'unmet'
   await client.salesOrder.updateMany({ where: { id: order.orderId, salesInvoiceOwedAt: { not: null } }, data: { salesInvoiceOwedAt: null } })
