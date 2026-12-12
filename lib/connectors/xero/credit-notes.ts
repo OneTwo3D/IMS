@@ -739,6 +739,61 @@ export function allocationConfirmedByResponse(allocations: unknown, invoiceId: s
   })
 }
 
+/**
+ * A Xero allocation date as a calendar day. Xero's allocation `Date` is `/Date(1796947200000+0000)/` on a real
+ * response (captured from the Demo company) and plain ISO on some reads; both read, anything else is null.
+ */
+export function allocationDay(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  const iso = /^(\d{4}-\d{2}-\d{2})/.exec(text)
+  if (iso) return iso[1]!
+  const dotNet = /^\/Date\((-?\d+)([+-]\d{4})?\)\/$/.exec(text)
+  if (!dotNet) return null
+  const ms = Number(dotNet[1])
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : null
+}
+
+/**
+ * Cents allocated to `invoiceId` by allocations DATED `day`, or null when the collection is unreadable
+ * (same fail-closed reading as `readAllocatedToInvoiceCents`).
+ */
+export function readAllocatedOnDayCents(allocations: unknown, invoiceId: string, day: string): number | null {
+  if (readAllocatedToInvoiceCents(allocations, invoiceId) === null) return null
+  const wanted = invoiceId.trim().toLowerCase()
+  let cents = 0
+  for (const entry of allocations as Array<{ Amount?: unknown; Date?: unknown; Invoice?: { InvoiceID?: string } }>) {
+    if (entry.Invoice?.InvoiceID?.trim().toLowerCase() !== wanted) continue
+    if (allocationDay(entry.Date) !== day) continue
+    cents += Math.round((readXeroBalance(entry.Amount) ?? 0) * 100)
+  }
+  return cents
+}
+
+/**
+ * On a RETRY of an allocation row, is the whole requested allocation already in Xero, from this
+ * attempt's earlier PUT? Xero may apply the allocation and answer 200 without the fields that confirm it
+ * (allocatePurchaseCreditNote reports that as a failure and promises the retry re-reads the credit note). The
+ * ledger fence, which runs before that re-read, would see the applied allocation (requested amount and date) as an
+ * earlier attempt and refuse the retry, so the row would end FAILED although the bill is fully allocated.
+ *
+ * True ONLY when a fresh read of THE credit note (identity-bound) shows allocations to THIS bill, dated the day this
+ * post sends, adding up to at least the requested amount. Anything unreadable or short is false: the fence then
+ * judges the retry exactly as before. It only ever reads; it never sends a second PUT.
+ */
+export async function creditNoteAllocationAlreadyComplete(
+  params: { creditNoteId: string; invoiceId: string; amount: number; date: string },
+): Promise<boolean> {
+  const requestedCents = Math.round(Math.round(params.amount * 100))
+  if (!Number.isFinite(requestedCents) || requestedCents <= 0) return false
+  const res = await xeroGet<{ CreditNotes?: unknown }>(`CreditNotes/${params.creditNoteId}`)
+  if (!res.ok) return false
+  const read = readSingleXeroDocument<{ Allocations?: unknown }>(res.data, 'CreditNotes', 'CreditNoteID', params.creditNoteId)
+  if (read.status === 'unreadable') return false
+  const onDay = readAllocatedOnDayCents(read.document.Allocations, params.invoiceId, params.date.slice(0, 10))
+  return onDay !== null && onDay >= requestedCents
+}
+
 type XeroCreditNoteRemainingResponse = {
   CreditNotes?: Array<{ CreditNoteID: string; RemainingCredit?: number }>
 }
