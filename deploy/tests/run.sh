@@ -763,6 +763,57 @@ t_cron_render_adds_heartbeat_flags_only_when_the_env_file_asks() {
   log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --heartbeats --heartbeat-prefix ims-x- --base-url'
 }
 
+t_cron_render_heartbeat_flag_accepts_the_same_set_as_the_app_and_refuses_the_rest() {
+  seed_active blue "$A"
+  export IMS_WRAPPER_TEST_ROOT="$T/wroot"; mkdir -p "$T/wroot/usr/local/bin"
+  printf '#!/bin/sh\n' > "$T/wroot/usr/local/bin/o3d-hc"; chmod 0755 "$T/wroot/usr/local/bin/o3d-hc"
+  local v
+  for v in 1 true TRUE yes ' Yes '; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    eq "$rc" 0 "flag '$v' must turn heartbeats on"
+    log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --heartbeats --base-url'
+  done
+  for v in 0 false No ''; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    eq "$rc" 0 "flag '$v' must be off"
+    log_lacks 'render-managed-crontab.mjs.*--heartbeat'
+  done
+  # Anything else refuses and leaves the live crontab alone.
+  printf 'old\n' > "$IMS_CROND_DIR/onetwo3d-ims"
+  for v in on enable 2 ture; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] || fail "flag '$v' must be refused"
+    grep -q 'IMS_CRON_HEARTBEATS in .* must be one of 1, true, yes, 0, false, no' "$T/out" || fail "flag '$v': no clear error"
+    eq "$(cat "$IMS_CROND_DIR/onetwo3d-ims")" old "flag '$v': the live crontab must be untouched"
+    log_lacks 'render-managed-crontab'
+  done
+  # An invalid prefix with heartbeats on refuses; with heartbeats off it is ignored.
+  printf 'IMS_CRON_HEARTBEATS=1\nIMS_CRON_HEARTBEATS_PREFIX=Bad Prefix\n' >> "$IMS_ENV_FILE"
+  : > "$STUB/calls.log"
+  rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] || fail "an invalid prefix with heartbeats on must be refused"
+  grep -q 'IMS_CRON_HEARTBEATS_PREFIX .* is not a valid prefix' "$T/out" || fail "invalid prefix: no clear error"
+  eq "$(cat "$IMS_CROND_DIR/onetwo3d-ims")" old "invalid prefix: the live crontab must be untouched"
+  log_lacks 'render-managed-crontab'
+  printf 'IMS_CRON_HEARTBEATS=0\n' >> "$IMS_ENV_FILE"
+  rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+  eq "$rc" 0 "an invalid prefix is ignored while heartbeats are off"
+}
+
+t_the_flag_values_lib_sh_accepts_are_the_ones_the_app_parser_accepts() {
+  local ts="$BIN/../../lib/ops/cron-heartbeats.ts" on off
+  on="$(sed -n "s/^export const HEARTBEAT_FLAG_ON = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ," )"
+  off="$(sed -n "s/^export const HEARTBEAT_FLAG_OFF = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ,")"
+  [ -n "$on" ] && [ -n "$off" ] || fail "could not read the flag sets from cron-heartbeats.ts"
+  eq "$on" "1trueyes" "app 'on' set"
+  eq "$off" "0falseno" "app 'off' set"
+  grep -qF '1|true|yes) echo on' "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'on' set differs from the app"
+  grep -qF "0|false|no|'') echo off" "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'off' set differs from the app"
+}
+
 t_the_checked_wrapper_path_is_the_one_the_renderer_emits() {
   local sh_path ts_path
   sh_path="$(sed -n 's/^IMS_RENDERED_WRAPPER=//p' "$BIN/lib.sh")"

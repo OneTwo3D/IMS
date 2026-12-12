@@ -325,7 +325,7 @@ as the in-app writer does. The output starts with a comment line saying where th
 Install (render to a temporary file, validate it, then install it atomically):
 
 ```bash
-tmp=$(mktemp) && docker run --rm --network <db-network> -e DATABASE_URL --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
+tmp=$(mktemp) && docker run --rm --network <db-network> -e DATABASE_URL -e IMS_CRON_HEARTBEATS_PREFIX --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
   /app/dist-scripts/render-managed-crontab.mjs --format cron.d --cron-user root \
   --base-url http://127.0.0.1:3000 --secret-file /etc/ims/cron.env --log-path /var/log/ims/cron.log > "$tmp" \
   && [ "$(grep -c '^# --- OTI CRON \(START\|END\) ---$' "$tmp")" = 2 ] \
@@ -387,6 +387,8 @@ a longer name ends in a hash so two long names never collide).
 | Production | set `IMS_CRON_HEARTBEATS=1` (and optionally `IMS_CRON_HEARTBEATS_PREFIX=<p->`, default `ims-`) in the host's `/etc/ims/ims.env`. That file is the single switch: `install_host_cron` (deploy, rollback and the 5-minute `ims-cron-render` timer) adds `--heartbeats` / `--heartbeat-prefix` to the renderer when it says so, and the app containers read the same file through `--env-file`, so the renderer and the status reader cannot disagree. A manual `render-managed-crontab.mjs --heartbeats` render is only for one-off inspection; the next timer run would replace it with what ims.env says. |
 | Stage (in-app crontab writer on the host) | set `IMS_CRON_HEARTBEATS=1` in the app's environment (prefix `ims-stage-`, or `IMS_CRON_HEARTBEATS_PREFIX`), restart, then Save & Apply on the Scheduler page. |
 
+`IMS_CRON_HEARTBEATS` is read the same way by the host scripts and the app (one accepted set, tested): `1`, `true` or `yes` turn heartbeats on; `0`, `false`, `no`, empty or unset leave them off (trimmed, any case). Any other value is a configuration error: `install_host_cron` and the in-app stage writer refuse to write the crontab and say why. The same applies to an invalid `IMS_CRON_HEARTBEATS_PREFIX` while heartbeats are on (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters); it is ignored while they are off. The app reads the variable at start, so restart the slot after editing `ims.env`.
+
 With heartbeats on, `install_host_cron` refuses to replace the live crontab (deploy exits 4, the timer retries); the in-app stage writer refuses the same way and shows the error on the Scheduler page while `/usr/local/bin/o3d-hc` is missing or not executable, because every wrapped job would otherwise stop.
 
 A wrapped job that is refused because `CRON_SECRET` is missing or unusable exits 1, so the check reports a failure (the unwrapped line keeps its documented exit 0).
@@ -402,9 +404,11 @@ re-render and reinstall (production) or Save & Apply (stage); in between, the ha
 zone the host's cron uses; the default is `UTC`):
 
 ```bash
-docker run --rm --network <db-network> -e DATABASE_URL --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
+docker run --rm --network <db-network> -e DATABASE_URL -e IMS_CRON_HEARTBEATS_PREFIX --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
   /app/dist-scripts/render-managed-crontab.mjs --print-heartbeat-checks --format cron.d [--heartbeat-tz Europe/London] [--defaults-only]
 ```
+
+The prefix is `--heartbeat-prefix`, else `IMS_CRON_HEARTBEATS_PREFIX` from the environment (hence the `-e` above; export it from `/etc/ims/ims.env` first, or pass `--heartbeat-prefix` explicitly), else the layout's default. Use the same prefix the jobs ping, or the checks you create will never be pinged.
 
 The output is `{"checks": [{"slug", "schedule", "tz", "job"}, ...]}`. Use `--format user` (the default) for stage's `ims-stage-` slugs.
 
