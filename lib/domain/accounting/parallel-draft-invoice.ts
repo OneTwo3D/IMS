@@ -15,6 +15,8 @@
  * Pure: no database, no clock. The switch and the prefix are read by the callers (see parallel-draft-invoice-settings.ts).
  */
 
+/** The store-credit settlement plan key (literal: the owning module imports the database client; a test holds it equal). */
+export const STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY = '_storeCreditSettlement'
 export const PARALLEL_DRAFT_SWITCH_KEY = 'xero_parallel_draft_sales_invoices_enabled'
 export const PARALLEL_DRAFT_PREFIX_KEY = 'xero_parallel_draft_invoice_prefix'
 /** The prefixes an operator may choose. None contains a comma or a space (the number-ownership lookup refuses a number it cannot ask about precisely). */
@@ -50,7 +52,18 @@ export function readParallelDraftStamp(payload: unknown): ParallelDraftStamp | n
 }
 
 /**
- * Is this payload an IMS parallel-phase DRAFT sales invoice? All three must hold: the stamp, the draft posting mode, and a number that is the stamped
+ * THE ONE PREDICATE FOR "THIS SYNC ROW IS AN IMS PARALLEL-PHASE DRAFT, NOT THE ORDER'S INVOICE", for every reader of a row (a type-keyed read of an order's sales
+ * invoices, the invoicing state, the back-reference and follow-up steps, the cancel check, the reversal pick, the number to record).
+ *
+ * The stamp alone decides, and it is DURABLE: retention's projection of a posted record and its tombstone of any other invoice row both keep `_parallelDraft`
+ * (lib/domain/sales/posted-invoice-tax-codes.ts), so a compacted draft is still a draft. Only the SEND exemption asks for more (see isParallelDraftPayload).
+ */
+export function isParallelDraftSyncRow(row: { payload?: unknown } | null | undefined): boolean {
+  return row != null && readParallelDraftStamp(row.payload) !== null
+}
+
+/**
+ * Is this payload an IMS parallel-phase DRAFT sales invoice that may be SENT? All three must hold: the stamp, the draft posting mode, and a number that is the stamped
  * prefix followed by the stamped source number. A payload that says one thing and carries another is not one, and so is never exempted from the hold.
  */
 export function isParallelDraftPayload(payload: unknown): boolean {
@@ -71,8 +84,14 @@ export function buildParallelDraftPayload(payload: Record<string, unknown>, pref
   if (readParallelDraftStamp(payload) !== null) return null
   const source = typeof payload.invoiceNumber === 'string' ? payload.invoiceNumber.trim() : ''
   if (source === '') return null
-  const { _registerPayment: _dropped, ...rest } = payload
-  void _dropped
+  // A draft carries NO payment and NO store-credit settlement: it is a comparison document, not the order's invoice. Dropped: the payment request and every `_payment*` key
+  // (the follow-up that would use them is never raised for a draft), and the store-credit plan (applying a refund credit note needs an authorised invoice; a draft that
+  // carried the plan would be refused on every attempt). A store-credit order therefore gets a draft at its FULL value, without the credit applied: documented, not an error.
+  const rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === '_registerPayment' || key.startsWith('_payment') || key === STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY) continue
+    rest[key] = value
+  }
   return {
     ...rest,
     _postingMode: 'draft',

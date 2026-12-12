@@ -24,7 +24,7 @@ function client(state: State): HeldOrderInvoiceObligationClient & { asked: objec
       updateMany: async () => { state.cleared += 1; state.owed = false; return { count: 1 } },
     },
     shoppingSyncLog: { findFirst: async ({ where }): Promise<Row | null> => { asked.push(where); return state.held ? { id: 'held-row' } : null } },
-    accountingSyncLog: { findFirst: async ({ where }): Promise<Row | null> => { asked.push(where); return state.ledger ? { id: 'ledger-row' } : null } },
+    accountingSyncLog: { findMany: async ({ where }): Promise<Row[]> => { asked.push(where); return state.ledger ? [{ id: 'ledger-row' }] : [] } },
   }
 }
 const order = { orderId: 'so-1' }

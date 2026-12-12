@@ -14,6 +14,12 @@ import {
   parallelDraftSwitchIsOn,
   resolveParallelDraftPrefix,
 } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { postedInvoicePayloadProjection, invoiceRowTombstonePayload } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY as REAL_STORE_CREDIT_KEY } from '@/lib/domain/accounting/store-credit-settlement'
+import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
+import { invoiceToReverse } from '@/lib/domain/accounting/eu-vat-credit-note'
+import { heldOrderInvoiceObligation } from '@/lib/connectors/woocommerce/sync/held-order-invoice-obligation'
+import { STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { decideInvoiceNumberPost } from '@/lib/domain/accounting/invoice-number-ownership'
 import { parallelDraftSalesInvoiceExempt, xeroHeldDeliveryTypes, xeroProducerSeamVerdict, xeroRowDeliveryHold } from '@/lib/domain/accounting/xero-producer-seam'
 import { INVOICING_SYNC_TYPES, deriveInvoicingState, rowCountsAsInvoice, type InvoicingEvidenceRow } from '@/lib/domain/sales/invoicing-state'
@@ -189,17 +195,81 @@ test('a draft never makes the order count as invoiced; the real invoice row stil
 test('the processor raises no follow-up and writes no back-reference for a draft (source guard)', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   const followUps = src.slice(src.indexOf('async function enqueueFollowUps('))
-  assert.match(followUps.slice(0, followUps.indexOf("if (type === 'PURCHASE_INVOICE')")), /type === 'SALES_INVOICE' && isParallelDraftPayload\(payload\)\) return \{ enqueued: true/)
+  assert.match(followUps.slice(0, followUps.indexOf("if (type === 'PURCHASE_INVOICE')")), /type === 'SALES_INVOICE' && isParallelDraftSyncRow\(\{ payload \}\)\) return \{ enqueued: true/)
   const backRef = src.slice(src.indexOf('async function updateBackReference('))
-  assert.match(backRef.slice(0, backRef.indexOf('completeAccountingDocumentDeletion')), /type === 'SALES_INVOICE' && isParallelDraftPayload\(postedPayload\)\) return/)
+  assert.match(backRef.slice(0, backRef.indexOf('completeAccountingDocumentDeletion')), /type === 'SALES_INVOICE' && isParallelDraftSyncRow\(\{ payload: postedPayload \}\)\) return/)
   // the claim boundary asks the switch NOW, before the seam and the delivery gate
   assert.match(src, /isParallelDraftPayload\(payload\) \? await parallelDraftSwitchNow\(\) : false/)
   const sweep = readFileSync('lib/domain/accounting/back-reference-sweep.ts', 'utf8')
-  assert.match(sweep, /row\.type === 'SALES_INVOICE' && isParallelDraftPayload\(row\.payload\)/)
+  assert.match(sweep, /row\.type === 'SALES_INVOICE' && isParallelDraftSyncRow\(row\)/)
 })
 
 test('the payload of a draft never asks for a payment, so no INVOICE_PAYMENT or allocation can be derived from it', () => {
   const payload = { ...realPayload(), _registerPayment: true, _paymentId: 'pay-1' }
   const built = buildParallelDraftPayload(payload, 'IMS-')!
   assert.equal(built._registerPayment, undefined)
+})
+
+// ---- fix round 1 ------------------------------------------------------------------------------------------------------------------------------------
+
+const syncedRow = (payload: unknown, createdAt = '2026-12-13T10:00:00Z') => ({
+  id: 'r', connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', externalTransactionId: 'doc-1', abandonedBeforeRemoteCall: null, settlementBasis: null, createdAt: new Date(createdAt), payload,
+})
+
+test('the marker is durable: a compacted projection and a tombstone are still drafts, and a compacted draft does not count as invoiced', () => {
+  const projected = postedInvoicePayloadProjection({ ...draft(), accountingInvoiceId: 'doc-1', lines: [{ quantity: 1 }] })
+  assert.equal(isParallelDraftSyncRow({ payload: projected }), true)
+  const tomb = invoiceRowTombstonePayload({ connector: 'xero', referenceType: 'SalesOrder', type: 'SALES_INVOICE', payload: draft() })
+  assert.ok(tomb)
+  assert.equal(isParallelDraftSyncRow({ payload: tomb }), true)
+  // a real invoice compacts exactly as before: not a draft, no stamp on its tombstone
+  assert.equal(isParallelDraftSyncRow({ payload: postedInvoicePayloadProjection({ ...realPayload(), accountingInvoiceId: 'd' }) }), false)
+  assert.equal(invoiceRowTombstonePayload({ connector: 'xero', referenceType: 'SalesOrder', type: 'SALES_INVOICE', payload: realPayload() }), null)
+  assert.equal(rowCountsAsInvoice(syncedRow(projected)), false)
+  assert.equal(rowCountsAsInvoice(syncedRow(tomb)), false)
+  assert.equal(isParallelDraftSyncRow({ payload: {} }), false)
+  assert.equal(isParallelDraftSyncRow(null), false)
+})
+
+test('a posted draft neither blocks a cancellation nor is picked as the invoice to reverse; a real invoice still is', async () => {
+  const tx = (rows: unknown[]) => ({ accountingSyncLog: { findMany: async () => rows } }) as never
+  const dr = { id: 'draft', connector: 'xero', type: 'SALES_INVOICE', payload: draft() }
+  const real = { id: 'real', connector: 'xero', type: 'SALES_INVOICE', payload: realPayload() }
+  assert.equal(await findPostedSalesInvoiceSync(tx([dr]), 'o1'), null)
+  assert.deepEqual(await findPostedSalesInvoiceSync(tx([dr, real]), 'o1'), { id: 'real', connector: 'xero', type: 'SALES_INVOICE' })
+  const rows = [syncedRow(draft(), '2026-12-14T10:00:00Z'), syncedRow(realPayload(), '2026-12-13T10:00:00Z')]
+  assert.deepEqual(invoiceToReverse(rows), { ok: true, payload: realPayload() })
+  assert.deepEqual(invoiceToReverse([syncedRow(draft())]), { ok: true, payload: null })
+})
+
+test('a draft does not meet the held-order invoice obligation', async () => {
+  const mk = (rows: unknown[]) => ({
+    salesOrder: { findUnique: async () => ({ salesInvoiceOwedAt: new Date() }), updateMany: async () => ({ count: 1 }) },
+    shoppingSyncLog: { findFirst: async () => null },
+    accountingSyncLog: { findMany: async () => rows },
+  }) as never
+  assert.equal(await heldOrderInvoiceObligation(mk([{ id: 'd', payload: draft() }]), { orderId: 'o' }), 'unmet')
+  assert.equal(await heldOrderInvoiceObligation(mk([{ id: 'r', payload: realPayload() }]), { orderId: 'o' }), 'met')
+})
+
+test('a draft carries no store-credit plan and no payment key, whatever the real payload had', () => {
+  assert.equal(STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY, REAL_STORE_CREDIT_KEY)
+  const built = buildParallelDraftPayload({ ...realPayload(), [REAL_STORE_CREDIT_KEY]: { version: 1, credits: [] }, _paymentId: 'p', _paymentDate: 'd', _paymentAmount: 1, _paymentSettlementRateToBase: 1 }, 'IMS-')!
+  for (const key of Object.keys(built)) assert.equal(key.startsWith('_payment'), false, key)
+  assert.equal(REAL_STORE_CREDIT_KEY in built, false)
+  assert.equal(isParallelDraftPayload(built), true)
+})
+
+test('source guards: number to record, edit gates, regime supersede retires a draft and never parks it', () => {
+  const sales = readFileSync('app/actions/sales.ts', 'utf8')
+  assert.match(sales, /\.filter\(\(row\) => !isParallelDraftSyncRow\(row\)\)/)
+  assert.match(sales, /rows\.filter\(\(row\) => !isParallelDraftSyncRow\(row\)\)\.length/)
+  assert.match(readFileSync('lib/connectors/woocommerce/sync/order-unpaid-rewrite.ts', 'utf8'), /isParallelDraftSyncRow/)
+  const hold = readFileSync('lib/connectors/woocommerce/sync/regime-policy-hold.ts', 'utf8')
+  const retire = hold.indexOf('retireSalesInvoiceForCancelledOrder(tx')
+  const draftReturn = hold.indexOf("return { kind: 'draft_retired' }")
+  const park = hold.indexOf('buildHeldSalesInvoicePayload({')
+  assert.ok(retire > 0 && draftReturn > retire && draftReturn < park, 'a draft is retired, then returns before any held invoice is built')
+  const proc = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
+  assert.match(proc, /comparison draft only[^`]*nothing needs to be posted by hand/)
 })

@@ -12,9 +12,10 @@ import { parallelDraftSalesInvoiceExempt, xeroProducerSeamVerdict } from '@/lib/
  * never through the caller's transaction.
  */
 export async function buildParallelDraftEnqueue(params: { payload: Record<string, unknown>; idempotencyKey?: string }): Promise<{ payload: Record<string, unknown>; idempotencyKey: string | undefined } | null> {
-  if (!(await isParallelDraftInvoiceEnabled())) return null
+  // A switch that cannot be read is OFF: nothing is changed about the posting.
+  try { if (!(await isParallelDraftInvoiceEnabled())) return null } catch { return null }
   if (xeroProducerSeamVerdict({ connector: 'xero', type: 'SALES_INVOICE', payload: params.payload }).kind !== 'shadow') return null
-  const payload = buildParallelDraftPayload(params.payload, await readParallelDraftPrefix())
+  const payload = buildParallelDraftPayload(params.payload, await readParallelDraftPrefix().catch(() => 'IMS-'))
   if (!payload) return null
   if (!parallelDraftSalesInvoiceExempt({ type: 'SALES_INVOICE', payload, parallelDraftSwitchOn: true })) return null
   return { payload, idempotencyKey: parallelDraftIdempotencyKey(params.idempotencyKey) }

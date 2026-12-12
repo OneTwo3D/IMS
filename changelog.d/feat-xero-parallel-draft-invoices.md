@@ -4,3 +4,4 @@
 - The number check is unchanged: it asks Xero about the prefixed number, so it never meets Xeroom's plain number and still refuses a plain-number collision.
 - Cut-over: turn the switch off and delete the leftover drafts in Xero by hand (IMS does not delete or void them).
 - Help: Draft invoices beside Xeroom in the Xero sync help. Tests: parallel-draft unit suite (draft forced, prefix, switch off = today, fence, no follow-up or link).
+- Fix round: the draft marker survives data retention; a draft no longer blocks cancellation, edits or the invoice-number read, is never the invoice a chargeback reverses, drops payment and store-credit data, and is retired (not parked) when the EU VAT regime settings change.

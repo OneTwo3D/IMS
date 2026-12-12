@@ -90,7 +90,7 @@ import { lockOrderForRow, recomputeInvoicingStateForRow } from '@/lib/domain/sal
 import { readClaimedSyncLogOriginRecord } from '@/lib/domain/accounting/claimed-sync-payload'
 import { CREATE_DISPATCH_REPLAY_MARGIN_MS, decideCreateDispatchRelease, describeCreateDispatchNotSent, planCreateDispatch, readCreateDispatchAge, type CreateDispatchAge, type CreateDispatchFenceWrite } from '@/lib/domain/accounting/create-dispatch-record'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
-import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { isParallelDraftPayload, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { decideInvoiceNumberPost, xeroInvoiceNumberIdentity } from '@/lib/domain/accounting/invoice-number-ownership'
 import { lookupXeroInvoiceNumberClaim } from './invoice-number-claim'
@@ -7794,7 +7794,9 @@ export async function processClaimedEntry(
       // An EU-treated scheme invoice was built on a zero-rated type: the stored Xero list must still show that type ACTIVE and 0% now, before anything is sent.
       // A treated invoice decided under regime settings that have changed since is superseded and moved back to a held invoice (one fenced transaction); nothing is sent, and a re-import rebuilds it under the settings now in force.
       const policyHold = await holdInvoiceOnRegimePolicyChange({ attempt, held: lease, referenceType, referenceId, payload: payload as Record<string, unknown> })
-      if (policyHold.kind === 'held' || policyHold.kind === 'lost') return { success: true, skipped: true }
+      if (policyHold.kind === 'held' || policyHold.kind === 'draft_retired' || policyHold.kind === 'lost') return { success: true, skipped: true }
+      // A parallel-phase DRAFT is a comparison document: its refusal carries no instruction to post anything by hand or retry it as the order's invoice.
+      if ((policyHold.kind === 'account_changed' || policyHold.kind === 'blocked') && isParallelDraftSyncRow({ payload })) return { success: false, error: `Parallel-phase draft ${String(payload.invoiceNumber ?? '(no number)')} was not sent: the EU VAT regime settings changed since it was prepared. It is a comparison draft only (Xeroom's invoice is the real one); nothing needs to be posted by hand.` }
       if (policyHold.kind === 'account_changed') return { success: false, error: REGIME_ACCOUNT_CHANGED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.accounts) }
       if (policyHold.kind === 'blocked') return { success: false, error: REGIME_POLICY_BLOCKED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.problem) }
       const schemeRefusal = await euSchemePostingRefusal(payload as Record<string, unknown>)
@@ -8802,7 +8804,7 @@ async function updateBackReference(
 ): Promise<void> {
   if (!externalId) return
   // A parallel-phase DRAFT is not the order's invoice: nothing links the order to it (no document id, no number, no invoice date on the order).
-  if (type === 'SALES_INVOICE' && isParallelDraftPayload(postedPayload)) return
+  if (type === 'SALES_INVOICE' && isParallelDraftSyncRow({ payload: postedPayload })) return
   // o3d-ngmt.21: a confirmed delete is not a back-reference at all — it UNWINDS the link. The unwind is idempotent and keyed on the ledger's
   // document id, so a failure here is retried by the same follow-up path as a failed back-reference, from the id already stored on the row.
   if (type === 'SALES_INVOICE_DELETE' || type === 'PURCHASE_INVOICE_DELETE') {
@@ -10264,7 +10266,7 @@ async function enqueueFollowUps(
 ): Promise<FollowUpOutcome> {
   // A parallel-phase DRAFT raises NO follow-up: no payment (Xero refuses one on a draft, and the invoice is not the order's), no PDF, no e-mail, no invoice note on the
   // order, no deferred-receipt re-drive. The same shape as a reference that is not a sales order.
-  if (type === 'SALES_INVOICE' && isParallelDraftPayload(payload)) return { enqueued: true, deferredReceiptsSettled: true, obligationFenced: false }
+  if (type === 'SALES_INVOICE' && isParallelDraftSyncRow({ payload })) return { enqueued: true, deferredReceiptsSettled: true, obligationFenced: false }
   if (type === 'SALES_INVOICE') {
     return enqueueSalesInvoiceFollowUps(
       entryId, referenceType, referenceId, payload, syncResult, origin, followUpObligation, settlementPrerequisite,

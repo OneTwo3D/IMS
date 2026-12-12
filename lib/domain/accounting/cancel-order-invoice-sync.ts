@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -123,7 +124,7 @@ export async function findPostedSalesInvoiceSync(
   tx: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
   orderId: string,
 ): Promise<{ id: string; connector: string; type: string } | null> {
-  return tx.accountingSyncLog.findFirst({
+  const rows = await tx.accountingSyncLog.findMany({
     where: {
       referenceId: orderId,
       type: { in: [...SALES_INVOICE_SYNC_TYPES] },
@@ -132,8 +133,11 @@ export async function findPostedSalesInvoiceSync(
         { OR: [{ settlementBasis: null }, { settlementBasis: { not: VERIFIED_REVERSAL_SETTLEMENT_BASIS } }] },
       ],
     },
-    select: { id: true, connector: true, type: true },
+    select: { id: true, connector: true, type: true, payload: true },
   })
+  // An IMS parallel-phase DRAFT (beside Xeroom) is not the order's invoice: it has no ledger effect and must neither block a cancellation nor raise a credit-note task.
+  const real = rows.find((row) => !isParallelDraftSyncRow(row))
+  return real ? { id: real.id, connector: real.connector, type: real.type } : null
 }
 
 /** What a MANUAL cancellation of an order with a posted invoice is told. Every step named here is one the operator can take. */

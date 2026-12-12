@@ -46,7 +46,7 @@
 
 import { Prisma } from '@/app/generated/prisma/client'
 import type { InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
-import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 import { LEDGER_STANDING_SELECT, namesADocument, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 
@@ -94,7 +94,7 @@ export function invoicedQuantityOfPayload(payload: unknown): number | null {
 export function rowCountsAsInvoice(row: InvoicingEvidenceRow): boolean {
   return (INVOICING_SYNC_TYPES as readonly string[]).includes(row.type)
     // A parallel-phase DRAFT (IMS beside Xeroom) is not the order's invoice: it never makes the order count as invoiced.
-    && !isParallelDraftPayload(row.payload)
+    && !isParallelDraftSyncRow(row)
     && (workSlotStanding(row).slot === 'OCCUPIED' || namesADocument(row))
 }
 
