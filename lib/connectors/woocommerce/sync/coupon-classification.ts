@@ -389,7 +389,10 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
     // is compared against those. The credit amount itself is still proved independently, in the order's currency, by the strict
     // reconcile against the order total, so this only stops a currency mismatch being read as a disagreement about the amount.
     const baseGross = baseCurrencyGross(couponLines, c.code)
-    if (baseGross !== null && roundQuantity(baseGross.sub(c.amount), 4).abs().lte(WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE)) continue
+    // Only when the base-currency figures are a REAL conversion of the line: on a base-currency order they equal the line gross, so the
+    // fallback would only add the wider 0.01 allowance to a comparison that is meant to stay at 0.0025.
+    const isConversion = baseGross !== null && !roundQuantity(baseGross.sub(lineGross), 4).abs().lt(WC_CONTRIBUTION_AMOUNT_TOLERANCE)
+    if (baseGross !== null && isConversion && roundQuantity(baseGross.sub(c.amount), 4).abs().lte(WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE)) continue
     problems.push({
       code: c.code,
       why: `smart_coupons_contribution records ${c.amount.toString()} for it but its coupon line(s) carry ${lineGross.toString()} (discount + discount_tax); IMS will not choose which is the amount paid by store credit`,

@@ -78,6 +78,7 @@ import {
   acknowledgeRefundParkSettledOutsideIms,
   acknowledgeFeeRepaymentApplied,
   acknowledgeCreditNoteNotDuplicate,
+  linkHandMadeOrderToBlockedWcOrder,
   confirmCreditNoteIsThisRefunds,
   type ExceptionInboxData,
   type RefundParkAllocationInput,
@@ -121,6 +122,8 @@ export function ExceptionsClient({ data }: Props) {
   const [settledOutsideNoCreditNote, setSettledOutsideNoCreditNote] = useState(false)
   // #1127 R1 M6: the held credit note being acknowledged as not a duplicate ("refundId:creditNoteId"), and why.
   const [notDuplicateKey, setNotDuplicateKey] = useState<string | null>(null)
+  const [linkingBlockedRowId, setLinkingBlockedRowId] = useState<string | null>(null)
+  const [linkSalesOrderId, setLinkSalesOrderId] = useState('')
   const [notDuplicateReason, setNotDuplicateReason] = useState('')
   const [applyingFeeRefundId, setApplyingFeeRefundId] = useState<string | null>(null)
   const [feeAppliedNote, setFeeAppliedNote] = useState('')
@@ -1941,7 +1944,7 @@ export function ExceptionsClient({ data }: Props) {
         <Card className="p-4 space-y-3">
           <SectionHeading
             title={`WooCommerce orders — blocked from import (${data.summary.blockedWcOrders})`}
-            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports. Orders marked Needs manual import were refused by the exact store-credit check and will not import by themselves: check each in WooCommerce, then import it by hand."
+            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports. Orders marked Needs manual import were refused by the exact store-credit check and will not import by themselves: check each in WooCommerce, create the sales order by hand, then press Link hand-made order and enter that sales order's id. Linking records the WooCommerce order on your order so it is never imported a second time, and clears this row. Do not leave a hand-made order unlinked."
             shown={data.blockedWcOrders.length}
             total={data.summary.blockedWcOrders}
           />
@@ -1953,6 +1956,7 @@ export function ExceptionsClient({ data }: Props) {
                 <TableHead>What to fix</TableHead>
                 <TableHead>Re-checks</TableHead>
                 <TableHead>Blocked since</TableHead>
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1970,6 +1974,36 @@ export function ExceptionsClient({ data }: Props) {
                   <TableCell className="text-xs text-muted-foreground max-w-[420px]" title={row.detail ?? ''}>{row.detail ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{row.attempts}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.blockedAt)}</TableCell>
+                  <TableCell className="text-xs">
+                    {row.manualImport ? (
+                      linkingBlockedRowId === row.id ? (
+                        <div className="space-y-1 min-w-[220px]">
+                          <Label htmlFor={`link-so-${row.id}`} className="text-xs">Id of the sales order you created by hand (from its page address, /sales/&lt;id&gt;)</Label>
+                          <Input id={`link-so-${row.id}`} value={linkSalesOrderId} maxLength={64} onChange={(event) => setLinkSalesOrderId(event.target.value)} />
+                          <div className="space-x-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isPending || linkSalesOrderId.trim() === ''}
+                              onClick={() => {
+                                const salesOrderId = linkSalesOrderId
+                                setLinkingBlockedRowId(null)
+                                setLinkSalesOrderId('')
+                                runAction(() => linkHandMadeOrderToBlockedWcOrder(row.id, salesOrderId), `Linked the sales order to WooCommerce order #${row.externalOrderNumber || row.externalOrderId}. It will not be imported again.`)
+                              }}
+                            >
+                              Link
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => { setLinkingBlockedRowId(null); setLinkSalesOrderId('') }}>Cancel</Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => { setLinkingBlockedRowId(row.id); setLinkSalesOrderId('') }}>
+                          Link hand-made order
+                        </Button>
+                      )
+                    ) : null}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

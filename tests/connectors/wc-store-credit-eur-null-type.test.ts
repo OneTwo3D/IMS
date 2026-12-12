@@ -77,6 +77,12 @@ test('two credit lines for one code need the base-currency figures on BOTH to be
   assert.equal(p.refusal?.kind, 'CREDIT_SIGNAL_CONFLICT')
 })
 
+test('a base-currency (GBP) order keeps the 0.0025 rule: base figures equal to the line do not add the 0.01 allowance', () => {
+  const gbp = { id: metaId++, code: 'sc-gbp', discount: '52.06', discount_tax: '10.41', meta_data: [meta('coupon_info', '[11,"sc-gbp","smart_coupon","62.47"]'), meta('discount_amount_base_currency', '52.06'), meta('discount_amount_tax_base_currency', '10.41')] } as WcCouponLine
+  assert.equal(plan([gbp], [meta('smart_coupons_contribution', { 'sc-gbp': 62.46 })], 0, 'GBP').refusal?.kind, 'CREDIT_SIGNAL_CONFLICT', '0.01 off is refused')
+  assert.equal(plan([gbp], [meta('smart_coupons_contribution', { 'sc-gbp': 62.47 })], 0, 'GBP').refusal, null)
+})
+
 // --- 3. the reconcile tolerance is unchanged ----------------------------------------------------------
 
 test('the strict reconcile still refuses an EUR order that is 0.015 out (owner ruling: not widened)', () => {
