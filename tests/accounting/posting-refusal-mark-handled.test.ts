@@ -1396,3 +1396,76 @@ test('[o3d-1e7sl Codex r16] THE SINK GUARD ACTS: every refusing site\'s RAW reme
     assert.ok(String((refusals[0] as unknown as { remedy: string }).remedy).startsWith(HAND_POST_SAFETY), `stored with the preamble first: ${unsafe}`)
   }
 })
+
+/** Owner ruling Q5 (2026-10-01): UNMARK a posting marked handled by mistake. */
+async function unmark(id: string) {
+  const { unmarkAccountingPostingRefusalHandledAction } = await import('@/app/actions/sync-exceptions')
+  return unmarkAccountingPostingRefusalHandledAction(id)
+}
+
+test('[unmark] reverses a mark: suppression cleared, row reopened, cancelled rows stay cancelled, the reversal is logged and names who', async () => {
+  const r = refusal('u1', 'stock_receipt_journal')
+  refusals.push(r)
+  syncRows.push(sync('u1-s', r))
+  assert.equal(ok(await mark('u1', 'MJ-1')), true)
+  assert.equal(syncRows[0]!.status, 'CANCELLED')
+  assert.ok(refusals[0]!.suppressedAt)
+  activity.length = 0
+  permissionsAsked.length = 0
+
+  assert.deepEqual(await unmark('u1'), { success: true })
+  assert.equal(refusals[0]!.suppressedAt, null)
+  assert.equal(refusals[0]!.resolvedAt, null)
+  assert.equal(refusals[0]!.resolution, null)
+  assert.equal(refusals[0]!.resolvedBy, null)
+  assert.equal(refusals[0]!.resolutionNote, null)
+  assert.equal(syncRows[0]!.status, 'CANCELLED', 'owner ruling: the cancelled row is NOT revived')
+  assert.ok(permissionsAsked.includes('fresh:sync'), 'same fresh permission as the mark')
+  assert.equal(locks.length >= 3, true, 'taken under the per-posting-key lock')
+  const entry = activity.find((e) => e.action === 'accounting_posting_refusal_unmarked_handled') as unknown as { description: string; metadata: Record<string, unknown> }
+  assert.ok(entry, 'an ActivityLog entry is written')
+  assert.equal(entry.metadata.unmarkedBy, 'user-1')
+  assert.equal(entry.metadata.markedBy, 'user-1')
+  assert.match(entry.description, /Viewer One reversed/)
+  assert.equal(syncRows.length, 1, 'and nothing was queued')
+})
+
+test('[unmark] after an unmark the same refusal is recorded again (re-raised) instead of being swallowed as handled', async () => {
+  refusals.push(refusal('u2', 'stock_receipt_journal'))
+  await mark('u2')
+  const { recordAccountingPostingRefusal } = await import('@/lib/domain/accounting/posting-refusal-inbox')
+  const key = { type: 'STOCK_RECEIPT', referenceType: 'PurchaseOrder', referenceId: 'po-u2', scope: 'k-u2' }
+  const record = { kind: 'stock_receipt_journal' as never, chartConnector: 'xero', activeConnector: 'retired-ledger', reason: 'retired_chart', committed: 'c', remedy: 'r' }
+  await recordAccountingPostingRefusal({ accountingPostingRefusal: refusalTable }, key, record)
+  assert.ok(refusals[0]!.resolvedAt, 'PRECONDITION: while marked, a refusal records nothing')
+  assert.equal(ok(await unmark('u2')), true)
+  await recordAccountingPostingRefusal({ accountingPostingRefusal: refusalTable }, key, record)
+  assert.equal(refusals[0]!.resolvedAt, null)
+  assert.ok(refusals[0]!.refusedCount >= 2)
+})
+
+test('[unmark] a not-marked row is a clear error and nothing is written or logged', async () => {
+  refusals.push(refusal('u3', 'stock_receipt_journal'), refusal('u3q', 'stock_receipt_journal', { resolvedAt: new Date(), resolution: 'queued' }))
+  for (const id of ['u3', 'u3q']) {
+    const result = await unmark(id)
+    assert.equal(ok(result), false)
+    assert.match(errorOf(result), /not marked as handled/)
+  }
+  assert.equal(refusals[1]!.resolution, 'queued')
+  assert.equal(activity.some((e) => e.action === 'accounting_posting_refusal_unmarked_handled'), false)
+  assert.equal(ok(await unmark('nope')), false)
+  refusals.push(refusal('u3m', 'stock_receipt_journal'))
+  await mark('u3m')
+  assert.equal(ok(await unmark('u3m')), true)
+  assert.equal(ok(await unmark('u3m')), false, 'a second unmark is refused')
+})
+
+test('[unmark] a user without the permission (fresh sign-in denied) is refused and nothing is written', async () => {
+  refusals.push(refusal('u4', 'stock_receipt_journal'))
+  await mark('u4')
+  const before = { ...refusals[0]! }
+  denyFresh = true
+  const result = await unmark('u4')
+  assert.equal((result as { freshAuthRequired?: boolean }).freshAuthRequired, true)
+  assert.deepEqual(refusals[0], before)
+})

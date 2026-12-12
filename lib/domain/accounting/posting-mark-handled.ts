@@ -821,3 +821,103 @@ export async function markPostingHandled(
     stillOutstanding: false,
   }
 }
+
+/**
+ * ══════════════════════════════════════════════════════════════════════════════════════════════════════
+ * UNMARK — REVERSE A "MARKED HANDLED" THAT WAS A MISTAKE (owner ruling Q5, 2026-10-01)
+ * ══════════════════════════════════════════════════════════════════════════════════════════════════════
+ *
+ * Until now `suppressedAt` was written by the mark and cleared nowhere, so an operator who marked the wrong
+ * row, or who was mistaken that they had posted it, left IMS refusing that posting for ever, with a manual
+ * UPDATE as the only recovery.
+ *
+ * In ONE transaction, under the SAME per-key lock the mark and every row-creating path take (so a concurrent
+ * mark/unmark, or an enqueue, is serialised by PostgreSQL), this:
+ *
+ *   1. REFUSES unless the row is resolved as `handled_manually` — an unmark of a row that is not marked
+ *      (outstanding, closed by IMS as `queued`, or already unmarked) is a clear no-op error, never a write.
+ *   2. CLEARS `suppressedAt` and REOPENS the row (resolvedAt / resolution / resolvedBy / resolutionNote
+ *      cleared), conditional on exactly the state read, so two submits reopen it once.
+ *   3. Does NOT touch any sync row. The PENDING rows the mark cancelled stay CANCELLED: reviving them is a
+ *      separate, explicit operator decision (owner ruling), and the cancellation was recorded with a
+ *      source-cancelled void that is never revivable by design. The next normal attempt to post is judged
+ *      afresh: it queues, or it is refused again and the refusal is recorded on the reopened row.
+ *
+ * The caller writes the ActivityLog entry naming who reversed it; `markedBy` and `markNote` are returned so
+ * that entry can say whose assertion was reversed.
+ */
+export type UnmarkHandledClient = PostingSuppressionClient & {
+  accountingPostingRefusal: {
+    findUnique(args: { where: { id: string }; select: Record<string, true> }): Promise<{
+      id: string; type: string; referenceType: string; referenceId: string; scope: string
+      kind: string | null; resolvedAt: Date | null; resolution: string | null
+      resolvedBy: string | null; resolutionNote: string | null; suppressedAt: Date | null
+    } | null>
+    updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<{ count: number }>
+  }
+}
+
+export type UnmarkHandledResult =
+  | {
+      ok: true
+      kind: string | null
+      type: string
+      referenceType: string
+      referenceId: string
+      /** Whether a suppression was actually cleared (false on a reused posting key, where the mark wrote none). */
+      wasSuppressed: boolean
+      markedBy: string | null
+      markNote: string | null
+    }
+  | { ok: false; code: 'not_found' | 'not_marked'; message: string }
+
+const UNMARK_SELECT = {
+  id: true, type: true, referenceType: true, referenceId: true, scope: true, kind: true,
+  resolvedAt: true, resolution: true, resolvedBy: true, resolutionNote: true, suppressedAt: true,
+} as const
+
+export async function unmarkPostingHandled(
+  tx: UnmarkHandledClient,
+  params: { id: string; userId: string; now?: Date },
+): Promise<UnmarkHandledResult> {
+  const first = await tx.accountingPostingRefusal.findUnique({ where: { id: params.id }, select: UNMARK_SELECT })
+  if (!first) return { ok: false, code: 'not_found', message: 'This refused posting no longer exists.' }
+  const key = { type: first.type, referenceType: first.referenceType, referenceId: first.referenceId, scope: first.scope }
+  await lockPostingKey(tx, key)
+  // The re-read under the lock is the authoritative one; the first exists only to learn which key to lock.
+  const row = await tx.accountingPostingRefusal.findUnique({ where: { id: params.id }, select: UNMARK_SELECT }) ?? first
+  if (!row.resolvedAt || row.resolution !== 'handled_manually') {
+    return {
+      ok: false,
+      code: 'not_marked',
+      message: 'This posting is not marked as handled (it is outstanding, was closed by IMS, or has already been unmarked), so there is nothing to unmark.',
+    }
+  }
+  const reopened = await tx.accountingPostingRefusal.updateMany({
+    where: { id: row.id, resolvedAt: { not: null }, resolution: 'handled_manually' },
+    data: {
+      resolvedAt: null,
+      resolution: null,
+      resolvedBy: null,
+      resolutionNote: null,
+      suppressedAt: null,
+      // A resolved row cannot hold a claim (both mark exits give it back), so the claim columns are deliberately
+      // NOT written here: the claim census counts exactly the writes that clear one. The postponement record is
+      // restated so a leftover can never start the reopened episode already "in debt".
+      handPostDeferredCount: 0,
+      handPostDeferredAt: null,
+      handPostDeclineUncountedAt: null,
+    },
+  })
+  if (reopened.count === 0) throw new MarkHandledRaceError()
+  return {
+    ok: true,
+    kind: row.kind,
+    type: row.type,
+    referenceType: row.referenceType,
+    referenceId: row.referenceId,
+    wasSuppressed: row.suppressedAt != null,
+    markedBy: row.resolvedBy,
+    markNote: row.resolutionNote,
+  }
+}
