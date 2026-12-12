@@ -61,6 +61,7 @@ export class ReturnExpectationError extends Error {
     | 'writeoff_already_proven_returned'
     | 'writeoff_request_key_reused'
     | 'writeoff_accounts_not_configured'
+    | 'writeoff_journal_not_configured'
     | 'writeoff_journal_refused') {
     super(`return_expectation:${code}`)
     this.name = 'ReturnExpectationError'

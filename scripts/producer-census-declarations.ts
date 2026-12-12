@@ -563,7 +563,7 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Schedules the storefront completion of a shipped order.'),
   d('lib/domain/sales/return-expectation-receipt.ts::clearTransitInLedger::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues STOCK_RECEIPT (DR Inventory / CR Stock in Transit) when a returned parcel clears its refund\'s return expectation.'),
-  d('lib/domain/sales/return-expectation-writeoff.ts::writeOffReturnExpectationTx::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
+  d('lib/domain/sales/return-expectation-writeoff-journal.ts::postReturnWriteOffJournalTx::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues INVENTORY_ADJUSTMENT (DR Cost of goods sold / CR Stock in Transit) when an operator writes off units of a return that never arrived.'),
   d('lib/domain/wms/booked-in-service.ts::processBookedInEvent::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues STOCK_RECEIPT when Mintsoft books an ASN in.'),

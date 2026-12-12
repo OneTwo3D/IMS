@@ -26,6 +26,8 @@ export type SubledgerCrossCheckInput = {
   excludeReferenceTypes?: readonly string[]
   /** The sub-ledger's own source types for those same flows. */
   ledgerSourceTypes: readonly string[]
+  /** Journals picked by type AND reference type (a type shared with flows that do not touch this account). */
+  extraLogSelectors?: ReadonlyArray<{ type: string; referenceType: string }>
 }
 
 export type SubledgerCrossCheck = {
@@ -113,7 +115,10 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
     : null
   const logs = await db.accountingSyncLog.findMany({
     where: {
-      type: { in: input.logTypes as never },
+      OR: [
+        { type: { in: input.logTypes as never } },
+        ...(input.extraLogSelectors ?? []).map((selector) => ({ type: selector.type as never, referenceType: selector.referenceType })),
+      ],
       status: { in: [...LIVE_STATUSES, ...NOT_LIVE_STATUSES] },
       createdAt: { gte: new Date(opening.getTime() - QUEUED_LOOKBACK_MS) },
       ...(input.excludeReferenceTypes?.length ? { referenceType: { notIn: [...input.excludeReferenceTypes] } } : {}),
@@ -183,7 +188,9 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
 /** The COGS account's journal-shaped flows. Dispatch rides the Group B batch journal, refunds and revaluations COGS_REVERSAL, landed-cost COGS_JOURNAL. */
 export const COGS_CROSS_CHECK_FLOWS = {
   logTypes: ['DAILY_BATCH_GROUP_B', 'COGS_REVERSAL', 'COGS_JOURNAL', 'MANUFACTURING_RECLASS'],
-  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS'],
+  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS', 'RETURN_WRITE_OFF'],
+  // The write-off journal is an INVENTORY_ADJUSTMENT, a type most other journals share without touching COGS, so it is selected by its reference type.
+  extraLogSelectors: [{ type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff' }],
 } as const
 
 /** The transit flows that are journals on both sides: the stock receipt (not a customer-return arrival), the GR/IR reclass and the per-event purchase FX variance journal. */

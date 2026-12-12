@@ -4,6 +4,8 @@ import test from 'node:test'
 import { config } from 'dotenv'
 
 import { Prisma } from '../../app/generated/prisma/client'
+import { sumCogsSubledgerMovement } from '../../lib/domain/accounting/cogs-gl-reconciliation'
+import { applyReturnInboundStockTx } from '../../lib/domain/sales/refund-service'
 import { createReturnExpectationTx } from '../../lib/domain/sales/return-expectation'
 import { receiveReturnAgainstExpectationsTx } from '../../lib/domain/sales/return-expectation-receipt'
 import {
@@ -239,45 +241,278 @@ test('[db] OWNER RULE: a logged Fulfillable (Mintsoft) return proves the units b
   })
 })
 
-test('[db] OWNER RULE: units booked into quarantine or a RESTOCK-type warehouse (any name) are proven back; a warehouse merely NAMED Restock but STANDARD, an ordinary warehouse and a DISMISSED return row are NOT', { skip }, async () => {
+/** Book returned units the way a refund's return booking is recorded in production: RETURN_INBOUND, referenceType SalesOrderRefund, the refund's id. */
+const bookByRefund = (tx: Tx, fx: Fx, refundId: string, warehouseId: string, qty: number) =>
+  applyReturnInboundStockTx(tx, { referenceType: 'SalesOrderRefund', referenceId: refundId, warehouseId, rows: [{ productId: fx.product.id, qty, unitCostBase: 10 }], note: 'test return booking' })
+const mkWarehouse = async (tx: Tx, data: { type?: 'STANDARD' | 'QUARANTINE' | 'RESTOCK'; name: string; code?: string }) =>
+  (await tx.warehouse.create({ data: { code: data.code ?? `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type ?? 'STANDARD' }, select: { id: true } })).id
+/** A further refund of the same order and product. `inTransit` gives it a (valued) return document; otherwise it is a restock-at-once refund. */
+async function addRefund(tx: Tx, fx: Fx, options: { inTransit: boolean; qty?: number; ageDays?: number }) {
+  const suffix = randomUUID().slice(0, 8)
+  const qty = options.qty ?? 1
+  const refund = await tx.salesOrderRefund.create({
+    data: {
+      orderId: fx.orderId, creditNoteNumber: `CN-X-${suffix}`, totalForeign: new Prisma.Decimal('10'), totalBase: new Prisma.Decimal('10'),
+      returnWarehouseId: fx.warehouseId, returnInTransit: options.inTransit,
+      lines: { create: [{ productId: fx.product.id, description: 'line', qty: new Prisma.Decimal(String(qty)), unitPriceBase: new Prisma.Decimal('25'), totalBase: new Prisma.Decimal(String(qty * 25)) }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  if (!options.inTransit) return { refundId: refund.id, expectationId: null as string | null, lineId: null as string | null }
+  const created = await createReturnExpectationTx(tx, {
+    valued: true, refundId: refund.id, orderId: fx.orderId, creditNoteNumber: `X-${suffix}`,
+    rows: [{ productId: fx.product.id, qty, refundLineId: refund.lines[0].id, unitCostBase: '10' }],
+  })
+  if (options.ageDays != null) await tx.returnExpectation.update({ where: { id: created.expectationId }, data: { createdAt: new Date(NOW.getTime() - options.ageDays * 86_400_000) } })
+  const doc = await tx.returnExpectation.findUniqueOrThrow({ where: { id: created.expectationId }, include: { lines: true } })
+  return { refundId: refund.id, expectationId: doc.id as string, lineId: doc.lines[0].id as string }
+}
+const ageDoc = (tx: Tx, expectationId: string, days: number) => tx.returnExpectation.update({ where: { id: expectationId }, data: { createdAt: new Date(NOW.getTime() - days * 86_400_000) } })
+const logRow = (tx: Tx, fx: Fx, qty: number, data: { ageDays?: number; status?: 'NEW' | 'RESTOCKED' | 'DISMISSED'; warehouseId?: string | null } = {}) =>
+  tx.wmsReturnsInbox.create({
+    data: {
+      connector: 'mintsoft', externalReturnId: `X-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal(String(qty)),
+      status: data.status ?? 'NEW', warehouseId: data.warehouseId ?? null, ...(data.ageDays != null ? { receivedAt: new Date(NOW.getTime() - data.ageDays * 86_400_000) } : {}),
+    },
+  })
+const panelRow = async (tx: Tx, expectationId: string) => (await listReturnsInTransit(tx, { now: NOW, includeProven: true })).rows.find((row) => row.expectationId === expectationId)
+
+test('[db] OWNER RULE (production data): a refund booking its own returned units into quarantine or a RESTOCK-type warehouse (any name) proves them back; an ordinary warehouse, a STANDARD warehouse merely NAMED Restock and a DISMISSED row do not', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx, { qty: 5 })
-    const mk = async (data: { type?: 'STANDARD' | 'QUARANTINE' | 'RESTOCK'; name: string; code?: string }) =>
-      (await tx.warehouse.create({ data: { code: data.code ?? `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type ?? 'STANDARD' }, select: { id: true } })).id
-    const namedRestockButStandard = await mk({ name: 'Restock', code: `RESTOCK-${randomUUID().slice(0, 6)}` })
-    const ordinary = await mk({ name: 'Main' })
-    const inbox = (connector: string, warehouseId: string | null, status: 'RESTOCKED' | 'NEW' | 'DISMISSED') =>
-      tx.wmsReturnsInbox.create({ data: { connector, externalReturnId: `X-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status, warehouseId } })
-    const inTransit = async () => (await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0)
+    const quarantine = await mkWarehouse(tx, { type: 'QUARANTINE', name: 'Quarantine' })
+    const restockByType = await mkWarehouse(tx, { type: 'RESTOCK', name: 'Returns bay' })
+    const namedRestockButStandard = await mkWarehouse(tx, { name: 'Restock', code: `RESTOCK-${randomUUID().slice(0, 6)}` })
+    const ordinary = await mkWarehouse(tx, { name: 'Main' })
+    const inTransit = async () => (await panelRow(tx, fx.expectationId))!.qtyInTransit.toFixed(0)
 
-    // Not proof: a booking into an ordinary warehouse, a booking into a STANDARD warehouse named Restock, a DISMISSED logged row.
-    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId: ordinary, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
-    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId: namedRestockButStandard, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
-    await inbox('mintsoft', null, 'DISMISSED')
-    assert.equal(await inTransit(), '5', 'nothing proven')
-    assert.equal((await writeOff(tx, fx, 5)).journalAmount, '50.00', 'unproven units can be written off')
+    // The booking is a RETURN_INBOUND by the SalesOrderRefund, exactly what the refund's return booking writes.
+    const booked = await bookByRefund(tx, fx, fx.refundId, ordinary, 1)
+    assert.equal(booked[0].qty, 1)
+    assert.equal(await tx.stockMovement.count({ where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: fx.refundId } }), 1)
+    await bookByRefund(tx, fx, fx.refundId, namedRestockButStandard, 1)
+    await logRow(tx, fx, 1, { status: 'DISMISSED' })
+    assert.equal(await inTransit(), '5', 'nothing proven by an ordinary warehouse, a STANDARD warehouse named Restock or a dismissed row')
+
+    await bookByRefund(tx, fx, fx.refundId, quarantine, 1)
+    assert.equal(await inTransit(), '4', 'quarantine')
+    await bookByRefund(tx, fx, fx.refundId, restockByType, 1)
+    assert.equal(await inTransit(), '3', 'RESTOCK-type warehouse under an arbitrary name')
+    await assert.rejects(() => writeOff(tx, fx, 4), /writeoff_already_proven_returned/)
+    assert.equal((await writeOff(tx, fx, 3)).journalAmount, '30.00')
   })
 })
 
-test('[db] OWNER RULE: quarantine and RESTOCK-type bookings prove units back; a write-off of proven units is refused', { skip }, async () => {
+test('[db] OWNER RULE: quarantine, RESTOCK-type bookings and a logged return prove units back together; a write-off of proven units is refused', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx, { qty: 4 })
-    const mk = async (data: { type: 'QUARANTINE' | 'RESTOCK'; name: string }) =>
-      (await tx.warehouse.create({ data: { code: `W${randomUUID().slice(0, 8)}`, name: data.name, type: data.type }, select: { id: true } })).id
-    const quarantine = await mk({ type: 'QUARANTINE', name: 'Quarantine' })
-    const restockByType = await mk({ type: 'RESTOCK', name: 'Returns bay' })
-    const book = (toWarehouseId: string) => tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.product.id, toWarehouseId, qty: new Prisma.Decimal('1'), referenceType: 'SalesOrder', referenceId: fx.orderId } })
-    const inTransit = async () => (await listReturnsInTransit(tx, { now: NOW })).rows[0].qtyInTransit.toFixed(0)
-
-    await book(quarantine)
+    const quarantine = await mkWarehouse(tx, { type: 'QUARANTINE', name: 'Quarantine' })
+    const restockByType = await mkWarehouse(tx, { type: 'RESTOCK', name: 'Returns bay' })
+    const inTransit = async () => (await panelRow(tx, fx.expectationId))!.qtyInTransit.toFixed(0)
+    await bookByRefund(tx, fx, fx.refundId, quarantine, 1)
     assert.equal(await inTransit(), '3', 'quarantine')
-    await book(restockByType)
+    await bookByRefund(tx, fx, fx.refundId, restockByType, 1)
     assert.equal(await inTransit(), '2', 'RESTOCK-type warehouse under an arbitrary name')
-    await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `MS-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status: 'NEW' } })
+    await logRow(tx, fx, 1)
     assert.equal(await inTransit(), '1', 'a logged, not dismissed Fulfillable return')
-
     await assert.rejects(() => writeOff(tx, fx, 2), /writeoff_already_proven_returned/)
     assert.equal((await writeOff(tx, fx, 1)).journalAmount, '10.00')
+  })
+})
+
+test('[db] STALE PROOF: a return restocked at once by another refund (booking and logged row) does not prove a later in-transit refund of the same order', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 1 })
+    // Unit 1 came back and was restocked at once by a restock-at-once refund (no return document): a RESTOCK-type booking plus its logged row.
+    const restockByType = await mkWarehouse(tx, { type: 'RESTOCK', name: 'Returns bay' })
+    const atOnce = await addRefund(tx, fx, { inTransit: false })
+    await bookByRefund(tx, fx, atOnce.refundId, restockByType, 1)
+    await logRow(tx, fx, 1, { status: 'RESTOCKED', warehouseId: restockByType })
+    // Unit 2 is refunded in transit and never comes.
+    const doc = await addRefund(tx, fx, { inTransit: true, qty: 1 })
+    const position = (await panelRow(tx, doc.expectationId!))!
+    assert.equal(position.qtyProvenReturned.toFixed(0), '0', 'the restocked unit is not proof for the later document')
+    assert.equal(position.qtyInTransit.toFixed(0), '1')
+    assert.equal((await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId!, requestKey: randomUUID(), userId: null, reason: 'lost in the post', lines: [{ lineId: doc.lineId!, qty: 1 }], accounting: OFF, now: NOW })).status, 'WRITTEN_OFF')
+  })
+})
+
+test('[db] STALE PROOF: a parcel received before the refund existed, and an adopted row, prove nothing; a parcel logged after the refund does', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 3 })
+    await ageDoc(tx, fx.expectationId, 10)
+    await logRow(tx, fx, 1, { ageDays: 20 })
+    const adopted = await logRow(tx, fx, 1, { ageDays: 5 })
+    await tx.salesOrderRefundInboxAdoption.create({ data: { refundId: fx.refundId, inboxId: adopted.id, qty: new Prisma.Decimal('1') } })
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '0')
+    await logRow(tx, fx, 1, { ageDays: 5 })
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '1')
+  })
+})
+
+test('[db] STALE PROOF: rows that cleared or covered an older document, and over-returns, do not prove a later document', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 2, ledger: false })
+    await ageDoc(tx, fx.expectationId, 30)
+    const later = await addRefund(tx, fx, { inTransit: true, qty: 2, ageDays: 20 })
+    const inbox = (qty: number, ageDays: number) => logRow(tx, fx, qty, { ageDays })
+
+    // The older document's two units are received by two restocked rows: they are spent on it and prove nothing for the later one.
+    const a = await inbox(1, 15)
+    const b = await inbox(1, 14)
+    for (const row of [a, b]) {
+      await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED' } })
+      await receiveReturnAgainstExpectationsTx(tx, { inboxId: row.id, orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: OFF })
+    }
+    assert.equal((await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })).status, 'RECEIVED')
+    assert.equal((await panelRow(tx, later.expectationId!))!.qtyProvenReturned.toFixed(0), '0', 'rows that cleared the older document')
+
+    // An OVER-return (three units logged for the older document's two, then a restock): the surplus unit belongs to the older return.
+    await inbox(1, 12)
+    assert.equal((await panelRow(tx, later.expectationId!))!.qtyProvenReturned.toFixed(0), '1', 'a row logged AFTER the later refund is its own proof')
+  })
+})
+
+test('[db] STALE PROOF: a parcel that turns up after an older document was written off covers that document, not a later refund', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 2 })
+    await ageDoc(tx, fx.expectationId, 30)
+    const later = await addRefund(tx, fx, { inTransit: true, qty: 2, ageDays: 20 })
+    await writeOff(tx, fx, 2, { now: new Date(NOW.getTime() - 15 * 86_400_000) })
+    // The two lost units turn up late, logged after BOTH documents exist.
+    await logRow(tx, fx, 2, { ageDays: 5 })
+    const position = (await panelRow(tx, later.expectationId!))!
+    assert.equal(position.qtyProvenReturned.toFixed(0), '0')
+    assert.equal(position.qtyInTransit.toFixed(0), '2', 'the later refund is still in transit')
+    // Four units logged would cover both.
+    await logRow(tx, fx, 2, { ageDays: 4 })
+    assert.equal((await panelRow(tx, later.expectationId!))!.qtyProvenReturned.toFixed(0), '2')
+  })
+})
+
+test('[db] COGS SUB-LEDGER: a write-off records a RETURN_WRITE_OFF row for exactly the journal amount, date and key, so the COGS reconciliation ties', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const day = (ymd: string) => new Date(`${ymd}T00:00:00.000Z`)
+    const before = await sumCogsSubledgerMovement(day('2026-12-11'), day('2026-12-12'), tx)
+
+    const first = await writeOff(tx, fx, 1)
+    const second = await writeOff(tx, fx, 2)
+    assert.equal(first.journalAmount, '10.00')
+    assert.equal(second.journalAmount, '20.00')
+    const journals = await journalsFor(tx, fx)
+    assert.equal(journals.length, 2)
+    const rows = await tx.cogsSubledgerMovement.findMany({ where: { sourceType: 'RETURN_WRITE_OFF', sourceRef: fx.refundId }, orderBy: { baseDelta: 'asc' } })
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows.map((row: { baseDelta: Prisma.Decimal }) => row.baseDelta.toFixed(2)), ['10.00', '20.00'])
+    assert.equal(rows[0].journalDate.toISOString(), '2026-12-12T00:00:00.000Z', 'dated like the journal')
+    for (const journal of journals) {
+      assert.ok(rows.some((row: { idempotencyKey: string }) => row.idempotencyKey === (journal.payload as { _idempotencyKey?: string })._idempotencyKey), 'same key as its journal')
+    }
+    // The GL COGS movement the journals make (DR 5000) equals the sub-ledger movement over the window.
+    const glCogs = journals.reduce((sum: number, journal: { payload: unknown }) => sum + lines(journal.payload).filter((line) => line.accountCode === '5000').reduce((acc, line) => acc + (line.debit ?? 0) - (line.credit ?? 0), 0), 0)
+    const after = await sumCogsSubledgerMovement(day('2026-12-11'), day('2026-12-12'), tx)
+    assert.equal(glCogs, 30)
+    assert.equal(Math.round((after - before) * 100) / 100, glCogs, 'COGS sub-ledger movement equals the GL COGS movement')
+    // A replay writes nothing more.
+    await writeOffReturnExpectationTx(tx, { expectationId: fx.expectationId, requestKey: (await tx.returnExpectationWriteOff.findFirstOrThrow({ where: { id: first.writeOffId } })).requestKey, userId: null, reason: 'parcel lost in the post', lines: [{ lineId: fx.lineId, qty: 1 }], accounting: LIVE, now: NOW })
+    assert.equal(await tx.cogsSubledgerMovement.count({ where: { sourceType: 'RETURN_WRITE_OFF', sourceRef: fx.refundId } }), 2)
+  })
+})
+
+test('[db] a write-off with no journal (the refund debit never reached the ledger) writes no COGS sub-ledger row; one too small to move a cent says nothing_to_post, not journalled', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const none = await seed(tx, { ledger: false })
+    assert.equal((await writeOff(tx, none, 3, { accounting: OFF })).ledgerOutcome, 'no_ledger_effect')
+    assert.equal(await tx.cogsSubledgerMovement.count({ where: { sourceRef: none.refundId } }), 0)
+
+    const tiny = await seed(tx)
+    await tx.returnExpectationLine.update({ where: { id: tiny.lineId }, data: { costSnapshot: [{ qty: '3.000000', unitCostBase: '0.001' }] } })
+    await tx.returnExpectation.update({ where: { id: tiny.expectationId }, data: { transitDebitBase: new Prisma.Decimal('0.003') } })
+    const result = await writeOff(tx, tiny, 1)
+    assert.equal(result.journalAmount, '0.00')
+    assert.equal(result.ledgerOutcome, 'nothing_to_post')
+    assert.equal(await tx.cogsSubledgerMovement.count({ where: { sourceRef: tiny.refundId } }), 0)
+    const audit = await tx.returnExpectationWriteOff.findUniqueOrThrow({ where: { id: result.writeOffId } })
+    assert.equal(audit.ledgerOutcome, 'nothing_to_post')
+    assert.equal(audit.journalKey, null)
+  })
+})
+
+async function withCommittedSetting<T>(key: string, value: string, fn: () => Promise<T>): Promise<T> {
+  const { db } = await import('../../lib/db')
+  const prior = await db.setting.findUnique({ where: { key } })
+  await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  try { return await fn() } finally {
+    if (prior) await db.setting.update({ where: { key }, data: { value: prior.value } })
+    else await db.setting.delete({ where: { key } })
+  }
+}
+const receiptJournals = (tx: Tx) => tx.accountingSyncLog.findMany({ where: { type: 'STOCK_RECEIPT', referenceType: 'ReturnExpectation' }, orderBy: { createdAt: 'asc' } })
+const accountNet = (rows: Array<{ payload: unknown }>, account: string) =>
+  rows.reduce((sum, row) => sum + lines(row.payload).filter((line) => line.accountCode === account).reduce((acc, line) => acc + (line.debit ?? 0) - (line.credit ?? 0), 0), 0)
+
+test('[db] MIXED: an arrival whose own journal was not posted (stock receipt journal off), then a write-off that closes: Inventory gets the arrived unit, COGS the written-off units, nothing stays in transit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // The arrival's journal type is switched off: the arrival is accepted, nothing is journalled, nothing is cleared.
+    await withCommittedSetting('xero_sync_stock_receipt', 'off', async () => {
+      await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: LIVE })
+    })
+    assert.equal((await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })).transitClearedAmount.toFixed(2), '0.00')
+    assert.equal((await receiptJournals(tx)).length, 0)
+
+    const closing = await writeOff(tx, fx, 2)
+    assert.equal(closing.status, 'RECEIVED')
+    const doc = await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })
+    assert.equal(doc.transitClearedAmount.toFixed(2), '10.00', 'the arrived unit is cleared to Inventory by the closing write-off')
+    assert.equal(doc.transitWrittenOffAmount.toFixed(2), '20.00', 'only the written-off units go to COGS')
+    assert.equal(accountNet(await receiptJournals(tx), '1200'), 10)
+    assert.equal(accountNet(await journalsFor(tx, fx), '5000'), 20)
+    assert.equal(await transitNet(tx, fx), 0, 'nothing is left in Stock in Transit')
+    assert.equal(Number((await tx.cogsSubledgerMovement.aggregate({ where: { sourceRef: fx.refundId }, _sum: { baseDelta: true } }))._sum.baseDelta), 20)
+  })
+})
+
+test('[db] MIXED: a write-off whose journal was held back, then an arrival that closes: Inventory gets only the arrived units, COGS the written-off unit, nothing stays in transit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // The state a held-back (shadowed) write-off journal leaves: the unit is written off, nothing journalled.
+    await tx.returnExpectationLine.update({ where: { id: fx.lineId }, data: { qtyWrittenOff: new Prisma.Decimal('1') } })
+    await tx.returnExpectation.update({ where: { id: fx.expectationId }, data: { status: 'PARTIALLY_WRITTEN_OFF' } })
+    await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 2, arrivedAt: NOW, accounting: LIVE })
+    const doc = await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })
+    assert.equal(doc.status, 'RECEIVED')
+    assert.equal(doc.transitClearedAmount.toFixed(2), '20.00', 'Inventory gets the two arrived units, not the written-off one')
+    assert.equal(doc.transitWrittenOffAmount.toFixed(2), '10.00', 'the closing arrival posts the written-off unit to COGS')
+    assert.equal(accountNet(await receiptJournals(tx), '1200'), 20)
+    assert.equal(accountNet(await journalsFor(tx, fx), '5000'), 10)
+    assert.equal(await transitNet(tx, fx), 0)
+    assert.equal(Number((await tx.cogsSubledgerMovement.aggregate({ where: { sourceRef: fx.refundId }, _sum: { baseDelta: true } }))._sum.baseDelta), 10)
+  })
+})
+
+test('[db] with the inventory adjustment journal switched off a write-off is refused (nothing written), so no value can be stranded in Stock in Transit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await withCommittedSetting('xero_sync_inventory_adjustment', 'off', async () => {
+      await tx.$executeRaw`SAVEPOINT notcfg`
+      await assert.rejects(() => writeOff(tx, fx, 3), /writeoff_journal_not_configured/)
+      await tx.$executeRaw`ROLLBACK TO SAVEPOINT notcfg`
+    })
+    assert.equal((await tx.returnExpectationLine.findUniqueOrThrow({ where: { id: fx.lineId } })).qtyWrittenOff.toFixed(0), '0')
+    assert.equal(await tx.cogsSubledgerMovement.count({ where: { sourceRef: fx.refundId } }), 0)
+  })
+})
+
+test('[db] the COGS account is read for the active connector: a write-off whose COGS account is unmapped is refused with nothing written', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await setSetting(tx, 'xero_cogs_account', '')
+    await tx.$executeRaw`SAVEPOINT nocogs`
+    await assert.rejects(() => writeOff(tx, fx, 3), /writeoff_accounts_not_configured/)
+    await tx.$executeRaw`ROLLBACK TO SAVEPOINT nocogs`
+    assert.equal(await tx.cogsSubledgerMovement.count({ where: { sourceRef: fx.refundId } }), 0)
   })
 })
 
