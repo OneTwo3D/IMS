@@ -35,6 +35,7 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *  - refund_missing_credit_note_sync / refund_missing_reversal_sync: refund money not yet mirrored in the ledger.
  *  - refund_reversal_record_undecidable: a refund that still owes accounting and must be decided by hand.
  *  - allocated_inventory_*: the Allocated Inventory cost spread on shipped orders, a comparison that could not be made, or a check that failed.
+ *    (A level difference or a foreign posting while the producer hold stands is CRITICAL, so it is notified as a critical finding, not here.)
  *
  * Notification is on CHANGE only: a code that newly appears or whose count rises. See notifiableWarningIncreases.
  */
@@ -46,10 +47,7 @@ export const NOTIFIABLE_WARNING_CODES: readonly string[] = [
   'refund_missing_reversal_sync',
   'refund_reversal_record_undecidable',
   'allocated_inventory_shipped_order_residue',
-  'allocated_inventory_negative',
-  'allocated_inventory_gl_subledger_mismatch',
   'allocated_inventory_comparison_withheld',
-  'allocated_inventory_comparison_stalled',
   'allocated_inventory_check_unavailable',
   'allocated_inventory_check_failed',
   'allocated_inventory_residue_check_failed',
@@ -277,6 +275,8 @@ type ScheduledInvariantCheckDependencies = {
   commitWarningBaseline?: typeof commitWarningBaseline
   /** Raise the lost store-credit allocation Exceptions rows (a WRITE). Only the cron route passes true; the readiness gate and the preflight are read only and leave it off. */
   raiseStoreCreditRows?: boolean
+  /** Store the Allocated Inventory level comparison on its open item (a WRITE). Only the cron route passes true; the gate and the preflight stay read only. */
+  recordAllocatedLevel?: boolean
   /** Test seam for the writer above. */
   raiseLostStoreCreditAllocations?: () => Promise<unknown>
 }
@@ -441,7 +441,8 @@ export async function runScheduledInvariantCheck(
     maxFindings: inventoryInvariantMaxFindings(),
     stockMovementLookbackDays: stockMovementLookbackDays(),
   }))
-  const runAccountingReport = dependencies.runAccountingReport ?? runAccountingInvariantReport
+  // The nightly check also stores the Allocated Inventory level comparison on its open item (a WRITE): only when the caller asks for it, like the store-credit rows.
+  const runAccountingReport = dependencies.runAccountingReport ?? (() => runAccountingInvariantReport({ recordAllocatedLevel: dependencies.recordAllocatedLevel === true }))
   const runSalesReport = dependencies.runSalesReport ?? runRefundStatusReconciliationReport
   const writeActivityLog = dependencies.writeActivityLog ?? logActivity
   const notifyAdmins = dependencies.notifyAdmins ?? notifyActiveAdmins

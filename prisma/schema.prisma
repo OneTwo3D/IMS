@@ -6912,3 +6912,62 @@ model PurchaseFxNonImsBillApprovalHistory {
   @@index([poId])
   @@map("purchase_fx_non_ims_bill_approval_history")
 }
+
+/// A journal an operator posted to the Allocated Inventory account BY HAND, recorded so the level reconciliation expects it (it is not drift).
+/// IMS's own advice for a refused reversal or a stranded residue is "post CR Allocated / DR Inventory by hand"; without this record, following
+/// that advice would read as an unexplained difference. Append-only: a wrong entry is corrected by recording the opposite posting.
+/// `amount` is signed from the account's side: positive = a debit to Allocated Inventory, negative = a credit. `postingDate` is the journal's
+/// date in the ledger (which balance date it first counts in); `postedAt` is the INSTANT it was posted (whether the balance read on a given
+/// morning already held it). Nothing here posts anything.
+model AllocatedHandPosting {
+  id               String   @id @default(cuid())
+  connector        String
+  accountCode      String   @map("account_code")
+  amount           Decimal  @db.Decimal(18, 2)
+  postingDate      DateTime @map("posting_date") @db.Date
+  postedAt         DateTime @map("posted_at")
+  /// The order the advice named, when there was one (plain text: the record must outlive the order's deletion).
+  orderRef         String?  @map("order_ref")
+  note             String?
+  recordedByUserId String?  @map("recorded_by_user_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@index([connector, accountCode, postingDate])
+  @@map("allocated_hand_postings")
+}
+
+/// The OPEN ITEM of the Allocated Inventory level reconciliation: the ledger balance differs from the level IMS expects (open A2 debits on
+/// unshipped orders + the lifetime pin-vs-dispatch spread + recorded hand postings, from a £0 opening) by more than the tolerance. It is
+/// carried forward every night while OPEN and is closed ONLY by an operator's acknowledgement (never by a later night looking clean), so a real
+/// drift cannot show once and vanish. At most one OPEN item per connector and account (a partial unique index, written in the migration).
+/// `status`: OPEN | ACKNOWLEDGED. An acknowledgement accepts the difference as it stood (`acknowledgedDifference`); the same standing difference
+/// is then quiet, any other difference opens a new item. `settledAt` is set on an acknowledged item once the difference has returned to
+/// within the tolerance (the acknowledged baseline no longer applies).
+model AllocatedLevelItem {
+  id                     String    @id @default(cuid())
+  connector              String
+  accountCode            String    @map("account_code")
+  status                 String    @default("OPEN")
+  firstBalanceDate       DateTime  @map("first_balance_date") @db.Date
+  lastBalanceDate        DateTime  @map("last_balance_date") @db.Date
+  firstSeenAt            DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt             DateTime  @default(now()) @map("last_seen_at")
+  glBalance              Decimal   @map("gl_balance") @db.Decimal(18, 4)
+  expectedBalance        Decimal   @map("expected_balance") @db.Decimal(18, 4)
+  /// The ledger balance less the expected level, as of `lastBalanceDate`.
+  difference             Decimal   @db.Decimal(18, 4)
+  peakAbsDifference      Decimal   @map("peak_abs_difference") @db.Decimal(18, 4)
+  observationCount       Int       @default(1) @map("observation_count")
+  /// The breakdown of the expected level and the recent nights' differences (for the operator), as of the last observation.
+  details                Json?
+  acknowledgedAt         DateTime? @map("acknowledged_at")
+  acknowledgedByUserId   String?   @map("acknowledged_by_user_id")
+  acknowledgedNote       String?   @map("acknowledged_note")
+  acknowledgedDifference Decimal?  @map("acknowledged_difference") @db.Decimal(18, 4)
+  settledAt              DateTime? @map("settled_at")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
+
+  @@index([connector, accountCode, status])
+  @@map("allocated_level_items")
+}

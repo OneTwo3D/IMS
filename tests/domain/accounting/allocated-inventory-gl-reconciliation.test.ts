@@ -2,17 +2,22 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 /**
- * ACC-M6: the Allocated Inventory account read on its own. The ledger's movement for a balance date is compared with the net of the
- * journals that REACHED the ledger and were visible in the balance when it was read (placed by journal date and by syncedAt against the
- * instant each balance was fetched). Shadowed (CANCELLED) journals never count.
+ * ACC-M6 as a LEVEL reconciliation: the Allocated Inventory ledger balance against the level IMS expects, from the £0 the account was opened at
+ * (open A2 debits on unshipped orders + the lifetime pin-vs-dispatch spread + recorded hand postings). The unexplained difference is carried
+ * forward as an open item until an operator acknowledges it. The residue scan below the level tests is the listing behind the spread.
  */
 const at = (iso: string) => new Date(iso)
 type Snap = { date: string; amount: string; fetchedAt: Date }
+type Row = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 let snaps: Snap[] = []
-let logs: Array<Record<string, unknown>> = []
-let orderRows: Array<Record<string, unknown>> = []
-let posted: Array<Record<string, unknown>> = []
+let logs: Row[] = []
+let orderRows: Row[] = []
+let posted: Row[] = []
+let handRows: Row[] = []
+let items: Row[] = []
+let itemSeq = 0
 
+const matches = (row: Row, where: Row) => Object.entries(where).every(([k, v]) => (v === null ? row[k] === null : typeof v === 'object' && v !== null ? true : row[k] === v))
 mock.module('@/lib/db', {
   namedExports: {
     db: {
@@ -26,16 +31,25 @@ mock.module('@/lib/db', {
           return { id: `s-${s.date}`, connector: 'xero', externalAccountId: where.externalAccountId, accountCode: '631', accountName: 'x', balanceDate: new Date(`${s.date}T00:00:00.000Z`), currency: 'GBP', amountForeign: s.amount, amountBase: s.amount, sourcePayloadRef: `xero:trial-balance:${s.date}`, tenantId: 't1', financialYearEnd: null, parserVersion: 2, syncRunId: null, fetchedAt: s.fetchedAt }
         },
       },
-      accountingSyncLog: {
-        findMany: async (args: { where: { id?: unknown; OR?: Array<{ createdAt?: { gte: Date }; syncedAt?: { gte: Date } }> } }) => {
-          if (args.where.id) return posted
-          const or = args.where.OR
-          if (!or) return logs
-          // The same bound the query states: created within the look-back OR posted since just before the opening balance was read.
-          return logs.filter((row) => or.some((c) => (c.createdAt && (row.createdAt as Date) >= c.createdAt.gte) || (c.syncedAt && row.syncedAt && (row.syncedAt as Date) >= c.syncedAt.gte)))
+      accountingSyncLog: { findMany: async (args: { where: { id?: unknown } }) => (args.where.id ? posted : logs) },
+      salesOrder: { findMany: async ({ cursor }: { cursor?: unknown }) => (cursor ? [] : orderRows) },
+      allocatedHandPosting: {
+        findMany: async () => handRows,
+        create: async ({ data }: { data: Row }) => { const row = { id: `h${handRows.length + 1}`, ...data }; handRows.push(row); return row },
+      },
+      allocatedLevelItem: {
+        findFirst: async ({ where }: { where: Row }) => items.filter((i) => matches(i, where)).sort((a, b) => ((b.acknowledgedAt?.getTime() ?? 0) - (a.acknowledgedAt?.getTime() ?? 0)))[0] ?? null,
+        findUnique: async ({ where }: { where: { id: string } }) => items.find((i) => i.id === where.id) ?? null,
+        create: async ({ data }: { data: Row }) => {
+          if (data.status === 'OPEN' && items.some((i) => i.status === 'OPEN' && i.connector === data.connector && i.accountCode === data.accountCode)) throw Object.assign(new Error('unique'), { code: 'P2002' })
+          const row = { id: `i${++itemSeq}`, observationCount: 1, settledAt: null, acknowledgedAt: null, acknowledgedDifference: null, ...data }; items.push(row); return row
+        },
+        update: async ({ where, data }: { where: { id: string }; data: Row }) => { Object.assign(items.find((i) => i.id === where.id)!, data); return items.find((i) => i.id === where.id) },
+        updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+          const hit = items.filter((i) => i.id === where.id && (where.status === undefined || i.status === where.status) && (where.settledAt === undefined || i.settledAt === where.settledAt))
+          hit.forEach((i) => Object.assign(i, data)); return { count: hit.length }
         },
       },
-      salesOrder: { findMany: async ({ cursor }: { cursor?: unknown }) => (cursor ? [] : orderRows) },
     },
   },
 })
@@ -44,246 +58,324 @@ const settings = { inventoryAccount: '630', allocatedInventoryAccount: '631' }
 mock.module('@/lib/accounting', { namedExports: { getActiveAccountingConnectorInfo: async () => ({ id: 'xero' }), getAccountingSettingsFor: async () => settings, getAccountingSettings: async () => settings } })
 
 const mod = () => import('../../../lib/domain/accounting/allocated-inventory-gl-reconciliation.ts')
+const lvl = () => import('../../../lib/domain/accounting/allocated-level.ts')
 const inv = () => import('../../../lib/domain/accounting/invariants.ts')
 const NOW = at('2026-07-11T12:00:00.000Z')
-const load = async () => (await mod()).loadAllocatedInventoryGlReconciliation({ now: NOW })
+const load = async (record = false) => (await mod()).loadAllocatedInventoryGlReconciliation({ now: NOW, record })
 
 // Balance dates 07-08..07-10, each read at 01:00 the next morning.
 const snap = (date: string, amount: string, fetched?: string): Snap => ({ date, amount, fetchedAt: at(fetched ?? `${new Date(new Date(`${date}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10)}T01:00:00.000Z`) })
-const journal = (id: string, type: string, date: string, accountDebit: number, syncedAt: string | null, extra: Record<string, unknown> = {}) => ({
-  id, type, status: 'SYNCED', syncedAt: syncedAt ? at(syncedAt) : null, createdAt: at('2026-07-01T00:00:00Z'), remoteAttemptedAt: syncedAt ? at(syncedAt) : null, createDispatchedAt: null, referenceId: `ref-${id}`, settlementBasis: null, payloadAccountNets: null,
-  payload: { date, lines: accountDebit >= 0 ? [{ accountCode: '631', debit: accountDebit }, { accountCode: '630', credit: accountDebit }] : [{ accountCode: '631', credit: -accountDebit }, { accountCode: '500', debit: -accountDebit }] }, ...extra,
-})
 const reset = () => {
-  snaps = [snap('2026-07-07', '0'), snap('2026-07-08', '100'), snap('2026-07-09', '100'), snap('2026-07-10', '160')]
-  logs = []; orderRows = []; posted = []
+  snaps = [snap('2026-07-10', '0')]
+  logs = []; orderRows = []; posted = []; handRows = []; items = []; itemSeq = 0
   delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
 }
-
-
-const A2 = 'DAILY_BATCH_INVENTORY_ALLOC'
+const syncRow = (id: string, extra: Row = {}) => ({ id, status: 'SYNCED', settlementBasis: null, externalTransactionId: null, abandonedBeforeRemoteCall: null, syncedAt: at('2026-07-09T22:00:00Z'), payload: { date: '2026-07-09' }, ...extra })
+const reversal = (id: string, net: number, extra: Row = {}) => ({
+  ...syncRow(id), type: 'ALLOCATION_REVERSAL', createdAt: at('2026-07-09T21:00:00Z'), remoteAttemptedAt: at('2026-07-09T21:59:00Z'), createDispatchedAt: null, referenceId: `ref-${id}`, payloadAccountNets: null,
+  payload: { date: '2026-07-09', lines: net >= 0 ? [{ accountCode: '631', debit: net }, { accountCode: '630', credit: net }] : [{ accountCode: '631', credit: -net }, { accountCode: '630', debit: -net }] }, ...extra,
+})
+/** An order with an A2 debit of `debit` (journal a-<id>) and optional shipments / reversal. */
+const lorder = (id: string, debit: string, extra: Row = {}) => ({
+  id, allocationBatchAmount: debit, allocationBatchSyncLogId: `a-${id}`, allocationReversalAmount: null,
+  allocationBatchPasses: [{ amount: debit, syncLogId: `a-${id}`, connector: 'xero', accountCode: '631', batchRef: 'A2-x', at: null }],
+  lines: [{ qty: '1' }], shipments: [], refunds: [], ...extra,
+})
+const ship = (id: string, relief: string, qty = '1', logId: string | null = `b-${id}`) => ({ allocatedReliefAmount: relief, allocatedReliefSyncLogId: logId, lines: [{ qty }] })
+const postedA = (...ids: string[]) => ids.flatMap((id) => [syncRow(`a-${id}`), syncRow(`b-${id}`)])
 const codes = async (r: Awaited<ReturnType<typeof load>>, residue = null as null | Parameters<Awaited<ReturnType<typeof inv>>['allocatedInventoryReconciliationFindings']>[1]) => (await inv()).allocatedInventoryReconciliationFindings(r, residue).map((f) => [f.code, f.severity])
 
-test('day movement 60 equals the A2 debit of 100 less a Group B relief of 40: balanced, no finding', async () => {
+test('the account opens at £0: no orders, no postings, a £0 ledger balance is clean and expects exactly nothing', async () => {
   reset()
-  logs = [journal('a2', A2, '2026-07-10', 100, '2026-07-10T23:30:00Z'), journal('b', 'DAILY_BATCH_GROUP_B', '2026-07-10', -40, '2026-07-10T23:45:00Z')]
   const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'balanced')
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 0)
+  assert.equal(r.level.difference, 0)
+  assert.equal(r.level.decision.kind, 'clean')
   assert.deepEqual(await codes(r), [])
 })
 
-test('a journal dated 07-10 that posted AFTER the 07-10 balance was read is in the next day window, not a gap on 07-10', async () => {
-  reset()
-  snaps = [snap('2026-07-08', '100'), snap('2026-07-09', '100'), snap('2026-07-10', '100'), snap('2026-07-11', '160')]
-  logs = [journal('a2', A2, '2026-07-10', 60, '2026-07-11T02:00:00Z')]
-  const m = await mod()
-  const lastDay = await m.loadAllocatedInventoryGlReconciliation({ now: at('2026-07-12T12:00:00Z') })
-  assert.ok(lastDay.available)
-  assert.equal(lastDay.comparison?.action, 'balanced')
-  assert.equal(lastDay.comparison?.journalCount, 1)
-  const priorDay = await m.loadAllocatedInventoryGlReconciliation({ now: at('2026-07-10T12:00:00Z') })
-  assert.ok(priorDay.available)
-  assert.equal(priorDay.comparison?.journalCount, 0)
-})
-
-test('a ledger movement with no IMS journal is a mismatch WARNING; shadow rows outside the window never count', async () => {
-  reset()
-  logs = [journal('sh', A2, '2026-07-04', 500, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })]
+test('a posting nobody recorded (Xeroom, Qoblex or a person) is DRIFT: the ledger holds 40 against an expected 0 and the gate is critical', async () => {
+  reset(); snaps = [snap('2026-07-10', '40')]
   const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'flag')
-  assert.equal(r.comparison?.delta, -60)
-  assert.deepEqual(await codes(r), [['allocated_inventory_gl_subledger_mismatch', 'warning']])
-})
-
-test('a shadow dated INSIDE the window withholds the comparison even with a confirmed twin that would balance it (not vacuous)', async () => {
-  reset()
-  logs = [
-    journal('sh', A2, '2026-07-10', 60, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' }),
-    journal('twin', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z'),
-  ]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison, undefined)
-  assert.equal(r.withheld?.reason, 'producer_shadow')
-  assert.deepEqual(await codes(r), [['allocated_inventory_comparison_withheld', 'warning']])
-  // Without the shadow the twin alone balances: the shadow is what withheld it.
-  logs = [journal('twin', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z')]
-  assert.equal(((await load()) as { comparison?: { action: string } }).comparison?.action, 'balanced')
-})
-
-test('with the producer hold in force the whole check stands down by name (no negative, no comparison)', async () => {
-  reset(); process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero'
-  snaps = [snap('2026-07-09', '-50'), snap('2026-07-10', '-80')]
-  try {
-    const r = await load()
-    assert.ok(r.available)
-    assert.equal(r.producerShadow, true)
-    assert.equal(r.negative, false)
-    assert.deepEqual(await codes(r), [['allocated_inventory_check_producer_shadow', 'info']])
-  } finally { delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS }
-})
-
-test('a FAILED journal that moves the account is named with its amount; a failed row with a zero Allocated net is not', async () => {
-  reset()
-  logs = [
-    journal('f', A2, '2026-07-10', 60, null, { status: 'FAILED' }),
-    { ...journal('z', 'COGS_REVERSAL', '2026-07-10', 0, null, { status: 'FAILED' }), payload: { date: '2026-07-10', lines: [{ accountCode: '310', debit: 5 }, { accountCode: '630', credit: 5 }] } },
-  ]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'flag')
-  assert.deepEqual(r.comparison?.failedJournals.map((f) => [f.referenceId, f.amount]), [['ref-f', 60]])
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.difference, 40)
+  assert.deepEqual(await codes(r), [['allocated_inventory_level_difference', 'critical']])
   const [f] = (await inv()).allocatedInventoryReconciliationFindings(r, null)
-  assert.equal(f!.severity, 'warning')
-  assert.match(f!.message, /net 60\.00/)
+  assert.match(f!.message, /opened at zero and only IMS posts to it/)
 })
 
-test('a refund UNEARNED_REV_REVERSAL credit to Allocated is part of the day movement', async () => {
+test('open A2 debit on an unshipped order is expected: the ledger holding it is clean, not holding it is a difference', async () => {
+  reset(); orderRows = [lorder('u', '100')]; posted = postedA('u'); snaps = [snap('2026-07-10', '100')]
+  const clean = await load()
+  assert.ok(clean.available && clean.level)
+  assert.equal(clean.level.breakdown.openOnUnshippedOrders, 100)
+  assert.equal(clean.level.breakdown.unshippedOrderCount, 1)
+  assert.equal(clean.level.decision.kind, 'clean')
+  snaps = [snap('2026-07-10', '0')]
+  const short = await load()
+  assert.ok(short.available && short.level)
+  assert.equal(short.level.difference, -100)
+  assert.deepEqual(await codes(short), [['allocated_inventory_level_difference', 'critical']])
+})
+
+test('a debit whose journal is queued, failed, shadowed, posted after the balance was read or dated after it is not yet in the ledger and is left out (nothing to explain)', async () => {
   reset()
-  logs = [journal('a2', A2, '2026-07-10', 100, '2026-07-10T23:30:00Z'), journal('r', 'UNEARNED_REV_REVERSAL', '2026-07-10', -40, '2026-07-10T23:40:00Z')]
+  orderRows = [lorder('q', '10'), lorder('f', '20'), lorder('s', '30'), lorder('late', '40'), lorder('future', '50'), lorder('ok', '5')]
+  posted = [
+    syncRow('a-q', { status: 'PENDING', syncedAt: null }), syncRow('a-f', { status: 'FAILED', syncedAt: null }), syncRow('a-s', { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW', syncedAt: null }),
+    syncRow('a-late', { syncedAt: at('2026-07-11T02:00:00Z') }), syncRow('a-future', { payload: { date: '2026-07-11' } }), syncRow('a-ok'),
+  ]
+  snaps = [snap('2026-07-10', '5')]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 5)
+  assert.equal(r.level.breakdown.journalsLeftOut, 5)
+  assert.equal(r.level.decision.kind, 'clean')
+})
+
+test('a pass that named no journal debited nothing, and a shipment relief with no journal raised nothing; a journal row retention has deleted is read as posted', async () => {
+  reset()
+  orderRows = [
+    lorder('n', '10', { allocationBatchPasses: [{ amount: '10', syncLogId: null, connector: null, accountCode: null, batchRef: null, at: null }] }),
+    lorder('g', '100', { shipments: [ship('g', '90', '1', null)], lines: [{ qty: '1' }] }),
+    lorder('old', '7'),
+  ]
+  posted = []
+  snaps = [snap('2026-07-10', '107')]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 107)
+})
+
+test('N5: the expected level carries the by-design spread, so a NEGATIVE balance the spread explains is not a finding; the same balance with no such spread is critical', async () => {
+  reset(); snaps = [snap('2026-07-10', '-12.5')]
+  orderRows = [lorder('sp', '100', { shipments: [ship('sp', '112.5')] })]; posted = postedA('sp')
+  const explained = await load()
+  assert.ok(explained.available && explained.level)
+  assert.equal(explained.negative, true)
+  assert.equal(explained.level.breakdown.shippedSpread, -12.5)
+  assert.deepEqual(await codes(explained), [['allocated_inventory_negative_by_design', 'info']])
+  orderRows = []
+  const unexplained = await load()
+  assert.deepEqual(await codes(unexplained), [['allocated_inventory_level_difference', 'critical']])
+})
+
+test('the spread is LIFETIME: a shipped order journaled 400 days ago is in the level (the 120-day listing is only a listing)', async () => {
+  reset(); snaps = [snap('2026-07-10', '10')]
+  orderRows = [lorder('ancient', '100', { shipments: [ship('ancient', '90')] })]; posted = postedA('ancient')
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.breakdown.shippedSpread, 10)
+  assert.equal(r.level.breakdown.shippedSpreadOrderCount, 1)
+  assert.equal(r.level.decision.kind, 'clean')
+})
+
+test('N9: a hand posting an operator recorded after following IMS advice is expected, so following the advice is not drift; one posted after the balance was read waits for the next', async () => {
+  reset(); orderRows = [lorder('h', '100')]; posted = postedA('h'); snaps = [snap('2026-07-10', '0')]
+  const before = await load()
+  assert.ok(before.available && before.level)
+  assert.equal(before.level.difference, -100, 'without the record, the credit already in the ledger reads as drift')
+  handRows = [{ amount: '-100', postingDate: at('2026-07-09T00:00:00Z'), postedAt: at('2026-07-09T16:00:00Z') }]
+  const after = await load()
+  assert.ok(after.available && after.level)
+  assert.equal(after.level.breakdown.handPostings, -100)
+  assert.equal(after.level.breakdown.handPostingCount, 1)
+  assert.equal(after.level.difference, 0)
+  assert.equal(after.level.decision.kind, 'clean')
+  handRows = [{ amount: '-100', postingDate: at('2026-07-09T00:00:00Z'), postedAt: at('2026-07-11T08:00:00Z') }] // posted after the 01:00 read
+  const late = await load()
+  assert.ok(late.available && late.level)
+  assert.equal(late.level.breakdown.handPostingCount, 0)
+  handRows = [{ amount: '-100', postingDate: at('2026-07-11T00:00:00Z'), postedAt: at('2026-07-09T16:00:00Z') }] // dated after the balance date
+  assert.equal(((await load()) as { level: { breakdown: { handPostingCount: number } } }).level.breakdown.handPostingCount, 0)
+})
+
+test('an order-level reversal whose journal is queued or posted after the read is added back; a posted one is not; a dead (abandoned or shadowed) one is not', async () => {
+  reset(); snaps = [snap('2026-07-10', '70')]
+  orderRows = [lorder('r', '100', { allocationReversalAmount: '30' })]; posted = postedA('r')
+  logs = [reversal('rv', -30, { status: 'PENDING', syncedAt: null })]
+  const queued = await load()
+  assert.ok(queued.available && queued.level)
+  assert.equal(queued.level.expected, 100, '100 debit, the 30 credit is on the order but not in the ledger yet')
+  assert.equal(queued.level.breakdown.creditsNotYetInLedger, 30)
+  logs = [reversal('rv', -30)]; snaps = [snap('2026-07-10', '70')]
+  const posted30 = await load()
+  assert.ok(posted30.available && posted30.level)
+  assert.equal(posted30.level.expected, 70)
+  logs = [reversal('rv', -30, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW', syncedAt: null })]
+  const dead = await load()
+  assert.ok(dead.available && dead.level)
+  assert.equal(dead.level.breakdown.creditsNotYetInLedger, 0)
+})
+
+test('a failed reversal is added back and named as a candidate that may explain a difference', async () => {
+  reset(); snaps = [snap('2026-07-10', '100')]
+  orderRows = [lorder('r', '100', { allocationReversalAmount: '30' })]; posted = postedA('r')
+  logs = [reversal('rv', -30, { status: 'FAILED', syncedAt: null })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.uncertainJournals.length, 1)
+  assert.equal(r.level.uncertainJournals[0]!.amount, -30)
+})
+
+test('a reversal that posted within ten minutes of the balance being read withholds the night by name; the next night compares the whole lifetime again', async () => {
+  reset(); snaps = [snap('2026-07-10', '70')]
+  orderRows = [lorder('r', '100', { allocationReversalAmount: '30' })]; posted = postedA('r')
+  logs = [reversal('rv', -30, { remoteAttemptedAt: at('2026-07-11T00:58:00Z'), syncedAt: at('2026-07-11T01:03:00Z'), payload: { date: '2026-07-10', lines: [{ accountCode: '631', credit: 30 }, { accountCode: '630', debit: 30 }] } })]
   const r = await load()
   assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'balanced')
+  assert.equal(r.level, undefined)
+  assert.equal(r.withheld?.reason, 'journal_posting_at_balance_time')
+  assert.deepEqual(await codes(r), [['allocated_inventory_comparison_withheld', 'warning']])
+  assert.equal(r.negative, false)
+  // The next night's balance (read well after the posting) compares everything.
+  snaps = [snap('2026-07-10', '70'), snap('2026-07-11', '70', '2026-07-12T01:00:00Z')]
+  logs = [reversal('rv', -30, { syncedAt: at('2026-07-11T01:03:00Z'), payload: { date: '2026-07-10', lines: [{ accountCode: '631', credit: 30 }, { accountCode: '630', debit: 30 }] } })]
+  const next = await (await mod()).loadAllocatedInventoryGlReconciliation({ now: at('2026-07-12T12:00:00Z') })
+  assert.ok(next.available && next.level)
+  assert.equal(next.level.decision.kind, 'clean')
 })
 
-test('a compacted journal summary is read; a posted journal with no date and no lines withholds the comparison', async () => {
+test('a compacted reversal with no per-account summary cannot be read: withheld, never guessed', async () => {
   reset()
-  logs = [{ ...journal('c', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z'), payload: { date: '2026-07-10' }, payloadAccountNets: { version: 1, accounts: { '631': { debit: 60, credit: 0 } } } }]
-  let r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'balanced')
-  logs = [{ ...journal('x', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z'), payload: {}, payloadAccountNets: null }]
-  r = await load()
+  logs = [reversal('rv', -30, { status: 'PENDING', syncedAt: null, payload: null, payloadAccountNets: null })]
+  const r = await load()
   assert.ok(r.available)
   assert.equal(r.withheld?.reason, 'journals_not_readable')
 })
 
-test('createdAt OR syncedAt: a journal created 100 days ago and posted in the window is still counted', async () => {
-  reset()
-  logs = [{ ...journal('old', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z'), createdAt: at('2026-04-01T00:00:00Z') }]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'balanced')
-  assert.equal(r.comparison?.journalCount, 1)
-})
-
-test('the 10-minute grace counts only journals that move the account', async () => {
-  reset()
-  // Posted 5 minutes before the 07-11 01:00 balance read. A zero-net journal there is ignored; a 60 one withholds.
-  logs = [{ ...journal('z', 'DAILY_BATCH_GROUP_B', '2026-07-10', 0, '2026-07-11T00:55:00Z'), payload: { date: '2026-07-10', lines: [{ accountCode: '310', debit: 1 }, { accountCode: '630', credit: 1 }] } }, journal('a', A2, '2026-07-10', 60, '2026-07-10T23:00:00Z')]
-  let r = await load()
-  assert.ok(r.available)
-  assert.equal(r.comparison?.action, 'balanced')
-  logs = [journal('a', A2, '2026-07-10', 60, '2026-07-11T00:55:00Z')]
-  r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'journal_posting_at_balance_time')
-})
-
-test('a journal recovered long after its attempt (attempt before a balance read, writeback after) is ambiguous; with no attempt stamp at all it is "instant unknown"', async () => {
-  reset()
-  logs = [{ ...journal('rec', A2, '2026-07-10', 60, '2026-07-11T09:00:00Z'), remoteAttemptedAt: at('2026-07-10T22:00:00Z') }]
-  let r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'journal_posting_at_balance_time')
-  logs = [{ ...journal('nostamp', A2, '2026-07-10', 60, '2026-07-11T09:00:00Z'), remoteAttemptedAt: null, createdAt: at('2026-07-10T22:00:00Z') }]
-  r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'journal_posting_instant_unknown')
-})
-
-test('opening balance read at or after the closing one: withheld by name', async () => {
-  reset()
-  snaps = [snap('2026-07-09', '100', '2026-07-11T05:00:00Z'), snap('2026-07-10', '160')]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'snapshots_out_of_order')
-})
-
 test('a balance older than yesterday in London is withheld as stale', async () => {
-  reset()
-  const r = await (await mod()).loadAllocatedInventoryGlReconciliation({ now: at('2026-07-14T12:00:00Z') })
+  reset(); snaps = [snap('2026-07-08', '0')]
+  const r = await load()
   assert.ok(r.available)
   assert.equal(r.withheld?.reason, 'balance_stale')
 })
 
-test('an allocation journal in the window that never names the configured account means the code was re-bound: withheld', async () => {
-  reset()
-  logs = [{ ...journal('rb', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z'), payload: { date: '2026-07-10', lines: [{ accountCode: '999', debit: 60 }, { accountCode: '630', credit: 60 }] } }]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'account_code_changed')
+test('N7: a difference that shows on one night stays an OPEN item (critical) after a clean night, and only an acknowledgement closes it', async () => {
+  reset(); snaps = [snap('2026-07-10', '50')]
+  const night1 = await load(true)
+  assert.ok(night1.available && night1.level)
+  assert.equal(night1.level.decision.kind, 'open')
+  assert.equal(items.length, 1)
+  assert.equal(items[0]!.status, 'OPEN')
+  // The next night the ledger agrees again (the stray posting was reversed).
+  snaps = [snap('2026-07-10', '50'), snap('2026-07-11', '0', '2026-07-12T01:00:00Z')]
+  const night2 = await (await mod()).loadAllocatedInventoryGlReconciliation({ now: at('2026-07-12T12:00:00Z'), record: true })
+  assert.ok(night2.available && night2.level)
+  assert.equal(night2.level.difference, 0)
+  assert.equal(night2.level.decision.kind, 'open', 'a clean night does not clear it')
+  assert.equal(items.length, 1)
+  assert.equal(items[0]!.status, 'OPEN')
+  assert.equal(items[0]!.observationCount, 2)
+  assert.equal(Number(items[0]!.peakAbsDifference), 50)
+  const findings = (await inv()).allocatedInventoryReconciliationFindings(night2, null)
+  assert.deepEqual(findings.map((f) => [f.code, f.severity]), [['allocated_inventory_level_difference', 'critical']])
+  assert.match(findings[0]!.message, /back within the tolerance/)
+  // A read-only report (the gate) sees the stored item although tonight is clean.
+  const gate = await (await mod()).loadAllocatedInventoryGlReconciliation({ now: at('2026-07-12T12:00:00Z') })
+  assert.ok(gate.available && gate.level)
+  assert.equal(gate.level.decision.kind, 'open')
+  assert.equal(items.length, 1, 'the read-only report wrote nothing')
+  assert.equal(items[0]!.observationCount, 2)
 })
 
-test('a missing previous-day balance is covered by the next window: two days are compared once the earlier balance is there', async () => {
-  reset()
-  snaps = [snap('2026-07-08', '0'), snap('2026-07-10', '160')]   // 07-09 never fetched
-  logs = [journal('a', A2, '2026-07-09', 100, '2026-07-09T23:30:00Z'), journal('b', A2, '2026-07-10', 60, '2026-07-10T23:30:00Z')]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld, undefined)
-  assert.equal(r.comparison?.spanDays, 2)
-  assert.equal(r.comparison?.action, 'balanced')
+test('the same night recorded twice is one observation, and an older balance never overwrites a newer one', async () => {
+  reset(); snaps = [snap('2026-07-10', '50')]
+  await load(true); await load(true)
+  assert.equal(items.length, 1)
+  assert.equal(items[0]!.observationCount, 1)
+  items[0]!.lastBalanceDate = at('2026-07-12T00:00:00Z')
+  await load(true)
+  assert.equal(Number(items[0]!.difference), 50)
+  assert.equal(items[0]!.observationCount, 1)
 })
 
-test('withheld in every window length (journals that cannot be read): stalled WARNING after 3, still a warning', async () => {
-  reset()
-  logs = [{ ...journal('bad', A2, '2026-07-10', 0, '2026-07-10T23:30:00Z'), payload: {} }]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.consecutiveWithheld, 4)
-  assert.deepEqual(await codes(r), [['allocated_inventory_comparison_stalled', 'warning']])
+test('acknowledgement: needs a note and the figure the operator saw, closes the item, and the same standing difference is then quiet; a different one opens a new item', async () => {
+  reset(); snaps = [snap('2026-07-10', '50')]
+  await load(true)
+  const { acknowledgeAllocatedLevelItem } = await lvl()
+  const id = items[0]!.id
+  assert.equal((await acknowledgeAllocatedLevelItem({ itemId: id, expectedDifference: 50, note: ' ', userId: 'u1' })).ok, false)
+  const stale = await acknowledgeAllocatedLevelItem({ itemId: id, expectedDifference: 40, note: 'known: hand journal at the bank', userId: 'u1' })
+  assert.deepEqual([stale.ok, stale.ok ? null : stale.code], [false, 'DIFFERENCE_CHANGED'])
+  const ok = await acknowledgeAllocatedLevelItem({ itemId: id, expectedDifference: 50, note: 'known: hand journal at the bank', userId: 'u1' })
+  assert.deepEqual(ok, { ok: true, itemId: id, acknowledgedDifference: 50 })
+  assert.equal(items[0]!.status, 'ACKNOWLEDGED')
+  assert.equal(items[0]!.acknowledgedByUserId, 'u1')
+  const again = await acknowledgeAllocatedLevelItem({ itemId: id, expectedDifference: 50, note: 'again please', userId: 'u1' })
+  assert.deepEqual([again.ok, again.ok ? null : again.code], [false, 'NOT_OPEN'])
+  assert.equal((await acknowledgeAllocatedLevelItem({ itemId: 'nope', expectedDifference: 50, note: 'something', userId: 'u1' })).ok, false)
+
+  const standing = await load(true)
+  assert.ok(standing.available && standing.level)
+  assert.equal(standing.level.decision.kind, 'acknowledged_baseline')
+  assert.deepEqual(await codes(standing), [['allocated_inventory_level_difference_acknowledged', 'info']])
+  assert.equal(items.filter((i) => i.status === 'OPEN').length, 0)
+
+  snaps = [snap('2026-07-10', '90')] // moved beyond what was acknowledged
+  const moved = await load(true)
+  assert.ok(moved.available && moved.level)
+  assert.equal(moved.level.decision.kind, 'open')
+  assert.deepEqual(await codes(moved), [['allocated_inventory_level_difference', 'critical']])
+  assert.equal(items.filter((i) => i.status === 'OPEN').length, 1)
 })
 
-test('a structural reason does not escalate and ends the walk: today non-structural, a wider window hits a shadow', async () => {
-  reset()
-  // 07-10 is withheld for a journal posted at the balance time; the 2-day window (07-08, 07-10] also holds a shadow dated 07-09: structural, stop.
-  logs = [journal('a', A2, '2026-07-10', 60, '2026-07-11T00:55:00Z'), journal('sh', A2, '2026-07-09', 5, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.withheld?.reason, 'journal_posting_at_balance_time')
-  assert.equal(r.withheld?.consecutiveWithheld, 1, 'only the non-structural attempt counts')
-  assert.deepEqual(await codes(r), [['allocated_inventory_comparison_withheld', 'warning']])
-  // Structural from the first attempt: also one, also a plain warning.
-  logs = [journal('sh', A2, '2026-07-10', 5, null, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })]
-  const s = await load()
-  assert.ok(s.available)
-  assert.equal(s.withheld?.reason, 'producer_shadow')
-  assert.deepEqual(await codes(s), [['allocated_inventory_comparison_withheld', 'warning']])
+test('a difference back within the tolerance settles the acknowledged baseline, so the same figure later is news again', async () => {
+  reset(); snaps = [snap('2026-07-10', '50')]
+  await load(true)
+  await (await lvl()).acknowledgeAllocatedLevelItem({ itemId: items[0]!.id, expectedDifference: 50, note: 'accepted for now', userId: 'u1' })
+  snaps = [snap('2026-07-10', '0')]
+  await load(true)
+  assert.ok(items[0]!.settledAt instanceof Date)
+  snaps = [snap('2026-07-10', '50')]
+  const back = await load(true)
+  assert.ok(back.available && back.level)
+  assert.equal(back.level.decision.kind, 'open')
 })
 
-test('a NEGATIVE balance is a warning and names the shipped-order spread', async () => {
-  reset(); snaps = [snap('2026-07-09', '-12.5'), snap('2026-07-10', '-12.5')]
-  const r = await load()
-  assert.ok(r.available)
-  assert.equal(r.negative, true)
-  const scan = { orders: [], total: 1, strandedTotal: 0, overCreditedTotal: 8, unshippedOrders: 0, unshippedStrandedTotal: 0, excludedUnproven: 0, excludedRefundedOrReversed: 0, windowDays: 120 }
-  const f = (await inv()).allocatedInventoryReconciliationFindings(r, scan)
-  const neg = f.find((x) => x.code === 'allocated_inventory_negative')!
-  assert.equal(neg.severity, 'warning')
-  assert.match(neg.message, /cost spread/)
-  assert.equal((neg.details as { shippedOrderSpread: { overCreditedTotal: number } }).shippedOrderSpread.overCreditedTotal, 8)
+test('switch week: with the producer hold in force IMS posts nothing, so any posting in the account is another system\'s and says so by name', async () => {
+  reset(); process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero'
+  orderRows = [lorder('shadowed', '60')]; posted = [syncRow('a-shadowed', { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW', syncedAt: null })]
+  try {
+    snaps = [snap('2026-07-10', '0')]
+    const quiet = await load()
+    assert.ok(quiet.available && quiet.level)
+    assert.equal(quiet.producerHold, true)
+    assert.equal(quiet.level.expected, 0, 'the shadowed debit is the incumbent\'s, not IMS\'s')
+    assert.deepEqual(await codes(quiet), [])
+    snaps = [snap('2026-07-10', '60')]
+    const foreign = await load()
+    const f = (await inv()).allocatedInventoryReconciliationFindings(foreign, null)
+    assert.deepEqual(f.map((x) => [x.code, x.severity]), [['allocated_inventory_foreign_posting_while_held', 'critical']])
+    assert.match(f[0]!.message, /Xeroom, Qoblex or a manual posting/)
+  } finally { delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS }
 })
 
-test('NOTHING this module reports is ever critical, whatever the input', async () => {
-  reset()
+test('severity: the level difference is critical, everything else here stays a warning or info', async () => {
   const m = await inv()
+  assert.equal(m.ALLOCATED_LEVEL_DIFFERENCE_SEVERITY, 'critical')
   const scan = { orders: [], total: 3, strandedTotal: 50, overCreditedTotal: 40, unshippedOrders: 1, unshippedStrandedTotal: 10, excludedUnproven: 1, excludedRefundedOrReversed: 1, windowDays: 120 }
-  const comparison = (action: 'flag' | 'balanced') => ({ subledgerValue: 100, glBalance: 0, delta: 100, sweepLimit: 1, action, windowOpening: '2026-07-09', spanDays: 1, journalCount: 1, failedJournals: [] })
-  const base = { available: true as const, balanceDate: '2026-07-10', accountCode: '631', glBalance: -5, glProvenance: 'reported' as const, producerShadow: false, negative: true }
+  const base = { available: true as const, balanceDate: '2026-07-10', accountCode: '631', glBalance: -5, glProvenance: 'reported' as const, producerHold: false, negative: true }
   const inputs: Array<Parameters<typeof m.allocatedInventoryReconciliationFindings>[0]> = [
-    { ...base, comparison: comparison('flag') },
-    { ...base, comparison: comparison('flag') as never, withheld: { reason: 'journals_not_readable', consecutiveWithheld: 4 } },
-    { ...base, withheld: { reason: 'producer_shadow', consecutiveWithheld: 1 } },
-    { ...base, producerShadow: true },
+    { ...base, withheld: { reason: 'journals_not_readable' } },
+    { ...base, withheld: { reason: 'balance_stale' } },
     { available: false, reason: 'no_gl_snapshot' }, { available: false, reason: 'gl_balance_unproven' }, { available: false, reason: 'organisation_unproven' }, { available: false, reason: 'account_identity_unproven' },
   ]
   for (const input of inputs) for (const residue of [null, scan]) {
     for (const f of m.allocatedInventoryReconciliationFindings(input, residue)) assert.notEqual(f.severity, 'critical', f.code)
   }
-  assert.deepEqual((await codes({ available: false, reason: 'no_gl_snapshot' } as never)), [['allocated_inventory_check_unavailable', 'warning']])
+  assert.deepEqual(await codes({ available: false, reason: 'no_gl_snapshot' } as never), [['allocated_inventory_check_unavailable', 'warning']])
+})
+
+test('hand posting and acknowledgement records are plain rows: a CREDIT is stored negative', async () => {
+  reset()
+  const { recordAllocatedHandPosting } = await lvl()
+  const { id } = await recordAllocatedHandPosting({ connector: 'xero', accountCode: '631', amount: -12.356, postingDate: '2026-07-09', postedAt: at('2026-07-09T10:00:00Z'), orderRef: ' SO-1 ', note: ' ', userId: 'u1' })
+  assert.equal(handRows[0]!.id, id)
+  assert.equal(handRows[0]!.amount, -12.36)
+  assert.equal(handRows[0]!.orderRef, 'SO-1')
+  assert.equal(handRows[0]!.note, null)
 })
 
 test('openAllocatedForOrder: A2 debit less reversal, shipment relief and refund relief', async () => {
@@ -347,3 +439,4 @@ test('residue list is capped and newest first while the total counts every order
   assert.equal(scan.total, 5)
   assert.deepEqual(scan.orders.map((o) => o.orderRef), ['SO-o4', 'SO-o3'])
 })
+

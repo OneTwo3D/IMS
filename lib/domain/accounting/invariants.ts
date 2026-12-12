@@ -6,7 +6,7 @@ import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 import { LEDGER_STANDING_SELECT, SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { loadInventoryGlReconciliation } from '@/lib/domain/accounting/inventory-gl-reconciliation'
-import { isStructuralWithholdReason, loadAllocatedInventoryGlReconciliation, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
+import { loadAllocatedInventoryGlReconciliation, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
 import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-reconciliation'
@@ -1717,11 +1717,20 @@ export function inventoryGlReconciliationFinding(
 }
 
 /**
- * ACC-M6: findings for the Allocated Inventory account read ON ITS OWN (the Inventory reconciliation only sees it added to Inventory).
+ * SEVERITY OF THE LEVEL DIFFERENCE. The one place it is set, so the change that restored it is one line to review.
  *
- * ADVISORY ONLY until the full level reconciliation of the account lands: critical findings block the go-live gate, and this check
- * cannot yet tell every benign gap from a real one. So NOTHING here is critical. Every finding is a notifiable warning with a stable
- * code (or an info note while the producer hold stands). A test pins that this function never returns a critical.
+ * It was held at 'warning' while the Allocated Inventory check could only compare a day's movement, which could not tell a benign gap from a
+ * real one and showed a real drift for one night only. The level reconciliation has an expected level that includes the by-design spread and the
+ * recorded hand postings, and it carries an unexplained difference forward as an open item until an operator acknowledges it, so the gate can
+ * no longer miss it and no longer cries wolf: it blocks the go-live gate again.
+ */
+export const ALLOCATED_LEVEL_DIFFERENCE_SEVERITY = 'critical' as const
+
+/**
+ * ACC-M6: findings for the Allocated Inventory account read ON ITS OWN (the Inventory reconciliation only sees it added to Inventory), as a
+ * LEVEL against the expected balance. A difference beyond the tolerance, or an item still open from an earlier night, is
+ * ALLOCATED_LEVEL_DIFFERENCE_SEVERITY until an operator acknowledges it; every other finding here is a notifiable warning with a stable code
+ * (or an info note).
  */
 export function allocatedInventoryReconciliationFindings(
   reconciliation: AllocatedInventoryGlReconciliationResult,
@@ -1733,50 +1742,64 @@ export function allocatedInventoryReconciliationFindings(
       findings.push({
         severity: 'warning',
         code: 'allocated_inventory_check_unavailable',
-        message: `The Allocated Inventory check did not run, so a negative balance or a gap would not be reported: ${reconciliation.reason.replace(/_/g, ' ')}. If this stands for more than a day the account is not being checked; look at the Xero balance sync`,
+        message: `The Allocated Inventory check did not run, so a negative balance or a difference would not be reported: ${reconciliation.reason.replace(/_/g, ' ')}. If this stands for more than a day the account is not being checked; look at the Xero balance sync`,
         details: { reason: reconciliation.reason },
       })
     }
-  } else if (reconciliation.producerShadow) {
-    findings.push({
-      severity: 'info',
-      code: 'allocated_inventory_check_producer_shadow',
-      message: `The Allocated Inventory check stood down: the Xero producer hold is in force for the allocation journal, so the ledger account is written by another system and its balance says nothing about IMS`,
-      details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode },
-    })
   } else {
-    if (reconciliation.negative) {
-      const spread = residue && residue.overCreditedTotal > 0
-        ? ` Shipped orders carry £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited (the cost spread: A2 values at the pinned layer cost, dispatch relieves at the cost at dispatch), which can by itself drive the balance negative.`
-        : ''
+    const level = reconciliation.level
+    if (level) {
+      const d = level.decision
+      const b = level.breakdown
+      const parts = `open A2 debits on unshipped orders ${b.openOnUnshippedOrders.toFixed(2)} (${b.unshippedOrderCount} order(s)) + pin-vs-dispatch spread on shipped orders ${b.shippedSpread.toFixed(2)} (${b.shippedSpreadOrderCount}, lifetime) + reversal credits not yet in the ledger ${b.creditsNotYetInLedger.toFixed(2)} + recorded hand postings ${b.handPostings.toFixed(2)} (${b.handPostingCount})`
+      const detailsBase = {
+        balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, glBalance: level.glBalance, expectedBalance: level.expected, difference: level.difference,
+        tolerance: level.tolerance, breakdown: b, uncertainJournals: level.uncertainJournals.slice(0, 50), glProvenance: reconciliation.glProvenance, producerHold: reconciliation.producerHold,
+      }
+      if (d.kind === 'open') {
+        const standing = d.withinToleranceNow
+          ? `The difference is back within the tolerance (${level.difference.toFixed(2)}) but the item stays open until an operator acknowledges it.`
+          : `Difference ${level.difference.toFixed(2)} (ledger ${level.glBalance.toFixed(2)} against expected ${level.expected.toFixed(2)}).`
+        const since = d.firstBalanceDate === reconciliation.balanceDate ? `first seen on ${reconciliation.balanceDate}` : `open since ${d.firstBalanceDate} (peak ${d.peakAbsDifference.toFixed(2)})`
+        if (reconciliation.producerHold) {
+          findings.push({
+            severity: ALLOCATED_LEVEL_DIFFERENCE_SEVERITY,
+            code: 'allocated_inventory_foreign_posting_while_held',
+            message: `The Allocated Inventory account (${reconciliation.accountCode}) holds ${level.glBalance.toFixed(2)} but IMS expects ${level.expected.toFixed(2)} while the Xero producer hold is in force: IMS posts nothing to this account (it was opened at zero and only IMS posts to it), so Xeroom, Qoblex or a manual posting has written to it (${since}). ${standing} Acknowledge it once the posting is understood`,
+            details: { ...detailsBase, itemId: d.itemId, firstBalanceDate: d.firstBalanceDate, observationCount: d.observationCount },
+          })
+        } else {
+          findings.push({
+            severity: ALLOCATED_LEVEL_DIFFERENCE_SEVERITY,
+            code: 'allocated_inventory_level_difference',
+            message: `The Allocated Inventory account (${reconciliation.accountCode}) does not hold the level IMS expects on ${reconciliation.balanceDate} (${since}). ${standing} Expected = ${parts}. The account was opened at zero and only IMS posts to it, so a posting by Xeroom, Qoblex or a person that was not recorded as a hand posting is drift too. The item stays open until an operator acknowledges it.${level.uncertainJournals.length > 0 ? ` ${level.uncertainJournals.length} reversal journal(s) of unproven standing may explain it: ${level.uncertainJournals.slice(0, 5).map((j) => `${j.type} ${j.referenceId}${j.amount === null ? '' : ` ${j.amount.toFixed(2)}`}`).join(', ')}.` : ''}`,
+            details: { ...detailsBase, itemId: d.itemId, firstBalanceDate: d.firstBalanceDate, observationCount: d.observationCount, peakAbsDifference: d.peakAbsDifference },
+          })
+        }
+      } else if (d.kind === 'acknowledged_baseline') {
+        findings.push({
+          severity: 'info',
+          code: 'allocated_inventory_level_difference_acknowledged',
+          message: `The Allocated Inventory account differs from the expected level by ${level.difference.toFixed(2)}, exactly the difference an operator acknowledged (${d.acknowledgedDifference.toFixed(2)}). It is not reported again unless it changes or returns to within the tolerance`,
+          details: { ...detailsBase, itemId: d.itemId, acknowledgedDifference: d.acknowledgedDifference },
+        })
+      } else if (reconciliation.negative) {
+        // A negative balance the expected level explains: the pin-vs-dispatch spread can by itself drive the account below zero.
+        findings.push({
+          severity: 'info',
+          code: 'allocated_inventory_negative_by_design',
+          message: `The Allocated Inventory account (${reconciliation.accountCode}) is negative (${level.glBalance.toFixed(2)}) on ${reconciliation.balanceDate} and the expected level is ${level.expected.toFixed(2)}: the cost spread (A2 values at the pinned layer cost, dispatch relieves at the cost at dispatch) accounts for it, so it is not a difference`,
+          details: detailsBase,
+        })
+      }
+    } else if (reconciliation.withheld) {
+      const w = reconciliation.withheld
       findings.push({
         severity: 'warning',
-        code: 'allocated_inventory_negative',
-        message: `The Allocated Inventory account (${reconciliation.accountCode}) is NEGATIVE (${reconciliation.glBalance.toFixed(2)}) on ${reconciliation.balanceDate}: more has been credited out of it than debited into it.${spread} The Inventory check cannot see this because it adds the two accounts together`,
-        details: {
-          balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, glBalance: reconciliation.glBalance, glProvenance: reconciliation.glProvenance,
-          shippedOrderSpread: residue ? { orders: residue.total, strandedTotal: residue.strandedTotal, overCreditedTotal: residue.overCreditedTotal } : null,
-        },
+        code: 'allocated_inventory_comparison_withheld',
+        message: `The Allocated Inventory level could not be compared with the ledger on ${reconciliation.balanceDate} (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); the next night compares the whole lifetime again, so nothing is skipped${reconciliation.negative ? `. The balance is NEGATIVE (${reconciliation.glBalance.toFixed(2)}) and has no expected level to judge it against until then` : ''}`,
+        details: { balanceDate: reconciliation.balanceDate, reason: w.reason, glBalance: reconciliation.glBalance },
       })
-    }
-    const c = reconciliation.comparison
-    if (c?.action === 'flag') {
-      const failed = c.failedJournals
-      const failedNet = failed.reduce((sum, f) => sum + (f.amount ?? 0), 0)
-      findings.push({
-        severity: 'warning',
-        code: 'allocated_inventory_gl_subledger_mismatch',
-        message: `The Allocated Inventory account moved by ${c.glBalance.toFixed(2)} in the ledger over ${c.spanDays === 1 ? reconciliation.balanceDate : `the ${c.spanDays} days to ${reconciliation.balanceDate}`}, but the journals IMS posted for that window net to ${c.subledgerValue.toFixed(2)} (difference ${c.delta.toFixed(2)}, beyond rounding tolerance).${failed.length > 0 ? ` ${failed.length} journal(s) dated in the window that move the account FAILED or are unproven and may explain it (net ${failedNet.toFixed(2)}): ${failed.slice(0, 5).map((f) => `${f.type} ${f.referenceId}${f.amount === null ? '' : ` ${f.amount.toFixed(2)}`}`).join(', ')}.` : ' A journal posted to another account, or a hand posting in the ledger, would show here.'}`,
-        details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, windowOpening: c.windowOpening, spanDays: c.spanDays, glMovement: c.glBalance, journalMovement: c.subledgerValue, delta: c.delta, sweepLimit: c.sweepLimit, journalCount: c.journalCount, failedJournals: failed.slice(0, 50), failedNet, glProvenance: reconciliation.glProvenance },
-      })
-    }
-    const w = reconciliation.withheld
-    if (w) {
-      const stalled = !isStructuralWithholdReason(w.reason) && w.consecutiveWithheld >= ALLOCATED_COMPARISON_STALLED_NIGHTS
-      const message = `The Allocated Inventory movement could not be compared with the journals (${w.reason.replace(/_/g, ' ')}${w.detail ? `: ${w.detail}` : ''}); ${stalled ? `${w.consecutiveWithheld} window lengths tried and all withheld: the account has gone unchecked, the ledger or a posting is stuck` : 'a later night compares the dates withheld'}`
-      const details = { balanceDate: reconciliation.balanceDate, reason: w.reason, consecutiveWithheld: w.consecutiveWithheld }
-      if (stalled) findings.push({ severity: 'warning', code: 'allocated_inventory_comparison_stalled', message, details })
-      else findings.push({ severity: 'warning', code: 'allocated_inventory_comparison_withheld', message, details })
     }
   }
   if (residue && residue.total > 0) {
@@ -1784,18 +1807,17 @@ export function allocatedInventoryReconciliationFindings(
     findings.push({
       severity: 'warning',
       code: 'allocated_inventory_shipped_order_residue',
-      message: `${residue.total} shipped order(s) journaled in the last ${residue.windowDays} days still hold a non-zero Allocated Inventory amount although every shipment is journaled: £${residue.strandedTotal.toFixed(2)} left in the account and £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited. ${residue.unshippedOrders} of them (£${residue.unshippedStrandedTotal.toFixed(2)} left) have ordered units that were never shipped: that is the unshipped units' debit, not a cost spread. The other ${spreadOrders} show the spread between the pinned layer cost A2 debited and the cost at dispatch Group B relieved; it has no automatic clearing and needs an accounting decision. Not counted: orders whose allocation or dispatch journal is not a proved posting (shadowed, failed, expired: ${residue.excludedUnproven}) and orders touched by a refund or an order reversal (${residue.excludedRefundedOrReversed}, named here rather than netted)`,
+      message: `${residue.total} shipped order(s) journaled in the last ${residue.windowDays} days still hold a non-zero Allocated Inventory amount although every shipment is journaled: £${residue.strandedTotal.toFixed(2)} left in the account and £${residue.overCreditedTotal.toFixed(2)} credited out beyond what was debited. ${residue.unshippedOrders} of them (£${residue.unshippedStrandedTotal.toFixed(2)} left) have ordered units that were never shipped: that is the unshipped units' debit, not a cost spread. The other ${spreadOrders} show the spread between the pinned layer cost A2 debited and the cost at dispatch Group B relieved; it has no automatic clearing and needs an accounting decision (the level reconciliation expects it). Not counted: orders whose allocation or dispatch journal is not a proved posting (shadowed, failed, expired: ${residue.excludedUnproven}) and orders touched by a refund or an order reversal (${residue.excludedRefundedOrReversed}, named here rather than netted)`,
       details: { total: residue.total, strandedTotal: residue.strandedTotal, overCreditedTotal: residue.overCreditedTotal, unshippedOrders: residue.unshippedOrders, unshippedStrandedTotal: residue.unshippedStrandedTotal, windowDays: residue.windowDays, excludedUnproven: residue.excludedUnproven, excludedRefundedOrReversed: residue.excludedRefundedOrReversed, newestOrders: residue.orders },
     })
   }
   return findings
 }
 
-/** Window lengths (days) tried and withheld, for non-structural reasons, before the message says the account has gone unchecked. */
-export const ALLOCATED_COMPARISON_STALLED_NIGHTS = 3
-
 export async function runAccountingInvariantReport(options: {
   client?: AccountingInvariantClient
+  /** A WRITE: store the night's Allocated Inventory level comparison on its open item. Only the scheduled check (the cron route) passes it; the gate and the admin read stay read only. */
+  recordAllocatedLevel?: boolean
 } = {}): Promise<AccountingInvariantReport> {
   const rows = await collectAccountingInvariantRows(
     options.client ?? (db as unknown as AccountingInvariantClient),
@@ -1831,20 +1853,18 @@ export async function runAccountingInvariantReport(options: {
   const inventoryFinding = inventoryGlReconciliationFinding(inventoryReconciliation)
   if (inventoryFinding) findings.push(inventoryFinding)
   // ACC-M6: the Allocated Inventory account on its own. Two separate reads: a failure of either is a NOTIFIABLE warning of its own (never silent),
-  // and one failing does not hide the other. The residue is not read while the producer hold stands (the ledger is another system's).
+  // and one failing does not hide the other.
   let allocatedReconciliation: AllocatedInventoryGlReconciliationResult | null = null
   try {
-    allocatedReconciliation = await loadAllocatedInventoryGlReconciliation()
+    allocatedReconciliation = await loadAllocatedInventoryGlReconciliation({ record: options.recordAllocatedLevel === true })
   } catch (error) {
     findings.push({ severity: 'warning', code: 'allocated_inventory_check_failed', message: 'the Allocated Inventory ledger comparison could not run, so a negative balance or a gap would not be reported; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
   }
   let allocatedResidue: ShippedOrderAllocatedResidueScan | null = null
-  if (!(allocatedReconciliation?.available && allocatedReconciliation.producerShadow)) {
-    try {
-      allocatedResidue = await scanShippedOrderAllocatedResidue()
-    } catch (error) {
-      findings.push({ severity: 'warning', code: 'allocated_inventory_residue_check_failed', message: 'the shipped-order Allocated Inventory residue scan could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
-    }
+  try {
+    allocatedResidue = await scanShippedOrderAllocatedResidue()
+  } catch (error) {
+    findings.push({ severity: 'warning', code: 'allocated_inventory_residue_check_failed', message: 'the shipped-order Allocated Inventory residue scan could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
   }
   if (allocatedReconciliation) findings.push(...allocatedInventoryReconciliationFindings(allocatedReconciliation, allocatedResidue))
   else if (allocatedResidue) findings.push(...allocatedInventoryReconciliationFindings({ available: false, reason: 'no_account_configured' }, allocatedResidue))
