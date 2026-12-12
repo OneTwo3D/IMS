@@ -5693,6 +5693,8 @@ export async function guardCancelledSalesOrderInvoice(
    * is posted (and its credit settled by the poster). An UPDATE never passes it, so an update of a store-credit invoice stays refused; switch OFF is refused exactly as before.
    */
   settlement?: { planGross: Decimal | null },
+  /** A parallel-phase DRAFT (isParallelDraftSyncRow): full value, no credit applied, no payment - the store-credit guard does not apply to it (its refusals tell the operator to post by hand, which would create a second REAL invoice). The cancelled-order check still does. */
+  draft?: boolean,
 ): Promise<{ post: true; customerId?: string } | { post: false; result: EntryResult }> {
   if (referenceType !== 'SalesOrder') return { post: true }
   let outcome:
@@ -5720,6 +5722,7 @@ export async function guardCancelledSalesOrderInvoice(
       // the document rather than post one that exceeds what the customer was charged. Read from the
       // order itself, under the same lock, so it covers every producer (import, hold release, manual
       // re-queue, update) and not just payloads that happen to carry a marker.
+      if (draft) return { kind: 'live' as const, customerId: so.customerId ?? undefined }
       const creditBlock = storeCreditBlock(so)
       // A plan for credit the order does not carry (an order re-imported without it) is never posted: its marked lines would book a liability that is not owed.
       if (!creditBlock && settlement !== undefined && settlement.planGross !== null) return { kind: 'storeCredit' as const, block: 'CREDIT' as const, settlement: 'mismatch' as const }
@@ -6418,7 +6421,7 @@ async function guardSalesInvoiceNumberOwnership(
   }
 
   const lookup = await lookupXeroInvoiceNumberClaim(invoiceNumber ?? '')
-  const decision = decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel })
+  const decision = decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel, ...(isParallelDraftSyncRow({ payload }) ? { draft: true } : {}) })
 
   if (!decision.post) {
     await logActivity({
@@ -7804,7 +7807,7 @@ export async function processClaimedEntry(
       // Store-credit settlement: the plan the importer recorded on the payload (only ever there while the switch was on). The guard admits an order that carries credit only for exactly this credit.
       const settlementPlan = referenceType === 'SalesOrder' ? readSettlementPlan(payload as Record<string, unknown>) : null
       const settlementPlanGross = settlementPlan ? settlementPlan.credits.reduce<Decimal>((sum, c) => sum.plus(toDecimal(c.gross)), toDecimal(0)) : null
-      const guard = await guardCancelledSalesOrderInvoice(attempt, referenceType, referenceId, lease, referenceType === 'SalesOrder' ? { planGross: settlementPlanGross } : undefined)
+      const guard = await guardCancelledSalesOrderInvoice(attempt, referenceType, referenceId, lease, referenceType === 'SalesOrder' ? { planGross: settlementPlanGross } : undefined, isParallelDraftSyncRow({ payload }))
       if (!guard.post) return guard.result
       const customerId = guard.customerId
       // o3d-k26m.5: the number must be ours to post under. Refusing is recoverable; overwriting a

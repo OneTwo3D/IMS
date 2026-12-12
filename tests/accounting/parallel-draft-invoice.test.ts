@@ -21,6 +21,8 @@ import { invoiceToReverse } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { heldOrderInvoiceObligation } from '@/lib/connectors/woocommerce/sync/held-order-invoice-obligation'
 import { STORE_CREDIT_SETTLEMENT_PAYLOAD_KEY, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { decideInvoiceNumberPost } from '@/lib/domain/accounting/invoice-number-ownership'
+import { provenInvoiceBasisOrders } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { recordDraftShadowEvidence } from '@/lib/domain/accounting/sync-log-row'
 import { parallelDraftSalesInvoiceExempt, xeroHeldDeliveryTypes, xeroProducerSeamVerdict, xeroRowDeliveryHold } from '@/lib/domain/accounting/xero-producer-seam'
 import { INVOICING_SYNC_TYPES, deriveInvoicingState, rowCountsAsInvoice, type InvoicingEvidenceRow } from '@/lib/domain/sales/invoicing-state'
 import { SYSTEM_SWITCHES } from '@/lib/domain/settings/system-switches'
@@ -272,4 +274,61 @@ test('source guards: number to record, edit gates, regime supersede retires a dr
   assert.ok(retire > 0 && draftReturn > retire && draftReturn < park, 'a draft is retired, then returns before any held invoice is built')
   const proc = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   assert.match(proc, /comparison draft only[^`]*nothing needs to be posted by hand/)
+})
+
+// ---- review round 2 -----------------------------------------------------------------------------------------------------------------------------------
+
+test('a draft number held in the ledger is adopted only when this row set out under it and the holder is a DRAFT; the refusal never advises linking', () => {
+  const held = (status: string) => lookup([{ ...claim('IMS-12345'), status }])
+  const adopt = decideInvoiceNumberPost({ invoiceNumber: 'IMS-12345', lookup: held('DRAFT'), attemptedInvoiceNumber: 'IMS-12345', orderLabel: 'WC 12345', draft: true })
+  assert.equal(adopt.post, true)
+  for (const [status, attempted] of [['DRAFT', null], ['AUTHORISED', 'IMS-12345'], ['DRAFT', 'IMS-999']] as const) {
+    const refused = decideInvoiceNumberPost({ invoiceNumber: 'IMS-12345', lookup: held(status), attemptedInvoiceNumber: attempted, orderLabel: 'WC 12345', draft: true, ownedInvoiceId: 'xeroom-real' })
+    assert.equal(refused.post, false)
+    if (!refused.post) {
+      assert.match(refused.reason, /comparison draft/)
+      assert.match(refused.reason, /do NOT link/)
+      assert.doesNotMatch(refused.reason, /link the correct one to the order/)
+    }
+  }
+  // a real (non-draft) invoice keeps its unchanged refusal
+  const real = decideInvoiceNumberPost({ invoiceNumber: '12345', lookup: lookup([claim('12345')]), orderLabel: 'WC 12345' })
+  assert.equal(real.post, false)
+})
+
+test('the invoice-basis deferral ignores a draft row: a draft neither spoils nor stands in for the proof', () => {
+  const order = { id: 'o1', accountingInvoiceId: 'doc-real' }
+  const since = new Date('2026-12-01T00:00:00Z')
+  const base = { type: 'SALES_INVOICE', referenceId: 'o1', status: 'SYNCED', settlementBasis: null, abandonedBeforeRemoteCall: null, syncedAt: new Date('2026-12-14T00:00:00Z') }
+  const real = { ...base, externalTransactionId: 'doc-real', payload: { ...realPayload(), _postingMode: 'submitted' } }
+  const dr = { ...base, externalTransactionId: 'doc-draft', payload: draft() }
+  assert.equal(provenInvoiceBasisOrders([order], [real], since).has('o1'), true, 'control: the real row proves')
+  assert.equal(provenInvoiceBasisOrders([order], [real, dr], since).has('o1'), true)
+  assert.equal(provenInvoiceBasisOrders([order], [dr], since).has('o1'), false)
+})
+
+test('a draft is written WITH the durable shadow record of the real invoice (evidence outlives the draft row)', async () => {
+  const saved = { ...process.env }
+  Object.assign(process.env, P2_ENV)
+  try {
+    const queries: Array<{ values: unknown[] }> = []
+    const client = {
+      $executeRawUnsafe: async () => 0,
+      $queryRaw: async (sql: { values: unknown[] }) => { queries.push(sql); return [{ id: 'shadow-1', inserted: true, occurrences: 1, accounting_sync_log_id: null, sync_row_exists: false }] },
+    }
+    await recordDraftShadowEvidence(client as never, { connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', referenceType: 'SalesOrder', referenceId: 'order-1', payload: draft() as never })
+    assert.equal(queries.length, 1, 'one outbound_shadow_writes upsert')
+    assert.ok(queries[0].values.includes('SalesOrder') && queries[0].values.includes('order-1'), 'keyed on the order subject')
+    // a payload with no stamp records nothing
+    await recordDraftShadowEvidence(client as never, { connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', referenceType: 'SalesOrder', referenceId: 'order-1', payload: realPayload() as never })
+    assert.equal(queries.length, 1)
+  } finally {
+    for (const key of Object.keys(P2_ENV)) { if (key in saved) process.env[key] = saved[key]; else delete process.env[key] }
+  }
+})
+
+test('source guards: a draft is not mirrored into the accounting event log; the draft fence and guard are driven by the stamp', () => {
+  assert.match(readFileSync('lib/connectors/xero/queue.ts', 'utf8'), /const baseCurrency = await getBaseCurrencyCode\(\)\n\s+if \(!parallelDraft\) await mirrorAccountingSyncLogToEvent/)
+  assert.match(readFileSync('lib/accounting.ts', 'utf8'), /if \(!parallelDraft\) await mirrorAccountingSyncLogToEvent/)
+  assert.match(readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8'), /isParallelDraftSyncRow\(\{ payload \}\)\)\n\s+if \(!guard\.post\) return guard\.result/)
 })

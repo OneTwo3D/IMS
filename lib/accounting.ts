@@ -1825,7 +1825,8 @@ export async function queueAccountingSyncTx(
         accountingSyncLogId: log.id,
       })
     }
-    await mirrorAccountingSyncLogToEvent(tx, {
+    // A parallel-phase DRAFT is not a ledger fact of IMS's: it is never copied into the accounting event log (readers of POSTED sales-invoice events would take it for the order's invoice).
+    if (!parallelDraft) await mirrorAccountingSyncLogToEvent(tx, {
       syncLogId: log.id,
       connector: context.connector,
       type: params.type,

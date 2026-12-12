@@ -295,9 +295,10 @@ export async function queueXeroSync(params: {
       await scheduleXeroAccountingOutbox(tx, {
         accountingSyncLogId: log.id,
       })
+      // A parallel-phase DRAFT is never copied into the accounting event log (readers of POSTED sales-invoice events would take it for the order's invoice).
       try {
         const baseCurrency = await getBaseCurrencyCode()
-        await mirrorAccountingSyncLogToEvent(tx, {
+        if (!parallelDraft) await mirrorAccountingSyncLogToEvent(tx, {
           syncLogId: log.id,
           connector: 'xero',
           type: params.type,
