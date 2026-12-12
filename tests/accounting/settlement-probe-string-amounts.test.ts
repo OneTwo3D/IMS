@@ -2906,3 +2906,63 @@ test('[o3d-acctmoney r5] the interval behaviour from r4 is unchanged for ordinar
   assert.match(reasonOf(incoherent),
     /remaining credit is larger than its own total less what has been taken off it/)
 })
+
+/* ------------------------------------------------------------------------------------------- *
+ * 11. o3d-pj9t: AN UNRESOLVED NEGATIVE REFUND WIDENS THE INTERVAL, IT DOES NOT INVERT IT.
+ *
+ * An unresolved refund is either a term of `refunded` or no term at all, so the true usage lies in
+ * `[applied + negatives, applied + non-negatives]`. Netting the two signs into one sum made the
+ * upper end too LOW and left the lower end too HIGH, which REFUSED notes that should only be held
+ * unproved, and stranded an allocation that had already landed. The fix only ever moves a refusal to
+ * `ok: true, provedComplete: false`, so nothing it newly answers may classify as `clear`.
+ * ------------------------------------------------------------------------------------------- */
+
+test('[o3d-pj9t] an unresolved sub-band negative refund is held unproved, never refused or cleared', async () => {
+  // 31 payments: thirty resolve (1.00 each); the thirty-first is past the lookup budget (unresolved)
+  // and states -0.005, which the per-entry and whole-set arms admit (it is not MORE than one band
+  // below zero).
+  const thirty = Array.from({ length: 30 }, (_unused, i) => ({ PaymentID: `PAY-${i}`, Amount: 1 }))
+  const payments = [...thirty, { PaymentID: 'PAY-NEG', Amount: -0.005 }]
+  const stubs = Object.fromEntries(thirty.map((pmt) => [pmt.PaymentID, AUTHORISED_REFUND]))
+
+  // (a) THE WRONG REFUSAL. applied = 29.992 - 29.995 = -0.003, so the incoherence check, asked of the
+  // true upper end (-0.003, inside the band), must NOT fire. Netting the -0.005 into the width asked it
+  // of -0.008 and refused.
+  const held = await probeNoteWithCalls(
+    { CurrencyCode: 'GBP', Total: 400, RemainingCredit: 370.008, Allocations: [], Payments: payments }, stubs)
+  assert.equal(held.probe.ok, true, 'an interval that still contains a coherent usage is held, not refused')
+  assert.equal(held.probe.ok === true ? held.probe.provedComplete : null, false)
+  assert.notEqual(classifyLedgerSettlement(attemptFor('370.01'), held.probe).outcome, 'clear')
+
+  // (b) THE STRANDING. An allocation of 300 has landed. applied = 330.003 - 29.995 = 300.008, which
+  // exceeds the 300 collection by more than a band; the true LOWER end (300.003) does not.
+  const landed = await probeNoteWithCalls(
+    {
+      CurrencyCode: 'GBP', Total: 400, RemainingCredit: 69.997,
+      Allocations: [{ Amount: 300, Date: `${DATE}T00:00:00`, Invoice: { InvoiceID: 'inv-1' } }],
+      Payments: payments,
+    }, stubs)
+  assert.equal(landed.probe.ok, true, 'the landed allocation is not stranded as a refusal')
+  assert.equal(landed.probe.ok === true ? landed.probe.provedComplete : null, false)
+  assert.equal(classifyLedgerSettlement(attemptFor('300.00'), landed.probe).outcome, 'present',
+    'the allocation that landed is recognised')
+
+  // (c) NOTHING NEWLY AUTHORISES: with a truly incoherent figure the interval is still refused ...
+  const incoherent = await probeNoteWithCalls(
+    { CurrencyCode: 'GBP', Total: 400, RemainingCredit: 371, Allocations: [], Payments: payments }, stubs)
+  assert.equal(incoherent.probe.ok, false, 'a note incoherent at the true upper end is still refused')
+  // ... a lower end that is still over the collection by more than a band is still refused ...
+  const stillShort = await probeNoteWithCalls(
+    {
+      CurrencyCode: 'GBP', Total: 400, RemainingCredit: 69.99,
+      Allocations: [{ Amount: 300, Date: `${DATE}T00:00:00`, Invoice: { InvoiceID: 'inv-1' } }],
+      Payments: payments,
+    }, stubs)
+  assert.equal(stillShort.probe.ok, false, 'a lower end more than a band over the collection still refuses')
+  // ... and a RESOLVED negative of the same size (nothing unresolved) answers exactly as before.
+  const resolved = await probeNoteWithCalls(
+    { CurrencyCode: 'GBP', Total: 400, RemainingCredit: 370.008, Allocations: [],
+      Payments: [{ PaymentID: 'PAY-0', Amount: 1 }, { PaymentID: 'PAY-NEG', Amount: -0.005 }] },
+    { 'PAY-0': AUTHORISED_REFUND, 'PAY-NEG': AUTHORISED_REFUND })
+  assert.notEqual(classifyLedgerSettlement(attemptFor('370.01'), resolved.probe).outcome, 'clear')
+})

@@ -1666,7 +1666,21 @@ export async function probeXeroSettlement(
       .filter((_entry, index) => refundInclusions[index]!.counts && unresolvedRefunds.has(index))
       .map((entry) => entry.amounts[0]!)
     const unprovedRefunded = sumExact(unresolvedReadings.map((r) => r.value))
-    if (unprovedRefunded === null) {
+    // o3d-pj9t — THE WIDTH IS TWO SIGNED CONTRIBUTIONS, NOT ONE SIGNED SUM.
+    //
+    // Each unresolved reading is, in truth, EITHER a term of `refunded` (its status turns out to
+    // count) OR no term at all (it was reversed). `applied` above has subtracted all of them, so the
+    // true usage is `applied` PLUS the readings of whichever subset turns out not to count. A
+    // NON-NEGATIVE reading can therefore only RAISE the usage, and a NEGATIVE one (an admitted
+    // sub-band artefact, bounded by the whole-set arm above) can only LOWER it. So the interval is
+    // `[applied + negatives, applied + non-negatives]`. Netting the two into one signed sum, which is
+    // what this was, put the upper end BELOW its true value and never lowered the lower end at all,
+    // so a note that is merely unproved was refused. Each end is now taken from its own side.
+    const unprovedRaises = sumExact(unresolvedReadings.map((r) =>
+      r.value !== null && compareDecimal(r.value, toDecimal(0)) < 0 ? toDecimal(0) : r.value))
+    const unprovedLowers = sumExact(unresolvedReadings.map((r) =>
+      r.value !== null && compareDecimal(r.value, toDecimal(0)) < 0 ? r.value : toDecimal(0)))
+    if (unprovedRefunded === null || unprovedRaises === null || unprovedLowers === null) {
       // Unreachable while these readings remain a SUBSET of the ones `refunded` just summed. Written as
       // a refusal rather than as a `?? 0` so that a change which breaks that relation fails closed
       // instead of quietly narrowing the interval to nothing.
@@ -1694,11 +1708,14 @@ export async function probeXeroSettlement(
       // completeness comparison in this file.
       //
       // o3d-acctmoney r4 — AND IT IS ASKED OF THE INTERVAL'S UPPER END. `applied` above subtracts every
-      // unresolved refund, so it is the LOWEST the usage can be; adding them back gives the HIGHEST.
+      // unresolved refund, so it is the LOWEST the usage can be (when none of them is negative, see o3d-pj9t); adding them
+      // back gives the HIGHEST.
       // Declaring the ledger's own response incoherent is a strong claim, and it is only warranted when
       // even the most generous reading of the unresolved payments is still below zero. With nothing
       // unresolved this IS `applied`, so the ordinary note is checked exactly as r3 checked it.
-      if (shortBy(toDecimal(0), addMoney(applied, unprovedRefunded), noteCurrency)) {
+      // o3d-pj9t — the upper end is `applied` plus the NON-NEGATIVE unresolved readings only; an
+      // unresolved negative widens the interval DOWNWARD and never lowers this end.
+      if (shortBy(toDecimal(0), addMoney(applied, unprovedRaises), noteCurrency)) {
         return {
           ok: false,
           reason: 'Xero states a credit note whose remaining credit is larger than its own total less '
@@ -1716,16 +1733,20 @@ export async function probeXeroSettlement(
       }
     }
     const allocated = sumExact(allocations.map((a) => wireDecimal(a.Amount, noteCurrency)))
+    // o3d-pj9t — THE LOWER END: `applied` less any unresolved NEGATIVE readings. With none of those
+    // (the ordinary note, and every note whose unresolved readings are non-negative) this is `applied`
+    // exactly, so the check below is unchanged for them.
+    const appliedLowest = applied === null ? null : addMoney(applied, unprovedLowers)
     // o3d-acctmoney r4 — AND THIS ONE IS ASKED OF THE INTERVAL'S LOWER END, which is `applied` itself.
     // It refuses when the collection cannot account for the usage, so it must only fire when a refusal
     // is certain: the lower bound exceeding the collection means the TRUE usage does too, whatever the
     // unresolved payments turn out to be. The upper end would refuse notes that are merely unproved,
     // which is the hold this round exists to stop handing out.
-    if (applied !== null && statesAnything(applied, noteCurrency)
-      && (allocated === null || shortBy(applied, allocated, noteCurrency))) {
+    if (appliedLowest !== null && statesAnything(appliedLowest, noteCurrency)
+      && (allocated === null || shortBy(appliedLowest, allocated, noteCurrency))) {
       return {
         ok: false,
-        reason: `Xero reports ${formatLedgerMoney(applied)} of this credit note already applied but returned `
+        reason: `Xero reports ${formatLedgerMoney(appliedLowest)} of this credit note already applied but returned `
           + (allocated === null
             ? 'an allocation whose amount could not be read'
             : allocations.length === 0
