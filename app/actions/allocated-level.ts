@@ -40,7 +40,7 @@ export async function recordAllocatedHandPostingAction(input: {
 }): Promise<HandPostingResult> {
   try {
     const session = await requireFreshPermission('sync')
-    if (input?.confirmed !== true) return { ok: false, code: 'INPUT_INVALID', error: 'Confirm that you posted this journal in the ledger. Nothing was recorded.' }
+    if (input?.confirmed !== true) return { ok: false, code: 'INPUT_INVALID', error: 'Nothing was recorded: the confirmation was not given.' }
     const amount = Number(input.amount)
     if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000) return { ok: false, code: 'INPUT_INVALID', error: 'The amount must be a positive figure in pounds. Nothing was recorded.' }
     if (input.direction !== 'CREDIT_ALLOCATED' && input.direction !== 'DEBIT_ALLOCATED') return { ok: false, code: 'INPUT_INVALID', error: 'Say whether Allocated Inventory was credited or debited. Nothing was recorded.' }
