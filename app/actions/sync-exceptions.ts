@@ -2823,7 +2823,7 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
       level: 'WARNING',
       description: `${who} reversed the "marked as handled" on ${result.type} ${result.referenceType}/${result.referenceId}`
         + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again. `
-        + 'Queued rows the mark cancelled stay cancelled; nothing was re-queued.',
+        + 'Queued rows the mark cancelled remain cancelled; nothing was re-queued.',
       metadata: {
         refusalId: id, kind: result.kind, unmarkedBy: session.user.id,
         markedBy: result.markedBy, markNote: result.markNote, suppressionCleared: result.wasSuppressed,
