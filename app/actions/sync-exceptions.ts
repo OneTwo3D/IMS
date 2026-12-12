@@ -627,6 +627,11 @@ export type BlockedWcOrderRow = {
   detail: string | null
   attempts: number
   blockedAt: string
+  /**
+   * Set when the strict store-credit reconcile refused the order: it will NOT import by itself and needs a MANUAL import.
+   * Carries the order's currency and the figures the refusal was decided on.
+   */
+  manualImport: { kind: 'credit_reconcile' | 'total_shortfall'; difference: string; tolerance: string; currency: string } | null
 }
 
 /**
@@ -1307,6 +1312,9 @@ async function loadBlockedWcOrders(): Promise<BlockedWcOrderRow[]> {
       detail: payload?.detail ?? row.errorMessage,
       attempts: payload?.attempts ?? 0,
       blockedAt: payload?.refusedAt ?? row.createdAt.toISOString(),
+      manualImport: payload?.manualImport
+        ? { kind: payload.manualImport.kind, difference: payload.manualImport.difference, tolerance: payload.manualImport.tolerance, currency: payload.manualImport.currency }
+        : null,
     }
   })
 }

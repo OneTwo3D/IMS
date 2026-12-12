@@ -665,3 +665,77 @@ test('the drain keeps the row pending while a refund may still reach IMS', async
   assert.equal(result.failed, 0)
   assert.equal(queued().length, 1)
 })
+
+// --- store-credit reconcile refusals need a MANUAL import and are reported as such ---------------------
+
+/** A store-credit order whose total is `total` while its lines + tax - credit come to 110.00: off by a hair, so the strict reconcile refuses it. */
+function creditOffByOrder(id: number, total = '110.02') {
+  return {
+    ...wcOrder(id, 'processing'),
+    total,
+    line_items: [{ total: '100.00', total_tax: '20.00' }],
+    coupon_lines: [{ id: 1, code: 'sc', discount: '10.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: '[1,"sc","smart_coupon","10"]' }] }],
+    meta_data: [{ id: 2, key: 'smart_coupons_contribution', value: { sc: 10 } }],
+  }
+}
+
+test('a reconcile-refused credit order is recorded for MANUAL import with its order number, reason and difference', async () => {
+  reset()
+  const result = await importOrder(creditOffByOrder(901) as never)
+
+  assert.equal(result.skipped, 'coupon_refused')
+  assert.equal(result.manualImport?.kind, 'credit_reconcile')
+  assert.equal(result.manualImport?.difference, '-0.02')
+  assert.equal(store.links.has('901'), false, 'nothing is imported')
+
+  const rows = await listedAsBlocked()
+  assert.equal(rows.length, 1, 'listed under Sync > Exceptions')
+  const payload = rows[0].payload as { externalOrderNumber: string; manualImport?: { kind: string; difference: string; currency: string } }
+  assert.equal(payload.externalOrderNumber, '901')
+  assert.deepEqual({ kind: payload.manualImport?.kind, difference: payload.manualImport?.difference, currency: payload.manualImport?.currency }, { kind: 'credit_reconcile', difference: '-0.02', currency: 'GBP' })
+  assert.match(String(rows[0].errorMessage), /NEEDS A MANUAL IMPORT/)
+  assert.match(String(rows[0].errorMessage), /Difference -0\.02 GBP/)
+})
+
+test('a no-credit shortfall refusal is also listed for manual import; a tax-rate block is not', async () => {
+  reset()
+  const shortfall = { ...wcOrder(902, 'processing'), total: '119.00', line_items: [{ total: '100.00', total_tax: '20.00' }] }
+  const result = await importOrder(shortfall as never)
+  assert.equal(result.manualImport?.kind, 'total_shortfall')
+
+  const tax = await importOrder(blockedOrder(903))
+  assert.equal(tax.skipped, 'tax_rate_unmapped')
+  assert.equal(tax.manualImport, undefined)
+  const byId = new Map((await listedAsBlocked()).map((r) => [String((r.payload as Record<string, unknown>).externalOrderId), r.payload as Record<string, unknown>]))
+  assert.ok(byId.get('902')?.manualImport)
+  assert.equal(byId.get('903')?.manualImport, undefined)
+})
+
+test('re-refusing a manual-import order keeps one row with its figures and does not log the refusal again', async () => {
+  reset()
+  await importOrder(creditOffByOrder(904) as never)
+  await importOrder(creditOffByOrder(904) as never)
+  const rows = await listedAsBlocked()
+  assert.equal(rows.length, 1)
+  assert.equal((rows[0].payload as { manualImport?: { difference: string } }).manualImport?.difference, '-0.02')
+  assert.equal(store.activity.filter((e) => e.action === 'wc_coupon_import_refused').length, 1)
+})
+
+test('the initial import reports every manual-import order by number, reason and difference', async () => {
+  reset()
+  store.listed = [wcOrder(911, 'processing'), creditOffByOrder(912) as never, blockedOrder(913), creditOffByOrder(914, '110.50') as never]
+
+  const run = await runInitial()
+
+  assert.equal(run.progress.activeOrdersImported, 1)
+  assert.equal(run.progress.ordersBlocked, 3)
+  assert.equal(run.progress.manualImportTotal, 2)
+  assert.deepEqual(
+    (run.progress.manualImportOrders ?? []).map((o) => [o.orderNumber, o.difference, o.currency]),
+    [['912', '-0.02', 'GBP'], ['914', '-0.5', 'GBP']],
+  )
+  assert.match(run.progress.message, /2 need a MANUAL import/)
+  assert.match(run.progress.message, /#912 .*difference -0\.02 GBP/)
+  assert.match(run.progress.message, /1 blocked and listed under Sync > Exceptions \(they import by themselves/, 'the tax-rate block keeps its own wording')
+  assert.equal(run.outcome, 'complete', 'a recorded manual-import order does not stop the pass')
+})

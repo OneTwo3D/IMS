@@ -100,7 +100,7 @@ import { parsePositiveIntegerEnv } from '@/lib/env'
 import { startWcIncumbentEvidence } from '@/lib/domain/incumbent-evidence/record'
 import { isWcStatus, readWcOrderStatus } from './status-mapping'
 import { bookOutsideImsDespatchIfOwed, firstSeenOutsideIms, readOpeningStockCutoffIfNeeded } from './outside-ims-despatch'
-import type { WcAdmissionRefusalReason } from './order-admission'
+import type { WcAdmissionRefusalReason, WcManualImportNote } from './order-admission'
 import {
   normaliseWcOrderStatus,
   parseWcSyncOrderStatuses,
@@ -3279,6 +3279,8 @@ export type ImportWcOrderResult = {
    * is added, it belongs in this list before it is merged.
    */
   unrecordedRefusal?: WcAdmissionRefusalReason
+  /** Set with `skipped: 'coupon_refused'` when the strict store-credit reconcile refused the order: it needs a MANUAL import and is listed as such. */
+  manualImport?: WcManualImportNote
   /**
    * The operator's selection at the moment of the refusal, so the caller can say so. Meaningful
    * for the two STATUS reasons only — a `currency_missing` refusal is not about the selection, and
@@ -3313,9 +3315,11 @@ async function refuseWcOrderCreate(
   detail = '',
   /** Runs once, only when this call CREATED the queue row, so a drain re-blocking the same order every fifteen minutes does not re-log it. */
   onFirstRecord?: () => Promise<void>,
+  /** The figures of a reconcile refusal that needs a manual import; kept on the queue row and returned to the caller. */
+  manualImport?: WcManualImportNote,
 ): Promise<ImportWcOrderResult> {
   const { recordWcOrderAdmissionRefusal, isWcBlockedImportReason } = await import('./order-admission')
-  const recorded = await recordWcOrderAdmissionRefusal(wcOrder, reason, configured, detail)
+  const recorded = await recordWcOrderAdmissionRefusal(wcOrder, reason, configured, detail, manualImport)
   // The guard's activity row is written when the order is first recorded, or when it could not be
   // (an operator must see a block that has no row). A refresh of an existing row is silent.
   if (onFirstRecord && (!recorded.persisted || recorded.created)) await onFirstRecord()
@@ -3373,7 +3377,7 @@ async function refuseWcOrderCreate(
       }[reason],
     ).catch(() => {})
   }
-  return { success: true, skipped: reason, configured }
+  return { success: true, skipped: reason, configured, ...(manualImport ? { manualImport } : {}) }
 }
 
 /** Thrown out of the create transaction (rolling it back) when a customer erasure is found: the import is re-entered through the erased-on-create path. */
@@ -3751,6 +3755,13 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             + `${reconciled.difference.toFixed(currencyMinorUnits(currency))}, so the credit is not the only thing between the goods and the total.`,
         }
         const description = describeWcCouponRefusal(String(wcOrder.number), refusal)
+        const manualImport: WcManualImportNote = {
+          kind: hasCredit ? 'credit_reconcile' : 'total_shortfall',
+          difference: reconciled.difference.toString(),
+          tolerance: reconciled.tolerance.toString(),
+          currency,
+          storeCredit: storeCreditForeign.toString(),
+        }
         return refuseWcOrderCreate(wcOrder, 'coupon_refused', [], options, description, async () => {
           await logActivity({
             entityType: 'SYNC',
@@ -3767,9 +3778,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
               storeCreditForeign: storeCreditForeign.toNumber(),
               differenceForeign: reconciled.difference.toNumber(),
               toleranceForeign: reconciled.tolerance.toNumber(),
+              manualImportRequired: true,
             },
           })
-        })
+        }, manualImport)
       }
     }
 

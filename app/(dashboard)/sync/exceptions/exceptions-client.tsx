@@ -1941,7 +1941,7 @@ export function ExceptionsClient({ data }: Props) {
         <Card className="p-4 space-y-3">
           <SectionHeading
             title={`WooCommerce orders — blocked from import (${data.summary.blockedWcOrders})`}
-            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports."
+            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports. Orders marked Needs manual import were refused by the exact store-credit check and will not import by themselves: check each in WooCommerce, then import it by hand."
             shown={data.blockedWcOrders.length}
             total={data.summary.blockedWcOrders}
           />
@@ -1959,7 +1959,14 @@ export function ExceptionsClient({ data }: Props) {
               {data.blockedWcOrders.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs font-mono">#{row.externalOrderNumber || row.externalOrderId}</TableCell>
-                  <TableCell className="text-xs">{row.reason === 'tax_rate_unmapped' ? 'Tax rate not mapped' : 'Coupon does not reconcile'}</TableCell>
+                  <TableCell className="text-xs">
+                    {row.reason === 'tax_rate_unmapped' ? 'Tax rate not mapped' : row.manualImport ? 'Needs manual import: coupon does not reconcile' : 'Coupon does not reconcile'}
+                    {row.manualImport ? (
+                      <span className="block text-muted-foreground">
+                        Difference {row.manualImport.difference} {row.manualImport.currency} (allowed {row.manualImport.tolerance})
+                      </span>
+                    ) : null}
+                  </TableCell>
                   <TableCell className="text-xs text-muted-foreground max-w-[420px]" title={row.detail ?? ''}>{row.detail ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{row.attempts}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.blockedAt)}</TableCell>

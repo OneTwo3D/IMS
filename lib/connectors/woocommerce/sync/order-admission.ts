@@ -142,6 +142,23 @@ export function isWcBlockedImportReason(reason: unknown): reason is (typeof WC_B
   return typeof reason === 'string' && (WC_BLOCKED_IMPORT_REASONS as readonly string[]).includes(reason)
 }
 
+/**
+ * A guard refusal that will NOT clear by itself and needs a person to import the order: the strict store-credit reconcile
+ * (and its no-credit shortfall twin) refused the order, and the owner's ruling is that the tolerance stays exact. The figures
+ * are kept on the queue row so Sync > Exceptions and the first-load report can show them without parsing a sentence.
+ * Amounts are decimal strings in the ORDER's currency.
+ */
+export type WcManualImportNote = {
+  kind: 'credit_reconcile' | 'total_shortfall'
+  /** Expected total (lines + tax + shipping - order discount - credit) minus the order total WooCommerce reports. */
+  difference: string
+  /** The tolerance the difference exceeded. */
+  tolerance: string
+  currency: string
+  /** Store credit on the order, gross; '0' for a shortfall refusal. */
+  storeCredit: string
+}
+
 export type WcAdmissionRefusalPayload = {
   queue: typeof WC_ADMISSION_REFUSAL_QUEUE
   reason: WcAdmissionRefusalReason
@@ -158,6 +175,8 @@ export type WcAdmissionRefusalPayload = {
   currency?: string
   /** The guard's own sentence, for the blocked-import reasons. Absent on the three admission reasons. */
   detail?: string
+  /** Set when the order needs a MANUAL import (the strict reconcile refused it); absent for every other refusal. */
+  manualImport?: WcManualImportNote
   /** When the boundary FIRST turned this order away. Preserved across re-refusals. */
   refusedAt: string
   attempts: number
@@ -234,7 +253,13 @@ function refusalDescription(
   configured: string[],
   currency: string,
   detail: string,
+  manualImport?: WcManualImportNote,
 ): string {
+  if (isWcBlockedImportReason(reason) && manualImport) {
+    return `${detail} The order was NOT imported and NEEDS A MANUAL IMPORT: the check is exact on purpose (it cannot tell a rounding `
+      + `difference from a credit that is also inside the lines), so the order will not import by itself. Difference ${manualImport.difference} ${manualImport.currency}, `
+      + `allowed ${manualImport.tolerance}. Check the order in WooCommerce, then import it by hand. This row stays listed until the order is in IMS.`
+  }
   if (isWcBlockedImportReason(reason)) {
     return `${detail} The order was NOT imported, and the sync will not move past it unrecorded: this row is `
       + 'its record. Fix the cause (for a tax rate, map it on the Tax Rates tab); '
@@ -311,6 +336,7 @@ export async function recordWcOrderAdmissionRefusal(
   reason: WcAdmissionRefusalReason,
   configured: string[],
   detail = '',
+  manualImport?: WcManualImportNote,
 ): Promise<WcAdmissionRefusalRecord> {
   try {
     const externalOrderId = String(wcOrder.id)
@@ -333,6 +359,7 @@ export async function recordWcOrderAdmissionRefusal(
       configured,
       currency: statedCurrency,
       ...(detail ? { detail } : {}),
+      ...(manualImport ? { manualImport } : {}),
       refusedAt: previous?.refusedAt ?? new Date().toISOString(),
       attempts: previous?.attempts ?? 0,
     }
@@ -343,7 +370,7 @@ export async function recordWcOrderAdmissionRefusal(
       entityType: 'SalesOrder',
       externalId: externalOrderId,
       payload: JSON.parse(JSON.stringify(payload)) as Prisma.InputJsonValue,
-      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail),
+      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail, manualImport),
       syncedAt: null,
     }
     if (existing) await db.shoppingSyncLog.update({ where: { id: existing.id }, data })
