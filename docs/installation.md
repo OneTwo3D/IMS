@@ -911,6 +911,8 @@ window — see *The database password is preserved, and a rotation waits for the
 
 The Turnstile site and secret keys and `INVOICE_PDF_STORAGE_DIR` are preserved: Enter keeps the pair already in `.env` (type `none`, or export `none`, to clear one -- a blank answer does not clear it), and an existing `INVOICE_PDF_STORAGE_DIR` is kept as is (it must be absolute; outside `/var/lib/one-two-inventory` it must already exist, be a real directory and be writable by the application account, or the run stops before `.env` is written).
 
+An installed `.env` that predates `INVOICE_PDF_STORAGE_DIR` made the application read PDFs from `<install dir>/data/invoices`. If a re-run finds PDFs there and the key is absent, the installer keeps that directory and writes it into `.env` explicitly instead of switching to the new, empty default under the state directory. If that legacy path holds PDFs but is a symlink or not a directory, the run stops before anything is changed and asks you to set `INVOICE_PDF_STORAGE_DIR` yourself. A fresh install (no `.env`) or an empty legacy directory takes the default.
+
 **What a re-run does to `.env`.** The file is rewritten, but nothing in it is discarded silently:
 
 * **Defaults come from the installed file** (Enter keeps them): the domain (from `NEXT_PUBLIC_APP_URL`), the

@@ -412,6 +412,28 @@ test('re-run: an existing INVOICE_PDF_STORAGE_DIR is kept, the default only fill
   assert.ok(reuse.n < firstChange.n, 'the existing value is read before the first package or account change')
 })
 
+test('re-run: an .env without INVOICE_PDF_STORAGE_DIR keeps reading the legacy directory when it holds PDFs; fresh or empty takes the default; unreadable stops', async () => {
+  await withTempDir('fib-legacy-', async (root) => {
+  const run = (setup: string, existing: string) => bash(['set -uo pipefail', `APP_DIR='${root}/app'`, 'DATA_DIR=/var/lib/x',
+    'INVOICE_PDF_STORAGE_DIR="${DATA_DIR}/invoice-pdfs"', 'die() { echo "DIE: $*"; exit 9; }',
+    'declare -A EXISTING_ENV=()', `rm -rf '${root}/app'; mkdir -p '${root}/app'`, setup, existing,
+    shippedFunction(INSTALL, 'existing_env'), shippedFunction(INSTALL, 'adopt_legacy_invoice_pdf_dir'),
+    invoiceReuseBlock(), 'echo "DIR=[${INVOICE_PDF_STORAGE_DIR}]"'].join('\n'))
+  const withPdf = 'mkdir -p "$APP_DIR/data/invoices/sub"; : > "$APP_DIR/data/invoices/sub/o1.pdf"'
+  const keyed = run(withPdf, 'EXISTING_ENV[NODE_ENV]=production; EXISTING_ENV[INVOICE_PDF_STORAGE_DIR]=/mnt/pdfs')
+  const keyless = run(withPdf, 'EXISTING_ENV[NODE_ENV]=production')
+  const emptyLegacy = run('mkdir -p "$APP_DIR/data/invoices"', 'EXISTING_ENV[NODE_ENV]=production')
+  const fresh = run(withPdf, '')
+  const symlink = run(`mkdir -p "$APP_DIR/data" '${root}/sl-t'; ln -sfn '${root}/sl-t' "$APP_DIR/data/invoices"; : > '${root}/sl-t/a.pdf'`, 'EXISTING_ENV[NODE_ENV]=production')
+  assert.match(keyed.out, /DIR=\[\/mnt\/pdfs\]/, 'an explicit value always wins')
+  assert.match(keyless.out, new RegExp(`DIR=\\[${root}/app/data/invoices\\]`), 'keyless re-run keeps the directory the app was reading')
+  assert.match(emptyLegacy.out, /DIR=\[\/var\/lib\/x\/invoice-pdfs\]/, 'no PDFs at the legacy path: default')
+  assert.match(fresh.out, /DIR=\[\/var\/lib\/x\/invoice-pdfs\]/, 'no .env at all (fresh install): default')
+  assert.equal(symlink.status, 9, 'a symlinked legacy directory holding PDFs cannot be adopted safely: stop')
+  assert.match(symlink.out, /Nothing has been changed/)
+  })
+})
+
 test('re-run: the selected directory is created under the state dir, or must already exist and be writable elsewhere; nothing is written first', () => {
   const lines = INSTALL.split('\n')
   const start = lines.findIndex((t) => t === 'if [[ "${INVOICE_PDF_STORAGE_DIR}" == "${DATA_DIR}/"* ]]; then')
