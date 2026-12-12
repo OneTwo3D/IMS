@@ -70,6 +70,9 @@ import {
   type EarlierPosting,
   retiredUnprovenNotes,
   markPostingHandled,
+  unmarkPostingHandled,
+  type UnmarkHandledClient,
+  type UnmarkHandledResult,
   MarkHandledRaceError,
   releasePostingHandPostClaim,
   type HandPostClaimResult,
@@ -2782,6 +2785,55 @@ export async function markAccountingPostingRefusalHandledAction(id: string, note
         ? { notice: markNotice({ unaccounted: Boolean(result.unaccountedDecline), deferredEdits: result.deferredEdits }) }
         : {}),
     }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * UNMARK a refused posting that was marked handled by mistake (owner ruling Q5, 2026-10-01). Same permission
+ * as the mark (fresh `sync`). The work — clearing the suppression and reopening the row under the posting
+ * key's lock — is lib/domain/accounting/posting-mark-handled.ts. The row is reopened HELD by the unmarking user
+ * (a hand-posting claim), so IMS keeps standing back until they re-mark it or Release it. It does NOT revive
+ * the queued rows the mark cancelled: they stay cancelled.
+ */
+export async function unmarkAccountingPostingRefusalHandledAction(id: string): Promise<MutationResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    if (typeof id !== 'string' || id === '') return { success: false, error: 'No refused posting was named.' }
+    let result: UnmarkHandledResult
+    try {
+      result = await db.$transaction(
+        (tx) => unmarkPostingHandled(tx as unknown as UnmarkHandledClient, { id, userId: session.user.id }),
+        { maxWait: 5000, timeout: 20000 },
+      )
+    } catch (error) {
+      if (error instanceof MarkHandledRaceError) return { success: false, error: error.message }
+      throw error
+    }
+    if (!result.ok) return { success: false, error: result.message }
+    const names = await namesOfUsers([session.user.id, result.markedBy])
+    const who = names.get(session.user.id) ?? session.user.id
+    const markedByName = result.markedBy ? (names.get(result.markedBy) ?? result.markedBy) : null
+    await logActivity({
+      entityType: 'SYSTEM',
+      tag: 'accounting',
+      action: 'accounting_posting_refusal_unmarked_handled',
+      level: 'WARNING',
+      description: `${who} reversed the "marked as handled" on ${result.type} ${result.referenceType}/${result.referenceId}`
+        + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
+        + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; nothing was re-queued.',
+      metadata: {
+        refusalId: id, kind: result.kind, unmarkedBy: session.user.id,
+        markedBy: result.markedBy, markNote: result.markNote, suppressionCleared: result.wasSuppressed,
+        claimedBy: session.user.id, claimedAt: result.claimedAt.toISOString(),
+      },
+      resolveUser: false,
+    })
+    revalidatePath('/sync/exceptions')
+    return { success: true }
   } catch (error) {
     const freshAuthFailure = freshAuthFailureResult(error)
     if (freshAuthFailure) return freshAuthFailure

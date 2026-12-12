@@ -4120,8 +4120,9 @@ model AccountingPostingRefusal {
   resolutionNote  String?
   /// o3d-j625 r7 (owner decision 2026-09-19, "Handled + stop retry"): when someone marked this posting
   /// handled — i.e. asserted they posted it BY HAND. From then on IMS never posts this exact posting key:
-  /// every automatic enqueue of it is refused as already handled (createAccountingSyncLogRow). Never
-  /// cleared by any writer; a later refusal of the same key does not reopen the row. NULL = not suppressed.
+  /// every automatic enqueue of it is refused as already handled (createAccountingSyncLogRow). Cleared
+  /// ONLY by the operator's unmark (unmarkPostingHandled), which also reopens the row; a later refusal of the same
+  /// key does not reopen it. NULL = not suppressed.
   suppressedAt    DateTime?
   /// o3d-j625 r16 (Codex round 15, HIGH 1) — WHO IS SETTLING THIS POSTING BY HAND, RIGHT NOW, AND SINCE WHEN.
   ///
