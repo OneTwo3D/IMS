@@ -3016,6 +3016,17 @@ export async function postMoneyUnderLedgerFence(
      * under its order lock) so this one refuses only when something really moved in between.
      */
     recheckUnderLock?: () => Promise<{ ok: true } | { ok: false; error: string; /** The caller's own refusal result (e.g. a wait), returned as it is instead of a plain failure. */ outcome?: MoneyPostOutcome }>
+
+    /**
+     * A READ-ONLY completion proof, taken under the lock BEFORE the ledger fence, and used only on a
+     * RETRY (the caller gates it on this row's own `remoteAttemptedAt` being set). When it answers `true` the money is verifiably already
+     * in the ledger (for an allocation: the credit note read back from Xero shows the requested amount to this bill
+     * on the posting date), so the retry is COMPLETION: success, with no second post. Without it the fence reads that
+     * very record as "an earlier attempt present" and refuses the retry, and a row whose PUT was applied but whose
+     * response could not confirm it ends FAILED. A `false`, an error or a throw proves nothing and falls through to
+     * the fence unchanged, so genuinely ambiguous duplicates are still refused.
+     */
+    completionProof?: () => Promise<boolean>
   },
   /**
    * The remote call. o3d-llyw: receives the connection it MUST be sent under when the authorisation
@@ -3040,6 +3051,11 @@ export async function postMoneyUnderLedgerFence(
     referenceId: params.referenceId,
     documentKey: settlementDocumentKey(params.type, params.payload),
   }, async (held): Promise<MoneyPostOutcome> => {
+    if (params.completionProof) {
+      // The caller's proof gates itself to a row that has been sent before. A throw proves nothing.
+      const complete = await params.completionProof().catch(() => false)
+      if (complete) return { success: true }
+    }
     const authorised = await authoriseMoneyPost(params)
     if (!authorised.proceed) return { success: false, error: authorised.error }
     if (params.recheckUnderLock) {
