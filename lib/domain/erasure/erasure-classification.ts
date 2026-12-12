@@ -74,7 +74,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   },
   EmailOutbox: {
     erased: ['toEmail', 'lastError'],
-    notPersonal: ['id', 'kind', 'referenceType', 'referenceId', 'lockedBy'],
+    notPersonal: ['id', 'kind', 'referenceType', 'referenceId', 'lockedBy', 'dispatchKey'],
     retained: {
       subject: 'carries the order reference only ("Order Confirmation <ref>"), never a name',
       html: 'a literal placeholder at enqueue; the body is rendered at send time from the live order',
