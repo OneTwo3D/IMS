@@ -10,6 +10,66 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 5.16.0 - 2026-12-12
+
+Operator actions: none. Two additive migrations (`email_outbox_dispatch_key`, `allocated_level_reconciliation`) apply on deploy.
+
+### Xero tax-rate list: an older read can no longer replace a newer one (accounting)
+- When two tax-rate sweeps overlap, the one whose Xero read started earlier but finished writing last is now refused. The stored list, its header, the drift snapshot and the last-checked time stay those of the newer read.
+- The list's read time is now the instant the Xero request was started (it used to be the moment the write began). Sweeps that do not overlap store exactly as before.
+- A refused sweep is recorded as a warning in the activity log (`xero_tax_rate_list_stale_read_refused`) and is not an error.
+
+### Gift-card lines stay on No VAT on EU IOSS / VOEC / DDP and B2B orders (Xero)
+- The EU scheme treatment no longer re-types a gift-card / multi-purpose voucher line to the scheme's zero-rated code: it stays on No VAT (`NONE`, kind `gift-card-no-tax`). The recovered-VAT line is the VAT WooCommerce collected, which a voucher never carries, so the VAT line and the rounding check are unchanged. The same holds for an EU business sale zero-rated on the B2B route.
+- A line the plugin flagged `unknown` and an operator settled as a gift card on the Sync > Exceptions resolution screen now also stays on No VAT on those orders (when it carries no tax rate and no tax).
+Docs: help-docs/xero-sync.md (Gift cards bullet in the EU scheme treatment section) updated.
+
+### Erasure: the Xero copy is now a final "kept by law" decision, with a delete-by date (Settings > Erasure records)
+- The erasure record's accounting verdict is no longer "left untouched, pending legal ruling". It is now **Kept by law (accounting records, six years)** (UK GDPR Art 17(3)(b)): Xero keeps the contact and posted documents for six years and IMS never writes to Xero for an erasure.
+- Each new record carries a delete-by date: the end of the financial year of the latest Xero-posted document plus six years (document date plus six years when no financial year end is stored). Settings > Erasure records shows it.
+- Records written earlier are not rewritten: they are read as the new verdict, with the erasure date plus six years (never too early).
+
+Docs: help-docs/erasure.md and docs/installation.md updated.
+
+### WooCommerce invoice note: a rejected write is no longer reported as success (Xero sync)
+- The WooCommerce invoice-note push now treats any error returned by the note POST or the link-meta PUT (an HTTP 4xx/5xx, an unconfigured store, or a hold refusal) as a failure. Before, only a held write failed; an HTTP error left the Xero `WC_INVOICE_NOTE` row marked SYNCED with the note or meta lost.
+- The failed row stays retryable through the existing Xero sync retry, no "note written" marker is saved, and a warning (`wc_invoice_note_failed` / `wc_order_meta_failed`) is added to the order's activity log.
+
+Docs: none — no new screen or setting; a failed note shows as an ordinary failed sync row.
+
+### Deployment scripts: update.sh and deploy.sh now refuse a symlinked state root before changing anything (installation)
+- `scripts/update.sh` and `scripts/deploy.sh` now run the same symlinked-root pre-flight gate `scripts/install.sh` already ran. In their pre-flight, before the cutover lock is taken or anything is written, they refuse a symbolic link at the application, data or cutover state directory (or at any directory on the way to it) and stop with "nothing has been changed".
+- The gate is now defined once, in `scripts/lib/cutover-namespace.sh`, and no entrypoint carries its own copy of it or of the refusal text.
+- A cutover state directory override must name a directory whose parent already exists.
+
+Docs: docs/installation.md (the root-gate paragraph under the symlink-proof writes) updated.
+
+### Installer: a re-run no longer switches invoice PDFs to an empty directory (install)
+- Re-running `install.sh` on an install whose `.env` has no `INVOICE_PDF_STORAGE_DIR` and whose legacy directory (`data/invoices` under the install dir) already holds PDFs now keeps that directory and writes it to `.env`, instead of repointing to the new empty default. A legacy path that cannot be kept safely (symlink, not a directory) stops the run before anything is changed. Fresh installs are unchanged.
+
+Docs: docs/installation.md updated.
+
+### Fixed: an accounting invoice email can no longer be sent twice when the accounting sync is retried after the first copy was delivered
+- When the accounting sync entry that emails an invoice was picked up a second time (for example after a stalled worker's lock went stale) and the first copy had already been delivered, the customer could be emailed the same invoice again. The email queue now remembers, for good, which accounting entry already queued its invoice email, and refuses the repeat.
+- Your own "Email invoice" button is unchanged: you can still send an invoice again on purpose, as many times as you like.
+
+### Allocated Inventory: level reconciliation replaces the day-movement check (accounting checks)
+- The Allocated Inventory check now compares the Xero balance with the level IMS expects, from the £0 the account was opened at: open A2 debits on unshipped orders, plus the lifetime pin-vs-dispatch spread on shipped orders, plus recorded hand postings. A posting by Xeroom, Qoblex or a person that was not recorded is drift. This replaces the movement-against-journals comparison, whose findings were advisory and could show a real drift for one night only.
+- An unexplained difference beyond £1 is carried forward as an open item, nightly, until an operator acknowledges it (fresh sign-in, `sync` permission, a note, against the figure shown). A clean night does not close it. `allocated_inventory_level_difference` is reported on every night an item is open (including nights that could not be compared) as a notifiable warning for now; one constant makes it critical once the operator screens for acknowledging and recording a hand posting land.
+- An operator who follows IMS's "post by hand" advice can record the posting (direction, amount, journal date, the instant it was posted), so the expected level includes it and following the advice is not drift.
+- A negative balance is judged against the expected level (the spread can drive the account negative by design): `allocated_inventory_negative_by_design` (info) when explained, part of the difference when not.
+- Switch week: while the producer hold is in force IMS posts nothing to the account, so any balance beyond the expected level is a posting by another system: `allocated_inventory_foreign_posting_while_held` (a warning for now).
+- Retired findings: `allocated_inventory_gl_subledger_mismatch`, `allocated_inventory_comparison_stalled`, `allocated_inventory_negative` (replaced by the above). New tables `allocated_hand_postings` and `allocated_level_items` (additive migration).
+
+Docs: help-docs/xero-sync.md (Allocated Inventory checks) rewritten.
+
+### Accounting check: shadowed Allocated debits no longer read as stranded (accounting checks)
+- The stranded-Allocated check (`invoice_basis_allocation_stranded`) now counts a cancelled or unwound order's Allocated Inventory debit only when the A2 journal that carries it is confirmed posted to the ledger. Under the producer hold (the parallel run, and stage) the journal is only a held shadow although the order still records the amount, so those orders no longer read as stranded debits that never reached Xero.
+- Orders left out for that reason are not dropped silently: one info finding, `invoice_basis_allocation_unposted_excluded`, states how many and names them.
+- The shadow-reader census declaration for this reader is now shadow-aware.
+
+Docs: help-docs/xero-sync.md (Stranded Allocated check) updated.
+
 ## 5.15.0 - 2026-12-12
 
 No operator actions and no migrations in this release.
