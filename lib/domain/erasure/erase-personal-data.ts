@@ -8,6 +8,7 @@ import { scrubContactBlock } from './contact-gate'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
 import { scrubReturnInboxEvents } from './return-events'
 import { loadRawPayloadSubject, scrubRawPayloadsInTx, type RawPayloadCounts } from './raw-payloads'
+import { accountingRetentionInTx } from './accounting-retention'
 import { summariseWarehouseOrdersInTx, decideSystemVerdicts, recordOpenWarehouseOrdersNoticeInTx } from './warehouse-obligations'
 import { scrubAccountingDerivedCopiesInTx, type DerivedCopyCounts } from './derived-copies'
 import { SYSTEM_PAYMENT_NOTES, orderIsErasedInTx } from './order-state'
@@ -525,12 +526,14 @@ async function eraseUnderLocksInTx(
     // soft-delete exception (erasure): includes soft-deleted refunds on purpose, they still carry the customer's personal data.
     || (await tx.salesOrderRefund.count({ where: { orderId: { in: orderIds }, accountingCreditNoteId: { not: null } } })) > 0
   const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces })
+  // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
+  const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt) : undefined
   const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: links.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }
   const record = {
     tag: 'sales',
     description: ERASURE_RECORD_DESCRIPTION,
     // The proof names the customer only when that customer was erased too; for a customer who stays live it would re-attribute the order.
-    metadata: buildErasureRecordMetadata({ requestId: input.requestId, erasedAt, trigger: input.trigger, customerId: eraseCustomer ? customerId : null, orderIds, counts, systems, warehouse }),
+    metadata: buildErasureRecordMetadata({ requestId: input.requestId, erasedAt, trigger: input.trigger, customerId: eraseCustomer ? customerId : null, orderIds, counts, systems, warehouse, retention }),
     userId: input.userId,
   }
   // The proof is filed against the customer when the customer is erased, otherwise against the (first) order.

@@ -9,12 +9,17 @@ export const metadata: Metadata = { title: 'Erasure records' }
 
 const VERDICT_LABEL: Record<string, string> = {
   'erased-at-source': 'Erased at source',
-  'refused-pending-legal': 'Left untouched, pending legal ruling',
+  'retained-legal-obligation': 'Kept by law (accounting records, six years)',
   refused: 'Not written; handle by hand',
   'not-technically-possible': 'Cannot be erased there',
   'not-applicable': 'Nothing held',
   'not-attempted': 'Not attempted',
   propagated: 'Propagated',
+}
+const RETENTION_BASIS: Record<string, string> = {
+  'financial-year-end': 'Six years from the end of the financial year of the latest posted document.',
+  'document-date': 'Six years from the date of the latest posted document (the financial year end was not available).',
+  'erasure-date': 'Six years from the erasure date (an earlier record; the documents\' dates were not kept, so this is never too early).',
 }
 const SYSTEM_LABEL: Record<string, string> = { storefront: 'Storefront', accounting: 'Accounting (Xero)', warehouse: 'Warehouse', carrierPortal: 'Carrier portal' }
 
@@ -68,7 +73,15 @@ export default async function ErasureRecordsPage({ searchParams }: { searchParam
                 {Object.entries(r.systems).map(([system, verdict]) => (
                   <div key={system} className="flex justify-between gap-4 border-b py-1">
                     <dt className="text-muted-foreground">{SYSTEM_LABEL[system] ?? system}</dt>
-                    <dd>{VERDICT_LABEL[verdict] ?? verdict}</dd>
+                    <dd className="text-right">
+                      {VERDICT_LABEL[verdict] ?? verdict}
+                      {system === 'accounting' && verdict === 'retained-legal-obligation' && r.retention?.accounting && (
+                        <span className="block text-xs text-muted-foreground">
+                          Xero keeps it until {r.retention.accounting.retainUntil}: delete it in Xero after that date.{' '}
+                          {RETENTION_BASIS[r.retention.accounting.basis]}
+                        </span>
+                      )}
+                    </dd>
                   </div>
                 ))}
               </dl>

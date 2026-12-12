@@ -56,3 +56,96 @@ test('only a plain token may be written to the record as an order number', () =>
   for (const ok of ['MS-123', 'SO-2026/45', 'A_B.C#1', 'MS-5+MS-6', 'x'.repeat(40)]) assert.equal(identityFreeOrderToken(ok), ok)
   for (const bad of ['Zebediah Quillfeather', 'z@example.test', 'a b', '', 'x'.repeat(41), 'Zeb\n1', null, undefined, 5]) assert.equal(identityFreeOrderToken(bad), null)
 })
+
+// ---- Xero verdict: retained under legal obligation (UK GDPR Art 17(3)(b)), replacing "refused pending legal advice" ----
+import {
+  ERASURE_SYSTEM_VERDICTS,
+  ACCOUNTING_RETENTION_YEARS,
+  computeAccountingRetainUntil,
+} from '../lib/domain/erasure/erasure-record.ts'
+import { decideSystemVerdicts } from '../lib/domain/erasure/warehouse-obligations.ts'
+import { readErasureRecord } from '../lib/domain/erasure/erasure-record-view.ts'
+
+test('a ledger that holds the subject gets the FINAL verdict retained-legal-obligation; the pending verdict is never written again', () => {
+  const warehouse = { linkedOrders: 0, despatched: 0, open: 0, cancelled: 0, notPushed: 0, ambiguous: 0, merged: 0, openOrders: [], ambiguousOrders: [] }
+  assert.equal(decideSystemVerdicts({ trigger: 'ON_REQUEST', warehouse, accountingTraces: true }).accounting, 'retained-legal-obligation')
+  assert.equal(decideSystemVerdicts({ trigger: 'ON_REQUEST', warehouse, accountingTraces: false }).accounting, 'not-applicable')
+  assert.ok((ERASURE_SYSTEM_VERDICTS as readonly string[]).includes('retained-legal-obligation'))
+  assert.ok(!(ERASURE_SYSTEM_VERDICTS as readonly string[]).includes('refused-pending-legal'))
+})
+
+test('retain-until is the end of the financial year holding the latest posted document, plus six years', () => {
+  assert.equal(ACCOUNTING_RETENTION_YEARS, 6)
+  // UK year end 31 March: a document of 2026-11-20 sits in the year ending 2027-03-31.
+  assert.deepEqual(computeAccountingRetainUntil({ documentDate: new Date('2026-11-20T10:00:00Z'), financialYearEnd: '03-31' }), { retainUntil: '2033-03-31', basis: 'financial-year-end' })
+  // On the year-end day itself the document is still inside that year.
+  assert.equal(computeAccountingRetainUntil({ documentDate: new Date('2026-03-31T23:00:00Z'), financialYearEnd: '03-31' }).retainUntil, '2032-03-31')
+  // The day after starts the next year.
+  assert.equal(computeAccountingRetainUntil({ documentDate: new Date('2026-04-01T00:00:00Z'), financialYearEnd: '03-31' }).retainUntil, '2033-03-31')
+  // 29 Feb year end ends on 28 Feb in a non-leap year.
+  assert.equal(computeAccountingRetainUntil({ documentDate: new Date('2026-06-01T00:00:00Z'), financialYearEnd: '02-29' }).retainUntil, '2033-02-28')
+})
+
+test('with no usable financial-year end the document date plus six years is used, and the basis says so', () => {
+  for (const fy of [null, undefined, '', 'garbage', '13-40']) {
+    assert.deepEqual(computeAccountingRetainUntil({ documentDate: new Date('2026-11-20T10:00:00Z'), financialYearEnd: fy }), { retainUntil: '2032-11-20', basis: 'document-date' })
+  }
+  assert.equal(computeAccountingRetainUntil({ documentDate: new Date('2024-02-29T00:00:00Z'), financialYearEnd: null }).retainUntil, '2030-02-28')
+})
+
+test('the retention block is identity-free and survives the activity-log sanitiser', () => {
+  const meta = buildErasureRecordMetadata({
+    requestId: 'req-2', erasedAt: new Date('2026-12-12T10:00:00Z'), trigger: 'ON_REQUEST', customerId: 'c1', orderIds: ['o1'],
+    counts: {} as never, systems: { storefront: 'not-attempted', accounting: 'retained-legal-obligation', warehouse: 'not-applicable', carrierPortal: 'not-attempted' },
+    retention: { accounting: { retainUntil: '2033-03-31', basis: 'financial-year-end' } },
+  })
+  assert.deepEqual(meta.retention, { accounting: { retainUntil: '2033-03-31', basis: 'financial-year-end' } })
+  assert.deepEqual(sanitizeActivityLogMetadata(meta), JSON.parse(JSON.stringify(meta)))
+})
+
+test('a record written under the old pending verdict reads as retained-legal-obligation with a conservative retain-until (erasure date + 6 years); the stored row is not rewritten', () => {
+  const stored = { requestId: 'r-old', erasedAt: '2026-11-20T09:00:00.000Z', trigger: 'ON_REQUEST', orderIds: ['o1'], systems: { accounting: 'refused-pending-legal', storefront: 'not-attempted' } }
+  const before = JSON.stringify(stored)
+  const row = readErasureRecord(stored, new Date('2026-11-20T09:00:00Z'), 'log1')!
+  assert.equal(row.systems.accounting, 'retained-legal-obligation')
+  assert.equal(row.systems.storefront, 'not-attempted')
+  assert.deepEqual(row.retention?.accounting, { retainUntil: '2032-11-20', basis: 'erasure-date' })
+  assert.equal(JSON.stringify(stored), before)
+})
+
+test('a new record reads back its own retention block, and a malformed one is dropped', () => {
+  const ok = readErasureRecord({ requestId: 'r', systems: { accounting: 'retained-legal-obligation' }, retention: { accounting: { retainUntil: '2033-03-31', basis: 'financial-year-end' } } }, new Date())!
+  assert.deepEqual(ok.retention?.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
+  const bad = readErasureRecord({ requestId: 'r', systems: { accounting: 'retained-legal-obligation' }, retention: { accounting: { retainUntil: 'tomorrow', basis: 'x' } } }, new Date())!
+  assert.equal(bad.retention?.accounting, undefined)
+})
+
+test('the records page labels every verdict the writer can produce, and the help page explains the retained verdict', () => {
+  const page = readFileSync(new URL('../app/(dashboard)/settings/erasure/page.tsx', import.meta.url), 'utf8')
+  for (const v of ERASURE_SYSTEM_VERDICTS) assert.ok(page.includes(v), `no label for ${v}`)
+  assert.ok(!page.includes('pending legal'))
+  const help = readFileSync(new URL('../help-docs/erasure.md', import.meta.url), 'utf8')
+  assert.ok(!/pending legal/i.test(help))
+  assert.match(help, /six years/i)
+  assert.match(help, /delete-by|retain until|keep until/i)
+})
+
+import { accountingRetentionInTx } from '../lib/domain/erasure/accounting-retention.ts'
+
+test('the delete-by date follows the LATEST posted document and the stored year end; a contact-only ledger falls back to the erasure date', async () => {
+  const mk = (orders: Array<{ invoicedAt: Date | null; createdAt: Date }>, refunds: Array<{ refundedAt: Date }>, fy: string | null) => ({
+    salesOrder: { findMany: async () => orders },
+    salesOrderRefund: { findMany: async () => refunds },
+    accountingAccountBalanceSnapshot: { findFirst: async () => (fy ? { financialYearEnd: fy } : null) },
+  }) as never
+  const erasedAt = new Date('2026-12-12T00:00:00Z')
+  // invoicedAt wins over createdAt; the later refund beats the earlier invoice.
+  const a = await accountingRetentionInTx(mk([{ invoicedAt: new Date('2025-01-10T00:00:00Z'), createdAt: new Date('2020-01-01T00:00:00Z') }], [{ refundedAt: new Date('2026-05-02T00:00:00Z') }], '03-31'), ['o'], ['r'], erasedAt)
+  assert.deepEqual(a.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
+  // createdAt is used when there is no invoice date; no stored year end -> document date.
+  const b = await accountingRetentionInTx(mk([{ invoicedAt: null, createdAt: new Date('2024-07-04T00:00:00Z') }], [], null), ['o'], [], erasedAt)
+  assert.deepEqual(b.accounting, { retainUntil: '2030-07-04', basis: 'document-date' })
+  // contact only
+  const c = await accountingRetentionInTx(mk([], [], '03-31'), ['o'], [], erasedAt)
+  assert.deepEqual(c.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
+})
