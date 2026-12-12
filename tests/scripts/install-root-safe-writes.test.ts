@@ -48,6 +48,8 @@ const CUTOVER_NS_FUNCTIONS = new Set([
   // clone paths that perform it. It moved here so update.sh's could reach it; the regressions
   // below are unchanged except for where they lift it from.
   'copy_tree_into_new_dir',
+  // the service-root gate, shared by all three entrypoints
+  'refuse_symlinked_root', 'service_root_entry_kind', 'pin_service_root_parent', 'require_real_service_root', 'enter_service_root',
   'enter_service_subdir',
   'mkdir_service_subdir',
   'own_service_subdir',
@@ -87,8 +89,8 @@ function rig(functions: string[], body: string, extra = ''): string {
     // and enter_service_root() is held to both. Lifted for every rig because an undeclared name
     // does not fail — bash would create an INDEXED array and quietly fold every string key onto
     // index 0 — so a rig without these measures something other than the shipped script.
-    shellConstant(INSTALL_SH, 'SERVICE_ROOT_APPROVED', 'scripts/install.sh'),
-    shellConstant(INSTALL_SH, 'SERVICE_ROOT_FD', 'scripts/install.sh'),
+    shellConstant(CUTOVER_NS_LIB, 'SERVICE_ROOT_APPROVED', 'scripts/lib/cutover-namespace.sh'),
+    shellConstant(CUTOVER_NS_LIB, 'SERVICE_ROOT_FD', 'scripts/lib/cutover-namespace.sh'),
     'error() { printf "ERROR: %s\\n" "$*" >&2; }',
     'die() { error "$*"; exit 1; }',
     'info() { printf "INFO: %s\\n" "$*"; }',
@@ -2032,8 +2034,10 @@ test('[o3d-rn10] deploy.sh and update.sh carry the SAME publisher as install.sh,
   // The same six the behavioural tests lift, plus the constant they all resolve the staging
   // directory through. Sourced from PUBLISHER so a seventh function added to the publisher is
   // compared here without anyone remembering to add it.
-  const shared = [...PUBLISHER]
-  assert.deepEqual(shared, ['fsync_path', 'publish_trust_root_candidates', 'pin_publish_root_parent',
+  // refuse_symlinked_root() is in PUBLISHER because the rigs lift it, but it is defined once, in the
+  // cutover namespace library, and no entrypoint carries a copy to compare.
+  const shared = PUBLISHER.filter((name) => name !== 'refuse_symlinked_root')
+  assert.deepEqual([...PUBLISHER], ['fsync_path', 'publish_trust_root_candidates', 'pin_publish_root_parent',
     'publish_root_anchored', 'publish_trust_root', 'refuse_symlinked_root', 'pin_dir_beneath_root', 'publish_durable_file'],
   'PUBLISHER is what the behavioural tests above run; this test exists to carry them to the other two entrypoints')
 
@@ -2111,7 +2115,7 @@ test('[o3d-rn10] a publisher symbol defined twice fails the parity extractor ins
 
   // NOT VACUOUS: the shipped files extract cleanly and agree, so what fails below is the duplicate
   // and not some unrelated strictness the extractor grew.
-  for (const name of PUBLISHER) {
+  for (const name of PUBLISHER.filter((n) => n !== 'refuse_symlinked_root')) {
     assert.equal(shellFunction(DEPLOY, name), shellFunction(INSTALL_SH, name), `${name}() must be shared to begin with`)
   }
   assert.equal(shellConstant(DEPLOY, 'PUBLISH_STAGE_DIRNAME'), shellConstant(INSTALL_SH, 'PUBLISH_STAGE_DIRNAME'))
@@ -7029,7 +7033,7 @@ test('[o3d-secops] an ordinary install still runs: real roots pass, and a first 
   // MEASURED BY MUTATION, ROUTE STATED: the `directory|absent` arm of require_real_service_root()'s
   // case, with `absent` dropped — the plausible stricter gate. A FIRST INSTALL is then refused,
   // which is what makes the arm load-bearing rather than decoration.
-  const shippedGate = shellFunction(INSTALL_SH, 'require_real_service_root')
+  const shippedGate = shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh')
   const absentArm = shippedGate.split('\n').find((line) => line.trimStart().startsWith('absent)'))
   assert.ok(absentArm, `precondition: the shipped gate must have an \`absent\` arm: ${shippedGate}`)
   const strict = shippedGate.replace(`${absentArm}\n`, '')
@@ -7198,7 +7202,7 @@ test('[o3d-secops] a missing /proc ends the run at the pre-flight gate, rather t
     STORAGE_DIRS,
   ].join('\n')
 
-  const shippedGate = shellFunction(INSTALL_SH, 'require_real_service_root')
+  const shippedGate = shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh')
   const guard = '      [[ -d /proc/self/fd ]] || die \\'
   assert.ok(shippedGate.includes(guard), `precondition: the shipped gate must require /proc: ${shippedGate}`)
   const withoutProc = shippedGate.replace(guard, '      [[ -d /proc/self/fd-absent ]] || die \\')
@@ -7312,7 +7316,7 @@ test('[o3d-secops] the installer and the publisher refuse a symlinked root with 
     'a dangling link is not sent to a bind-mount procedure whose target does not exist')
 
   // AND IT IS ONE RULE BECAUSE IT IS ONE FUNCTION, not two texts that happen to agree today.
-  assert.ok(shellFunction(INSTALL_SH, 'require_real_service_root').includes('refuse_symlinked_root "${root}"'),
+  assert.ok(shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh').includes('refuse_symlinked_root "${root}"'),
     'the gate must print through the shared refusal')
   assert.ok(shellFunction(INSTALL_SH, 'pin_dir_beneath_root').includes('refuse_symlinked_root "$root"'),
     'and so must the publisher')
@@ -7320,7 +7324,7 @@ test('[o3d-secops] the installer and the publisher refuse a symlinked root with 
   // MEASURED BY MUTATION, ROUTE STATED: a gate carrying its OWN wording — the publisher's pre-r7
   // sentence, which is the one a second author would most plausibly copy — instead of calling the
   // shared refusal. The two blocks then disagree, and this test fails.
-  const forked = shellFunction(INSTALL_SH, 'require_real_service_root')
+  const forked = shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh')
     .replace('      refuse_symlinked_root "${root}"\n',
       '      printf \'ERROR: %s is a symbolic link, and a publication root may not be one: nothing here proves the path its target resolves through.\\n\' "${root}" >&2\n')
   assert.ok(!forked.includes('refuse_symlinked_root "${root}"'), 'the mutation must remove the shared call')
@@ -7480,7 +7484,7 @@ test('[o3d-secops] a root renamed AFTER the gate does not redirect the ownership
  * file is built against.
  */
 function entryWithout(disable: { identity?: boolean, landing?: boolean, descriptor?: boolean }): string {
-  let body = shellFunction(INSTALL_SH, 'enter_service_root')
+  let body = shellFunction(CUTOVER_NS_LIB, 'enter_service_root', 'scripts/lib/cutover-namespace.sh')
   const neuter = (test: string) => {
     assert.ok(body.includes(test), `precondition: the shipped entry must contain ${test}`)
     body = body.replace(test, '[[ 1 == 1 ]]')
@@ -7636,7 +7640,7 @@ test('[o3d-secops] enter_service_root refuses a root no gate has approved, and r
   // what is asserted is that the shipped entry does not ASK the question at all — no `stat -c %u`,
   // no `id -u "${APP_USER}"` — which is the property that makes an upgrade whose roots the previous
   // run handed to ${APP_USER} indistinguishable, to this function, from a first install's.
-  const entry = shellFunction(INSTALL_SH, 'enter_service_root')
+  const entry = shellFunction(CUTOVER_NS_LIB, 'enter_service_root', 'scripts/lib/cutover-namespace.sh')
   const code = entry.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n')
   assert.ok(!/stat -c '%u'/.test(code) && !/\bid -u\b/.test(code),
     'the shipped entry must not decide identity by OWNERSHIP: `find "${DATA_DIR}" … -exec chown -h` '
@@ -7757,7 +7761,7 @@ test('[o3d-secops] the gate does not depend on the language the machine speaks',
    * behavioural test would silently measure C twice. What is asserted is the grammar: every `%F`
    * query in the tracked shell scripts is run with LC_ALL=C.
    */
-  const files = ['scripts/install.sh', 'scripts/deploy.sh', 'scripts/update.sh', 'scripts/lib/crontab-lock.sh']
+  const files = ['scripts/install.sh', 'scripts/deploy.sh', 'scripts/update.sh', 'scripts/lib/crontab-lock.sh', 'scripts/lib/cutover-namespace.sh']
   const unforced: string[] = []
   let total = 0
   for (const file of files) {
@@ -7832,7 +7836,7 @@ test('[o3d-secops] a descriptor the gate cannot take ends the run, rather than d
   // this stood before this pass. The rig runs without `set -e` — as a caller that had not set it
   // would — so bash prints its own message and CARRIES ON, and the run reaches the ownership change
   // having never held a descriptor. That is the fail-open, executed.
-  const shipped = shellFunction(INSTALL_SH, 'require_real_service_root')
+  const shipped = shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh')
   const lines = shipped.split('\n')
   const at = lines.findIndex((line) => line.includes('exec {fd}< "${base}"'))
   assert.notEqual(at, -1, `precondition: the gate must open the descriptor: ${shipped}`)
@@ -7912,7 +7916,7 @@ test('[o3d-secops] the shared refusal does not claim the run has changed nothing
    * The claim belongs to whoever can make it: the gate's own `die` carries it, and the shared text
    * states only what is true wherever it is printed.
    */
-  const helper = shellFunction(INSTALL_SH, 'refuse_symlinked_root')
+  const helper = shellFunction(CUTOVER_NS_LIB, 'refuse_symlinked_root', 'scripts/lib/cutover-namespace.sh')
   // THE CODE, NOT THE PROSE. The comment above the guard explains the finding and quotes the
   // sentence it removed; a check over the whole body would match its own explanation and fail
   // whatever the code did — which is a test that measures the comment.
@@ -7925,7 +7929,7 @@ test('[o3d-secops] the shared refusal does not claim the run has changed nothing
 
   // NOT VACUOUS: the gate, which CAN make that claim, still does — so the guarantee has not simply
   // been deleted, it has been moved to the caller that owns it.
-  const gate = shellFunction(INSTALL_SH, 'require_real_service_root')
+  const gate = shellFunction(CUTOVER_NS_LIB, 'require_real_service_root', 'scripts/lib/cutover-namespace.sh')
   assert.match(gate, /NOTHING has been created, nothing has been migrated and nothing has been started/,
     `the pre-flight refusal must still carry the no-change guarantee:\n${gate}`)
 
@@ -7941,7 +7945,7 @@ test('[o3d-secops] the shared refusal does not claim the run has changed nothing
   // one of them is false in all of them.
   for (const script of ['scripts/deploy.sh', 'scripts/update.sh'] as const) {
     const source = readFileSync(join(REPO, script), 'utf8')
-    assert.equal(shellFunction(source, 'refuse_symlinked_root'), helper, `${script} has drifted`)
+    assert.equal(shellFunctionDefinitions(source, 'refuse_symlinked_root', script).length, 0, `${script} must not carry a copy of the refusal: it is defined once, in the library`)
   }
 })
 

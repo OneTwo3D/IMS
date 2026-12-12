@@ -1493,3 +1493,516 @@ warn_legacy_namespace_db_fence_state() {
   warn "If a fence really is standing from an interrupted run of that checkout, this run finds out from the DATABASE and refuses with the grantees named. Nothing is decided from that file either way; read it by hand if you need to know what the interrupted run took."
   return 0
 }
+
+# =============================================================================
+# THE SERVICE-ROOT GATE, ONE DEFINITION FOR ALL THREE ENTRYPOINTS
+#
+# It was defined in scripts/install.sh and called there and only there, while update.sh and
+# deploy.sh, which create and write into the same roots as root (the cutover state directory
+# defaults to the data directory), carried the refusal helper byte for byte and never the gate. It
+# lives here now, so a rule about which roots a privileged run may write into cannot be applied by
+# some entrypoints and not others. Each entrypoint calls require_real_service_root() in its
+# pre-flight, before its first change. The functions below need `die`, which every entrypoint
+# defines.
+# =============================================================================
+
+# THE REFUSAL ITSELF, IN ONE PLACE (o3d-secops r7, Codex CRITICAL).
+#
+# It was four printf lines inside pin_dir_beneath_root(), which made it the PUBLISHER's rule. The
+# installer needs the identical rule for ${APP_DIR}, ${DATA_DIR} and ${LOG_DIR} at the top of the
+# run — see require_real_service_root() below — and an operator who meets one wording at pre-flight
+# and a different one at the first publication has met two rules. There is one rule, so there is
+# one text: both callers print THESE bytes, and a test asserts the up-front refusal and the
+# publisher's refusal are the same function.
+#
+# "a root this run writes into" rather than "a publication root": ${LOG_DIR} is not a publication
+# root — nothing is published under it — and it is still subject to a recursive ownership change, which dereferences
+# its OPERAND. The sentence has to cover both or it is wrong at one of the two call sites.
+#
+# AND THE REMEDY IS NO LONGER PRINTED AT ALL (o3d-secops r8, Codex HIGH). It was a five-step
+# five-step remove, recreate and bind-mount procedure with an apparatus in front of it deciding whether it
+# was safe to print, and that apparatus produced a finding in every review it survived — the last
+# of them being that the procedure itself is raceable for ${LOG_DIR}, whose /var/log parent this
+# same script recognises as group-writable and non-sticky. The refusal stays, the reason stays, the
+# resolved target stays; the commands moved to docs/installation.md, where a human reads them,
+# checks their own parent directory and their own target, and is not handed a paste. The body
+# below says why in full.
+refuse_symlinked_root() {
+  local root="$1" target="" qtarget=""
+  # THE TARGET IS RESOLVED HERE AND PRINTED, not left to the operator to retype. Its status is
+  # taken so that this stays out of the unchecked-substitution census: a `readlink` that fails is a
+  # dangling or unreadable link, which the branch below covers.
+  target="$(readlink -f "$root" 2>/dev/null)" || target=""
+  # NO "NOTHING HAS BEEN CHANGED" IN HERE (o3d-secops r7 sixth pass, Codex MEDIUM). This text is
+  # printed by TWO callers: the pre-flight gate, where nothing has happened yet, and
+  # pin_dir_beneath_root(), which is reached at the first publication — by which time packages are
+  # installed, directories are created, uploads are migrated and the checkout is in place. A shared
+  # helper that asserted "nothing has been changed" was telling half its callers' operators
+  # something false, and telling them not to look. The claim belongs to whoever can make it, so the
+  # gate's own `die` carries it and this function states only what is true wherever it is printed.
+  printf 'ERROR: %s is a symbolic link, and a root this run writes into may not be one: nothing here proves the path its target resolves through.\n' "$root" >&2
+  printf 'ERROR: WHY: every later run of these scripts rsyncs into this root with --delete and chowns it RECURSIVELY. A root that is an ALIAS for another directory hands both of those to whatever the alias resolves to at that moment, and any account that can rename a directory on the way to the target chooses what that is. Stopping the service does not remove that account.\n' >&2
+  printf 'ERROR: To keep %s on another disk, replace the link with a real directory and bind-mount the disk onto it — no data has to move, because the bind exposes the same filesystem at the same path.\n' "$root" >&2
+  # THE RESOLVED TARGET IS A DIAGNOSTIC, AND IT IS STILL QUOTED. It is no longer part of a command
+  # anybody is told to paste, but it is still a value an account this script does not trust can
+  # name: a newline in it would forge an ERROR line of its own, and a control byte would corrupt
+  # the terminal it is printed to. `printf %q` is a bash builtin over a value this function already
+  # holds; its status is taken, and a value it cannot quote is simply not printed.
+  qtarget="$(printf '%q' "$target")" || qtarget=""
+  # A LINK THAT DOES NOT RESOLVE TO A DIRECTORY GETS A DIFFERENT ANSWER AND STOPS HERE, because
+  # there is nothing to bind yet. `readlink -f` canonicalises a DANGLING link too — it answers with
+  # a path that does not exist — so the test is on what is there, not on whether the resolution
+  # produced a string.
+  if [[ -z "$target" || ! -d "$target" ]]; then
+    printf 'ERROR: That link does not resolve to a directory%s, so there is no bind mount to make yet. Fix or remove it by hand — this run will not guess what it was meant to point at.\n' "${qtarget:+ (it resolves to ${qtarget})}" >&2
+    return 0
+  fi
+  if [[ -z "$qtarget" ]]; then
+    printf 'ERROR: This run could not render that link'"'"'s target safely for a terminal, so it is not printed here. Read it with: readlink -f -- THE-LINK\n' >&2
+  else
+    printf 'ERROR: This run resolved that link to: %s\n' "$qtarget" >&2
+  fi
+  # AND THE PROCEDURE IS IN THE DOCUMENTATION, NOT ON THIS SCREEN (o3d-secops r8, Codex HIGH).
+  #
+  # THE FINDING, AND WHY IT IS ANSWERED BY DELETION. This function used to print a five-step
+  # remove, recreate and bind-mount recipe, gated by a growing apparatus whose only job was to
+  # decide whether the recipe was safe to print: an ancestry walk over the target, a device/inode
+  # capture, a system-directory exclusion, and containment checks in both directions against every
+  # root these scripts write into.
+  #
+  # THAT APPARATUS PRODUCED A FINDING IN EVERY REVIEW IT SURVIVED — a fail-open descriptor
+  # acquisition, an ancestry gate that proved an adjacent property, a fail-open identity capture, an
+  # identity that was not globally unique, and finally the recipe itself: remove-ROOT-then-recreate-ROOT
+  # && mount --bind TARGET ROOT`, printed for ${LOG_DIR} among others — whose /var/log parent THIS
+  # SAME SCRIPT recognises as group-writable and non-sticky, so the `syslog` account can take the
+  # name between the remove and the mount and the operator binds their disk onto somebody else's
+  # directory entry. Five findings from one operator convenience.
+  #
+  # SO IT IS DELETED, NOT HARDENED AGAIN. The precondition the recipe rests on — that the target
+  # holds nothing but this application's data — is not a question a filesystem can be asked, so no
+  # amount of checking here reaches it; and a sequence that must be weighed against the operator's
+  # own parent directory, their own target and their own service state is a sequence that belongs
+  # where a human reads it and decides, not in a copy-pasteable block printed by a program that has
+  # just said it cannot prove the thing the block depends on.
+  #
+  # NOTHING IS LOST BUT THE PASTE. The substance is kept in full in docs/installation.md: the
+  # precondition, the order the writers must be stopped in, the checks to make on the target and on
+  # every directory above it, the identity check to make after the mount, the command that puts the
+  # link back if the mount does not take, and the /etc/fstab line.
+  printf 'ERROR: THE BIND-MOUNT PROCEDURE IS IN THE DOCUMENTATION, NOT ON THIS SCREEN: docs/installation.md, "Putting a state root on another disk". It is not printed here because it cannot be pasted safely without checks only you can make: the target must hold NOTHING BUT this application'"'"'s data, every directory from / down to it must be one only root can replace, and the parent of this root may not be. The documentation names all of those, the order to stop the writers in, the identity check to make after the mount, how to put the link back if the mount does not take, and the fstab line that makes the bind survive a reboot.\n' >&2
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# THE THREE ROOTS THEMSELVES, PROVED FROM `/` BEFORE ANYTHING FOLLOWS ONE (o3d-secops r7,
+# Codex CRITICAL)
+#
+# THE FINDING. Round 6 hardened the PUBLISHER to refuse a symlinked root and told the operator to
+# use a bind mount instead. The installer kept the old behaviour at the same three names:
+# enter_service_subdir() opens with `mkdir -p "${root}"` and `cd -P "${root}"` on the root itself,
+# and section 8 opens with a bare `mkdir -p "${DATA_DIR}" "${LOG_DIR}"`. Both FOLLOW a symlink at
+# the root. So on a host where /var/lib/one-two-inventory is a link, this script's user-creation
+# --create-home`, its `mkdir -p`, its upload migration, its crontab-lock preparation and cron
+# backup, its rsync, its clone and its recursive ownership change all landed through the link — and the
+# refusal that says a symlinked root is not allowed arrived afterwards, at the first publication.
+# A gate that runs after the writes it is guarding is not a gate. The comment two lines below that
+# `mkdir -p` describes this very hazard for the SUBDIRECTORIES; the roots kept the behaviour the
+# subdirectories were fixed for.
+#
+# ORDERING IS THE FIX, so this runs in section 1, immediately after the `EUID` check and before
+# ANY other statement in the run — before `load_existing_env "${APP_DIR}/.env"`, which is the first
+# statement in the whole script that resolves one of these names at all.
+#
+# WHAT IT PROVES, EXACTLY. A walk from `/` — the one directory whose name nothing can rebind — to
+# the root's parent, one component at a time: each is lstat-ed (`stat` without `-L`, so a link
+# reads as "symbolic link" and is refused rather than followed), entered with `cd -P`, and then
+# checked BOTH ways round — the inode we are standing in must be the one the entry named, and `..`
+# must be the directory we came from. That pair is what closes the window between the lstat and the
+# chdir, and it is the same pair pin_publish_root_parent() and pin_dir_beneath_root() use. The
+# root's own entry is then read by ONE lstat inside the pinned parent, never as a pathname, and a
+# symlink at it ends the run through refuse_symlinked_root() — the publisher's own text.
+#
+# WHY NOT SIMPLY CALL pin_publish_root_parent(), WHICH ALREADY WALKS FROM `/`. Two reasons, and
+# both are about not turning a symlink fix into a policy change:
+#
+#   • It also decides OWNERSHIP AND MODE — every ancestor root-owned-or-ours, no group or other
+#     write bit on the parent. That is the anchor a PUBLICATION root must satisfy, and ${APP_DIR}
+#     and ${DATA_DIR} are publication roots, so they satisfy it already or every publication into
+#     them fails later anyway. ${LOG_DIR} IS NOT ONE — nothing is published under /var/log — and on
+#     Ubuntu /var/log is `drwxrwxr-x root:syslog`, which the anchor refuses. Applying it here would
+#     refuse a stock Ubuntu install over a question no publication asks.
+#   • It CREATES nothing and must not: ${APP_DIR} is created by the account-creation step a few
+#     hundred lines below, and a root-owned directory pre-made at that name would leave the
+#     first-install clone, which runs as ${APP_USER}, unable to write into it.
+#
+# So the two functions divide the question exactly as the two rules do: THE SYMLINK RULE IS ONE
+# RULE, applied here to all three roots and by the publisher to its own, printing the same bytes;
+# THE ANCHOR is an additional property only a publication root carries, and it is still enforced
+# where it always was.
+#
+# AND "PIN" MEANS WHAT IT CAN MEAN IN A SHELL — WHICH IS WHY THE GATE IS NOT THE WHOLE ANSWER
+# (o3d-secops r7 second pass, Codex HIGH). This process cannot hold a descriptor on three
+# directories for the length of an install, so what the gate establishes is a fact about the moment
+# it ran. For ${APP_DIR} and ${DATA_DIR} that is enough on its own: their parents (/opt, /var/lib)
+# are root-owned and 0755 on every supported distribution, so from that moment only root can put
+# anything else at those names.
+#
+# ${LOG_DIR} IS THE ONE THAT IS NOT ENOUGH, and the reason is the reason the anchor is not applied
+# to it: on Ubuntu /var/log is `drwxrwxr-x root:syslog` and NOT sticky, so the `syslog` account may
+# rename ANY entry in it — including one root owns. Between this gate and section 8 it could move
+# the real log root aside and rename another /var/log subtree into its name; a later
+# a recursive ownership change over ${LOG_DIR} would then hand that subtree to ${APP_USER}. NO SYMLINK IS INVOLVED, so
+# refusing symlinks does not touch it, and no snapshot check can: the answer has to be a pin the
+# operation itself uses. enter_service_root() below is that pin — it walks, creates or accepts the
+# root, steps INTO it, proves the inode and the `..`, and leaves the process there, so section 8's
+# ownership change is made relative to `.` and can land nowhere else. See its own comment.
+#
+# What this still does not reach is a root-run consumer LATER and outside this script: logrotate
+# resolves ${LOG_DIR}/*.log by pathname on its own schedule, and on a group-writable /var/log that
+# name is rebindable by the same account. That is a property of putting logs in /var/log on Ubuntu
+# and is shared with every package that ships a logrotate fragment; it is not something an
+# installer can pin from here. making /var/log sticky closes it host-wide, and docs/installation.md
+# says so.
+service_root_entry_kind() {
+  local root="${1%/}" base
+  [[ "${root}" == /* ]] || return 1
+  [[ -n "${root}" ]] || return 1
+  base="${root##*/}"
+  # THE WALK, WHICH LEAVES THIS SHELL INSIDE THE PARENT. Its caller runs it in a command
+  # substitution, so the moved cwd dies with the subshell.
+  pin_service_root_parent "${root}" || return 1
+  # ONE lstat, in the directory the walk is standing in, of a SINGLE COMPONENT — never a pathname.
+  # "absent|" is a first install, and is the one answer that is neither a directory nor a refusal.
+  #
+  # `LC_ALL=C`, ON EVERY `%F` IN THESE SCRIPTS (o3d-secops r7 fourth pass, Codex MEDIUM). GNU
+  # coreutils TRANSLATES the file-type descriptions `%F` prints — "répertoire", "Verzeichnis",
+  # "lien symbolique" — and every walk here compares them against the English words. Unforced, the
+  # parent walk would reject `/opt` on the first component of a French or German host and the
+  # installer would refuse to run at all; and where a comparison is `== "symbolic link"` rather than
+  # `== "directory"`, a translated answer would fail to RECOGNISE a link. The tests run in a C
+  # locale and could never have shown either.
+  #
+  # THE IDENTITY COMES BACK WITH THE KIND (o3d-secops r7 third pass, Codex HIGH), taken by the SAME
+  # lstat so the two cannot describe different directories. enter_service_root() then requires the
+  # entry it acts on to be this one, which is what turns the gate from an observation into a
+  # premise the acting path can be held to.
+  LC_ALL=C stat -c '%F|%d:%i' "${base}" 2>/dev/null || printf 'absent|\n'
+}
+
+# THE WALK, ONCE, USED BOTH TO ASK AND TO ACT (o3d-secops r7 second pass).
+#
+# It walks from `/` — the one directory whose name nothing can rebind — to the PARENT of "$1", one
+# component at a time: each is lstat-ed (`stat` without `-L`, so a symlinked ancestor is refused
+# rather than followed), entered with `cd -P`, and then checked BOTH ways round — the inode this
+# process is standing in must be the one the entry named, and `..` must be the directory it came
+# from. That pair closes the window between the lstat and the chdir; `..` alone would accept a
+# component swapped for a symlink to a SIBLING, and the inode alone would accept a directory moved
+# WHOLESALE into another parent.
+#
+# IT LEAVES THE CALLING SHELL INSIDE THE PARENT, on success and part-way down on failure, and puts
+# that parent's device and inode in ${SERVICE_ROOT_PARENT} — which is what lets the caller check
+# the `..` of the root it then enters. Callers that want an answer rather than a position run it in
+# a subshell.
+#
+# THE INODE IS A VARIABLE AND NOT SOMETHING IT PRINTS, because a caller that read it through `$( )`
+# would be reading it out of a SUBSHELL — and the chdir, which is the whole point, would die with
+# that subshell while the caller went on to `mkdir` and `cd` relative to wherever it already was.
+# That was written first and caught by the regressions: enter_service_root() refused every root,
+# because the `..` it compared belonged to a directory the walk had never entered.
+#
+# THE OWNERSHIP AND MODE OF THE ANCESTORS ARE DELIBERATELY NOT ASKED HERE. That is
+# pin_publish_root_parent()'s question, and it is the right one for a PUBLICATION root; asking it
+# of ${LOG_DIR} would refuse a stock Ubuntu install over a question no publication asks. See the
+# comment above.
+pin_service_root_parent() {
+  local root="${1%/}" rel comp here entry
+  SERVICE_ROOT_PARENT=""
+  [[ "${root}" == /* ]] || return 1
+  [[ -n "${root}" ]] || return 1
+  # THE FIXED TRUSTED ANCESTOR, and the only one there is.
+  cd -P / 2>/dev/null || return 1
+  here="$(stat -c '%d:%i' . 2>/dev/null || true)"
+  [[ -n "${here}" ]] || return 1
+  rel="${root#/}"
+  # Every component ABOVE the root. The root's own name is what is left in ${rel} at the end, and
+  # it is deliberately not entered here: asking and acting want different things of it.
+  while [[ "${rel}" == */* ]]; do
+    comp="${rel%%/*}"
+    rel="${rel#*/}"
+    # A `//` names the directory we are already standing in.
+    [[ -n "${comp}" ]] || continue
+    # `.` and `..` would step outside the walk while it believed it was stepping down it.
+    [[ "${comp}" != "." && "${comp}" != ".." ]] || return 1
+    # ONE lstat, TAKING THE TYPE AND THE IDENTITY TOGETHER, so the two cannot describe different
+    # directories. No `-L`, so a symlinked ancestor is refused rather than followed.
+    entry="$(LC_ALL=C stat -c '%F|%d:%i' "${comp}" 2>/dev/null || true)"
+    [[ "${entry%%|*}" == "directory" ]] || return 1
+    cd -P "${comp}" 2>/dev/null || return 1
+    [[ "$(stat -c '%d:%i' . 2>/dev/null || true)" == "${entry#*|}" ]] || return 1
+    [[ "$(stat -c '%d:%i' .. 2>/dev/null || true)" == "${here}" ]] || return 1
+    here="${entry#*|}"
+  done
+  # The walk consumed every component but the last, so what is left must be the root's own name. A
+  # trailing `/` or a `//` that made the two disagree is a refusal and not a guess.
+  [[ "${rel}" == "${root##*/}" ]] || return 1
+  SERVICE_ROOT_PARENT="${here}"
+}
+
+# WHAT THE GATE APPROVED, BY IDENTITY, so the acting path can be held to it (o3d-secops r7 third
+# pass, Codex HIGH). Keyed by the root's pathname; the value is its `dev:ino` when the gate found a
+# directory there, and the word `absent` when the name was free.
+declare -A SERVICE_ROOT_APPROVED=()
+
+# AND AN OPEN DESCRIPTOR ON IT, WHERE THERE IS ONE TO OPEN (o3d-secops r7 fourth pass, Codex HIGH).
+#
+# A `dev:ino` is not a durable identity: inode numbers are REUSED. An account that can write the
+# root's parent — /var/log is group-writable on Ubuntu — can remove an empty approved root and
+# create its own directory at the name, and if the filesystem hands back the inode it just freed,
+# every comparison a later check makes succeeds. ext4 reuses recently-freed inodes readily enough
+# that this is not a theoretical objection.
+#
+# A DESCRIPTOR IS THE DURABLE IDENTITY. The gate opens the approved directory — by SINGLE COMPONENT,
+# from inside the parent its own walk pinned — and holds the fd for the length of the run.
+# enter_service_root() then reaches the directory through `/proc/self/fd/N`, which the kernel
+# resolves to the open file itself rather than to a pathname, so a rename cannot move it and a
+# delete-and-recreate cannot impersonate it. Verified rather than assumed: with the entry renamed
+# aside and a fresh directory at its name, `cd /proc/self/fd/N` lands on the ORIGINAL inode and its
+# `..` is still the parent.
+#
+# /proc IS A DEPENDENCY AND IT IS DECLARED. This installer supports Debian and Ubuntu, where /proc
+# is always mounted; a host without it falls back to entering by name with the `dev:ino` comparison,
+# which is where this stood before this pass, and which is still stronger than the pathname it
+# replaced.
+declare -A SERVICE_ROOT_FD=()
+
+# The gate. It either returns or ends the run; there is no third outcome and no caller decides.
+require_real_service_root() {
+  local root="$1" what="$2" answer kind base saved fd rc=0
+  base="${root##*/}"
+  # A COMMAND SUBSTITUTION IS THE SUBSHELL: service_root_entry_kind() leaves the shell it runs in
+  # inside the parent, on success and part-way down on failure, and the installer's own cwd must
+  # not move. The status is taken with `|| rc=$?` because under `set -e` a failed substitution in
+  # an assignment ends the script before the `die` below could say why.
+  answer="$(service_root_entry_kind "${root}")" || rc=$?
+  if (( rc != 0 )); then
+    die "${root} — ${what} — could not be resolved from \`/\` without following a symbolic link, or a directory on the way to it changed while this run was walking it. Every component from \`/\` down to ${root} must be a real directory. NOTHING has been created, nothing has been migrated and nothing has been started."
+  fi
+  kind="${answer%%|*}"
+  case "${kind}" in
+    directory)
+      SERVICE_ROOT_APPROVED["${root}"]="${answer#*|}"
+      # THE DESCRIPTOR IS MANDATORY, AND EVERY WAY OF NOT GETTING ONE IS FATAL — INCLUDING A
+      # MISSING /proc (o3d-secops r7 fifth pass, Codex HIGH; r8 thirteenth pass, Codex MEDIUM).
+      #
+      # It was written to fall through — a failed walk, a failed open, a failed verification all
+      # left the run going with no descriptor, and enter_service_root() then entered by name, which
+      # is precisely the state the descriptor was introduced to leave. Worse, it was REACHABLE: an
+      # account that can write /var/log can rename the entry aside for the instant of the open and
+      # put it back, and the installer would carry on in the weaker mode without saying so. A
+      # guarantee that an attacker can switch off is not a guarantee, so each step below either
+      # succeeds or ends the run.
+      #
+      # AND THE LAST WAY OF NOT GETTING ONE WAS THE ABSENCE OF /proc ITSELF, which was skipped with
+      # a `warn` and left the entry to be taken by NAME later — the fifth fail-open in this round's
+      # own hardening, and the one the code's own comment explains is unsafe. There is no way to
+      # name an open directory without /proc, so there is no weaker mode to fall back to that is
+      # worth having: a `dev:ino` pair is a claim about an inode NUMBER, and inode numbers are
+      # reused. A hardened environment without /proc is not a supported install for a script whose
+      # every root-side write is aimed through a descriptor, and refusing is the honest outcome —
+      # it arrives at the PRE-FLIGHT gate, before anything has been created, migrated or started.
+      [[ -d /proc/self/fd ]] || die \
+        "/proc is not mounted, so this run cannot hold a descriptor on ${root} — ${what} — and would have to identify it by name. That is the defect this gate exists to remove: a name can be renamed between the check and the write, and a device/inode pair is a number the kernel reuses. Mount /proc and run this again. NOTHING has been created, nothing has been migrated and nothing has been started."
+      # THE DESCRIPTOR, OPENED FROM INSIDE THE PINNED PARENT. The walk runs a second time here —
+      # the open has to happen where the shell is standing in the parent, and the answer above
+      # came out of a subshell that has already gone. A second walk can land on a different entry
+      # than the first if somebody renamed in between; the `dev:ino` comparison below catches
+      # that, and a refusal is the right outcome either way.
+      saved="$(pwd -P)" || die "this run cannot establish its own working directory. Nothing has been changed."
+      pin_service_root_parent "${root}" || die \
+        "${root} — ${what} — could not be resolved from \`/\` a second time, to open a descriptor on it: a directory on the way changed while this run was walking it. Nothing has been changed."
+      [[ -d "${base}" ]] || die \
+        "${root} — ${what} — was a directory a moment ago and is not one now, so this run cannot open a descriptor on it. Nothing has been changed."
+      # THE FAILURE IS TAKEN EXPLICITLY, NOT LEFT TO `set -e` (o3d-secops r7 sixth pass, Codex
+      # MEDIUM). A bare `exec {fd}< …` whose redirection fails ends a non-interactive shell only
+      # BECAUSE errexit is on — measured, not assumed: without it bash prints its message, leaves
+      # ${fd} unset and CARRIES ON. Resting a fail-closed guarantee on an ambient shell option is
+      # resting it on something a caller can change and a harness does not share, so the status is
+      # taken here. `||` also suspends errexit for the left-hand command, which is what lets this
+      # `die` be the diagnostic instead of bash's one-liner.
+      exec {fd}< "${base}" || die \
+        "${root} — ${what} — could not be opened to hold a descriptor on it: the open was refused (a permission this run does not have, or a process-wide file-descriptor limit). This run will not carry on identifying it by name. Nothing has been changed."
+      # `-L`, WHICH IS THE ONE PLACE IN THESE SCRIPTS THAT WANTS IT. /proc/self/fd/N is a magic
+      # link, and every other `stat` here is deliberately an lstat — so without `-L` this compares
+      # the inode of the /proc entry against the inode of a directory and never matches, which is
+      # a descriptor silently not taken rather than a refusal. It was written that way first.
+      [[ "$(stat -L -c '%d:%i' "/proc/self/fd/${fd}" 2>/dev/null || true)" == "${answer#*|}" ]] || die \
+        "${root} — ${what} — is not the directory this run had just checked: the entry at that name was replaced between the check and the descriptor this run opened on it. This run refuses rather than holding a descriptor on something else; nothing has been changed."
+      SERVICE_ROOT_FD["${root}"]="${fd}"
+      cd "${saved}" || die "this run could not return to ${saved} after checking ${root}. Nothing further has been changed."
+      return 0
+      ;;
+    absent)    SERVICE_ROOT_APPROVED["${root}"]="absent"       ; return 0 ;;
+    'symbolic link')
+      refuse_symlinked_root "${root}"
+      die "${root} — ${what} — is a symbolic link, so this run stops here rather than creating, entering, migrating into, rsyncing into or chowning whatever it resolves to. The lines above say what to do about it. NOTHING has been created, nothing has been migrated and nothing has been started — this is the FIRST statement in the run that looks at ${root}, so an existing installation is exactly as it was."
+      ;;
+    *)
+      die "${root} — ${what} — is a ${kind}, not a directory. This run will not create anything at that name or write through it. NOTHING has been created, nothing has been migrated and nothing has been started."
+      ;;
+  esac
+}
+
+# CREATE-OR-ACCEPT A ROOT AND STAND INSIDE IT, so that what follows is aimed at an inode rather
+# than a name (o3d-secops r7 second pass, Codex HIGH).
+#
+# THE FINDING THIS ANSWERS. require_real_service_root() above is a SNAPSHOT: it proves what was at
+# the name when it ran and then releases the cwd it walked to. For a root whose parent only root
+# can write, that is the whole answer. For ${LOG_DIR} on Ubuntu it is not — /var/log is
+# `drwxrwxr-x root:syslog` and not sticky, so the `syslog` account may RENAME entries in it, and a
+# rename needs no symlink. Between the gate and section 8 it can move the real log root aside and
+# rename another /var/log subtree into its name; the recursive ownership change over ${LOG_DIR} that used to follow
+# would then transfer that subtree to ${APP_USER}, recursively, and it could be renamed back
+# afterwards carrying the wrong ownership. Nothing a check makes of a PATHNAME can see that.
+#
+# SO THE OPERATION IS AIMED AT A DESCRIPTOR. This walks from `/` (pin_service_root_parent), creates
+# the root with a PLAIN `mkdir` — EEXIST on a planted symlink, where `mkdir -p` would silently work
+# inside its target — lstats what is there when the create fails, refuses a link through the shared
+# refusal, steps in with `cd -P`, and then proves BOTH that the directory it is standing in is the
+# one the entry named AND that its `..` is the parent the walk pinned. It LEAVES THE PROCESS THERE.
+# Section 8 then changes the ownership of `.`, and a rename of the NAME afterwards cannot move it.
+#
+# AND AN EXISTING ROOT MUST BELONG TO root. A directory the attacking account created at the name
+# BEFORE this run passes every structural check — it is a real directory in the right parent — and
+# handing it to ${APP_USER} would be handing them a directory they already chose the contents of.
+# `mkdir` succeeding means this run created it; `mkdir` failing means it must be proved instead,
+# and uid 0 is that proof. It is asked of `.` after the chdir, of an inode this walk has pinned.
+#
+# THE MODE COMES FROM THE UMASK THE CALLER STATES, at creation, and a directory that is already
+# there keeps whatever mode it has: chmod has no --no-dereference on Linux, which is the same
+# reason mkdir_service_subdir() gives.
+enter_service_root() {
+  local root="$1" mask="$2" what="$3" base parent entry kind approved landed fd newfd created=false
+  base="${root##*/}"
+  [[ "${root}" == /* && -n "${base}" && "${base}" != "." && "${base}" != ".." ]] || die \
+    "enter_service_root was asked for '${root}', which is not an absolute path with a nameable last component. This is a bug in this script, not an operator error."
+  # WHAT THE GATE APPROVED, AND A REFUSAL IF IT APPROVED NOTHING. Acting on a root no pre-flight
+  # check has seen would be the defect this whole round is about, one call site over.
+  approved="${SERVICE_ROOT_APPROVED[${root}]-}"
+  fd="${SERVICE_ROOT_FD[${root}]-}"
+  [[ -n "${approved}" ]] || die \
+    "enter_service_root was asked for ${root}, which require_real_service_root() has not approved in this run. This is a bug in this script, not an operator error: the gate is what establishes the identity this function holds the entry to."
+  # CALLED DIRECTLY AND NOT THROUGH `$( )`: the chdir it performs is the pin every step below
+  # depends on, and a command substitution would discard it. See its own comment.
+  pin_service_root_parent "${root}" || die \
+    "${root} — ${what} — could not be resolved from \`/\` without following a symbolic link, or a directory on the way to it changed while this run was walking it. Nothing has been changed."
+  parent="${SERVICE_ROOT_PARENT}"
+  [[ -n "${parent}" ]] || die \
+    "${root} — ${what} — was walked to but its parent could not be identified, so this run cannot prove where it is about to create or enter it. Nothing has been changed."
+  # A PLAIN `mkdir`, not `mkdir -p`: it refuses a name that is already taken instead of working
+  # inside whatever is there. Whether it SUCCEEDED is the fact the continuity check below rests on.
+  if (umask "${mask}"; mkdir "${base}") 2>/dev/null; then
+    created=true
+  fi
+  # CONTINUITY FROM THE GATE, WHICH IS WHAT OWNERSHIP WAS STANDING IN FOR (o3d-secops r7 third
+  # pass, Codex HIGH). An earlier draft required the root to be owned by root. That is wrong twice
+  # over: the recursive chown below hands ${DATA_DIR} and ${LOG_DIR} THEMSELVES to ${APP_USER}, so
+  # the check refused every upgrade after the first — and root ownership does not identify anything
+  # anyway, since a group-writable /var/log lets another account rename a DIFFERENT root-owned
+  # subtree into the name. The question is not who owns it; it is whether it is the entry the gate
+  # approved.
+  if [[ "${approved}" == "absent" ]]; then
+    if ! ${created}; then
+      # A FAILED `mkdir` HAS TWO MEANINGS AND THEY GET DIFFERENT SENTENCES. If the name is still
+      # free the filesystem refused us — read-only, full, or a permission this run does not have —
+      # and telling that operator somebody planted a directory would send them hunting for an
+      # attacker that is not there.
+      entry="$(LC_ALL=C stat -c '%F|%d:%i' "${base}" 2>/dev/null || true)"
+      [[ -n "${entry}" ]] || die \
+        "${root} — ${what} — could not be created. The name is still free, so this is the filesystem refusing: a read-only mount, a full disk, or a permission this run does not have. Nothing has been changed."
+      die \
+        "${root} — ${what} — did not exist when this run checked it at pre-flight and something has created it since. This run will not adopt a directory it did not make at that name — on a parent another account can write, that entry is theirs and its contents are whatever they chose. Remove it and run the installer again; nothing has been changed."
+    fi
+  else
+    ! ${created} || die \
+      "${root} — ${what} — existed when this run checked it at pre-flight and does not now: it was removed while this installation was running. This run refuses rather than carrying on against a directory that is not the one it approved. Nothing has been changed."
+  fi
+  entry="$(LC_ALL=C stat -c '%F|%d:%i' "${base}" 2>/dev/null || true)"
+  kind="${entry%%|*}"
+  if [[ "${kind}" != "directory" ]]; then
+    if [[ "${kind}" == "symbolic link" ]]; then
+      refuse_symlinked_root "${root}"
+    fi
+    die "${root} — ${what} — is a ${kind:-missing path}, not a directory, so this run will not create anything at that name or write through it. Nothing has been changed."
+  fi
+  # THE NAME MUST STILL LEAD TO THE APPROVED ENTRY, asked here — before this process goes anywhere —
+  # because it is a statement about the DEPLOYMENT and not about this operation: a root renamed
+  # aside and replaced leaves the service, the crontab and logrotate pointing at the replacement,
+  # and a run that quietly chowned the old inode and carried on would have made that coherent-
+  # looking and wrong.
+  if [[ "${approved}" != "absent" ]]; then
+    [[ "${entry#*|}" == "${approved}" ]] || die \
+      "${root} — ${what} — is not the directory this run approved at pre-flight: the entry at that name was replaced between the two. On a parent another account can write — /var/log is group-writable on some distributions — that takes a rename and nothing else, and every other check here passes on the replacement. This run refuses rather than writing into it; nothing has been changed."
+  fi
+  # ENTERED THROUGH THE DESCRIPTOR THE GATE OPENED, where there is one (o3d-secops r7 fourth pass,
+  # Codex HIGH). `/proc/self/fd/N` is resolved by the kernel to the OPEN FILE, not to a pathname, so
+  # a rename cannot move it and a delete-and-recreate that recycles the inode cannot impersonate it.
+  # The entry check above has already established that the NAME still leads here, which is the other
+  # half: without it this would happily chown a directory the deployment no longer refers to.
+  # A MISSING DESCRIPTOR IS A REFUSAL, NOT PERMISSION TO ENTER BY NAME (o3d-secops r7 fifth pass,
+  # Codex HIGH). The gate is required to have taken one — it now DIES on a host with no /proc
+  # rather than warning and going on (r8 thirteenth pass, Codex MEDIUM) — so its absence here means
+  # a bug in this script or a run that has been downgraded, and entering by name on the strength of
+  # a `dev:ino` is exactly the state the descriptor exists to leave.
+  #
+  # AND THERE IS NO BY-NAME BRANCH LEFT TO FALL INTO. There used to be one, guarded by
+  # `[[ -d /proc/self/fd ]]`, for the host the gate had only warned about; with the gate refusing
+  # that host the branch was unreachable in a real run and reachable in a mutated one, which is the
+  # worst of both. The condition that decides how this enters is now the descriptor itself.
+  if [[ "${approved}" == "absent" ]]; then
+    # THIS RUN'S OWN `mkdir` MADE IT, a moment ago, in the parent this walk pinned — there is no
+    # earlier descriptor to enter through, and the inode and `..` checks below are what establish
+    # that the name still leads to what was created. The descriptor is opened afterwards, for the
+    # calls that come later.
+    cd -P "${base}" 2>/dev/null || die \
+      "${root} — ${what} — could not be entered after this run created it. Nothing has been changed."
+  else
+    [[ -n "${fd}" ]] || die \
+      "${root} — ${what} — has no descriptor from this run's pre-flight check, and every supported host has one. This run will not fall back to entering it by name: that is the weaker identity the descriptor replaced. Nothing has been changed."
+    cd "/proc/self/fd/${fd}" 2>/dev/null || die \
+      "${root} — ${what} — could not be entered through the descriptor this run opened for it at pre-flight; the directory it names has been removed. Nothing has been changed."
+  fi
+  # THE TWO IDENTITY CHECKS, of `.` and of `..`, both answered by the kernel for the inode this
+  # process is inside rather than by re-resolving a name.
+  landed="$(stat -c '%d:%i' . 2>/dev/null || true)"
+  [[ -n "${landed}" && "${landed}" == "${entry#*|}" ]] || die \
+    "${root} — ${what} — is not the directory this run had just created or accepted: it was replaced between the check and the step into it. This run refuses rather than following it; nothing has been changed."
+  [[ "$(stat -c '%d:%i' .. 2>/dev/null || true)" == "${parent}" ]] || die \
+    "${root} — ${what} — is not in the directory this run walked to: it was replaced between the check and the step into it. This run refuses rather than following it; nothing has been changed."
+  if [[ "${approved}" == "absent" ]]; then
+    # Created by THIS run's `mkdir`, so it is ours. Record what it made — and open a descriptor on
+    # it — because the next call for the same root (the ownership change below is one) must be held
+    # to this same directory, and by then the name is no more trustworthy than any other.
+    SERVICE_ROOT_APPROVED["${root}"]="${landed}"
+    # AND THE DESCRIPTOR ON IT IS MANDATORY HERE TOO (o3d-secops r7 fifth pass, Codex HIGH), with
+    # no `[[ -d /proc/self/fd ]]` around it any more (r8 thirteenth pass, Codex MEDIUM): a root this
+    # run created and could not hold open is a root the next call would have to reach by name, and
+    # the gate has already refused the host that has no /proc to name it with.
+    exec {newfd}< . || die \
+      "${root} — ${what} — was created by this run but could not be opened to hold a descriptor on it: the open was refused (a permission this run does not have, or a process-wide file-descriptor limit). The calls that follow would have to reach it by name, which is the weaker identity this replaced, so this run stops instead. Nothing further has been changed."
+    SERVICE_ROOT_FD["${root}"]="${newfd}"
+  else
+    # AND IT IS THE VERY ENTRY THE GATE APPROVED. A rename in a group-writable parent needs no
+    # symlink and no privilege, and every structural check above passes on the replacement: it is a
+    # real directory, in the right parent, and its `..` is correct. Only its identity differs.
+    #
+    # WHAT A dev:ino DOES NOT PROVE, stated rather than glossed: inode numbers are REUSED. An
+    # attacker who removes the approved root and gets the filesystem to hand the same inode back
+    # to a directory of their own would pass this. That is not a race they can aim — the allocator
+    # chooses, not they — and it costs them the log directory, which is noisy; the alternative is
+    # to hold an open descriptor from pre-flight to section 8, through the `$( )` the gate runs in
+    # and across every intervening command, which bash cannot do without /proc pathnames that
+    # reintroduce a name. The bound here is the same one publish_durable_file() lives with.
+    [[ "${landed}" == "${approved}" ]] || die \
+      "${root} — ${what} — is not the directory this run approved at pre-flight: the entry at that name was replaced between the two. On a parent another account can write — /var/log is group-writable on some distributions — that takes a rename and nothing else, and every other check here passes on the replacement. This run refuses rather than writing into it; nothing has been changed."
+  fi
+}
