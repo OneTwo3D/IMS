@@ -76,7 +76,7 @@ export async function confirmAssertedUnearnedReversal(
   const { client, settings } = deps
   const stated = typeof input.amount === 'number' ? input.amount : Number(String(input.amount).trim())
   if (!Number.isFinite(stated) || stated < 0) {
-    return { ok: false, code: 'AMOUNT_INVALID', error: 'Enter the unearned revenue amount the journal carries in Xero, as a number.' }
+    return { ok: false, code: 'AMOUNT_INVALID', error: 'The amount must be a number: the unearned revenue the journal carries in Xero.' }
   }
   const row = await client.accountingSyncLog.findUnique({
     where: { id: input.syncLogId },
@@ -88,13 +88,13 @@ export async function confirmAssertedUnearnedReversal(
   }
   const queued = unearnedReversalDebit(row, settings.unearnedRevenueAccount)
   if (queued == null) {
-    return { ok: false, code: 'UNREADABLE', error: 'This journal has no readable lines and no preserved account summary, so there is no figure to confirm against. Reconcile it in the ledger by hand.' }
+    return { ok: false, code: 'UNREADABLE', error: 'This journal has no readable lines and no preserved account summary, so there is no figure to confirm against and it cannot be confirmed from here.' }
   }
   if (Math.abs(round2(queued) - round2(stated)) > 0.005) {
     return {
       ok: false,
       code: 'AMOUNT_MISMATCH',
-      error: `The unearned revenue debit IMS queued for this journal is £${round2(queued).toFixed(2)}, not £${round2(stated).toFixed(2)}. Nothing was confirmed: reconcile the journal in Xero with what IMS holds first (the hold exists to catch exactly this).`,
+      error: `The unearned revenue debit IMS queued for this journal is £${round2(queued).toFixed(2)}, not £${round2(stated).toFixed(2)}. Nothing was confirmed: the journal in Xero and the figure IMS holds disagree, which is exactly what the hold exists to catch.`,
     }
   }
 

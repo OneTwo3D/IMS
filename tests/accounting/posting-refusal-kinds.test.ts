@@ -125,6 +125,8 @@ const DYNAMIC_FACADE_POSTINGS: Record<string, Array<[string, string]>> = {
   // `ledger.account(sync, await queueAccountingSync({ ...sync, chartConnector }))` — the refund's staged
   // syncs (refund-service.ts): its COGS reversal and unearned-revenue reversal.
   'app/actions/sales.ts': [['COGS_REVERSAL', 'SalesOrderRefund'], ['UNEARNED_REV_REVERSAL', 'SalesOrderRefund']],
+  // The release of an unearned reversal a refund parked on an operator-asserted journal (confirmAssertedUnearnedReversalAction): the same posting as the refund's own.
+  'app/actions/accounting-journal-confirmation.ts': [['UNEARNED_REV_REVERSAL', 'SalesOrderRefund']],
 }
 
 test('[o3d-j625 r6 H4] every posting an enqueue can record a refusal for has a kind to record it under', () => {
