@@ -166,6 +166,9 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
   const connection = await captureXeroConnection()
   if (connection === null) throw new XeroTaxRateListRefusedError('no Xero organisation is connected')
 
+  // The monotonic read stamp: taken BEFORE the GET, it is the stored list's fetchedAt and the stamp of the success time, and it is
+  // what orders overlapping sweeps (the store refuses a replacement by a read that started before the stored one).
+  const readStartedAt = new Date()
   const body = await fetchXeroTaxRatesBody()
   const parsed = parseXeroTaxRateList(body)
   if (!parsed.ok) {
@@ -266,15 +269,21 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
   // duration-independent (no activity-log time-window heuristic) and fully
   // replaced each run, so a fixed rate drops out on the next completed sweep.
   const snapshot = JSON.stringify(buildDriftSnapshot(result))
-  const checkedAt = new Date()
+  const checkedAt = readStartedAt
+  let staleRefusal: { storedFetchedAt: Date } | null = null
   const fenced = await withXeroConnectionFence(connection, async (tx) => {
+    // The master list and its header FIRST: a read older than the stored list is refused, and then nothing of this sweep (snapshot
+    // or stamp) is written. Any failure still rolls ALL of it back.
+    const replaced = await replaceXeroTaxRateList(tx, { tenantId: connection.tenantId, fetchedAt: checkedAt, rows: fetchedRows })
+    if (!replaced.stored) {
+      staleRefusal = { storedFetchedAt: replaced.storedFetchedAt }
+      return
+    }
     await tx.setting.upsert({
       where: { key: TAX_RATE_DRIFT_SNAPSHOT_SETTING },
       create: { key: TAX_RATE_DRIFT_SNAPSHOT_SETTING, value: snapshot },
       update: { value: snapshot },
     })
-    // The master list and its header, replaced in this same transaction (any failure rolls ALL of it back).
-    await replaceXeroTaxRateList(tx, { tenantId: connection.tenantId, fetchedAt: checkedAt, rows: fetchedRows })
     // Advance last-checked only after the snapshot AND the list have persisted (same transaction, written last), so the
     // reader's freshness/staleness guard never treats a stale snapshot or a stale list as current.
     await tx.setting.upsert({
@@ -284,6 +293,20 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
     })
   })
   if (!fenced.ok) console.warn(`[xero] tax-rate drift snapshot and list discarded: ${fenced.error}`)
+  const refusal = staleRefusal as { storedFetchedAt: Date } | null
+  if (fenced.ok && refusal !== null) {
+    // An overlapping sweep that read later has already stored a newer list. Say so (it is not an error: the stored list is current).
+    console.warn(`[xero] tax-rate list from the read started ${readStartedAt.toISOString()} not stored: a list from a later read (${refusal.storedFetchedAt.toISOString()}) is already stored`)
+    await logActivity({
+      entityType: 'SYSTEM',
+      entityId: 'xero-tax-rate-list',
+      action: 'xero_tax_rate_list_stale_read_refused',
+      tag: 'accounting',
+      level: 'WARNING',
+      description: 'A Xero tax-rate sweep overlapped a later one and its older read was not stored (the newer stored list, snapshot and stamp are unchanged)',
+      metadata: { readStartedAt: readStartedAt.toISOString(), storedFetchedAt: refusal.storedFetchedAt.toISOString() },
+    })
+  }
 
   return result
 }

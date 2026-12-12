@@ -315,3 +315,41 @@ test('the database refuses what the store never writes: a blank organisation, a 
   await assert.rejects(deps.db.xeroTaxRateList.create({ data: header }), /Unique constraint/, 'one header per (connector, organisation)')
   await wipe(deps)
 })
+
+// [mutation: the store's older-read refusal removed / the stamp taken after the GET instead of before it]
+test('OVERLAPPING SWEEPS: an older read that commits last is refused; the newer list, header, snapshot and stamp stay (and a later sweep still stores)', { skip: !RUN }, async () => {
+  const deps = await loadDeps()
+  const run = randomUUID().slice(0, 8)
+  await wipe(deps)
+  await bindTo(deps, `tenant-A-${run}`, run)
+  await deps.db.activityLog.deleteMany({ where: { action: 'xero_tax_rate_list_stale_read_refused' } })
+
+  // Sweep A starts first and its GET is held open; sweep B starts later, reads a NEWER list and commits first.
+  let releaseA!: () => void
+  const aHeld = new Promise<void>((resolve) => { releaseA = resolve })
+  let aInFetch!: () => void
+  const aStarted = new Promise<void>((resolve) => { aInFetch = resolve })
+  fetchHook = async () => { aInFetch(); await aHeld; return goodBody('OLD1') }
+  const sweepA = deps.drift.runXeroTaxRateDriftSweep()
+  await aStarted
+  await new Promise((resolve) => setTimeout(resolve, 15)) // a later read-start instant
+  setBody(goodBody('NEW1', 'NEW2'))
+  await deps.drift.runXeroTaxRateDriftSweep()
+  const afterB = await state(deps)
+  assert.equal(await deps.db.xeroTaxRate.count(), 2, 'the newer list is stored')
+
+  releaseA()
+  await sweepA // refused, logged, not thrown
+  assert.equal(await state(deps), afterB, 'the older read changed nothing: rows, header, snapshot and stamp are the newer sweep\'s')
+  assert.deepEqual((await deps.db.xeroTaxRate.findMany({ orderBy: { taxType: 'asc' } })).map((r) => r.taxType), ['NEW1', 'NEW2'])
+  const logs = await deps.db.activityLog.findMany({ where: { action: 'xero_tax_rate_list_stale_read_refused' } })
+  assert.equal(logs.length, 1, 'the refusal is recorded, not swallowed')
+  assert.equal((await readSection(deps) as { state: string }).state, 'proven')
+
+  // CONTROL: a later, non-overlapping sweep stores as ever.
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  setBody(goodBody('NEXT1'))
+  await deps.drift.runXeroTaxRateDriftSweep()
+  assert.deepEqual((await deps.db.xeroTaxRate.findMany()).map((r) => r.taxType), ['NEXT1'])
+  await deps.db.activityLog.deleteMany({ where: { action: 'xero_tax_rate_list_stale_read_refused' } })
+})
