@@ -29,7 +29,7 @@ setup() {
   mkdir -p "$T/log"; export IMS_CRON_LOG_DIR="$T/log"
   mkdir -p "$STUB/containers" "$STUB/migs" "$STUB/unhealthy" "$T/etc" "$T/state" "$T/deploy" "$T/nginx" "$T/crond"
   : > "$STUB/calls.log"
-  printf 'DATABASE_URL=postgresql://u:%s@127.0.0.1:5432/ims\nCRON_SECRET=x\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\n' "$PW" > "$T/etc/ims.env"
+  printf 'DATABASE_URL=postgresql://u:%s@127.0.0.1:5432/ims\nCRON_SECRET=x\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\n' "$PW" > "$T/etc/ims.env"
   chmod 600 "$T/etc/ims.env"; echo 'CRON_SECRET=x' > "$T/etc/cron.env"; chmod 600 "$T/etc/cron.env"
   export IMS_ENV_FILE="$T/etc/ims.env" IMS_CRON_ENV_FILE="$T/etc/cron.env" IMS_STATE_DIR="$T/state" IMS_DEPLOY_DIR="$T/deploy" \
          IMS_UPSTREAM_FILE="$T/nginx/ims-upstream.conf" IMS_CROND_DIR="$T/crond" IMS_DEPLOY_NO_ROOT_CHECK=1 IMS_HC_BIN="$T/none" \
@@ -261,6 +261,44 @@ t_deploy_refuses_a_producer_hold_that_is_not_exactly_all() {
   [ "$rc" != 0 ] || fail "deploy ran without PRODUCER_HOLD_ENFORCED_DESTINATIONS"
   grep -q PRODUCER_HOLD_ENFORCED_DESTINATIONS "$T/out" || fail "the message does not name the setting"
   log_lacks '^docker (pull|run)'
+}
+
+set_role() { grep -v '^IMS_INSTANCE_ROLE' "$IMS_ENV_FILE" > "$T/e"; cat "$T/e" > "$IMS_ENV_FILE"; [ "$#" = 0 ] || printf 'IMS_INSTANCE_ROLE=%s\n' "$1" >> "$IMS_ENV_FILE"; }
+
+t_deploy_and_rollback_refuse_an_absent_or_unknown_instance_role() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  for v in prod 'production,stage' 'live'; do
+    : > "$STUB/calls.log"; set_role "$v"
+    deploy "$B"
+    [ "$rc" != 0 ] || fail "deploy accepted IMS_INSTANCE_ROLE='$v'"
+    grep -q IMS_INSTANCE_ROLE "$T/out" || fail "the message does not name the setting"
+    log_lacks '^docker (pull|run)'
+    eq "$(container_running ims-blue)" 1 "nothing may change for '$v'"
+  done
+  : > "$STUB/calls.log"; set_role   # missing entirely
+  deploy "$B"
+  [ "$rc" != 0 ] || fail "deploy ran without IMS_INSTANCE_ROLE"
+  grep -q 'does not set IMS_INSTANCE_ROLE' "$T/out" || fail "the message does not say the role is missing"
+  log_lacks '^docker (pull|run)'
+  seed_active green "$B"; seed_stopped blue "$A"
+  rollback
+  [ "$rc" != 0 ] || fail "rollback ran without IMS_INSTANCE_ROLE"
+  log_lacks '^docker (start|run)'
+}
+
+t_deploy_accepts_every_known_instance_role() {
+  for v in production stage development e2e ' Production '; do
+    seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1; : > "$STUB/calls.log"
+    echo "$A blue" > "$IMS_DEPLOY_DIR/current"; rm -f "$IMS_DEPLOY_DIR/previous"
+    set_role "$v"; deploy "$B"
+    eq "$rc" 0 "deploy with role '$v': $(tail -n 3 "$T/out")"
+    seed_active blue "$A"; rm -f "$STUB/containers/ims-green"
+  done
+}
+
+t_env_template_declares_the_instance_role() {
+  local tpl="$HERE/../host/ims.env.template"
+  eq "$(grep -c '^IMS_INSTANCE_ROLE=production$' "$tpl")" 1 "IMS_INSTANCE_ROLE lines in the template"
 }
 
 t_deploy_accepts_all_and_trims_whitespace() {
@@ -761,6 +799,57 @@ t_cron_render_adds_heartbeat_flags_only_when_the_env_file_asks() {
   rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
   eq "$rc" 0 "render, heartbeats 1 with a prefix"
   log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --heartbeats --heartbeat-prefix ims-x- --base-url'
+}
+
+t_cron_render_heartbeat_flag_accepts_the_same_set_as_the_app_and_refuses_the_rest() {
+  seed_active blue "$A"
+  export IMS_WRAPPER_TEST_ROOT="$T/wroot"; mkdir -p "$T/wroot/usr/local/bin"
+  printf '#!/bin/sh\n' > "$T/wroot/usr/local/bin/o3d-hc"; chmod 0755 "$T/wroot/usr/local/bin/o3d-hc"
+  local v
+  for v in 1 true TRUE yes ' Yes '; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    eq "$rc" 0 "flag '$v' must turn heartbeats on"
+    log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --heartbeats --base-url'
+  done
+  for v in 0 false No ''; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    eq "$rc" 0 "flag '$v' must be off"
+    log_lacks 'render-managed-crontab.mjs.*--heartbeat'
+  done
+  # Anything else refuses and leaves the live crontab alone.
+  printf 'old\n' > "$IMS_CROND_DIR/onetwo3d-ims"
+  for v in on enable 2 ture; do
+    : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
+    rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] || fail "flag '$v' must be refused"
+    grep -q 'IMS_CRON_HEARTBEATS in .* must be one of 1, true, yes, 0, false, no' "$T/out" || fail "flag '$v': no clear error"
+    eq "$(cat "$IMS_CROND_DIR/onetwo3d-ims")" old "flag '$v': the live crontab must be untouched"
+    log_lacks 'render-managed-crontab'
+  done
+  # An invalid prefix with heartbeats on refuses; with heartbeats off it is ignored.
+  printf 'IMS_CRON_HEARTBEATS=1\nIMS_CRON_HEARTBEATS_PREFIX=Bad Prefix\n' >> "$IMS_ENV_FILE"
+  : > "$STUB/calls.log"
+  rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] || fail "an invalid prefix with heartbeats on must be refused"
+  grep -q 'IMS_CRON_HEARTBEATS_PREFIX .* is not a valid prefix' "$T/out" || fail "invalid prefix: no clear error"
+  eq "$(cat "$IMS_CROND_DIR/onetwo3d-ims")" old "invalid prefix: the live crontab must be untouched"
+  log_lacks 'render-managed-crontab'
+  printf 'IMS_CRON_HEARTBEATS=0\n' >> "$IMS_ENV_FILE"
+  rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+  eq "$rc" 0 "an invalid prefix is ignored while heartbeats are off"
+}
+
+t_the_flag_values_lib_sh_accepts_are_the_ones_the_app_parser_accepts() {
+  local ts="$BIN/../../lib/ops/cron-heartbeats.ts" on off
+  on="$(sed -n "s/^export const HEARTBEAT_FLAG_ON = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ," )"
+  off="$(sed -n "s/^export const HEARTBEAT_FLAG_OFF = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ,")"
+  [ -n "$on" ] && [ -n "$off" ] || fail "could not read the flag sets from cron-heartbeats.ts"
+  eq "$on" "1trueyes" "app 'on' set"
+  eq "$off" "0falseno" "app 'off' set"
+  grep -qF '1|true|yes) echo on' "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'on' set differs from the app"
+  grep -qF "0|false|no|'') echo off" "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'off' set differs from the app"
 }
 
 t_the_checked_wrapper_path_is_the_one_the_renderer_emits() {

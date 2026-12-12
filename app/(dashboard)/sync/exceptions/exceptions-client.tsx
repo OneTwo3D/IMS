@@ -11,6 +11,8 @@ import {
   ACCOUNTING_POSTING_HAND_POST_CLAIM_STALE_NOTE,
   ACCOUNTING_POSTING_REFUSAL_RESOLVED_DETAIL,
   ACCOUNTING_POSTING_REFUSAL_SECTION_DETAIL,
+  UNMARK_HANDLED_WARNING,
+  UNMARKED_TOAST,
 } from '@/lib/domain/accounting/posting-refusal-copy'
 import {
   claimWarningFor,
@@ -55,6 +57,7 @@ import {
   claimAccountingPostingRefusalForHandPostingAction,
   listAccountingHandPostClaimsAction,
   markAccountingPostingRefusalHandledAction,
+  unmarkAccountingPostingRefusalHandledAction,
   releaseAccountingPostingRefusalHandPostClaimAction,
   endHeldMaintenanceWindow,
   recordWithdrawnDespatch,
@@ -126,6 +129,8 @@ export function ExceptionsClient({ data }: Props) {
   // o3d-j625 r6 (review H4): the MANUAL-ONLY refusal being marked handled, and the operator's note.
   const [markingRefusal, setMarkingRefusal] = useState<{ id: string; label: string; input: HandPostInput } | null>(null)
   const [markingNote, setMarkingNote] = useState('')
+  // Owner ruling Q5: the marked-handled refusal being unmarked (confirmation dialog).
+  const [unmarkingRefusal, setUnmarkingRefusal] = useState<{ id: string; label: string } | null>(null)
   /**
    * o3d-j625 r16 (Codex round 15, HIGH 1): the two halves of settling a posting by hand that are NOT the
    * acknowledgement — taking it (which is what stops IMS queueing it) and giving it back.
@@ -321,6 +326,30 @@ export function ExceptionsClient({ data }: Props) {
                 }}
               >
                 <CheckCircle2 className="h-3 w-3 mr-1" />Mark as handled
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+      {unmarkingRefusal ? (
+        <Dialog open onOpenChange={() => { if (!isPending) setUnmarkingRefusal(null) }}>
+          <DialogContent showCloseButton={false} className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Unmark {unmarkingRefusal.label}</DialogTitle>
+            </DialogHeader>
+            <p className="text-sm text-muted-foreground">{UNMARK_HANDLED_WARNING}</p>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={isPending} onClick={() => setUnmarkingRefusal(null)}>Cancel</Button>
+              <Button
+                type="button"
+                disabled={isPending}
+                onClick={() => {
+                  const target = unmarkingRefusal
+                  runAction(() => unmarkAccountingPostingRefusalHandledAction(target.id), UNMARKED_TOAST)
+                  setUnmarkingRefusal(null)
+                }}
+              >
+                <RotateCcw className="h-3 w-3 mr-1" />Unmark
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -1698,6 +1727,7 @@ export function ExceptionsClient({ data }: Props) {
                 <TableHead>Resolved</TableHead>
                 <TableHead>How</TableHead>
                 <TableHead>Note</TableHead>
+                <TableHead className="w-28" />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1713,6 +1743,19 @@ export function ExceptionsClient({ data }: Props) {
                   </TableCell>
                   {/* Rendered as a text node, so React escapes it — the note is operator input. */}
                   <TableCell className="text-xs text-muted-foreground">{row.resolutionNote ?? '—'}</TableCell>
+                  <TableCell className="text-right">
+                    {row.resolution === 'handled_manually' ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isPending}
+                        onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}` })}
+                      >
+                        <RotateCcw className="h-3 w-3 mr-1" />Unmark
+                      </Button>
+                    ) : null}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

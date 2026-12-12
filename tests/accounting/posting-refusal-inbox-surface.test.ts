@@ -1275,6 +1275,10 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
   assert.equal((mark.match(/handPostClaimedAt: null,\n\s+handPostClaimedBy: null,/g) ?? []).length, 3,
     'exactly three writes give the claim back: the release and the mark\'s two exits')
 
+  // THE UNMARK's one write reopens only a row resolved as handled_manually — a resolved row cannot hold a claim — and TAKES the claim for the unmarker (so IMS keeps standing back).
+  assert.match(mark, /where: \{ id: row\.id, resolvedAt: \{ not: null \}, resolution: 'handled_manually' \}/, 'the unmark reopens only a row that is marked handled')
+  assert.match(mark.slice(mark.indexOf('export async function unmarkPostingHandled')), /handPostClaimedAt: now,\s+handPostClaimedBy: params\.userId,/, 'and the unmark reopens it CLAIMED by the unmarker')
+
   // THE DEFERRAL bump requires a live claim by construction.
   const suppression = await readFile(path.join(root, 'lib/domain/accounting/posting-suppression.ts'), 'utf8')
   assert.match(suppression, /where: \{ \.\.\.key, resolvedAt: null, handPostClaimedAt: \{ not: null \} \}/,

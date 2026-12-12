@@ -11,7 +11,8 @@ import {
   HEARTBEAT_WRAPPER_PATH,
   heartbeatWrapperProblem,
   heartbeatCheckSlug,
-  resolveHeartbeatsFromEnv,
+  parseHeartbeatFlag,
+  resolveHeartbeatConfig,
   unwrapJobLine,
   wrapJobCommand,
 } from '../../lib/ops/cron-heartbeats.ts'
@@ -45,7 +46,7 @@ test('OFF is byte-identical to the pre-heartbeat output (renderer, generator, an
   assert.equal(renderCronD(null), SNAPSHOT.a)
   assert.equal(literalBlock(null), SNAPSHOT.b)
   assert.equal(buildOtiCrontabBlock({ jobs: JOBS, settings: new Map(), secretRef: { kind: 'literal', secret: 'abc123' }, baseUrl: 'https://s.example.com', logPath: '/var/log/x.log' }).ok, true)
-  assert.equal(resolveHeartbeatsFromEnv({}), null)
+  assert.deepEqual(resolveHeartbeatConfig({}), { ok: true, heartbeats: null })
 })
 
 test('ON wraps every job line, the command is carried unchanged and the secret stays off the argv', () => {
@@ -100,11 +101,45 @@ test('the production reader and the stage verdict: each of the four form combina
 
 test('the environment decides when the option is left to the default (reader inside the container)', () => {
   const containerEnv = { IMS_CRON_HEARTBEATS: '1', IMS_SCHEDULER_CRONTAB_FILE: '/etc/cron.d/onetwo3d-ims', IMS_SCHEDULER_CRONTAB_FORMAT: 'cron.d' }
-  assert.deepEqual(resolveHeartbeatsFromEnv(containerEnv), ON)
-  assert.deepEqual(resolveHeartbeatsFromEnv({ IMS_CRON_HEARTBEATS: '1' }), STAGE)
-  assert.deepEqual(resolveHeartbeatsFromEnv({ IMS_CRON_HEARTBEATS: 'true', IMS_CRON_HEARTBEATS_PREFIX: 'ims-x-' }), { slugPrefix: 'ims-x-' })
-  assert.equal(resolveHeartbeatsFromEnv({ IMS_CRON_HEARTBEATS: '1', IMS_CRON_HEARTBEATS_PREFIX: 'Bad Prefix' }), null)
-  assert.equal(resolveHeartbeatsFromEnv({ IMS_CRON_HEARTBEATS: '0' }), null)
+  assert.deepEqual(resolveHeartbeatConfig(containerEnv), { ok: true, heartbeats: ON })
+  assert.deepEqual(resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '1' }), { ok: true, heartbeats: STAGE })
+  assert.deepEqual(resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: 'true', IMS_CRON_HEARTBEATS_PREFIX: 'ims-x-' }), { ok: true, heartbeats: { slugPrefix: 'ims-x-' } })
+  assert.deepEqual(resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '0' }), { ok: true, heartbeats: null })
+})
+
+test('the flag parser: 1/true/yes on, 0/false/no/empty off (trimmed, any case), everything else is an error', () => {
+  for (const on of ['1', 'true', 'TRUE', ' Yes ', 'yes']) assert.deepEqual(parseHeartbeatFlag(on), { ok: true, on: true }, on)
+  for (const off of ['0', 'false', 'No', '', '  ', undefined]) assert.deepEqual(parseHeartbeatFlag(off), { ok: true, on: false }, String(off))
+  for (const bad of ['on', 'ture', '2', 'enabled', '1 0']) {
+    const r = parseHeartbeatFlag(bad)
+    assert.equal(r.ok, false, bad)
+    assert.match(r.ok ? '' : r.error, /IMS_CRON_HEARTBEATS must be one of 1, true, yes, 0, false, no/)
+  }
+})
+
+test('a misconfiguration is refused, never ignored: bad flag, and an invalid prefix while heartbeats are on', () => {
+  const badFlag = resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: 'maybe' })
+  assert.equal(badFlag.ok, false)
+  const badPrefix = resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '1', IMS_CRON_HEARTBEATS_PREFIX: 'Bad Prefix' })
+  assert.equal(badPrefix.ok, false)
+  assert.match(badPrefix.ok ? '' : badPrefix.error, /IMS_CRON_HEARTBEATS_PREFIX "Bad Prefix" is not a valid prefix.*NOT written/)
+  // Off: the prefix is not consulted.
+  assert.deepEqual(resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '0', IMS_CRON_HEARTBEATS_PREFIX: 'Bad Prefix' }), { ok: true, heartbeats: null })
+  // The generator and the stage writer's block builder refuse instead of emitting plain lines.
+  const saved = { f: process.env.IMS_CRON_HEARTBEATS, p: process.env.IMS_CRON_HEARTBEATS_PREFIX }
+  try {
+    process.env.IMS_CRON_HEARTBEATS = '1'
+    process.env.IMS_CRON_HEARTBEATS_PREFIX = 'NOPE'
+    const block = buildOtiCrontabBlock({ jobs: JOBS, settings: new Map(), secretRef: { kind: 'literal', secret: 'abc123' }, baseUrl: 'https://s.example.com', logPath: '/var/log/x.log' })
+    assert.equal(block.ok, false)
+    assert.match(block.ok ? '' : block.error, /not a valid prefix/)
+  } finally {
+    if (saved.f === undefined) delete process.env.IMS_CRON_HEARTBEATS; else process.env.IMS_CRON_HEARTBEATS = saved.f
+    if (saved.p === undefined) delete process.env.IMS_CRON_HEARTBEATS_PREFIX; else process.env.IMS_CRON_HEARTBEATS_PREFIX = saved.p
+  }
+})
+
+test('the environment decides when the option is left to the default (generator)', () => {
   const saved = process.env.IMS_CRON_HEARTBEATS
   try {
     process.env.IMS_CRON_HEARTBEATS = '1'

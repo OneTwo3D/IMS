@@ -304,16 +304,17 @@ use a Xero token it already has. This is the state the e2e rig was in when it in
 organisation — 553 objects, 150 invoices, 14 payments, over eleven days — and "nothing is configured"
 must not read as "any ledger is allowed".
 
-- **"Not production" means** `NODE_ENV` is anything other than `production` (including absent), **or**
-  `E2E_TEST_MODE=1`. Both signals are needed: the full-chain rig serves a production build, so `NODE_ENV`
-  reads `production` there and only the e2e flag distinguishes it.
+- **"Not production" means** the instance has not declared `IMS_INSTANCE_ROLE=production`: it declares
+  `stage`, `development` or `e2e`, names an unknown role, or declares nothing at all — **or** `E2E_TEST_MODE=1`.
+  `NODE_ENV` is not consulted: the build sets it, so a stage server and the full-chain rig serve a production
+  build and read `production` there too.
 - **What clears it:** any one of `XERO_ALLOWED_TENANT_IDS`, `XERO_BLOCKED_TENANT_IDS`,
   `XERO_REQUIRE_DEMO_ORG=true` (or the deprecated `XERO_TENANT_ID`).
 - **What does not:** `XERO_ALLOWED_TENANT_NAMES`. A Xero organisation name can be changed at any time by
   whoever administers it, so a name check is satisfied by a rename — the same reason a name can never
   widen an id list.
 - **Production is exempt**, because production is the organisation every other instance is being kept
-  away from. If a real production server hits this refusal, the fix is `NODE_ENV=production` in its
+  away from. If a real production server hits this refusal, the fix is `IMS_INSTANCE_ROLE=production` in its
   `.env` (with `E2E_TEST_MODE` unset), not a weaker guard.
 - **There is no switch that turns it off.** Every way out names an organisation or a kind of
   organisation, so performing the remedy leaves a record of which ledger the instance was pointed at.

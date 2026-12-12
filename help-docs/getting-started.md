@@ -65,7 +65,7 @@ The sidebar organises the system into sections:
 | Section | Purpose |
 |---|---|
 | **Dashboard** | KPIs, charts, and operational summaries |
-| **Inventory** | **Products** (the catalogue, stock levels and product details) and **HS Code Review** (customs-code suggestions to approve; needs permission to edit products) |
+| **Inventory** | **Products** (the catalogue, stock levels and product details). Users who can edit products also get an **HS codes to review** button on the Products page, which opens the customs-code suggestions to approve |
 | **Stock Control** | **Stock Adjustments**, **Warehouse Transfers** and **Stock Counts** |
 | **Purchases** | **Purchase Orders** and **Suppliers** |
 | **Sales** | **Sales Orders** and **Customers** (allocation, shipments and fulfilment are on the order) |

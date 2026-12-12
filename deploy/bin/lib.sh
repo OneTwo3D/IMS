@@ -334,6 +334,18 @@ env_value() { # <NAME> -> the value of the LAST NAME=value line (docker --env-fi
   printf '%s\n' "${line#*=}"
 }
 
+# heartbeats_flag <raw>: prints on/off for 1|true|yes / 0|false|no|empty (trimmed, case-folded); rc 1 for anything else.
+# Mirrors parseHeartbeatFlag in lib/ops/cron-heartbeats.ts.
+heartbeats_flag() {
+  local v
+  v="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  case "$v" in
+    1|true|yes) echo on ;;
+    0|false|no|'') echo off ;;
+    *) return 1 ;;
+  esac
+}
+
 producer_hold_value() { # the value, whitespace-trimmed
   local v
   v="$(env_value PRODUCER_HOLD_ENFORCED_DESTINATIONS)"
@@ -373,6 +385,17 @@ check_env_file() {
   # switch, which will change this gate when it lands. run_slot also passes the trimmed value explicitly, so the app reads `all`.
   [ "$(producer_hold_value)" = all ] \
     || die "$IMS_ENV_FILE must set PRODUCER_HOLD_ENFORCED_DESTINATIONS=all (found: '$(producer_hold_value)'). Every connector writer stays held until the first-load plan's writer switch replaces this gate; there is no override."
+  # THE INSTANCE MUST SAY WHAT IT IS. An undeclared instance fails closed in the application (production preflight fails, and the Xero
+  # tenant guard treats it as non-production), so a release started without IMS_INSTANCE_ROLE would come up refusing its own connector or
+  # failing its preflight. Refuse before any container is touched. The accepted values mirror INSTANCE_ROLES in lib/ops/instance-identity.ts.
+  local role
+  role="$(env_value IMS_INSTANCE_ROLE)"
+  role="${role#"${role%%[![:space:]]*}"}"; role="${role%"${role##*[![:space:]]}"}"
+  case "$(printf '%s' "$role" | tr '[:upper:]' '[:lower:]')" in
+    production|stage|development|e2e) ;;
+    '') die "$IMS_ENV_FILE does not set IMS_INSTANCE_ROLE. An instance that does not declare what it is fails closed. Set IMS_INSTANCE_ROLE=production (or stage | development | e2e on those instances) and retry." ;;
+    *) die "$IMS_ENV_FILE sets IMS_INSTANCE_ROLE='$role', which is not a role this build knows. Set one of: production | stage | development | e2e." ;;
+  esac
   local name
   for name in "${RELEASE_VARS[@]}"; do
     if grep -Eq "^${name}=" "$IMS_ENV_FILE"; then
@@ -519,14 +542,23 @@ install_host_cron() {
   ( umask 077; printf 'DATABASE_URL=%s\n' "$(env_value DATABASE_URL)" > "${work}/db.env" ) || { rm -rf "$work"; return 1; }
   # Heartbeats: the ONE switch is IMS_CRON_HEARTBEATS(=1) / IMS_CRON_HEARTBEATS_PREFIX in the host env file, which the app containers also
   # read (--env-file), so the renderer and the status reader cannot disagree.
-  local hb=() hb_prefix
-  if [ "$(env_value IMS_CRON_HEARTBEATS)" = 1 ]; then
+  local hb=() hb_prefix hb_on
+  # The accepted values are the ones lib/ops/cron-heartbeats.ts parseHeartbeatFlag accepts (a test compares both); anything else refuses.
+  hb_on="$(heartbeats_flag "$(env_value IMS_CRON_HEARTBEATS)")" || {
+    log "IMS_CRON_HEARTBEATS in ${IMS_ENV_FILE} must be one of 1, true, yes, 0, false, no (or empty); crontab NOT replaced"
+    rm -rf "$work"; return 1
+  }
+  if [ "$hb_on" = on ]; then
     if [ ! -x "${IMS_WRAPPER_TEST_ROOT:-}${IMS_RENDERED_WRAPPER}" ]; then
       log "heartbeats enabled but ${IMS_RENDERED_WRAPPER} is missing or not executable; crontab NOT replaced"
       rm -rf "$work"; return 1
     fi
     hb=(--heartbeats)
-    hb_prefix="$(env_value IMS_CRON_HEARTBEATS_PREFIX)"
+    hb_prefix="$(env_value IMS_CRON_HEARTBEATS_PREFIX | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ -n "$hb_prefix" ] && ! printf '%s' "$hb_prefix" | grep -Eq '^[a-z0-9][a-z0-9-]{0,19}-$'; then
+      log "IMS_CRON_HEARTBEATS_PREFIX '${hb_prefix}' is not a valid prefix (lowercase letters, digits, hyphens, ending in a hyphen, at most 20 characters); crontab NOT replaced"
+      rm -rf "$work"; return 1
+    fi
     [ -z "$hb_prefix" ] || hb+=(--heartbeat-prefix "$hb_prefix")
   fi
   if ! docker run --rm --network host --env-file "${work}/db.env" --entrypoint node "$(runtime_image "$sha")" \
