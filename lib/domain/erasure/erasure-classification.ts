@@ -147,6 +147,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   InvoiceDocumentFetchState: { erased: [], notPersonal: ['subjectKey', 'lastError', 'leaseHolder'], retained: {} },
   ReturnExpectation: { erased: [], notPersonal: ['reference', 'transitJournalKey'], retained: {} },
   ReturnExpectationLine: { erased: [], notPersonal: ['sku', 'costSnapshot'], retained: {} },
+  // reason: the operator's business reason for writing off goods that never came back. It supports a ledger journal (DR COGS / CR Stock in Transit), so it is kept with it; the dialog tells operators not to enter customer details.
+  ReturnExpectationWriteOff: { erased: [], notPersonal: ['requestKey', 'userId', 'lines', 'journalKey', 'ledgerOutcome'], retained: { reason: 'the operator\'s business reason for a write-off, kept with the ledger journal it supports' } },
   SalesOrderLine: {
     erased: [],
     notPersonal: ['wclcFeeKind', 'sku', 'discountStr', 'fulfillmentRequirements', 'exchangeForRefundId'],

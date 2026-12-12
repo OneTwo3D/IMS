@@ -172,7 +172,7 @@ function WriteOffDialog({ row, onClose, onDone }: { row: ReturnsInTransitRow; on
             <Input value={qty} onChange={(e) => setQty(e.target.value)} className="h-8 w-32" inputMode="decimal" />
           </label>
           <label className="text-xs space-y-1 block">
-            <span className="block text-muted-foreground">Reason (required, recorded in the audit trail)</span>
+            <span className="block text-muted-foreground">Reason (required, recorded in the audit trail; do not enter customer details)</span>
             <Textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} maxLength={500} />
           </label>
           <label className="text-xs flex items-start gap-2">
