@@ -18,6 +18,7 @@
  */
 import { allJobsEnabledSettings, defaultHeartbeatPrefix, renderHeartbeatChecks, renderManagedCrontab, validHeartbeatPrefix } from '../lib/ops/render-managed-crontab.ts'
 import { DEFAULT_CRON_LOG_PATH } from '../lib/crontab-sync.ts'
+import { HEARTBEATS_PREFIX_ENV } from '../lib/ops/cron-heartbeats.ts'
 import { getAllCronJobs } from '../lib/cron-jobs/index.ts'
 
 function arg(name: string): string | null {
@@ -41,7 +42,7 @@ async function main(): Promise<number> {
   }
   // --heartbeat-prefix, else IMS_CRON_HEARTBEATS_PREFIX from the environment (pass it with `-e` or --env-file ims.env), else the layout's default,
   // so --print-heartbeat-checks names the checks the installed jobs actually ping.
-  const heartbeatPrefix = arg('--heartbeat-prefix') ?? (process.env.IMS_CRON_HEARTBEATS_PREFIX?.trim() || defaultHeartbeatPrefix(format))
+  const heartbeatPrefix = arg('--heartbeat-prefix') ?? (process.env[HEARTBEATS_PREFIX_ENV]?.trim() || defaultHeartbeatPrefix(format))
   if (!validHeartbeatPrefix(heartbeatPrefix)) {
     process.stderr.write('the heartbeat prefix (--heartbeat-prefix or IMS_CRON_HEARTBEATS_PREFIX) must be lowercase letters, digits and hyphens, end in a hyphen, and be at most 20 characters\n')
     return 2
