@@ -373,6 +373,17 @@ check_env_file() {
   # switch, which will change this gate when it lands. run_slot also passes the trimmed value explicitly, so the app reads `all`.
   [ "$(producer_hold_value)" = all ] \
     || die "$IMS_ENV_FILE must set PRODUCER_HOLD_ENFORCED_DESTINATIONS=all (found: '$(producer_hold_value)'). Every connector writer stays held until the first-load plan's writer switch replaces this gate; there is no override."
+  # THE INSTANCE MUST SAY WHAT IT IS. An undeclared instance fails closed in the application (production preflight fails, and the Xero
+  # tenant guard treats it as non-production), so a release started without IMS_INSTANCE_ROLE would come up refusing its own connector or
+  # failing its preflight. Refuse before any container is touched. The accepted values mirror INSTANCE_ROLES in lib/ops/instance-identity.ts.
+  local role
+  role="$(env_value IMS_INSTANCE_ROLE)"
+  role="${role#"${role%%[![:space:]]*}"}"; role="${role%"${role##*[![:space:]]}"}"
+  case "$(printf '%s' "$role" | tr '[:upper:]' '[:lower:]')" in
+    production|stage|development|e2e) ;;
+    '') die "$IMS_ENV_FILE does not set IMS_INSTANCE_ROLE. An instance that does not declare what it is fails closed. Set IMS_INSTANCE_ROLE=production (or stage | development | e2e on those instances) and retry." ;;
+    *) die "$IMS_ENV_FILE sets IMS_INSTANCE_ROLE='$role', which is not a role this build knows. Set one of: production | stage | development | e2e." ;;
+  esac
   local name
   for name in "${RELEASE_VARS[@]}"; do
     if grep -Eq "^${name}=" "$IMS_ENV_FILE"; then

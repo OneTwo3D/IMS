@@ -41,6 +41,7 @@ Group=ims
 WorkingDirectory=/opt/ims/onetwo3d-ims-e2e
 EnvironmentFile=-/opt/ims/onetwo3d-ims-e2e/.env
 Environment=NODE_ENV=production
+Environment=IMS_INSTANCE_ROLE=e2e
 Environment=NEXT_PUBLIC_APP_URL=https://ims-e2e.onetwo3d.co.uk
 Environment=AUTH_URL=https://ims-e2e.onetwo3d.co.uk
 Environment=PORT=3002

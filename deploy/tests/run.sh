@@ -29,7 +29,7 @@ setup() {
   mkdir -p "$T/log"; export IMS_CRON_LOG_DIR="$T/log"
   mkdir -p "$STUB/containers" "$STUB/migs" "$STUB/unhealthy" "$T/etc" "$T/state" "$T/deploy" "$T/nginx" "$T/crond"
   : > "$STUB/calls.log"
-  printf 'DATABASE_URL=postgresql://u:%s@127.0.0.1:5432/ims\nCRON_SECRET=x\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\n' "$PW" > "$T/etc/ims.env"
+  printf 'DATABASE_URL=postgresql://u:%s@127.0.0.1:5432/ims\nCRON_SECRET=x\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\n' "$PW" > "$T/etc/ims.env"
   chmod 600 "$T/etc/ims.env"; echo 'CRON_SECRET=x' > "$T/etc/cron.env"; chmod 600 "$T/etc/cron.env"
   export IMS_ENV_FILE="$T/etc/ims.env" IMS_CRON_ENV_FILE="$T/etc/cron.env" IMS_STATE_DIR="$T/state" IMS_DEPLOY_DIR="$T/deploy" \
          IMS_UPSTREAM_FILE="$T/nginx/ims-upstream.conf" IMS_CROND_DIR="$T/crond" IMS_DEPLOY_NO_ROOT_CHECK=1 IMS_HC_BIN="$T/none" \
@@ -261,6 +261,44 @@ t_deploy_refuses_a_producer_hold_that_is_not_exactly_all() {
   [ "$rc" != 0 ] || fail "deploy ran without PRODUCER_HOLD_ENFORCED_DESTINATIONS"
   grep -q PRODUCER_HOLD_ENFORCED_DESTINATIONS "$T/out" || fail "the message does not name the setting"
   log_lacks '^docker (pull|run)'
+}
+
+set_role() { grep -v '^IMS_INSTANCE_ROLE' "$IMS_ENV_FILE" > "$T/e"; cat "$T/e" > "$IMS_ENV_FILE"; [ "$#" = 0 ] || printf 'IMS_INSTANCE_ROLE=%s\n' "$1" >> "$IMS_ENV_FILE"; }
+
+t_deploy_and_rollback_refuse_an_absent_or_unknown_instance_role() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  for v in prod 'production,stage' 'live'; do
+    : > "$STUB/calls.log"; set_role "$v"
+    deploy "$B"
+    [ "$rc" != 0 ] || fail "deploy accepted IMS_INSTANCE_ROLE='$v'"
+    grep -q IMS_INSTANCE_ROLE "$T/out" || fail "the message does not name the setting"
+    log_lacks '^docker (pull|run)'
+    eq "$(container_running ims-blue)" 1 "nothing may change for '$v'"
+  done
+  : > "$STUB/calls.log"; set_role   # missing entirely
+  deploy "$B"
+  [ "$rc" != 0 ] || fail "deploy ran without IMS_INSTANCE_ROLE"
+  grep -q 'does not set IMS_INSTANCE_ROLE' "$T/out" || fail "the message does not say the role is missing"
+  log_lacks '^docker (pull|run)'
+  seed_active green "$B"; seed_stopped blue "$A"
+  rollback
+  [ "$rc" != 0 ] || fail "rollback ran without IMS_INSTANCE_ROLE"
+  log_lacks '^docker (start|run)'
+}
+
+t_deploy_accepts_every_known_instance_role() {
+  for v in production stage development e2e ' Production '; do
+    seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1; : > "$STUB/calls.log"
+    echo "$A blue" > "$IMS_DEPLOY_DIR/current"; rm -f "$IMS_DEPLOY_DIR/previous"
+    set_role "$v"; deploy "$B"
+    eq "$rc" 0 "deploy with role '$v': $(tail -n 3 "$T/out")"
+    seed_active blue "$A"; rm -f "$STUB/containers/ims-green"
+  done
+}
+
+t_env_template_declares_the_instance_role() {
+  local tpl="$HERE/../host/ims.env.template"
+  eq "$(grep -c '^IMS_INSTANCE_ROLE=production$' "$tpl")" 1 "IMS_INSTANCE_ROLE lines in the template"
 }
 
 t_deploy_accepts_all_and_trims_whitespace() {

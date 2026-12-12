@@ -441,6 +441,8 @@ four paths are container paths under `/var/lib/onetwoinventory`, the mount of th
 creates. `FILE_SCAN_MODE=disabled` because the image ships no scanner. **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
 
+**The instance role is mandatory.** `deploy.sh` and `rollback.sh` refuse to start a release unless `ims.env` sets `IMS_INSTANCE_ROLE` to one of `production`, `stage`, `development` or `e2e` (the production host sets `production`; `deploy/host/ims.env.template` carries the line). An undeclared instance fails closed in the application: the production preflight fails and the Xero tenant guard treats it as non-production. Set it in every environment's env file BEFORE deploying a release that includes this check.
+
 **Connector writers are held by default.** `deploy.sh` and `rollback.sh` refuse to start a release unless `ims.env` sets
 `PRODUCER_HOLD_ENFORCED_DESTINATIONS` to exactly `all` (surrounding whitespace trimmed, case-sensitive). A partial list such as `xero`
 would leave Mintsoft and WooCommerce writing, so it is refused too. There is deliberately NO override flag: releasing connectors belongs
