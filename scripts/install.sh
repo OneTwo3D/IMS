@@ -490,6 +490,25 @@ load_existing_env() {
   ENV_FILE_STATE="read"
 }
 
+# An .env written before INVOICE_PDF_STORAGE_DIR existed leaves the application reading PDFs from its legacy
+# fallback, ${APP_DIR}/data/invoices (the service's WorkingDirectory). Stored invoice paths are logical, so
+# pointing the setting at the new, empty state directory would make every stored PDF unavailable. Called only
+# on a re-run whose .env lacks the key: when the legacy directory holds PDFs, keep reading it (the value is
+# then written to .env explicitly); a legacy path that cannot be kept safely stops the run, nothing changed.
+adopt_legacy_invoice_pdf_dir() {
+  [[ ${#EXISTING_ENV[@]} -gt 0 && -z "${EXISTING_ENV[INVOICE_PDF_STORAGE_DIR]-}" ]] || return 0
+  local legacy="${APP_DIR}/data/invoices"
+  [[ -e "${legacy}" || -L "${legacy}" ]] || return 0
+  local found
+  found="$(find -L "${legacy}" -type f -iname '*.pdf' -print -quit 2>/dev/null || true)"
+  [[ -n "${found}" ]] || return 0
+  if [[ -L "${legacy}" || ! -d "${legacy}" ]]; then
+    die "${APP_DIR}/.env has no INVOICE_PDF_STORAGE_DIR and ${legacy} holds invoice PDFs but is not a real directory, so the installer cannot tell where the application keeps them. Set INVOICE_PDF_STORAGE_DIR in ${APP_DIR}/.env to the directory that holds them (an absolute path), or move the PDFs to a real directory and set it, then re-run. Nothing has been changed."
+  fi
+  INVOICE_PDF_STORAGE_DIR="${legacy}"
+  echo -e "${YELLOW:-}Existing invoice PDFs found in ${legacy}; INVOICE_PDF_STORAGE_DIR will stay there (not the new default ${DATA_DIR}/invoice-pdfs).${RESET:-}"
+}
+
 # o3d-l89a r4 (Codex r3 finding 2), second half — A PARTIAL FILE IS NOT A FIRST INSTALL EITHER.
 #
 # A `.env` that was read successfully but does not contain all three is not an installation with no
@@ -8417,6 +8436,7 @@ unset _sec_key
 INVOICE_PDF_STORAGE_DIR="$(existing_env INVOICE_PDF_STORAGE_DIR "${INVOICE_PDF_STORAGE_DIR}")"
 [[ "${INVOICE_PDF_STORAGE_DIR}" == /* && "${INVOICE_PDF_STORAGE_DIR}" != *"/../"* && "${INVOICE_PDF_STORAGE_DIR}" != */.. ]] || die \
   "INVOICE_PDF_STORAGE_DIR in ${APP_DIR}/.env is '${INVOICE_PDF_STORAGE_DIR}', which is not an absolute path without '..' components. Correct it (or remove the line to use the default under ${DATA_DIR}) and re-run. Nothing has been changed."
+adopt_legacy_invoice_pdf_dir
 
 echo -e "${YELLOW}Please provide the following configuration values."
 echo -e "Press Enter to accept the default shown in brackets.${RESET}"
