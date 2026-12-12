@@ -14,6 +14,27 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.16.0',
+    date: '2026-12-12',
+    title: 'Allocated Inventory is reconciled to an expected level, erasure records the Xero copy as kept by law, and several accounting and deployment fixes',
+    summary: 'Release with two additive migrations and no operator actions. The Allocated Inventory check now compares the Xero balance with the level IMS expects and carries unexplained differences as open items; the erasure record now treats the Xero copy as kept by law with a delete-by date; invoice emails cannot be sent twice on a retry; and several accounting, WooCommerce and deployment-script fixes.',
+    userMessage: 'IMS 5.16 reconciles the Allocated Inventory account to the level IMS expects and keeps any unexplained difference as an open item, as a warning for now. Erasure records now show the Xero copy as kept by law, with a delete-by date. A failed WooCommerce invoice note is now reported as a failure instead of success, a retried accounting sync can no longer email the same invoice twice, and gift-card lines stay on No VAT on EU scheme orders. Two small migrations run on deploy; there is nothing for you to do.',
+    userHighlights: [
+      'Allocated Inventory: the nightly check compares Xero with the expected level and carries an unexplained difference forward as an open item (warning for now).',
+      'Erasure: the Xero copy is recorded as kept by law for six years, with a delete-by date shown in Settings > Erasure records.',
+      'An accounting invoice email can no longer be sent twice when the sync is retried; your own Email invoice button still works as before.',
+      'A rejected WooCommerce invoice note now shows as a failed sync row that can be retried.',
+      'Gift-card lines stay on No VAT on EU IOSS, VOEC, DDP and B2B orders.',
+    ],
+    technicalHighlights: [
+      'Migrations: email_outbox_dispatch_key and allocated_level_reconciliation (new tables allocated_hand_postings and allocated_level_items).',
+      'allocated_inventory_level_difference replaces the gl_subledger_mismatch, comparison_stalled and negative findings; invoice_basis_allocation_stranded counts only confirmed-posted A2 journals.',
+      'Xero tax-rate list: an older overlapping read is refused (xero_tax_rate_list_stale_read_refused).',
+      'update.sh and deploy.sh run the shared symlinked-root gate; install.sh keeps a legacy invoice PDF directory on re-run.',
+      'wc_invoice_note_failed / wc_order_meta_failed warnings on a failed invoice-note push.',
+    ],
+  },
+  {
     version: '5.15.0',
     date: '2026-12-12',
     title: 'First load can read Qoblex through its API, Allocated Inventory is reconciled on its own, and several accounting fixes',
