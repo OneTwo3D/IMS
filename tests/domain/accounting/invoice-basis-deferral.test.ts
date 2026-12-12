@@ -115,7 +115,7 @@ test('the stranded-Allocated invariant: a CANCELLED INVOICE-basis order with its
     strandedInvoiceBasisDeferrals: [{
       id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
       unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date(), revenueDeferralUnwindReason: 'INVOICE_DELETED',
-      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationDebitStanding: 'CONFIRMED_POSTED', allocationReversalAmount: null,
       shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
     } as never],
   }).filter((f) => f.code === 'invoice_basis_allocation_stranded')
@@ -142,7 +142,7 @@ test('stranded-Allocated: a still-owed unwind holds the finding back only for th
     strandedInvoiceBasisDeferrals: [{
       id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
       unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: daysAgo(1), revenueDeferralUnwindReason: 'INVOICE_DELETED',
-      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationDebitStanding: 'CONFIRMED_POSTED', allocationReversalAmount: null,
       shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
     } as never],
   }, { now }).filter((f) => f.code === 'invoice_basis_allocation_stranded')
@@ -179,7 +179,7 @@ test('o3d-04dyj MED-5: the stranded-Allocated hand-post wording is safe for a no
     strandedInvoiceBasisDeferrals: [{
       id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
       unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date(), revenueDeferralUnwindReason: 'INVOICE_DELETED',
-      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+      inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationDebitStanding: 'CONFIRMED_POSTED', allocationReversalAmount: null,
       shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [], ...over,
     } as never],
   }).filter((f) => f.code === 'invoice_basis_allocation_stranded').map((f) => f.message)[0] ?? ''
@@ -283,4 +283,42 @@ test('the unwind refusal errors say the unwind also owes the Allocated reversal 
   assert.match(cancelled, /do NOT post that reversal by hand/)
   assert.doesNotMatch(cancelled, /DR Allocated Inventory|CR Inventory|also stays standing/, 'no DR/CR pair an operator could read as the entry to post, and no unconditional "stays standing"')
   assert.equal(unwindRefusalAllocatedDebitNote({ status: 'ALLOCATED' }), '')
+})
+
+test('o3d-9su94: stranded-Allocated counts an order only when its A2 journal is CONFIRMED_POSTED; shadowed A2 orders are excluded and COUNTED', async () => {
+  const { evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+  const order = (id: string, standing: 'CONFIRMED_POSTED' | 'NOT_POSTED' | undefined) => ({
+    id, orderNumber: `SO-${id}`, externalOrderNumber: null, status: 'CANCELLED', accountingInvoiceId: null, revenueDeferralBasis: 'INVOICE',
+    unearnedRevenueAmount: '400', revenueDeferralUnwoundAmount: '400', revenueDeferralUnwindOwedAt: new Date(), revenueDeferralUnwindReason: 'INVOICE_DELETED',
+    inventoryAllocatedDate: new Date(), allocationBatchAmount: '40', allocationReversalAmount: null,
+    ...(standing ? { allocationDebitStanding: standing } : {}),
+    shipments: [], refunds: [], allocationShipmentRelief: [], allocationRefundRelief: [],
+  })
+  const run = (orders: ReturnType<typeof order>[]) => evaluateAccountingInvariantRows({
+    salesOrders: [], postedShipments: [], syncLogs: [], unresolvedAllocationBasisRefunds: [], reversalNeverRecordedRefunds: [],
+    strandedInvoiceBasisDeferrals: orders as never,
+  })
+  const stranded = (orders: ReturnType<typeof order>[]) => run(orders).filter((f) => f.code === 'invoice_basis_allocation_stranded')
+  const excluded = (orders: ReturnType<typeof order>[]) => run(orders).filter((f) => f.code === 'invoice_basis_allocation_unposted_excluded')
+
+  // Shadowed A2 only: nothing stranded, and the exclusion is stated.
+  assert.equal(stranded([order('shadow', 'NOT_POSTED')]).length, 0, 'a held (shadow) A2 debit never reached the ledger')
+  const note = excluded([order('shadow', 'NOT_POSTED')])
+  assert.equal(note.length, 1)
+  assert.equal(note[0].severity, 'info')
+  assert.match(note[0].message, /1 cancelled or unwound order\(s\)/)
+  assert.match(note[0].message, /SO-shadow/)
+  assert.equal((note[0].details as { excludedOrders: number }).excludedOrders, 1)
+
+  // Confirmed A2: still reported, and no exclusion note.
+  assert.equal(stranded([order('posted', 'CONFIRMED_POSTED')]).length, 1)
+  assert.equal(excluded([order('posted', 'CONFIRMED_POSTED')]).length, 0)
+
+  // Mixed: only the confirmed one is reported; the shadowed one is counted.
+  const mixed = [order('posted', 'CONFIRMED_POSTED'), order('shadow', 'NOT_POSTED'), order('shadow2', 'NOT_POSTED')]
+  assert.deepEqual(stranded(mixed).map((f) => f.orderId), ['posted'])
+  assert.equal((excluded(mixed)[0].details as { excludedOrders: number }).excludedOrders, 2)
+
+  // A row the loader did not stamp is not proved: excluded, not counted as a debit.
+  assert.equal(stranded([order('unstamped', undefined)]).length, 0)
 })
