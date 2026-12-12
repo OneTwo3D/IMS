@@ -1,0 +1,6 @@
+### Xero parallel phase: IMS draft sales invoices beside Xeroom (switch off by default)
+- New admin system switch `xero_parallel_draft_sales_invoices_enabled` (off by default; set with `npm run settings:set`, ADMIN) and prefix setting `xero_parallel_draft_invoice_prefix` (`IMS-`, `IMS/` or `IMS_`; default `IMS-`). While Xeroom still owns the sales invoice, IMS can now post its own sales invoice to Xero as a DRAFT under an IMS-prefixed number (`IMS-12345` beside Xeroom's `12345`), for comparison. Off, nothing changes.
+- Always a draft, whatever the Sales Invoices setting says; never authorised. It posts no payment, no PDF, no e-mail and no invoice note, is not linked to the order and does not change the order's Invoicing state. It needs the Xero outbound write permission to be set, and only covers orders raised after the switch went on.
+- The number check is unchanged: it asks Xero about the prefixed number, so it never meets Xeroom's plain number and still refuses a plain-number collision.
+- Cut-over: turn the switch off and delete the leftover drafts in Xero by hand (IMS does not delete or void them).
+- Help: Draft invoices beside Xeroom in the Xero sync help. Tests: parallel-draft unit suite (draft forced, prefix, switch off = today, fence, no follow-up or link).

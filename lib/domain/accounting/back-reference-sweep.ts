@@ -1,4 +1,5 @@
 import type { AccountingLinkSource, AccountingSyncStatus, AccountingSyncType } from '@/app/generated/prisma/client'
+import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
 import {
   BACK_REFERENCE_REPAIRABLE_STATUSES,
   BACK_REFERENCE_TYPES,
@@ -2081,7 +2082,8 @@ export async function repairAccountingBackReferences(
       result.scanned++
 
       try {
-        if (!row.externalTransactionId || !syncTypeWritesBackReference(row.type, row.referenceType)) {
+        // A parallel-phase DRAFT is never linked to the order (it is not the order's invoice), so it is structurally incapable of carrying a back-reference, like the rows below.
+        if (!row.externalTransactionId || !syncTypeWritesBackReference(row.type, row.referenceType) || (row.type === 'SALES_INVOICE' && isParallelDraftPayload(row.payload))) {
           // Structurally incapable of carrying a back-reference. It would otherwise sit in
           // the candidate set for the row's whole retention life, consuming a slot.
           //

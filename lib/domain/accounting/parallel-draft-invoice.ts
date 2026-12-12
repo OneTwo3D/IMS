@@ -1,0 +1,87 @@
+/**
+ * PARALLEL-PHASE DRAFT SALES INVOICES: what IMS may put in Xero for a sales order while Xeroom still owns `sales.invoice`.
+ *
+ * During the transition (owner ruling 2026-11-10) Xeroom keeps generating the real sales invoices and IMS generates DRAFT invoices beside them, so the
+ * two can be compared. The ownership map keeps `sales.invoice` with Xeroom, so with the producer hold enforced for Xero every IMS sales invoice is a
+ * shadow and nothing is queued. This module is the one place that says what an IMS sales invoice must look like to be queued anyway:
+ *
+ *   - the explicit admin switch `xero_parallel_draft_sales_invoices_enabled` is ON (default OFF; with it off nothing here applies, byte for byte);
+ *   - it is a DRAFT (`_postingMode` is forced to `draft` whatever `xero_sync_sales_invoice` says, so it is never AUTHORISED or SUBMITTED);
+ *   - its number is the number the order would have posted under, behind a fixed IMS prefix (owner decision 2026-12-12), so the number-ownership fence
+ *     never meets Xeroom's own number and an IMS draft can never replace one of Xeroom's documents;
+ *   - it carries the stamp `_parallelDraft`, which every later step reads to keep it out of the order's own invoice state: no payment, no PDF, no
+ *     e-mail, no invoice note, no link from the order to the draft, and it does not make the order count as invoiced.
+ *
+ * Pure: no database, no clock. The switch and the prefix are read by the callers (see parallel-draft-invoice-settings.ts).
+ */
+
+export const PARALLEL_DRAFT_SWITCH_KEY = 'xero_parallel_draft_sales_invoices_enabled'
+export const PARALLEL_DRAFT_PREFIX_KEY = 'xero_parallel_draft_invoice_prefix'
+/** The prefixes an operator may choose. None contains a comma or a space (the number-ownership lookup refuses a number it cannot ask about precisely). */
+export const PARALLEL_DRAFT_PREFIXES = ['IMS-', 'IMS/', 'IMS_'] as const
+export const DEFAULT_PARALLEL_DRAFT_PREFIX = 'IMS-'
+/** The payload key of the stamp. Underscore-prefixed like `_postingMode`: read by IMS, never sent to Xero. */
+export const PARALLEL_DRAFT_PAYLOAD_KEY = '_parallelDraft'
+/** Appended to the posting key of the draft, so it can never be the idempotency key of the real invoice IMS posts after the cut-over. */
+export const PARALLEL_DRAFT_KEY_SUFFIX = ':parallel-draft'
+
+export type ParallelDraftStamp = { version: 1; prefix: string; sourceInvoiceNumber: string }
+
+/** On only for the exact string `true` (the reader of every system switch). */
+export function parallelDraftSwitchIsOn(value: unknown): boolean {
+  return value === 'true'
+}
+
+/** The configured prefix when it is one of the allowed ones, else the default. A stored value that is not allowed is never used. */
+export function resolveParallelDraftPrefix(value: unknown): string {
+  return typeof value === 'string' && (PARALLEL_DRAFT_PREFIXES as readonly string[]).includes(value) ? value : DEFAULT_PARALLEL_DRAFT_PREFIX
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+}
+
+/** The stamp of a payload, or null when it carries none or a malformed one. */
+export function readParallelDraftStamp(payload: unknown): ParallelDraftStamp | null {
+  const stamp = recordOf(recordOf(payload)?.[PARALLEL_DRAFT_PAYLOAD_KEY])
+  if (!stamp || stamp.version !== 1 || typeof stamp.prefix !== 'string' || typeof stamp.sourceInvoiceNumber !== 'string') return null
+  if (!(PARALLEL_DRAFT_PREFIXES as readonly string[]).includes(stamp.prefix)) return null
+  return { version: 1, prefix: stamp.prefix, sourceInvoiceNumber: stamp.sourceInvoiceNumber }
+}
+
+/**
+ * Is this payload an IMS parallel-phase DRAFT sales invoice? All three must hold: the stamp, the draft posting mode, and a number that is the stamped
+ * prefix followed by the stamped source number. A payload that says one thing and carries another is not one, and so is never exempted from the hold.
+ */
+export function isParallelDraftPayload(payload: unknown): boolean {
+  const stamp = readParallelDraftStamp(payload)
+  const record = recordOf(payload)
+  if (!stamp || !record) return false
+  return record._postingMode === 'draft'
+    && typeof record.invoiceNumber === 'string'
+    && record.invoiceNumber === `${stamp.prefix}${stamp.sourceInvoiceNumber}`
+}
+
+/**
+ * The payload of the draft: the real payload with the posting mode forced to `draft`, the number prefixed, the payment request removed and the stamp added.
+ * Null when the payload names no usable number (nothing is invented: the posting then stays what it was, a shadow). Never mutates its input.
+ */
+export function buildParallelDraftPayload(payload: Record<string, unknown>, prefix: string): Record<string, unknown> | null {
+  if (!(PARALLEL_DRAFT_PREFIXES as readonly string[]).includes(prefix)) return null
+  if (readParallelDraftStamp(payload) !== null) return null
+  const source = typeof payload.invoiceNumber === 'string' ? payload.invoiceNumber.trim() : ''
+  if (source === '') return null
+  const { _registerPayment: _dropped, ...rest } = payload
+  void _dropped
+  return {
+    ...rest,
+    _postingMode: 'draft',
+    invoiceNumber: `${prefix}${source}`,
+    [PARALLEL_DRAFT_PAYLOAD_KEY]: { version: 1, prefix, sourceInvoiceNumber: source } satisfies ParallelDraftStamp,
+  }
+}
+
+/** The idempotency key a draft is queued under: the real posting's key, kept apart. */
+export function parallelDraftIdempotencyKey(key: string | undefined): string | undefined {
+  return key === undefined ? undefined : `${key}${PARALLEL_DRAFT_KEY_SUFFIX}`
+}

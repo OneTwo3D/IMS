@@ -90,6 +90,8 @@ import { lockOrderForRow, recomputeInvoicingStateForRow } from '@/lib/domain/sal
 import { readClaimedSyncLogOriginRecord } from '@/lib/domain/accounting/claimed-sync-payload'
 import { CREATE_DISPATCH_REPLAY_MARGIN_MS, decideCreateDispatchRelease, describeCreateDispatchNotSent, planCreateDispatch, readCreateDispatchAge, type CreateDispatchAge, type CreateDispatchFenceWrite } from '@/lib/domain/accounting/create-dispatch-record'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
+import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { decideInvoiceNumberPost, xeroInvoiceNumberIdentity } from '@/lib/domain/accounting/invoice-number-ownership'
 import { lookupXeroInvoiceNumberClaim } from './invoice-number-claim'
 import { parseXeroDeleteTarget, runXeroDocumentDelete } from './document-delete'
@@ -4384,6 +4386,11 @@ export async function processPendingXeroSync(): Promise<ProcessResult> {
   return processPendingXeroSyncViaOutbox()
 }
 
+/** The parallel-phase draft switch NOW. A read that fails is OFF: the drafts are held, never sent on a guess. */
+async function parallelDraftSwitchNow(): Promise<boolean> {
+  try { return await isParallelDraftInvoiceEnabled() } catch { return false }
+}
+
 async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
   const result: ProcessResult = { processed: 0, succeeded: 0, failed: 0, skipped: 0 }
   const staleClaimCutoff = new Date(Date.now() - CLAIM_STALE_MS)
@@ -4391,7 +4398,8 @@ async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
   // THE WRITER-SIDE CUT-OFF: a row created before the destination's live-from instant is not even selected, so a bounded batch of them
   // can never occupy the oldest-first window and starve every row behind it. The claim re-asserts the same floor in its own statement.
   // Types the owner's confirmation still holds are left out of the selection too, so held rows cannot fill the bounded batch and starve the rest.
-  const heldTypes = xeroHeldDeliveryTypes()
+  const parallelDraftSwitchOn = await parallelDraftSwitchNow()
+  const heldTypes = xeroHeldDeliveryTypes({ parallelDraftSwitchOn })
   const pending = await db.accountingSyncLog.findMany({
     where: heldTypes.length > 0
       ? { AND: [claimableXeroSyncLogWhere(new Date(), staleClaimCutoff, xeroCutoffFloor()), { type: { notIn: heldTypes } }] }
@@ -4405,7 +4413,7 @@ async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
   for (const entry of pending) {
     // THE OWNER'S CONFIRMATION IS ASKED BEFORE ANYTHING IS CLAIMED (the selection above already leaves held types out; this is the same question
     // asked once more at the claim boundary, for a confirmation that went away since). A held row is not claimed and not attempted: it stays PENDING.
-    if (xeroRowDeliveryHold({ type: entry.type }) !== null) {
+    if (xeroRowDeliveryHold({ type: entry.type, payload: entry.payload, parallelDraftSwitchOn }) !== null) {
       result.skipped++
       continue
     }
@@ -4914,7 +4922,8 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
   // THE JOBS OF THE TYPES THE OWNER'S CONFIRMATION STILL HOLDS ARE LEFT OUT OF THE CANDIDATE WINDOW (as the direct runner's selection leaves the types out), so
   // held jobs never take a slot of the bounded batch and starve the rows behind them. They are untouched, not failed: read again by every drain, so they are
   // offered on the first drain after the hold lifts. The pre-claim ask below stays, for a hold that appeared after this read.
-  const heldJobIds = await accountingPostJobIdsForSyncTypes(xeroHeldDeliveryTypes())
+  const outboxParallelDraftSwitchOn = await parallelDraftSwitchNow()
+  const heldJobIds = await accountingPostJobIdsForSyncTypes(xeroHeldDeliveryTypes({ parallelDraftSwitchOn: outboxParallelDraftSwitchOn }))
   while (attempted.length < MAX_PER_RUN) {
     if (clock() - startedAt > budgetMs) break
     const claimedJobs = await claimIntegrationOutboxWork({
@@ -4993,7 +5002,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
     // THE OWNER'S CONFIRMATION IS ASKED BEFORE ANYTHING IS CLAIMED. A row whose operation is held (the owner has not confirmed the incumbent stopped, or
     // the confirmation is not read yet) is neither claimed nor attempted: the sync-log row stays as it is, and the job goes back with NO attempt spent after a
     // short fixed delay, so the work is released within a tick or so of the confirmation and never marches towards PERMANENT_FAILED.
-    const deliveryHoldBeforeClaim = rowIsSettled ? null : xeroRowDeliveryHold({ type: entry.type })
+    const deliveryHoldBeforeClaim = rowIsSettled ? null : xeroRowDeliveryHold({ type: entry.type, payload: entry.payload, parallelDraftSwitchOn: outboxParallelDraftSwitchOn })
     if (deliveryHoldBeforeClaim !== null) {
       try {
         await deferOutboxWithoutSpendingAnAttempt(db, job, deliveryHoldBeforeClaim.message, PRODUCER_HELD_RETRY_DELAY_MS)
@@ -7710,7 +7719,9 @@ export async function processClaimedEntry(
   // posted. When the hold is not enforced for Xero this is a no-op (verdict `legacy`). Nothing below can be reached
   // without passing it: the census (SEAM-4) holds every Xero transport call in this file to this function and this check
   // to come before the first of them.
-  const held = xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type, payload, obligationAt: await xeroResolveObligationAt(db, { type, payload, connector: XERO_CONNECTOR, referenceType, referenceId }) })
+  // A parallel-phase DRAFT sales invoice is let through the hold only while the admin switch is ON NOW (the stamp on the row is only what it was queued under).
+  const parallelDraftSwitchOn = type === 'SALES_INVOICE' && isParallelDraftPayload(payload) ? await parallelDraftSwitchNow() : false
+  const held = xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type, payload, parallelDraftSwitchOn, obligationAt: await xeroResolveObligationAt(db, { type, payload, connector: XERO_CONNECTOR, referenceType, referenceId }) })
   if (held.kind === 'shadow') {
     const message = producerHeldNotice({ connector: held.destination, reason: held.decision.reason, owner: held.decision.owner })
     // `producer-shadowed`, NOT `producer-held`: this verdict is PERMANENT for the row (its decision is not LIVE), so it keeps the terminal handling it had
@@ -7723,7 +7734,7 @@ export async function processClaimedEntry(
   // row out, and a row that replaces an incumbent the owner stops by hand (step X: Qoblex's Xero posting; the invoice note) waits for the owner's
   // confirmation. A confirmation that is absent, or not read yet after a start or a failed read, HOLDS the row (handed back unsent, no attempt spent,
   // retried): it is never turned into a shadow, which would never be delivered.
-  const deliveryHold = xeroRowDeliveryHold({ type })
+  const deliveryHold = xeroRowDeliveryHold({ type, payload, parallelDraftSwitchOn })
   if (deliveryHold !== null) {
     return { success: false, error: deliveryHold.message, notPosted: { reason: 'producer-held', operation: type, message: deliveryHold.message } }
   }
@@ -8790,6 +8801,8 @@ async function updateBackReference(
   postedPayload?: unknown,
 ): Promise<void> {
   if (!externalId) return
+  // A parallel-phase DRAFT is not the order's invoice: nothing links the order to it (no document id, no number, no invoice date on the order).
+  if (type === 'SALES_INVOICE' && isParallelDraftPayload(postedPayload)) return
   // o3d-ngmt.21: a confirmed delete is not a back-reference at all — it UNWINDS the link. The unwind is idempotent and keyed on the ledger's
   // document id, so a failure here is retried by the same follow-up path as a failed back-reference, from the id already stored on the row.
   if (type === 'SALES_INVOICE_DELETE' || type === 'PURCHASE_INVOICE_DELETE') {
@@ -10249,6 +10262,9 @@ async function enqueueFollowUps(
    */
   settlementPrerequisite?: () => Promise<boolean>,
 ): Promise<FollowUpOutcome> {
+  // A parallel-phase DRAFT raises NO follow-up: no payment (Xero refuses one on a draft, and the invoice is not the order's), no PDF, no e-mail, no invoice note on the
+  // order, no deferred-receipt re-drive. The same shape as a reference that is not a sales order.
+  if (type === 'SALES_INVOICE' && isParallelDraftPayload(payload)) return { enqueued: true, deferredReceiptsSettled: true, obligationFenced: false }
   if (type === 'SALES_INVOICE') {
     return enqueueSalesInvoiceFollowUps(
       entryId, referenceType, referenceId, payload, syncResult, origin, followUpObligation, settlementPrerequisite,

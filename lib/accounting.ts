@@ -1579,10 +1579,21 @@ export async function queueAccountingSyncTx(
   // unchanged; what is removed is the path that would have resolved a DIFFERENT connector.
   // o3d-j625 r13: the chart-null return and `routedConnector` are now ABOVE, with the fence that needs
   // them. This line is where they were used first.
-  const context = await getAccountingPostingContextFor(routedConnector, params.type)
+  let context = await getAccountingPostingContextFor(routedConnector, params.type)
   // A DECISION: there is no connector, or its sync (or this type) is switched off. No counterpart
   // will ever exist for this posting, so nothing is left outstanding.
   if (!context) return answer({ queued: false, reason: 'not-configured' })
+  // PARALLEL PHASE: while Xeroom owns the sales invoice, IMS may queue it, but only as a DRAFT under an IMS-prefixed number (admin switch, default OFF).
+  // Asked AFTER the not-configured verdict, so a switched-off type or sync still queues nothing, and only when the hold would otherwise shadow it.
+  let parallelDraft = false
+  if (params.type === 'SALES_INVOICE' && context.connector === 'xero' && params.referenceType === 'SalesOrder') {
+    const draft = await (await import('@/lib/domain/accounting/parallel-draft-enqueue')).buildParallelDraftEnqueue(params)
+    if (draft) {
+      params = { ...params, payload: draft.payload, ...(draft.idempotencyKey !== undefined ? { idempotencyKey: draft.idempotencyKey } : {}) }
+      context = { ...context, postingMode: 'draft' }
+      parallelDraft = true
+    }
+  }
   // Xero posts FX gain/loss natively; an IMS journal to the AR/AP control
   // account is rejected + double-counts (see isFxGainLossJournalSuppressed).
   // Return false: no IMS GL counterpart posts, so callers stay consistent.
@@ -1789,7 +1800,7 @@ export async function queueAccountingSyncTx(
         // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
         // money-attempt-provenance.ts. A row created without it is never recycled again.
         ...stampingCustodyOnCreate(),
-      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}) })
+      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true } : {}) })
     // o3d-j625 r7: marked handled — posted by hand. Nothing written; not owed.
     //
     // o3d-j625 r18 (Codex round 17, HIGH 1): and a LIVE CLAIM is the other answer, which is NOT that. The

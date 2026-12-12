@@ -21,6 +21,7 @@
  *      was minted by IMS and is not evidence of an invoice (the same rule as INVOICED_ORDER_WHERE).
  *
  * WHAT DOES NOT COUNT:
+ *   - a parallel-phase DRAFT (payload stamp `_parallelDraft`, lib/domain/accounting/parallel-draft-invoice.ts): IMS's draft beside Xeroom's real invoice;
  *   - a shadow (CANCELLED, HELD_SHADOW basis): IMS recorded that it WOULD have invoiced and the incumbent owns the
  *     operation; if the incumbent's number is on the order, rule 3 counts it, never the shadow;
  *   - a FAILED row with no document id (nothing reached the ledger), a CANCELLED row retired without a document id
@@ -45,6 +46,7 @@
 
 import { Prisma } from '@/app/generated/prisma/client'
 import type { InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
+import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 import { LEDGER_STANDING_SELECT, namesADocument, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 
@@ -91,6 +93,8 @@ export function invoicedQuantityOfPayload(payload: unknown): number | null {
 /** Is this row an invoice IMS has queued or posted (rule 1)? */
 export function rowCountsAsInvoice(row: InvoicingEvidenceRow): boolean {
   return (INVOICING_SYNC_TYPES as readonly string[]).includes(row.type)
+    // A parallel-phase DRAFT (IMS beside Xeroom) is not the order's invoice: it never makes the order count as invoiced.
+    && !isParallelDraftPayload(row.payload)
     && (workSlotStanding(row).slot === 'OCCUPIED' || namesADocument(row))
 }
 
