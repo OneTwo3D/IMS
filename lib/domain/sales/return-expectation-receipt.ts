@@ -263,7 +263,7 @@ export async function receiveReturnAgainstExpectationsTx(
     const expectation = await tx.returnExpectation.findUniqueOrThrow({
       where: { id: expectationId },
       select: {
-        id: true, reference: true, refundId: true, transitJournalKey: true, transitDebitBase: true, transitClearedAmount: true,
+        id: true, reference: true, refundId: true, transitJournalKey: true, transitDebitBase: true, transitClearedAmount: true, transitWrittenOffAmount: true,
         lines: { select: { id: true, qty: true, qtyReceived: true, qtyWrittenOff: true, costSnapshot: true } },
       },
     })
@@ -305,7 +305,9 @@ export async function receiveReturnAgainstExpectationsTx(
     const postedCents = roundQuantity(expectation.transitDebitBase, 2)
     // Target for everything received so far, less what has actually been journalled (not what an earlier arrival
     // meant to journal), so a skipped or shadowed clearing is made up by the next one.
-    const cents = subtractMoney(closes ? postedCents : roundQuantity(after, 2), expectation.transitClearedAmount)
+    // What an operator write-off already took out of transit is not the arrival's to clear again: the closing arrival clears the
+    // posted amount less what arrivals AND write-offs have journalled.
+    const cents = subtractMoney(closes ? subtractMoney(postedCents, expectation.transitWrittenOffAmount) : roundQuantity(after, 2), expectation.transitClearedAmount)
     if (compareDecimal(cents, 0) <= 0 && !closes) continue
     // The sub-ledger equals the journal, except that the closing arrival also clears the sub-penny residue the refund's
     // 6dp row holds, so the document's rows net to exactly zero.
@@ -315,7 +317,10 @@ export async function receiveReturnAgainstExpectationsTx(
         where: {
           sourceType: 'CUSTOMER_RETURN_IN_TRANSIT',
           sourceRef: expectation.refundId,
-          idempotencyKey: { startsWith: `return-expectation-receipt:${expectation.id}:` },
+          OR: [
+            { idempotencyKey: { startsWith: `return-expectation-receipt:${expectation.id}:` } },
+            { idempotencyKey: { startsWith: `return-expectation-writeoff:${expectation.id}:` } },
+          ],
         },
         _sum: { baseDelta: true },
       })
@@ -355,7 +360,7 @@ export async function receiveReturnAgainstExpectationsTx(
   }
 }
 
-type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; connector: NonNullable<ReceiptAccounting['connector']> }
+export type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; connector: NonNullable<ReceiptAccounting['connector']> }
 
 /**
  * May this arrival clear transit in the ledger, and against which ledger? Decided under the order lock, before any write.
@@ -372,7 +377,7 @@ type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; conne
  *    accounting is off or the active connector is another one, HOLD (`awaiting_accounting`): stock must not be booked
  *    without the journal that moves its value out of transit.
  */
-async function resolveClearingMode(
+export async function resolveClearingMode(
   tx: Prisma.TransactionClient,
   expectationId: string,
   accounting: ReceiptAccounting,

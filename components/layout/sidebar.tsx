@@ -29,6 +29,7 @@ const STOCK_CONTROL_CHILDREN = [
   { href: '/stock-control/stock-adjustments', label: 'Stock Adjustments' },
   { href: '/stock-control/transfers',  label: 'Warehouse Transfers' },
   { href: '/stock-control/stock-counts', label: 'Stock Counts' },
+  { href: '/stock-control/returns-in-transit', label: 'Returns in transit' },
 ]
 
 const PURCHASES_CHILDREN = [

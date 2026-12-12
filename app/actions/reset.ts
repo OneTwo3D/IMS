@@ -129,6 +129,7 @@ async function clearTransactionScope(guards: ResetGuards) {
     await tx.shipment.deleteMany({})
     await tx.orderAllocation.deleteMany({})
     // Return expectations reference the refund and its lines (restrict), so they go first.
+    await tx.returnExpectationWriteOff.deleteMany({})
     await tx.returnExpectationLine.deleteMany({})
     await tx.returnExpectation.deleteMany({})
     // Stored customer invoice documents are a statutory record (six years) and their foreign keys to orders and refunds are RESTRICT: deleted

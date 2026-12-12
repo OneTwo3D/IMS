@@ -318,6 +318,7 @@ async function runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
     shipment: inertModel,
     orderAllocation: inertModel,
     wcStockDirtyOrder: inertModel,
+    returnExpectationWriteOff: inertModel,
     returnExpectationLine: inertModel,
     returnExpectation: inertModel,
     invoiceDocumentFetchState: inertModel,

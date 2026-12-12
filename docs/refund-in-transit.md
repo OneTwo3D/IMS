@@ -1,4 +1,4 @@
-# Refund in transit (slices 1 and 2 of 3)
+# Refund in transit (slices 1 and 2 of 3, plus the operator tooling)
 
 A refund of goods that were shipped does not mean the goods are back. Today IMS restocks them the moment the refund
 is recorded, and a second restock follows when the Mintsoft returns inbox sees the parcel arrive. This work holds the
@@ -6,8 +6,7 @@ returned units **in transit** until they arrive.
 
 This page describes slice 1 (the document, the refund routing, the transit journal and the transit sub-ledger) and the
 arrival half of slice 2 (the returns inbox clears the document). It ships **switched off**: no migration turns it on.
-**Enabling `refund_returns_in_transit_enabled` is a cut-over step** for whoever runs the cut-over. Arrival clearing makes
-enabling it safe, but the write-off, the aging alert and slice 3 are not built: read "What is not built yet" first.
+**Enabling `refund_returns_in_transit_enabled` is a cut-over step** for whoever runs the cut-over. Arrival clearing, the operator write-off, the aging alert and the Returns in transit panel are built (see "Operator write-off, alert and panel"); slice 3 is not: read "What is not built yet" first.
 
 ## Arrival (slice 2, first half)
 
@@ -135,21 +134,32 @@ document.
 * Refund: DR Stock in Transit / CR COGS (slice 1).
 * Arrival: DR Inventory / CR Stock in Transit at the snapshot cost (slice 2).
 * Never returned: after the alert (30 days, configurable) an operator writes the units off to COGS, DR COGS / CR Stock
-  in Transit. There is no separate write-off account (slice 2).
+  in Transit. There is no separate write-off account (built).
 * The existing Stock in Transit account is used, so the existing daily transit reconciliation covers the new source.
+
+## Operator write-off, alert and panel
+
+Built in `lib/domain/sales/return-expectation-writeoff.ts` (domain), `app/actions/returns-in-transit.ts` (actions, gates) and Stock Control > Returns in transit (screen). Operator help: help-docs/stock-control.md.
+
+* **Proof rule (owner, 2026-12-12).** A physical return is proven only by units booked into a quarantine warehouse, OR booked into the restock warehouse (type RESTOCK, or a warehouse named or coded "restock"), OR a logged Fulfillable (Mintsoft) return. Read per (order, product): every non-erased Mintsoft `wms_returns_inbox` row (any status), plus any other connector's row RESTOCKED into a quarantine or restock warehouse, plus `RETURN_INBOUND` movements referencing the order into one of those warehouses. The units arrivals already cleared (`qty_received` over all the order's documents) are taken off, and the rest is allocated to the order's open documents oldest refund first (the arrival's order). The panel's "in transit" = outstanding - proven; a write-off of more than that is refused (`writeoff_already_proven_returned` when the shortfall is proven units).
+* **Arrival is not changed by this rule.** The arrival (`receiveReturnAgainstExpectationsTx`) still clears a document only when a returns-inbox item is RESTOCKED, into any warehouse. A logged-but-unbooked return, or a QUARANTINED-status item (which books no stock), therefore leaves `qty_received` untouched: the units are proven back (not in transit, not writable off) yet still outstanding on the document until someone books them in.
+* **Write-off.** Permission `stock_control.adjust` AND `sales.refund`; reason required; confirmation; per-line quantity (partial allowed; never trimmed, a quantity above what is in transit is refused). Under the order lock and the document's line locks, in one transaction: `qty_written_off` rises, the status is re-derived, an audit row (`return_expectation_write_offs`: user, reason, lines, value, journal key) is written, and the journal `INVENTORY_ADJUSTMENT` (referenceType `ReturnExpectationWriteOff`, one posting per confirmation) DR Cost of goods sold (`xero_cogs_account`) / CR Stock in Transit is queued through `queueAccountingSyncTxWithOutcome`, so the producer hold decides live, shadow or nothing; the negative `CUSTOMER_RETURN_IN_TRANSIT` sub-ledger row is written on the queue's own answer and never for a shadow. The ledger side is decided before anything is written with the arrival's own `resolveClearingMode` (same holds: `awaiting_accounting`, `awaiting_refund_journal`).
+* **Value.** Arrivals consume a line's cost snapshot from the front, write-offs from the back, so they never price the same unit. The journal is cumulative like the arrival's (2dp of everything written off less what was journalled: `transit_written_off_amount`); the write-off or arrival that closes the document clears exactly what is left of the posted amount after both (the arrival's closing target is now the posted amount less `transit_written_off_amount`), and the document's sub-ledger rows net to zero.
+* **Idempotency.** `request_key` (one per confirmation dialog) is unique: a replay returns the first result and posts nothing; a new key finds the units consumed and is refused.
+* **Alert.** `return_in_transit_overdue` (warning, notifiable) per document in the accounting invariant report, raised by the nightly invariant-check cron when the age in whole days is at least `return_in_transit_alert_days` (default 30); `return_in_transit_check_failed` if the check itself fails. Proven-back units are excluded.
+* **Accounts.** A missing Stock in Transit or COGS mapping refuses the write-off (`writeoff_accounts_not_configured`), so nothing is posted to a guessed account. There is no separate write-off account.
 
 ## What is not built yet
 
 With the switch on:
 
-* A parcel clears its document through the returns inbox (above). A return the inbox never sees stays in Stock in
-  Transit: **nothing writes off a document yet**, so watch the "Returns in transit" figure by hand until it exists.
-* Nothing alerts on a document that ages.
+* Nothing writes off a document automatically: after the alert an operator decides.
 
 | Slice | Content |
 |---|---|
 | 2 (built: arrival) | Returns inbox receives against the document (matched by order and product, oldest refund first, partial and over-return handling), the arrival journal and sub-ledger row |
-| 2 (not built) | Early returns auto-clearing when unambiguous (a return before its refund), the operator write-off and the 30-day alert, the "Returns in transit" panel, and the receipts table |
+| 2 (built: operator tooling) | The operator write-off, the 30-day alert and the "Returns in transit" panel |
+| 2 (not built) | Early returns auto-clearing when unambiguous (a return before its refund), and the receipts table |
 | 3 | A forced storefront stock push for the refunded products on the refund webhook, behind `wc_stock_sync_enabled` |
 | later | Treating refunded units of a partly shipped line as the **unshipped** ones first (owner-accepted, not built: it changes the shipped/unshipped split that stock, the per-line cap and COGS share, so it needs its own change); the WooCommerce-side restock filter |
 
@@ -159,7 +169,7 @@ Slice 1 adds **no new outbound writer**. The only journal involved is the existi
 changes for an in-transit refund; it goes through the same enqueue, the same producer seam (legacy, live, shadow;
 `PRODUCER_HOLD_ENFORCED_DESTINATIONS` unset is byte-identical to legacy) and the same ownership-map row
 (`xero.inventory.journals`) as before. `npm run writers:check` and `npm run check:shadow-readers` need no new row.
-Arrival adds one producer of an existing type (`STOCK_RECEIPT`, in `return-expectation-receipt.ts`), declared in the producer census under `xero.inventory.journals`. The write-off will add `INVENTORY_ADJUSTMENT`.
+Arrival adds one producer of an existing type (`STOCK_RECEIPT`, in `return-expectation-receipt.ts`), declared in the producer census under `xero.inventory.journals`. The write-off adds `INVENTORY_ADJUSTMENT` (`writeOffReturnExpectationTx`, declared in the same census row family).
 
 ## Readers of the COGS reversal that were audited
 
