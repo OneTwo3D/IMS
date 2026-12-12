@@ -6,6 +6,7 @@
  *   SCHEME  (an IOSS, VOEC or DDP order)
  *     goods, shipping and the order discount   on the scheme's zero-rated posting type, accounts unchanged (the charged rate is NOT sent: Xero would add VAT)
  *     landed-cost fees (marked `_wclc_fee`)    on the fee account (232) on NONE, net amount, noTaxKind `fee-no-tax`
+ *     a gift-card / voucher line               stays on NONE (noTaxKind `gift-card-no-tax`), never re-typed; the collected VAT never includes it (a voucher carries none), so the VAT line and rounding are unaffected
  *     ONE VAT line                             the whole collected VAT, on the stamped account (821 for IOSS/VOEC, 232 for DDP), on NONE, noTaxKind `eu-vat-recovery`
  *   B2B     (an EU-27 business sale WooCommerce charged no VAT on)
  *     goods, shipping and the order discount   on ZERORATEDOUTPUT (parity with the storefront mu-plugin)
@@ -71,6 +72,11 @@ export type EuVatTreatmentPlan = {
    * REQUIRED, never defaulted: the total check below assumes the scheme type adds no tax, which only a zero-rated type guarantees. Ignored outside the scheme route.
    */
   schemePostingTypeProblem: string | null
+  /**
+   * One entry per payload line: true where an OPERATOR settled the line as a gift card / multi-purpose voucher on the resolution screen (the plugin's own flag was `unknown`, so the importer could not mark the line itself),
+   * and the line carries no tax rate and no tax. Such a line is treated like one the plugin flagged (`noTaxKind` `gift-card-no-tax`): No VAT. Absent = no operator answers.
+   */
+  operatorGiftCardLines?: readonly boolean[]
 }
 
 /** The part of a stored Xero tax-rate row the scheme posting type is judged on. */
@@ -196,6 +202,9 @@ export function applyEuVatTreatment<P extends TreatablePayload>(payload: P, plan
       return { ...withoutKeys(line, BINDING_KEYS.line), accountCode: plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true }
     }
     if (kind === 'untaxed-fee') return line
+    // A gift card / multi-purpose voucher is No VAT (owner ruling): on the scheme and B2B routes it is NOT re-typed to the zero-rated code, it stays on NONE and names its kind. Outside them the line is left exactly as the importer built it.
+    const giftCard = line.noTaxKind === 'gift-card-no-tax' || plan.operatorGiftCardLines?.[index] === true
+    if (giftCard && route.kind !== 'none') return { ...withoutKeys(line, BINDING_KEYS.line), taxType: NO_TAX, noTaxKind: 'gift-card-no-tax' }
     if (route.kind === 'scheme') return { ...withoutKeys(line, BINDING_KEYS.line), taxType: route.schemePostingTaxType }
     if (route.kind === 'b2b_zero_rate') return { ...withoutKeys(line, BINDING_KEYS.line), taxType: B2B_ZERO_RATE_TAX_TYPE }
     return line

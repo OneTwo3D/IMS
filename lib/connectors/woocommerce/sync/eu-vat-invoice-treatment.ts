@@ -68,7 +68,7 @@ export async function treatImportedSalesInvoice(params: {
   orderId: string
   wcOrder: WcFullOrder
   payload: Record<string, unknown>
-  mappedLines: ReadonlyArray<Pick<MappedLine, 'isFeeLine' | 'wclcFeeKind' | 'forceNoTax' | 'taxForeign'> & { externalTaxRateId?: number | null }>
+  mappedLines: ReadonlyArray<Pick<MappedLine, 'isFeeLine' | 'wclcFeeKind' | 'forceNoTax' | 'taxForeign'> & { externalTaxRateId?: number | null; externalLineItemId?: number | null }>
   /** The accounting connector whose chart the payload's account codes came from. */
   connector: string | null
   /** What the tax binding needs from the importer: the reverse-charge sales setting and the output of the builder's own function (`resolveWcInvoiceTaxTypes`). */
@@ -138,6 +138,19 @@ export function documentTotalOf(params: { wcOrder: WcFullOrder; settledCreditFor
   }
 }
 
+/**
+ * THE LINES SETTLED AS GIFT CARDS FROM THE REGIME INPUT (the plugin's `_o3d_is_voucher` flag, or the operator's answer on the resolution screen, which `buildEuVatRegimeInputFromSettings` has already applied to `goodsLines`),
+ * under the same conditions the importer marks a plugin-flagged voucher (`giftCardNoTax`): a goods line with no WooCommerce tax rate id and no tax. Aligned with the payload lines. The pure treatment leaves these on No VAT.
+ */
+export function operatorGiftCardLinesOf(
+  mappedLines: ReadonlyArray<{ isFeeLine?: boolean; taxForeign: number; externalTaxRateId?: number | null; externalLineItemId?: number | null }>,
+  goodsLines: ReadonlyArray<{ lineId?: number; voucherStrict?: 'yes' | 'no' | 'unknown' }>,
+): boolean[] {
+  const settledYes = new Set(goodsLines.flatMap((line) => (line.lineId !== undefined && line.voucherStrict === 'yes' ? [line.lineId] : [])))
+  return mappedLines.map((line) => line.isFeeLine !== true && typeof line.externalLineItemId === 'number' && settledYes.has(line.externalLineItemId)
+    && !(typeof line.externalTaxRateId === 'number' && line.externalTaxRateId > 0) && Number(line.taxForeign) <= 0.000001)
+}
+
 /** The route, the plan and the pure treatment, from a stamp already in hand: shared by the import (which stamps) and the held-invoice preview (which only reads the stamp). */
 async function completeTreatment(params: Parameters<typeof treatImportedSalesInvoice>[0], stamp: Parameters<typeof routeFor>[0], decision: Parameters<typeof routeFor>[1], input: Parameters<typeof routeFor>[2], warnings: RegimeWarning[], taxBinding: WcTaxBinding, policy: RegimePolicy, stampSource?: 'stored' | 'provisional'): Promise<TreatedInvoiceOutcome> {
   const routed = routeFor(stamp, decision, input)
@@ -151,6 +164,7 @@ async function completeTreatment(params: Parameters<typeof treatImportedSalesInv
     orderTotal: documentTotalOf(params),
     lineTax: params.mappedLines.map((line) => String(line.taxForeign)),
     // Asked only for a scheme order: the stored Xero list must show the zero-rated posting type to be known, ACTIVE and exactly 0%.
+    operatorGiftCardLines: operatorGiftCardLinesOf(params.mappedLines, input.goodsLines),
     schemePostingTypeProblem: routed.route.kind === 'scheme' ? await storedSchemePostingTypeProblem(routed.route.schemePostingTaxType, params.now) : null,
   }
   const treated = applyEuVatTreatment(params.payload as TreatablePayload, plan)
