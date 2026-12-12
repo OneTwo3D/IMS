@@ -17,6 +17,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
@@ -4308,16 +4309,14 @@ export async function createRefund(
       }
 
       const uniqueReturnedIds = [...new Set(refundResult.returnedRows.map((row) => row.productId))]
-      try {
-        const { allocateBackordersForProducts } = await import('@/lib/fulfillment/backorder-allocator')
-        await allocateBackordersForProducts(uniqueReturnedIds, {
-          source: 'customer_return',
-          referenceId: orderId,
-          referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
+      // Physical-return proof (lib/domain/inventory/physical-return-proof.ts): a refund's own booking is offered to backorders only when it is proven.
+      await allocateBackordersForRefundReturn({
+        orderId,
+        orderRef: refundResult.refundOrderRef,
+        warehouseId: returnWarehouseId,
+        productIds: uniqueReturnedIds,
+        referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
+      })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
       } catch (syncError) {
@@ -4831,16 +4830,14 @@ export async function retryRefundAccounting(
 
     if (result.returnedRows.length > 0) {
       const uniqueReturnedIds = [...new Set(result.returnedRows.map((row) => row.productId))]
-      try {
-        const { allocateBackordersForProducts } = await import('@/lib/fulfillment/backorder-allocator')
-        await allocateBackordersForProducts(uniqueReturnedIds, {
-          source: 'customer_return',
-          referenceId: result.orderId,
-          referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
+      const retriedRefund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { returnWarehouseId: true } })
+      await allocateBackordersForRefundReturn({
+        orderId: result.orderId,
+        orderRef: result.refundOrderRef,
+        warehouseId: retriedRefund?.returnWarehouseId ?? null,
+        productIds: uniqueReturnedIds,
+        referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
+      })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
       } catch (syncError) {

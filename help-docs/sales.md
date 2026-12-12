@@ -472,6 +472,29 @@ warehouse, or as a return expectation in transit when the switch above is on) an
 
 "No early stock, no back-in-stock emails" holds only with `refund_returns_in_transit_enabled` on, or when the default return warehouse does not sync to the store: with the switch off IMS restocks into the default return warehouse at refund time and forces a stock push, so if that warehouse syncs to the store the store shows the units (and may send back-in-stock emails) before the parcel arrives.
 
+### What proves a refunded unit is physically back
+
+A refund quantity, or a "restock" tick on a refund, is **never** proof that the goods came back: it is money going back to the customer
+(chargebacks and goodwill refunds leave the goods with the customer). IMS counts a refunded unit as **physically returned** only when:
+
+1. it is **booked into a quarantine warehouse**, or
+2. it is **booked into the restock warehouse**, or
+3. a **Fulfillable (Mintsoft) return is logged** for it (a returns inbox arrival for the same order and product that has not been dismissed).
+
+Anything else, such as a booking into any other warehouse, is **not proven**. The restock warehouse is recognised by its **type** (Restock) or by
+the setting `physical_return_restock_warehouse`, which names it by warehouse code or name (default `restock`; matching is exact, ignoring
+case). Set it with `npm run settings:set` if your restock warehouse is not typed Restock and its code or name is not `restock`.
+
+What changes:
+
+- **Returns in transit ON:** nothing changes. A refund books no stock, so unproven units stay in transit and cannot be allocated; they come
+  back when the parcel is restocked from the returns inbox (a logged Fulfillable return).
+- **Returns in transit OFF:** the refund still books the units into the return warehouse exactly as before, but the **immediate backorder
+  allocation** that used to follow every refund booking now happens only for proven products. For an unproven product the order's activity
+  shows *refund_return_allocation_held* and no backorder is offered those units at that moment. This does not hide the stock itself: units
+  booked into an ordinary warehouse are on hand, and the periodic allocation sweep treats them like any other stock. To keep refunded units
+  out of reach until they really arrive, switch returns in transit on.
+
 ### Refunds on a partly shipped order
 
 A refund of units that have not shipped gives their reserved stock back even when other units of the order have already
