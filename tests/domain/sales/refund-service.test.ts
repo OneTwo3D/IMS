@@ -194,6 +194,7 @@ type Refund = {
   returnShipmentQty?: unknown
   returnCostSplit?: unknown
   allocationBasisUnresolved?: string | null
+  unearnedReversalParkedAmount?: number | null
   accountingRetrySyncs?: unknown
   // o3d-2sm1 (Codex r1): the witness. ABSENT on a fixture means what a NULL column means — the row
   // was written before the column existed, and nothing can say what happened to it.
@@ -296,6 +297,8 @@ type State = {
   // ever posted" as a fixture invariant, so no test could observe a posted reversal being READ, and
   // the prior-reversal guards (unearned double-count, and now the Allocated Inventory contra) were
   // structurally unobservable. Backed by state now; tests that post nothing simply leave it empty.
+  /** Owner decision C: sync-row ids an operator has confirmed in the ledger (AccountingJournalConfirmation). */
+  journalConfirmations?: string[]
   accountingSyncLogs?: Array<{
     id?: string
     connector: string
@@ -776,6 +779,9 @@ function createClient(state: State): RefundServiceClient {
         if (line) line.costLayerSnapshot = data.costLayerSnapshot
       },
     },
+    accountingJournalConfirmation: {
+      findMany: async ({ where }: { where: { syncLogId: { in: string[] } } }) => (state.journalConfirmations ?? []).filter((id) => where.syncLogId.in.includes(id)).map((syncLogId) => ({ syncLogId })),
+    },
     accountingSyncLog: {
       // Honours the real query shape: connector (optional), type/status IN-lists, and the
       // SalesOrder-or-SalesOrderRefund reference OR. Returns only {type, payload}, as selected.
@@ -803,6 +809,7 @@ function createClient(state: State): RefundServiceClient {
           return typeof ref === 'string' ? ref === log.referenceId : (ref.in ?? []).includes(log.referenceId)
         })
       }).map((log) => ({
+        id: log.id,
         type: log.type,
         status: log.status,
         referenceType: log.referenceType,
@@ -10373,10 +10380,11 @@ test('[o3d-3la07 M7] an ORDER-LEVEL UNEARNED_REV_REVERSAL an operator asserted i
   console.log('M7 order-level: confirmed -> 30, pending -> 30, asserted -> unresolved')
 })
 
-test('[o3d-3la07 M7, report-only] an asserted UNEARNED_REV_REVERSAL still reduces the unearned reversal (arithmetic UNCHANGED) and the refund WARNS', async () => {
-  const run = async (columns: { externalTransactionId?: string | null; settlementBasis?: string | null }) => {
+test('[owner decision C] a refund whose unearned reversal rests on an operator-asserted journal PARKS it: nothing reversed, nothing double-reversed, no-asserted-rows unchanged, confirmed released into the arithmetic', async () => {
+  const run = async (columns: { externalTransactionId?: string | null; settlementBasis?: string | null }, confirmed = false) => {
     const state = a2StagedFourUnitState()
     state.accountingSyncLogs = [...(state.accountingSyncLogs ?? []), {
+      id: 'rev-prior',
       connector: 'xero',
       type: 'UNEARNED_REV_REVERSAL',
       referenceType: 'SalesOrder',
@@ -10386,6 +10394,7 @@ test('[o3d-3la07 M7, report-only] an asserted UNEARNED_REV_REVERSAL still reduce
       // Debits the UNEARNED REVENUE account (2100): £30 already reversed out of the deferral.
       payload: { lines: [{ accountCode: '2100', debit: 30 }] },
     }]
+    if (confirmed) state.journalConfirmations = ['rev-prior']
     const result = await createSalesOrderRefund(createClient(state), {
       ...COMPLETE_REFUND,
       lines: [{ lineId: null, productId: null, description: 'Monetary refund', qty: 0, totalBase: 100, lineKind: 'sale' }],
@@ -10396,15 +10405,30 @@ test('[o3d-3la07 M7, report-only] an asserted UNEARNED_REV_REVERSAL still reduce
       : null
     return { state, unearned }
   }
-  const confirmed = await run({ externalTransactionId: 'JNL-U1' })
+  const actionsOf = (state: State, action: string) => (state.activityLogs as Array<{ action?: string; level?: string }>).filter((entry) => entry.action === action)
+  const parkAction = 'refund_unearned_reversal_parked_operator_asserted'
+
+  // No asserted rows: unchanged.
+  const connectorRow = await run({ externalTransactionId: 'JNL-U1' })
+  assert.equal(connectorRow.unearned, 70, 'PRECONDITION: £100 deferred less £30 already reversed')
+  assert.equal(connectorRow.state.refunds[0].unearnedReversalParkedAmount ?? null, null, 'nothing parked')
+  assert.equal(actionsOf(connectorRow.state, parkAction).length, 0)
+
+  // Asserted and unconfirmed: PARKED.
   const asserted = await run({ externalTransactionId: 'TYPED-U1', settlementBasis: 'OPERATOR_ASSERTION' })
-  assert.equal(confirmed.unearned, 70, 'PRECONDITION: £100 deferred less £30 already reversed')
-  assert.equal(asserted.unearned, confirmed.unearned, 'GOLDEN: the arithmetic is unchanged by the standing')
-  const warnings = (asserted.state.activityLogs as Array<{ action?: string; level?: string }>).filter((entry) => entry.action === 'refund_unearned_reversal_rests_on_operator_assertion')
-  assert.equal(warnings.length, 1, 'and the refund says so, once')
-  assert.equal(warnings[0].level, 'WARNING')
-  assert.equal((confirmed.state.activityLogs as Array<{ action?: string }>).filter((entry) => entry.action === 'refund_unearned_reversal_rests_on_operator_assertion').length, 0, 'a confirmed row is never reported')
-  console.log(`M7 report-only: unearned confirmed=${confirmed.unearned} asserted=${asserted.unearned}; warnings asserted=${warnings.length} confirmed=0`)
+  assert.equal(asserted.unearned, null, 'the unearned reversal is NOT staged (no UNEARNED_REV_REVERSAL debit to 2100)')
+  assert.equal(asserted.state.refunds[0].unearnedReversalParkedAmount, 70, 'what it would have reversed is parked on the refund')
+  assert.equal(asserted.state.refunds[0].unearnedReversedAmount, 0, 'the durable reversed figure is 0 while parked')
+  const parks = actionsOf(asserted.state, parkAction)
+  assert.equal(parks.length, 1, 'the refund says so, once')
+  assert.equal(parks[0].level, 'WARNING')
+
+  // Asserted and CONFIRMED: not held, the arithmetic is the connector row's.
+  const confirmed = await run({ externalTransactionId: 'TYPED-U1', settlementBasis: 'OPERATOR_ASSERTION' }, true)
+  assert.equal(confirmed.unearned, 70)
+  assert.equal(confirmed.state.refunds[0].unearnedReversalParkedAmount ?? null, null)
+  assert.equal(actionsOf(confirmed.state, parkAction).length, 0, 'a confirmed row never parks')
+  console.log(`owner decision C: connector=${connectorRow.unearned} asserted=${asserted.unearned} (parked ${asserted.state.refunds[0].unearnedReversalParkedAmount}) confirmed=${confirmed.unearned}`)
 })
 
 // ===========================================================================================

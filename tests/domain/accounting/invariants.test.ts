@@ -1190,6 +1190,28 @@ test('o3d-o97 r4: a refusal is reported from its own row set, with NO posted shi
   )
 })
 
+test('owner decision C: a parked unearned revenue reversal is a standing critical finding that names the amount and the remedy; a refund with nothing parked adds none', () => {
+  const rows = cleanRows()
+  rows.unresolvedAllocationBasisRefunds = [{
+    id: 'refund-parked',
+    orderId: 'order-parked',
+    creditNoteNumber: 'CN-PARKED',
+    allocationBasisUnresolved: null,
+    unearnedReversalParkedAmount: 70,
+    order: { orderNumber: 'SO-PARKED', externalOrderNumber: null, status: 'SHIPPED', refundStatus: 'FULL', inventoryAllocatedDate: null, allocationBatchAmount: 0 },
+  }]
+  const findings = evaluateAccountingInvariantRows(rows)
+  const parked = findings.filter((row) => row.code === 'sales_order_refund_unearned_reversal_parked')
+  assert.equal(parked.length, 1)
+  assert.equal(parked[0].severity, 'critical')
+  assert.equal(parked[0].refundId, 'refund-parked')
+  assert.match(parked[0].message, /£70\.00 of unearned revenue reversal PARKED/)
+  assert.match(parked[0].message, /Confirm in Xero/)
+  assert.equal(findings.filter((row) => row.code === 'sales_order_refund_allocation_basis_unresolved').length, 0, 'it is not an allocation refusal')
+  rows.unresolvedAllocationBasisRefunds = []
+  assert.equal(evaluateAccountingInvariantRows(rows).filter((row) => row.code === 'sales_order_refund_unearned_reversal_parked').length, 0)
+})
+
 test('o3d-o97 r4: a refusal on a FULLY-REFUNDED order is still reported — the per-order query never returns one', () => {
   // THE FINDING THIS ROUND FIXES. `allocationBasisUnresolved` is written when the refusal COST
   // something, and it only costs something on a FULL refund — that is the last moment anything in
@@ -1350,7 +1372,7 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
   assert.deepEqual(
     refundQueries.map((query) => query.where),
     [
-      { allocationBasisUnresolved: { not: null }, deletedAt: null },
+      { OR: [{ allocationBasisUnresolved: { not: null } }, { unearnedReversalParkedAmount: { not: null } }], deletedAt: null },
       // o3d-2sm1: the flag o3d-mrwu made durable is the bound. Nothing else — a FULL refund is
       // exactly the row this set exists for, so the per-order query's `refundStatus` exclusion
       // would remove every one of them.

@@ -26,6 +26,8 @@ const shipmentUpdates: string[] = []
 const created: Array<{ type: string; referenceId: string; payload: Record<string, unknown> }> = []
 const activity: Array<Record<string, unknown>> = []
 let store = createSyncLogStore([])
+/** Sync-row ids an operator has confirmed in the ledger (AccountingJournalConfirmation). */
+let confirmedIds: string[] = []
 /** Every `where` the netting read was issued with, so a test can prove the read happened. */
 const nettingWheres: Array<Record<string, unknown>> = []
 
@@ -78,6 +80,9 @@ const tx = {
       created.push({ type: data.type, referenceId: data.referenceId, payload: data.payload })
       return { id: `log-${created.length}` }
     },
+  },
+  accountingJournalConfirmation: {
+    findMany: async ({ where }: { where: { syncLogId: { in: string[] } } }) => confirmedIds.filter((id) => where.syncLogId.in.includes(id)).map((syncLogId) => ({ syncLogId })),
   },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
   $queryRaw: async () => [],
@@ -169,10 +174,12 @@ const CASES: Array<{
   counted: boolean
   /** Does the netting rest on a row it cannot vouch for? */
   reported: boolean
+  /** Owner decision C: the order is HELD OUT of the true-up until an operator confirms the journal. */
+  heldOut?: boolean
 }> = [
   { name: 'CONFIRMED_POSTED', standing: 'CONFIRMED_POSTED', counted: true, reported: false,
     row: reversalRow('rev-confirmed', { status: 'SYNCED', externalTransactionId: 'JNL-1', settlementBasis: null }) },
-  { name: 'ASSERTED_POSTED', standing: 'ASSERTED_POSTED', counted: true, reported: true,
+  { name: 'ASSERTED_POSTED', standing: 'ASSERTED_POSTED', counted: true, reported: true, heldOut: true,
     row: reversalRow('rev-asserted-posted', { status: 'SYNCED', externalTransactionId: 'TYPED-1', settlementBasis: 'OPERATOR_ASSERTION' }) },
   { name: 'ASSERTED_NOT_POSTED', standing: 'ASSERTED_NOT_POSTED', counted: false, reported: true,
     row: reversalRow('rev-asserted-not-posted', { status: 'CANCELLED', externalTransactionId: null, settlementBasis: 'OPERATOR_ASSERTION' }) },
@@ -192,15 +199,17 @@ function recognisedRevenue(): number {
   return lines.filter((line) => line.accountCode === '830').reduce((sum, line) => sum + Number(line.debit ?? 0), 0)
 }
 
-async function runWith(rows: SyncLogRow[]): Promise<void> {
+async function runWith(rows: SyncLogRow[], options: { confirmed?: string[]; expectHeldOut?: boolean } = {}): Promise<void> {
   created.length = 0
   activity.length = 0
   nettingWheres.length = 0
+  shipmentUpdates.length = 0
+  confirmedIds = options.confirmed ?? []
   store = createSyncLogStore(rows)
   const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
   const result = await runDailyBatchSync()
   assert.deepEqual(result.errors, [], 'the run must actually complete')
-  assert.equal(result.groupB, 1, 'one shipment journaled')
+  assert.equal(result.groupB, options.expectHeldOut ? 0 : 1, options.expectHeldOut ? 'the order is held out: nothing journaled' : 'one shipment journaled')
   assert.ok(nettingWheres.length >= 1, 'PRECONDITION: the UNEARNED_REV_REVERSAL netting read was issued')
 }
 
@@ -216,15 +225,20 @@ test('PRECONDITION: with no reversal row at all the batch recognises the whole �
 })
 
 for (const testCase of CASES) {
-  test(`[golden arithmetic] ${testCase.name}: the netting ${testCase.counted ? 'COUNTS' : 'does NOT count'} the £30 reversal, exactly as before`, async () => {
-    await runWith([testCase.row])
+  test(`[golden arithmetic] ${testCase.name}: ${testCase.heldOut ? 'the order is HELD OUT until the journal is confirmed, then' : ''} the netting ${testCase.counted ? 'COUNTS' : 'does NOT count'} the £30 reversal, exactly as before`, async () => {
+    if (testCase.heldOut) {
+      await runWith([testCase.row], { expectHeldOut: true })
+      assert.equal(created.filter((log) => log.type === 'DAILY_BATCH_GROUP_B').length, 0, 'held out: no Group B journal')
+      assert.equal(shipmentUpdates.length, 0, 'held out: the shipment is NOT stamped journaled, so it stays retryable')
+    }
+    await runWith([testCase.row], { confirmed: [testCase.row.id] })
     // Counted rows reduce the deferral that is left to recognise (100 - 30); uncounted rows do not.
     assert.equal(recognisedRevenue(), testCase.counted ? 70 : 100, `standing ${testCase.standing}`)
     console.log(`case ${testCase.name}: counted=${testCase.counted} revenue=${recognisedRevenue()}`)
   })
 
   test(`[report] ${testCase.name}: ${testCase.reported ? 'ONE warning names the row' : 'NO warning'}`, async () => {
-    await runWith([testCase.row])
+    await runWith([testCase.row], { expectHeldOut: testCase.heldOut })
     const reports = netReports()
     if (!testCase.reported) {
       assert.equal(reports.length, 0, `standing ${testCase.standing} is a ledger fact / live work / proven absent: nothing to report`)
@@ -235,6 +249,12 @@ for (const testCase of CASES) {
       assert.equal(report.entityId, 'order-1')
       assert.match(String(report.description), new RegExp(testCase.row.id))
       assert.match(String(report.description), /arithmetic is unchanged \(report only\)/)
+      if (testCase.heldOut) {
+        const [held] = activity.filter((entry) => entry.action === 'daily_batch_trueup_held_out_asserted_unearned_reversal')
+        assert.ok(held, 'and the hold-out is reported, naming the row')
+        assert.equal(held.level, 'WARNING')
+        assert.match(String(held.description), new RegExp(testCase.row.id))
+      }
     }
     console.log(`case ${testCase.name}: reports=${reports.length} (expected ${testCase.reported ? 1 : 0})`)
   })
@@ -245,7 +265,7 @@ test('[report names the right set] asserted-counted and may-have-posted-uncounte
     CASES[1].row, // asserted POSTED: counted
     CASES[2].row, // asserted NOT_POSTED: not counted
     CASES[0].row, // confirmed: never named
-  ])
+  ], { confirmed: [CASES[1].row.id] }) // the asserted journal was confirmed, so the order is not held out
   const [report] = netReports()
   assert.ok(report, 'one warning')
   const text = String(report.description)

@@ -252,3 +252,31 @@ export function describeUnearnedReversalReport(
   }
   return `Order ${orderRef}: the deferred-revenue true-up netted UNEARNED_REV_REVERSAL rows it cannot vouch for - ${parts.join('; ')}. The arithmetic is unchanged (report only); check the unearned revenue account for this order.`
 }
+
+// ---------------------------------------------------------------------------
+// HOLD-OUT (owner decision C, replacing the report-only M5/M6 behaviour above for the asserted-counted rows).
+//
+// An order whose deferral netting COUNTS an operator-asserted UNEARNED_REV_REVERSAL on its queued figure is not trued up: its
+// shipments are not journaled this run (no revenue, no COGS, no stamp) and the run says so, exactly like an unreadable reversal. It
+// resumes by itself on the first run after an operator confirms the journal (lib/domain/accounting/asserted-journal-confirmation.ts).
+// A row that moves no unearned revenue (an allocation-only journal) or whose lines cannot be read does not hold the order out here
+// (the unreadable case has its own withhold).
+// ---------------------------------------------------------------------------
+
+/** The counted, operator-asserted, still-unconfirmed reversal rows whose unearned-revenue debit the netting rests on. */
+export function heldOutAssertedUnearnedRows<T extends UnearnedReversalSyncRow>(
+  rows: T[],
+  confirmedSyncLogIds: ReadonlySet<string>,
+  unearnedRevenueAccount: string,
+): T[] {
+  return countedUnearnedReversalRows(rows).filter((row) => {
+    if (ledgerStanding(row) !== 'ASSERTED_POSTED' || confirmedSyncLogIds.has(row.id)) return false
+    const debit = unearnedReversalDebit(row, unearnedRevenueAccount)
+    return debit != null && debit > 0.005
+  })
+}
+
+/** The operator-facing sentence for an order held out of the true-up, naming the rows to confirm. */
+export function describeHeldOutAssertedUnearned(orderRef: string, rows: Array<{ id: string }>): string {
+  return `Order ${orderRef}: HELD OUT of the deferred-revenue true-up. Its unearned revenue netting rests on ${rows.length} UNEARNED_REV_REVERSAL journal(s) (sync log ${rows.map((row) => row.id).join(', ')}) that an OPERATOR settled as posted by typing in a document id, and nobody has confirmed them in the ledger. Its shipments were NOT journaled this run (no revenue, no COGS, no stamp) and resume on the first run after the journal(s) are confirmed in Xero and recorded with "Confirm in Xero" on the sync page.`
+}

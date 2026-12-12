@@ -26,6 +26,7 @@ import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
+import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { resolveUnearnedReversal } from '@/lib/domain/sales/refund-unearned-remainder'
 import { refundDispositionForStatus } from '@/lib/domain/sales/refund-disposition'
 import {
@@ -1813,6 +1814,7 @@ async function stageRefundAccountingReversals(
       // o3d-3la07 (M7/M8): the ledger-standing columns ride with every row, so no consumer below can
       // read a status or an id as a statement about the ledger without asking `ledgerStanding`.
       select: {
+        id: true,
         type: true,
         referenceType: true,
         referenceId: true,
@@ -2126,32 +2128,19 @@ async function stageRefundAccountingReversals(
         },
       })
     }
-    // o3d-3la07 (M7, REPORT-ONLY - the arithmetic above is unchanged). An UNEARNED_REV_REVERSAL that an
-    // operator settled as posted still reduces the unearned revenue this refund may reverse (the
-    // reversal is claimed to exist, so counting it errs towards under-reversing), but its figure is the
-    // QUEUED payload's, not a ledger read. This sum has no unresolved branch to park on (unlike the
-    // Allocated Inventory relief below), so what to do instead is a design decision (o3d-3la07 note):
-    // until then the refund proceeds as before and SAYS so.
+    // o3d-3la07 (M7) + owner decision C. An UNEARNED_REV_REVERSAL that an operator settled as posted still counts in the
+    // arithmetic above (the reversal is claimed to exist), but its figure is the QUEUED payload's, not a ledger read. A refund whose
+    // reversal would DEPEND on such a row therefore does not stage its unearned-revenue reversal: it PARKS it (see `unearnedParked`
+    // below) until an operator confirms the journal in the ledger (confirmAssertedUnearnedReversal). Nothing else about the refund
+    // is held: its credit note, COGS reversal and allocation reversal do not read this figure, and staging them now is safe.
     const assertedUnearnedReversalRows = priorUnearnedReversedRows
       .filter((row) => ledgerStanding(row) === 'ASSERTED_POSTED')
-    if (assertedUnearnedReversalRows.length > 0) {
-      await tx.activityLog.create({
-        data: {
-          entityType: 'SALES_ORDER',
-          entityId: params.orderId,
-          action: 'refund_unearned_reversal_rests_on_operator_assertion',
-          tag: 'accounting',
-          level: 'WARNING',
-          description: `${assertedUnearnedReversalRows.length} earlier UNEARNED_REV_REVERSAL journal(s) for this order were settled as posted by an OPERATOR typing in a document id, and this refund counted their queued payload as unearned revenue already reversed (£${priorUnearnedReversed.toFixed(2)} in total, all rows). IMS did not verify those journals against the ledger: check the unearned revenue account for this order.`,
-          metadata: {
-            orderId: params.orderId,
-            refundId: params.refundId,
-            assertedReversalCount: assertedUnearnedReversalRows.length,
-            priorUnearnedReversed,
-          },
-        },
-      })
-    }
+    const confirmedAssertedIds = await loadConfirmedJournalIds(tx, assertedUnearnedReversalRows.map((row) => row.id))
+    const unconfirmedAssertedUnearnedRows = assertedUnearnedReversalRows.filter((row) => {
+      if (confirmedAssertedIds.has(row.id)) return false
+      const debit = unearnedReversalDebit(row, settings.unearnedRevenueAccount)
+      return debit != null && debit > 0.005
+    })
 
     // o3d-o97 r5 — WHAT A JOURNAL ROW PROVES, WHICH IS NEVER ITS STATUS.
     //
@@ -3600,18 +3589,43 @@ async function stageRefundAccountingReversals(
     //    order, naming which record was missing and how many pounds are still sitting in the
     //    account. Surfaced by `sales_order_refund_allocation_basis_unresolved` in the accounting
     //    invariants.
-    const unearnedReversal = resolveUnearnedReversal({
+    const unearnedIfAssertedJournalsExist = resolveUnearnedReversal({
       remainingUnearned,
       sweepableUnearned,
       lineDrivenRevenue: unshippedQtyRevenue + nonQtyRevenue,
       isFullRefund: params.newStatus === 'REFUNDED',
       hasOutstandingUnshippedQty,
     })
+    // OWNER DECISION C: PARK, do not count. `unearnedIfAssertedJournalsExist` is the figure with every asserted journal counted as
+    // posted (the arithmetic IMS always used). While any of them is unconfirmed the refund reverses NONE of it and records what it
+    // would have, on the refund row, for the release. A figure of zero depends on nothing worth holding.
+    const unearnedParked = unconfirmedAssertedUnearnedRows.length > 0 && unearnedIfAssertedJournalsExist > 0.005
+    const unearnedReversal = unearnedParked ? 0 : unearnedIfAssertedJournalsExist
+    const unearnedReversalParkedAmount = unearnedParked ? unearnedIfAssertedJournalsExist : null
+    if (unearnedParked) {
+      await tx.activityLog.create({
+        data: {
+          entityType: 'SALES_ORDER',
+          entityId: params.orderId,
+          action: 'refund_unearned_reversal_parked_operator_asserted',
+          tag: 'accounting',
+          level: 'WARNING',
+          description: `Refund ${params.refundId} PARKED its unearned revenue reversal of £${unearnedIfAssertedJournalsExist.toFixed(2)} because ${unconfirmedAssertedUnearnedRows.length} earlier UNEARNED_REV_REVERSAL journal(s) for this order (sync log ${unconfirmedAssertedUnearnedRows.map((row) => row.id).join(', ')}) were settled as posted by an OPERATOR typing in a document id, and the figure depends on them. Nothing was reversed twice and nothing was reversed yet: open the journal(s) in Xero and use "Confirm in Xero" on the sync page to release it.`,
+          metadata: {
+            orderId: params.orderId,
+            refundId: params.refundId,
+            parkedAmount: unearnedIfAssertedJournalsExist,
+            assertedSyncLogIds: unconfirmedAssertedUnearnedRows.map((row) => row.id),
+          },
+        },
+      })
+    }
     await tx.salesOrderRefund.update({
       where: { id: params.refundId },
       data: {
         // Durable, so a later refund's remainder sweep can net it after retention deletes this refund's journal.
         unearnedReversedAmount: unearnedReversal,
+        unearnedReversalParkedAmount,
         allocatedReliefAmount: allocationReversal,
         allocationBasisUnresolved: unresolvedNote,
         // o3d-2sm1 (Codex r1): THE WITNESS. Written here — one statement before the un-stage below,
