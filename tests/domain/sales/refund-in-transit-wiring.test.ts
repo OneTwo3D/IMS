@@ -27,8 +27,8 @@ test('other refuse-if-shipments callers do NOT trim (only the refund paths do)',
 })
 
 test('the returns-inbox restock takes the order lock, then clears expectations, and books the rows the clearing returns', () => {
-  const text = read('app/actions/mintsoft-sync.ts')
+  const text = read('lib/domain/inventory/wms-return-restock.ts')
   assert.match(text, /await lockSalesOrder\(tx, item\.orderId\)[\s\S]{0,600}receiveReturnAgainstExpectationsTx\(tx, \{/)
   assert.match(text, /if \(receipt\.expectationIds\.length > 0\) rows = receipt\.rows/)
-  assert.match(text, /const receiptAccounting = await readReceiptAccounting\(\)/)
+  assert.match(read('app/actions/mintsoft-sync.ts'), /const receiptAccounting = await readReceiptAccounting\(\)/)
 })

@@ -19,7 +19,7 @@ import { compareDecimal, roundQuantity, subtractMoney, toDecimal, type Decimal, 
 import { deriveReturnExpectationStatus } from '@/lib/domain/workflows/return-expectation-state'
 import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expectation-plan'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
-import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
+import { loadReturnParcelLedger, parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
 import { postReturnWriteOffJournalTx } from '@/lib/domain/sales/return-expectation-writeoff-journal'
 
 /**
@@ -434,8 +434,40 @@ export async function receiveReturnAgainstExpectationsTx(
     remainder: plan.remainder,
     expectationIds,
     cleared: plan.chunks.map((chunk) => ({ lineId: chunk.lineId, qty: chunk.qty.toFixed(6) })),
-    bookedByRefundQty: ledger.bookingsByParcel.get(params.inboxId) ?? toDecimal(0),
+    bookedByRefundQty: await bookedByRefundCover(tx, params, ledger, plan.remainder),
   }
+}
+
+/**
+ * The units of THIS parcel that restock-at-once refunds already booked back, so the restock must not book them again: (1) the units the ledger assigned to
+ * bookings, plus (2) the units of this parcel the ledger left unassigned that stand in for a booking left WITHOUT a parcel (the fence keeps a booking off any
+ * parcel logged once a later document existed, closed or written off included): such a refund's own parcel arrives as an "extra" otherwise and goes into stock
+ * a second time. (2) is the booking shortfall less what other inbox rows already booked as plain restocks (their movements less the document units they cleared:
+ * a legacy row that recorded no pin counts all its units as plain), capped by this parcel's unassigned units and by what the arrival left over.
+ */
+async function bookedByRefundCover(
+  tx: Prisma.TransactionClient,
+  params: { inboxId: string; orderId: string; productId: string },
+  ledger: Awaited<ReturnType<typeof loadReturnParcelLedger>>,
+  remainder: Decimal,
+): Promise<Decimal> {
+  const assigned = ledger.bookingsByParcel.get(params.inboxId) ?? toDecimal(0)
+  const shortfall = ledger.bookingShortfall
+  const left = ledger.parcelsLeft?.get(params.inboxId)
+  if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
+  const others = await tx.wmsReturnsInbox.findMany({ where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId } }, select: { id: true, clearedLines: true } })
+  let plain = toDecimal(0)
+  if (others.length > 0) {
+    const booked = await tx.stockMovement.aggregate({ where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: others.map((row) => row.id) }, productId: params.productId }, _sum: { qty: true } })
+    plain = toDecimal((booked._sum.qty ?? 0) as DecimalInput)
+    for (const row of others) for (const pin of parseClearedLines(row.clearedLines) ?? []) plain = plain.sub(toDecimal(pin.qty))
+  }
+  let owed = shortfall.sub(plain.gt(0) ? plain : toDecimal(0))
+  if (owed.lt(0)) owed = toDecimal(0)
+  let cover = owed.lt(left) ? owed : left
+  const room = remainder.sub(assigned)
+  if (cover.gt(room)) cover = room.gt(0) ? room : toDecimal(0)
+  return assigned.add(cover)
 }
 
 export type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; connector: NonNullable<ReceiptAccounting['connector']> }

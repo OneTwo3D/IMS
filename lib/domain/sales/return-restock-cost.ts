@@ -7,6 +7,7 @@ import { WORK_SLOT_OCCUPIED_WHERE } from '@/lib/domain/accounting/ledger-standin
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { buildInventoryAdjustmentJournal } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { getAverageUnitCost, getHistoricalAverageUnitCost } from '@/lib/cost-layers'
+import { parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
 import type { RefundReturnRow } from '@/lib/domain/sales/refund-service'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
@@ -33,7 +34,7 @@ const EXPLICIT_COST_LAYER_FILTER: Prisma.CostLayerWhereInput = {
  * A refund that restocks at once books RETURN_INBOUND (referenceType SalesOrderRefund) with its own COGS reversal. When its parcel's inbox row arrives,
  * pricing it at the average would credit the same unit a second time. WHICH units of THIS parcel are the refund's is decided by the shared parcel ledger
  * (lib/domain/inventory/return-parcel-ledger.ts), the same assignment the backorder gate, the panel and the arrival read: `bookedByRefundQty` is the
- * number of this parcel's units the ledger assigned to restock-at-once bookings (`receiveReturnAgainstExpectationsTx` returns it). A return document
+ * number of this parcel's units that restock-at-once refunds already booked back: the units the ledger assigned to bookings, plus the units a booking was left WITHOUT a parcel for (a fence keeps a booking off parcels logged after a later document) that this parcel's unassigned units stand in for, less what earlier plain inbox restocks already used (`receiveReturnAgainstExpectationsTx` computes it). A return document
  * is NOT cover here: its units are cleared by the arrival itself (priced at the refund's cost) only when the ledger assigned them to this parcel, and
  * a parcel the ledger gave to nobody (or whose document units sit on another parcel) is a genuine extra unit and is valued and booked as a plain restock.
  * Only the uncovered remainder is returned for valuing. `coveredQty` > 0 means some units were already booked back by a refund and are not restocked again.
@@ -241,7 +242,7 @@ export async function findRestockedInboxesToAdopt(
   for (const [productId, qty] of wanted) {
     const inboxes = await tx.wmsReturnsInbox.findMany({
       where: { orderId: params.orderId, productId, status: 'RESTOCKED', erasedAt: null },
-      select: { id: true },
+      select: { id: true, clearedLines: true },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     })
     if (inboxes.length === 0) return null
@@ -270,7 +271,16 @@ export async function findRestockedInboxesToAdopt(
       where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: liveRefunds.map((r) => r.id) }, productId },
       _sum: { qty: true },
     }))._sum.qty ?? 0)
-    let claims = Math.max(0, receivedByExpectations) + Math.max(0, restockedByRefunds)
+    // Receipts are charged to the rows whose restock cleared them FIRST (their pin, `cleared_lines`: the same rows the parcel ledger holds for the document),
+    // so a refund can never adopt a parcel that is pinned to a document; only the receipts no pin accounts for (legacy rows) go to the oldest rows.
+    let pinnedTotal = 0
+    for (const row of free) {
+      const pinned = (parseClearedLines(inboxes.find((i) => i.id === row.id)?.clearedLines) ?? []).reduce((sum, pin) => sum + Number(pin.qty), 0)
+      const used = Math.min(row.free, pinned)
+      row.free -= used
+      pinnedTotal += pinned
+    }
+    let claims = Math.max(0, receivedByExpectations - pinnedTotal) + Math.max(0, restockedByRefunds)
     for (const row of free) {
       const used = Math.min(row.free, claims)
       row.free -= used
