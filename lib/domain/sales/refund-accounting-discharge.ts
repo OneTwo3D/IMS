@@ -91,8 +91,8 @@ export async function dischargeRefundAccountingObligation(
           discharged: false as const,
           reason: `the reversal journal for refund ${refundId} was settled as "will never post" under the current configuration, but ${unsettled.length} earlier attempt(s) for it exist (${[...new Set(unsettled)].join(', ')}): it may have posted or may still post, so its recorded relief is kept and the refund's accounting stays outstanding. `
             + (live
-              ? 'A queued row drains once posting is enabled again; if the connector has been retired, settle that row from the sync exceptions list (per-row settlement) after checking the ledger, then retry. '
-              : 'Check the ledger for that journal and settle the row from the sync exceptions list (per-row settlement), then retry. ')
+              ? 'A queued row drains once posting is enabled again. If the connector has been retired, open the journal in the ledger and use "Confirm in ledger" on that row in the stranded sync entries on the Sync page (enter the amount and the document number). Do not settle the row by hand first: that does NOT make it dischargeable (a typed document id still reads as an assertion) and a settled row is no longer listed there. Then retry the refund\'s accounting. '
+              : 'Open the journal in the ledger and use "Confirm in ledger" on that row on the Sync page (enter the amount it carries); settling the row by hand does NOT make it dischargeable, because a typed document id still reads as an assertion. Then retry the refund\'s accounting. ')
             + 'Until then this refund blocks further refunds on the order.',
         }
       }

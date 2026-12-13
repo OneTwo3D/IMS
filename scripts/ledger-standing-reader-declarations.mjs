@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/journal-verified-in-ledger.ts::confirmJournalVerifiedInLedger::where-admits-synced#1", class: "GUARD",
+    reason: "The audited verified-in-ledger action's compare-and-swap: the write lands only while the row is STILL in the exact status, attempt, document id and basis the operator was shown (the status is the row's own value read a moment earlier, so the clause is not a literal). It narrows the write to the shown row; the row's shape was already judged by ledgerStanding and workSlotStanding." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",
     reason: "The pre-cut-off operator exit refuses to close a batch-level row when another attempt under the same batch reference is SYNCED, FAILED or PROCESSING (it may have posted the journal): the row is read to REFUSE, never to count a document as posted." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::classifyPreCutoffRow::id-read#1", class: "GUARD",

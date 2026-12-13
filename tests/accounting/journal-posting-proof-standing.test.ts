@@ -221,9 +221,10 @@ test('[Codex r3 HIGH] assertedJournalRemedy: no figure when the withheld amount 
     assert.match(text, /deduct it/)
   }
   const full = assertedJournalRemedy({ full: true, withheldAmount: null, openBalance: FIGURES })
-  assert.match(full, /CR Allocated Inventory £20\.00: the open A2 balance £20\.00 \(recorded debit £24\.00 less relief already credited £4\.00\); do not credit more than the open balance/)
+  assert.match(full, /CR Allocated Inventory, the open A2 balance £20\.00 \(recorded debit £24\.00 less relief already credited £4\.00\); capped at the open balance and raised once/)
+  assert.match(full, /Confirm in ledger/)
   const fullUnknown = assertedJournalRemedy({ full: true, withheldAmount: null, openBalance: null })
-  assert.match(fullUnknown, /the open balance could not be established here, so none is given/)
+  assert.match(fullUnknown, /for the amount still open/)
   assert.doesNotMatch(fullUnknown, /£\d/)
 })
 

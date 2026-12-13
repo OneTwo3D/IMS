@@ -6,6 +6,7 @@ import {
 import {
   HELD_SHADOW_SETTLEMENT_BASIS,
   OPERATOR_ASSERTION_SETTLEMENT_BASIS,
+  OPERATOR_CONFIRMED_SETTLEMENT_BASIS,
   OPERATOR_RELEASE_SETTLEMENT_BASIS,
   VERIFIED_ABSENT_SETTLEMENT_BASIS,
   VERIFIED_REVERSAL_SETTLEMENT_BASIS,
@@ -57,6 +58,10 @@ import {
 //    2  PENDING|PROCESSING + OPERATOR_ASSERTION (no writer produces it)          -> UNKNOWN
 //    3  any + OPERATOR_ASSERTION + id (SYNCED POSTED settlement, or the
 //       CANCELLED cancelled-sale settlement)                                     -> ASSERTED_POSTED
+//    3b SYNCED + OPERATOR_CONFIRMED + id                                         -> CONFIRMED_POSTED
+//       (a journal an operator checked in the ledger ON THE RECORD: the action wrote the basis in the same compare-and-swap as an
+//       AccountingJournalConfirmation row naming who, when, the amount read off the journal and the document number. Any other shape
+//       - another status, no id - is not a row this build writes: UNKNOWN.)
 //    4  CANCELLED + OPERATOR_ASSERTION + no id (the NOT_POSTED settlement)       -> ASSERTED_NOT_POSTED
 //    5  CANCELLED + VERIFIED_REVERSAL (id or not)                                -> PROVEN_NOT_POSTED
 //    5b CANCELLED + VERIFIED_ABSENT + no id                                      -> PROVEN_NOT_POSTED
@@ -174,6 +179,7 @@ export function ledgerStanding(row: LedgerStandingRow, options: LedgerStandingOp
     basis !== null
     && basis !== OPERATOR_ASSERTION_SETTLEMENT_BASIS
     && basis !== OPERATOR_RELEASE_SETTLEMENT_BASIS
+    && basis !== OPERATOR_CONFIRMED_SETTLEMENT_BASIS
     && basis !== VERIFIED_REVERSAL_SETTLEMENT_BASIS
     && basis !== VERIFIED_ABSENT_SETTLEMENT_BASIS
     && basis !== HELD_SHADOW_SETTLEMENT_BASIS
@@ -186,6 +192,8 @@ export function ledgerStanding(row: LedgerStandingRow, options: LedgerStandingOp
     if (status === 'CANCELLED') return 'ASSERTED_NOT_POSTED'
     return 'UNKNOWN'
   }
+  // 3b: an operator checked the journal in the ledger on the record. Only the shape the one writer produces.
+  if (basis === OPERATOR_CONFIRMED_SETTLEMENT_BASIS) return status === 'SYNCED' && id ? 'CONFIRMED_POSTED' : 'UNKNOWN'
   // 5: IMS asked the ledger and it said the payment is gone.
   if (status === 'CANCELLED' && basis === VERIFIED_REVERSAL_SETTLEMENT_BASIS) return 'PROVEN_NOT_POSTED'
   // 5b: IMS asked the ledger and it said no such document exists. Only on CANCELLED with no id; anything else is not a row this build writes.
@@ -372,9 +380,22 @@ const BASIS_CONNECTOR_OR_RELEASE: Prisma.AccountingSyncLogWhereInput = {
  * a document id or an id-less SYNCED.
  */
 export const PROVEN_LEDGER_FACT_WHERE: Prisma.AccountingSyncLogWhereInput = {
-  AND: [
-    BASIS_CONNECTOR_OR_RELEASE,
-    { OR: [ID_PRESENT, { status: 'SYNCED' }] },
+  OR: [
+    {
+      AND: [
+        BASIS_CONNECTOR_OR_RELEASE,
+        { OR: [ID_PRESENT, { status: 'SYNCED' }] },
+      ],
+    },
+    // Row 3b: an operator-checked journal (SYNCED, names a document).
+    {
+      AND: [
+        { settlementBasis: { not: null } },
+        { settlementBasis: OPERATOR_CONFIRMED_SETTLEMENT_BASIS },
+        { status: 'SYNCED' },
+        ID_PRESENT,
+      ],
+    },
   ],
 }
 

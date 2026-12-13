@@ -47,6 +47,7 @@ const VR = 'VERIFIED_REVERSAL'
 const VA = 'VERIFIED_ABSENT'
 const REL = 'OPERATOR_RELEASE'
 const HS = 'HELD_SHADOW'
+const OC = 'OPERATOR_CONFIRMED'
 
 const TABLE: Case[] = [
   { n: 1, name: 'an unrecognised non-null basis (any status)', row: row({ status: 'SYNCED', externalTransactionId: 'X-1', settlementBasis: 'SOMETHING_NEWER' }), expect: 'UNKNOWN' },
@@ -58,6 +59,11 @@ const TABLE: Case[] = [
   { n: 3, name: 'SYNCED POSTED settlement: OPERATOR_ASSERTION + typed id', row: row({ status: 'SYNCED', externalTransactionId: 'TYPED-1', settlementBasis: OA }), expect: 'ASSERTED_POSTED' },
   { n: 3, name: 'CANCELLED cancelled-sale settlement: OPERATOR_ASSERTION + typed id', row: row({ status: 'CANCELLED', externalTransactionId: 'TYPED-2', settlementBasis: OA }), expect: 'ASSERTED_POSTED' },
   { n: 4, name: 'CANCELLED NOT_POSTED settlement: OPERATOR_ASSERTION, no id', row: row({ status: 'CANCELLED', settlementBasis: OA }), expect: 'ASSERTED_NOT_POSTED' },
+  { n: 3, name: '3b: SYNCED + OPERATOR_CONFIRMED + id (a journal an operator checked in the ledger on the record)', row: row({ status: 'SYNCED', externalTransactionId: 'DOC-9', settlementBasis: OC }), expect: 'CONFIRMED_POSTED' },
+  { n: 3, name: '3b: SYNCED + OPERATOR_CONFIRMED with NO id is not a row this build writes', row: row({ status: 'SYNCED', settlementBasis: OC }), expect: 'UNKNOWN' },
+  { n: 3, name: '3b: PENDING + OPERATOR_CONFIRMED + id is not a row this build writes', row: row({ status: 'PENDING', externalTransactionId: 'DOC-9', settlementBasis: OC }), expect: 'UNKNOWN' },
+  { n: 3, name: '3b: CANCELLED + OPERATOR_CONFIRMED + id is not a row this build writes', row: row({ status: 'CANCELLED', externalTransactionId: 'DOC-9', settlementBasis: OC }), expect: 'UNKNOWN' },
+  { n: 3, name: '3b: FAILED + OPERATOR_CONFIRMED + id is not a row this build writes', row: row({ status: 'FAILED', externalTransactionId: 'DOC-9', settlementBasis: OC }), expect: 'UNKNOWN' },
   { n: 5, name: 'CANCELLED + VERIFIED_REVERSAL, id kept', row: row({ status: 'CANCELLED', externalTransactionId: 'PAY-1', settlementBasis: VR }), expect: 'PROVEN_NOT_POSTED' },
   { n: 5, name: 'CANCELLED + VERIFIED_REVERSAL, no id', row: row({ status: 'CANCELLED', settlementBasis: VR }), expect: 'PROVEN_NOT_POSTED' },
   // Row 5b: IMS asked the ledger and it said no such document exists. PROVEN only on CANCELLED with no id.
@@ -130,7 +136,7 @@ const STATUSES = ['PENDING', 'PROCESSING', 'SYNCED', 'FAILED', 'CANCELLED']
 // '' is the empty-string id (counts as absent in both languages). A whitespace-only id is the
 // documented limit and is deliberately not in the population.
 const IDS: Array<string | null> = [null, '', 'DOC-1']
-const BASES: Array<string | null> = [null, OA, REL, VR, VA, HS, 'SOMETHING_NEWER']
+const BASES: Array<string | null> = [null, OA, REL, VR, VA, HS, OC, 'SOMETHING_NEWER']
 const FLAGS: Array<boolean | null> = [null, false, true]
 
 function population(): LedgerStandingRow[] {
@@ -155,7 +161,7 @@ test('o3d-f709: MAY_HAVE_REACHED_LEDGER_WHERE agrees with mayHaveReachedLedger o
     if (ts) admitted += 1; else refused += 1
   }
   console.log(`# cross product: ${pop.length} rows; may-have-reached admits ${admitted}, refuses ${refused}`)
-  assert.equal(pop.length, 5 * 3 * 7 * 3)
+  assert.equal(pop.length, 5 * 3 * 8 * 3)
   assert.ok(admitted > 0 && refused > 0, 'the population is split both ways, so the agreement is not vacuous')
 })
 

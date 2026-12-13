@@ -1,5 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { describeStillClaimableStrandedRow } from '@/lib/domain/accounting/sync-row-claimability'
+import { isJournalPayloadSyncType } from '@/lib/domain/accounting/journal-account-nets'
 import {
   describeSyncRowSettleability,
   type SettlementOutcome,
@@ -139,6 +140,12 @@ export type StrandedSyncRow = {
    * what would let the recreate sweep post the batch twice.
    */
   settleableOutcomes: readonly SettlementOutcome[]
+  /**
+   * Whether the audited "Confirm in ledger" action applies: an UNFINISHED journal on a connector nothing can claim any more. The operator opens the
+   * journal in the ledger and enters its amount and document number; IMS then counts it as posted on that document (lib/domain/accounting/
+   * journal-verified-in-ledger.ts). Not offered on a row the connector could still claim (retry it instead). An affordance: the action re-checks.
+   */
+  confirmInLedger: boolean
 }
 
 /**
@@ -189,6 +196,10 @@ export function describeStrandedSyncRow(
     // THE REASON AND THE LEVER (describeStillClaimableStrandedRow) rather than silently losing the
     // control — an omitted control with no reason reads as "there is nothing to do here", which is
     // the opposite of the truth for a row the operator can see and cannot clear.
+    confirmInLedger: isJournalPayloadSyncType(row.type)
+      && unclaimable(row.connector)
+      && row.settlementBasis === null
+      && (row.externalTransactionId ?? '').trim() === '',
     ...describeSyncRowSettleability(
       unclaimable(row.connector)
         ? { ...row, unclaimable: true }
