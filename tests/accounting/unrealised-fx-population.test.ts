@@ -82,7 +82,7 @@ test('o3d-cr517: the receivable population is keyed on the invoice being IN THE 
   for (const status of ['PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'SHIPPED']) assert.equal(included({ status, accountingInvoiceId: null }), false, `${status}, no invoice`)
   for (const status of ['PENDING_PAYMENT', 'ON_HOLD']) assert.equal(included({ status }), true, `${status}, invoice posted`)
   // A Xeroom-era invoice has a number but no back-reference: in the ledger, on a WooCommerce-linked order. An IMS-minted number on any other order is not proof.
-  const xeroom = { accountingInvoiceId: null, invoiceNumber: 'INV-0001', shoppingLinks: [{ connector: 'woocommerce' }] }
+  const xeroom = { accountingInvoiceId: null, invoiceNumber: 'INV-0001', shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }
   assert.equal(included(xeroom), true, 'Xeroom-era invoice')
   assert.equal(included({ ...xeroom, shoppingLinks: [] }), false, 'IMS-minted number, not posted')
   assert.equal(included({ ...xeroom, status: 'PENDING_PAYMENT' }), true)
