@@ -812,21 +812,25 @@ export async function creditNoteAllocationAlreadyComplete(
  * The wiring of the PURCHASE_CREDIT_NOTE_ALLOCATION completion proof, in one exported place so the processor and the
  * tests run the SAME code. The returned proof is true ONLY when ALL of these hold:
  *
- *  1. THIS row's previous attempt actually sent the PUT and ended unconfirmed: its `remoteAttemptedAt` stamp is set AND its
- *     last failure is the "Allocation not confirmed" outcome (the failure raised after a PUT came back OK without
- *     confirming). The stamp alone is not enough: it is written before the ledger fence decides, so a first attempt the
- *     fence REFUSED carries it too, and that refusal must stay a refusal.
- *  2. No OTHER row of this credit note and bill may have reached the ledger (attempted, synced or live work) (the one-allocation-per-credit-note-and-bill
- *     assumption is checked, not assumed: with a rival row the allocations in Xero cannot be attributed to this one).
+ *  1. THIS row's own `allocationPutSentAt` is set: the durable record, written immediately before the PUT and never
+ *     cleared, that an earlier attempt was about to send it. It is NOT read from the row's last error text, which any
+ *     later transient failure (a rate limit during the read-back) rewrites. `remoteAttemptedAt` is not enough either: it
+ *     is written before the ledger fence decides, so a first attempt the fence REFUSED carries it too, and that
+ *     refusal must stay a refusal.
+ *  2. No OTHER row of this credit note and bill is one IMS cannot prove never reached Xero (ledger-standing.ts: a row
+ *     that is anything but proven-not-posted, a never-attempted cancelled row without that proof included). The
+ *     one-allocation-per-credit-note-and-bill assumption is checked, not assumed: with such a row the allocations in
+ *     Xero cannot be attributed to this one. This fails safe: the fence then judges the retry as before.
  *  3. A fresh read of the credit note shows the whole requested amount allocated to the bill on the posting date.
  *  4. The claim fence passes, so a row an operator cancelled or moved while this worker held a stale claim is not flipped
- *     to SYNCED.
+ *     to SYNCED. When it does not, the fence's own result is RETURNED (`{ refused }`), so the row is handed back as that
+ *     result says, not marked failed by a second ledger probe.
  *
  * Anything else, a throw included, is false and the fence judges the retry exactly as before.
  */
 export type AllocationProofDb = {
   accountingSyncLog: {
-    findUnique: (args: { where: { id: string }; select: { remoteAttemptedAt: true; errorMessage: true } }) => Promise<{ remoteAttemptedAt: Date | null; errorMessage: string | null } | null>
+    findUnique: (args: { where: { id: string }; select: { allocationPutSentAt: true } }) => Promise<{ allocationPutSentAt: Date | null } | null>
     findMany: (args: {
       where: {
         connector: string; type: 'PURCHASE_CREDIT_NOTE_ALLOCATION'; id: { not: string }
@@ -848,13 +852,12 @@ export function purchaseCreditNoteAllocationCompletionProof(params: {
   invoiceId: string
   amount: number
   date: string
-  /** The claim fence (`lease.fenceBeforeRemoteWrite`), run before a success is returned. */
-  fence: () => Promise<boolean>
-}): () => Promise<boolean> {
+  /** The claim fence (`lease.fenceBeforeRemoteWrite`), run before a success is returned; its refusal is passed back as is. */
+  fence: () => Promise<{ ok: true } | { ok: false; result: { success: boolean; error?: string } }>
+}): () => Promise<boolean | { refused: { success: boolean; error?: string } }> {
   return async () => {
-    const row = await params.db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { remoteAttemptedAt: true, errorMessage: true } })
-    if (!row?.remoteAttemptedAt) return false
-    if (!(row.errorMessage ?? '').includes(ALLOCATION_NOT_CONFIRMED_MARK)) return false
+    const row = await params.db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { allocationPutSentAt: true } })
+    if (!row?.allocationPutSentAt) return false
 
     const { settlementDocumentAnchorFilters } = await import('@/lib/domain/accounting/money-post-document')
     const { attemptCouldBeTheSameDocument } = await import('@/lib/domain/accounting/followup-retry-guard')
@@ -875,7 +878,8 @@ export function purchaseCreditNoteAllocationCompletionProof(params: {
 
     const complete = await creditNoteAllocationAlreadyComplete({ creditNoteId: params.creditNoteId, invoiceId: params.invoiceId, amount: params.amount, date: params.date })
     if (!complete) return false
-    return params.fence()
+    const fence = await params.fence()
+    return fence.ok ? true : { refused: fence.result }
   }
 }
 
@@ -896,7 +900,14 @@ type XeroInvoiceDueResponse = {
  */
 export async function allocatePurchaseCreditNote(
   params: { creditNoteId: string; invoiceId: string; amount: number; date: string },
-  opts?: { idempotencyKey?: string; /** 'invoice' on the sales side; the supplier side says 'bill'. */ documentNoun?: string },
+  opts?: {
+    idempotencyKey?: string; /** 'invoice' on the sales side; the supplier side says 'bill'. */ documentNoun?: string
+    /**
+     * Awaited immediately before the PUT, after every read and decision: the caller's durable record that the PUT is
+     * about to leave. A throw means the record could not be made, and then NO PUT is sent.
+     */
+    beforePut?: () => Promise<void>
+  },
 ): Promise<{
   success: boolean
   allocatedAmount?: number
@@ -960,6 +971,13 @@ export async function allocatePurchaseCreditNote(
   const putOpts = opts?.idempotencyKey
     ? { ...opts, idempotencyKey: deriveAllocationIdempotencyKey(opts.idempotencyKey, params.creditNoteId, params.invoiceId, sentCents, allocatedCents) }
     : opts
+  if (opts?.beforePut) {
+    try {
+      await opts.beforePut()
+    } catch (error) {
+      return { success: false, error: `Allocation not sent: the record that it was about to be sent could not be written (${error instanceof Error ? error.message : String(error)}). Nothing was sent to Xero; retry.` }
+    }
+  }
   const res = await xeroPut<{ Allocations?: unknown }>(
     `CreditNotes/${params.creditNoteId}/Allocations`,
     { Allocations: [{ Invoice: { InvoiceID: params.invoiceId }, Amount: allocateAmount, Date: params.date }] },

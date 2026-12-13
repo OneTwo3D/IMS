@@ -3767,6 +3767,11 @@ model AccountingSyncLog {
   // that attempt. FAILED never proved the call did not commit (o3d-ju8t), and the remote
   // idempotency window that used to be the answer is measured in minutes.
   remoteAttemptedAt DateTime?
+  // A PURCHASE_CREDIT_NOTE_ALLOCATION row's own record that its allocation PUT was about to be sent: written
+  // immediately BEFORE the PUT, never cleared. It is the durable evidence the completion proof of a retry is gated
+  // on (the row's last error text is not: a later transient failure rewrites it). NULL = no PUT of this row was ever
+  // about to leave (or the row predates the column), so the proof stays off. Only its presence is read.
+  allocationPutSentAt DateTime?
 
   // o3d-0m56 round 10 (Codex HIGH): when a binary that STAMPS `remoteAttemptedAt` before every
   // remote money call last took custody of this row — i.e. created it, or claimed it for

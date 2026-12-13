@@ -3019,14 +3019,18 @@ export async function postMoneyUnderLedgerFence(
 
     /**
      * A READ-ONLY completion proof, taken under the lock BEFORE the ledger fence, and used only on a
-     * RETRY (the caller gates it on evidence that this row's own earlier PUT was sent and ended unconfirmed; the stamp alone proves only that an attempt began). When it answers `true` the money is verifiably already
+     * RETRY (the caller gates it on the row's own durable record that its PUT was about to be sent; the remote-attempt stamp alone proves only that an attempt began). When it answers `true` the money is verifiably already
      * in the ledger (for an allocation: the credit note read back from Xero shows the requested amount to this bill
      * on the posting date), so the retry is COMPLETION: success, with no second post. Without it the fence reads that
      * very record as "an earlier attempt present" and refuses the retry, and a row whose PUT was applied but whose
      * response could not confirm it ends FAILED. A `false`, an error or a throw proves nothing and falls through to
      * the fence unchanged, so genuinely ambiguous duplicates are still refused.
+     *
+     * It may also answer `{ refused }`: the proof was complete but the claim fence refused (lease expired, claim lost). That
+     * outcome is returned as the post's result, untouched, so the row is handed back as the fence said, not run through a
+     * second ledger probe that would refuse it as a duplicate and record a failure.
      */
-    completionProof?: () => Promise<boolean>
+    completionProof?: () => Promise<boolean | { refused: MoneyPostOutcome }>
   },
   /**
    * The remote call. o3d-llyw: receives the connection it MUST be sent under when the authorisation
@@ -3054,6 +3058,7 @@ export async function postMoneyUnderLedgerFence(
     if (params.completionProof) {
       // The caller's proof gates itself to a row whose earlier PUT was sent. A throw proves nothing.
       const complete = await params.completionProof().catch(() => false)
+      if (typeof complete === 'object' && complete !== null) return complete.refused
       if (complete) return { success: true }
     }
     const authorised = await authoriseMoneyPost(params)

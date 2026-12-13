@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import type { LucideIcon } from 'lucide-react'
+import { isNavItemActive } from './nav-active'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 interface NavItemProps {
@@ -12,12 +13,14 @@ interface NavItemProps {
   icon: LucideIcon
   collapsed?: boolean
   badge?: number
+  /** Other paths that belong to this item (e.g. a page reached from it) and so also highlight it. */
+  alsoActiveFor?: readonly string[]
   onNavigate?: () => void
 }
 
-export function NavItem({ href, label, icon: Icon, collapsed, badge, onNavigate }: NavItemProps) {
+export function NavItem({ href, label, icon: Icon, collapsed, badge, alsoActiveFor, onNavigate }: NavItemProps) {
   const pathname = usePathname()
-  const isActive = pathname === href || pathname.startsWith(href + '/')
+  const isActive = isNavItemActive(pathname, href, alsoActiveFor)
 
   const linkClass = cn(
     'flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors',
