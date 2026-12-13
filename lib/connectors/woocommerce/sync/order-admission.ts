@@ -785,7 +785,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         const live = await readLiveWcOrder(outcome.externalOrderId)
         if (live) {
           const surfaced = await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live.status })
-          if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId)
+          if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId, { status: live.status ?? '', live: true })
         }
       } catch (surfaceError) {
         console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })

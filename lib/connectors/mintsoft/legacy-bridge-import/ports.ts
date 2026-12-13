@@ -7,6 +7,7 @@ import { db } from '@/lib/db'
 import { logActivityPersisted } from '@/lib/activity-log'
 import { getShoppingConnectorPrefixes } from '@/lib/connectors/shopping-registry'
 import { MAX_WC_PAGE_WALK_PAGES, describeUnendedWcPageWalk, describeUnreadWcPage, wcFetch } from '@/lib/connectors/woocommerce/api'
+import { resurfaceHandLinkedHoldAfterLinkWrite } from '@/lib/connectors/woocommerce/sync/hand-link'
 import { raiseDoublePostageForMergedLink } from '@/lib/domain/wms/double-postage'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { resolveEnabledWmsConnector, wmsResolutionSkipReason } from '@/lib/connectors/wms/enabled-connector'
@@ -188,9 +189,13 @@ async function writeLink(input: { orderId: string; connector: string; shipFromWa
     const flagIfMerged = async (linkId: string) => {
       if (desired.kind === 'link' && desired.state === 'MERGED') await raiseDoublePostageForMergedLink(tx, linkId)
     }
+    // A hand-linked order that WooCommerce cancelled/withdrew while it had NO push link has an open "held" row that says it is not in the warehouse. This write
+    // puts it there without the create claim (which re-reads that row), so the operator task is raised here, in the same transaction and under the same lock,
+    // with the real warehouse order id. A failure rolls the link back; the rerun writes both.
     if (decision.action === 'create') {
       const created = await tx.wmsOrderPushLink.create({ data: { orderId, ...data }, select: { id: true } })
       await flagIfMerged(created.id)
+      await resurfaceHandLinkedHoldAfterLinkWrite(tx, orderId)
       return 'created'
     }
     // Compare-and-set: still the same unclaimed placeholder.
@@ -200,6 +205,7 @@ async function writeLink(input: { orderId: string; connector: string; shipFromWa
     })
     if (won.count !== 1) return 'conflict'
     await flagIfMerged(decision.existing.id)
+    await resurfaceHandLinkedHoldAfterLinkWrite(tx, orderId)
     return 'adopted'
   }, { timeout: 30_000 })
   return outcome

@@ -15,8 +15,8 @@ const APPLY = process.argv.includes('--apply') && !process.argv.includes('--dry-
 async function main() {
   console.log(`[backfill-hand-linked-warehouse-state] mode: ${APPLY ? 'APPLY' : 'DRY RUN'}`)
   const result = await backfillHandLinkedWarehouseState({ apply: APPLY })
-  for (const o of result.orders) console.log(`  order ${o.orderId}: ${o.kind} (${o.status}) ${o.inWarehouse ? 'IN WAREHOUSE' : 'not in the warehouse'}`)
-  console.log(`[backfill-hand-linked-warehouse-state] rows checked ${result.scanned}, in the warehouse ${result.inWarehouse}, tasks raised ${result.raised}, failed ${result.failed}`)
+  for (const o of result.orders) console.log(`  order ${o.orderId}: ${o.kind} (${o.status}) ${o.inWarehouse ? (o.kind === 'unverified' ? 'IN WAREHOUSE, status not verified: NEEDS A MANUAL CHECK (no task is raised)' : 'IN WAREHOUSE') : 'not in the warehouse'}`)
+  console.log(`[backfill-hand-linked-warehouse-state] rows checked ${result.scanned}, in the warehouse ${result.inWarehouse}, tasks raised ${result.raised}, needing a manual check ${result.needsManualCheck}, failed ${result.failed}`)
   if (result.failed > 0) process.exitCode = 1
 }
 
