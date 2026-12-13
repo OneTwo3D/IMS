@@ -180,7 +180,7 @@ function clientRig(over: { tokens?: Row[]; settings?: Row[]; readOnly?: string; 
   }
   return { client, statements }
 }
-const ENV = { XERO_ALLOWED_TENANT_IDS: TENANT, NODE_ENV: 'production' }
+const ENV = { XERO_ALLOWED_TENANT_IDS: TENANT, NODE_ENV: 'production', IMS_INSTANCE_ROLE: 'production' }
 
 // [mutation: a write statement allowed / the refresh token selected / the transaction not read only]
 test('THE STORED CONNECTION is read in a read-only transaction by SELECTs alone, never selects the refresh token, and always rolls back', async () => {
@@ -210,7 +210,7 @@ test('THE CONNECTOR\'S OWN TENANT GUARD decides: an organisation outside the all
   assert.equal(await readXeroAccess(clientRig().client, { now: NOW, env: { ...ENV, XERO_ALLOWED_TENANT_IDS: 'a1b2c3d4-0000-4000-8000-0000000000ff' } }), null)
   assert.equal(await readXeroAccess(clientRig().client, { now: NOW, env: { ...ENV, XERO_BLOCKED_TENANT_IDS: TENANT } }), null)
   // A production instance with no allow-list is accepted by the connector (the pin binds it), so it is accepted here too.
-  assert.ok(await readXeroAccess(clientRig().client, { now: NOW, env: { NODE_ENV: 'production' } }))
+  assert.ok(await readXeroAccess(clientRig().client, { now: NOW, env: { NODE_ENV: 'production', IMS_INSTANCE_ROLE: 'production' } }))
   // A non-production instance with no identity anchor is refused (unguarded), as the connector refuses it.
   assert.equal(await readXeroAccess(clientRig().client, { now: NOW, env: { NODE_ENV: 'development' } }), null)
   // A bound token (it has a generation) with no pin in settings.

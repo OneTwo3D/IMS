@@ -49,7 +49,7 @@ A JSON file. Unknown keys are refused, nothing is defaulted, and an input nothin
 | preparedDir | The directory `first-load:prepare` wrote. A location: not part of the digest. |
 | baseCurrency | Must be GBP, the only base currency the first load supports. |
 | steps | The steps to run, in load order. |
-| expectWarehouses | For every warehouse the selected steps use: `{type, availableForSale, syncToStore}`. Required when opening-stock or purchase-orders is a step; the declared codes must equal the codes the files use. |
+| expectWarehouses | For every warehouse the selected steps use: `{type, availableForSale, syncToStore}`. Required when opening-stock or purchase-orders is a step; the declared codes must equal the codes the files use. The apply run does not create warehouses; it verifies them. Declare the Qoblex "Restock" warehouse (`RESTOCK`) with `type: RESTOCK` and `QUARANTINE-CAMBRIDGE` with `type: QUARANTINE`: refunded units booked into a Restock-type or quarantine warehouse count as physically returned. |
 | acceptZeroCost | The `SKU@WAREHOUSE` pairs whose zero cost the operator accepts. It must EQUAL the set of zero-cost opening-stock rows in the file. |
 | forbidSkus | SKUs that must appear in no prepared file (owner rulings that exclude a product). |
 | restorePointDir | An absolute directory for the restore point. A location: not part of the digest. |

@@ -27,6 +27,7 @@ EnvironmentFile=-/opt/ims/onetwo3d-ims/.env
 
 # --- Runtime configuration ---
 Environment=NODE_ENV=production
+Environment=IMS_INSTANCE_ROLE=stage
 Environment=NEXT_PUBLIC_APP_URL=https://ims-stage.onetwo3d.co.uk
 Environment=AUTH_URL=https://ims-stage.onetwo3d.co.uk
 Environment=PORT=3000

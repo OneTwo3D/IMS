@@ -915,6 +915,8 @@ function createClient(state: MemoryState): AllocationServiceClient {
       // answers the same probe better, and a second key in this literal would silently shadow it.
       updateManyAndReturn: async () => [],
       updateMany: async () => ({ count: 0 }),
+      // The cancel check reads the posted-invoice probe with findMany (it filters out parallel-phase drafts in code).
+      findMany: async () => (state.postedInvoiceSync ? [state.postedInvoiceSync] : []),
       // o3d-0i5y r10 + o3d-7o0: ONE `findFirst` serves two different probes here, so it dispatches
       // on WHAT WAS ASKED FOR rather than answering both with the same fixture.
       //

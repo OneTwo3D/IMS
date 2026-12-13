@@ -24,6 +24,7 @@ Group=ims
 WorkingDirectory=/opt/ims/onetwo3d-ims
 EnvironmentFile=-/opt/ims/onetwo3d-ims/.env
 Environment=NODE_ENV=development
+Environment=IMS_INSTANCE_ROLE=stage
 Environment=NEXT_PUBLIC_APP_URL=https://ims-stage.onetwo3d.co.uk
 Environment=AUTH_URL=https://ims-stage.onetwo3d.co.uk
 Environment=PORT=3000

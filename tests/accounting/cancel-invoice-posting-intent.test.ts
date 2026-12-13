@@ -40,6 +40,7 @@ type LogRow = {
   processingStartedAt: Date | null
   referenceId: string
   externalTransactionId: string | null
+  payload?: unknown
 }
 
 /**
@@ -52,6 +53,8 @@ function makeSyncLogStore(rows: LogRow[]) {
   const matches = (row: LogRow, where: Record<string, unknown>): boolean => {
     if (where.referenceId !== undefined && row.referenceId !== where.referenceId) return false
     if (where.status !== undefined && row.status !== where.status) return false
+    const idFilter = where.id as { notIn?: string[] } | undefined
+    if (idFilter?.notIn?.includes(row.id)) return false
     if (where.externalTransactionId !== undefined && row.externalTransactionId !== where.externalTransactionId) return false
     const type = where.type as { in?: string[] } | string | undefined
     if (typeof type === 'string' && row.type !== type) return false
@@ -123,6 +126,16 @@ test('o3d-7o0: cancelling an order whose invoice is mid-post is REFUSED, naming 
   assert.match(String(error.message), /while its xero SALES_INVOICE is being posted/)
   assert.match(String(error.message), /sync log sync-1/)
   assert.match(String(error.message), /would leave a receivable in the ledger for a sale that never happened/)
+})
+
+test('a PROCESSING parallel-phase DRAFT is not a live posting intent, and does not block a cancellation', async () => {
+  const draft = { _parallelDraft: { version: 1, prefix: 'IMS-', sourceInvoiceNumber: '123' } }
+  const { tx } = makeSyncLogStore([claimedRow({ payload: draft })])
+  assert.equal(await findLiveSalesInvoicePostingClaim(tx, 'order-1', NOW), null)
+  await assert.doesNotReject(() => assertNoSalesInvoicePostingInFlight(tx, 'order-1', NOW))
+  // a real claim beside the draft still blocks
+  const both = makeSyncLogStore([claimedRow({ payload: draft }), claimedRow({ id: 'sync-2', payload: {} })])
+  assert.equal((await findLiveSalesInvoicePostingClaim(both.tx, 'order-1', NOW))?.id, 'sync-2')
 })
 
 test('o3d-7o0: the refusal is TRANSIENT — the claim ages out, so the same request succeeds later', async () => {

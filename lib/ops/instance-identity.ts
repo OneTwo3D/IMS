@@ -19,7 +19,11 @@
  * deployment. A separate declaration is the only way an instance can say something the build cannot
  * overwrite.
  *
- * WHY NOTHING HERE FAILS CLOSED YET, AND WHAT FLIPS IT. A declaration is only worth having if ABSENT
+ * STEP 2 HAS LANDED: `INSTANCE_ROLE_DECLARATION_REQUIRED` is true, so an undeclared instance
+ * is non-production and the production preflight FAILS on absence. Every environment's env file must
+ * carry `IMS_INSTANCE_ROLE` before this release is deployed. The text below records the rollout reasoning.
+ *
+ * WHY NOTHING HERE FAILED CLOSED IN STEP 1, AND WHAT FLIPPED IT. A declaration is only worth having if ABSENT
  * reads as "not production". But every instance alive today, production included, is absent — so a
  * check that fails closed on absence, shipped in one step, takes production's Xero connection (or its
  * boot) with it. So this lands in two steps, and `INSTANCE_ROLE_DECLARATION_REQUIRED` is the switch:
@@ -87,16 +91,16 @@ export type InstanceIdentity = {
 }
 
 /**
- * Step 2's switch. See the header. While this is false, an absent declaration is answered by the old
- * `NODE_ENV` reading and no caller changes behaviour; flipping it to true makes absence mean
- * non-production for every caller that passes `requireDeclaration`.
+ * Step 2's switch, now ON. See the header. Absence means non-production for every caller that does not
+ * pass `requireDeclaration: false` explicitly (only the tests that pin the legacy fallback do). While it
+ * was false, an absent declaration was answered by the old `NODE_ENV` reading.
  *
  * It is a constant rather than an environment variable ON PURPOSE. A guard whose fail-closed behaviour
  * can be turned off from the same `.env` it is meant to police is not a guard — an operator who hits
  * the refusal would unset it and move on, which is the outcome this whole family of controls is built
  * to prevent. Changing it is a code change, reviewed once, for everyone.
  */
-export const INSTANCE_ROLE_DECLARATION_REQUIRED = false
+export const INSTANCE_ROLE_DECLARATION_REQUIRED = true
 
 function isKnownRole(value: string): value is InstanceRole {
   return (INSTANCE_ROLES as readonly string[]).includes(value)
@@ -255,17 +259,16 @@ export function invalidInstanceRoleRefusal(identity: InstanceIdentity): string {
 /**
  * Why an undeclared instance is being reported.
  *
- * Worded as the thing that is MISSING rather than as a failure, because in step 1 this is a warning on
- * a host that is almost certainly the real production instance. It still has to say what the absence
- * costs, or nobody sets it and step 2 never happens.
+ * Worded as the thing that is MISSING, and it has to say what the absence costs so the operator knows
+ * the remedy is one line in the server's env file.
  */
 export function undeclaredInstanceNotice(identity: InstanceIdentity): string {
   return (
-    `${INSTANCE_ROLE_ENV_VAR} is not set, so this instance is being classified from NODE_ENV`
+    `${INSTANCE_ROLE_ENV_VAR} is not set, so this instance is treated as NON-PRODUCTION (NODE_ENV`
     + `${identity.nodeEnv ? `=${identity.nodeEnv}` : ' (unset)'}`
-    + `${identity.e2eTestMode ? ' and E2E_TEST_MODE=1' : ''}. NODE_ENV is set by the build, not by the `
+    + `${identity.e2eTestMode ? ' and E2E_TEST_MODE=1' : ''} no longer decides it). NODE_ENV is set by the build, not by the `
     + 'deployment, so it cannot tell production apart from a stage instance or any other '
     + `production-shaped copy (o3d-l89a). Add ${INSTANCE_ROLE_ENV_VAR}=production to this server's .env `
-    + `(other instances: ${instanceRoleOptions()}) — it will become mandatory.`
+    + `(other instances: ${instanceRoleOptions()}) — it is mandatory.`
   )
 }

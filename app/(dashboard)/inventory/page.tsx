@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { listProductCategories, listProductSupplierOptions, listProducts, getVariableProducts } from '@/app/actions/products'
 import type { SortField, SortDir } from '@/app/actions/products'
+import { countPendingHsProposals } from '@/app/actions/hs-proposals'
 import { getStockUnitOptions } from '@/app/actions/settings'
 import { ProductFilters } from './product-filters'
 import { ProductTable } from '@/components/inventory/product-table'
@@ -33,7 +34,7 @@ export default async function InventoryPage({
   const canEditPrices = !!session && hasPermission(session.user.role, 'inventory.prices')
   const page = parseInt(sp.page ?? '1')
 
-  const [result, variableProducts, stockUnitOptions, categories, supplierOptions] = await Promise.all([
+  const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
     listProducts({
       search: sp.search,
       type: sp.type as ProductType | 'ALL' | undefined,
@@ -48,11 +49,12 @@ export default async function InventoryPage({
     getStockUnitOptions(),
     listProductCategories(),
     listProductSupplierOptions(),
+    canEdit ? countPendingHsProposals() : Promise.resolve(null),
   ])
 
   return (
     <div className="space-y-4">
-      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} />
+      <InventoryHeader total={result.total} variableProducts={variableProducts} stockUnitOptions={stockUnitOptions} productCategories={categories} supplierOptions={supplierOptions} hsReviewCount={hsReviewCount} />
 
       <ProductFilters
         search={sp.search}

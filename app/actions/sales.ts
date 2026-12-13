@@ -1,5 +1,6 @@
 'use server'
 
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
@@ -17,6 +18,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
@@ -1729,7 +1731,8 @@ async function readOrderEditGateInput(
   const [accountingSyncLogs, unpostedInvoices, productlessLines, committedShipments, shippedShipments] = await Promise.all([
     tx.accountingSyncLog.count({ where: { referenceType: 'SalesOrder', referenceId: id } }),
     // An invoice queued (or failed) and not yet posted: its payload is the order as it was, so it must not be left to go out stale under an edit.
-    tx.accountingSyncLog.count({ where: { referenceType: 'SalesOrder', referenceId: id, type: 'SALES_INVOICE', externalTransactionId: null, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } } }),
+    // (a parallel-phase DRAFT is not the order's invoice: it never holds an edit)
+    tx.accountingSyncLog.findMany({ where: { referenceType: 'SalesOrder', referenceId: id, type: 'SALES_INVOICE', externalTransactionId: null, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } }, select: { payload: true } }).then((rows) => rows.filter((row) => !isParallelDraftSyncRow(row)).length),
     tx.salesOrderLine.count({ where: { orderId: id, productId: null } }),
     tx.shipment.count({ where: { orderId: id, status: { not: 'PENDING' } } }),
     tx.shipment.count({ where: { orderId: id, status: 'SHIPPED' } }),
@@ -4309,16 +4312,14 @@ export async function createRefund(
       }
 
       const uniqueReturnedIds = [...new Set(refundResult.returnedRows.map((row) => row.productId))]
-      try {
-        const { allocateBackordersForProducts } = await import('@/lib/fulfillment/backorder-allocator')
-        await allocateBackordersForProducts(uniqueReturnedIds, {
-          source: 'customer_return',
-          referenceId: orderId,
-          referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
+      // Physical-return proof (lib/domain/inventory/physical-return-proof.ts): a refund's own booking is offered to backorders only when it is proven.
+      await allocateBackordersForRefundReturn({
+        orderId,
+        orderRef: refundResult.refundOrderRef,
+        warehouseId: returnWarehouseId,
+        productIds: uniqueReturnedIds,
+        referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
+      })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
       } catch (syncError) {
@@ -4832,16 +4833,14 @@ export async function retryRefundAccounting(
 
     if (result.returnedRows.length > 0) {
       const uniqueReturnedIds = [...new Set(result.returnedRows.map((row) => row.productId))]
-      try {
-        const { allocateBackordersForProducts } = await import('@/lib/fulfillment/backorder-allocator')
-        await allocateBackordersForProducts(uniqueReturnedIds, {
-          source: 'customer_return',
-          referenceId: result.orderId,
-          referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
+      const retriedRefund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { returnWarehouseId: true } })
+      await allocateBackordersForRefundReturn({
+        orderId: result.orderId,
+        orderRef: result.refundOrderRef,
+        warehouseId: retriedRefund?.returnWarehouseId ?? null,
+        productIds: uniqueReturnedIds,
+        referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
+      })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
       } catch (syncError) {
@@ -5324,11 +5323,12 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
       }
       // o3d-hqvrp.69: an invoice already queued (or posted) for this order owns the number it was queued under; minting another is what the
       // back-reference later overwrote. Read under the order lock the enqueue also holds.
-      const queuedInvoices = await tx.accountingSyncLog.findMany({
+      // A parallel-phase DRAFT's IMS- number is never the number to record on the order.
+      const queuedInvoices = (await tx.accountingSyncLog.findMany({
         where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: id, ...WORK_SLOT_OCCUPIED_WHERE },
         orderBy: { createdAt: 'desc' },
         select: { payload: true, externalTransactionId: true },
-      })
+      })).filter((row) => !isParallelDraftSyncRow(row))
       const deletions = await tx.accountingDocumentDeletion.findMany({
         where: { referenceType: 'SalesOrder', referenceId: id, kind: 'SALES_INVOICE' },
         select: { externalDocumentId: true },

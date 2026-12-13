@@ -6,6 +6,7 @@ import { withSalesInvoiceAuthorization, type BeforeRemoteWrite, type ContactGate
 import { couponTotalsMismatch } from './coupon-totals-check'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createHash } from 'node:crypto'
+import { LEDGER_STANDING_SELECT, mayHaveReachedLedger, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { xeroGet, xeroPost, xeroPut, type RequiredXeroConnection, type XeroBoundedCall } from './api'
 import { assertXeroLineQuantitiesKept, planXeroRoundingLine, xeroUnitDpFields, type XeroTaxRateOf } from './write-path'
 import { resolveUnitDpRoundingAccount } from './unit-dp-rounding'
@@ -723,6 +724,9 @@ export function deriveAllocationIdempotencyKey(
   return `ims-pcna-${digest}`
 }
 
+/** What every "PUT answered OK but did not confirm the allocation" failure starts with; the retry's completion proof is gated on it. */
+export const ALLOCATION_NOT_CONFIRMED_MARK = 'Allocation not confirmed'
+
 /**
  * Does the PUT response itself show THIS amount allocated to THIS bill? Requires an Allocation whose
  * Invoice.InvoiceID is the bill (case-insensitive) and whose Amount equals what was sent, to the cent.
@@ -737,6 +741,142 @@ export function allocationConfirmedByResponse(allocations: unknown, invoiceId: s
     const amount = readXeroBalance(e.Amount)
     return typeof id === 'string' && id.trim().toLowerCase() === wanted && amount !== null && Math.round(amount * 100) === sentCents
   })
+}
+
+/**
+ * A Xero allocation date as a calendar day. Xero's allocation `Date` is `/Date(1796947200000+0000)/` on a real
+ * response (captured from the Demo company) and plain ISO on some reads; both read, anything else is null.
+ */
+export function allocationDay(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  // ISO: the calendar day AS WRITTEN, in the offset it carries (an `...T23:00:00-05:00` is the 12th, not the 13th UTC).
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(text)
+  if (iso) {
+    const day = `${iso[1]}-${iso[2]}-${iso[3]}`
+    const parsed = new Date(`${day}T00:00:00Z`)
+    return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day ? null : day
+  }
+  // .NET: `ms` is a UTC instant and `+hhmm` the offset it is written in, so the calendar day is that of ms + offset.
+  const dotNet = /^\/Date\((-?\d+)(?:([+-])(\d{2})(\d{2}))?\)\/$/.exec(text)
+  if (!dotNet) return null
+  const ms = Number(dotNet[1])
+  if (!Number.isFinite(ms)) return null
+  const offsetMin = dotNet[2] ? (dotNet[2] === '-' ? -1 : 1) * (Number(dotNet[3]) * 60 + Number(dotNet[4])) : 0
+  const shifted = new Date(ms + offsetMin * 60_000)
+  return Number.isNaN(shifted.getTime()) ? null : shifted.toISOString().slice(0, 10)
+}
+
+/**
+ * Cents allocated to `invoiceId` by allocations DATED `day`, or null when the collection is unreadable
+ * (same fail-closed reading as `readAllocatedToInvoiceCents`).
+ */
+export function readAllocatedOnDayCents(allocations: unknown, invoiceId: string, day: string): number | null {
+  if (readAllocatedToInvoiceCents(allocations, invoiceId) === null) return null
+  const wanted = invoiceId.trim().toLowerCase()
+  let cents = 0
+  for (const entry of allocations as Array<{ Amount?: unknown; Date?: unknown; IsDeleted?: unknown; Invoice?: { InvoiceID?: string } }>) {
+    if (entry.IsDeleted === true) continue
+    if (entry.Invoice?.InvoiceID?.trim().toLowerCase() !== wanted) continue
+    if (allocationDay(entry.Date) !== day) continue
+    cents += Math.round((readXeroBalance(entry.Amount) ?? 0) * 100)
+  }
+  return cents
+}
+
+/**
+ * On a RETRY of an allocation row, is the whole requested allocation already in Xero, from this
+ * attempt's earlier PUT? Xero may apply the allocation and answer 200 without the fields that confirm it
+ * (allocatePurchaseCreditNote reports that as a failure and promises the retry re-reads the credit note). The
+ * ledger fence, which runs before that re-read, would see the applied allocation (requested amount and date) as an
+ * earlier attempt and refuse the retry, so the row would end FAILED although the bill is fully allocated.
+ *
+ * True ONLY when a fresh read of THE credit note (identity-bound) shows allocations to THIS bill, dated the day this
+ * post sends, adding up to at least the requested amount. Anything unreadable or short is false: the fence then
+ * judges the retry exactly as before. It only ever reads; it never sends a second PUT.
+ */
+export async function creditNoteAllocationAlreadyComplete(
+  params: { creditNoteId: string; invoiceId: string; amount: number; date: string },
+): Promise<boolean> {
+  const requestedCents = Math.round(Math.round(params.amount * 100))
+  if (!Number.isFinite(requestedCents) || requestedCents <= 0) return false
+  const res = await xeroGet<{ CreditNotes?: unknown }>(`CreditNotes/${params.creditNoteId}`)
+  if (!res.ok) return false
+  const read = readSingleXeroDocument<{ Allocations?: unknown }>(res.data, 'CreditNotes', 'CreditNoteID', params.creditNoteId)
+  if (read.status === 'unreadable') return false
+  const onDay = readAllocatedOnDayCents(read.document.Allocations, params.invoiceId, params.date.slice(0, 10))
+  return onDay !== null && onDay >= requestedCents
+}
+
+/**
+ * The wiring of the PURCHASE_CREDIT_NOTE_ALLOCATION completion proof, in one exported place so the processor and the
+ * tests run the SAME code. The returned proof is true ONLY when ALL of these hold:
+ *
+ *  1. THIS row's previous attempt actually sent the PUT and ended unconfirmed: its `remoteAttemptedAt` stamp is set AND its
+ *     last failure is the "Allocation not confirmed" outcome (the failure raised after a PUT came back OK without
+ *     confirming). The stamp alone is not enough: it is written before the ledger fence decides, so a first attempt the
+ *     fence REFUSED carries it too, and that refusal must stay a refusal.
+ *  2. No OTHER row of this credit note and bill may have reached the ledger (attempted, synced or live work) (the one-allocation-per-credit-note-and-bill
+ *     assumption is checked, not assumed: with a rival row the allocations in Xero cannot be attributed to this one).
+ *  3. A fresh read of the credit note shows the whole requested amount allocated to the bill on the posting date.
+ *  4. The claim fence passes, so a row an operator cancelled or moved while this worker held a stale claim is not flipped
+ *     to SYNCED.
+ *
+ * Anything else, a throw included, is false and the fence judges the retry exactly as before.
+ */
+export type AllocationProofDb = {
+  accountingSyncLog: {
+    findUnique: (args: { where: { id: string }; select: { remoteAttemptedAt: true; errorMessage: true } }) => Promise<{ remoteAttemptedAt: Date | null; errorMessage: string | null } | null>
+    findMany: (args: {
+      where: {
+        connector: string; type: 'PURCHASE_CREDIT_NOTE_ALLOCATION'; id: { not: string }
+        OR: Array<{ referenceType: string; referenceId: string } | { payload: { path: string[]; string_contains: string; mode: 'insensitive' } }>
+      }
+      select: typeof LEDGER_STANDING_SELECT & { id: true; payload: true }
+    }) => Promise<Array<LedgerStandingRow & { id: string; payload: unknown }>>
+  }
+}
+
+export function purchaseCreditNoteAllocationCompletionProof(params: {
+  db: AllocationProofDb
+  connector: string
+  entryId: string
+  referenceType: string
+  referenceId: string
+  payload: unknown
+  creditNoteId: string
+  invoiceId: string
+  amount: number
+  date: string
+  /** The claim fence (`lease.fenceBeforeRemoteWrite`), run before a success is returned. */
+  fence: () => Promise<boolean>
+}): () => Promise<boolean> {
+  return async () => {
+    const row = await params.db.accountingSyncLog.findUnique({ where: { id: params.entryId }, select: { remoteAttemptedAt: true, errorMessage: true } })
+    if (!row?.remoteAttemptedAt) return false
+    if (!(row.errorMessage ?? '').includes(ALLOCATION_NOT_CONFIRMED_MARK)) return false
+
+    const { settlementDocumentAnchorFilters } = await import('@/lib/domain/accounting/money-post-document')
+    const { attemptCouldBeTheSameDocument } = await import('@/lib/domain/accounting/followup-retry-guard')
+    const type = 'PURCHASE_CREDIT_NOTE_ALLOCATION' as const
+    const others = await params.db.accountingSyncLog.findMany({
+      where: {
+        connector: params.connector, type, id: { not: params.entryId },
+        OR: [
+          { referenceType: params.referenceType, referenceId: params.referenceId },
+          ...settlementDocumentAnchorFilters(type, params.payload).map((filter) => ({ payload: filter })),
+        ],
+      },
+      select: { ...LEDGER_STANDING_SELECT, id: true, payload: true },
+    })
+    // Any other row that MAY have reached the ledger (ledger-standing.ts decides what that means: attempted, synced, live work, unknown).
+    const rival = others.some((o) => mayHaveReachedLedger(o) && attemptCouldBeTheSameDocument(type, o.payload, params.payload))
+    if (rival) return false
+
+    const complete = await creditNoteAllocationAlreadyComplete({ creditNoteId: params.creditNoteId, invoiceId: params.invoiceId, amount: params.amount, date: params.date })
+    if (!complete) return false
+    return params.fence()
+  }
 }
 
 type XeroCreditNoteRemainingResponse = {
@@ -835,7 +975,7 @@ export async function allocatePurchaseCreditNote(
   if (!allocationConfirmedByResponse(res.data?.Allocations, params.invoiceId, sentCents)) {
     return {
       success: false,
-      error: `Allocation not confirmed: Xero answered OK but its response does not show ${allocateAmount.toFixed(2)} allocated to this ${noun}, `
+      error: `${ALLOCATION_NOT_CONFIRMED_MARK}: Xero answered OK but its response does not show ${allocateAmount.toFixed(2)} allocated to this ${noun}, `
         + 'so IMS cannot tell whether it was applied (a replayed or changed response looks like this). No completion is claimed; retry, which re-reads the credit note and sends only what is still missing.',
     }
   }

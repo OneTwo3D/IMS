@@ -79,6 +79,12 @@ export async function listHsCodeProposals(status: HsCodeProposalStatus = 'PENDIN
   return rows.map(toRow)
 }
 
+/** Number of PENDING proposals, for the "HS codes to review" button on the Products page. */
+export async function countPendingHsProposals(): Promise<number> {
+  await requirePermission('inventory.edit')
+  return db.hsCodeProposal.count({ where: { status: 'PENDING' } })
+}
+
 /** The single PENDING proposal for a product (for the inline panel on the product edit page, 6igm.6). */
 export async function getPendingHsProposalForProduct(productId: string): Promise<HsProposalRow | null> {
   // Read-only data — gate at view level ('inventory') so read-only roles can still open the product

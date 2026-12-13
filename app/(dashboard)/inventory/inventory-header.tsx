@@ -2,7 +2,8 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Plus, Download, Ellipsis } from 'lucide-react'
+import Link from 'next/link'
+import { Plus, Download, Ellipsis, FileSearch } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { CsvImportButton } from '@/components/inventory/csv-import-button'
@@ -10,6 +11,7 @@ import { ProductForm } from '@/components/inventory/product-form'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { createProduct } from '@/app/actions/products'
 import { importProductsCsv } from '@/app/actions/import'
+import { hsReviewButton } from '@/lib/inventory/hs-review-button'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -21,9 +23,12 @@ type Props = {
   stockUnitOptions: string[]
   productCategories: ProductCategoryOption[]
   supplierOptions: SupplierOption[]
+  /** Pending HS code proposals; null when the user cannot edit products (no button). */
+  hsReviewCount: number | null
 }
 
-export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions }: Props) {
+export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount }: Props) {
+  const hsReview = hsReviewButton(hsReviewCount)
   const router = useRouter()
   const [showCreate, setShowCreate] = useState(false)
 
@@ -36,6 +41,11 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
           </p>
 
           <div className="hidden items-center gap-2 sm:flex">
+            {hsReview && (
+              <Link href={hsReview.href} className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+                <FileSearch className="h-4 w-4 mr-1" />{hsReview.label}
+              </Link>
+            )}
             <a href="/api/export/products?template=1" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
               <Download className="h-4 w-4 mr-1" />Template
             </a>
@@ -58,12 +68,18 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
 
           <DropdownMenu>
             <DropdownMenuTrigger
-              render={<Button variant="outline" size="sm" className="w-full" aria-label="CSV actions" />}
+              render={<Button variant="outline" size="sm" className="w-full" aria-label="More actions" />}
             >
               <Ellipsis className="h-4 w-4 mr-1" />
-              CSV
+              More
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-48">
+            <DropdownMenuContent align="end" className="w-56">
+              {hsReview && (
+                <DropdownMenuItem onClick={() => router.push(hsReview.href)}>
+                  <FileSearch className="mr-2 h-4 w-4" />
+                  {hsReview.label}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onClick={() => window.location.assign('/api/export/products?template=1')}>
                 <Download className="mr-2 h-4 w-4" />
                 Template

@@ -25,6 +25,7 @@ import { recoverPostedBusinessDate } from '@/lib/domain/accounting/back-referenc
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { subtractMoney, toDecimal } from '@/lib/domain/math/decimal'
 import { LEDGER_STANDING_SELECT, ledgerStanding, mayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 
 /** The switch (default OFF) and its switch-on instant, written by `npm run settings:set` (lib/domain/settings/system-switches.ts, which holds the same literals). */
 export const INVOICE_BASIS_DEFERRAL_SWITCH_KEY = 'xero_defer_unpaid_invoiced_revenue_enabled'
@@ -97,7 +98,8 @@ export function provenInvoiceBasisOrders(
   const proven = new Map<string, InvoiceBasisProof>()
   for (const order of orders) {
     if (!order.accountingInvoiceId) continue
-    const own = rows.filter((row) => row.referenceId === order.id)
+    // An IMS parallel-phase DRAFT (beside Xeroom) is not an invoice row of the order: it neither proves nor spoils the proof.
+    const own = rows.filter((row) => row.referenceId === order.id && !isParallelDraftSyncRow(row))
     if (own.some((row) => mayHaveReachedLedger(row) && postingModeOf(row.payload) === 'draft')) continue
     const create = own
       .filter((row) => row.type === 'SALES_INVOICE'

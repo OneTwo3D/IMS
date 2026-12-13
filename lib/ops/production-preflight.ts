@@ -453,10 +453,10 @@ function checkRestoreFlags(checks: PreflightCheck[], env: Env): void {
  *    because no existing host sets the variable at all. This is the fail-closed half that ships today.
  *  - Present and unrecognised, or contradicted by `E2E_TEST_MODE=1`: FAIL, for the same reason — the
  *    operator stated something, and what they stated does not say "production".
- *  - ABSENT: WARN. Every instance alive when this shipped is in this state, production included, so
- *    failing here would break the release it is supposed to protect. This is step 1 of the two-step
- *    rollout described in lib/ops/instance-identity.ts; the warning is the thing that gets the line
- *    into production's .env so that step 2 can fail closed on absence.
+ *  - ABSENT: FAIL (step 2 of the rollout described in lib/ops/instance-identity.ts). In step 1
+ *    this was a WARN so that hosts alive at the time still passed while the line reached production's
+ *    .env; an undeclared instance now fails closed, because it cannot be told apart from a
+ *    production-shaped copy.
  */
 function checkInstanceRole(checks: PreflightCheck[], env: Env): void {
   const identity = readInstanceIdentity(env)
@@ -467,7 +467,7 @@ function checkInstanceRole(checks: PreflightCheck[], env: Env): void {
   }
 
   if (identity.undeclared) {
-    add(checks, 'warn', 'instance-role', INSTANCE_ROLE_ENV_VAR, undeclaredInstanceNotice(identity))
+    add(checks, 'fail', 'instance-role', INSTANCE_ROLE_ENV_VAR, undeclaredInstanceNotice(identity))
     return
   }
 

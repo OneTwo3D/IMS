@@ -375,7 +375,7 @@ A read-only report, `scripts/report-identifier-reclassification.ts`, lists which
 
 ### HS Code Review
 
-**Inventory > HS Code Review** is the queue of HS codes proposed by the AI classifier, waiting for a person to approve them. The menu item appears only for roles that can edit products (Admin, Manager and Warehouse); Finance and Read-only users do not see it.
+The HS Code Review queue lists the HS codes proposed by the AI classifier, waiting for a person to approve them. Open it with the **HS codes to review (N)** button in the header of the Products page (Inventory > Products), where N is the number of pending proposals; the button is shown even when N is 0. It is not in the sidebar menu. The button appears only for roles that can edit products (Admin, Manager and Warehouse); Finance and Read-only users do not see it. The queue page has a **← Products** link at the top.
 
 How proposals arise:
 

@@ -64,10 +64,9 @@ test('requiring the declaration closes it: the same environment reads as non-pro
   )
 })
 
-test('the rollout switch is still on step 1, and it is what the default follows', () => {
-  // If this ever flips, it must flip deliberately and with production's .env already carrying the
-  // line — the assertion exists so that the flip is a decision someone made in this file too.
-  assert.equal(INSTANCE_ROLE_DECLARATION_REQUIRED, false)
+test('the rollout switch is on step 2 (declaration required), and it is what the default follows', () => {
+  // Flipping this back is a decision someone has to make in this file too.
+  assert.equal(INSTANCE_ROLE_DECLARATION_REQUIRED, true)
   assert.equal(
     instanceIsNonProduction({ NODE_ENV: 'production' }),
     INSTANCE_ROLE_DECLARATION_REQUIRED,
@@ -193,19 +192,37 @@ function instanceRoleCheck(result: PreflightResult) {
   return check
 }
 
-test('preflight only WARNS while the declaration is absent, so an existing production host still passes', async () => {
+test('preflight FAILS when the declaration is absent, so an undeclared instance cannot pass', async () => {
   await withStorageDirs(async (storage) => {
     const result = await runProductionPreflight({ env: productionEnv(storage) })
     const check = instanceRoleCheck(result)
 
-    assert.equal(
-      check.status,
-      'warn',
-      'step 1: every host alive today is undeclared, production included — failing here would break the release this check exists to protect',
-    )
-    assert.equal(result.ok, true, 'the warning must not fail the preflight')
+    assert.equal(check.status, 'fail', 'an undeclared instance fails closed')
+    assert.equal(result.ok, false, 'the failure must fail the preflight')
     assert.match(check.message, /IMS_INSTANCE_ROLE is not set/)
     assert.match(check.message, /set by the build, not by the deployment/)
+    assert.match(check.message, /it is mandatory/)
+  })
+})
+
+test('preflight treats a blank or whitespace-only declaration as absent', async () => {
+  await withStorageDirs(async (storage) => {
+    for (const blank of ['', '   ']) {
+      const result = await runProductionPreflight({ env: { ...productionEnv(storage), [INSTANCE_ROLE_ENV_VAR]: blank } })
+      assert.equal(instanceRoleCheck(result).status, 'fail', JSON.stringify(blank))
+      assert.equal(result.ok, false)
+    }
+  })
+})
+
+test('preflight FAILS on an unrecognised role and names the allowed values', async () => {
+  await withStorageDirs(async (storage) => {
+    const result = await runProductionPreflight({ env: { ...productionEnv(storage), [INSTANCE_ROLE_ENV_VAR]: 'prod' } })
+    const check = instanceRoleCheck(result)
+
+    assert.equal(check.status, 'fail')
+    assert.equal(result.ok, false)
+    assert.match(check.message, /production \| stage \| development \| e2e/)
   })
 })
 
@@ -277,7 +294,7 @@ test('preflight PASSES when the instance declares itself production', async () =
 // mistakes available at that call site look harmless in review and neither is.
 // ---------------------------------------------------------------------------
 
-test('the delegation is behaviour-preserving for every host alive today: undeclared matches the hand-rolled reading', () => {
+test('the legacy fallback (requireDeclaration: false) still matches the old hand-rolled reading', () => {
   // The body being replaced is, verbatim:
   //   if ((env.E2E_TEST_MODE ?? '').trim() === '1') return true
   //   return (env.NODE_ENV ?? '').trim() !== 'production'
@@ -298,10 +315,16 @@ test('the delegation is behaviour-preserving for every host alive today: undecla
 
   for (const env of environments) {
     assert.equal(
-      instanceIsNonProduction(env),
+      instanceIsNonProduction(env, { requireDeclaration: false }),
       handRolled(env),
-      `undeclared instances must be answered identically: ${JSON.stringify(env)}`,
+      `the legacy fallback must answer identically: ${JSON.stringify(env)}`,
     )
+    assert.equal(
+      instanceIsNonProduction(env),
+      true,
+      `with the declaration required, every undeclared instance is non-production: ${JSON.stringify(env)}`,
+    )
+    assert.equal(instanceIsNonProduction(env, { requireDeclaration: true }), true)
   }
 })
 
@@ -318,25 +341,18 @@ test('the delegation still closes the hole: a declared instance is answered by i
   assert.equal(instanceIsNonProduction(declaredProduction), false)
 })
 
-test('passing requireDeclaration at a call site would ship step 2 early and take production\'s guard down with it', () => {
-  // Production is UNDECLARED today. A caller that hard-codes the option therefore reads the live
-  // production instance as non-production the moment it merges — and the o3d-iaqy guard is
-  // `instanceIsNonProduction && !hasIdentityAnchor`, so a production host that has not also set
-  // XERO_ALLOWED_TENANT_IDS starts refusing its own Xero connector. This test is what makes that
-  // consequence visible at the call site rather than in the incident.
-  const productionToday = { NODE_ENV: 'production' }
+test('an undeclared production build is NON-production now that the declaration is required', () => {
+  // The step-2 consequence, pinned at the call: production must carry IMS_INSTANCE_ROLE=production or
+  // the Xero tenant guard (`instanceIsNonProduction && !hasIdentityAnchor`) refuses its connector.
+  const undeclaredProduction = { NODE_ENV: 'production' }
 
-  assert.equal(instanceIsNonProduction(productionToday), false, 'the call the delegation must make')
-  assert.equal(
-    instanceIsNonProduction(productionToday, { requireDeclaration: true }),
-    true,
-    'the call it must not make until the constant is flipped',
-  )
-  assert.equal(
-    INSTANCE_ROLE_DECLARATION_REQUIRED,
-    false,
-    'while this is false, an option hard-coded to true is a caller reaching step 2 on its own',
-  )
+  assert.equal(instanceIsNonProduction(undeclaredProduction), true)
+  assert.equal(instanceIsNonProduction(undeclaredProduction, { requireDeclaration: true }), true)
+  assert.equal(instanceIsNonProduction({ NODE_ENV: 'production', [INSTANCE_ROLE_ENV_VAR]: 'production' }), false)
+  assert.equal(instanceIsNonProduction({ [INSTANCE_ROLE_ENV_VAR]: 'production' }), false, 'the declaration alone is enough')
+  assert.equal(instanceIsNonProduction({ NODE_ENV: 'production', [INSTANCE_ROLE_ENV_VAR]: 'Production ' }), false)
+  assert.equal(instanceIsNonProduction({ NODE_ENV: 'production', [INSTANCE_ROLE_ENV_VAR]: 'prod' }), true, 'invalid role')
+  assert.equal(INSTANCE_ROLE_DECLARATION_REQUIRED, true)
 })
 
 test('this verdict is not a drop-in for the readers that WIDEN on it — the rig flag alone must still unlock nothing', () => {

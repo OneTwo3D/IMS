@@ -131,6 +131,7 @@ export default defineConfig({
       ...process.env,
       NODE_ENV: 'development',
       E2E_TEST_MODE: '1',
+      IMS_INSTANCE_ROLE: 'e2e',
       E2E_ROUTE_SECRET: process.env.E2E_ROUTE_SECRET,
       AUTH_URL: baseURL,
       NEXT_PUBLIC_APP_URL: baseURL,
