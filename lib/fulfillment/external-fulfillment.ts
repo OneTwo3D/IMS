@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import { logActivity, logActivityPersisted } from '@/lib/activity-log'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
+import { loadProvenReturnedUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import {
   lineFulfillmentRequirementQuantities,
@@ -466,6 +467,8 @@ type RefundGoodsLeftMarks = {
   returnWarehouseId: string | null
   chargeback: boolean
   accountingRetryRequired: boolean
+  /** Routed in transit: books no movement, so its returned units are the physically proven ones (in-transit-returned-units.ts). */
+  returnInTransit?: boolean
 }
 
 /** Does this refund's OWN record say goods left, before any per-product measurement? */
@@ -482,7 +485,8 @@ function refundEvidencesGoodsLeft(refund: RefundGoodsLeftMarks | null): boolean 
  * movement behind them, and the remainder is a cancellation.
  */
 function refundGoodsLeftIsUnmeasured(refund: RefundGoodsLeftMarks): boolean {
-  return refund.chargeback || refund.accountingRetryRequired
+  // An in-transit refund never owes a movement: `accountingRetryRequired` there is not "the return is still to be written".
+  return refund.chargeback || (refund.accountingRetryRequired && !refund.returnInTransit)
 }
 
 export async function findExternalFulfillmentShortfall(
@@ -535,6 +539,8 @@ export async function findExternalFulfillmentShortfall(
             chargeback: true,
             // Round 5: true while the return movements are still owed to a later transaction.
             accountingRetryRequired: true,
+            // Routed in transit: measured by the physical-return proof, not by movements.
+            returnInTransit: true,
           },
         },
       },
@@ -596,6 +602,13 @@ export async function findExternalFulfillmentShortfall(
   for (const movement of returnedMovements) {
     const budgetKey = key(movement.referenceId ?? '', movement.productId)
     returnedBudget.set(budgetKey, (returnedBudget.get(budgetKey) ?? new Prisma.Decimal(0)).add(toDecimal(movement.qty)))
+  }
+  // In-transit refunds book no movement: the units proven physically back (quarantine / RESTOCK-type booking, or a logged WMS return) are their goods that left and came back.
+  const inTransitRefundIds = [...new Set(refundLines.filter((line) => line.refund?.returnInTransit && line.refund.returnWarehouseId !== null && !line.refund.chargeback).map((line) => line.refundId))]
+  for (const [provenKey, units] of await loadProvenReturnedUnitsByRefund(db, inTransitRefundIds)) {
+    const [refundId, productId] = provenKey.split('\u0000')
+    const budgetKey = key(refundId, productId)
+    returnedBudget.set(budgetKey, (returnedBudget.get(budgetKey) ?? new Prisma.Decimal(0)).add(units))
   }
 
   for (const refundLine of refundLines) {

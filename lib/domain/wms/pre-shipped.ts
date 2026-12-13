@@ -176,11 +176,12 @@ export async function readPreShippedUnits(client: ReadClient | Prisma.Transactio
     const pendingByOrder = new Map<string, Set<string>>()
     if (shippedOrderIds.length > 0) {
       const where = { refund: { orderId: { in: shippedOrderIds }, deletedAt: null } }
-      const gross = await c.salesOrderRefundLine.findMany({ where, select: { id: true, salesOrderLineId: true, qty: true, refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true } } } })
+      const gross = await c.salesOrderRefundLine.findMany({ where, select: { id: true, salesOrderLineId: true, qty: true, refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true, returnInTransit: true } } } })
       const netted = new Map((await loadNettedRefundLines(client, where)).map((row) => [row.id, toDecimal(row.qty as never)]))
       for (const row of gross) {
         if (!row.salesOrderLineId || !row.refund) continue
-        if (row.refund.returnWarehouseId && !row.refund.chargeback && row.refund.accountingRetryRequired) {
+        // An in-transit refund owes no stock return (it books none until a parcel arrives), so it is never "restock not recorded yet": its returned units are the proven ones (loadNettedRefundLines).
+        if (row.refund.returnWarehouseId && !row.refund.chargeback && row.refund.accountingRetryRequired && !row.refund.returnInTransit) {
           const set = pendingByOrder.get(row.refund.orderId) ?? new Set<string>()
           set.add(row.salesOrderLineId)
           pendingByOrder.set(row.refund.orderId, set)

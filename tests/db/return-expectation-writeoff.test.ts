@@ -289,12 +289,11 @@ async function restockRow(tx: Tx, fx: Fx, row: { id: string; qty: Prisma.Decimal
 }
 const panelRow = async (tx: Tx, expectationId: string) => (await listReturnsInTransit(tx, { now: NOW, includeProven: true })).rows.find((row) => row.expectationId === expectationId)
 
-test('[db] OWNER RULE (production data): a returns-inbox restock into quarantine, a RESTOCK-type warehouse (any name) or any warehouse books the units back and clears the document; a logged row proves units still to be booked; a DISMISSED row proves nothing', { skip }, async () => {
+test('[db] OWNER RULE (production data): a returns-inbox restock into quarantine or a RESTOCK-type warehouse (any name) books the units back and clears the document; a logged row proves units still to be booked; a DISMISSED row proves nothing', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx, { qty: 5 })
     const quarantine = await mkWarehouse(tx, { type: 'QUARANTINE', name: 'Quarantine' })
     const restockByType = await mkWarehouse(tx, { type: 'RESTOCK', name: 'Returns bay' })
-    const ordinary = await mkWarehouse(tx, { name: 'Main' })
     const inTransit = async () => (await panelRow(tx, fx.expectationId))!.qtyInTransit.toFixed(0)
 
     await logRow(tx, fx, 1, { status: 'DISMISSED' })
@@ -313,7 +312,7 @@ test('[db] OWNER RULE (production data): a returns-inbox restock into quarantine
     assert.equal(await tx.stockMovement.count({ where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: r.id, toWarehouse: { type: 'RESTOCK' } } }), 1)
     assert.equal(await inTransit(), '2', 'RESTOCK-type warehouse under an arbitrary name')
     assert.equal(await tx.stockMovement.count({ where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: fx.refundId } }), 0, 'an in-transit refund books nothing against itself')
-    void ordinary; void logged
+    void logged
     await assert.rejects(() => writeOff(tx, fx, 3), /writeoff_exceeds_in_transit|writeoff_already_proven_returned/)
     assert.equal((await writeOff(tx, fx, 2)).journalAmount, '20.00')
   })
@@ -680,5 +679,76 @@ test('[db] the panel filters by order, SKU and age and shows the in-transit valu
     assert.deepEqual((await listReturnsInTransit(tx, { now: NOW, query: b.product.sku, overdueOnly: true })).rows.map((r) => r.expectationId), [b.expectationId])
     assert.equal((await listReturnsInTransit(tx, { now: NOW, query: a.product.sku, overdueOnly: true })).rows.length, 0)
     assert.equal((await listReturnsInTransit(tx, { now: NOW, query: a.product.sku, minAgeDays: 10 })).rows.length, 0)
+  })
+})
+
+test('[db] M1: a restock-at-once refund\'s booking does not take the parcel logged for a LATER in-transit refund: the panel, the write-off refusal and the arrival agree', { skip }, async () => {
+  await withRollback(async (tx) => {
+    // Order of 2 units. Refund R0 (long ago) restocked 1 unit at once into an ordinary warehouse; Mintsoft never logged a row for it.
+    const fx = await seed(tx, { qty: 1 })
+    const ordinary = await mkWarehouse(tx, { name: 'Main' })
+    const r0 = await addRefund(tx, fx, { inTransit: false })
+    await bookByRefund(tx, fx, r0.refundId, ordinary, 1)
+    await tx.salesOrderRefund.update({ where: { id: r0.refundId }, data: { createdAt: new Date(NOW.getTime() - 40 * 86_400_000) } })
+    // Refund R1 (the seeded document) went in transit 20 days ago; its parcel is logged 5 days ago.
+    await ageDoc(tx, fx.expectationId, 20)
+    const parcel = await logRow(tx, fx, 1, { ageDays: 5 })
+    const position = (await panelRow(tx, fx.expectationId))!
+    assert.equal(position.qtyProvenReturned.toFixed(0), '1', 'the logged parcel is the in-transit refund\'s, not R0\'s')
+    assert.equal(position.qtyInTransit.toFixed(0), '0')
+    await assert.rejects(() => writeOff(tx, fx, 1), /writeoff_exceeds_in_transit|writeoff_already_proven_returned/, 'a logged parcel blocks the write-off (owner rule c)')
+    // The arrival agrees with the panel: restocking the parcel clears the document, so the unit is booked and not netted as already restocked.
+    const receipt = await restockRow(tx, fx, parcel, ordinary)
+    assert.equal(receipt.expectationIds.length, 1)
+    assert.equal((await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })).status, 'RECEIVED')
+  })
+})
+
+test('[db] M1: a row logged BEFORE the later document existed still belongs to the restock-at-once booking', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 1 })
+    const ordinary = await mkWarehouse(tx, { name: 'Main' })
+    const r0 = await addRefund(tx, fx, { inTransit: false })
+    await bookByRefund(tx, fx, r0.refundId, ordinary, 1)
+    await tx.salesOrderRefund.update({ where: { id: r0.refundId }, data: { createdAt: new Date(NOW.getTime() - 40 * 86_400_000) } })
+    await ageDoc(tx, fx.expectationId, 20)
+    await logRow(tx, fx, 1, { ageDays: 30 })
+    const position = (await panelRow(tx, fx.expectationId))!
+    assert.equal(position.qtyProvenReturned.toFixed(0), '0', 'R0\'s own parcel, logged before the later document existed, proves nothing for it')
+    assert.equal(position.qtyInTransit.toFixed(0), '1')
+  })
+})
+
+test('[db] M2: a row the operator resolved WITHOUT a restock (replaced / refunded only) before the document existed does not prove it; one resolved afterwards does', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx, { qty: 2 })
+    await ageDoc(tx, fx.expectationId, 10)
+    const resolved = async (status: 'REPLACED' | 'REFUNDED_ONLY', resolvedDaysAgo: number) => {
+      const row = await logRow(tx, fx, 1, { ageDays: 40 })
+      await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status, resolvedAt: new Date(NOW.getTime() - resolvedDaysAgo * 86_400_000) } })
+    }
+    await resolved('REPLACED', 30)
+    await resolved('REFUNDED_ONLY', 25)
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '0', 'old rows resolved to a non-return outcome prove nothing later')
+    await resolved('REPLACED', 2)
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '1')
+  })
+})
+
+test('[db] rules (a)/(b) through the booking path: an ERASED restocked row booked into quarantine proves units the document line has not taken; the same row booked into an ordinary warehouse proves nothing', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const quarantine = await mkWarehouse(tx, { type: 'QUARANTINE', name: 'Quarantine' })
+    const ordinary = await mkWarehouse(tx, { name: 'Main' })
+    for (const [warehouseId, expected] of [[quarantine, '1'], [ordinary, '0']] as const) {
+      const fx = await seed(tx, { qty: 2 })
+      await ageDoc(tx, fx.expectationId, 10)
+      const row = await logRow(tx, fx, 1)
+      await restockRow(tx, fx, row, warehouseId)
+      // Isolate the booking path: the document line forgets it took the unit, and the log line is erased.
+      await tx.returnExpectationLine.update({ where: { id: fx.lineId }, data: { qtyReceived: new Prisma.Decimal('0') } })
+      await tx.returnExpectation.update({ where: { id: fx.expectationId }, data: { status: 'IN_TRANSIT' } })
+      await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { erasedAt: new Date() } })
+      assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), expected)
+    }
   })
 })
