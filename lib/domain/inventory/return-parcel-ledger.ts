@@ -114,6 +114,8 @@ export type LedgerResult = {
   bookingsByParcel: Map<string, Decimal>
   /** Units restock-at-once bookings booked back that the ledger could not match to any parcel (a fenced booking, or no parcel logged yet). */
   bookingShortfall: Decimal
+  /** The same shortfall per booking (its creation time and the units left without a parcel), so a row can be matched only to bookings it is not fenced from. */
+  bookingShortfalls: Array<{ at: Date; units: Decimal }>
   /** Units of each parcel nobody claimed. */
   parcelsLeft: Map<string, Decimal>
 }
@@ -127,7 +129,7 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 /** Pure. See the header. */
 export function assignReturnParcels(input: LedgerInput): LedgerResult {
   const zero = toDecimal(0)
-  const result: LedgerResult = { bookings: new Map(), documents: new Map(), documentOrder: [], bookingsByParcel: new Map(), bookingShortfall: zero, parcelsLeft: new Map() }
+  const result: LedgerResult = { bookings: new Map(), documents: new Map(), documentOrder: [], bookingsByParcel: new Map(), bookingShortfall: zero, bookingShortfalls: [], parcelsLeft: new Map() }
   type Pooled = { id: string; at: Date; restocked: boolean; fenceResolvedAt: Date | null; left: Decimal; pinned: Map<string, Decimal> | null }
   const parcelsByKey = new Map<string, Pooled[]>()
   for (const parcel of input.parcels) {
@@ -222,6 +224,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
         const id = bookingKey(claim.refundId, claim.productId)
         result.bookings.set(id, (result.bookings.get(id) ?? zero).add(taken))
         result.bookingShortfall = result.bookingShortfall.add(claim.units.sub(taken))
+        if (claim.units.sub(taken).gt(0)) result.bookingShortfalls.push({ at: claim.at, units: claim.units.sub(taken) })
         continue
       }
       if (!claim.open.gt(0)) continue

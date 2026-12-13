@@ -460,9 +460,8 @@ async function bookedByRefundCover(
   if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
   const others = await tx.wmsReturnsInbox.findMany({
     where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY'] }, refundAdoptions: { none: {} } },
-    select: { id: true, qty: true, status: true },
+    select: { id: true, qty: true, status: true, resolvedAt: true, receivedAt: true, createdAt: true },
   })
-  let consumed = toDecimal(0)
   const restockedIds = others.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
   const bookedByRow = new Map<string, Decimal>()
   if (restockedIds.length > 0) {
@@ -472,15 +471,33 @@ async function bookedByRefundCover(
       _sum: { qty: true },
     })) bookedByRow.set(group.referenceId ?? '', toDecimal((group._sum.qty ?? 0) as DecimalInput))
   }
+  // The units each row could have stood for the shortfall, and when it was resolved. The ledger's fence applies: a row resolved BEFORE a booking existed was an
+  // earlier return's and never stands for that booking (a defective unit refunded and closed as Refunded only before the refund restocked at once, say).
+  const standing: Array<{ at: number; units: Decimal }> = []
   for (const row of others) {
     const qty = toDecimal((row.qty ?? 0) as DecimalInput)
+    let units = toDecimal(0)
     if (row.status === 'RESTOCKED') {
       // The units the ledger gives a booking from this row are that booking's own, not shortfall.
-      const covered = qty.sub(bookedByRow.get(row.id) ?? toDecimal(0)).sub(ledger.bookingsByParcel.get(row.id) ?? toDecimal(0))
-      if (covered.gt(0)) consumed = consumed.add(covered)
+      units = qty.sub(bookedByRow.get(row.id) ?? toDecimal(0)).sub(ledger.bookingsByParcel.get(row.id) ?? toDecimal(0))
     } else {
-      const unassigned = ledger.parcelsLeft?.get(row.id)
-      if (unassigned?.gt(0)) consumed = consumed.add(unassigned)
+      units = ledger.parcelsLeft?.get(row.id) ?? toDecimal(0)
+    }
+    if (!units.gt(0)) continue
+    const resolved = row.resolvedAt ?? (row.status === 'RESTOCKED' ? (row.receivedAt ?? row.createdAt) : null)
+    standing.push({ at: resolved ? resolved.getTime() : Number.POSITIVE_INFINITY, units })
+  }
+  // Match them to the bookings' shortfalls, each row to the LATEST booking it is not fenced from (the earliest bookings stay free for rows resolved later).
+  const open = [...(ledger.bookingShortfalls ?? [])].sort((x, y) => x.at.getTime() - y.at.getTime()).map((entry) => ({ at: entry.at.getTime(), units: entry.units }))
+  let consumed = toDecimal(0)
+  for (const row of standing.sort((x, y) => x.at - y.at)) {
+    let left = row.units
+    for (let i = open.length - 1; i >= 0 && left.gt(0); i -= 1) {
+      if (open[i].at > row.at || !open[i].units.gt(0)) continue
+      const used = open[i].units.lt(left) ? open[i].units : left
+      open[i].units = open[i].units.sub(used)
+      left = left.sub(used)
+      consumed = consumed.add(used)
     }
   }
   let owed = shortfall.sub(consumed)

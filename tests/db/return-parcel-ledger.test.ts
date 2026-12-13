@@ -732,6 +732,32 @@ test('[db] #1447 M3: the shortfall is used up exactly once: a refused parcel clo
   })
 })
 
+test('[db] #1447 round 3 HIGH: a parcel closed as Refunded only BEFORE the restock-at-once refund existed does not stand for that refund: its own parcel is still refused', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await parcel(tx, fx, day(1), { status: 'REFUNDED_ONLY', resolvedAt: day(1) }) // X: a defective unit refunded and closed as Refunded only, never stocked
+    const r1 = await restockAtOnce(tx, fx, day(2))
+    const doc = await inTransit(tx, fx, day(3))
+    const p1 = await parcel(tx, fx, day(4))
+    assert.deepEqual((await restockParcel(tx, fx, p1.id)).cleared, [{ lineId: doc.lineId, qty: '1.000000' }])
+    const p = await parcel(tx, fx, day(5)) // R1's own unit
+    assert.equal(await gate(tx, fx, r1), false)
+    assert.equal((await restockParcel(tx, fx, p.id)).refused, true, 'X was resolved before R1 existed: it is not R1\'s parcel, so P still is')
+    assert.equal(await returnStockBooked(tx, fx), 2, '2 sellable units (R1\'s and the document\'s), 2 in stock; X was never stocked')
+  })
+  await withRollback(async (tx) => {
+    // The same with a written-off document and one parcel fewer.
+    const fx = await seed(tx)
+    await parcel(tx, fx, day(1), { status: 'REFUNDED_ONLY', resolvedAt: day(1) })
+    await restockAtOnce(tx, fx, day(2))
+    const doc = await inTransit(tx, fx, day(3))
+    await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(4) })
+    const p = await parcel(tx, fx, day(5))
+    assert.equal((await restockParcel(tx, fx, p.id)).refused, true)
+    assert.equal(await returnStockBooked(tx, fx), 1)
+  })
+})
+
 test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by later documents; parcels arrive and are restocked, refused ones closed as Refunded only; stock always equals the physical units', { skip }, async () => {
   for (let seedValue = 201; seedValue <= 260; seedValue += 1) {
     await withRollback(async (tx) => {
@@ -741,6 +767,10 @@ test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by la
       const where = `seed ${seedValue}`
       let booked = 0
       for (let i = 0, n = int(1, 3); i < n; i += 1) { const qty = int(1, 2); await restockAtOnce(tx, fx, day(1 + i), { qty }); booked += qty }
+      // Refunded-only rows that were never refused parcels: some closed BEFORE the bookings existed (never theirs), one closed after them (it stands for a booking's unit).
+      let standingUnits = 0
+      for (let i = 0, n = int(0, 2); i < n; i += 1) await parcel(tx, fx, day(0), { qty: int(1, 2), status: 'REFUNDED_ONLY', resolvedAt: day(0) })
+      if (random() < 0.4) { await parcel(tx, fx, day(0), { qty: 1, status: 'REFUNDED_ONLY', resolvedAt: day(4) }); standingUnits = 1 }
       const docs: Array<{ lineId: string; expectationId: string }> = []
       for (let i = 0, n = int(1, 2); i < n; i += 1) {
         const doc = await inTransit(tx, fx, day(5 + i))
@@ -751,7 +781,7 @@ test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by la
       const parcels: Array<{ id: string; qty: number }> = []
       for (let i = 0, n = int(1, 5); i < n; i += 1) { const qty = int(1, 2); parcels.push({ id: (await parcel(tx, fx, day(10 + i), { qty })).id, qty }) }
       for (let i = parcels.length - 1; i > 0; i -= 1) { const j = int(0, i); [parcels[i], parcels[j]] = [parcels[j], parcels[i]] }
-      let logged = 0
+      let logged = standingUnits
       for (const row of parcels) {
         logged += row.qty
         const result = await restockParcel(tx, fx, row.id, fx.standard, fx.productId, day(20))
