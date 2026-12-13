@@ -319,7 +319,8 @@ function matches(row: Record<string, unknown>, where: Record<string, unknown>): 
     if (want === null) return have == null
     if (want instanceof Date) return have instanceof Date && have.getTime() === want.getTime()
     if (typeof want === 'object') {
-      const w = want as { lt?: Date; in?: unknown[] }
+      const w = want as { lt?: Date; in?: unknown[]; equals?: unknown }
+      if ('equals' in w) return matches(row, { [key]: w.equals })
       if (w.lt) return have instanceof Date && have.getTime() < w.lt.getTime()
       if (w.in) return w.in.includes(have)
       throw new Error(`unsupported where operator on ${key}`)

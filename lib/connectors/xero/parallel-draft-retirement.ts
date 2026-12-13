@@ -82,7 +82,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
           remoteAttemptedAt: row.remoteAttemptedAt,
           retryCount: row.retryCount,
           // the exact claim / retry-gate instant that was read: a PENDING row claimed since (PROCESSING, new instant) no longer matches, and a PROCESSING row is retired only under the claim it was judged stale under
-          processingStartedAt: row.processingStartedAt,
+          processingStartedAt: { equals: row.processingStartedAt },
         },
         data: {
           status: 'CANCELLED',
