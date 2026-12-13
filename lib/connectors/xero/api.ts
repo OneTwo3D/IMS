@@ -504,6 +504,22 @@ export function boundedAbortAfterMs(bounded: XeroBoundedCall, now: number = Date
   return Math.max(1, Math.min(bounded.timeoutMs, untilDeadline))
 }
 
+/**
+ * The reply when a RETRY could not take its slot of the shared budget after an earlier attempt really was answered with a 429. Xero's own body may be
+ * empty or worded in a way the queue does not read as a rate limit, which would spend a retry instead of deferring; this synthetic 429 always classifies
+ * as one (`isRateLimitError`) and carries the wait. It is deliberately UNTAGGED (not "not sent": that earlier attempt went out) and is not a pre-egress
+ * refusal, which is why it is built here and not among the tagged refusals inside `performRequest`.
+ */
+function answeredThenUnreservedResponse(lastReply: Response, waitMs: number): Response {
+  const answered = lastReply.status
+  return {
+    ok: false,
+    status: 429,
+    headers: lastReply.headers,
+    text: async () => `Rate limited (Xero answered ${answered}; the shared budget could not be read for the retry); retry after ${waitMs}ms`,
+  } as Response
+}
+
 async function performRequest(auth: { accessToken: string; tenantId: string }, init: RequestInit, url: string, bounded?: XeroBoundedCall) {
   let lastRateLimitMs = 0
   /** The last REAL reply Xero gave this call (always a 429 when it is read, because anything else returns at once). */
@@ -689,18 +705,8 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }
       slot = shared.slot
     } catch (error) {
-      if (firstCallAt !== null && lastReply !== null) {
-        // An earlier attempt really was answered with a 429, but Xero's own body may be empty or worded in a way the queue does not read as a rate limit, which would
-        // spend a retry instead of deferring. Hand back an untagged synthetic 429 whose text always classifies as one (isRateLimitError) and carries the wait.
-        const answered = lastReply.status
-        const waitMs = lastRateLimitMs
-        return {
-          ok: false,
-          status: 429,
-          headers: lastReply.headers,
-          text: async () => `Rate limited (Xero answered ${answered}; the shared budget could not be read for the retry); retry after ${waitMs}ms`,
-        } as Response
-      }
+      // An earlier attempt really was answered with a 429, so the call may have gone out: NOT tagged not-sent (see `answeredThenUnreservedResponse`).
+      if (firstCallAt !== null && lastReply !== null) return answeredThenUnreservedResponse(lastReply, lastRateLimitMs)
       return budgetUnavailableResponse(error)
     }
 
