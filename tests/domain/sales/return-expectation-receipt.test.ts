@@ -18,7 +18,6 @@ class AnyParcel extends Map<string, Prisma.Decimal> {
 }
 mock.module('@/lib/domain/inventory/return-parcel-ledger', {
   namedExports: {
-    parseClearedLines: () => null,
     loadReturnParcelLedger: async () => {
       const documents = new Map(ledgerLines.current.map((l) => {
         const open = l.qty.sub(l.qty_received).sub(l.qty_written_off)

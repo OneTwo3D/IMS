@@ -19,7 +19,7 @@ import { compareDecimal, roundQuantity, subtractMoney, toDecimal, type Decimal, 
 import { deriveReturnExpectationStatus } from '@/lib/domain/workflows/return-expectation-state'
 import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expectation-plan'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
-import { loadReturnParcelLedger, parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
+import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
 import { postReturnWriteOffJournalTx } from '@/lib/domain/sales/return-expectation-writeoff-journal'
 
 /**
@@ -442,8 +442,11 @@ export async function receiveReturnAgainstExpectationsTx(
  * The units of THIS parcel that restock-at-once refunds already booked back, so the restock must not book them again: (1) the units the ledger assigned to
  * bookings, plus (2) the units of this parcel the ledger left unassigned that stand in for a booking left WITHOUT a parcel (the fence keeps a booking off any
  * parcel logged once a later document existed, closed or written off included): such a refund's own parcel arrives as an "extra" otherwise and goes into stock
- * a second time. (2) is the booking shortfall less what other inbox rows already booked as plain restocks (their movements less the document units they cleared:
- * a legacy row that recorded no pin counts all its units as plain), capped by this parcel's unassigned units and by what the arrival left over.
+ * a second time. (2) is the booking shortfall less the units OTHER rows already used it up for, capped by this parcel's unassigned units and by what the arrival
+ * left over. A row used up shortfall for exactly the units it did not book into stock and did not clear a document with: a RESTOCKED row's covered units (its
+ * quantity less what its restock booked, which includes the document units it cleared, so a legacy row without a pin counts right), and the unassigned units of
+ * a row an operator closed as Refunded only (that is what the refusal tells them to do). A row a refund ADOPTED belongs to that refund (it booked nothing and is
+ * not part of the shortfall), so it is left out. The cover is therefore spent exactly once: a parcel refused for it spends nothing until the operator closes it.
  */
 async function bookedByRefundCover(
   tx: Prisma.TransactionClient,
@@ -455,14 +458,32 @@ async function bookedByRefundCover(
   const shortfall = ledger.bookingShortfall
   const left = ledger.parcelsLeft?.get(params.inboxId)
   if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
-  const others = await tx.wmsReturnsInbox.findMany({ where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId } }, select: { id: true, clearedLines: true } })
-  let plain = toDecimal(0)
-  if (others.length > 0) {
-    const booked = await tx.stockMovement.aggregate({ where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: others.map((row) => row.id) }, productId: params.productId }, _sum: { qty: true } })
-    plain = toDecimal((booked._sum.qty ?? 0) as DecimalInput)
-    for (const row of others) for (const pin of parseClearedLines(row.clearedLines) ?? []) plain = plain.sub(toDecimal(pin.qty))
+  const others = await tx.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY'] }, refundAdoptions: { none: {} } },
+    select: { id: true, qty: true, status: true },
+  })
+  let consumed = toDecimal(0)
+  const restockedIds = others.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
+  const bookedByRow = new Map<string, Decimal>()
+  if (restockedIds.length > 0) {
+    for (const group of await tx.stockMovement.groupBy({
+      by: ['referenceId'],
+      where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: restockedIds }, productId: params.productId },
+      _sum: { qty: true },
+    })) bookedByRow.set(group.referenceId ?? '', toDecimal((group._sum.qty ?? 0) as DecimalInput))
   }
-  let owed = shortfall.sub(plain.gt(0) ? plain : toDecimal(0))
+  for (const row of others) {
+    const qty = toDecimal((row.qty ?? 0) as DecimalInput)
+    if (row.status === 'RESTOCKED') {
+      // The units the ledger gives a booking from this row are that booking's own, not shortfall.
+      const covered = qty.sub(bookedByRow.get(row.id) ?? toDecimal(0)).sub(ledger.bookingsByParcel.get(row.id) ?? toDecimal(0))
+      if (covered.gt(0)) consumed = consumed.add(covered)
+    } else {
+      const unassigned = ledger.parcelsLeft?.get(row.id)
+      if (unassigned?.gt(0)) consumed = consumed.add(unassigned)
+    }
+  }
+  let owed = shortfall.sub(consumed)
   if (owed.lt(0)) owed = toDecimal(0)
   let cover = owed.lt(left) ? owed : left
   const room = remainder.sub(assigned)
