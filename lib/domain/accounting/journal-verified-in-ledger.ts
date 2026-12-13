@@ -294,16 +294,22 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
       if (claimed.count !== 1) return { ok: false as const, code: 'STALE_ROW' as const, error: 'This entry changed while you were confirming it, so nothing was confirmed. Reload the sync page and check it again.' }
 
       // The audit row. One per sync row (unique). An earlier confirmation of the same journal (the older unearned-revenue "Confirm in Xero", kind ASSERTED_JOURNAL)
-      // is brought up to LEDGER_VERIFIED in place, carrying the document number and the prior state, so the kind always says what the sync row now is.
+      // is brought up to LEDGER_VERIFIED in place with THIS confirmation's amount, person, time and note and the prior state (the earlier confirmation is kept in the activity log), so the kind always says what the sync row now is.
+      let earlier: { confirmedByUserId: string; confirmedAmount: number; confirmedAt: Date } | null = null
       const verified = {
         kind: LEDGER_VERIFIED_KIND,
         documentNumber: documentNumber || trimmedId(row.externalTransactionId) || null,
         priorStatus: row.status,
         priorSettlementBasis: row.settlementBasis,
       }
-      const existing = await tx.accountingJournalConfirmation.findUnique({ where: { syncLogId: row.id }, select: { id: true } })
+      const existing = await tx.accountingJournalConfirmation.findUnique({ where: { syncLogId: row.id }, select: { id: true, confirmedByUserId: true, confirmedAmount: true, confirmedAt: true } })
       if (existing) {
-        await tx.accountingJournalConfirmation.update({ where: { syncLogId: row.id }, data: verified })
+        // The row now records THIS confirmation (amount, person, time, note); the earlier one is kept in the activity log below.
+        await tx.accountingJournalConfirmation.update({
+          where: { syncLogId: row.id },
+          data: { ...verified, confirmedAmount: round2(stated), confirmedByUserId: input.userId, confirmedAt: now, note: input.note?.trim() || null },
+        })
+        earlier = { confirmedByUserId: existing.confirmedByUserId, confirmedAmount: Number(existing.confirmedAmount), confirmedAt: existing.confirmedAt }
       } else {
         await tx.accountingJournalConfirmation.create({
           data: { syncLogId: row.id, confirmedAmount: round2(stated), confirmedByUserId: input.userId, confirmedAt: now, note: input.note?.trim() || null, ...verified },
@@ -349,6 +355,7 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
           attemptRevision: row.attemptRevision,
           confirmedAmount: round2(stated),
           documentNumber: documentNumber || trimmedId(row.externalTransactionId),
+          earlierConfirmation: earlier,
           documentNumberIsOperatorEntered: shape.shape === 'RETIRED_UNSETTLED',
           mirrorUpdate: mirror,
           userId: input.userId,

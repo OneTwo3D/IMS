@@ -14,7 +14,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
-import { confirmJournalVerifiedInLedgerAction } from '@/app/actions/accounting-journal-confirmation'
+import { confirmJournalVerifiedInLedgerAction, retryWithheldRefundReleaseAction } from '@/app/actions/accounting-journal-confirmation'
 import type { ObservedSyncRow } from '@/lib/domain/accounting/journal-verified-in-ledger'
 
 /**
@@ -55,6 +55,26 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [withheld, setWithheld] = useState<Array<{ orderId: string; reason: string }>>([])
+  const [retryNote, setRetryNote] = useState<string | null>(null)
+
+  async function retryRelease(orderId: string) {
+    setBusy(true)
+    setRetryNote(null)
+    const run = () => retryWithheldRefundReleaseAction({ orderId })
+    try {
+      let result = await run()
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await run()
+      if (isFreshAuthFailure(result)) setRetryNote('Your session needs re-verifying to retry.')
+      else if (!result.success) setRetryNote(result.error)
+      else if (result.released.length > 0) { setRetryNote('Released: the Allocated Inventory credit was queued.'); setWithheld((current) => current.filter((entry) => entry.orderId !== orderId)); onConfirmed() }
+      else setRetryNote(result.stillWithheld.length > 0 ? `Still withheld: ${result.stillWithheld.map((entry) => entry.reason).join('; ')}` : 'Nothing withheld was found for this order.')
+    } catch {
+      setRetryNote('The server did not return a result. Reload and check the order before trying again.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function submit() {
     setBusy(true)
@@ -69,7 +89,10 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
         const parts = [result.alreadyConfirmed ? 'Already confirmed.' : 'Confirmed.']
         if (result.releasedUnearned.length > 0) parts.push(`Released ${result.releasedUnearned.length} parked unearned revenue reversal(s): ${result.releasedUnearned.map((entry) => `£${entry.amount.toFixed(2)}`).join(', ')}.`)
         if (result.releasedAllocation.length > 0) parts.push(`Raised the Allocated Inventory credit for ${result.releasedAllocation.length} fully refunded order(s).`)
-        if (result.stillWithheld.length > 0) parts.push(`Still withheld: ${result.stillWithheld.map((entry) => entry.reason).join('; ')}.`)
+        if (result.stillWithheld.length > 0) {
+          parts.push('A fully refunded order is still withheld (listed below). It is released automatically once every journal it waits on is confirmed or has posted; the Retry release button below checks it again now.')
+          setWithheld(result.stillWithheld.map((entry) => ({ orderId: entry.orderId, reason: entry.reason })))
+        }
         setDone(parts.join(' '))
         onConfirmed()
       } else {
@@ -118,6 +141,13 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
             </div>
             {error && <p className="text-xs text-destructive">{error}</p>}
             {done && <p className="text-xs font-medium">{done}</p>}
+            {withheld.map((entry) => (
+              <div key={entry.orderId} className="space-y-1 rounded border p-2 text-xs">
+                <p>{entry.reason}</p>
+                <Button variant="outline" size="sm" onClick={() => retryRelease(entry.orderId)} disabled={busy}>Retry release</Button>
+              </div>
+            ))}
+            {retryNote && <p className="text-xs">{retryNote}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>{done ? 'Close' : 'Cancel'}</Button>

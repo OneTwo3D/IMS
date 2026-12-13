@@ -98,6 +98,7 @@ type AccountingSyncCronResult = {
   creditNoteAllocationReenqueue?: Ret<typeof reenqueueMissingCreditNoteAllocations>
   landedCostJournalOutbox?: Ret<typeof processLandedCostJournalOutbox>
   provisionalPostingRefusals?: Ret<typeof reconcileProvisionalPostingRefusals>
+  withheldRefundRelease?: { orders: number; released: number; stillWithheld: number }
   errors?: string[]
 }
 type ActivityCleanupCronResult = {

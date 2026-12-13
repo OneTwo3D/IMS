@@ -14,7 +14,7 @@ import {
   type VerifyRefusalCode,
   type VerifyShape,
 } from '@/lib/domain/accounting/journal-verified-in-ledger'
-import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals } from '@/lib/domain/sales/refund-allocation-release'
+import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
 import { orderIdOfSyncRow, releaseParkedRefundsForOrder } from '@/lib/domain/sales/refund-unearned-hold'
 
 type ConfirmAssertedJournalResult =
@@ -202,6 +202,43 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
       releasedAllocation: release.released,
       stillWithheld: release.stillWithheld,
     }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return failure
+    return { success: false, code: 'ERROR', error: String(error instanceof Error ? error.message : error) }
+  }
+}
+
+/**
+ * "RETRY RELEASE" for the full refunds of ONE order that are withheld on an operator assertion. The release is the same gated, idempotent check the
+ * confirmation and the accounting cron run (`releaseWithheldFullRefundAllocationReversals`): it queues the order's whole open Allocated Inventory credit
+ * only when every journal of the order reads confirmed, and otherwise says exactly which one is still blocking. Same permission as the confirmation, with a
+ * freshly verified session; every attempt writes an ActivityLog row.
+ */
+export async function retryWithheldRefundReleaseAction(input: { orderId: string }): Promise<
+  | FreshAuthFailureResult
+  | { success: false; error: string; code: string }
+  | ({ success: true } & WithheldRefundReleaseResult)
+> {
+  try {
+    const session = await requireFreshPermission('sync')
+    const userLabel = session.user.name ?? session.user.email ?? session.user.id
+    const orderId = String(input?.orderId ?? '')
+    if (!orderId) return { success: false, code: 'ORDER_REQUIRED', error: 'No order was named, so nothing was retried.' }
+    const result = await releaseWithheldFullRefundAllocationReversals(db, { orderIds: [orderId], userId: session.user.id, userLabel, reason: 'retry release requested' })
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action: 'refund_allocation_release_retried',
+      tag: 'accounting',
+      level: 'INFO',
+      description: `${userLabel} retried the release of the withheld Allocated Inventory reversal on this order: `
+        + (result.released.length > 0 ? `released (${result.released.map((r) => `${r.refundId}: ${r.outcome}`).join(', ')}).` : result.stillWithheld.length > 0 ? `still withheld (${result.stillWithheld.map((r) => r.reason).join('; ')}).` : 'no withheld full refund was found.'),
+      metadata: { orderId, released: result.released, stillWithheld: result.stillWithheld },
+      userId: session.user.id,
+    })
+    revalidatePath('/sync')
+    return { success: true, ...result }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
     if (failure) return failure

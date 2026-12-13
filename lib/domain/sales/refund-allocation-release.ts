@@ -1,6 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { isAssertedJournalRefusal } from '@/lib/domain/accounting/allocation-debit-posting-proof'
+import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { JOURNAL_PAYLOAD_SYNC_TYPES } from '@/lib/domain/accounting/journal-account-nets'
 import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { lockSalesOrder, reverseOrphanedAllocationPosting } from '@/lib/domain/sales/allocation-service'
@@ -27,8 +28,13 @@ import type { db } from '@/lib/db'
  * A PARTIAL refund is deliberately NOT released here (the order's open debit also covers units the customer still holds); the order's own later
  * cancel / close / full refund / unwind reverses the whole open debit, which proves once the journals are confirmed.
  *
- * LIMIT: a Group B (shipment relief) batch journal is a DailyBatch row not tied to one order, so it is not among the rows checked here; the
- * whole-open-debit reversal's own proof still refuses an unreadable relief.
+ * The journals checked also include the Group B shipment-relief batch rows the order's shipments name (`Shipment.allocatedReliefSyncLogId`) and every A2
+ * pass journal the order records (`allocationBatchPasses`), not only the latest A2 row.
+ *
+ * RETRYABLE ON ITS OWN TERMS. The release is an idempotent, gated check, so it runs from three places: the confirmation of a journal (for that journal's
+ * orders), the per-order "Retry release" action, and the accounting cron's re-check of every withheld full refund (`sweepWithheldFullRefunds`). A refund
+ * withheld because a reversal was still queued, or because the release failed after the confirmation, is therefore picked up automatically once everything it
+ * waits on is confirmed; nobody needs to "confirm again".
  */
 export type WithheldRefundReleaseResult = {
   released: Array<{ refundId: string; orderId: string; outcome: 'reversed' | 'nothing_open' }>
@@ -36,36 +42,87 @@ export type WithheldRefundReleaseResult = {
 }
 
 const RELEASE_TX_OPTIONS = { maxWait: 30_000, timeout: 60_000 } as const
-const MAX_ORDERS = 50
+const PAGE = 200
 
-/** The orders a confirmed journal row speaks about: its own order, its refund's order, or the orders whose A2 stamp names it. */
+/**
+ * The orders a confirmed journal row speaks about: its own order, its refund's order, the orders whose latest A2 stamp names it, and the orders of
+ * the shipments whose Group B relief it is. Paged, never truncated. (An EARLIER A2 pass is not mapped here: the cron re-check and the retry action cover it.)
+ */
 export async function orderIdsOfConfirmedJournal(
-  client: Pick<typeof db, 'salesOrder' | 'salesOrderRefund'>,
+  client: Pick<typeof db, 'salesOrder' | 'salesOrderRefund' | 'shipment'>,
   row: { id: string; referenceType: string; referenceId: string },
 ): Promise<string[]> {
-  if (row.referenceType === 'SalesOrder') return [row.referenceId]
+  const ids = new Set<string>()
+  if (row.referenceType === 'SalesOrder') ids.add(row.referenceId)
   if (row.referenceType === 'SalesOrderRefund') {
     const refund = await client.salesOrderRefund.findUnique({ where: { id: row.referenceId }, select: { orderId: true } })
-    return refund ? [refund.orderId] : []
+    if (refund) ids.add(refund.orderId)
   }
-  const orders = await client.salesOrder.findMany({ where: { allocationBatchSyncLogId: row.id }, select: { id: true }, take: MAX_ORDERS })
-  return orders.map((order) => order.id)
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrder.findMany({
+      where: { allocationBatchSyncLogId: row.id },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+      take: PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    for (const order of page) ids.add(order.id)
+    if (page.length < PAGE) break
+    cursor = page[page.length - 1].id
+  }
+  for (let cursor: string | undefined; ;) {
+    const page = await client.shipment.findMany({
+      where: { allocatedReliefSyncLogId: row.id },
+      select: { id: true, orderId: true },
+      orderBy: { id: 'asc' },
+      take: PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    for (const shipment of page) ids.add(shipment.orderId)
+    if (page.length < PAGE) break
+    cursor = page[page.length - 1].id
+  }
+  return [...ids]
+}
+
+/** Every order with a FULL refund still withheld on an operator assertion. Paged by refund id, never truncated. */
+export async function withheldFullRefundOrderIds(client: Pick<typeof db, 'salesOrderRefund'>): Promise<string[]> {
+  const ids = new Set<string>()
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrderRefund.findMany({
+      where: { deletedAt: null, allocationBasisUnresolved: { contains: 'operator', mode: 'insensitive' }, order: { refundStatus: 'FULL' } },
+      select: { id: true, orderId: true },
+      orderBy: { id: 'asc' },
+      take: PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    for (const refund of page) ids.add(refund.orderId)
+    if (page.length < PAGE) break
+    cursor = page[page.length - 1].id
+  }
+  return [...ids]
 }
 
 /** The journals of an order that hold the work slot and do NOT stand CONFIRMED_POSTED (empty = every one is confirmed). */
 export async function unconfirmedJournalsOfOrder(
-  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'salesOrder' | 'salesOrderRefund'>,
+  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'salesOrder' | 'salesOrderRefund' | 'shipment'>,
   orderId: string,
 ): Promise<Array<{ id: string; type: string; standing: string }>> {
-  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchSyncLogId: true } })
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchSyncLogId: true, allocationBatchPasses: true } })
   const refunds = await tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true } })
+  // The Group B shipment-relief journals the order's shipments name, and every A2 pass journal (not only the latest): each is relief or debit the credit nets.
+  const shipments = await tx.shipment.findMany({ where: { orderId }, select: { allocatedReliefSyncLogId: true } })
+  const namedIds = new Set<string>()
+  for (const shipment of shipments) if (shipment.allocatedReliefSyncLogId) namedIds.add(shipment.allocatedReliefSyncLogId)
+  if (order?.allocationBatchSyncLogId) namedIds.add(order.allocationBatchSyncLogId)
+  for (const pass of parseAllocationDebitPasses(order?.allocationBatchPasses) ?? []) if (pass.syncLogId) namedIds.add(pass.syncLogId)
   const rows = await tx.accountingSyncLog.findMany({
     where: {
       type: { in: [...JOURNAL_PAYLOAD_SYNC_TYPES] as never },
       OR: [
         { referenceType: 'SalesOrder', referenceId: orderId },
         { referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) } },
-        ...(order?.allocationBatchSyncLogId ? [{ id: order.allocationBatchSyncLogId }] : []),
+        ...(namedIds.size > 0 ? [{ id: { in: [...namedIds] } }] : []),
       ],
     },
     select: { id: true, type: true, ...LEDGER_STANDING_SELECT },
@@ -81,7 +138,7 @@ export async function releaseWithheldFullRefundAllocationReversals(
   options: { orderIds: readonly string[]; userId: string | null; userLabel: string; reason: string },
 ): Promise<WithheldRefundReleaseResult> {
   const result: WithheldRefundReleaseResult = { released: [], stillWithheld: [] }
-  const orderIds = [...new Set(options.orderIds)].slice(0, MAX_ORDERS)
+  const orderIds = [...new Set(options.orderIds)]
   if (orderIds.length === 0) return result
   const candidates = await client.salesOrderRefund.findMany({
     where: {
@@ -130,7 +187,7 @@ async function releaseOne(
     if (unconfirmed.length > 0) {
       return {
         released: false as const,
-        reason: `another journal on this order is not confirmed in the ledger yet (${unconfirmed.map((row) => `${row.type} ${row.id}: ${row.standing}`).join('; ')}); confirm it too and the credit is raised then`,
+        reason: `another journal on this order is not confirmed in the ledger yet (${unconfirmed.map((row) => `${row.type} ${row.id}: ${row.standing}`).join('; ')}); the credit is raised automatically once every one of them is confirmed or has posted`,
       }
     }
 
@@ -138,12 +195,13 @@ async function releaseOne(
       why: `full refund ${refundId}: the journals it was withheld on were checked in the ledger`,
     })
     if (reversal === 'not_reversed') {
-      return { released: false as const, reason: 'the reversal is still refused (see the Allocated Inventory reversal finding on the order): the open balance cannot be established. Check it and confirm again.' }
+      return { released: false as const, reason: 'the reversal is still refused (see the Allocated Inventory reversal finding on the order): the open balance cannot be established. It is retried automatically; check the finding on the order.' }
     }
     // Credited (or nothing was open): every refund of the order withheld on an assertion is resolved by the order's whole open debit being reversed.
     // The A2 stamp is cleared with it, exactly as a full refund whose basis resolved does.
     const cleared = await tx.salesOrderRefund.updateMany({
-      where: { orderId, deletedAt: null, allocationBasisUnresolved: { not: null } },
+      // Only the notes this release resolves: a note withheld for another reason keeps its own remedy.
+      where: { orderId, deletedAt: null, allocationBasisUnresolved: { contains: 'operator', mode: 'insensitive' } },
       data: { allocationBasisUnresolved: null },
     })
     await tx.salesOrder.update({
@@ -164,4 +222,16 @@ async function releaseOne(
     })
     return { released: true as const, outcome: reversal }
   }, RELEASE_TX_OPTIONS)
+}
+
+/**
+ * THE SCHEDULED RE-CHECK: every withheld full refund, in pages, through the same gated release. Idempotent and safe to run on every tick: an order whose
+ * journals are not all confirmed is left untouched (the gate refuses before anything is queued), and a released order has no note left to find.
+ */
+export async function sweepWithheldFullRefunds(
+  client: Pick<typeof db, '$transaction' | 'salesOrderRefund'>,
+): Promise<{ orders: number; released: number; stillWithheld: number }> {
+  const orderIds = await withheldFullRefundOrderIds(client)
+  const result = await releaseWithheldFullRefundAllocationReversals(client, { orderIds, userId: null, userLabel: 'the scheduled re-check', reason: 'scheduled re-check of withheld full refunds' })
+  return { orders: orderIds.length, released: result.released.length, stillWithheld: result.stillWithheld.length }
 }
