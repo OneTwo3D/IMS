@@ -87,7 +87,7 @@ export type GateDeps = {
   readPackageScripts: () => Record<string, string>
   /** The commit and tree of the checkout the gate runs from. Throws when git cannot say. */
   readBuildIdentity: () => BuildIdentity
-  /** The serving container's release sha, BUILD_ID and listed environment keys (lib/ops/artefact-identity.ts); throws when it cannot be read. Needs docker: the gate runs as root on the deploy host. */
+  /** The serving container's release sha, BUILD_ID and listed environment keys (lib/ops/artefact-identity.ts); throws when it cannot be read. Read from the root-written snapshot (the gate runs as ims) and re-confirmed against deploy/current and nginx. */
   readServedDeployment: () => ServedDeployment
   /** Every CHECK constraint carrying one of the required NAMES, with its table and schema (a read of pg_constraint). */
   readInstalledConstraints: () => Promise<ConstraintRow[]>

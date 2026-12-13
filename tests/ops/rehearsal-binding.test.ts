@@ -146,7 +146,7 @@ test('git as root runs AS THE CHECKOUT OWNER with no home config, never with saf
 
 test('gate wiring: the CLI reads the root-written snapshot, applies the rehearsal trust policy and refuses to run as root', () => {
   const source = readFileSync(path.join(process.cwd(), 'scripts/readiness-gate.ts'), 'utf8')
-  assert.match(source, /readServedDeployment: \(\) => readDeploymentSnapshot\(snapshotFile, now\(\)\)/)
+  assert.match(source, /readServedDeployment: \(\) => readCurrentDeployment\(snapshotFile, now\(\), env\)/)
   assert.match(source, /readNewestRehearsal\(dir, verifyPublishedReport, rehearsalTrustPolicy\(\)\)/)
   assert.match(source, /refusing to run as root/)
   assert.ok(!/docker/.test(readFileSync(path.join(process.cwd(), 'lib/ops/artefact-identity.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')), 'no docker call in the repository code that runs as ims')

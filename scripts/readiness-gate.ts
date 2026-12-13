@@ -8,12 +8,13 @@
  *
  * Usage:
  *   npm run readiness:gate -- --phase <P0|P1|P2> [--expect-granted <connector[,connector]|none>]
- *                             [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--pack-report-dir <dir>] [--report-dir <dir>] [--deployment-snapshot <file>] [--json]
+ *                             [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--pack-report-dir <dir>] [--report-dir <dir>] [--deployment-snapshot <file>] [--database-url-file <file>] [--json]
  *
  * Exit codes: READINESS_GATE_EXIT_CODES in lib/ops/readiness-gate-constants.ts, documented once in
  * docs/installation.md ("Readiness gate"); a test compares the two. Operator text lives in the same module.
  *
- * DATABASE_URL must be in the environment: the gate does not read .env files. The outbound check reads the
+ * DATABASE_URL must be in the environment, or in the one-line file --database-url-file names (0600, owned by the running account; see
+ * lib/ops/database-url-file.ts): the gate does not read .env files. The outbound check reads the
  * grant variables of THIS process, so run it with the environment the services run with.
  */
 
@@ -55,8 +56,9 @@ import {
   runNpmScript,
   type GateDeps,
 } from '../lib/ops/readiness-gate-collect.ts'
+import { readDatabaseUrlFile } from '../lib/ops/database-url-file.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
-import { DEFAULT_SNAPSHOT_FILE, readDeploymentSnapshot } from '../lib/ops/artefact-identity.ts'
+import { DEFAULT_SNAPSHOT_FILE, readCurrentDeployment } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
 import { DEFAULT_PACK_REPORT_DIR } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
@@ -76,25 +78,26 @@ export type GateCliArgs = {
   packReportDir: string
   reportDir: string
   deploymentSnapshot: string
+  databaseUrlFile: string | null
   json: boolean
   help: boolean
 }
 
-const USAGE = `Usage: ${READINESS_GATE_COMMAND} -- --phase <${READINESS_PHASES.join('|')}> [--expect-granted <${OUTBOUND_CONNECTORS.join('|')}[,...]|none>] [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--report-dir <dir>] [--json]
+const USAGE = `Usage: ${READINESS_GATE_COMMAND} -- --phase <${READINESS_PHASES.join('|')}> [--expect-granted <${OUTBOUND_CONNECTORS.join('|')}[,...]|none>] [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--report-dir <dir>] [--database-url-file <file>] [--json]
 
 Exit codes:
 ${READINESS_GATE_EXIT_CODES.map((row) => `  ${String(row.code).padStart(2)}  ${row.name}: ${row.meaning}`).join('\n')}
 `
 
 export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: string } {
-  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, json: false, help: false }
+  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, databaseUrlFile: null, json: false, help: false }
   let phase: ReadinessPhase | null = null
   const seen = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') { out.help = true; continue }
     if (arg === '--json') { out.json = true; continue }
-    if (['--phase', '--expect-granted', '--acceptances', '--rehearsal-dir', '--apply-report-dir', '--pack-report-dir', '--report-dir', '--deployment-snapshot'].includes(arg)) {
+    if (['--phase', '--expect-granted', '--acceptances', '--rehearsal-dir', '--apply-report-dir', '--pack-report-dir', '--report-dir', '--deployment-snapshot', '--database-url-file'].includes(arg)) {
       if (seen.has(arg)) return { error: `${arg} was given more than once` }
       seen.add(arg)
       const value = argv[i + 1]
@@ -113,6 +116,7 @@ export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: s
       else if (arg === '--apply-report-dir') out.applyReportDir = value
       else if (arg === '--pack-report-dir') out.packReportDir = value
       else if (arg === '--deployment-snapshot') out.deploymentSnapshot = value
+      else if (arg === '--database-url-file') out.databaseUrlFile = value
       else out.reportDir = value
       continue
     }
@@ -161,7 +165,7 @@ function defaultDeps(env: Record<string, string | undefined>, snapshotFile: stri
     runScript: runNpmScript,
     readPackageScripts: () => readPackageScriptsFrom(REPO_ROOT),
     readBuildIdentity: () => readBuildIdentity(REPO_ROOT),
-    readServedDeployment: () => readDeploymentSnapshot(snapshotFile, now()),
+    readServedDeployment: () => readCurrentDeployment(snapshotFile, now(), env),
     readInstalledConstraints: defaultReadInstalledConstraints,
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,
@@ -217,7 +221,15 @@ export async function runReadinessGate(options: GateRunOptions): Promise<number>
     // The gate runs as `ims` (or any non-root account). Run as root it would execute code from an ims-writable checkout (npx tsx), which is a
     // privilege escalation for `ims`; the root-only reads are in deploy/bin/readiness-snapshot.mjs instead.
     if (options.deps === undefined && typeof process.getuid === 'function' && process.getuid() === 0) return refused('refusing to run as root: the gate executes code from the checkout, which the ims account can modify. Run it as ims; the root-only reads of the serving container are in /usr/local/lib/ims-deploy/readiness-snapshot.mjs, which writes the snapshot the gate reads.')
-    if (!env.DATABASE_URL) return refused('DATABASE_URL is not set in the environment. The gate does not read .env files; export it from the installation\'s environment file (without putting it on a command line).')
+    if (args.databaseUrlFile !== null) {
+      if (env.DATABASE_URL) return refused('DATABASE_URL is set in the environment AND --database-url-file was given; give one source')
+      const fromFile = readDatabaseUrlFile(path.resolve(args.databaseUrlFile))
+      if (!fromFile.ok) return refused(`--database-url-file: ${fromFile.reason}`)
+      // The database client reads process.env.DATABASE_URL, so the value has to be there as well as in the env this run was handed.
+      env.DATABASE_URL = fromFile.url
+      if (env !== process.env) process.env.DATABASE_URL = fromFile.url
+    }
+    if (!env.DATABASE_URL) return refused('DATABASE_URL is not set in the environment. The gate does not read .env files; give it a one-line 0600 file with --database-url-file <file> (root writes DATABASE_URL=<value> to it for the ims account), never on a command line.')
 
     const reportDir = path.resolve(args.reportDir)
     try {

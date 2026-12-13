@@ -93,7 +93,7 @@ export const CONFIG_IDENTITY_TEXT = {
   malformed: 'the rehearsal report carries a configuration digest this gate cannot read, so it cannot be tied to this configuration',
   notExport: 'the rehearsal report digests the rehearsal\'s own shell environment, not a snapshot of the serving container\'s configuration; take one with readiness-snapshot.mjs as root and re-run the rehearsal with --config-file',
   gateUnreadable: 'the configuration digest of this environment could not be read',
-  mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, take a new snapshot (readiness-snapshot.mjs, as root) and re-run the rehearsal with --config-file`,
+  mismatch: (names: string[]) => `the configuration recorded from the snapshot at rehearsal time differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, take a new snapshot (readiness-snapshot.mjs, as root) and re-run the rehearsal with --config-file`,
 } as const
 
 export type ConfigComparison = { ok: true } | { ok: false; kind: 'absent' | 'malformed' | 'not-export' | 'mismatch'; message: string }
