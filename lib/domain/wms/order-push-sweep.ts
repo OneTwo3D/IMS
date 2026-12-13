@@ -5151,6 +5151,20 @@ export async function bindAdoptedCreateWithLines(client: typeof db, args: AdoptB
   return { bound: true, recorded: result.recorded, differs: result.mapped?.differs ?? false, unmapped: result.mapped?.unmapped ?? [] }
 }
 
+/**
+ * The push sweep has recorded the real warehouse order id on a link. A hand-linked order's operator task raised while that id was unknown (a create in flight)
+ * is pointed at it now, under the order lock, in its own transaction AFTER the link write: it is best effort and can never undo a recorded create.
+ */
+async function healHandLinkedTasksAfterIdRecorded(orderId: string, externalOrderId: string | null | undefined): Promise<void> {
+  if (!externalOrderId) return
+  try {
+    const { healHandLinkedWarehouseIdTasks } = await import('@/lib/connectors/woocommerce/sync/hand-link')
+    await healHandLinkedWarehouseIdTasks(orderId)
+  } catch (error) {
+    console.error(`[wms-order-push] could not point the hand-linked warehouse task of ${orderId} at the recorded warehouse id: ${scrubWmsError(error, 'write failed')}`)
+  }
+}
+
 export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
   /** The remap option for one connector, only while the `wms_sku_rename_remap_enabled` setting is on (create and amendment loads alike). */
   const remapOptions = async (connector: string | undefined): Promise<{ remapForConnector?: string }> => (connector && await isSkuRenameRemapEnabled() ? { remapForConnector: connector } : {})
@@ -5651,6 +5665,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
           })
         }
       })
+      await healHandLinkedTasksAfterIdRecorded(orderId, externalOrderId)
     },
     async setLineIdsUnsafe(linkId, unsafe, token) {
       if (unsafe) {
@@ -5732,6 +5747,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
     },
     async upsertByOrder(orderId, create, update) {
       await db.wmsOrderPushLink.upsert({ where: { orderId }, create: { orderId, ...toDbLinkWrite(create) }, update: toDbLinkWrite(update) })
+      await healHandLinkedTasksAfterIdRecorded(orderId, update.externalOrderId ?? create.externalOrderId)
     },
     async updateLink(id, data) {
       await db.wmsOrderPushLink.update({ where: { id }, data: toDbLinkWrite(data) })

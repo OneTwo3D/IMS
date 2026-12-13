@@ -91,17 +91,114 @@ test('M1: the legacy bridge adopting a Mintsoft order for a hand-linked order th
   }
 })
 
-test('M1 control: adopting an order with no open hand-linked row raises nothing; a row that is "not verified" raises nothing', { skip }, async (t) => {
+test('M1 control: adopting an order with no open hand-linked row raises nothing', { skip }, async (t) => {
   const w = await world()
   const plain = await seed(w, `brc-${randomUUID().slice(0, 8)}`, null)
   t.after(() => cleanup(w, plain.orderId))
   await w.bridge.createLegacyImportPorts({ connector: 'mintsoft' }).writeLink({ orderId: plain.orderId, connector: 'mintsoft', shipFromWarehouseId: null, now: new Date(), desired: { kind: 'link', state: 'SYNCED', externalOrderId: 'M-C1', externalOrderNumber: null, lastError: null } })
   assert.equal((await tasks(w, plain.orderId)).length, 0)
-  const unverified = await seed(w, `bru-${randomUUID().slice(0, 8)}`, null)
-  t.after(() => cleanup(w, unverified.orderId))
-  await w.db.$transaction((tx) => w.hand.writeHandLinkedStatusRow(tx, { orderId: unverified.orderId, externalOrderId: unverified.externalOrderId, label: 'WooCommerce order X', kind: 'unverified', status: 'unverified' }))
-  await w.bridge.createLegacyImportPorts({ connector: 'mintsoft' }).writeLink({ orderId: unverified.orderId, connector: 'mintsoft', shipFromWarehouseId: null, now: new Date(), desired: { kind: 'link', state: 'SYNCED', externalOrderId: 'M-C2', externalOrderNumber: null, lastError: null } })
-  assert.equal((await tasks(w, unverified.orderId)).length, 0)
+})
+
+const bridgeLink = (w: World, orderId: string, desired: Record<string, unknown>) => w.bridge.createLegacyImportPorts({ connector: 'mintsoft' }).writeLink({ orderId, connector: 'mintsoft', shipFromWarehouseId: null, now: new Date(), desired: desired as never })
+const synced = { kind: 'link', state: 'SYNCED', externalOrderId: 'M-U1', externalOrderNumber: 'M-U1-N', lastError: null }
+
+test('M1 (follow-up): adopting a Mintsoft order for an order with an open "not verified" hold rewrites the row to in-the-warehouse and raises the check-it task with the real id, keeping the arrival time', { skip }, async (t) => {
+  const w = await world()
+  for (const [name, existing] of [['create', null], ['adopt placeholder', { state: 'PENDING_CREATE' }]] as const) {
+    const s = await seed(w, `bru-${name.replace(/\W/g, '')}-${randomUUID().slice(0, 8)}`, existing)
+    t.after(() => cleanup(w, s.orderId))
+    await w.db.$transaction((tx) => w.hand.writeHandLinkedStatusRow(tx, { orderId: s.orderId, externalOrderId: s.externalOrderId, label: 'WooCommerce order X', kind: 'unverified', status: 'unverified' }))
+    const before = (await openRows(w, s.orderId))[0]!
+    assert.equal((before.payload as { inWarehouse: boolean }).inWarehouse, false)
+    assert.match(before.errorMessage ?? '', /held from the warehouse/)
+    await sleep(30)
+    await bridgeLink(w, s.orderId, synced)
+    const raised = await tasks(w, s.orderId)
+    assert.equal(raised.length, 1, name)
+    assert.equal(raised[0]!.reason, 'HAND_LINKED_WC_CANCEL')
+    assert.equal(raised[0]!.externalOrderId, 'M-U1')
+    assert.match(raised[0]!.queryText, /M-U1-N/)
+    assert.match(raised[0]!.queryText, /Check the order in WooCommerce/)
+    const after = (await openRows(w, s.orderId))[0]!
+    assert.equal((after.payload as { inWarehouse: boolean }).inWarehouse, true)
+    assert.match(after.errorMessage ?? '', /IN THE WAREHOUSE \(status not verified\)/)
+    assert.doesNotMatch(after.errorMessage ?? '', /held from the warehouse/)
+    assert.equal(after.createdAt.getTime(), before.createdAt.getTime())
+    assert.equal(((await tasks(w, s.orderId))).length, 1, 'once')
+  }
+})
+
+test('L2: a bridge link in state CANCELLED raises no task; a DEAD_LETTER link raises one that says to search by the order reference', { skip }, async (t) => {
+  const w = await world()
+  const cancelled = await seed(w, `l2c-${randomUUID().slice(0, 8)}`, null)
+  t.after(() => cleanup(w, cancelled.orderId))
+  await surface(w, cancelled.externalOrderId)
+  await bridgeLink(w, cancelled.orderId, { ...synced, state: 'CANCELLED' })
+  assert.equal((await tasks(w, cancelled.orderId)).length, 0, 'nothing left to stop')
+  const dead = await seed(w, `l2d-${randomUUID().slice(0, 8)}`, null)
+  t.after(() => cleanup(w, dead.orderId))
+  await surface(w, dead.externalOrderId)
+  await bridgeLink(w, dead.orderId, { kind: 'dead-letter', attempts: 3, lastError: 'legacy sync failed' })
+  const raised = await tasks(w, dead.orderId)
+  assert.equal(raised.length, 1)
+  assert.match(raised[0]!.queryText, /search the warehouse system by the order reference/)
+  assert.match(raised[0]!.queryText, /outcome IMS never saw/)
+})
+
+test('L3: a hold the operator already marked handled while the order was not in the warehouse raises the task when the bridge adopts the order, once', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `l3-${randomUUID().slice(0, 8)}`, null)
+  t.after(() => cleanup(w, s.orderId))
+  await surface(w, s.externalOrderId)
+  await w.db.shoppingSyncLog.updateMany({ where: { entityId: s.orderId, recordKind: 'wc_hand_linked_status_change' }, data: { status: 'SYNCED' } })
+  assert.equal((await openRows(w, s.orderId)).length, 0)
+  await bridgeLink(w, s.orderId, synced)
+  const raised = await tasks(w, s.orderId)
+  assert.equal(raised.length, 1)
+  assert.equal(raised[0]!.externalOrderId, 'M-U1')
+  assert.match(raised[0]!.queryText, /marked handled while the order was not in the warehouse/)
+  const row = (await w.db.shoppingSyncLog.findMany({ where: { entityId: s.orderId, recordKind: 'wc_hand_linked_status_change' } }))[0]!
+  assert.equal(row.status, 'SYNCED')
+  assert.equal((row.payload as { inWarehouse: boolean }).inWarehouse, true)
+  assert.equal((await w.db.$transaction((tx) => w.hand.resurfaceHandLinkedHoldAfterLinkWrite(tx, s.orderId))), false, 'a second resurface raises nothing')
+  assert.equal((await tasks(w, s.orderId)).length, 1)
+})
+
+test('L4: a re-surface that replaces the row (fingerprint differs) carries the old arrival time', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `l4-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-L4', pushedAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  const arrived = new Date('2026-12-01T10:00:00Z')
+  await w.db.shoppingSyncLog.create({
+    data: {
+      connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: 'SalesOrderHandLinkedStatus', recordKind: 'wc_hand_linked_status_change',
+      entityId: s.orderId, externalId: s.externalOrderId, errorMessage: 'WooCommerce order 1 was cancelled in WooCommerce, but this order is linked by hand.', createdAt: arrived,
+      payload: { fingerprint: 'legacy-shape', kind: 'cancelled', differences: [], handLinkedStatus: 'cancelled' },
+    },
+  })
+  await w.db.$transaction((tx) => w.hand.writeHandLinkedStatusRow(tx, { orderId: s.orderId, externalOrderId: s.externalOrderId, label: 'WooCommerce order 1', kind: 'cancelled', status: 'cancelled', keepCreatedAt: true }))
+  const rows = await openRows(w, s.orderId)
+  assert.equal(rows.length, 1)
+  assert.equal((rows[0]!.payload as { fingerprint: string }).fingerprint, JSON.stringify(['cancelled', 'cancelled']), 'the row was replaced')
+  assert.equal(rows[0]!.createdAt.getTime(), arrived.getTime())
+})
+
+test('L1: the push sweep recording the real warehouse id points the in-flight task at it, without a redelivery', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `l1-${randomUUID().slice(0, 8)}`, { state: 'PENDING_CREATE', lastAttemptAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  await surface(w, s.externalOrderId)
+  const placeholder = await tasks(w, s.orderId)
+  assert.equal(placeholder.length, 1)
+  assert.equal(placeholder[0]!.externalOrderId, s.orderId)
+  const port = w.sweep.createPrismaWmsOrderPushPort()
+  const link = { connector: 'mintsoft', externalOrderId: 'M-LANDED', externalOrderNumber: 'M-LANDED-N', state: 'SYNCED', attempts: 0, pushedAt: new Date(), lastAttemptAt: new Date() } as never
+  await port.upsertCreatedLinkWithItems!(s.orderId, link, link, 'M-LANDED', null)
+  const healed = await tasks(w, s.orderId)
+  assert.equal(healed.length, 1)
+  assert.equal(healed[0]!.externalOrderId, 'M-LANDED')
+  assert.match(healed[0]!.queryText, /M-LANDED-N/)
+  assert.doesNotMatch(healed[0]!.queryText, /not yet known/)
 })
 
 for (const [label, claimFirst] of [['claim wins the lock', true], ['cancel wins the lock', false]] as const) {

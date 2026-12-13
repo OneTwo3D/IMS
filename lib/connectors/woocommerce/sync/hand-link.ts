@@ -85,7 +85,7 @@ function pushLinkProvesNeverSent(link: { state: string; lastAttemptAt: Date | nu
 type HandLinkedRowTx = Pick<Prisma.TransactionClient, '$queryRaw' | 'shoppingSyncLog' | 'wmsOperatorTask' | 'wmsOrderPushLink'>
 
 /** `idKnown` is false when the push link records no warehouse order id yet (a create in flight): `externalOrderId` is then only the IMS order id, as a placeholder. */
-type InWarehouse = { connector: string; externalOrderId: string; idKnown: boolean; externalOrderNumber: string | null; orderNumber: string | null }
+type InWarehouse = { connector: string; externalOrderId: string; idKnown: boolean; externalOrderNumber: string | null; orderNumber: string | null; state: string }
 
 type OpenRowPayload = { fingerprint?: string; kind?: string; handLinkedStatus?: string; inWarehouse?: boolean; label?: string; differences?: string[] }
 
@@ -94,25 +94,32 @@ function summaryFor(kind: HandLinkedStatusKind, label: string, status: string, i
     ? `${label} was cancelled in WooCommerce, but this order is linked by hand and IMS did not cancel it. ${inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in the warehouse system, then cancel the order here if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: check with the customer, cancel the order here if it must not ship, then mark this row handled.'}`
     : kind === 'withdrawal'
       ? `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not cancel it. ${inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in the warehouse system if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: decide here whether it must not ship, then mark this row handled.'}`
-      : `The WooCommerce status of ${label} could not be verified when this order was linked, so the order is held from the warehouse. Check the order in WooCommerce (a cancellation or withdrawal means it must not ship), then mark this row handled.`
+      : inWarehouse
+        ? `The WooCommerce status of ${label} could not be verified when this order was linked, and the order is IN THE WAREHOUSE (status not verified). Check the order in WooCommerce: a cancellation or withdrawal means it must be stopped in the warehouse system and must not ship. Then mark this row handled.`
+        : `The WooCommerce status of ${label} could not be verified when this order was linked, so the order is held from the warehouse. Check the order in WooCommerce (a cancellation or withdrawal means it must not ship), then mark this row handled.`
 }
 
-function taskQueryFor(kind: 'cancelled' | 'withdrawal', wcOrderId: string, w: InWarehouse, orderId: string): string {
+function taskQueryFor(kind: HandLinkedStatusKind, wcOrderId: string, w: InWarehouse, orderId: string, alreadyHandled = false): string {
   const ref = w.orderNumber ?? orderId
-  const what = kind === 'cancelled' ? 'CANCELLED' : 'asked to WITHDRAW'
+  const what = kind === 'cancelled' ? 'CANCELLED' : kind === 'withdrawal' ? 'asked to WITHDRAW' : 'may have CANCELLED or asked to WITHDRAW (the WooCommerce status could not be verified when the order was linked)'
   const which = w.idKnown
     ? `IMS did not cancel the order or warehouse order ${warehouseOrderRef(w.externalOrderNumber, w.externalOrderId)}.`
-    : `IMS did not cancel the order. A warehouse order may already exist for it (its warehouse order id was not yet known when this was raised): search the warehouse system by the order reference ${ref}.`
-  return `IMS order ${ref} is linked by hand to WooCommerce order ${wcOrderId}, which the customer ${what} in WooCommerce. ${which} Please stop it in the warehouse system before despatch if it has not shipped, then mark the exception row handled in IMS.`
+    : w.state === 'DEAD_LETTER'
+      ? `IMS did not cancel the order. The warehouse create for it failed after calls whose outcome IMS never saw, so a warehouse order may exist and its id is not recorded: search the warehouse system by the order reference ${ref}.`
+      : `IMS did not cancel the order. A warehouse order may already exist for it (its warehouse order id was not yet known when this was raised): search the warehouse system by the order reference ${ref}.`
+  const lead = kind === 'unverified' ? `IMS order ${ref} is linked by hand to WooCommerce order ${wcOrderId}, which ${what}.` : `IMS order ${ref} is linked by hand to WooCommerce order ${wcOrderId}, which the customer ${what} in WooCommerce.`
+  const first = kind === 'unverified' ? 'Check the order in WooCommerce first; if it is cancelled or withdrawn, please stop it in the warehouse system before despatch if it has not shipped' : 'Please stop it in the warehouse system before despatch if it has not shipped'
+  const handled = alreadyHandled ? ' The exception row was marked handled while the order was not in the warehouse, so that decision no longer holds: check it again.' : ''
+  return `${lead} ${which} ${first}, then mark the exception row handled in IMS.${handled}`
 }
 
 /** Raise the warehouse task for an open row (the caller holds the order lock). Returns true when a new task was written. */
-async function raiseHandLinkedTask(tx: HandLinkedRowTx, input: { orderId: string; wcOrderId: string; kind: 'cancelled' | 'withdrawal'; fingerprint: string }, w: InWarehouse): Promise<boolean> {
+async function raiseHandLinkedTask(tx: HandLinkedRowTx, input: { orderId: string; wcOrderId: string; kind: HandLinkedStatusKind; fingerprint: string; alreadyHandled?: boolean }, w: InWarehouse): Promise<boolean> {
   return raiseWmsOperatorTask(tx, {
     connector: w.connector, orderId: input.orderId, externalOrderId: w.externalOrderId, reason: 'HAND_LINKED_WC_CANCEL',
-    queryText: taskQueryFor(input.kind, input.wcOrderId, w, input.orderId),
+    queryText: taskQueryFor(input.kind, input.wcOrderId, w, input.orderId, input.alreadyHandled),
     dedupeBasis: `hand-linked-status:${input.fingerprint}:${new Date().toISOString()}`,
-    payload: { orderNumber: w.orderNumber, externalOrderNumber: w.externalOrderNumber, handLinked: { kind: input.kind, wcOrderId: input.wcOrderId, fingerprint: input.fingerprint, warehouseIdUnknown: !w.idKnown } },
+    payload: { orderNumber: w.orderNumber, externalOrderNumber: w.externalOrderNumber, handLinked: { kind: input.kind, wcOrderId: input.wcOrderId, fingerprint: input.fingerprint, warehouseIdUnknown: !w.idKnown, ...(input.alreadyHandled ? { alreadyHandled: true } : {}) } },
   })
 }
 
@@ -127,8 +134,8 @@ async function healUnknownWarehouseIdTasks(tx: HandLinkedRowTx, orderId: string,
     select: { id: true, payload: true },
   })
   for (const task of waiting) {
-    const info = ((task.payload ?? {}) as { handLinked?: { kind?: string; wcOrderId?: string; fingerprint?: string } }).handLinked
-    if (!info?.wcOrderId || (info.kind !== 'cancelled' && info.kind !== 'withdrawal')) continue
+    const info = ((task.payload ?? {}) as { handLinked?: { kind?: string; wcOrderId?: string; fingerprint?: string; alreadyHandled?: boolean } }).handLinked
+    if (!info?.wcOrderId || (info.kind !== 'cancelled' && info.kind !== 'withdrawal' && info.kind !== 'unverified')) continue
     // The real-id task may already exist (the unique key): leave this one as it is rather than collide (a failed statement would abort the transaction).
     const target = await tx.wmsOperatorTask.findFirst({ where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', externalOrderId: w.externalOrderId, status: 'OPEN' }, select: { id: true } })
     if (target) continue
@@ -136,7 +143,7 @@ async function healUnknownWarehouseIdTasks(tx: HandLinkedRowTx, orderId: string,
       where: { id: task.id },
       data: {
         externalOrderId: w.externalOrderId,
-        queryText: taskQueryFor(info.kind, info.wcOrderId, w, orderId),
+        queryText: taskQueryFor(info.kind, info.wcOrderId, w, orderId, info.alreadyHandled === true),
         payload: { ...((task.payload ?? {}) as object), externalOrderNumber: w.externalOrderNumber, handLinked: { ...info, warehouseIdUnknown: false } } as Prisma.InputJsonValue,
       },
     })
@@ -161,6 +168,8 @@ export async function writeHandLinkedStatusRowOutcome(tx: HandLinkedRowTx, input
   kind: HandLinkedStatusKind
   status: string
   keepCreatedAt?: boolean
+  /** The legacy-bridge adoption only: a "not verified" hold of an order that is now in the warehouse also raises the check-it task (link-time writes never do). */
+  raiseForUnverified?: boolean
 }): Promise<HandLinkedWriteOutcome> {
   const { orderId, kind, status, label } = input
   const fingerprint = JSON.stringify([kind, status])
@@ -172,13 +181,14 @@ export async function writeHandLinkedStatusRowOutcome(tx: HandLinkedRowTx, input
   const inWarehouse = await readInWarehouse(orderId, tx)
   const summary = summaryFor(kind, label, status, inWarehouse)
   const touch = input.keepCreatedAt ? {} : { createdAt: new Date() }
-  const open = await tx.shoppingSyncLog.findFirst({ where: { ...rowWhere, status: 'QUARANTINED' as const }, select: { id: true, payload: true } })
+  const wantsTask = kind !== 'unverified' || input.raiseForUnverified === true
+  const open = await tx.shoppingSyncLog.findFirst({ where: { ...rowWhere, status: 'QUARANTINED' as const }, select: { id: true, payload: true, createdAt: true } })
   if (open && (open.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) {
     // The same status again. If the order was NOT known to be in the warehouse when the row was written but is now (a create that was in flight, a row moved by
     // the migration with no warehouse state, an order the legacy bridge adopted), the warehouse task is raised now, once, and the row records it.
     const openPayload = (open.payload ?? {}) as Record<string, unknown>
     if (inWarehouse) await healUnknownWarehouseIdTasks(tx, orderId, inWarehouse)
-    if (inWarehouse && kind !== 'unverified' && openPayload.inWarehouse !== true) {
+    if (inWarehouse && wantsTask && openPayload.inWarehouse !== true) {
       const raised = await raiseHandLinkedTask(tx, { orderId, wcOrderId: input.externalOrderId, kind, fingerprint }, inWarehouse)
       await tx.shoppingSyncLog.update({ where: { id: open.id }, data: { ...touch, errorMessage: summary, payload: { ...openPayload, differences: [summary], inWarehouse: true, label } as Prisma.InputJsonValue } })
       return { created: false, raised }
@@ -193,13 +203,15 @@ export async function writeHandLinkedStatusRowOutcome(tx: HandLinkedRowTx, input
   await tx.shoppingSyncLog.deleteMany({ where: { ...rowWhere, status: { in: ['QUARANTINED' as const, 'SYNCED' as const] } } })
   await tx.shoppingSyncLog.create({
     data: {
+      // A re-surface (the backfill, the bridge adoption) is not a new delivery: the row it replaces keeps its arrival time.
+      ...(input.keepCreatedAt && open ? { createdAt: open.createdAt } : {}),
       connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,
       recordKind: WC_HAND_LINKED_STATUS_RECORD_KIND, entityId: orderId, externalId: input.externalOrderId, errorMessage: summary,
       payload: { fingerprint, kind, differences: [summary], handLinkedStatus: status, inWarehouse: inWarehouse !== null, label },
     },
   })
   let raised = false
-  if (inWarehouse && kind !== 'unverified') raised = await raiseHandLinkedTask(tx, { orderId, wcOrderId: input.externalOrderId, kind, fingerprint }, inWarehouse)
+  if (inWarehouse && wantsTask) raised = await raiseHandLinkedTask(tx, { orderId, wcOrderId: input.externalOrderId, kind, fingerprint }, inWarehouse)
   return { created: true, raised }
 }
 
@@ -209,20 +221,51 @@ export async function writeHandLinkedStatusRow(tx: HandLinkedRowTx, input: Param
 }
 
 /**
- * A PUSH LINK THAT APPEARS WITHOUT THE CREATE CLAIM (the legacy-bridge adoption of a warehouse order) must not leave an open hand-linked cancel/withdrawal row
- * unannounced: the row was written while no link existed ("held from the warehouse"), and WooCommerce does not redeliver an unchanged status. Call this INSIDE the
- * transaction that wrote the link, under the order lock. It re-reads the open row and, now that the order is in the warehouse, raises the task with the real
- * warehouse order id. Returns true when a task was raised. Never touches the row's arrival time.
+ * A PUSH LINK THAT APPEARS WITHOUT THE CREATE CLAIM (the legacy-bridge adoption of a warehouse order) must not leave a hand-linked hold unannounced: the row was
+ * written while no link existed ("held from the warehouse"), and WooCommerce does not redeliver an unchanged status. Call this INSIDE the transaction that wrote
+ * the link, under the order lock. It re-reads the row and, now that the order is in the warehouse, raises the task with the real warehouse order id:
+ *  - an OPEN cancel/withdrawal row: the task is raised and the row rewritten to "in the warehouse";
+ *  - an OPEN "not verified" row: the row is rewritten to "in the warehouse, status not verified: check it" and a check-it task is raised;
+ *  - a row the operator already marked HANDLED while the order was not in the warehouse: the task is raised too (that decision was taken on a premise that is no
+ *    longer true) and the row records it, so it is raised once.
+ * A link the warehouse has already cancelled (state CANCELLED) is not "in the warehouse": nothing to stop, nothing raised. Returns true when a task was raised.
+ * Never touches the row's arrival time.
  */
 export async function resurfaceHandLinkedHoldAfterLinkWrite(tx: HandLinkedRowTx, orderId: string): Promise<boolean> {
-  const open = await tx.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: orderId }, select: { externalId: true, errorMessage: true, payload: true } })
-  if (!open?.externalId) return false
-  const payload = (open.payload ?? {}) as OpenRowPayload
-  if (payload.kind !== 'cancelled' && payload.kind !== 'withdrawal') return false
-  const kind = payload.kind as HandLinkedStatusKind
-  const label = payload.label ?? /^(.*?) (?:was cancelled in WooCommerce|reports a right-of-withdrawal)/.exec(open.errorMessage ?? '')?.[1] ?? `WooCommerce order ${open.externalId}`
-  const out = await writeHandLinkedStatusRowOutcome(tx, { orderId, externalOrderId: open.externalId, label, kind, status: payload.handLinkedStatus ?? kind, keepCreatedAt: true })
-  return out.raised
+  const rowWhere = { ...wcHandLinkedStatusWhere(), entityId: orderId }
+  const open = await tx.shoppingSyncLog.findFirst({ where: rowWhere, select: { externalId: true, errorMessage: true, payload: true } })
+  if (open?.externalId) {
+    const payload = (open.payload ?? {}) as OpenRowPayload
+    if (payload.kind !== 'cancelled' && payload.kind !== 'withdrawal' && payload.kind !== 'unverified') return false
+    const kind = payload.kind as HandLinkedStatusKind
+    const message = open.errorMessage ?? ''
+    const label = payload.label ?? /^(.*?) (?:was cancelled in WooCommerce|reports a right-of-withdrawal)/.exec(message)?.[1] ?? /^The WooCommerce status of (.*?) could not be verified/.exec(message)?.[1] ?? `WooCommerce order ${open.externalId}`
+    const out = await writeHandLinkedStatusRowOutcome(tx, { orderId, externalOrderId: open.externalId, label, kind, status: payload.handLinkedStatus ?? kind, keepCreatedAt: true, raiseForUnverified: true })
+    return out.raised
+  }
+  const handled = await tx.shoppingSyncLog.findFirst({ where: { ...rowWhere, status: 'SYNCED' as const }, select: { id: true, externalId: true, payload: true } })
+  if (!handled?.externalId) return false
+  const handledPayload = (handled.payload ?? {}) as OpenRowPayload
+  if ((handledPayload.kind !== 'cancelled' && handledPayload.kind !== 'withdrawal') || handledPayload.inWarehouse !== false || !handledPayload.fingerprint) return false
+  await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+  const inWarehouse = await readInWarehouse(orderId, tx)
+  if (!inWarehouse) return false
+  const raised = await raiseHandLinkedTask(tx, { orderId, wcOrderId: handled.externalId, kind: handledPayload.kind, fingerprint: handledPayload.fingerprint, alreadyHandled: true }, inWarehouse)
+  await tx.shoppingSyncLog.update({ where: { id: handled.id }, data: { payload: { ...(handled.payload as object), inWarehouse: true } as Prisma.InputJsonValue } })
+  return raised
+}
+
+/**
+ * Called by the push sweep right after it records the real warehouse order id on a link (its own transaction, after the link write: a failure here must never
+ * undo a recorded create, so it is best effort and the caller ignores an error). Under the order lock it points any task raised while the id was unknown at the
+ * real id. A no-op for an order with no such task.
+ */
+export async function healHandLinkedWarehouseIdTasks(orderId: string): Promise<void> {
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+    const inWarehouse = await readInWarehouse(orderId, tx)
+    if (inWarehouse) await healUnknownWarehouseIdTasks(tx, orderId, inWarehouse)
+  }, { maxWait: 15_000, timeout: 20_000 })
 }
 
 /** WooCommerce statuses that prove nothing about a cancellation: never clear a "not verified" hold. */
@@ -267,8 +310,9 @@ export async function readInWarehouse(orderId: string, client: Pick<Prisma.Trans
     where: { orderId },
     select: { connector: true, externalOrderId: true, externalOrderNumber: true, state: true, lastAttemptAt: true, dispatchedCallFloor: true, pushedAt: true, cancelledAt: true, order: { select: { orderNumber: true } } },
   })
-  if (!link || pushLinkProvesNeverSent(link)) return null
-  return { connector: link.connector, externalOrderId: link.externalOrderId ?? orderId, idKnown: Boolean(link.externalOrderId), externalOrderNumber: link.externalOrderNumber ?? null, orderNumber: link.order.orderNumber ?? null }
+  // A link whose warehouse order is CANCELLED has nothing left to stop (the legacy bridge writes such links).
+  if (!link || pushLinkProvesNeverSent(link) || link.state === 'CANCELLED') return null
+  return { state: link.state, connector: link.connector, externalOrderId: link.externalOrderId ?? orderId, idKnown: Boolean(link.externalOrderId), externalOrderNumber: link.externalOrderNumber ?? null, orderNumber: link.order.orderNumber ?? null }
 }
 
 /**
