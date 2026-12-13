@@ -22,3 +22,7 @@ CREATE TABLE "accounting_journal_confirmations" (
 CREATE UNIQUE INDEX "accounting_journal_confirmations_sync_log_id_key" ON "accounting_journal_confirmations"("sync_log_id");
 
 ALTER TABLE "sales_order_refunds" ADD COLUMN "unearned_reversal_parked_amount" DECIMAL(18,4);
+
+-- Partial index: the accounting invariants read refunds with a parked reversal (OR'd with allocation_basis_unresolved, which has its own
+-- partial index); the column is NULL on almost every refund, so only the parked ones are indexed.
+CREATE INDEX "sales_order_refunds_unearned_reversal_parked_idx" ON "sales_order_refunds"("unearned_reversal_parked_amount") WHERE "unearned_reversal_parked_amount" IS NOT NULL;

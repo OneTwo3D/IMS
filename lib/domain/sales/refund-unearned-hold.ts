@@ -3,6 +3,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { unearnedReversalDebit } from '@/lib/domain/accounting/journal-account-nets'
+import { priorAttemptsWhere } from '@/lib/domain/accounting/prior-posting-evidence'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { REVERSAL_STAGING_NOT_STAGED } from '@/lib/domain/sales/refund-reversal-record'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -17,14 +18,16 @@ import type { AccountingSettings } from '@/lib/accounting'
  * This is the way out: the operator opens the journal in the ledger and states the unearned-revenue amount it carries.
  *
  *   1. The sync row must be an operator-asserted UNEARNED_REV_REVERSAL whose queued unearned debit equals the amount stated (to the
- *      penny). A different figure is refused with both numbers: the journal in the ledger and the one IMS holds disagree, which is
- *      the very thing the hold exists to catch, and it is reconciled in the ledger first, not typed over here.
+ *      penny). A different figure is refused WITHOUT saying what IMS holds (echoing it would let an operator who never opened the
+ *      ledger read it back and type it): the journal in the ledger and the one IMS holds disagree, which is the very thing the hold
+ *      exists to catch, and it is reconciled in the ledger first, not typed over here. The caller logs every refused attempt.
  *   2. One AccountingJournalConfirmation row per sync row (unique): confirming twice is a no-op.
  *   3. Every refund of that order still parked is released, oldest first, unless ANOTHER asserted journal on the order is still
  *      unconfirmed. The released amount is re-derived NOW (the open unearned balance, with this refund's own rows left out) and capped
  *      at what the refund parked, so an earlier refund or the daily batch that took the balance meanwhile cannot be reversed twice.
- *   4. The release queues ONE journal under a key of its own (`...:unearned-reversal-released`), then clears the park with a guarded
- *      update; a retry after a failed hand-off re-queues the same key (idempotent) and finishes the clear.
+ *   4. The release sizes the figure, queues ONE journal under a key of its own (`...:unearned-reversal-released`) and clears the park
+ *      in ONE transaction that holds the order lock, so no staging or daily batch can see the journal as confirmed while the park is
+ *      still set (or the reverse). A row already queued under that key is reused, never re-sized.
  *
  * Restaging is deliberately NOT how a refund is released: a FULL refund's staging un-stages the order's deferral stamps, so it cannot
  * be re-run (retrySalesOrderRefundAccounting refuses it), and the figure it would derive is the one parked.
@@ -52,8 +55,11 @@ export type ReleaseQueueRequest = {
 export type ConfirmDeps = {
   client: typeof db
   settings: { connector: AccountingSettings['connector']; unearnedRevenueAccount: string; salesAccount: string }
-  /** Queue a journal; resolves what the enqueue answered. The action wires the accounting facade. */
-  queueJournal: (request: ReleaseQueueRequest) => Promise<{ queued: boolean; reason?: string }>
+  /**
+   * Queue a journal INSIDE the caller's transaction (which already holds the order lock); resolves what the enqueue answered. The action
+   * wires `queueAccountingSyncTxWithOutcome`, pinned to the connector the account codes came from.
+   */
+  queueJournal: (tx: Prisma.TransactionClient, request: ReleaseQueueRequest) => Promise<{ queued: boolean; reason?: string }>
   now?: () => Date
 }
 
@@ -94,7 +100,8 @@ export async function confirmAssertedUnearnedReversal(
     return {
       ok: false,
       code: 'AMOUNT_MISMATCH',
-      error: `The unearned revenue debit IMS queued for this journal is £${round2(queued).toFixed(2)}, not £${round2(stated).toFixed(2)}. Nothing was confirmed: the journal in Xero and the figure IMS holds disagree, which is exactly what the hold exists to catch.`,
+      // Deliberately silent about IMS's figure: stating it would let an operator who never opened the ledger read it and type it back.
+      error: 'The amount does not match the unearned revenue figure IMS queued for this journal. Nothing was confirmed. Open the journal in the ledger, read its unearned revenue debit and enter exactly that; if the ledger and IMS genuinely disagree, reconcile them in the ledger first.',
     }
   }
 
@@ -138,52 +145,76 @@ async function releaseParkedRefund(
   deps: ConfirmDeps,
 ): Promise<{ released: true; amount: number } | { released: false; reason: string }> {
   const { client, settings } = deps
-  // Read the figure under the order lock, so a concurrent staging or release cannot move the open balance under it.
-  const plan = await client.$transaction(async (tx) => {
+  // ONE transaction under the order lock: size the figure, queue the journal, clear the park. A staging or the daily batch takes the same
+  // lock, so it sees either "journal not queued, refund parked" or "journal queued, refund cleared", never the journal confirmed while
+  // the park is still set. The enqueue asserts the lock is held. Any throw rolls the whole release back (the refund stays parked).
+  return client.$transaction(async (tx) => {
     await lockSalesOrder(tx, orderId)
     const refund = await tx.salesOrderRefund.findUnique({
       where: { id: refundId },
       select: { id: true, unearnedReversalParkedAmount: true, deletedAt: true },
     })
     // Another confirmation released it first (or it was deleted): nothing to do, and nothing queued twice.
-    if (!refund || refund.deletedAt || refund.unearnedReversalParkedAmount == null) return { kind: 'gone' as const }
-    const balance = await openUnearnedBalance(tx, orderId, refundId, settings)
-    if (balance.kind !== 'ok') return { kind: 'held' as const, reason: balance.reason }
+    if (!refund || refund.deletedAt || refund.unearnedReversalParkedAmount == null) return { released: false as const, reason: 'already released' }
     const parkedAmount = round2(Number(refund.unearnedReversalParkedAmount))
-    return { kind: 'release' as const, amount: round2(Math.max(0, Math.min(parkedAmount, balance.open))), order: balance.order }
-  })
-  if (plan.kind === 'gone') return { released: false, reason: 'already released' }
-  if (plan.kind === 'held') return { released: false, reason: plan.reason }
 
-  if (plan.amount > 0.005) {
-    const orderRef = getSalesOrderReference(plan.order)
-    const lines = [
-      { accountCode: settings.unearnedRevenueAccount, description: `Unearned revenue reversal: ${orderRef}`, debit: plan.amount },
-      { accountCode: settings.salesAccount, description: `Unearned revenue reversal: ${orderRef}`, credit: plan.amount },
-    ]
-    const outcome = await deps.queueJournal({
-      type: 'UNEARNED_REV_REVERSAL',
-      referenceType: 'SalesOrderRefund',
-      referenceId: refundId,
-      idempotencyKey: releasedUnearnedReversalKey(refundId),
-      chartConnector: settings.connector,
-      payload: {
-        date: businessDateYmd((deps.now ?? (() => new Date()))()),
-        reference: `Unearned reversal: ${orderRef}`,
-        narration: `Unearned revenue reversal released after journal confirmation - refund on order ${orderRef}`,
-        lines,
-      },
-    })
-    if (!(outcome.queued || (outcome.reason != null && SHOWN_SUCCESS_REASONS.has(outcome.reason)))) {
-      return { released: false, reason: `the reversal could not be queued (${outcome.reason ?? 'refused'}); it stays parked and confirming again retries it` }
+    // A release already queued under the refund's own key is the figure that was reversed: finish the clear from it, never re-size
+    // (the balance re-derived now may have moved, and the journal in the queue is what counts).
+    const existing = (await tx.accountingSyncLog.findMany({
+      where: priorAttemptsWhere({
+        connector: settings.connector ?? 'xero',
+        type: 'UNEARNED_REV_REVERSAL',
+        referenceType: 'SalesOrderRefund',
+        referenceId: refundId,
+        idempotencyKey: releasedUnearnedReversalKey(refundId),
+      }),
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT },
+    })).find((row) => workSlotStanding(row).slot === 'OCCUPIED')
+    if (existing) {
+      const queuedDebit = unearnedReversalDebit(existing, settings.unearnedRevenueAccount)
+      if (queuedDebit == null) return { released: false as const, reason: 'the release journal already queued for this refund has no readable lines, so its figure cannot be established' }
+      const amount = round2(queuedDebit)
+      await tx.salesOrderRefund.updateMany({
+        where: { id: refundId, unearnedReversalParkedAmount: { not: null } },
+        data: { unearnedReversalParkedAmount: null, unearnedReversedAmount: amount },
+      })
+      return { released: true as const, amount }
     }
-  }
-  // Guarded: only the call that finds the refund still parked clears it (a concurrent confirmation queued the same key, which is idempotent).
-  await client.salesOrderRefund.updateMany({
-    where: { id: refundId, unearnedReversalParkedAmount: { not: null } },
-    data: { unearnedReversalParkedAmount: null, unearnedReversedAmount: plan.amount },
+
+    const balance = await openUnearnedBalance(tx, orderId, refundId, settings)
+    if (balance.kind !== 'ok') return { released: false as const, reason: balance.reason }
+    const amount = round2(Math.max(0, Math.min(parkedAmount, balance.open)))
+
+    if (amount > 0.005) {
+      const orderRef = getSalesOrderReference(balance.order)
+      const lines = [
+        { accountCode: settings.unearnedRevenueAccount, description: `Unearned revenue reversal: ${orderRef}`, debit: amount },
+        { accountCode: settings.salesAccount, description: `Unearned revenue reversal: ${orderRef}`, credit: amount },
+      ]
+      const outcome = await deps.queueJournal(tx, {
+        type: 'UNEARNED_REV_REVERSAL',
+        referenceType: 'SalesOrderRefund',
+        referenceId: refundId,
+        idempotencyKey: releasedUnearnedReversalKey(refundId),
+        chartConnector: settings.connector,
+        payload: {
+          date: businessDateYmd((deps.now ?? (() => new Date()))()),
+          reference: `Unearned reversal: ${orderRef}`,
+          narration: `Unearned revenue reversal released after journal confirmation - refund on order ${orderRef}`,
+          lines,
+        },
+      })
+      if (!(outcome.queued || (outcome.reason != null && SHOWN_SUCCESS_REASONS.has(outcome.reason)))) {
+        return { released: false as const, reason: `the reversal could not be queued (${outcome.reason ?? 'refused'}); it stays parked and confirming again retries it` }
+      }
+    }
+    await tx.salesOrderRefund.updateMany({
+      where: { id: refundId, unearnedReversalParkedAmount: { not: null } },
+      data: { unearnedReversalParkedAmount: null, unearnedReversedAmount: amount },
+    })
+    return { released: true as const, amount }
   })
-  return { released: true, amount: plan.amount }
 }
 
 /**

@@ -62,6 +62,8 @@ function fakeClient(w: World) {
   const matches = (row: SyncRow, where: Record<string, unknown>): boolean => {
     if (where.type != null && row.type !== where.type) return false
     if (where.connector != null && row.connector !== where.connector) return false
+    const keyPath = (where.payload as { equals?: string } | undefined)?.equals
+    if (keyPath != null) return row.referenceType === where.referenceType && row.referenceId === where.referenceId && (row.payload as { _idempotencyKey?: string })._idempotencyKey === keyPath
     const or = where.OR as Array<{ referenceType: string; referenceId: string | { in: string[] } }> | undefined
     if (or) {
       return or.some((clause) => clause.referenceType === row.referenceType
@@ -112,7 +114,7 @@ function deps(w: World, queued: ReleaseQueueRequest[], outcome: { queued: boolea
   return {
     client: fakeClient(w),
     settings,
-    queueJournal: async (request: ReleaseQueueRequest) => { queued.push(request); return outcome },
+    queueJournal: async (_tx: unknown, request: ReleaseQueueRequest) => { queued.push(request); return outcome },
     now: () => new Date('2026-12-12T12:00:00Z'),
   }
 }
@@ -153,7 +155,7 @@ test('an amount that differs from the queued figure is refused and nothing is co
   const queued: ReleaseQueueRequest[] = []
   const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 25, userId: 'u1' }, deps(w, queued))
   assert.equal(result.ok, false)
-  if (!result.ok) { assert.equal(result.code, 'AMOUNT_MISMATCH'); assert.match(result.error, /£30\.00, not £25\.00/) }
+  if (!result.ok) { assert.equal(result.code, 'AMOUNT_MISMATCH'); assert.doesNotMatch(result.error, /30|25/, 'the refusal must not reveal IMS\'s figure') }
   assert.equal(w.confirmations.length, 0)
   assert.equal(queued.length, 0)
   assert.equal(w.refunds[0].unearnedReversalParkedAmount, 70, 'still parked')
@@ -198,4 +200,20 @@ test('a journal the enqueue refuses leaves the refund parked; confirming again r
   assert.equal(retry.alreadyConfirmed, true)
   assert.deepEqual(retry.released, [{ refundId: 'refund-1', amount: 70 }])
   assert.equal(w.refunds[0].unearnedReversalParkedAmount, null)
+})
+
+test('a retry after a release already queued under its own key reuses that row and does not re-size', async () => {
+  // The release journal (40) was queued earlier but the park was never cleared; meanwhile the open balance moved (a prior asserted row is gone from the sum), so a re-size would give 70.
+  const releaseRow = asserted('rel-1', {
+    referenceType: 'SalesOrderRefund', referenceId: 'refund-1', settlementBasis: null, externalTransactionId: null, status: 'PENDING',
+    payload: { _idempotencyKey: releasedUnearnedReversalKey('refund-1'), lines: [{ accountCode: '2100', description: 'x', debit: 40 }, { accountCode: '4000', description: 'x', credit: 40 }] },
+  })
+  const w = world({ syncs: [asserted('rev-prior'), releaseRow] })
+  const queued: ReleaseQueueRequest[] = []
+  const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, deps(w, queued))
+  assert.ok(result.ok)
+  assert.deepEqual(result.released, [{ refundId: 'refund-1', amount: 40 }])
+  assert.equal(queued.length, 0, 'nothing queued again')
+  assert.equal(w.refunds[0].unearnedReversalParkedAmount, null)
+  assert.equal(w.refunds[0].unearnedReversedAmount, 40, 'the durable figure is the queued row, not a re-derived one')
 })

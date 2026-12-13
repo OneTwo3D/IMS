@@ -656,7 +656,7 @@ const UNGUARDED_SITES: Array<{ file: string; prefix: string; verdict: SiteVerdic
   { file: 'lib/domain/accounting/invariants.ts', prefix: 'Open the journal in Xero and use "Confirm in Xero"', verdict: 'CHECKS_FIRST', why: 'is itself the ledger check: the operator opens the journal in Xero first, then records it' },
   { file: 'lib/domain/sales/refund-service.ts', prefix: 'Nothing was reversed twice and nothing was reversed yet', verdict: 'CHECKS_FIRST', why: 'states that the reversal is parked and that the operator opens the journal in Xero first, then records it' },
   { file: 'lib/domain/sales/refund-unearned-hold.ts', prefix: 'The amount must be a number', verdict: 'DESCRIPTION', why: 'input validation text stating what the field takes' },
-  { file: 'lib/domain/sales/refund-unearned-hold.ts', prefix: 'Nothing was confirmed: the journal in Xero and the figure IMS holds disagree', verdict: 'DESCRIPTION', why: 'refusal text stating that nothing was recorded and why' },
+  { file: 'lib/domain/sales/refund-unearned-hold.ts', prefix: 'Open the journal in the ledger, read its unearned revenue debit', verdict: 'CHECKS_FIRST', why: 'mismatch refusal: tells the operator to read the figure off the journal in the ledger first; nothing is posted by hand and IMS\'s own figure is deliberately not shown' },
 ]
 
 test('[o3d-1e7sl Codex r17] every instruction site in the tree is guarded by construction or declared per sentence (verdict + justification), exactly (shrink-only)', () => {

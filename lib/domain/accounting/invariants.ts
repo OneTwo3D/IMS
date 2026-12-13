@@ -1595,8 +1595,9 @@ export async function collectAccountingInvariantRows(
     //
     // Bounded instead by the predicate itself: the column is NULL on every refund that could
     // account for the debit, and `sales_order_refunds_allocation_basis_unresolved_idx` (migration
-    // 20260821090100) is the matching partial index, so this reads the outstanding refusals and
-    // nothing else. A row leaves the set when a retry resolves the basis and clears the note.
+    // 20260821090100) is the matching partial index; `sales_order_refunds_unearned_reversal_parked_idx`
+    // (migration 20261212130000) is the partial index for the parked-reversal arm of the OR, so this
+    // reads the outstanding refusals and parked reversals and nothing else. A row leaves the set when a retry resolves the basis and clears the note.
     client.salesOrderRefund.findMany({
       where: { OR: [{ allocationBasisUnresolved: { not: null } }, { unearnedReversalParkedAmount: { not: null } }], deletedAt: null },
       select: {
