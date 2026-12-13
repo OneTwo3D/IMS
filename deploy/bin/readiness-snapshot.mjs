@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // READINESS SNAPSHOT: what the SERVING blue/green container is, for the readiness gate. Run as ROOT on the deploy host:
 //
-//   /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/tmp/ims-readiness-deployment.json
+//   /usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json
+//
+// The directory /var/lib/ims-readiness is root-owned, mode 0755, NOT sticky (host-bootstrap.sh creates it): the `ims` account cannot create anything in it,
+// so it cannot pre-create the target or a temporary name to block the snapshot. Run it with the ROOT-owned node (the helper refuses any other).
 //
 // WHY A SEPARATE ROOT-OWNED FILE. Reading the serving container needs root (docker) and nginx on this host. The IMS checkout is writable by the
 // `ims` account, so root must never run code from it: this file is installed by host-bootstrap.sh next to deploy.sh (root-owned, outside the
@@ -17,7 +20,8 @@
 // KEEP THE KEY LIST IN STEP with CONFIG_IDENTITY_KEYS in lib/ops/config-identity.ts (a test compares them).
 
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -134,7 +138,7 @@ export function writeSnapshotFile(target, snapshot) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }
-  const temp = `${target}.tmp-${process.pid}`
+  const temp = `${target}.tmp-${randomBytes(8).toString('hex')}`
   let fd = null
   try {
     fd = openSync(temp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
@@ -151,11 +155,32 @@ export function writeSnapshotFile(target, snapshot) {
   }
 }
 
+/**
+ * The interpreter running this file is trusted code only if it is root's: the real path of `process.execPath` and every directory above it must be owned
+ * by root and not writable by group or others (a `node` under an `ims`-owned directory, nvm say, would run `ims`'s binary as root). Returns the problem or null.
+ */
+export function interpreterProblem(execPath = process.execPath, stat = (p) => lstatSync(p), real = (p) => realpathSync(p)) {
+  let resolved
+  try { resolved = real(execPath) } catch (error) { return `cannot resolve the node binary ${execPath} (${error.code ?? error.message})` }
+  let current = resolved
+  for (;;) {
+    let info
+    try { info = stat(current) } catch (error) { return `cannot inspect ${current} (${error.code ?? error.message})` }
+    if (info.uid !== 0) return `${current} is not owned by root`
+    if ((info.mode & 0o022) !== 0) return `${current} is writable by group or others`
+    const parent = path.dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+}
+
 function main(argv) {
   const at = argv.indexOf('--out')
   const out = at >= 0 ? argv[at + 1] : undefined
   if (argv.length !== 2 || at !== 0 || !out || out.startsWith('--')) { console.error('Usage: readiness-snapshot.mjs --out <file>'); return 2 }
   if (typeof process.getuid === 'function' && process.getuid() !== 0) { console.error('Refusing: run as root (docker and the serving container are needed, and the file must be root-owned).'); return 2 }
+  const interpreter = interpreterProblem()
+  if (interpreter) { console.error(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
   let served
   try { served = readServedDeployment() } catch (error) { console.error(`Refusing: ${error.message}`); return 1 }
   const target = path.resolve(out)

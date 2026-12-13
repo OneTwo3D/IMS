@@ -63,6 +63,19 @@ if [ -z "$R" ] || [ -n "${IMS_BOOTSTRAP_PACKAGES:-}" ]; then
   systemctl enable --now docker cron nginx
   command -v docker >/dev/null 2>&1 || die "no 'docker' command after installing ${want[*]}: the Docker CLI package is missing (Debian 13: docker-cli)"
   docker info >/dev/null 2>&1 || die "docker is installed but 'docker info' fails; see deploy/README.md \"Docker in the LXC container\""
+  # readiness-snapshot.mjs runs as ROOT, so the node that runs it must be root's: a root-owned binary with root-only ancestors. A node that exists only
+  # under an ims-owned directory (nvm in ~ims) would run ims's binary as root. The helper checks its own interpreter again at run time.
+  node_bin="$(command -v node 2>/dev/null || true)"
+  [ -n "$node_bin" ] || die "no 'node' on root's PATH: install nodejs (apt-get install nodejs) as root; readiness-snapshot.mjs needs a root-owned node"
+  node_real="$(readlink -f "$node_bin")"
+  node_walk="$node_real"
+  while :; do
+    [ "$(stat -c %u "$node_walk")" = 0 ] || die "$node_walk is not owned by root, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
+    node_mode="$(stat -c %a "$node_walk")"
+    [ $(( 8#$node_mode & 8#022 )) = 0 ] || die "$node_walk is writable by group or others, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
+    [ "$node_walk" != / ] || break
+    node_walk="$(dirname "$node_walk")"
+  done
 fi
 
 T_LOGROTATE_TMP="$(mktemp)"; trap 'rm -f "$T_LOGROTATE_TMP"' EXIT
@@ -83,6 +96,9 @@ for d in backups uploads public-uploads invoice-pdfs; do
   as_app install -d -m 0750 "$p" || die "could not create $p as uid 1001"
 done
 install -d -m 0700 "$R/etc/ims"; own root:root "$R/etc/ims"
+# The readiness snapshot's home: root-owned, 0755 and NOT sticky, so the ims account cannot create, pre-create or block anything in it
+# (in the sticky world-writable /var/tmp it could leave a directory at the target name that only root could remove).
+install -d -m 0755 "$R/var/lib/ims-readiness"; own root:root "$R/var/lib/ims-readiness"; chmod 0755 "$R/var/lib/ims-readiness"
 # The cron log directory: cron runs the jobs as root and each job appends to ${IMS_CRON_LOG_DIR}/cron.log. Created before anything that
 # installs or enables host cron, and checked writable, or bootstrap stops.
 install -d -m 0750 "$R$IMS_CRON_LOG_DIR"; own root:root "$R$IMS_CRON_LOG_DIR"

@@ -985,6 +985,7 @@ t_bootstrap_is_idempotent_and_leaves_secrets_and_postgres_alone() {
     eq "$(stat -c %a "$R/srv/ims/state/$d")" 750 "mode of $d"
   done
   eq "$(stat -c %a "$R/etc/ims")" 700
+  eq "$(stat -c %a "$R/var/lib/ims-readiness")" 755 "the readiness snapshot directory: root's, not sticky"
   log_has '^nginx reload'
   [ ! -e "$R/etc/ims/ims.env" ] && [ ! -e "$R/etc/ims/cron.env" ] || fail "bootstrap created a secrets file"
   for f in deploy.sh rollback.sh cron-render.sh lib.sh readiness-snapshot.mjs; do [ -x "$R/usr/local/lib/ims-deploy/$f" ] || fail "$f not installed"; done

@@ -208,6 +208,32 @@ test('an unsafe report directory is refused (exit 2) before any check runs', asy
   assert.equal(invariantCalls, 0, 'no check ran')
 })
 
+test('--database-url-file supplies DATABASE_URL (no environment value), conflicts with one, and a bad file refuses before any check', async () => {
+  const base = scratchBase('ims-gate-urlfile-')
+  const file = path.join(base, 'db.env')
+  writeFileSync(file, 'DATABASE_URL=postgresql://u:secretpw@127.0.0.1:5432/db\n', { mode: 0o600 })
+  chmodSync(file, 0o600)
+  const saved = process.env.DATABASE_URL
+  try {
+    const noEnv = { PATH: process.env.PATH }
+    const given = await runNoFile(['--phase', 'P0', '--database-url-file', file], {}, { env: { ...noEnv } })
+    assert.notEqual(given.code, 2, given.err.join('\n'))
+    assert.equal(process.env.DATABASE_URL, 'postgresql://u:secretpw@127.0.0.1:5432/db', 'the database client reads process.env')
+    const both = await runNoFile(['--phase', 'P0', '--database-url-file', file], {}, { env: { ...URL_ENV } })
+    assert.equal(both.code, 2)
+    assert.match(both.err.join('\n'), /give one source/)
+    chmodSync(file, 0o644)
+    let checks = 0
+    const loose = await runNoFile(['--phase', 'P0', '--database-url-file', file], { runInvariant: async () => { checks += 1; return cleanInvariant() } }, { env: { ...noEnv } })
+    assert.equal(loose.code, 2)
+    assert.equal(checks, 0)
+    assert.doesNotMatch(loose.err.join('\n'), /secretpw/)
+  } finally {
+    if (saved === undefined) delete process.env.DATABASE_URL
+    else process.env.DATABASE_URL = saved
+  }
+})
+
 test('the real command line: no arguments exits 2 and prints the exit-code table; --help exits 0', () => {
   const env = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp' } as unknown as NodeJS.ProcessEnv
   const bare = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/readiness-gate.ts'], { cwd: ROOT, env, encoding: 'utf8' })

@@ -52,6 +52,11 @@ export type GitRunner = (args: string[]) => string
  * CHECKOUT'S OWNER (uid and gid of the directory, with HOME a directory that does not exist and GIT_CONFIG_GLOBAL=/dev/null), so git's own ownership check passes
  * naturally and any command a config file defines runs only as that account. A checkout or `.git` owned by root but writable by others is refused.
  * Run as a non-root account, nothing changes. (The readiness gate itself refuses to run as root; this keeps the other callers safe.)
+ *
+ * A directory-mode check is not enough: git runs commands named in `.git/config` (core.fsmonitor, filter drivers) and in `.git/hooks`. So, run as root in
+ * a root-owned checkout, `.git/config` must ALSO be root-owned and not writable by group or others (an unreadable or missing one is refused: a `.git`
+ * that is a file, as in a linked worktree, points at a config this function has not inspected), and git is started with `core.fsmonitor` off and
+ * `core.hooksPath` at /dev/null, so a hook file cannot run either.
  */
 /** A HOME that does not exist: git reads no global config from it, and nobody can plant one there. */
 const NO_HOME = '/nonexistent'
@@ -66,6 +71,12 @@ export function gitSpawnOptions(repoRoot: string, runningUid: number | null, emp
     if (info.uid === 0 && (info.mode & 0o022) !== 0) throw new Error(`${candidate} is owned by root but writable by others; refusing to run git as root in it`)
   }
   const owner = stat(repoRoot)
+  if (owner.uid === 0) {
+    const config = path.join(repoRoot, '.git', 'config')
+    let info: { uid: number; gid: number; mode: number }
+    try { info = stat(config) } catch { throw new Error(`${config} cannot be inspected; refusing to run git as root in a root-owned checkout whose configuration is unknown`) }
+    if (info.uid !== 0 || (info.mode & 0o022) !== 0) throw new Error(`${config} is not owned by root or is writable by others; refusing to run git as root in it`)
+  }
   if (owner.uid === 0) return { env: { ...env, HOME: emptyHome, GIT_CONFIG_GLOBAL: '/dev/null' } as unknown as NodeJS.ProcessEnv }
   return { uid: owner.uid, gid: owner.gid, env: { ...env, HOME: emptyHome, GIT_CONFIG_GLOBAL: '/dev/null' } as unknown as NodeJS.ProcessEnv }
 }
@@ -73,7 +84,9 @@ export function gitSpawnOptions(repoRoot: string, runningUid: number | null, emp
 export function defaultGit(repoRoot: string, spawn: typeof execFileSync = execFileSync): GitRunner {
   return (args) => {
     const options = gitSpawnOptions(repoRoot, typeof process.getuid === 'function' ? process.getuid() : null, NO_HOME)
-    return spawn('git', ['-C', repoRoot, ...args], { encoding: 'utf8', ...options, stdio: ['ignore', 'pipe', 'pipe'] }) as string
+    // As root, no config-named or hook-named command may run (see above); as any other account git behaves as it always did.
+    const hardening = typeof process.getuid === 'function' && process.getuid() === 0 ? ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'] : []
+    return spawn('git', [...hardening, '-C', repoRoot, ...args], { encoding: 'utf8', ...options, stdio: ['ignore', 'pipe', 'pipe'] }) as string
   }
 }
 
