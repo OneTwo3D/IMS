@@ -145,12 +145,12 @@ test('a reservation that FAILS on a retry after an EMPTY-bodied Xero 429 still c
   replies = [new Response('', { status: 429, headers: { 'Retry-After': '0' } })]
   sharedBudgetStub.throwOnCall = { n: 2, error: new Error('pool timeout') }
   const { xeroGet } = await import('@/lib/connectors/xero/api')
-  const { isRateLimitError, getRateLimitBackoffMs } = await import('@/lib/connectors/xero/deferral')
+  const { isRateLimitError, getRateLimitBackoffMs, LOCAL_BUDGET_MIN_DEFER_MS } = await import('@/lib/connectors/xero/deferral')
   const res = await xeroGet('Organisation')
   assert.equal(res.status, 429)
   assert.equal(res.notSent, undefined)
   assert.equal(isRateLimitError(res.error ?? ''), true, `the processor must defer this, not spend a retry: ${res.error}`)
-  assert.ok(getRateLimitBackoffMs(0, res.error ?? '') >= 1000)
+  assert.ok(getRateLimitBackoffMs(0, res.error ?? '') >= LOCAL_BUDGET_MIN_DEFER_MS, 'the wait is at least the local budget minimum, not the slept Retry-After')
 })
 
 test('a reservation that fails on the FIRST attempt is tagged not-sent', async () => {
@@ -182,6 +182,31 @@ test('(c2) the bounded-deadline arm gives its slot back too', async () => {
   assert.equal(sent, 0)
   assert.equal(sharedBudgetStub.reserved.length, 1)
   assert.deepEqual(sharedBudgetStub.releasedSlots, sharedBudgetStub.grantedSlots)
+})
+
+test('(c3) the bounded-deadline arm does NOT wait for a slow release (the caller holds database locks), while the other arms still do', async () => {
+  reset()
+  let finish!: () => void
+  sharedBudgetStub.holdRelease = new Promise<void>((resolve) => { finish = resolve })
+  try {
+    const { xeroGet } = await import('@/lib/connectors/xero/api')
+    const bounded = await Promise.race([
+      xeroGet('Organisation', { bounded: { timeoutMs: 1000, deadlineAt: Date.now() + 1 } }),
+      new Promise<'waited'>((resolve) => setTimeout(() => resolve('waited'), 1500)),
+    ])
+    assert.notEqual(bounded, 'waited', 'the bounded refusal came back while the release was still pending')
+    assert.equal((bounded as { notSent?: string }).notSent, 'bounded-deadline')
+    assert.equal(sharedBudgetStub.releasedSlots.length, 1, 'the release was started')
+    reset()
+    sharedBudgetStub.holdRelease = new Promise<void>((resolve) => { finish = resolve })
+    egressSeq = ['egress refused at the send']
+    let settled = false
+    const unbounded = xeroGet('Organisation').then((r) => { settled = true; return r })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(settled, false, 'an unbounded refusal still waits for its release')
+    finish()
+    assert.equal((await unbounded).notSent, 'egress-unauthorised')
+  } finally { finish(); sharedBudgetStub.holdRelease = null }
 })
 
 test('(e) no reservation when the local DAY check refuses first', async () => {

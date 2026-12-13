@@ -22,7 +22,6 @@ import {
   parseXeroReleaseWitness, readXeroTenantAllowList, storedXeroConnectionRefusal,
   XERO_PIN_RELEASE_WITNESS_SETTING_KEY, XERO_TENANT_PIN_SETTING_KEY,
 } from '@/lib/connectors/xero/tenant-guard'
-import { xeroDayCallBudget } from '@/lib/connectors/xero/shared-call-budget'
 import { decryptSecret } from '@/lib/secrets'
 
 export type XeroAccess = { accessToken: string; tenantId: string; connectionGeneration: string | null }
@@ -95,28 +94,5 @@ export async function readXeroAccess(client: ImsQueryClient, options: { now: Dat
     )
     if (refusal !== null) return null
     return { accessToken: decryptSecret(row.token), tenantId: bound.tenantId, connectionGeneration: bound.connectionGeneration }
-  })
-}
-
-export type SharedXeroHeadroom = { used: number; limit: number; remaining: number }
-
-/**
- * HOW MANY CALLS THE SHARED XERO DAY COUNT STILL HAS ROOM FOR, by a SELECT ONLY (in the same READ ONLY transaction kind as the token read).
- * The pack's Xero reads are not spent from the shared count (reserving is a write, and the pack writes nothing), so this lets the command see,
- * before its first request, that the count has less room left than the run may spend, and refuse. The sum is the one the reservation takes
- * (the hour buckets that still overlap the last 24 hours; the limit is `XERO_DAY_CALL_BUDGET`, which the run keeps in its environment).
- * `null` = the count could not be read.
- */
-export async function readSharedXeroDayHeadroom(client: ImsQueryClient, tenantId: string, options: { env?: Readonly<Record<string, string | undefined>> } = {}): Promise<SharedXeroHeadroom | null> {
-  return await inReadOnlyTransaction(client, async () => {
-    const rows = await client.query(
-      `SELECT COALESCE(SUM("used"), 0)::int AS used FROM "xero_api_call_budget" WHERE "tenant_id" = $1 AND "bucket_start" >= date_trunc('hour', (now() AT TIME ZONE 'UTC') - interval '24 hours')`,
-      [tenantId],
-    )
-    if (rows.rows.length !== 1) return null
-    const used = Number(rows.rows[0]!.used)
-    if (!Number.isFinite(used) || used < 0) return null
-    const limit = xeroDayCallBudget((options.env ?? process.env).XERO_DAY_CALL_BUDGET)
-    return { used, limit, remaining: Math.max(0, limit - used) }
   })
 }

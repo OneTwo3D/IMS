@@ -1,7 +1,7 @@
 ### Xero shared call budget: review follow-ups (xero)
 - `eu-vat:shadow --live-read` now keeps `XERO_DAY_CALL_BUDGET` in its environment, so it enforces the same daily limit as every other process (it always used 950 before).
 - Connecting Xero while IMS's shared daily call count is spent or unreadable now says so: "the daily Xero call limit is used up, try again after <time> UTC" (or that the count could not be read), instead of blaming the organisation's base currency or the demo check. Still nothing is connected.
-- A retry that cannot read the shared count after a real Xero `429` now hands back a rate-limit answer the queue always defers (no retry is spent).
-- `reconcile:pack` reads the shared count (SELECT only, nothing written) before its first Xero request and refuses, saying why, when under 40 calls remain or the count is unreadable.
-- Slots given back after a refusal before sending are now awaited, so a short command does not exit before the release lands.
+- A retry that cannot read the shared count after a real Xero `429` now hands back a rate-limit answer the queue always defers (no retry is spent). The wait it carries is at least 30 seconds, not the slept `Retry-After`.
+- `reconcile:pack --vendor-reads-only` now RESERVES its run's worst case from the shared Xero daily count before its first Xero request (40 for R12 plus 150 for R16: 190 when both are selected; only the selected Xero items count), refuses with a plain message and sends nothing when those calls are not left or the count cannot be read, caps its Xero port at the reserved number for the whole run, and gives back what it did not use. It writes only the shared call count.
+- Slots given back after a refusal before sending are now awaited, so a short command does not exit before the release lands (except on a bounded call that holds database locks and is out of time, which does not wait for it).
 - The EU VAT shadow no-write test now names the one write it allows (the shared count); its headers no longer say nothing can write. The docs list every command that does not spend from the shared count.

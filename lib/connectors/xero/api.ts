@@ -12,7 +12,7 @@ import { recordOutboundWriteRefusal } from '@/lib/security/outbound-write-refusa
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
 import { persistDayLimitObservation } from './day-limit-observation'
 import { releaseSharedXeroCall, reserveSharedXeroCall, xeroDayCallBudget, type SharedBudgetSlot } from './shared-call-budget'
-import { describeLocalBudgetRefusal, neutraliseLocalBudgetToken } from './deferral'
+import { describeLocalBudgetRefusal, LOCAL_BUDGET_MIN_DEFER_MS, neutraliseLocalBudgetToken } from './deferral'
 import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
 const XERO_BASE_URL = 'https://api.xero.com/api.xro/2.0'
@@ -507,7 +507,7 @@ export function boundedAbortAfterMs(bounded: XeroBoundedCall, now: number = Date
 /**
  * The reply when a RETRY could not take its slot of the shared budget after an earlier attempt really was answered with a 429. Xero's own body may be
  * empty or worded in a way the queue does not read as a rate limit, which would spend a retry instead of deferring; this synthetic 429 always classifies
- * as one (`isRateLimitError`) and carries the wait. It is deliberately UNTAGGED (not "not sent": that earlier attempt went out) and is not a pre-egress
+ * as one (`isRateLimitError`) and carries a wait of at least the local budget minimum (the database is what failed, so the slept Retry-After says nothing useful about when to try again). It is deliberately UNTAGGED (not "not sent": that earlier attempt went out) and is not a pre-egress
  * refusal, which is why it is built here and not among the tagged refusals inside `performRequest`.
  */
 function answeredThenUnreservedResponse(lastReply: Response, waitMs: number): Response {
@@ -706,7 +706,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       slot = shared.slot
     } catch (error) {
       // An earlier attempt really was answered with a 429, so the call may have gone out: NOT tagged not-sent (see `answeredThenUnreservedResponse`).
-      if (firstCallAt !== null && lastReply !== null) return answeredThenUnreservedResponse(lastReply, lastRateLimitMs)
+      if (firstCallAt !== null && lastReply !== null) return answeredThenUnreservedResponse(lastReply, Math.max(lastRateLimitMs, LOCAL_BUDGET_MIN_DEFER_MS))
       return budgetUnavailableResponse(error)
     }
 
@@ -734,7 +734,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     // AND IT IS THE LIKELIEST OF THE FIVE TO THROW (o3d-2w2j r2), which is why the catch matters most
     // here: an `authorize` callback may READ AND WRITE the database and one of them takes an
     // exclusive slot, so a lock timeout, a serialisation failure or a dropped connection all reject.
-    // The catch adds no await on the path that goes on to send (its only await, the slot release, is on the refusal return), so "nothing between here and `connectorFetch` awaits"
+    // The catch adds no await on the path that goes on to send (its only await, the slot release, is on the refusal return; the bounded-deadline arm does not await it), so "nothing between here and `connectorFetch` awaits"
     // still holds, and it ends before `noteRequest` — nothing was sent, and nothing was counted.
     let egressRefusal: string | null
     try {
@@ -781,7 +781,8 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     // What the caller spent before this call (a claim fence, the egress authorisation) is measured by the clock, not estimated.
     if (bounded?.deadlineAt !== undefined && Date.now() + XERO_BOUNDED_MIN_SEND_WINDOW_MS > bounded.deadlineAt) {
       const leftMs = Math.max(0, bounded.deadlineAt - Date.now())
-      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      // NOT awaited here: this caller holds database locks and is out of time, so it must not wait up to ~15 s for the release before giving them up (a slow release only over-counts, the safe side).
+      void releaseSharedXeroCall(auth.tenantId, slot)
       return markNotSent('bounded-deadline', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,

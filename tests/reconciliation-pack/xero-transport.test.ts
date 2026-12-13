@@ -5,7 +5,7 @@ import test, { afterEach } from 'node:test'
 
 import { XERO_READ_PARAMS, XERO_READ_RESOURCES, XERO_TOKEN_MIN_REMAINING_MS } from '../../lib/reconciliation-pack/constants.ts'
 import type { ImsQueryClient } from '../../lib/reconciliation-pack/ims-readers.ts'
-import { readSharedXeroDayHeadroom, readXeroAccess, readXeroBinding } from '../../lib/reconciliation-pack/xero-credentials.ts'
+import { readXeroAccess, readXeroBinding } from '../../lib/reconciliation-pack/xero-credentials.ts'
 import { makeXeroWalker, readXeroBaseCurrency, readXeroInvoices, xeroInvoiceWhere } from '../../lib/reconciliation-pack/xero-source.ts'
 import { XERO_WHERE_RE, createXeroGetPort, xeroHopRefusal } from '../../lib/reconciliation-pack/xero-transport.ts'
 import { invoice, noSleep } from './vat-fixtures.ts'
@@ -236,22 +236,3 @@ test('a token row that is missing, repeated or malformed, a transaction that is 
   assert.equal(await readXeroBinding(clientRig({ readOnly: 'off' }).client), null)
 })
 
-// [mutation: the count read by a write, or the limit taken from nowhere]
-test('THE SHARED DAY COUNT is read by a SELECT in a read-only transaction, against the limit in the environment, and an unreadable count is null', async () => {
-  const counted = (used: unknown): ClientRig => {
-    const rig = clientRig()
-    const inner = rig.client.query
-    rig.client.query = async (sql, values) => /xero_api_call_budget/.test(sql) ? (rig.statements.push(sql), { rows: [{ used }] }) : inner(sql, values)
-    return rig
-  }
-  const rig = counted(930)
-  assert.deepEqual(await readSharedXeroDayHeadroom(rig.client, TENANT, { env: {} }), { used: 930, limit: 950, remaining: 20 })
-  assert.equal(rig.statements[0], 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
-  assert.equal(rig.statements.at(-1), 'ROLLBACK')
-  for (const sql of rig.statements.slice(1, -1)) assert.match(sql, /^SELECT /)
-  assert.ok(!rig.statements.some((sql) => /INSERT|UPDATE|DELETE/i.test(sql)))
-  assert.deepEqual(await readSharedXeroDayHeadroom(counted(930).client, TENANT, { env: { XERO_DAY_CALL_BUDGET: '5000' } }), { used: 930, limit: 5000, remaining: 4070 })
-  assert.equal((await readSharedXeroDayHeadroom(counted(2000).client, TENANT, { env: {} }))?.remaining, 0)
-  assert.equal(await readSharedXeroDayHeadroom(counted('x').client, TENANT, { env: {} }), null)
-  assert.equal(await readSharedXeroDayHeadroom(clientRig({ failOn: /xero_api_call_budget/ }).client, TENANT, { env: {} }), null)
-})
