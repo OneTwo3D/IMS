@@ -237,7 +237,7 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
 
     // Vendor ports exist only for a run that opted in; without it nothing is constructed, so nothing can be called.
     // The run's Xero reservation (see readStoredXeroAccess): one cap for the whole run on the shared Xero port.
-    const xeroBudget = createXeroRunBudget(xeroRunRequestCap(args.items))
+    const xeroBudget = createXeroRunBudget(xeroRunRequestCap(args.items), { now: deps.now, open: () => deps.openIms() })
     xeroBudgetForRelease = deps.xero === undefined ? xeroBudget : null
     const vendor: VendorPorts | undefined = args.vendorReadsOnly
       ? {

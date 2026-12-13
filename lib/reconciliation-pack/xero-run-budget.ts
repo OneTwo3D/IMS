@@ -12,7 +12,7 @@
  * over-counts, which is the safe direction).
  */
 
-import { releaseSharedXeroCallsOnConnection, reserveSharedXeroCallsOnConnection, type SharedBudgetConnection, type SharedBudgetSlot } from '@/lib/connectors/xero/shared-call-budget'
+import { moveSharedXeroHeldCallsOnConnection, releaseSharedXeroCallsOnConnection, reserveSharedXeroCallsOnConnection, type SharedBudgetConnection, type SharedBudgetSlot } from '@/lib/connectors/xero/shared-call-budget'
 import { R16_XERO_REQUEST_BUDGET, XERO_REQUEST_BUDGET, type PackItemId } from '@/lib/reconciliation-pack/constants'
 import type { XeroGetPort } from '@/lib/reconciliation-pack/xero-source'
 
@@ -33,7 +33,19 @@ export type XeroRunBudget = {
   releaseUnused(open: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>): Promise<void>
 }
 
-export function createXeroRunBudget(cap: number, options: { limit?: number } = {}): XeroRunBudget {
+const HOUR_MS = 3_600_000
+const bucketHourMs = (bucketStart: string): number => Math.floor(Date.parse(`${bucketStart}Z`) / HOUR_MS) * HOUR_MS
+
+export function createXeroRunBudget(
+  cap: number,
+  options: {
+    limit?: number
+    /** The clock that decides when the hour has changed (a test passes a fake one). */
+    now?: () => Date
+    /** Opens a connection of its own for moving the held remainder into a later hour. Absent = the hold is never moved (a test of the reservation alone). */
+    open?: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>
+  } = {},
+): XeroRunBudget {
   let sent = 0
   let held: { tenantId: string; slot: SharedBudgetSlot; count: number } | null = null
   return {
@@ -42,6 +54,18 @@ export function createXeroRunBudget(cap: number, options: { limit?: number } = {
       return {
         async get(resource, params) {
           if (sent >= cap) return { ok: false }
+          // Every request must be counted in the hour it is SENT in: when the hour has changed since the hold was placed, the not-yet-sent remainder
+          // (this request included) moves into the current hour first. If it cannot be moved, nothing more is sent.
+          if (held !== null && options.open !== undefined && (options.now ?? (() => new Date()))().getTime() >= bucketHourMs(held.slot.bucketStart) + HOUR_MS) {
+            const remaining = cap - sent
+            let moved: SharedBudgetSlot | null = null
+            try {
+              const connection = await options.open()
+              try { moved = await moveSharedXeroHeldCallsOnConnection(connection.client, held.tenantId, held.slot, remaining) } finally { await connection.close().catch(() => undefined) }
+            } catch { moved = null }
+            if (moved === null) return { ok: false }
+            held = { ...held, slot: moved }
+          }
           sent += 1
           return await inner.get(resource, params)
         },

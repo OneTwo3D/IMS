@@ -108,3 +108,79 @@ test('the unused part of the reservation is given back, from the bucket it was t
   // a release that fails over-counts and does not throw
   await releaseSharedXeroCallsOnConnection(rig({ failOn: /^UPDATE/ }).client, TENANT, { bucketStart: BUCKET }, 5)
 })
+
+/** A bucketed stand-in for the count: statements are interpreted against per-hour buckets, and the hour of "now" follows a fake clock. */
+function bucketRig(clock: { t: number }, initial: Record<string, number> = {}) {
+  const buckets = new Map<string, number>(Object.entries(initial))
+  const hour = (): string => `${new Date(Math.floor(clock.t / 3_600_000) * 3_600_000).toISOString().slice(0, 19)}.000000`
+  const client: SharedBudgetConnection = {
+    async query(sql, values = []) {
+      if (/^SELECT COALESCE\(SUM/.test(sql)) return { rows: [{ used: [...buckets.values()].reduce((a, b) => a + b, 0) }] }
+      if (/^\s*INSERT INTO "xero_api_call_budget"/.test(sql)) {
+        const key = hour()
+        buckets.set(key, (buckets.get(key) ?? 0) + Number(values[1]))
+        return { rows: [{ bucket_start: key }] }
+      }
+      if (/^UPDATE "xero_api_call_budget" SET "used" = "used" - /.test(sql)) {
+        const key = String(values[1]); const n = Number(values[2])
+        if ((buckets.get(key) ?? 0) < n) return { rows: [] }
+        buckets.set(key, (buckets.get(key) ?? 0) - n)
+        return { rows: [{ ok: 1 }] }
+      }
+      if (/^UPDATE "xero_api_call_budget" SET "used" = GREATEST/.test(sql)) {
+        const key = String(values[1]); buckets.set(key, Math.max(0, (buckets.get(key) ?? 0) - Number(values[2])))
+        return { rows: [] }
+      }
+      return { rows: [] }
+    },
+  }
+  const open = async () => ({ client, close: async () => undefined })
+  return { client, open, buckets }
+}
+
+test('THE HOUR CHANGES MID-RUN: every request is counted in the hour it was sent in, the unused remainder is released from where it sits, and the total never under-counts', async () => {
+  const H = 3_600_000
+  const clock = { t: Date.UTC(2026, 11, 13, 10, 50) }
+  const r = bucketRig(clock)
+  const budget = createXeroRunBudget(10, { limit: 950, now: () => new Date(clock.t), open: r.open })
+  assert.equal(await budget.reserve(r.client, TENANT), null)
+  const sentPerHour = new Map<string, number>()
+  const port = budget.capPort({ async get() { const k = `${new Date(Math.floor(clock.t / H) * H).toISOString().slice(0, 19)}.000000`; sentPerHour.set(k, (sentPerHour.get(k) ?? 0) + 1); return { ok: true, status: 200, body: {} } } })
+  for (const [at, n] of [[10 * 60 + 50, 2], [11 * 60 + 5, 3], [13 * 60 + 1, 2]] as const) {
+    clock.t = Date.UTC(2026, 11, 13, 0, 0) + at * 60_000
+    for (let i = 0; i < n; i += 1) assert.equal((await port.get('Invoices', {})).ok, true)
+    // the total never under-counts while the run is in flight: what is counted covers everything sent plus everything still held
+    assert.equal([...r.buckets.values()].reduce((a, b) => a + b, 0), 10)
+  }
+  // sent: 2 at 10:00, 3 at 11:00, 2 at 13:00; the 3 unsent are held in the LAST hour (13:00)
+  assert.deepEqual(Object.fromEntries(sentPerHour), { '2026-12-13T10:00:00.000000': 2, '2026-12-13T11:00:00.000000': 3, '2026-12-13T13:00:00.000000': 2 })
+  assert.equal(r.buckets.get('2026-12-13T10:00:00.000000'), 2)
+  assert.equal(r.buckets.get('2026-12-13T11:00:00.000000'), 3)
+  assert.equal(r.buckets.get('2026-12-13T13:00:00.000000'), 5, '2 sent plus the 3 still held')
+  await budget.releaseUnused(r.open)
+  assert.deepEqual(Object.fromEntries(r.buckets), { '2026-12-13T10:00:00.000000': 2, '2026-12-13T11:00:00.000000': 3, '2026-12-13T13:00:00.000000': 2 }, 'each bucket equals what was sent in that hour; nothing released into the wrong bucket')
+})
+
+test('one hour boundary crossed: the remainder moves once; a failed move sends nothing more', async () => {
+  const clock = { t: Date.UTC(2026, 11, 13, 10, 59) }
+  const r = bucketRig(clock)
+  const budget = createXeroRunBudget(4, { now: () => new Date(clock.t), open: r.open })
+  await budget.reserve(r.client, TENANT)
+  let reached = 0
+  const port = budget.capPort({ async get() { reached += 1; return { ok: true, status: 200, body: {} } } })
+  await port.get('Organisation', {})
+  clock.t = Date.UTC(2026, 11, 13, 11, 0, 1)
+  await port.get('Organisation', {}); await port.get('Organisation', {})
+  assert.deepEqual(Object.fromEntries(r.buckets), { '2026-12-13T10:00:00.000000': 1, '2026-12-13T11:00:00.000000': 3 })
+  // a move that cannot be made refuses the request
+  const broken = createXeroRunBudget(4, { now: () => new Date(clock.t), open: async () => { throw new Error('down') } })
+  clock.t = Date.UTC(2026, 11, 13, 10, 59)
+  const r2 = bucketRig(clock)
+  await broken.reserve(r2.client, TENANT)
+  let before = 0
+  const p2 = broken.capPort({ async get() { before += 1; return { ok: true, status: 200, body: {} } } })
+  clock.t = Date.UTC(2026, 11, 13, 12, 0, 1)
+  assert.equal((await p2.get('Organisation', {})).ok, false)
+  assert.equal(before, 0)
+  assert.equal(reached, 3)
+})

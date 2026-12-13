@@ -520,6 +520,12 @@ function answeredThenUnreservedResponse(lastReply: Response, waitMs: number): Re
   } as Response
 }
 
+/** Give a refused attempt's slot back: awaited for an unbounded caller (a short command must not exit first), fire-and-forget for a bounded one (it holds database locks and must not wait for the release). */
+async function releaseUnlessBounded(tenantId: string, slot: Parameters<typeof releaseSharedXeroCall>[1], bounded: XeroBoundedCall | undefined): Promise<void> {
+  if (bounded) { void releaseSharedXeroCall(tenantId, slot); return }
+  await releaseSharedXeroCall(tenantId, slot)
+}
+
 async function performRequest(auth: { accessToken: string; tenantId: string }, init: RequestInit, url: string, bounded?: XeroBoundedCall) {
   let lastRateLimitMs = 0
   /** The last REAL reply Xero gave this call (always a 429 when it is read, because anything else returns at once). */
@@ -740,7 +746,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     try {
       egressRefusal = await accountingEgressRefusal(XERO_CONNECTOR, { tenantId: auth.tenantId })
     } catch (error) {
-      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseUnlessBounded(auth.tenantId, slot, bounded) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-authorisation-unavailable', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,
@@ -751,7 +757,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }) as Response
     }
     if (egressRefusal) {
-      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseUnlessBounded(auth.tenantId, slot, bounded) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-unauthorised', {
         ok: false, status: XERO_NOT_SENT_STATUS, text: async () => egressRefusal,
       }) as Response
@@ -774,7 +780,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
      */
     const remainingAtSend = budgetRemainingMs()
     if (remainingAtSend <= 0) {
-      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseUnlessBounded(auth.tenantId, slot, bounded) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return budgetSpentResponse(XERO_IN_REQUEST_RETRY_BUDGET_MS - remainingAtSend)
     }
     // #1132 R2-MED-1: A BOUNDED CALL'S OWN DEADLINE, RE-READ HERE, after the last await above and synchronously before the attempt is counted.
