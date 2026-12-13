@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 
 import type { ComparableInvoice } from '../../lib/domain/accounting/eu-vat-shadow-compare'
-import { parseEuVatShadowArgs, renderEuVatShadowText, euVatShadowJson, renderEuVatShadowUsage } from '../../lib/tax/eu-vat-shadow-cli'
+import { buildEuVatShadowEnv, parseEuVatShadowArgs, renderEuVatShadowText, euVatShadowJson, renderEuVatShadowUsage } from '../../lib/tax/eu-vat-shadow-cli'
 import { runEuVatShadow, shadowExitCode, SHADOW_HARD_MAX_ORDERS, type ShadowImsBuild, type ShadowPorts, type ShadowXeroFetch } from '../../lib/tax/eu-vat-shadow-run'
 import { classifyShadowRefusal, shadowRefusalDetail, SHADOW_REFUSAL_TEXT } from '../../lib/tax/eu-vat-shadow-refusal'
 import { runEuVatShadowCli } from '../../scripts/eu-vat-shadow-report'
@@ -221,6 +221,36 @@ function sliceFunction(source: string, signature: string): string {
   const next = source.slice(start + signature.length).search(/\n(?:export )?(?:async )?function |\n\/\*\*\n/)
   return source.slice(start, next === -1 ? undefined : start + signature.length + next)
 }
+
+test('the shadow run keeps XERO_DAY_CALL_BUDGET, so it enforces the same day limit as every other process', () => {
+  const env = buildEuVatShadowEnv({ PATH: '/bin', DATABASE_URL: 'postgresql://x', XERO_DAY_CALL_BUDGET: '600', NODE_OPTIONS: '--require x' }, '/tmp')
+  assert.equal(env.XERO_DAY_CALL_BUDGET, '600')
+  assert.ok(!('NODE_OPTIONS' in env))
+})
+
+/**
+ * The census above scans only the shadow files themselves. A write reached through an IMPORTED helper would not show, so the one imported write is
+ * named and checked here: the shadow files may import exactly `reserveSharedXeroCallForDirectRead` from the shared call budget, and nothing else from it;
+ * and every write statement in that module (the reservation, the release) targets only the budget table.
+ */
+test('the only write the shadow files reach through an import is the shared Xero day-budget count', () => {
+  const shadowFiles = ['lib/tax/eu-vat-shadow-live.ts', 'lib/tax/eu-vat-shadow-http.ts', 'lib/tax/eu-vat-shadow-run.ts', 'lib/tax/eu-vat-shadow-cli.ts', 'lib/domain/accounting/eu-vat-shadow-compare.ts', 'scripts/eu-vat-shadow-report.ts']
+  const strip = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  let importsReserve = 0
+  for (const file of shadowFiles) {
+    const source = strip(readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8'))
+    for (const m of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'[^']*shared-call-budget'/g)) {
+      assert.deepEqual(m[1]!.split(',').map((n) => n.trim()).filter(Boolean), ['reserveSharedXeroCallForDirectRead'], `${file} imports something else from the shared call budget`)
+      importsReserve += 1
+    }
+    assert.equal(/shared-call-budget'\s*\)|import\(\s*'[^']*shared-call-budget/.test(source), false, `${file} loads the shared call budget some other way`)
+  }
+  assert.equal(importsReserve, 1, 'exactly one shadow file imports the reservation')
+  const budget = strip(readFileSync(new URL('../../lib/connectors/xero/shared-call-budget.ts', import.meta.url), 'utf8'))
+  const writes = [...budget.matchAll(/\b(INSERT\s+INTO|(?<!DO\s)UPDATE|DELETE\s+FROM)\s+("?[A-Za-z_]+"?)/g)].map((m) => m[2]!.replace(/"/g, ''))
+  assert.ok(writes.length >= 3, 'the scan found the reservation, the release and the purge')
+  assert.deepEqual([...new Set(writes)], ['xero_api_call_budget'], 'every write in the shared call budget targets only its own table')
+})
 
 test('the shadow files and the functions they reach contain no write', () => {
   const whole = ['lib/tax/eu-vat-shadow-live.ts', 'lib/tax/eu-vat-shadow-http.ts', 'lib/tax/eu-vat-shadow-run.ts', 'lib/tax/eu-vat-shadow-cli.ts', 'lib/domain/accounting/eu-vat-shadow-compare.ts', 'scripts/eu-vat-shadow-report.ts']

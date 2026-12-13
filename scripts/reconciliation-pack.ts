@@ -36,7 +36,7 @@ import { createMintsoftReadPort, readMintsoftPackCredentials } from '../lib/conn
 import { createWooGetPort } from '../lib/reconciliation-pack/woo-transport.ts'
 import { readWooCredentials } from '../lib/reconciliation-pack/woo-credentials.ts'
 import { createXeroGetPort } from '../lib/reconciliation-pack/xero-transport.ts'
-import { readXeroAccess, readXeroBinding } from '../lib/reconciliation-pack/xero-credentials.ts'
+import { readSharedXeroDayHeadroom, readXeroAccess, readXeroBinding } from '../lib/reconciliation-pack/xero-credentials.ts'
 import type { XeroVatVendor } from '../lib/reconciliation-pack/vat-item.ts'
 import type { XeroSourceOptions } from '../lib/reconciliation-pack/xero-source.ts'
 import type { VendorPorts } from '../lib/reconciliation-pack/vendor-items.ts'
@@ -45,7 +45,7 @@ import type { WooGetPort } from '../lib/reconciliation-pack/woo-source.ts'
 import { memoisedInvariant, readLivenessSafe, runItems, type BasisPort, type ItemRunner, type LedgerRunner, type LivenessPort } from '../lib/reconciliation-pack/run.ts'
 import { readPackChain } from '../lib/reconciliation-pack/trend.ts'
 import { carriedStateFromChain, type CarriedState } from '../lib/reconciliation-pack/settling.ts'
-import { PACK_ITEM_IDS, getPackItem, type PackItemId } from '../lib/reconciliation-pack/constants.ts'
+import { PACK_ITEM_IDS, XERO_REQUEST_BUDGET, getPackItem, type PackItemId } from '../lib/reconciliation-pack/constants.ts'
 import type { LedgerItemId } from '../lib/reconciliation-pack/ledger-items.ts'
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
@@ -238,7 +238,7 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
       ? {
         woo: deps.woo ?? createWooGetPort({ readCredentials: () => readStoredWooCredentials(deps) }),
         xero: deps.xero ?? {
-          port: createXeroGetPort({ readAccess: () => readStoredXeroAccess(deps) }),
+          port: createXeroGetPort({ readAccess: () => readStoredXeroAccess(deps, err) }),
           binding: () => readStoredXeroBinding(deps),
         },
         wms: deps.wms ?? createMintsoftReadPort({ readCredentials: () => readStoredMintsoftCredentials(deps) }),
@@ -286,10 +286,30 @@ async function readStoredWooCredentials(deps: PackCliDeps) {
   try { return await readWooCredentials(ims.client) } finally { await ims.close().catch(() => undefined) }
 }
 
-/** The stored Xero access, read on the first Xero request over a connection of their own, closed whatever happens. Never refreshed. */
-async function readStoredXeroAccess(deps: PackCliDeps) {
+/**
+ * The stored Xero access, read on the first Xero request over a connection of their own, closed whatever happens. Never refreshed.
+ *
+ * BEFORE the first request it also reads the shared Xero day count (a SELECT, nothing written: the pack does not spend from the count) and REFUSES
+ * when the room left is below the run's own request cap (XERO_REQUEST_BUDGET), or when the count cannot be read: the services, which do spend from
+ * it, would otherwise be pushed past Xero's 1,000 by a run they cannot see. The refusal prints its own reason and makes no request (the Xero items
+ * are then inconclusive, as for any unusable connection).
+ */
+async function readStoredXeroAccess(deps: PackCliDeps, notice: (text: string) => void) {
   const ims = await deps.openIms()
-  try { return await readXeroAccess(ims.client, { now: deps.now() }) } finally { await ims.close().catch(() => undefined) }
+  try {
+    const access = await readXeroAccess(ims.client, { now: deps.now() })
+    if (access === null) return null
+    const headroom = await readSharedXeroDayHeadroom(ims.client, access.tenantId)
+    if (headroom === null) {
+      notice(`Xero reads refused: the shared Xero daily call count could not be read, so the room for this run's up to ${XERO_REQUEST_BUDGET} calls is unknown. No Xero request was made.`)
+      return null
+    }
+    if (headroom.remaining < XERO_REQUEST_BUDGET) {
+      notice(`Xero reads refused: the shared Xero daily call count has ${headroom.remaining} of ${headroom.limit} calls left (${headroom.used} used in the rolling 24 hours), below this run's cap of ${XERO_REQUEST_BUDGET}. No Xero request was made; run again once the count has room.`)
+      return null
+    }
+    return access
+  } finally { await ims.close().catch(() => undefined) }
 }
 
 /** The stored Xero connection's tenant and generation, read in a connection of its own. */

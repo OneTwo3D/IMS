@@ -689,7 +689,18 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }
       slot = shared.slot
     } catch (error) {
-      if (firstCallAt !== null && lastReply !== null) return lastReply
+      if (firstCallAt !== null && lastReply !== null) {
+        // An earlier attempt really was answered with a 429, but Xero's own body may be empty or worded in a way the queue does not read as a rate limit, which would
+        // spend a retry instead of deferring. Hand back an untagged synthetic 429 whose text always classifies as one (isRateLimitError) and carries the wait.
+        const answered = lastReply.status
+        const waitMs = lastRateLimitMs
+        return {
+          ok: false,
+          status: 429,
+          headers: lastReply.headers,
+          text: async () => `Rate limited (Xero answered ${answered}; the shared budget could not be read for the retry); retry after ${waitMs}ms`,
+        } as Response
+      }
       return budgetUnavailableResponse(error)
     }
 
@@ -717,13 +728,13 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     // AND IT IS THE LIKELIEST OF THE FIVE TO THROW (o3d-2w2j r2), which is why the catch matters most
     // here: an `authorize` callback may READ AND WRITE the database and one of them takes an
     // exclusive slot, so a lock timeout, a serialisation failure or a dropped connection all reject.
-    // The catch adds no await of its own, so "nothing between here and `connectorFetch` awaits"
+    // The catch adds no await on the path that goes on to send (its only await, the slot release, is on the refusal return), so "nothing between here and `connectorFetch` awaits"
     // still holds, and it ends before `noteRequest` — nothing was sent, and nothing was counted.
     let egressRefusal: string | null
     try {
       egressRefusal = await accountingEgressRefusal(XERO_CONNECTOR, { tenantId: auth.tenantId })
     } catch (error) {
-      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-authorisation-unavailable', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,
@@ -734,7 +745,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }) as Response
     }
     if (egressRefusal) {
-      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-unauthorised', {
         ok: false, status: XERO_NOT_SENT_STATUS, text: async () => egressRefusal,
       }) as Response
@@ -757,14 +768,14 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
      */
     const remainingAtSend = budgetRemainingMs()
     if (remainingAtSend <= 0) {
-      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return budgetSpentResponse(XERO_IN_REQUEST_RETRY_BUDGET_MS - remainingAtSend)
     }
     // #1132 R2-MED-1: A BOUNDED CALL'S OWN DEADLINE, RE-READ HERE, after the last await above and synchronously before the attempt is counted.
     // What the caller spent before this call (a claim fence, the egress authorisation) is measured by the clock, not estimated.
     if (bounded?.deadlineAt !== undefined && Date.now() + XERO_BOUNDED_MIN_SEND_WINDOW_MS > bounded.deadlineAt) {
       const leftMs = Math.max(0, bounded.deadlineAt - Date.now())
-      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      await releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('bounded-deadline', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,

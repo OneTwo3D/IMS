@@ -2919,6 +2919,24 @@ test('the connect-time Organisation read spends one slot of the shared Xero budg
     assert.equal(organisationCalls, 0, `${outcome}: no request reached Xero`)
     assert.equal(tokenRow, null, `${outcome}: nothing was bound`)
     assert.equal(budgetReservations.length, 1)
+    // The cause is IMS's own day count, so the message says that, not "base currency ... check the scope" and not the demo-organisation refusal.
+    assert.doesNotMatch(refused.error ?? '', /base currency|scope|demo/i, `${outcome}: the wrong cause is not named`)
+    assert.match(refused.error ?? '', outcome === 'exhausted' ? /daily Xero call limit .*used up[\s\S]*try again after about \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/ : /could not read its shared Xero daily call count/, `${outcome}: its own message`)
+  }
+  // On an instance that requires a demo organisation, the budget cause still comes first (not 'could not be verified as a demo').
+  const before = process.env.XERO_REQUIRE_DEMO_ORG
+  process.env.XERO_REQUIRE_DEMO_ORG = 'true'
+  try {
+    freshDatabase()
+    connectionsBody = [DEMO]
+    sharedBudget = 'exhausted'
+    const refused = await exchangeCodeForTokens('code-0', 'https://ims.example/cb')
+    assert.equal(refused.success, false)
+    assert.equal(tokenRow, null)
+    assert.match(refused.error ?? '', /daily Xero call limit/)
+    assert.doesNotMatch(refused.error ?? '', /demo/i)
+  } finally {
+    if (before === undefined) delete process.env.XERO_REQUIRE_DEMO_ORG; else process.env.XERO_REQUIRE_DEMO_ORG = before
   }
 })
 

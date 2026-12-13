@@ -140,6 +140,19 @@ test('a reservation that FAILS on a retry hands back the real 429 Xero gave, not
   assert.equal(res.notSent, undefined)
 })
 
+test('a reservation that FAILS on a retry after an EMPTY-bodied Xero 429 still classifies as a rate limit with a backoff (no retry is spent)', async () => {
+  reset()
+  replies = [new Response('', { status: 429, headers: { 'Retry-After': '0' } })]
+  sharedBudgetStub.throwOnCall = { n: 2, error: new Error('pool timeout') }
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const { isRateLimitError, getRateLimitBackoffMs } = await import('@/lib/connectors/xero/deferral')
+  const res = await xeroGet('Organisation')
+  assert.equal(res.status, 429)
+  assert.equal(res.notSent, undefined)
+  assert.equal(isRateLimitError(res.error ?? ''), true, `the processor must defer this, not spend a retry: ${res.error}`)
+  assert.ok(getRateLimitBackoffMs(0, res.error ?? '') >= 1000)
+})
+
 test('a reservation that fails on the FIRST attempt is tagged not-sent', async () => {
   reset()
   sharedBudgetStub.throwOnCall = { n: 1, error: new Error('pool timeout') }
