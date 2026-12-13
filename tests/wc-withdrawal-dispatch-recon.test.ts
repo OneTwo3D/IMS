@@ -38,6 +38,10 @@ const state = {
   /** When set, every /orders screen call fails with this error. */
   screenError: null as string | null,
   tombstones: [] as string[],
+  /** Sales orders whose link is a HAND link. */
+  handLinked: new Set<string>(),
+  /** The hand-linked status rows (shopping_sync_logs), honouring every `where` given. */
+  logRows: [] as Array<Record<string, unknown>>,
   orders: [] as Array<{ id: string; status: string; withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null; withdrawalLastWcStatus: string | null; withdrawalLastWcEventAt: Date | null }>,
   orderUpdates: [] as Array<{ id: string; data: Row }>,
   transitions: [] as string[],
@@ -55,6 +59,8 @@ function reset() {
   state.wmsEnabled = true
   state.screenError = null
   state.tombstones = []
+  state.handLinked = new Set()
+  state.logRows = []
   state.orders = []
   state.orderUpdates = []
   state.transitions = []
@@ -125,6 +131,7 @@ mock.module('@/lib/db', {
         },
       },
       wmsOrderPushLink: {
+        findUnique: async () => null,
         // The `where` is APPLIED, both halves. `gt` is the rotation's position and `lte` is its END,
         // and a double that ignored `lte` could not observe the starvation this round is about — it
         // would pass whether or not the bound exists.
@@ -149,14 +156,21 @@ mock.module('@/lib/db', {
         findMany: async ({ where }: { where: { orderId: { in: string[] } } }) =>
           where.orderId.in
             .filter((orderId) => state.external[orderId])
-            .map((orderId) => ({ orderId, externalOrderId: state.external[orderId] })),
+            .map((orderId) => ({ orderId, externalOrderId: state.external[orderId], handLinked: state.handLinked.has(orderId) })),
         findUnique: async ({ where }: { where: { connector_externalOrderId: { externalOrderId: string } } }) => {
           const externalOrderId = where.connector_externalOrderId.externalOrderId
           const orderId = Object.keys(state.external).find((key) => state.external[key] === externalOrderId)
-          return orderId ? { orderId } : null
+          return orderId ? { orderId, handLinked: state.handLinked.has(orderId) } : null
         },
       },
-      shoppingSyncLog: { findMany: async () => [] },
+      shoppingSyncLog: {
+        findMany: async ({ where }: { where: Row }) => state.logRows.filter((r) => rowMatches(r, where)),
+        findFirst: async ({ where }: { where: Row }) => state.logRows.find((r) => rowMatches(r, where)) ?? null,
+        update: async ({ where, data }: { where: { id: string }; data: Row }) => { Object.assign(state.logRows.find((r) => r.id === where.id)!, data) },
+        create: async ({ data }: { data: Row }) => { state.logRows.push({ id: `log-${state.logRows.length + 1}`, ...data }) },
+        deleteMany: async ({ where }: { where: Row }) => { const hit = state.logRows.filter((r) => rowMatches(r, where)); for (const r of hit) state.logRows.splice(state.logRows.indexOf(r), 1); return { count: hit.length } },
+      },
+      wmsOperatorTask: { createMany: async () => ({ count: 0 }) },
       wcWithdrawalSuppression: {
         upsert: async ({ create }: { create: { externalOrderId: string } }) => {
           state.tombstones.push(create.externalOrderId)
@@ -188,6 +202,14 @@ mock.module('@/lib/db', {
     },
   },
 })
+
+function rowMatches(row: Row, where: Row): boolean {
+  return Object.entries(where).every(([key, want]) => {
+    const have = row[key]
+    if (want && typeof want === 'object' && 'in' in (want as object)) return ((want as { in: unknown[] }).in).includes(have)
+    return have === want
+  })
+}
 
 async function sweepDispatchEligibleWithdrawals(limit?: number) {
   const mod = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
@@ -458,4 +480,20 @@ test('o3d-rbyg r4: an empty eligible set clears the rotation state instead of pi
 
   assert.equal(result.scanned, 0)
   assert.deepEqual(await rotation(), { cursor: '', bound: null }, 'a bound naming a link that no longer exists would wedge the rotation')
+})
+
+test('recon: a HAND-LINKED order held by the screen is counted as surfaced, never as applied or withdrawn, and an imported withdrawal in the same slice still is', async () => {
+  reset()
+  seedOrder('o1', '900', 'pending-wdraw') // imported, withdrawn
+  seedOrder('o2', '901', 'cancelled') // hand-linked, cancelled in WooCommerce
+  state.handLinked.add('o2')
+
+  const result = await sweepDispatchEligibleWithdrawals()
+
+  assert.equal(result.withdrawn, 1, 'only the imported order is a withdrawal IMS applies')
+  assert.equal(result.applied, 1)
+  assert.equal(result.surfaced, 1, 'the hand-linked order was surfaced (an open row), nothing applied to it')
+  assert.equal(state.logRows.filter((r) => r.recordKind === 'wc_hand_linked_status_change' && r.status === 'QUARANTINED').length, 1)
+  assert.ok(!state.orderUpdates.some((u) => u.id === 'o2'), 'the hand-linked order was not touched')
+  assert.deepEqual(state.tombstones, ['900'], 'no tombstone for the hand-linked order')
 })

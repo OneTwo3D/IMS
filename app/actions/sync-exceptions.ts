@@ -4661,7 +4661,9 @@ export async function dismissWithdrawnDispatch(orderId: string): Promise<Mutatio
  */
 export async function dismissWcHandLinkedStatusChange(rowId: string): Promise<MutationResult> {
   try {
+    // Releasing a cancelled or withdrawn order to the warehouse is the same decision as releasing an ordinary withdrawal hold: it also needs sales.process.
     const session = await requireFreshPermission('sync')
+    await requirePermission('sales.process')
     const row = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), id: rowId }, select: { id: true, entityId: true, externalId: true, payload: true } })
     if (!row) return { success: false, error: 'This row is already dismissed.' }
     // RESOLVED, not deleted: the row keeps its fingerprint so a redelivery with the same status does not raise it again, and records who handled it and when.

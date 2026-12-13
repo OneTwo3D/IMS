@@ -1,46 +1,47 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 
 /**
- * A HAND-LINKED ORDER WHOSE WOOCOMMERCE ORDER WAS WITHDRAWN BEFORE THE LINK IS STILL PUSHED TO THE WAREHOUSE.
+ * A HAND-LINKED ORDER WHOSE WOOCOMMERCE ORDER IS CANCELLED OR WITHDRAWN IS NEVER SHIPPED UNSEEN (the risk is the warehouse despatching a cancelled order).
  *
- * The refused WooCommerce order keeps its withdrawal status after the operator links a hand-made order to it. That status must only surface an exception
- * for the operator: the live withdrawal screen, the post-create read, the local evidence screen and the tombstone read must not treat the order as withdrawn.
- * The real withdrawal readers and the real push sweep run here against a fake database that APPLIES the `handLinked` filter.
+ * The real withdrawal readers and the real push sweep run here against a fake database that APPLIES every `where` it is given. The fence is the OPEN
+ * hand-linked status row: written by the delivery that carried the status, or from the sweep's own batched read when that delivery was lost; checked by the
+ * pre-push screen, the claim fence and the claim under the order lock; released only by Mark handled.
  */
 
-type Link = { orderId: string; externalOrderId: string; handLinked: boolean }
+type Row = Record<string, unknown> & { id: string }
+type Link = { orderId: string; connector: string; externalOrderId: string; handLinked: boolean }
 const links: Link[] = [
-  { orderId: 'so-hand', externalOrderId: '920', handLinked: true },
-  { orderId: 'so-woo', externalOrderId: '921', handLinked: false },
+  { orderId: 'so-hand', connector: 'woocommerce', externalOrderId: '920', handLinked: true },
+  { orderId: 'so-woo', connector: 'woocommerce', externalOrderId: '921', handLinked: false },
 ]
 const tombstones: string[] = []
-const openRows: Array<{ entityId: string; recordKind: string; status: string }> = []
-const surfaced: Array<Record<string, unknown>> = []
+const logs: Row[] = []
+let nextId = 1
 const liveStatus: Record<string, string> = { '920': 'pending-wdraw', '921': 'pending-wdraw' }
+let failLogWrites = false
 
-const tx = {
-  $queryRaw: async () => [],
-  shoppingSyncLog: {
-    findFirst: async () => null,
-    update: async () => undefined,
-    deleteMany: async () => undefined,
-    create: async (a: { data: Record<string, unknown> }) => { surfaced.push(a.data) },
-  },
+function matches(row: Record<string, unknown>, where: Record<string, unknown>): boolean {
+  return Object.entries(where).every(([key, want]) => {
+    const have = row[key]
+    if (want && typeof want === 'object' && 'in' in (want as object)) return ((want as { in: unknown[] }).in).includes(have)
+    return have === want
+  })
 }
-function matches(link: Link, where: { orderId?: string | { in: string[] }; handLinked?: boolean }) {
-  const o = where.orderId
-  if (typeof o === 'string' && link.orderId !== o) return false
-  if (o && typeof o === 'object' && !o.in.includes(link.orderId)) return false
-  if (where.handLinked !== undefined && link.handLinked !== where.handLinked) return false
-  return true
+const logTable = {
+  findFirst: async ({ where }: { where: Record<string, unknown> }) => logs.find((r) => matches(r, where)) ?? null,
+  findMany: async ({ where }: { where: Record<string, unknown> }) => logs.filter((r) => matches(r, where)),
+  create: async ({ data }: { data: Record<string, unknown> }) => { if (failLogWrites) throw new Error('pool timeout'); logs.push({ id: `log-${nextId++}`, ...data }) },
+  update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => { Object.assign(logs.find((r) => r.id === where.id)!, data) },
+  deleteMany: async ({ where }: { where: Record<string, unknown> }) => { const hit = logs.filter((r) => matches(r, where)); for (const r of hit) logs.splice(logs.indexOf(r), 1); return { count: hit.length } },
 }
 mock.module('@/lib/db', {
   namedExports: {
     db: {
       shoppingOrderLink: {
-        findMany: async ({ where }: { where: { orderId: { in: string[] }; handLinked?: boolean } }) => links.filter((l) => matches(l, where)),
-        findFirst: async ({ where }: { where: { orderId: string; handLinked?: boolean } }) => links.find((l) => matches(l, where)) ?? null,
+        findMany: async ({ where }: { where: Record<string, unknown> }) => links.filter((l) => matches(l, where)),
+        findFirst: async ({ where }: { where: Record<string, unknown> }) => links.find((l) => matches(l, where)) ?? null,
         findUnique: async ({ where }: { where: { connector_externalOrderId: { externalOrderId: string } } }) =>
           links.find((l) => l.externalOrderId === where.connector_externalOrderId.externalOrderId) ?? null,
       },
@@ -49,12 +50,11 @@ mock.module('@/lib/db', {
         findUnique: async () => null,
         findMany: async () => [],
       },
-      shoppingSyncLog: {
-        findMany: async ({ where }: { where: { entityId: { in: string[] }; recordKind: string; status: string } }) =>
-          openRows.filter((r) => where.entityId.in.includes(r.entityId) && r.recordKind === where.recordKind && r.status === where.status),
-      },
+      shoppingSyncLog: logTable,
+      wmsOrderPushLink: { findUnique: async () => null },
+      wmsOperatorTask: { createMany: async () => ({ count: 0 }) },
       salesOrder: { findMany: async () => [] },
-      $transaction: async (fn: (t: typeof tx) => unknown) => fn(tx),
+      $transaction: async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } }),
     },
   },
 })
@@ -77,37 +77,19 @@ mock.module('@/lib/connectors/woocommerce/api', {
   },
 })
 
-function reset() { tombstones.length = 0; surfaced.length = 0; openRows.length = 0 }
+function reset() {
+  tombstones.length = 0; logs.length = 0; failLogWrites = false
+  liveStatus['920'] = 'pending-wdraw'; liveStatus['921'] = 'pending-wdraw'
+}
+const open = () => logs.filter((r) => r.recordKind === 'wc_hand_linked_status_change' && r.status === 'QUARANTINED')
+const wd = () => import('../lib/connectors/woocommerce/sync/withdrawal.ts')
+const markHandled = () => { for (const r of open()) r.status = 'SYNCED' }
+const openRow = (orderId = 'so-hand') => ({ id: `seed-${nextId++}`, connector: 'woocommerce', direction: 'FROM_CONNECTOR', entityType: 'SalesOrderHandLinkedStatus', recordKind: 'wc_hand_linked_status_change', status: 'QUARANTINED', entityId: orderId, externalId: '920', payload: { fingerprint: '["cancelled","cancelled"]', kind: 'cancelled' } })
 
-test('the live screen leaves a hand-linked order pushable, still fences an imported one, and surfaces nothing for the screen alone', async () => {
-  reset()
-  const { screenLiveWithdrawals } = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
-  const { withdrawn } = await screenLiveWithdrawals(['so-hand', 'so-woo'])
-  assert.deepEqual([...withdrawn], ['so-woo'])
-  assert.deepEqual(tombstones, ['921'], 'no tombstone for the hand-linked order')
-})
-
-test('the post-create live read and the standing tombstone read say not withdrawn for a hand-linked order', async () => {
-  reset()
-  const { readLiveWithdrawalForOrder, readStandingWithdrawalTombstone } = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
-  assert.deepEqual(await readLiveWithdrawalForOrder('so-hand'), { withdrawn: false, approved: false })
-  assert.deepEqual(await readStandingWithdrawalTombstone('so-hand'), { standing: false })
-  assert.equal((await readLiveWithdrawalForOrder('so-woo'))?.withdrawn, true)
-})
-
-test('recording a suppression for a hand-linked order surfaces it, writes no tombstone and answers not withdrawn; applying reports surfaced', async () => {
-  reset()
-  const { recordWithdrawalSuppressionIfWithdrawn, applyWithdrawalToLinkedOrder } = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
-  const wc = { id: 920, number: '920', status: 'pending-wdraw' }
-  assert.equal(await recordWithdrawalSuppressionIfWithdrawn(wc), false)
-  assert.deepEqual(tombstones, [])
-  assert.equal(surfaced.length, 1)
-  assert.equal(await applyWithdrawalToLinkedOrder(wc as never), 'surfaced')
-})
-
-async function sweep() {
+/** The real sweep against the real readers. `claim` lets a test stand in for claimForCreate (the real one is a DB transaction). */
+async function sweep(claim?: (orderId: string) => Promise<'CLAIMED' | 'SKIPPED'>, afterFence?: () => void) {
   const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
-  const wd = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
+  const w = await wd()
   const claims: string[] = []
   let pushed = 0
   const cand = {
@@ -120,17 +102,17 @@ async function sweep() {
     activeBindings: async () => [{ warehouseId: 'wh-1', externalWarehouseId: '301' }],
     releasableHeldOrders: async () => [],
     createCandidates: async () => [cand],
-    claimForCreate: async (orderId: string) => { claims.push(orderId); return 'CLAIMED' as const },
+    claimForCreate: async (orderId: string) => { claims.push(orderId); return claim ? claim(orderId) : ('CLAIMED' as const) },
     recordValidationFailure: async () => { throw new Error('not expected') },
     verifiableLinks: async () => [], updatableLinks: async () => [], holdableLinks: async () => [], cancellableLinks: async () => [],
     upsertByOrder: async () => undefined, updateLink: async () => undefined, updateLinkIfState: async () => { throw new Error('not expected') },
     updateLinkByOrder: async () => undefined,
     readWithdrawalState: async () => ({ withdrawalHoldAt: null, withdrawalApprovedAt: null }),
-    verifyWithdrawalFence: wd.verifyWithdrawalFenceForPush,
+    verifyWithdrawalFence: async (id: string) => { const ok = await w.verifyWithdrawalFenceForPush(id); afterFence?.(); return ok },
     recordEvent: async () => undefined,
-    screenLiveWithdrawals: wd.screenLiveWithdrawalsForPush,
-    readLiveWithdrawal: wd.readLiveWithdrawalForOrder,
-    readWithdrawalTombstone: wd.readStandingWithdrawalTombstone,
+    screenLiveWithdrawals: w.screenLiveWithdrawalsForPush,
+    readLiveWithdrawal: w.readLiveWithdrawalForOrder,
+    readWithdrawalTombstone: w.readStandingWithdrawalTombstone,
   }
   const connector = {
     verifyPushedOrder: undefined,
@@ -143,29 +125,84 @@ async function sweep() {
   return { pushed, claims }
 }
 
-test('the push sweep pushes a hand-linked order whose WooCommerce order was withdrawn before the link (no open row)', async () => {
-  reset()
-  const { pushed, claims } = await sweep()
-  assert.equal(pushed, 1, 'the order reached the warehouse')
-  assert.deepEqual(claims, ['so-hand'])
-})
-
-test('an OPEN hand-linked status row (a withdrawal or a cancel, before or after the link) holds the push; Mark handled releases it', async () => {
+test('the live screen holds a hand-linked order whose Woo order is withdrawn or cancelled even when the delivery was LOST (no row): it raises the row from the sweep itself', async () => {
   for (const status of ['pending-wdraw', 'cancelled']) {
     reset()
     liveStatus['920'] = status
-    openRows.push({ entityId: 'so-hand', recordKind: 'wc_hand_linked_status_change', status: 'QUARANTINED' })
-    const wd = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
-    assert.equal(await wd.verifyWithdrawalFenceForPush('so-hand'), false, `the claim fence holds a ${status} order`)
-    assert.ok((await wd.screenLiveWithdrawalsForPush(['so-hand'])).has('so-hand'))
-    const held = await sweep()
-    assert.equal(held.pushed, 0, `${status}: nothing was sent to the warehouse`)
-    assert.deepEqual(held.claims, [])
-
-    openRows.length = 0 // Mark handled: the row is resolved (no longer QUARANTINED)
-    assert.equal(await wd.verifyWithdrawalFenceForPush('so-hand'), true)
-    const released = await sweep()
-    assert.equal(released.pushed, 1, `${status}: released once handled`)
+    const { withdrawn } = await (await wd()).screenLiveWithdrawals(['so-hand', 'so-woo'])
+    assert.ok(withdrawn.has('so-hand'), `${status}: held`)
+    assert.equal(open().length, 1, `${status}: the row was raised for the operator`)
+    assert.deepEqual(tombstones.filter((t) => t === '920'), [], 'no tombstone is ever written for the hand-linked order')
   }
-  liveStatus['920'] = 'pending-wdraw'
+})
+
+test('the imported order in the same batch is still fenced by its tombstone path, unchanged', async () => {
+  reset()
+  const { withdrawn } = await (await wd()).screenLiveWithdrawals(['so-hand', 'so-woo'])
+  assert.ok(withdrawn.has('so-woo'))
+  assert.deepEqual(tombstones, ['921'])
+})
+
+test('the sweep does NOT push a held hand-linked order (withdrawal or cancel), and pushes it once the operator has marked it handled', async () => {
+  for (const status of ['pending-wdraw', 'cancelled']) {
+    reset()
+    liveStatus['920'] = status
+    liveStatus['921'] = 'processing'
+    const held = await sweep()
+    assert.equal(held.pushed, 0, `${status}: nothing reached the warehouse`)
+    assert.deepEqual(held.claims, [])
+    assert.equal(open().length, 1)
+
+    markHandled() // the operator decided; Woo still says the same status
+    const released = await sweep()
+    assert.equal(released.pushed, 1, `${status}: released once handled, and the same status does not hold it again`)
+    assert.equal(open().length, 0, 'no new row for the unchanged status')
+  }
+})
+
+test('a hand-linked order whose Woo status is ordinary is pushed like any IMS order', async () => {
+  reset()
+  liveStatus['920'] = 'processing'
+  assert.equal((await sweep()).pushed, 1)
+})
+
+test('FAIL CLOSED: when the row cannot be written the order is held for this sweep, not pushed', async () => {
+  reset()
+  failLogWrites = true
+  const held = await sweep()
+  assert.equal(held.pushed, 0)
+  assert.equal(open().length, 0)
+})
+
+test('RACE: a row written AFTER the screen and the fence read and BEFORE the claim stops the push (the claim honours the row under the order lock)', async () => {
+  reset()
+  liveStatus['920'] = 'processing' // the screen sees nothing wrong
+  // The claim stands in for claimForCreate, which checks the open row under the sales_orders lock.
+  const claimHonouringRow = async (orderId: string) => (open().some((r) => r.entityId === orderId) ? ('SKIPPED' as const) : ('CLAIMED' as const))
+  const raced = await sweep(claimHonouringRow, () => { logs.push(openRow()) }) // the webhook commits between the fence read and the claim
+  assert.equal(raced.pushed, 0, 'not pushed')
+  assert.deepEqual(raced.claims, ['so-hand'], 'the claim was attempted and refused')
+})
+
+test('the REAL claimForCreate re-checks the open row inside the order lock, before any claim write', () => {
+  const src = readFileSync(new URL('../lib/domain/wms/order-push-sweep.ts', import.meta.url), 'utf8')
+  const start = src.indexOf('async claimForCreate(')
+  const body = src.slice(start, start + 12000)
+  const lock = body.indexOf('FOR UPDATE')
+  const check = body.indexOf('wcHandLinkedStatusWhere()')
+  const write = body.indexOf('wmsOrderPushLink.upsert')
+  assert.ok(lock > 0 && check > lock, 'the check follows the lock')
+  assert.ok(write < 0 || check < write, 'and precedes the claim write')
+  assert.match(body.slice(check, check + 200), /SKIPPED/)
+})
+
+test('post-create and verify re-checks HOLD (reversibly, never cancel) a hand-linked order with an open row, and read clean without one', async () => {
+  reset()
+  const w = await wd()
+  assert.deepEqual(await w.readLiveWithdrawalForOrder('so-hand'), { withdrawn: false, approved: false })
+  assert.deepEqual(await w.readStandingWithdrawalTombstone('so-hand'), { standing: false })
+  logs.push(openRow())
+  assert.deepEqual(await w.readLiveWithdrawalForOrder('so-hand'), { withdrawn: true, approved: false }, 'approved:false is the reversible hold, never a cancel')
+  assert.deepEqual(await w.readStandingWithdrawalTombstone('so-hand'), { standing: true })
+  assert.equal(await w.verifyWithdrawalFenceForPush('so-hand'), false)
 })

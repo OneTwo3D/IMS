@@ -53,6 +53,7 @@ import {
 } from '../order-status-filter'
 import { WC_ADMISSION_REFUSAL_QUEUE_MARKER } from '@/lib/domain/sales/wc-sync-row-families'
 import type { WcFullOrder } from './types'
+import { classifyHandLinkedWooStatus, readInWarehouse, writeHandLinkedStatusRow } from './hand-link'
 
 export type WcOrderCreateAdmission = {
   /** May an order IMS has NEVER SEEN be created from this payload? */
@@ -757,23 +758,38 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       const retiredTombstones = await tx.wcWithdrawalSuppression.deleteMany({
         where: { connector: 'woocommerce', externalOrderId: sides.payload.externalOrderId },
       })
+      // FAIL CLOSED: the order is held from the warehouse from the moment the link commits. The hold row is written IN this transaction from the status recorded for the
+      // refused order; when that status is not a cancel or withdrawal (it may be stale) the row says "not verified" and stays until the live read below clears it
+      // or an operator marks it handled.
+      const recorded = tombstone?.wcStatus ?? sides.payload.status
+      const classified = await classifyHandLinkedWooStatus(recorded)
+      await writeHandLinkedStatusRow(tx as never, {
+        orderId: sides.so.id,
+        externalOrderId: sides.payload.externalOrderId,
+        label: `WooCommerce order ${sides.payload.externalOrderNumber}`,
+        kind: classified.kind ?? 'unverified',
+        status: classified.status || 'unverified',
+        inWarehouse: await readInWarehouse(sides.so.id, tx as never),
+      })
       await tx.shoppingSyncLog.update({
         where: { id: sides.row.id },
         data: { status: 'SYNCED', entityId: sides.so.id, errorMessage: 'Linked to a sales order created by hand; handled outside import', syncedAt: new Date() },
       })
-      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, externalOrderId: sides.payload.externalOrderId, recordedStatus: tombstone?.wcStatus ?? sides.payload.status, retiredWithdrawal: retiredTombstones.count > 0 }
+      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, externalOrderId: sides.payload.externalOrderId, retiredWithdrawal: retiredTombstones.count > 0 }
     })
     if (outcome.success) {
-      // A cancellation or withdrawal WooCommerce already holds for the order is surfaced NOW (the live status, else what was recorded), so the order is held
-      // from the warehouse until the operator has seen it and marked it handled. Best effort: a failed read falls back to the recorded status.
+      // The hold row is already committed with the link. Refine it from the LIVE status: a cancel or withdrawal replaces it with the live one; a normal status clears a
+      // "not verified" row; an unreadable order leaves the hold standing for an operator. Best effort by design: the hold is already in place.
       try {
         const { readLiveWcOrder } = await import('./withdrawal')
-        const { surfaceHandLinkedWooStatusChange } = await import('./hand-link')
-        const live = await readLiveWcOrder(outcome.externalOrderId).catch(() => null)
-        await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live?.status ?? outcome.recordedStatus })
+        const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow } = await import('./hand-link')
+        const live = await readLiveWcOrder(outcome.externalOrderId)
+        if (live) {
+          const surfaced = await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live.status })
+          if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId)
+        }
       } catch (surfaceError) {
-        // The link is committed and stays; a later delivery of the WooCommerce order surfaces the change.
-        console.error('wc_hand_link: could not surface the WooCommerce status at link time', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })
+        console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })
       }
       await logActivity({
         userId: input.userId,
@@ -781,7 +797,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         entityId: outcome.orderId,
         tag: 'sync',
         action: 'wc_order_linked_by_hand',
-        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the WooCommerce hold was retired; if WooCommerce still reports a cancellation or withdrawal it is listed under Sync > Exceptions and the order is held from the warehouse until you mark it handled.' : ''}`,
+        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the WooCommerce hold was retired. If WooCommerce reports a cancellation or withdrawal, or its status could not be verified, it is listed under Sync > Exceptions and the order is held from the warehouse until you mark it handled.' : ''}`,
         metadata: { connector: 'woocommerce', externalOrderNumber: outcome.externalOrderNumber },
       }).catch(() => undefined)
     }

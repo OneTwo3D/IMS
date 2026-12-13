@@ -17,19 +17,30 @@ const linkDelegate = {
   findUnique: async () => { calls.push('shoppingOrderLink.findUnique'); return link() },
   findFirst: async () => { calls.push('shoppingOrderLink.findFirst'); return { handLinked, externalOrderId: '920', externalOrderNumber: '920' } },
 }
+const surfaceLog = {
+  findFirst: async () => null,
+  update: async () => { calls.push('surface:update') },
+  create: async () => { calls.push('surface:create') },
+  deleteMany: async () => { calls.push('surface:deleteMany'); return { count: 0 } },
+}
 const forbidden = (name: string) => new Proxy({}, { get: (_t, prop) => { throw new Error(`unexpected database access: ${name}.${String(prop)}`) } })
 const fakeDb = new Proxy({} as Record<string, unknown>, {
   get: (_t, prop) => {
     if (prop === 'shoppingOrderLink') return linkDelegate
     if (prop === 'salesOrder') return { findUnique: async () => { calls.push('salesOrder.findUnique'); return { externalOrderNumber: '920', trackingNumber: null, shippingService: null, shoppingLinks: [{ externalOrderId: '920', externalOrderNumber: '920', handLinked }] } } }
     if (prop === 'then') return undefined
+    // The ONE thing a hand-linked delivery may still write: the operator-facing status row (surfaced or re-armed). Recorded as 'surface:*' and kept out of the
+    // "nothing else touched" assertions below, which are about the ORDER.
+    if (prop === 'shoppingSyncLog') return surfaceLog
+    if (prop === 'wmsOrderPushLink') return { findUnique: async () => null }
+    if (prop === '$transaction') return async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: surfaceLog, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } })
     return forbidden(String(prop))
   },
 })
 
 const fetched: string[] = []
 mock.module('@/lib/db', { namedExports: { db: fakeDb } })
-mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => { calls.push('logActivity') } } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => { calls.push('surface:logActivity') } } })
 mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyCode: async () => 'GBP', resolveBaseCurrencyCode: async () => 'GBP' } })
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
@@ -54,6 +65,9 @@ function creditPayload(overrides: Record<string, unknown> = {}) {
   }
 }
 
+/** What the delivery did to the ORDER side: everything but the status row's own writes. */
+const orderCalls = () => calls.filter((c) => !c.startsWith('surface:'))
+
 function reset(linked = true) {
   calls.length = 0
   fetched.length = 0
@@ -67,7 +81,7 @@ test('the withdrawal wrapper every import route uses answers hand-linked and nev
   const outcome = await importWcOrderGuarded(creditPayload() as never, async () => { ran = true; return { success: true } })
   assert.equal(outcome.outcome, 'hand-linked')
   assert.equal(ran, false)
-  assert.deepEqual(calls, ['shoppingOrderLink.findUnique'], 'only the link was read')
+  assert.deepEqual(orderCalls().filter((c, i, a) => a.indexOf(c) === i), ['shoppingOrderLink.findUnique'], 'only the link was read')
 })
 
 test('the update path writes nothing for the ORIGINAL credit payload, a paid payload and an edited payload: no hold, no receipt, no review', async () => {
@@ -77,7 +91,7 @@ test('the update path writes nothing for the ORIGINAL credit payload, a paid pay
     const outcome = await updateExistingWcOrderFromPayload('so-hand', payload as never, 'pay-1')
     assert.deepEqual(outcome, { blocked: false })
   }
-  assert.deepEqual([...new Set(calls)], ['shoppingOrderLink.findUnique'], 'no transaction, no order read or write, no activity entry (an unexpected access throws)')
+  assert.deepEqual([...new Set(orderCalls())], ['shoppingOrderLink.findUnique'], 'no transaction, no order read or write, no activity entry (an unexpected access throws)')
 })
 
 test('a status change is not applied (no transition, no withdrawal, no fulfilment flow)', async () => {
@@ -85,7 +99,7 @@ test('a status change is not applied (no transition, no withdrawal, no fulfilmen
   const { syncWcOrderStatus } = await import('@/lib/connectors/woocommerce/sync/order-status')
   assert.deepEqual(await syncWcOrderStatus(creditPayload({ status: 'completed' }) as never), { success: true })
   assert.deepEqual(await syncWcOrderStatus(creditPayload({ status: 'pending-wdraw' }) as never), { success: true })
-  assert.deepEqual([...new Set(calls)], ['shoppingOrderLink.findUnique'])
+  assert.deepEqual([...new Set(orderCalls())], ['shoppingOrderLink.findUnique'])
 })
 
 test('a refund is not replayed: the sweep reads nothing from the store, and a single refund delivery is a terminal, handled ending', async () => {
@@ -113,7 +127,7 @@ test('a withdrawal delivery for the order is answered as surfaced (not applied) 
   reset()
   const { applyWithdrawalToLinkedOrder } = await import('@/lib/connectors/woocommerce/sync/withdrawal')
   assert.equal(await applyWithdrawalToLinkedOrder(creditPayload({ status: 'pending-wdraw' }) as never), 'surfaced')
-  assert.deepEqual([...new Set(calls)], ['shoppingOrderLink.findUnique'], 'no hold, no tombstone, nothing else read')
+  assert.deepEqual([...new Set(orderCalls())], ['shoppingOrderLink.findUnique'], 'no hold, no tombstone, nothing else read')
 })
 
 test('IMS never writes to the storefront order of a hand-linked order (completion write-back)', async () => {

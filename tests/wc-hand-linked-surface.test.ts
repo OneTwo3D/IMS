@@ -19,7 +19,7 @@ const tx = {
   shoppingSyncLog: {
     findFirst: async () => existingRow,
     update: async () => undefined,
-    deleteMany: async (a: unknown) => { deleted.push(a) },
+    deleteMany: async (a: unknown) => { deleted.push(a); return { count: 0 } },
     create: async (a: { data: Record<string, unknown> }) => { created.push(a.data) },
   },
 }
@@ -28,6 +28,8 @@ const fakeDb = {
     findUnique: async () => ({ orderId: 'so-hand', handLinked }),
     findFirst: async (a: unknown) => { partialWhere.push(a); return null },
   },
+  wmsOrderPushLink: { findUnique: async () => null },
+  shoppingSyncLog: tx.shoppingSyncLog,
   $transaction: async (fn: (t: typeof tx) => unknown) => fn(tx),
 }
 mock.module('@/lib/db', { namedExports: { db: fakeDb } })
