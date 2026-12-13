@@ -84,6 +84,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     'lib/domain/sales/refund-delete-service.ts': 1,
     // Clears `unearnedReversalParkedAmount` and records `unearnedReversedAmount` (amounts) when an operator confirms the asserted journal a refund's unearned reversal was parked on: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
     'lib/domain/sales/refund-unearned-hold.ts': 2,
+    // Clears `allocationBasisUnresolved` (the refund's own accounting note, built from amounts and journal figures, no customer detail) when an operator's ledger check releases a withheld full refund's Allocated Inventory reversal: pinned all the same.
+    'lib/domain/sales/refund-allocation-release.ts': 1,
   },
 }
 
