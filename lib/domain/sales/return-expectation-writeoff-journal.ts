@@ -2,7 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
 import { queueAccountingSyncTxWithOutcome, readCogsAccountTx, readStockReceiptAccountsTx } from '@/lib/accounting'
-import { postingIsOwed, isShadowedOutcome } from '@/lib/domain/accounting/enqueue-outcome'
+import { postingIsOwed, isShadowedOutcome, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import type { Decimal } from '@/lib/domain/math/decimal'
@@ -25,9 +25,9 @@ export const RETURN_WRITE_OFF_COGS_SOURCE = 'RETURN_WRITE_OFF' as const
 export type WriteOffJournalResult =
   | { kind: 'journalled'; idempotencyKey: string }
   /** Nothing was queued and nothing is owed: the producer hold took it as a shadow. */
-  | { kind: 'shadowed' }
+  | { kind: 'shadowed'; outcome: EnqueueOutcomeLike }
   /** Nothing was queued because the journal type is not switched on (xero_sync_inventory_adjustment). */
-  | { kind: 'not_configured' }
+  | { kind: 'not_configured'; outcome: EnqueueOutcomeLike }
 
 export async function postReturnWriteOffJournalTx(
   tx: Prisma.TransactionClient,
@@ -92,5 +92,7 @@ export async function postReturnWriteOffJournalTx(
   }
   // A refusal is a debt: the units must not be written off without their journal, so the whole transaction rolls back.
   if (postingIsOwed(outcome)) throw new ReturnExpectationError('writeoff_journal_refused')
-  return outcome.reason === 'not-configured' ? { kind: 'not_configured' } : { kind: 'shadowed' }
+  // The posting key the refusal record is filed under (INVENTORY_ADJUSTMENT is keyed per document, scope ''): the outcome may carry none.
+  const withKey: EnqueueOutcomeLike = { ...outcome, posting: outcome.posting ?? { type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff', referenceId: params.keyId, scope: '' } }
+  return outcome.reason === 'not-configured' ? { kind: 'not_configured', outcome: withKey } : { kind: 'shadowed', outcome: withKey }
 }

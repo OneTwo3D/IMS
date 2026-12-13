@@ -28,16 +28,22 @@ import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expec
  * Anything proven that way is NOT "in transit": the panel leaves it out and a write-off of it is refused. Nothing else proves a
  * return (a refund, a restock into an ordinary warehouse, a customer's word).
  *
- * HOW THE PROOF IS READ. Per order and product, a logged returns-inbox row (every status: a logged return is proof, whether or not an
- * operator has booked it yet) proves units for a DOCUMENT only when it belongs to it:
- *   - it was logged on or after the document was created (a parcel received before the refund existed belongs to an earlier return);
- *   - it was not adopted by a refund (an adopted row already settled that refund);
- *   - it was not already used up by an older document of the order (rows are allocated oldest document first, and a row that covered
- *     a document's units, whether they were then received, written off or are still outstanding, covers nothing else), and the units a
- *     restock-at-once refund of the order booked back (RETURN_INBOUND by that SalesOrderRefund) take the earliest rows first.
- * Rules (a) and (b) read the booking the way production records it: a RETURN_INBOUND stock movement that references the document's OWN
- * refund (`SalesOrderRefund`), into a quarantine warehouse or one of type RESTOCK. A booking by another refund is that refund's, not
- * this document's. What a document's allocation covers, less what arrivals cleared and what was written off, is what is still proven.
+ * HOW THE PROOF IS READ. Per order and product, the returns-inbox rows (rule c: a logged return is proof whether or not an operator has booked
+ * it yet) are shared out the way the ARRIVAL shares a parcel out (return-expectation-receipt.ts), so the panel, the write-off and the arrival
+ * always agree on which document owns a parcel:
+ *   1. Rows an older refund used up come out first: the units a restock-at-once refund of the order booked back (RETURN_INBOUND by that
+ *      SalesOrderRefund) take the earliest rows, and every document's RECEIVED units were taken from the RESTOCKED rows (the restock is what
+ *      cleared them). Written-off units take no row: a parcel that turns up after a write-off belongs to whichever document is still open.
+ *   2. What is left of the rows (typically NEW ones that no restock has booked in yet) proves the OPEN documents' outstanding units, oldest
+ *      document first, exactly the order the arrival clears them in. There is NO date fence on these rows: a parcel the warehouse system logged before the
+ *      refund existed (day 0, refund on day 2) proves that refund. Only a row that was already RESTOCKED before the document existed is
+ *      fenced off for it (that restock was the earlier return's, or was adopted by the refund).
+ *   3. A row adopted by a refund (refund_inbox_adoptions) never proves anything: the adoption already settled that refund.
+ * Rules (a) and (b) read the booking the way production writes it. A refund routed in transit books NOTHING itself (refund-service.ts books
+ * RETURN_INBOUND against the SalesOrderRefund only when it restocks at once); the units are booked when the parcel arrives, by the returns-inbox
+ * restock (RETURN_INBOUND, referenceType WmsReturnsInbox, referenceId the inbox row) into the warehouse the operator picked. A row restocked into a
+ * quarantine warehouse or a warehouse of type RESTOCK therefore counts as a returned parcel even where its log line was erased (rule c needs a
+ * non-erased row); the same restock is what clears the document line (qtyReceived), so those units leave the outstanding quantity.
  *
  * WRITE-OFF VALUE. A line's cost snapshot is consumed from the front by arrivals (return-expectation-receipt.ts) and from the
  * BACK by write-offs, so the two never take the same units' cost. The amount journalled is cumulative like the arrival's: the
@@ -157,75 +163,81 @@ const LINE_SELECT = {
 
 export type ProofWarehouseRef = { type?: string | null; name?: string | null; code?: string | null } | null
 
-/** A logged returns-inbox row, as the allocation reads it. `at` is when the parcel reached the warehouse (receivedAt, else when it was logged). */
-export type ProofInboxRow = { id: string; orderId: string | null; productId: string | null; qty: DecimalInput | null; status: string; erasedAt?: Date | null; at: Date }
+/** A returns-inbox row, as the allocation reads it. `at` is when the parcel reached the warehouse (receivedAt, else when it was logged); `restockedAt` is when an operator booked it in (RESTOCKED rows). */
+export type ProofInboxRow = { id: string; orderId: string | null; productId: string | null; qty: DecimalInput | null; status: string; erasedAt?: Date | null; at: Date; restockedAt?: Date | null }
 
-/** A RETURN_INBOUND booking by a refund (referenceType SalesOrderRefund), the way production records a refund's return booking. */
-export type ProofBooking = { orderId: string; refundId: string; productId: string; qty: DecimalInput; toWarehouse: ProofWarehouseRef; refundHasExpectation: boolean }
+/** A RETURN_INBOUND booking by a restock-at-once refund (referenceType SalesOrderRefund): the units that refund booked back itself. */
+export type ProofBooking = { orderId: string; refundId: string; productId: string; qty: DecimalInput }
 
-export type ProofInput = { inboxRows: ProofInboxRow[]; bookings: ProofBooking[] }
+export type ProofInput = {
+  inboxRows: ProofInboxRow[]
+  bookings: ProofBooking[]
+  /** The warehouse each RESTOCKED inbox row was booked into (RETURN_INBOUND, referenceType WmsReturnsInbox), for rules (a) and (b). */
+  inboxBookings?: ReadonlyMap<string, ProofWarehouseRef>
+}
 
 export const proofKey = (orderId: string, productId: string) => `${orderId}\u0000${productId}`
 
 /**
- * Allocate proof to document lines. `lines` is EVERY line of the orders' documents (closed ones too: a received or written-off line
- * has used up the rows that covered it), ordered oldest document first. Returns the units each line has proven back that are still
- * outstanding (not received, not written off). Pure; see the header for the rules.
+ * Allocate proof to document lines. `lines` is EVERY line of the orders' documents (closed ones too: a received line used up the rows its
+ * restock booked), ordered oldest document first. Returns the units each OPEN line has proven back that are still outstanding. Pure; see the
+ * header for the rules.
  */
 export function allocateProofToLines(lines: readonly LineRow[], input: ProofInput): Map<string, Decimal> {
-  type Pooled = { at: Date; id: string; left: Decimal }
+  type Pooled = { at: Date; restockedAt: Date; restocked: boolean; id: string; left: Decimal }
   const pools = new Map<string, Pooled[]>()
   for (const row of input.inboxRows) {
-    if (!row.orderId || !row.productId || row.qty == null || !isLoggedWmsReturnRow(row)) continue
+    if (!row.orderId || !row.productId || row.qty == null) continue
+    const restocked = row.status === 'RESTOCKED'
+    // Rule (c): a logged row. Rules (a)/(b): a row booked into quarantine or a RESTOCK-type warehouse counts even where the log line was erased.
+    const counts = isLoggedWmsReturnRow(row) || (restocked && warehouseBookingProofBasis(input.inboxBookings?.get(row.id) ?? {}) != null)
+    if (!counts) continue
     const key = proofKey(row.orderId, row.productId)
     const pool = pools.get(key) ?? []
-    pool.push({ at: row.at, id: row.id, left: toDecimal(row.qty) })
+    pool.push({ at: row.at, restockedAt: row.restockedAt ?? row.at, restocked, id: row.id, left: toDecimal(row.qty) })
     pools.set(key, pool)
   }
   for (const pool of pools.values()) pool.sort((a, b) => a.at.getTime() - b.at.getTime() || a.id.localeCompare(b.id))
-  const directLeft = new Map<string, Decimal>()
+  // A restock-at-once refund booked its units back itself: they used up the earliest rows and prove nothing for a document.
   for (const booking of input.bookings) {
-    const key = proofKey(booking.orderId, booking.productId)
-    if (!booking.refundHasExpectation) {
-      // A restock-at-once refund booked these units back itself: they used up the earliest logged rows and prove nothing for a document.
-      let toTake = toDecimal(booking.qty)
-      for (const pooled of pools.get(key) ?? []) {
-        if (toTake.lte(0)) break
-        const take = pooled.left.lt(toTake) ? pooled.left : toTake
-        pooled.left = pooled.left.sub(take)
-        toTake = toTake.sub(take)
-      }
-    } else if (warehouseBookingProofBasis(booking.toWarehouse ?? {}) != null) {
-      const directKey = `${booking.refundId}\u0000${booking.productId}`
-      directLeft.set(directKey, (directLeft.get(directKey) ?? toDecimal(0)).add(toDecimal(booking.qty)))
+    let toTake = toDecimal(booking.qty)
+    for (const pooled of pools.get(proofKey(booking.orderId, booking.productId)) ?? []) {
+      if (toTake.lte(0)) break
+      const take = pooled.left.lt(toTake) ? pooled.left : toTake
+      pooled.left = pooled.left.sub(take)
+      toTake = toTake.sub(take)
     }
   }
+  // A row already RESTOCKED before the document existed was an earlier return's (or was adopted by the refund): not this document's.
+  const eligible = (pooled: Pooled, line: LineRow) => pooled.left.gt(0) && !(pooled.restocked && pooled.restockedAt.getTime() < line.expectation.createdAt.getTime())
+  // Pass 1: the units each document RECEIVED were taken from the rows that were restocked, oldest document first.
+  for (const line of lines) {
+    let used = toDecimal(line.qtyReceived)
+    for (const pooled of pools.get(proofKey(line.expectation.orderId, line.productId)) ?? []) {
+      if (used.lte(0)) break
+      if (!pooled.restocked || !eligible(pooled, line)) continue
+      const take = pooled.left.lt(used) ? pooled.left : used
+      pooled.left = pooled.left.sub(take)
+      used = used.sub(take)
+    }
+  }
+  // Pass 2: what is left of the rows (not yet booked in, or booked in after the document existed) proves the OPEN documents' outstanding units, oldest first (the arrival's order).
   const out = new Map<string, Decimal>()
   for (const line of lines) {
-    const pool = pools.get(proofKey(line.expectation.orderId, line.productId)) ?? []
-    let want = toDecimal(line.qty)
+    out.set(line.id, toDecimal(0))
+    if (!(OPEN_STATUSES as readonly string[]).includes(line.expectation.status)) continue
+    const outstandingRaw = subtractMoney(subtractMoney(line.qty, line.qtyReceived), line.qtyWrittenOff)
+    let want = outstandingRaw.gt(0) ? outstandingRaw : toDecimal(0)
     let covered = toDecimal(0)
-    for (const pooled of pool) {
+    for (const pooled of pools.get(proofKey(line.expectation.orderId, line.productId)) ?? []) {
       if (want.lte(0)) break
-      if (pooled.left.lte(0) || pooled.at.getTime() < line.expectation.createdAt.getTime()) continue
+      if (!eligible(pooled, line)) continue
       const take = pooled.left.lt(want) ? pooled.left : want
       pooled.left = pooled.left.sub(take)
       want = want.sub(take)
       covered = covered.add(take)
     }
-    const directKey = `${line.expectation.refundId}\u0000${line.productId}`
-    const direct = directLeft.get(directKey) ?? toDecimal(0)
-    if (want.gt(0) && direct.gt(0)) {
-      const take = direct.lt(want) ? direct : want
-      directLeft.set(directKey, direct.sub(take))
-      covered = covered.add(take)
-    }
-    const outstandingRaw = subtractMoney(subtractMoney(line.qty, line.qtyReceived), line.qtyWrittenOff)
-    const outstanding = outstandingRaw.gt(0) ? outstandingRaw : toDecimal(0)
-    // Units the rows covered, less those arrivals already cleared: what is left proves outstanding units (a parcel that turns up after a
-    // partial write-off is matched by its restock to the units still outstanding, so it proves those, never a later document's).
-    const unaccounted = covered.sub(toDecimal(line.qtyReceived))
-    out.set(line.id, unaccounted.lte(0) ? toDecimal(0) : unaccounted.lt(outstanding) ? unaccounted : outstanding)
+    out.set(line.id, covered)
   }
   return out
 }
@@ -235,29 +247,44 @@ async function loadProof(client: Client, lines: readonly LineRow[]): Promise<Map
   const orderIds = [...new Set(lines.map((line) => line.expectation.orderId))]
   const productIds = [...new Set(lines.map((line) => line.productId))]
   const warehouseSelect = { select: { type: true, name: true, code: true } } as const
+  // Only refunds that restocked AT ONCE book a RETURN_INBOUND against themselves; a refund with a return document books nothing until the parcel arrives.
   const refunds = await client.salesOrderRefund.findMany({
-    where: { orderId: { in: orderIds } },
-    select: { id: true, orderId: true, returnExpectation: { select: { id: true } } },
+    where: { orderId: { in: orderIds }, returnExpectation: { is: null } },
+    select: { id: true, orderId: true },
   })
   const refundById = new Map(refunds.map((refund) => [refund.id, refund]))
   const [inboxRows, movements] = await Promise.all([
     client.wmsReturnsInbox.findMany({
-      where: { orderId: { in: orderIds }, productId: { in: productIds }, refundAdoptions: { none: {} }, ...LOGGED_WMS_RETURN_ROW_FILTER },
-      select: { id: true, orderId: true, productId: true, qty: true, status: true, erasedAt: true, receivedAt: true, createdAt: true },
+      // Logged rows (rule c) and restocked rows (their booking may prove them under rules a/b even where the log line was erased).
+      where: { orderId: { in: orderIds }, productId: { in: productIds }, refundAdoptions: { none: {} }, OR: [LOGGED_WMS_RETURN_ROW_FILTER, { status: 'RESTOCKED' }] },
+      select: { id: true, orderId: true, productId: true, qty: true, status: true, erasedAt: true, receivedAt: true, createdAt: true, resolvedAt: true },
     }),
     client.stockMovement.findMany({
       where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) }, productId: { in: productIds } },
-      select: { referenceId: true, productId: true, qty: true, toWarehouse: warehouseSelect },
+      select: { referenceId: true, productId: true, qty: true },
     }),
   ])
+  const restockedIds = inboxRows.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
+  const inboxMovements = restockedIds.length === 0 ? [] : await client.stockMovement.findMany({
+    where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: restockedIds } },
+    select: { referenceId: true, toWarehouse: warehouseSelect },
+  })
+  const inboxBookings = new Map<string, ProofWarehouseRef>()
+  for (const movement of inboxMovements) {
+    if (!movement.referenceId) continue
+    // A row booked into several warehouses counts once any of them is a proof warehouse.
+    const known = inboxBookings.get(movement.referenceId)
+    if (!known || warehouseBookingProofBasis(known ?? {}) == null) inboxBookings.set(movement.referenceId, movement.toWarehouse)
+  }
   const bookings: ProofBooking[] = movements.flatMap((movement) => {
     const refund = movement.referenceId ? refundById.get(movement.referenceId) : undefined
     if (!refund) return []
-    return [{ orderId: refund.orderId, refundId: refund.id, productId: movement.productId, qty: movement.qty, toWarehouse: movement.toWarehouse, refundHasExpectation: refund.returnExpectation != null }]
+    return [{ orderId: refund.orderId, refundId: refund.id, productId: movement.productId, qty: movement.qty }]
   })
   return allocateProofToLines(lines, {
-    inboxRows: inboxRows.map((row) => ({ id: row.id, orderId: row.orderId, productId: row.productId, qty: row.qty, status: row.status, erasedAt: row.erasedAt, at: row.receivedAt ?? row.createdAt })),
+    inboxRows: inboxRows.map((row) => ({ id: row.id, orderId: row.orderId, productId: row.productId, qty: row.qty, status: row.status, erasedAt: row.erasedAt, at: row.receivedAt ?? row.createdAt, restockedAt: row.resolvedAt })),
     bookings,
+    inboxBookings,
   })
 }
 
@@ -502,6 +529,7 @@ export function describeWriteOffRefusal(code: ReturnExpectationError['code']): s
     case 'writeoff_request_key_reused': return 'This confirmation was already used for a different return document. Reopen the dialog and confirm again.'
     case 'writeoff_accounts_not_configured': return 'The Stock in Transit or Cost of goods sold account is not mapped, so the write-off journal cannot be posted. Nothing was written off.'
     case 'writeoff_journal_not_configured': return 'The inventory adjustment journal is switched off in the accounting settings, so the write-off journal cannot be posted and the value would stay in Stock in Transit. Switch it on, then write the units off. Nothing was written off.'
+    case 'writeoff_journal_held': return 'The inventory adjustment journal is held (another writer owns it right now), so the journal that moves this value out of Stock in Transit cannot be posted. Nothing was written off or received; try again once the hold has ended.'
     case 'writeoff_journal_refused': return 'The accounting system refused the write-off journal. Nothing was written off; try again once the cause is cleared.'
     case 'awaiting_accounting': return 'Accounting is off or another ledger is active than the one this refund posted to, so the write-off cannot be posted. Nothing was written off.'
     case 'awaiting_refund_journal': return 'The refund journal that put these goods in transit is not queued or proven yet, so the write-off is held. Nothing was written off.'
@@ -619,15 +647,9 @@ export async function writeOffReturnExpectationTx(
           connector: mode.connector,
         })
         const cleared = await tx.returnExpectation.findUniqueOrThrow({ where: { id: expectation.id }, select: { transitClearedAmount: true } })
-        if (compareDecimal(cleared.transitClearedAmount, expectation.transitClearedAmount) === 0) {
-          await tx.activityLog.create({
-            data: {
-              entityType: 'SALES_ORDER', entityId: expectation.refundId, action: 'return_expectation_arrival_catchup_not_journalled', tag: 'accounting', level: 'ERROR',
-              description: `The closing write-off could not post the inventory value of units of ${expectation.reference} that arrived earlier without a journal. ${owedInventory.toFixed(2)} stays in Stock in Transit until it is posted by hand (DR Inventory / CR Stock in Transit).`,
-              metadata: { expectationId: expectation.id, writeOffId, amount: owedInventory.toFixed(2) },
-            },
-          })
-        }
+        // The catch-up took no journal (a shadow): closing the document now would strand the arrived units' value in Stock in Transit for good, because a closed document can
+        // never be reached by an arrival or a write-off again. Refuse; nothing is written, and the operator retries once the hold ends.
+        if (compareDecimal(cleared.transitClearedAmount, expectation.transitClearedAmount) === 0) throw new ReturnExpectationError('writeoff_journal_held')
       }
     }
     const cents = closes
@@ -672,11 +694,15 @@ export async function writeOffReturnExpectationTx(
       } else if (posted.kind === 'not_configured') {
         // The journal type is switched off: accepting the write-off would close units whose value nothing can ever move out of transit.
         throw new ReturnExpectationError('writeoff_journal_not_configured')
+      } else if (closes) {
+        // A shadow on the CLOSING write-off: the document would close with the rest of its value still in Stock in Transit, and a closed document is out of
+        // reach of every later arrival and write-off. Refuse instead (nothing is written); the write-off can be repeated once the hold has ended.
+        throw new ReturnExpectationError('writeoff_journal_held')
       } else {
         await tx.activityLog.create({
           data: {
             entityType: 'SALES_ORDER', entityId: expectation.refundId, action: 'return_expectation_writeoff_not_journalled', tag: 'accounting', level: 'WARNING',
-            description: 'Units of a return were written off but the ledger took no entry for it (the posting is held by the outbound writer switch), so no write-off journal was sent. The next arrival or write-off that closes the document posts what is still owed.',
+            description: 'Units of a return were written off but the ledger took no entry for it (the posting is held by the outbound writer switch), so no write-off journal was sent. The document is still open: the arrival or write-off that closes it posts what is still owed.',
             metadata: { expectationId: expectation.id, writeOffId },
           },
         })

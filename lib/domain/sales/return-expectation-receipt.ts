@@ -11,7 +11,9 @@ import {
   readStockReceiptAccountsTx,
 } from '@/lib/accounting'
 import { LEDGER_STANDING_SELECT, ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
-import { postingIsOwed, isShadowedOutcome } from '@/lib/domain/accounting/enqueue-outcome'
+import { postingIsOwed, isShadowedOutcome, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
+import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { withSavepoint } from '@/lib/db/savepoint'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { compareDecimal, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { deriveReturnExpectationStatus } from '@/lib/domain/workflows/return-expectation-state'
@@ -328,6 +330,9 @@ export async function receiveReturnAgainstExpectationsTx(
     const closes = status === 'RECEIVED' || status === 'WRITTEN_OFF'
     const postedCents = roundQuantity(expectation.transitDebitBase, 2)
     const writtenOffTarget = roundQuantity(writtenOff, 2)
+    // The part of the written-off value the catch-up could not journal. It is LEFT OUT of the sub-ledger residue below, so the document's transit
+    // sub-ledger keeps showing it in transit exactly as the GL still holds it.
+    let unjournalledCogs = toDecimal(0)
     if (closes) {
       const owedCogs = subtractMoney(writtenOffTarget, expectation.transitWrittenOffAmount)
       if (compareDecimal(owedCogs, 0) > 0) {
@@ -339,13 +344,21 @@ export async function receiveReturnAgainstExpectationsTx(
           journalDate: businessDateYmd(params.arrivedAt),
           connector: mode.connector,
         })
-        if (catchUp.kind !== 'journalled') {
-          await tx.activityLog.create({
-            data: {
-              entityType: 'SALES_ORDER', entityId: expectation.refundId, action: 'return_expectation_writeoff_catchup_not_journalled', tag: 'accounting', level: 'ERROR',
-              description: `The closing arrival could not post the cost of sales for units of ${expectation.reference} that were written off earlier without a journal (${catchUp.kind === 'not_configured' ? 'the inventory adjustment journal is not switched on' : 'the posting is held by the outbound writer switch'}). ${owedCogs.toFixed(2)} stays in Stock in Transit until it is posted by hand (DR Cost of goods sold / CR Stock in Transit).`,
-              metadata: { expectationId: expectation.id, inboxId: params.inboxId, amount: owedCogs.toFixed(2) },
-            },
+        // The journal type is switched off: refuse the arrival like the write-off is refused (nothing is written; the operator restocks again once it is on).
+        if (catchUp.kind === 'not_configured') throw new ReturnExpectationError('writeoff_journal_not_configured')
+        if (catchUp.kind === 'shadowed') {
+          unjournalledCogs = owedCogs
+          await reportPostingNotQueued({
+            entityType: 'SALES_ORDER',
+            entityId: expectation.refundId,
+            action: 'return_expectation_writeoff_catchup_not_journalled',
+            kind: 'return_writeoff_journal',
+            posting: `the cost of sales (${owedCogs.toFixed(2)}) for units of ${expectation.reference} that were written off earlier without a journal`,
+            committed: 'the returned parcel is booked in and the document is closed, but the written-off value still sits in Stock in Transit (the document\'s transit sub-ledger keeps showing it open, matching the ledger)',
+            remedy: `${owedCogs.toFixed(2)} stays in Stock in Transit because the inventory adjustment writer is held. Do NOT post a bare DR Cost of goods sold / CR Stock in Transit by hand: IMS records a COGS sub-ledger row with its own journal, and a journal without one makes the COGS reconciliation go critical. Ask IMS support to post this clearing together with its sub-ledger rows once the hold has ended, and mark this handled only after that.`,
+            outcome: catchUp.outcome,
+            metadata: { expectationId: expectation.id, inboxId: params.inboxId, amount: owedCogs.toFixed(2), chartConnector: mode.connector },
+            inTransaction: { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
           })
         }
       }
@@ -367,7 +380,7 @@ export async function receiveReturnAgainstExpectationsTx(
         },
         _sum: { baseDelta: true },
       })
-      subledgerBase = subtractMoney(expectation.transitDebitBase, subtractMoney(0, prior._sum.baseDelta ?? 0))
+      subledgerBase = subtractMoney(subtractMoney(expectation.transitDebitBase, subtractMoney(0, prior._sum.baseDelta ?? 0)), unjournalledCogs)
     }
     if (compareDecimal(cents, 0) <= 0) {
       // The closing arrival has no cent left to journal (earlier arrivals already cleared the posted amount): no

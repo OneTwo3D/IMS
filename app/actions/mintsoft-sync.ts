@@ -6107,6 +6107,12 @@ export async function restockMintsoftReturnInboxItem(
         error: 'This return is held: the refund it belongs to has not been valued yet (its accounting is still being staged). Nothing was restocked. Try again once the refund has been valued; nothing retries this automatically.',
       }
     }
+    if (error instanceof ReturnExpectationError && (error.code === 'writeoff_journal_not_configured' || error.code === 'writeoff_journal_held' || error.code === 'writeoff_journal_refused' || error.code === 'writeoff_accounts_not_configured')) {
+      return {
+        success: false,
+        error: 'This return closes a return document that has written-off units, and the cost-of-sales journal for them cannot be posted right now (the inventory adjustment journal is switched off or held, or the Cost of goods sold / Stock in Transit account is not mapped, or the accounting system refused it). Nothing was restocked. Clear that, then restock again.',
+      }
+    }
     return {
       success: false,
       error: error instanceof Error ? error.message : 'Failed to restock Mintsoft return.',
