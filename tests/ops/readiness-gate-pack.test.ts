@@ -10,7 +10,7 @@ import { decideVerdict, type CheckResult } from '../../lib/ops/readiness-gate.ts
 import { PACK_CADENCE_MAX_AGE_MS, PACK_ITEM_IDS, getPackItem, itemApplicability, type PackItemId } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
 import type { ItemInput } from '../../lib/reconciliation-pack/report.ts'
-import { APPLY_RUN, APPLY_SYSTEM_ID, ALL_CONSTRAINTS, DAY, GATE_BUILD, GATE_BINDING, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenApplyReport, greenRehearsal, packPass, packRecord, packStreams } from '../helpers/readiness-gate-fixtures.ts'
+import { APPLY_RUN, APPLY_SYSTEM_ID, ALL_CONSTRAINTS, DAY, GATE_BUILD, GATE_ARTEFACT, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenApplyReport, greenRehearsal, packPass, packRecord, packStreams } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
 
 /**
@@ -278,8 +278,7 @@ function gateDeps(over: Partial<GateDeps> = {}): GateDeps {
     runScript: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false }),
     readPackageScripts: () => ({}),
     readBuildIdentity: () => GATE_BUILD,
-    readArtefactIdentity: () => GATE_BINDING.artefact as never,
-    readConfigIdentity: () => GATE_BINDING.config,
+    readServedDeployment: () => ({ artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }),
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),

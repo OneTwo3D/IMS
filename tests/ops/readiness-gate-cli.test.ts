@@ -8,7 +8,7 @@ import { verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { READINESS_GATE_EXIT_CODES } from '../../lib/ops/readiness-gate-constants.ts'
 import type { GateDeps } from '../../lib/ops/readiness-gate-collect.ts'
 import { parseGateArgs, runReadinessGate } from '../../scripts/readiness-gate.ts'
-import { ALL_CONSTRAINTS, GATE_BUILD, GATE_BINDING, NOW, acceptanceText, cleanInvariant, cleanOutbound, greenRehearsal, validAcceptance, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
+import { ALL_CONSTRAINTS, GATE_BUILD, GATE_ARTEFACT, NOW, acceptanceText, cleanInvariant, cleanOutbound, greenRehearsal, validAcceptance, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
 
 const ROOT = process.cwd()
@@ -34,8 +34,7 @@ function deps(overrides: Partial<GateDeps> = {}): GateDeps {
     runScript: async () => ({ exitCode: 0, stdout: '', stderr: '', timedOut: false }),
     readPackageScripts: () => ({}),
     readBuildIdentity: () => GATE_BUILD,
-    readArtefactIdentity: () => GATE_BINDING.artefact as never,
-    readConfigIdentity: () => GATE_BINDING.config,
+    readServedDeployment: () => ({ artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }),
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),

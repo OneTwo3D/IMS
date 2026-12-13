@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto'
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, readConfigIdentity } from '../../lib/ops/config-identity.ts'
-import { ARTEFACT_IDENTITY_TEXT, compareArtefactIdentity, readArtefactIdentity, type ArtefactDeps } from '../../lib/ops/artefact-identity.ts'
+import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, parseConfigFile, readConfigIdentity, renderConfigFile } from '../../lib/ops/config-identity.ts'
+import { compareRelease, dockerChildEnv, parseContainerEnv, readServedDeployment, type DeploymentDeps } from '../../lib/ops/artefact-identity.ts'
 import { rehearsalWriterUids, verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { readNewestRehearsal } from '../../lib/ops/readiness-gate-collect.ts'
 import { assessRehearsalReport } from '../../lib/ops/readiness-gate.ts'
 import { scratchRoot } from '../helpers/scratch-root'
+import { type GateBinding } from '../../lib/ops/readiness-gate.ts'
 import { GATE_ARTEFACT, GATE_BINDING, GATE_BUILD, GATE_CONFIG, NOW, greenRehearsal } from '../helpers/readiness-gate-fixtures.ts'
 
 const SECRET_NAME = /SECRET|PASSWORD|TOKEN|DATABASE_URL|_KEY|CREDENTIAL|PRIVATE/i
@@ -27,7 +28,8 @@ test('config identity: digest is stable, ignores key order and everything not on
   assert.equal(readConfigIdentity({ FILE_SCAN_MODE: 'disabled', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all', IMS_INSTANCE_ROLE: 'production' }).digest, a.digest)
   assert.equal(readConfigIdentity({ ...env, DATABASE_URL: 'postgres://u:pw@h/db', AUTH_SECRET: 'zzz', UNRELATED: '1' }).digest, a.digest, 'secrets and unlisted keys do not enter the digest')
   const serialised = JSON.stringify(readConfigIdentity({ ...env, DATABASE_URL: 'postgres://u:sekrit@h/db' }))
-  assert.ok(!serialised.includes('sekrit') && !serialised.includes('production'), 'no value appears in the record')
+  assert.ok(!serialised.includes('sekrit') && !serialised.includes('postgres'), 'an unlisted (secret) key never reaches the record, not even hashed')
+  assert.ok(!serialised.includes('production'), 'no value is stored in the clear (the per-key hashes of low-entropy values are NOT confidential: the keys must stay non-sensitive)')
   assert.equal(isConfigIdentity(a), true)
   assert.notEqual(readConfigIdentity({ ...env, IMS_INSTANCE_ROLE: 'stage' }).digest, a.digest)
   assert.notEqual(readConfigIdentity({ ...env, FILE_SCAN_MODE: '' }).digest, readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }).digest, 'empty and unset differ')
@@ -46,74 +48,123 @@ test('config identity: comparison names the differing keys, not their values; ab
   assert.equal(kindOf({ digest: 'x', keys: {} }), 'malformed')
 })
 
-function fakeDeps(files: Record<string, string>, containers: Record<string, string | Error>): ArtefactDeps & { dockerCalls: string[][] } {
+const SHA_A = 'a'.repeat(40)
+const SHA_B = 'b'.repeat(40)
+type Container = { running?: boolean; image?: string; release?: string | Error; buildId?: string | Error; env?: string[] | Error }
+
+function fakeDeps(files: Record<string, string>, containers: Record<string, Container>, header: string | null): DeploymentDeps & { dockerCalls: string[][] } {
   const dockerCalls: string[][] = []
   return {
     dockerCalls,
     exists: (file) => Object.keys(files).some((name) => name === file || name.startsWith(`${file}/`)),
     readFile: (file) => { if (!(file in files)) throw new Error(`ENOENT ${file}`); return files[file]! },
+    headerSlot: () => header,
+    processEnv: () => ({ IMS_INSTANCE_ROLE: 'stage', DATABASE_URL: 'postgres://secret' }),
     docker: (args) => {
       dockerCalls.push(args)
-      const answer = containers[args[1]!]
-      if (answer === undefined) throw new Error(`No such container: ${args[1]}\nmore`)
-      if (answer instanceof Error) throw answer
-      return answer
+      const name = args[args[0] === 'inspect' ? 3 : 1]!.replace(/^ims-/, '')
+      const c = containers[name]
+      if (!c) throw new Error(`No such container: ims-${name}\nmore`)
+      const val = (v: string | Error | string[] | undefined, fallback: string): string => { if (v instanceof Error) throw v; return Array.isArray(v) ? JSON.stringify(v) : (v ?? fallback) }
+      if (args[0] === 'inspect') {
+        if (args[2] === '{{.State.Running}}') return `${c.running ?? true}\n`
+        if (args[2] === '{{.Config.Image}}') return `ghcr.io/x/ims:${c.image ?? SHA_A}\n`
+        return val(c.env, '[]')
+      }
+      return args[3] === '/app/RELEASE_SHA' ? val(c.release, SHA_A) : val(c.buildId, 'Xk3pQ9aLmN2vB7')
     },
   }
 }
+const CURRENT = { '/d/current': `${SHA_A} blue\n` }
+const read = (deps: DeploymentDeps) => readServedDeployment({ repoRoot: '/r', deployDir: '/d' }, deps)
 
-test('artefact identity: reads the BUILD_ID of the slot deploy/current names, from inside the container', () => {
-  const sha = 'c'.repeat(40)
-  const deps = fakeDeps({ '/d/current': `${sha} green\n` }, { 'ims-green': 'GreenBuild42\n', 'ims-blue': 'OldBuild00\n' })
-  assert.deepEqual(readArtefactIdentity({ repoRoot: '/r', deployDir: '/d' }, deps), { source: 'slot', slot: 'green', release: sha, buildId: 'GreenBuild42' })
-  assert.deepEqual(deps.dockerCalls, [['exec', 'ims-green', 'cat', '/app/.next/BUILD_ID']])
+test('served deployment: reads release, BUILD_ID and ONLY the listed environment keys from the serving container', () => {
+  const env = ['PATH=/usr/bin', 'DATABASE_URL=postgres://u:sekrit@h/db', 'AUTH_SECRET=zzz', 'IMS_INSTANCE_ROLE=production', 'XERO_ALLOWED_TENANT_NAMES=OneTwo3D Ltd', 'FILE_SCAN_MODE=a=b']
+  const deps = fakeDeps(CURRENT, { blue: { env } }, 'blue')
+  const served = read(deps)
+  assert.deepEqual(served.artefact, { source: 'slot', slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7' })
+  assert.deepEqual(served.env, { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'OneTwo3D Ltd', FILE_SCAN_MODE: 'a=b' }, 'literal values, split at the first =, secrets dropped')
+  assert.ok(deps.dockerCalls.every((call) => call[0] === 'inspect' || (call[0] === 'exec' && call[2] === 'cat')))
 })
 
-test('artefact identity: a deploy host never falls back to the checkout or the other slot', () => {
-  const sha = 'c'.repeat(40)
-  const files = { '/d/current': `${sha} blue\n`, '/r/.next/BUILD_ID': 'CheckoutBuild1' }
-  assert.throws(() => readArtefactIdentity({ repoRoot: '/r', deployDir: '/d' }, fakeDeps(files, { 'ims-green': 'Other123' })), /ims-blue/)
-  assert.throws(() => readArtefactIdentity({ repoRoot: '/r', deployDir: '/d' }, fakeDeps(files, { 'ims-blue': '<html>not an id</html>' })), /does not hold a build id/)
-  assert.throws(() => readArtefactIdentity({ repoRoot: '/r', deployDir: '/d' }, fakeDeps({ '/d/current': 'garbage' }, {})), /does not hold/)
-  assert.throws(() => readArtefactIdentity({ repoRoot: '/r', deployDir: '/d' }, fakeDeps({ '/d/previous': 'x' }, {})), /cannot be read/)
+test('served deployment: slot disagreement, stopped container, tag mismatch, missing or wrong release are all refused', () => {
+  const ok = { blue: {} }
+  assert.throws(() => read(fakeDeps({ '/d/current': `${SHA_A} green\n` }, { green: {}, blue: {} }, 'blue')), /nginx serves the blue slot but .* names green/)
+  assert.throws(() => read(fakeDeps(CURRENT, ok, null)), /does not report a serving slot/)
+  assert.throws(() => read(fakeDeps(CURRENT, ok, 'none')), /does not report a serving slot/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { running: false } }, 'blue')), /not running/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { image: SHA_B } }, 'blue')), /image tag b+, but .* records a+/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { release: new Error('cat: No such file') } }, 'blue')), /built before the release sha was baked in/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { release: '' } }, 'blue')), /does not hold a full commit sha/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { release: SHA_B } }, 'blue')), /carries release b+ inside, but its image tag is a+/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { buildId: '<html>' } }, 'blue')), /does not hold a build id/)
+  assert.throws(() => read(fakeDeps(CURRENT, { blue: { env: new Error('boom') } }, 'blue')), /environment of ims-blue could not be read/)
+  assert.throws(() => read(fakeDeps({ '/d/current': 'garbage' }, ok, 'blue')), /does not hold/)
+  assert.throws(() => read(fakeDeps({ '/d/previous': 'x' }, ok, 'blue')), /cannot be read/)
+  assert.doesNotThrow(() => read(fakeDeps(CURRENT, ok, 'blue')), 'control')
 })
 
-test('artefact identity: without a deploy directory the checkout .next/BUILD_ID is read, and absence is an error', () => {
-  const deps = fakeDeps({ '/r/.next/BUILD_ID': 'CheckoutBuild1\n' }, {})
-  assert.deepEqual(readArtefactIdentity({ repoRoot: '/r', deployDir: '/nodeploy' }, deps), { source: 'checkout', slot: null, release: null, buildId: 'CheckoutBuild1' })
-  assert.throws(() => readArtefactIdentity({ repoRoot: '/r2', deployDir: '/nodeploy' }, fakeDeps({}, {})), /no built artefact/)
+test('served deployment: without a deploy directory the checkout BUILD_ID and the process listed keys stand in (no release)', () => {
+  const served = readServedDeployment({ repoRoot: '/r', deployDir: '/nodeploy' }, fakeDeps({ '/r/.next/BUILD_ID': 'CheckoutBuild1\n' }, {}, null))
+  assert.deepEqual(served.artefact, { source: 'checkout', slot: null, release: null, buildId: 'CheckoutBuild1' })
+  assert.deepEqual(served.env, { IMS_INSTANCE_ROLE: 'stage' }, 'only listed keys of the process environment')
+  assert.throws(() => readServedDeployment({ repoRoot: '/r2', deployDir: '/nodeploy' }, fakeDeps({}, {}, null)), /no built artefact/)
+  assert.equal(compareRelease('c'.repeat(40), served.artefact), null, 'nothing to compare against a checkout')
 })
 
-test('artefact identity: comparison is on the build id; slot swap is the same artefact, another id is not', () => {
-  assert.deepEqual(compareArtefactIdentity({ ...GATE_ARTEFACT }, GATE_ARTEFACT), { ok: true })
-  assert.deepEqual(compareArtefactIdentity({ ...GATE_ARTEFACT, slot: 'green' }, GATE_ARTEFACT), { ok: true })
-  const other = compareArtefactIdentity({ ...GATE_ARTEFACT, buildId: 'AnotherBuild9' }, GATE_ARTEFACT)
-  assert.equal(other.ok, false)
-  assert.match(JSON.stringify(other), /AnotherBuild9.*not the deployed Xk3pQ9aLmN2vB7/)
-  assert.equal(compareArtefactIdentity(undefined, GATE_ARTEFACT).ok, false)
-  assert.equal(compareArtefactIdentity({ buildId: 'x' }, GATE_ARTEFACT).ok, false)
-  assert.match(JSON.stringify(compareArtefactIdentity(null, GATE_ARTEFACT)), new RegExp(ARTEFACT_IDENTITY_TEXT.absent.slice(0, 30)))
+test('release comparison: the rehearsed commit must be the release the container was built from', () => {
+  const slot = { source: 'slot' as const, slot: 'blue' as const, release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7' }
+  assert.equal(compareRelease(SHA_A, slot), null)
+  assert.match(compareRelease(SHA_B, slot)!, /source commit b+, but the serving container was built from release a+/)
+  assert.ok(compareRelease(undefined, slot))
+  assert.ok(compareRelease('abc', slot))
 })
 
-test('the gate refuses a report whose artefact or configuration differs from the deployment, naming what differs', () => {
-  const run = (over: Parameters<typeof greenRehearsal>[0], binding = GATE_BINDING) => assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(over), location: '/x' }, NOW, GATE_BUILD, binding)
+test('docker child environment passes the docker client settings through and nothing else', () => {
+  const env = dockerChildEnv({ PATH: '/bin', HOME: '/root', DOCKER_HOST: 'unix:///run/user/1/docker.sock', DOCKER_CONTEXT: 'c', DOCKER_CONFIG: '/x', XDG_RUNTIME_DIR: '/run/user/1', DATABASE_URL: 'postgres://secret', AUTH_SECRET: 's' })
+  assert.deepEqual(Object.keys(env).sort(), ['DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_HOST', 'HOME', 'PATH', 'XDG_RUNTIME_DIR'])
+})
+
+test('container environment parsing keeps the listed keys and drops the rest', () => {
+  assert.deepEqual(parseContainerEnv(JSON.stringify(['A=1', 'IMS_INSTANCE_ROLE=production', 'XERO_REQUIRE_DEMO_ORG='])), { IMS_INSTANCE_ROLE: 'production', XERO_REQUIRE_DEMO_ORG: '' })
+  assert.throws(() => parseContainerEnv('{}'), /list of KEY=value/)
+})
+
+test('config file: literal round trip, listed keys only, a foreign or duplicated key refused', () => {
+  const env = { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'A $B `c` "d"', AUTH_SECRET: 'x' }
+  const text = renderConfigFile(env)
+  assert.ok(!text.includes('AUTH_SECRET'))
+  assert.deepEqual(parseConfigFile(text), { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'A $B `c` "d"' })
+  assert.throws(() => parseConfigFile('DATABASE_URL=x\n'), /not one of the keys/)
+  assert.throws(() => parseConfigFile('IMS_INSTANCE_ROLE=a\nIMS_INSTANCE_ROLE=b\n'), /twice/)
+  assert.throws(() => parseConfigFile('garbage\n'), /not KEY=value/)
+  assert.equal(readConfigIdentity(parseConfigFile(text)).digest, readConfigIdentity(env).digest, 'the export digests the same as the container env it came from')
+})
+
+test('the gate refuses: release sha mismatch, container env differing from the rehearsed config, unreadable deployment; the control passes', () => {
+  const run = (over: Parameters<typeof greenRehearsal>[0], binding: GateBinding = GATE_BINDING) => assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(over), location: '/x' }, NOW, GATE_BUILD, binding)
+  const deployed = GATE_BINDING.deployment as { artefact: typeof GATE_ARTEFACT; config: typeof GATE_CONFIG }
   assert.equal(run({}).kind, 'pass', 'control')
-  const otherArtefact = run({ artefact: { ...GATE_ARTEFACT, buildId: 'RehearsedBuild7' } })
-  assert.equal(otherArtefact.kind, 'fail')
-  assert.match(JSON.stringify(otherArtefact), /RehearsedBuild7.*Xk3pQ9aLmN2vB7/)
-  assert.equal(run({ artefact: null }).kind, 'fail')
-  assert.match(JSON.stringify(run({ artefact: null })), /no build artefact identity/)
-  const changedConfig = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero' })
-  const cfg = run({}, { ...GATE_BINDING, config: changedConfig })
+  // The deployed image was built from another commit than the one rehearsed (and than the checkout the rehearsal ran in).
+  const otherRelease = run({}, { deployment: { ...deployed, artefact: { ...GATE_ARTEFACT, release: SHA_B } } })
+  assert.equal(otherRelease.kind, 'fail')
+  assert.match(JSON.stringify(otherRelease), /source commit a+, but the serving container was built from release b+/)
+  // Same release and BUILD_ID, but the container's environment is not the one rehearsed with.
+  const containerEnv = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero', XERO_ACCOUNTING_OUTBOX_ENABLED: 'true' })
+  const cfg = run({}, { deployment: { ...deployed, config: containerEnv } })
   assert.equal(cfg.kind, 'fail')
-  assert.match(JSON.stringify(cfg), /PRODUCER_HOLD_ENFORCED_DESTINATIONS/)
+  assert.match(JSON.stringify(cfg), /SERVING container's environment in PRODUCER_HOLD_ENFORCED_DESTINATIONS, XERO_ACCOUNTING_OUTBOX_ENABLED/)
+  assert.doesNotMatch(JSON.stringify(cfg), /IMS_INSTANCE_ROLE|"xero"|true/)
   assert.equal(run({ config: undefined as never }).kind, 'fail')
-  assert.equal(run({ schemaVersion: 2 as never }).kind, 'fail')
+  assert.match(JSON.stringify(run({ config: undefined as never })), /no configuration digest/)
   assert.match(JSON.stringify(run({ schemaVersion: 2 as never })), /predates the build artefact and configuration binding/)
-  const unreadable = run({}, { ...GATE_BINDING, artefact: { unreadable: 'container ims-blue is not running' } })
+  // A rehearsal on an all-unset environment does not pass against a container that sets the keys (the shell-vs-shell hole).
+  const unset = run({ config: readConfigIdentity({}) })
+  assert.equal(unset.kind, 'fail')
+  // The served slot cannot be established (served slot differs from deploy/current, docker down, ...): UNREADABLE, never a pass.
+  const unreadable = run({}, { deployment: { unreadable: 'nginx serves the blue slot but /srv/ims/deploy/current names green' } })
   assert.equal(unreadable.kind, 'unreadable')
-  assert.match(JSON.stringify(unreadable), /container ims-blue is not running/)
-  assert.equal(GATE_CONFIG.digest.length, 64)
+  assert.match(JSON.stringify(unreadable), /nginx serves the blue slot/)
 })
 
 // ---- report authenticity: who could have written it ----

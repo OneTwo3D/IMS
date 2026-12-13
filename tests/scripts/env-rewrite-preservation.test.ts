@@ -935,7 +935,8 @@ test('re-run: the decoder is bounded, and a value still decodable at the bound i
 
 /** Environment variables read by the code that a re-run deliberately does NOT carry, each with the reason. */
 const NOT_CARRIED: Record<string, string> = {
-  IMS_DEPLOY_DIR: 'operator-side path of the host deploy records (deploy/current), read by the readiness-gate and rehearsal commands to find the serving slot; absent = /srv/ims/deploy; set by the deploy scripts on the host, never an application setting and no secret is involved',
+  IMS_FRONT_URL: 'operator-side nginx front URL (default http://127.0.0.1:3000) the readiness-gate and config-export commands ask for the X-IMS-Slot header, as deploy/bin/lib.sh does; absent = the default; never an application setting and no secret is involved',
+  IMS_DEPLOY_DIR: 'operator-side path of the host deploy records (deploy/current), read by the readiness-gate and config-export commands to find the serving slot; absent = /srv/ims/deploy; set by the deploy scripts on the host, never an application setting and no secret is involved',
   IMS_REHEARSAL_TRUSTED_ACCOUNTS: 'operator-side tuning of the readiness gate: comma separated accounts (default ims) whose rehearsal reports it believes; absent = the default, so a drop is harmless and no secret is involved',
   IMS_TEST_STRUCTURAL_DOUBLES: 'test-harness flag set by tests/no-outbound-network.cjs only; lets the sync-row primitive skip its durable-shadow read for a structural test double with no $queryRaw; never an install setting, and production never sets it',
   WC_ADMISSION_REFUSAL_TTL_DAYS: 'optional tuning knob (days before a status-only WooCommerce admission refusal is retired, default 30); absent = the default, so a drop is harmless and no secret is involved',

@@ -530,7 +530,7 @@ test('every GO says what the build identity does NOT cover', () => {
     const md = renderGateMarkdown(buildGateReport({ runId: 'r', now: NOW, phase: 'P0', expectGranted: null, verdict, acceptances: NO_ACCEPTANCES, acceptancePath: null }))
     if (verdict.verdict !== 'NO-GO') assert.ok(md.includes(BUILD_SCOPE_TEXT), verdict.verdict)
   }
-  assert.match(BUILD_SCOPE_TEXT, /deployed build artefact \(\.next\/BUILD_ID of the serving slot\)/)
+  assert.match(BUILD_SCOPE_TEXT, /release the SERVING container was built from/)
   assert.match(BUILD_SCOPE_TEXT, /not signed yet/)
   const pass = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.ok(pass.kind === 'pass' && pass.summary.includes(BUILD_SCOPE_TEXT))

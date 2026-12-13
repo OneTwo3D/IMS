@@ -28,7 +28,7 @@ export const NO_ACCEPTANCES: AcceptanceFile = { status: 'absent', problems: [], 
 export const GATE_BUILD: BuildIdentity = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), clean: true, path: '/opt/ims/app' }
 export const GATE_ARTEFACT: ArtefactIdentity = { source: 'slot', slot: 'blue', release: 'a'.repeat(40), buildId: 'Xk3pQ9aLmN2vB7' }
 export const GATE_CONFIG: ConfigIdentity = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' })
-export const GATE_BINDING: GateBinding = { artefact: GATE_ARTEFACT, config: GATE_CONFIG }
+export const GATE_BINDING: GateBinding = { deployment: { artefact: GATE_ARTEFACT, config: GATE_CONFIG } }
 
 export const PASS: CheckResult = { kind: 'pass', summary: 'ok' }
 
@@ -110,7 +110,6 @@ export function greenRehearsal(overrides: Partial<RehearsalReport> = {}): Rehear
     schemaVersion: 3,
     tool: 'rehearse-first-install',
     build: { ...GATE_BUILD },
-    artefact: { ...GATE_ARTEFACT },
     config: { digest: GATE_CONFIG.digest, keys: { ...GATE_CONFIG.keys } },
     runId: 'run-1',
     verdict: 'GREEN',

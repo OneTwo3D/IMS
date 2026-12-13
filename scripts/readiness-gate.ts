@@ -56,8 +56,7 @@ import {
   type GateDeps,
 } from '../lib/ops/readiness-gate-collect.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
-import { readArtefactIdentity } from '../lib/ops/artefact-identity.ts'
-import { readConfigIdentity } from '../lib/ops/config-identity.ts'
+import { readServedDeployment } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
 import { DEFAULT_PACK_REPORT_DIR } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
@@ -160,8 +159,7 @@ function defaultDeps(env: Record<string, string | undefined>): GateDeps {
     runScript: runNpmScript,
     readPackageScripts: () => readPackageScriptsFrom(REPO_ROOT),
     readBuildIdentity: () => readBuildIdentity(REPO_ROOT),
-    readArtefactIdentity: () => readArtefactIdentity({ repoRoot: REPO_ROOT }),
-    readConfigIdentity: () => readConfigIdentity(process.env),
+    readServedDeployment: () => readServedDeployment({ repoRoot: REPO_ROOT }),
     readInstalledConstraints: defaultReadInstalledConstraints,
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,

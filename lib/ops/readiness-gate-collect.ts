@@ -53,14 +53,15 @@ import {
   type ApplyEvidence,
   type ApplyReportFile,
   type ApplyRunRow,
+  type GateBinding,
   type GateWarning,
   type InvariantEvidence,
   type OutboundEvidence,
   type RehearsalEvidence,
 } from '@/lib/ops/readiness-gate'
 import type { BuildIdentity } from '@/lib/ops/build-identity'
-import type { ArtefactIdentity } from '@/lib/ops/artefact-identity'
-import type { ConfigIdentity } from '@/lib/ops/config-identity'
+import type { ServedDeployment } from '@/lib/ops/artefact-identity'
+import { readConfigIdentity } from '@/lib/ops/config-identity'
 import { assessPackItems, combineDerivations, type PackReportRead } from '@/lib/ops/readiness-gate-pack'
 import type { AccountingReconciliationReadiness } from '@/lib/ops/rollout-readiness'
 
@@ -86,10 +87,8 @@ export type GateDeps = {
   readPackageScripts: () => Record<string, string>
   /** The commit and tree of the checkout the gate runs from. Throws when git cannot say. */
   readBuildIdentity: () => BuildIdentity
-  /** The `.next/BUILD_ID` of the deployed build (serving slot, else the checkout); throws when it cannot be read. */
-  readArtefactIdentity: () => ArtefactIdentity
-  /** Digest of the non-secret configuration keys of the gate's environment. */
-  readConfigIdentity: () => ConfigIdentity
+  /** The serving container's release sha, BUILD_ID and listed environment keys (lib/ops/artefact-identity.ts); throws when it cannot be read. Needs docker: the gate runs as root on the deploy host. */
+  readServedDeployment: () => ServedDeployment
   /** Every CHECK constraint carrying one of the required NAMES, with its table and schema (a read of pg_constraint). */
   readInstalledConstraints: () => Promise<ConstraintRow[]>
   /** The newest rehearsal report in `dir`, or a reason there is none. Throws when the directory cannot be read. */
@@ -253,6 +252,16 @@ const MAX_REPORT_BYTES = 5 * 1024 * 1024
 /** The policy the gate command applies to rehearsal reports: only root and the `ims` service account may have written them, and no hard links. */
 export function rehearsalTrustPolicy(env: Record<string, string | undefined> = process.env): TrustPolicy {
   return { allowedUids: rehearsalWriterUids(env), refuseHardlinks: true }
+}
+
+/** The serving deployment as the gate binding wants it: identity and the digest of its environment, or the reason it could not be read. */
+export function readDeployment(deps: Pick<GateDeps, 'readServedDeployment'>): GateBinding['deployment'] {
+  try {
+    const served = deps.readServedDeployment()
+    return { artefact: served.artefact, config: readConfigIdentity(served.env) }
+  } catch (error) {
+    return { unreadable: describe(error) }
+  }
 }
 
 export function readNewestRehearsal(
@@ -502,16 +511,11 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     } catch (error) {
       gateBuild = { unreadable: describe(error) }
     }
-    let gateArtefact: ArtefactIdentity | { unreadable: string }
-    try {
-      gateArtefact = deps.readArtefactIdentity()
-    } catch (error) {
-      gateArtefact = { unreadable: describe(error) }
-    }
+    const deployment = readDeployment(deps)
     const found = deps.readNewestRehearsal(options.rehearsalDir, now)
     if ('none' in found) return { kind: 'fail', reasons: [found.none] } as CheckResult
     if ('untrusted' in found) return { kind: 'fail', reasons: [found.untrusted] } as CheckResult
-    return assessRehearsalReport(found, now, gateBuild, { artefact: gateArtefact, config: deps.readConfigIdentity() })
+    return assessRehearsalReport(found, now, gateBuild, { deployment })
   })
 
   // 4b. The first load: the database's run record (identity and status) and the published report that names it.

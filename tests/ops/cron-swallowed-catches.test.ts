@@ -101,7 +101,7 @@ const JUSTIFIED: Record<string, { count: number; reason: string }> = {
   "lib/ops/read-sync-scheduler-guard.ts::schedulerObserverId": { count: 1, reason: "a parse or read fallback to a defined conservative value (null, unknown, invalid, unparseable) that is judged downstream, fail closed" },
   "lib/connectors/mintsoft/producer-seam.ts::mintsoftProducerSeam": { count: 1, reason: "a parse or read fallback to a defined conservative value (null, unknown, invalid, unparseable) that is judged downstream, fail closed" },
   "lib/connectors/woocommerce/producer-seam.ts::wooProducerSeam": { count: 1, reason: "a parse or read fallback to a defined conservative value (null, unknown, invalid, unparseable) that is judged downstream, fail closed" },
-  "lib/ops/readiness-gate-collect.ts::collectGateResults": { count: 4, reason: "carried: the read failure is assigned to a variable (unreadable, untrusted, null) that the check evaluates as a failing item" },
+  "lib/ops/readiness-gate-collect.ts::collectGateResults": { count: 3, reason: "carried: the read failure is assigned to a variable (unreadable, untrusted, null) that the check evaluates as a failing item" },
   "lib/ops/writers-check.ts::readWritersCheckInputs": { count: 3, reason: "carried: the read failure is assigned to a variable (unreadable, untrusted, null) that the check evaluates as a failing item" },
   "lib/ops/readiness-gate-collect.ts::startNpmScript": { count: 1, reason: "a kill of a process group that already exited" },
   "lib/ops/reconciliation-pack-schedule.ts::finish": { count: 1, reason: "carried: `recorded = false` is part of the result (the mapping fails an unrecorded run), and a result that never came is a start that failed" },

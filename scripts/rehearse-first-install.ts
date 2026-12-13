@@ -16,6 +16,7 @@
  *                       RAM-backed file system). Each run creates its own ims-rehearsal-* directory,
  *                       so a re-run never meets the previous run's cluster.
  *   --report-dir <dir>  where the report is written (default /var/tmp/ims-rehearsal-reports).
+ *   --config-file <f>   a root-owned export of the deployed configuration (npm run readiness:config-export); its digest goes in the report.
  *
  * Exit codes (documented once: docs/installation.md, "Fresh-install rehearsal"; the table is
  * REHEARSAL_EXIT in lib/ops/first-install-rehearsal.ts and a test compares the two):
@@ -62,13 +63,13 @@ import { pathToFileURL } from 'node:url'
 import pg from 'pg'
 
 import { readBuildIdentity, type BuildIdentity } from '../lib/ops/build-identity.ts'
-import { readArtefactIdentity, type ArtefactIdentity } from '../lib/ops/artefact-identity.ts'
-import { readConfigIdentity, type ConfigIdentity } from '../lib/ops/config-identity.ts'
+import { parseConfigFile, readConfigIdentity, type ConfigIdentity } from '../lib/ops/config-identity.ts'
 
 import {
   ancestorProblem,
   checkAncestors,
   fsyncDirectory,
+  readTrustedRegularFile,
   verifyPublishedReport,
   writeExclusive,
 } from '../lib/ops/published-report.ts'
@@ -141,8 +142,6 @@ export type RehearsalHooks = {
   afterRestore?: (client: pg.Client) => Promise<void>
   /** Replaces reading the checkout's build identity from git. */
   buildIdentity?: () => BuildIdentity | null
-  /** Replaces reading the deployed build artefact identity (.next/BUILD_ID). */
-  artefactIdentity?: () => ArtefactIdentity | null
   /** Replaces reading the non-secret configuration digest from process.env. */
   configIdentity?: () => ConfigIdentity
   tamperStepEnv?: (id: StepId, env: Record<string, string>) => void
@@ -152,6 +151,8 @@ export type RehearsalOptions = {
   repoRoot?: string
   parentDir?: string
   reportDir?: string
+  /** A root-written export of the deployed configuration's listed keys (lib/ops/config-identity.ts parseConfigFile). */
+  configFile?: string
   /** Run only these steps; the rest are omitted from the report. Used by tests, never by the CLI. */
   only?: ReadonlySet<StepId>
   hooks?: RehearsalHooks
@@ -715,6 +716,21 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     return refuse('refusing to run as root: initdb will not, and the rehearsal must not own an IMS tree. Run it as the account that owns the checkout.')
   }
+  let config: ConfigIdentity
+  let configNote: string | null = null
+  if (hooks.configIdentity) config = hooks.configIdentity()
+  else if (options.configFile) {
+    // A root-written export of the serving container's listed keys (npm run readiness:config-export). It must be a file only root could have
+    // written: this account cannot read /etc/ims/ims.env and nothing here may take the word of a file anyone could have made.
+    try {
+      config = readConfigIdentity(parseConfigFile(readTrustedRegularFile(path.resolve(options.configFile), 64 * 1024, { allowedUids: [0] })))
+    } catch (error) {
+      return refuse(`--config-file ${options.configFile} was not used: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  } else {
+    config = readConfigIdentity(process.env)
+    configNote = 'No --config-file was given: the configuration digest is of this process\'s own environment, which is not the serving container\'s unless it was set to match; the readiness gate compares it with the container.'
+  }
   try {
     pgBinDir()
   } catch (error) {
@@ -1243,17 +1259,10 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
   } catch (error) {
     notes.push(`The build identity of ${repoRoot} could not be read (${error instanceof Error ? error.message : String(error)}); the readiness gate will refuse this report.`)
   }
-  let artefact: ArtefactIdentity | null = null
-  try {
-    artefact = hooks.artefactIdentity ? hooks.artefactIdentity() : readArtefactIdentity({ repoRoot })
-  } catch (error) {
-    notes.push(`The build artefact identity (.next/BUILD_ID) of the deployment could not be read (${error instanceof Error ? error.message : String(error)}); the readiness gate will refuse this report.`)
-  }
-  const config = hooks.configIdentity ? hooks.configIdentity() : readConfigIdentity(process.env)
+  if (configNote) notes.push(configNote)
   const report = buildReport({
     runId,
     build,
-    artefact,
     config,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
@@ -1347,21 +1356,22 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
 // Command line.
 // ---------------------------------------------------------------------------------------------
 
-const USAGE = `Usage: npm run rehearse:first-install -- [--root <dir>] [--report-dir <dir>]
+const USAGE = `Usage: npm run rehearse:first-install -- [--root <dir>] [--report-dir <dir>] [--config-file <file>]
 
 Exit codes:
 ${Object.entries(REHEARSAL_EXIT_MEANING).map(([code, meaning]) => `  ${code}  ${meaning}`).join('\n')}
 `
 
-export function parseArgs(argv: readonly string[]): { root?: string; reportDir?: string; help: boolean } | { error: string } {
-  const out: { root?: string; reportDir?: string; help: boolean } = { help: false }
+export function parseArgs(argv: readonly string[]): { root?: string; reportDir?: string; configFile?: string; help: boolean } | { error: string } {
+  const out: { root?: string; reportDir?: string; configFile?: string; help: boolean } = { help: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') out.help = true
-    else if (arg === '--root' || arg === '--report-dir') {
+    else if (arg === '--root' || arg === '--report-dir' || arg === '--config-file') {
       const value = argv[i + 1]
       if (!value || value.startsWith('--')) return { error: `${arg} needs a value` }
       if (arg === '--root') out.root = value
+      else if (arg === '--config-file') out.configFile = value
       else out.reportDir = value
       i += 1
     } else return { error: `unknown argument ${arg}` }
@@ -1379,7 +1389,7 @@ async function main(): Promise<number> {
     console.log(USAGE)
     return REHEARSAL_EXIT.OK
   }
-  const outcome = await runRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir })
+  const outcome = await runRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, configFile: parsed.configFile })
   if (outcome.report === null) {
     console.error(`Refused: ${outcome.refusal}`)
     return outcome.exitCode

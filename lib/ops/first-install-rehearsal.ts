@@ -18,7 +18,6 @@
  */
 
 import type { BuildIdentity } from '@/lib/ops/build-identity'
-import type { ArtefactIdentity } from '@/lib/ops/artefact-identity'
 import type { ConfigIdentity } from '@/lib/ops/config-identity'
 import { INSTANCE_ROLE_ENV_VAR } from '@/lib/ops/instance-identity'
 
@@ -109,7 +108,7 @@ export type TeardownResult = {
 }
 
 export type RehearsalReport = {
-  /** 3 since reports also record the build artefact (`artefact`) and the configuration digest (`config`). A version-2 report has the commit and tree only; a version-1 report no build identifier. */
+  /** 3 since reports also record the configuration digest (`config`) of the configuration rehearsed with. A version-2 report has the commit and tree only; a version-1 report no build identifier. */
   schemaVersion: 3
   tool: 'rehearse-first-install'
   runId: string
@@ -130,9 +129,7 @@ export type RehearsalReport = {
   }
   /** The commit and source tree rehearsed; null when git could not say (the gate refuses such a report). */
   build: BuildIdentity | null
-  /** The `.next/BUILD_ID` of the deployed build the rehearsal ran against; null when it could not be read (the gate refuses such a report). */
-  artefact: ArtefactIdentity | null
-  /** Digest of the non-secret configuration keys (lib/ops/config-identity.ts) of the environment the rehearsal ran in. */
+  /** Digest of the non-secret configuration keys (lib/ops/config-identity.ts) of the configuration the rehearsal ran with (a root-written export of the serving container's, or its own environment). */
   config: ConfigIdentity
   steps: StepResult[]
   teardown: TeardownResult | null
@@ -657,7 +654,6 @@ export function renderMarkdown(report: RehearsalReport): string {
   lines.push(`- Run: \`${report.runId}\``)
   lines.push(`- Started: ${report.startedAt}; finished: ${report.finishedAt} (${Math.round(report.durationMs / 1000)}s)`)
   lines.push(`- Exit code: ${report.exitCode} (${REHEARSAL_EXIT_MEANING[report.exitCode]})`)
-  lines.push(`- Artefact rehearsed: ${report.artefact ? (report.artefact.source === 'slot' ? `.next/BUILD_ID ${report.artefact.buildId}, slot ${report.artefact.slot}${report.artefact.release ? `, release ${report.artefact.release}` : ''}` : `.next/BUILD_ID ${report.artefact.buildId} (checkout)`) : 'not identified (the deployed .next/BUILD_ID could not be read)'}`)
   lines.push(`- Configuration digest: ${report.config.digest} over ${Object.keys(report.config.keys).length} non-secret keys (${Object.entries(report.config.keys).filter(([, v]) => v === null).length} unset)`)
   lines.push(`- Build rehearsed: ${report.build ? `commit ${report.build.commit}, source tree ${report.build.tree}, ${report.build.clean ? 'clean checkout' : 'checkout WITH uncommitted changes'}` : 'not identified (git could not say)'}`)
   lines.push(`- Node ${report.host.node}; PostgreSQL ${report.host.postgresServer ?? 'not started'}`)

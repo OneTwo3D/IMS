@@ -8,8 +8,15 @@
  *
  * What is recorded: the sha256 of the sorted `NAME=value` lines (an unset key is the line `NAME` with no `=`, so unset and empty differ) as
  * `digest`, and per key the first 12 hex characters of the sha256 of its value (null when unset) as `keys`, so a mismatch can NAME the keys
- * that differ without the report holding a value. The environment read is the environment of the process that runs the command: run the
- * rehearsal and the gate with the environment the services use (docs/installation.md).
+ * that differ. THE PER-KEY HASHES HIDE NOTHING for a low-entropy value (a role, a boolean, a small number, a mode, a company name): anyone
+ * holding the report can recover it by hashing candidates. They are acceptable only because every listed key is non-sensitive, and the list
+ * must stay that way. They cannot be dropped: naming the differing keys needs per-key material from BOTH sides, and the rehearsal's side can
+ * only travel in the report.
+ *
+ * WHERE THE ENVIRONMENT COMES FROM. The deployed side is NEVER a shell's environment: the gate reads the SERVING container's own environment
+ * (`docker inspect` Config.Env, parsed literally, never through a shell: lib/ops/artefact-identity.ts). The rehearsal (a non-root account
+ * that cannot read /etc/ims/ims.env or run docker) digests a root-written file of exactly these keys (`npm run readiness:config-export`,
+ * read through `readConfigFile`), or its own process environment when no file is given.
  *
  * Connector enablement and accounting switches that live in the database settings, not in the environment, are NOT in this digest.
  */
@@ -45,6 +52,34 @@ export type ConfigIdentity = {
 const SHA256 = /^[0-9a-f]{64}$/
 const SHORT = /^[0-9a-f]{12}$/
 
+/** The listed keys of an environment, set ones only. Everything else is dropped here, so nothing unlisted can travel further. */
+export function pickConfigEnv(env: Record<string, string | undefined>, keys: readonly string[] = CONFIG_IDENTITY_KEYS): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const key of keys) if (Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined) out[key] = env[key]!
+  return out
+}
+
+/** The file format the root-side export writes and the rehearsal reads: one `KEY=value` per line, value = everything after the first `=` (docker --env-file semantics, no quoting), listed keys only. */
+export function renderConfigFile(env: Record<string, string | undefined>): string {
+  const picked = pickConfigEnv(env)
+  return `${Object.keys(picked).sort().map((key) => `${key}=${picked[key]}`).join('\n')}${Object.keys(picked).length ? '\n' : ''}`
+}
+
+/** Parses that file literally. Throws on a key that is not listed, a malformed line or a duplicate: a file that holds anything else is not an export. */
+export function parseConfigFile(text: string, keys: readonly string[] = CONFIG_IDENTITY_KEYS): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split('\n')) {
+    if (line === '') continue
+    const at = line.indexOf('=')
+    if (at <= 0) throw new Error('the configuration file has a line that is not KEY=value')
+    const key = line.slice(0, at)
+    if (!keys.includes(key)) throw new Error(`the configuration file names ${key}, which is not one of the keys the digest covers`)
+    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error(`the configuration file names ${key} twice`)
+    out[key] = line.slice(at + 1)
+  }
+  return out
+}
+
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 
 export function readConfigIdentity(env: Record<string, string | undefined> = process.env, keys: readonly string[] = CONFIG_IDENTITY_KEYS): ConfigIdentity {
@@ -72,10 +107,10 @@ export function isConfigIdentity(value: unknown): value is ConfigIdentity {
 }
 
 export const CONFIG_IDENTITY_TEXT = {
-  absent: 'the rehearsal report carries no configuration digest, so it cannot be tied to this configuration; run `npm run rehearse:first-install` again with the environment the services use',
+  absent: 'the rehearsal report carries no configuration digest, so it cannot be tied to the deployed configuration; export the deployed configuration (`npm run readiness:config-export`, as root) and run `npm run rehearse:first-install -- --config-file <file>` again',
   malformed: 'the rehearsal report carries a configuration digest this gate cannot read, so it cannot be tied to this configuration',
   gateUnreadable: 'the configuration digest of this environment could not be read',
-  mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from this environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; run \`npm run rehearse:first-install\` again with the environment the services use`,
+  mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, export it again (npm run readiness:config-export, as root) and re-run the rehearsal with --config-file`,
 } as const
 
 export type ConfigComparison = { ok: true } | { ok: false; kind: 'absent' | 'malformed' | 'mismatch'; message: string }
