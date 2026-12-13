@@ -7,7 +7,7 @@ import {
   isPostableAccountingSyncStatus,
   retiredUnprovenRows,
 } from '@/lib/domain/accounting/postable-sync-statuses'
-import { describeEarlierPostings, describeRetiredUnproven, handPostStepFor, OTHER_OPERATOR_CLAIM_OUTCOME, type EarlierPosting } from '@/lib/domain/accounting/hand-post-instruction'
+import { describeEarlierPostings, describeRetiredUnproven, handPostStepFor, OTHER_OPERATOR_CLAIM_OUTCOME, withLedgerCheck, type EarlierPosting } from '@/lib/domain/accounting/hand-post-instruction'
 import { ledgerStanding, type LedgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { SOURCE_CANCELLED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
 import { updateMirroredAccountingEventStatus } from '@/lib/domain/accounting/accounting-event-mirror'
@@ -927,12 +927,13 @@ export const UNMARK_SAFE_AFTER_SUPPRESSION_KINDS: readonly PostingRefusalKind[] 
 ]
 
 /** The sentence an operator is refused with, in plain words (no codes). */
-export const UNMARK_NOT_SAFE_MESSAGE =
-  'This cannot be unmarked. While it was marked handled, IMS treated the posting as already in the ledger: its own retries, '
-  + 'follow-ups and nightly checks stopped asking about it, and some of them have used that answer (for example the nightly stock-in-transit '
-  + 'clearing, or figures worked out from it). Unmarking cannot put those back, so the posting would show as outstanding again while IMS '
-  + 'never queues it. If the posting is NOT in the ledger, post it there by hand and leave it marked; if it was marked by mistake and '
-  + 'something else depends on it, ask support to reopen it.'
+export const UNMARK_NOT_SAFE_MESSAGE = withLedgerCheck(
+  'This posting is left marked. While it was marked handled, IMS treated it as already in the ledger: its own retries, '
+  + 'follow-ups and nightly checks stopped asking about it, and some of them used that answer (for example the nightly stock-in-transit '
+  + 'clearing, or figures worked out from it). Unmarking does not put those back, so the posting would show as outstanding while IMS '
+  + 'never raises it again. If the posting is NOT in the ledger, post it there by hand and leave it marked; if it was marked by mistake and '
+  + 'something else depends on it, ask support to reopen it.',
+)
 
 const UNMARK_SELECT = {
   id: true, type: true, referenceType: true, referenceId: true, scope: true, kind: true,

@@ -1691,8 +1691,10 @@ test('[unmark] the dialog and toast promise no automatic re-queue after Release,
   for (const text of [UNMARK_HANDLED_WARNING, UNMARKED_TOAST]) {
     assert.doesNotMatch(text, /queued again only after you Release/i)
     assert.match(text, /post it by hand and mark it handled again/)
+    assert.match(text, /if it is missing from the ledger/)
   }
   assert.match(UNMARK_HANDLED_WARNING, /does NOT make IMS post it by itself/)
+  assert.match(UNMARK_HANDLED_WARNING, /Check the ledger first/)
 })
 
 test('[unmark] the outstanding inbox row of an unmarked posting says who had marked it, with the reference, and when it was reversed', async () => {
