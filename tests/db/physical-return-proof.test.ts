@@ -207,7 +207,7 @@ test('[db] released counts only units a refund BOOKED BACK: a refund of unshippe
   assert.deepEqual(split.unproven, [], 'the 5 cancelled units drew nothing from the log')
 })
 
-test('[db] the accounting-retry path judges with quantities and the refund id (quantity-aware), not presence-only', { skip }, async (t) => {
+test('[db] the quantity-aware proof holds the later refund of a retry (the retry call itself is driven in refund-retry-backorder-proof.test.ts)', { skip }, async (t) => {
   const env = await load()
   const fx = await seed(env)
   t.after(() => cleanup(env, fx))
@@ -221,18 +221,9 @@ test('[db] the accounting-retry path judges with quantities and the refund id (q
   await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-rt`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
   await mk('1', new Date('2026-12-01T10:00:00Z'))
   const later = await mk('2', new Date('2026-12-02T10:00:00Z'))
-  // The retry of the LATER refund restocks and offers the product to backorders: exactly the call retryRefundAccounting makes.
+  // The allocation a retry of the LATER refund makes (the real retryRefundAccounting call is driven in tests/db/refund-retry-backorder-proof.test.ts).
   allocatorCalls.length = 0
   const held = await alloc_run(env, fx, later.id, 1)
   assert.deepEqual(held, { allocatedFor: [], held: [fx.pA] }, 'one logged unit, already drawn on by the earlier refund')
   assert.equal(allocatorCalls.length, 0)
-  // The retry caller really passes them (a source guard: the absent-quantities branch is what over-proved).
-  const { readFileSync } = await import('node:fs')
-  const source = readFileSync('app/actions/sales.ts', 'utf8')
-  const calls = source.split('allocateBackordersForRefundReturn({').slice(1).map((chunk) => chunk.slice(0, chunk.indexOf('})')))
-  assert.equal(calls.length, 2)
-  for (const call of calls) {
-    assert.match(call, /quantities:/)
-    assert.match(call, /refundId/)
-  }
 })
