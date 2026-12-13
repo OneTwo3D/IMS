@@ -1931,9 +1931,13 @@ is set, the re-import rebuilds the held invoice's tax codes from the settings as
 reverse-charge lines on the swapped code and releases it; this is not treated as the order having changed.
 That holds for any invoice that was parked on the taxable code (held for this reason, parked while the Sales
 Invoices switch was off, held because its tax did not total the order, or parked before this check existed);
-a rate that really changed while it waited is still refused as an order change. An order that also carries store
+a rate that really changed while it waited is still refused as an order change. An invoice that was already
+treated is handled the same way: setting or changing the **Reverse-charge sales tax type** never turns it into an
+order change (an invoice with no reverse-charge line ignores the setting), and if the setting is cleared while an
+invoice waits it stays pending until you set one again. The field only accepts a zero-rated, active Xero tax
+code (the stored Xero tax list must show it). An order that also carries store
 credit is withheld like any unsettled credit order (IMS refuses it at posting, so it never posts on the
-taxable code). An order the EU VAT treatment posts on its zero-rated type (scheme or B2B zero-rated route) is
+taxable code) when the empty setting would hold it; an EU B2B or scheme order is settled and posted as before. An order the EU VAT treatment posts on its zero-rated type (scheme or B2B zero-rated route) is
 not held: its lines never post on the taxable code, so the empty setting changes nothing for it.
 
 The swap applies symmetrically to **credit notes**: refunding a reverse-charged sale posts each

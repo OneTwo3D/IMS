@@ -30,6 +30,7 @@ import { syncChartOfAccounts, getXeroTaxRates } from '@/lib/connectors/xero'
 import { syncXeroAccountBalanceSnapshots } from '@/lib/connectors/xero/account-balances'
 import { processPendingXeroSync } from '@/lib/connectors/xero'
 import { getXeroSettings, XERO_SETTING_KEYS, type XeroSettings } from '@/lib/connectors/xero/settings'
+import { storedReverseChargeSalesTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
 import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
@@ -225,6 +226,15 @@ export async function saveXeroSettings(
           return { success: false, error: `Cannot enable Xero sync — ${reasons.join('; ')}.` }
         }
       }
+    }
+
+    // The reverse-charge sales tax type is the code a reverse-charge line posts on instead of its taxable code: a taxable one defeats it (Xero would add VAT the reconciliation models at 0%). A CHANGED value must be shown, by the stored Xero list, to be a known, active, 0% revenue type;
+    // an unchanged one (every other save sends it back) and a blank (clearing it) are not judged.
+    const rcSalesKey = 'accounting_reverse_charge_sales_tax_type'
+    const rcSalesNew = typeof data[rcSalesKey] === 'string' ? data[rcSalesKey]!.trim() : ''
+    if (rcSalesNew !== '' && rcSalesNew !== ((await getSettingValue(rcSalesKey)) ?? '').trim()) {
+      const problem = await storedReverseChargeSalesTypeProblem(rcSalesNew)
+      if (problem !== null) return { success: false, error: `The reverse-charge sales tax type was not saved: ${problem}. Choose a zero-rated, active Xero tax type (typically ECOUTPUTSERVICES).` }
     }
 
     // Don't overwrite secret with masked value

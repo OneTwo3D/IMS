@@ -74,7 +74,7 @@ import { syncRefundsForOrder } from './refund-sync'
 import { refundDispositionForStatus } from '@/lib/domain/sales/refund-disposition'
 import { recomputeSalesOrderInvoicingState, type InvoicingStateClient } from '@/lib/domain/sales/invoicing-state-sites'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
-import { previewTreatedSalesInvoice, treatImportedSalesInvoice, type EuVatTreatmentAccounts } from './eu-vat-invoice-treatment'
+import { euTreatmentRetypesGoodsLines, previewTreatedSalesInvoice, treatImportedSalesInvoice, type EuVatTreatmentAccounts } from './eu-vat-invoice-treatment'
 import { regimePolicyDifference, type RegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import { heldFreshBuildDifference, heldInvoiceDifference, heldTaxBindingDifference, heldUntreatedTaxDifference, type ExpectedHeldInvoice } from './held-invoice-verification'
 import { currentWcTaxBinding, recordWcTaxBinding } from './wc-tax-binding'
@@ -907,6 +907,8 @@ export async function resolveWcInvoiceTaxTypes(params: {
 
 /** The reason a held invoice carries when it was parked because a line needs the reverse-charge swap and the reverse-charge sales tax type setting is empty. */
 export const WC_RC_SWAP_HOLD_REASON = 'reverse_charge_swap_not_set'
+/** The verdict of a treated hold's check when its reverse-charge swap was cleared while it waited: the hold stays pending (a settings gap), it is not an order change. */
+const SWAP_CLEARED_PENDING = 'the reverse-charge sales tax type was cleared while the invoice was held'
 /** Where the operator sets the reverse-charge sales tax type (the field label and the screen), named by the hold's message, the release sweep's note and the help docs. */
 export const WC_RC_SWAP_FIELD_LABEL = 'Reverse-charge sales tax type'
 export const WC_RC_SWAP_SCREEN = 'Sync, Xero, Accounts tab, Reverse-charge tax types'
@@ -2500,7 +2502,47 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
 
   // The whole check of a TREATED hold, reading through `client` (the caller's order-locked transaction): the parked payload against the order, and the regime re-resolved from the current facts against what was parked and the order's stamp.
   const verifiedPolicy: { value?: RegimePolicy } = {}
-  const verifyTreated = async (client: Prisma.TransactionClient, parked: HeldSalesInvoicePayload, parkedMarker: Marker): Promise<string | null> => {
+  // THE SWAP SETTING AND A TREATED HOLD. The reverse-charge sales tax type is a setting, not a fact about the order: filling in an empty one (or changing it) is the remedy the swap hold names, so it is never an order change on its own. What the setting decides is the posted type of the reverse-charge lines.
+  //  - No reverse-charge line now: the setting decides nothing for this order and is ignored.
+  //  - Reverse-charge lines, a swap now: the recorded binding's type for each such line, and the parked line when it still carries that recorded type (the treatment did not re-type it), are moved to the swap, exactly as a fresh build resolves them; the fresh-build comparison below then proves it.
+  //  - Reverse-charge lines, no swap now, and the hold had one (a Xero rebind clears it) on the ordinary route: nothing can be posted on a taxable code, so it stays PENDING until a swap is set again (`swapClearedWhileHeld`).
+  // A rate whose reverse-charge FLAG flipped while the hold waited is still an order change: the binding's rate inputs (reverseCharge) are compared unchanged.
+  const swapNow = settings.reverseChargeSalesTaxType?.trim() ?? ''
+  const reverseChargeLinesNow = await resolveWcReverseChargeLines({ mappedLines, resolution: await resolveWcOrderTaxResolution(wcOrder, mappedLines) })
+  const recordedSwapOf = (m: Marker): string | null => {
+    const b = m.taxBinding as { reverseChargeSalesTaxType?: unknown } | null | undefined
+    return typeof b?.reverseChargeSalesTaxType === 'string' ? b.reverseChargeSalesTaxType.trim() : null
+  }
+  const swapClearedWhileHeld = (m: Marker): boolean => reverseChargeLinesNow.length > 0 && swapNow === '' && (recordedSwapOf(m) ?? '') !== '' && m.route === 'none'
+  const adaptTreatedToSwap = (parked: HeldSalesInvoicePayload, parkedMarker: Marker, typesNow: typeof currentInvoiceTypes): { parked: HeldSalesInvoicePayload; marker: Marker } => {
+    const recordedSwap = recordedSwapOf(parkedMarker)
+    const binding = parkedMarker.taxBinding as { lines?: unknown; reverseChargeSalesTaxType?: unknown } | null | undefined
+    if (recordedSwap === null || recordedSwap === swapNow || binding === null || binding === undefined || !Array.isArray(binding.lines)) return { parked, marker: parkedMarker }
+    const norm = (value: unknown): string | null => (typeof value === 'string' && value.trim() !== '' ? value.trim().toUpperCase() : null)
+    const recordedLines = binding.lines as Array<{ type?: unknown } & Record<string, unknown>>
+    const payloadLines = Array.isArray(parked.accountingPayload.lines) ? (parked.accountingPayload.lines as Array<Record<string, unknown>>) : null
+    const newBindingLines = recordedLines.map((l) => ({ ...l }))
+    const newPayloadLines = payloadLines === null ? null : payloadLines.map((l) => ({ ...l }))
+    for (const idx of reverseChargeLinesNow) {
+      const recorded = recordedLines[idx]
+      const current = typesNow.lines[idx]
+      if (!recorded || !current) continue
+      newBindingLines[idx] = { ...recorded, type: current.type }
+      const line = newPayloadLines?.[idx]
+      if (swapNow !== '' && line !== undefined && norm(line.taxType) === norm(recorded.type)) line.taxType = swapNow
+    }
+    return {
+      parked: newPayloadLines === null ? parked : { ...parked, accountingPayload: { ...parked.accountingPayload, lines: newPayloadLines } },
+      marker: { ...parkedMarker, taxBinding: { ...binding, lines: newBindingLines, reverseChargeSalesTaxType: swapNow } },
+    }
+  }
+  const verifiedAdapted: { value?: { parked: HeldSalesInvoicePayload; marker: Marker } } = {}
+  const verifyTreated = async (client: Prisma.TransactionClient, heldAsParked: HeldSalesInvoicePayload, markerAsParked: Marker): Promise<string | null> => {
+    if (swapClearedWhileHeld(markerAsParked)) return SWAP_CLEARED_PENDING
+    const bindingNow = await computeBinding()
+    const adapted = adaptTreatedToSwap(heldAsParked, markerAsParked, bindingNow.invoiceTypes)
+    const parked = adapted.parked
+    const parkedMarker = adapted.marker
     // Zero-tax routes (scheme, B2B) sum to the order's total; an ordinary taxed invoice (route none) does not, so its total is compared as the order total recorded when it was parked.
     const zeroTax = parkedMarker.route === 'scheme' || parkedMarker.route === 'b2b_zero_rate'
     if (coupons.storeCreditForeign.gt(0)) return 'the order now carries store credit, which its parked invoice does not account for'
@@ -2533,7 +2575,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     if (!fresh.ok) return fresh.reason
     const freshDifference = heldFreshBuildDifference(parked.accountingPayload, fresh.payload, acceptedParkedDates)
     // The policy the verified decision was just made under (the fresh build's one settings read): the release records it, so the payload carries the settings in force and the poster's check passes.
-    if (freshDifference === null) verifiedPolicy.value = fresh.policy
+    if (freshDifference === null) { verifiedPolicy.value = fresh.policy; verifiedAdapted.value = adapted }
     return freshDifference
   }
   // The release runs this AGAIN inside its own order-locked transaction, immediately before it enqueues: re-reading the hold and the order's facts there closes the gap between this check and the release.
@@ -2544,10 +2586,13 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     const currentMarker = markerOf(currentHeld.accountingPayload)
     if (currentMarker?.applied !== true) return { ok: false, reason: 'the held invoice is no longer marked as treated' }
     verifiedPolicy.value = undefined
+    verifiedAdapted.value = undefined
     const why = await verifyTreated(tx, currentHeld, currentMarker)
     if (why !== null) return { ok: false, reason: why }
     const policy = verifiedPolicy.value
-    return { ok: true, held: policy === undefined ? currentHeld : { ...currentHeld, accountingPayload: { ...currentHeld.accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { ...currentMarker, regimePolicy: policy } } } }
+    // The payload released is the one the verification ran on: the swap's re-typing (if any) included.
+    const verified = verifiedAdapted.value ?? { parked: currentHeld, marker: currentMarker }
+    return { ok: true, held: policy === undefined ? { ...verified.parked, accountingPayload: { ...verified.parked.accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: verified.marker } } : { ...verified.parked, accountingPayload: { ...verified.parked.accountingPayload, [EU_VAT_TREATMENT_PAYLOAD_KEY]: { ...verified.marker, regimePolicy: policy } } } }
   }
 
   if (marker?.applied === true && UNRECONCILED_TAX_PAYLOAD_KEY in held.accountingPayload) {
@@ -2559,6 +2604,7 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
       await lockSalesOrder(tx, orderId)
       return await verifyTreated(tx, held, marker)
     })
+    if (verdict === SWAP_CLEARED_PENDING) return await refuse(wcReverseChargeSwapUnsetMessage(wcOrder.number))
     return verdict === null ? { outcome: 'not-needed', recheck } : await refuseChanged(verdict)
   }
 
@@ -2574,24 +2620,20 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
     void _stamp
     parkedPayload = { ...clean, _registerPayment: !!wcOrder.date_paid_gmt, _paymentAmount: resolveWcInvoicePaymentAmount(wcOrder, { totalsToTheOrder: true }) }
   }
-  // A REVERSE-CHARGE LINE PARKED ON ITS TAXABLE CODE, THE SWAP SET SINCE. Decided from the data, not from a marker, so every untreated hold is covered: one parked because the swap was empty, one parked while the Sales Invoices switch was off, a `_taxUnreconciled` hold, or one parked before the swap hold existed.
-  // A line is re-typed to the swap only when the order's own function resolves it to exactly the swap now AND the parked type is exactly what that same function resolves the line to with the swap EMPTY (the type the importer would have parked it on).
-  // A rate whose base type or flag changed while the hold waited resolves to something else with the swap empty, is not re-typed, and is caught by the comparisons below as for any other hold. Everything after this compares the re-typed payload with a fresh build.
-  const reverseChargeLinesNow = await resolveWcReverseChargeLines({ mappedLines, resolution: await resolveWcOrderTaxResolution(wcOrder, mappedLines) })
-  const swapNow = settings.reverseChargeSalesTaxType?.trim() ?? ''
-  if (swapNow !== '' && reverseChargeLinesNow.length > 0 && Array.isArray(parkedPayload.lines)) {
+  // A REVERSE-CHARGE LINE PARKED ON A TYPE THAT IS NOT THE CURRENT SWAP. Decided from the data, not from a marker, so every untreated hold is covered: one parked because the swap was empty, one parked while the Sales Invoices switch was off, a `_taxUnreconciled` hold, or one parked before the swap hold existed.
+  // The swap is a setting, not a fact about the order, so setting it, or changing it, while the hold waits is never an order change: a line the order's own function resolves to exactly the swap now is moved to it, whatever type it was parked on (the taxable code of the empty-swap park, or an earlier swap). That is what a fresh import builds.
+  // A rate whose reverse-charge flag flipped while an UNTREATED hold waited is moved too (a hold with no binding cannot show what the rate was); a taxed line is still caught by the document-total check below. A TREATED hold records the rates' flags, so a flip there is an order change (see `adaptTreatedToSwap`).
+  // With no swap now (a Xero rebind clears it) a reverse-charge line parked on something other than the empty-swap type was parked on a swap: the hold stays PENDING until a swap is set again, it is not an order change.
+  if (reverseChargeLinesNow.length > 0 && Array.isArray(parkedPayload.lines)) {
     const norm = (value: unknown): string | null => (typeof value === 'string' && value.trim() !== '' ? value.trim().toUpperCase() : null)
-    const swapEmptyTypes = await resolveWcInvoiceTaxTypes({
-      wcOrder, mappedLines, resolution: await resolveWcOrderTaxResolution(wcOrder, mappedLines), reverseChargeSalesTaxType: '', shippingForeign: mapWcShipping(wcOrder).shippingForeign, currency,
-    })
-    const retyped = (parkedPayload.lines as Array<Record<string, unknown>>).map((line, idx) => (
-      reverseChargeLinesNow.includes(idx)
-      && norm(currentInvoiceTypes.lines[idx]?.type) === norm(swapNow)
-      && norm(line.taxType) !== norm(swapNow)
-      && norm(line.taxType) === norm(swapEmptyTypes.lines[idx]?.type)
-        ? { ...line, taxType: swapNow } : line
-    ))
-    parkedPayload = { ...parkedPayload, lines: retyped }
+    if (swapNow !== '') {
+      const retyped = (parkedPayload.lines as Array<Record<string, unknown>>).map((line, idx) => (
+        reverseChargeLinesNow.includes(idx) && norm(currentInvoiceTypes.lines[idx]?.type) === norm(swapNow) && norm(line.taxType) !== norm(swapNow) ? { ...line, taxType: swapNow } : line
+      ))
+      parkedPayload = { ...parkedPayload, lines: retyped }
+    } else if ((parkedPayload.lines as Array<Record<string, unknown>>).some((line, idx) => reverseChargeLinesNow.includes(idx) && norm(line.taxType) !== norm(currentInvoiceTypes.lines[idx]?.type))) {
+      return await refuse(wcReverseChargeSwapUnsetMessage(wcOrder.number))
+    }
   }
   // An UNTREATED hold: the parked lines must be the order's lines before the treatment is put on them.
   const difference = heldInvoiceDifference(parkedPayload, expected, false)
@@ -4348,11 +4390,19 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       const settlementEnabled = hasStoreCredit && await isStoreCreditSettlementEnabled(db)
       // A credit order whose invoice number is not yet assigned would be PARKED, and a parked credit invoice cannot be released (its re-check refuses an order that carries credit), so it is not
       // settled: it is withheld exactly as with the switch off, and an Exceptions row says what to do.
-      // A reverse-charge line with the swap EMPTY (decided here, before the settlement plan, because the same fact decides the hold below): such an order is not settled when it carries store credit. A parked credit invoice is never released (its re-check refuses an order that carries credit),
+      // A reverse-charge line with the swap EMPTY (decided here, before the settlement plan, because the same fact decides the hold below): such an order is not settled when it carries store credit IF the swap would actually hold it. A parked credit invoice is never released (its re-check refuses an order that carries credit),
       // so a swap hold on it could never be released after the setting is set; it is withheld exactly as with settlement off instead (the poster refuses the credit invoice, so nothing posts on the taxable code) and the log names the setting.
+      // An order the swap does not change (the Sales Invoices switch is off, or the EU treatment posts its goods on the scheme or B2B zero-rated type) is settled and posted exactly as without the swap check.
       const reverseChargeSwapLines = await resolveWcReverseChargeLines({ mappedLines, resolution: taxResolution, lineRateIds: lineData.map((l) => l.taxRateId) })
       const reverseChargeSwapUnset = wcReverseChargeSwapMissing(reverseChargeSwapLines, settings.reverseChargeSalesTaxType)
-      const settlementSwitchOn = settlementEnabled && !reverseChargeSwapUnset
+      const swapWithholdsCredit = settlementEnabled && reverseChargeSwapUnset
+        && settings.connector !== null
+        && (await (await import('@/lib/accounting')).isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))
+        && !(await euTreatmentRetypesGoodsLines(db, {
+          orderId: so.id, wcOrder, connector: settings.connector, now: new Date(),
+          accounts: { ioss: settings.euVatIossAccount, ddp: settings.euVatDdpAccount, fee: settings.euFeeAccount, rounding: settings.roundingDifferenceAccount },
+        }))
+      const settlementSwitchOn = settlementEnabled && !swapWithholdsCredit
       const storeCreditSettlementPlan = settlementSwitchOn && heldReason === null
         ? await buildWcStoreCreditSettlementPlan(wcOrder, wcCouponPostReader((path) => wcFetch(path)))
         : null
@@ -4364,7 +4414,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             + 'Post this invoice by hand in Xero once the number exists, with the credit settled, and mark the sync row handled on Sync > Sync exceptions.'),
         }).catch((error) => console.error('store-credit held-invoice exceptions row could not be written', error instanceof Error ? error.message : String(error)))
       }
-      if (settlementEnabled && reverseChargeSwapUnset && heldReason === null) {
+      if (swapWithholdsCredit && heldReason === null) {
         await logActivity({
           entityType: 'SALES_ORDER', entityId: so.id, action: 'wc_invoice_reverse_charge_swap_not_set', tag: 'accounting', level: 'ERROR',
           description: `${wcReverseChargeSwapUnsetMessage(wcOrder.number)} The order also carries store credit, so its invoice is not settled and is withheld with the store credit (IMS refuses it at posting), whatever the setting.`,

@@ -886,7 +886,8 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                       onChange={e => handleField(f.key, e.target.value)}
                     >
                       <option value="">— Not set —</option>
-                      {xeroTaxRates.map(x => (
+                      {/* The sales swap must be a 0% code (a taxable one would add VAT the reconciliation models at 0%): only zero-rated codes are offered, and the server refuses any other. */}
+                      {xeroTaxRates.filter(x => f.key !== REVERSE_CHARGE_SALES_SETTING_KEY || x.rate === 0 || x.taxType === stored).map(x => (
                         <option key={x.taxType} value={x.taxType}>
                           {x.name} ({x.rate.toFixed(2)}%) — {x.taxType}
                         </option>

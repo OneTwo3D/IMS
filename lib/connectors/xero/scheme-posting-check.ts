@@ -24,6 +24,15 @@ export async function storedSchemePostingTypeProblem(taxType: string, now: Date 
 }
 
 /**
+ * The REVERSE-CHARGE SALES TAX TYPE (the code a reverse-charge line posts on instead of its taxable code) must be a known, ACTIVE, revenue, exactly 0% Xero type, proven by the stored list: a taxable code there would let Xero add VAT the reconciliation models at 0%,
+ * the outcome the setting exists to prevent. Null when proven; otherwise the reason, in the setting's own words.
+ */
+export async function storedReverseChargeSalesTypeProblem(taxType: string, now: Date = new Date(), client: Client = db as unknown as Client): Promise<string | null> {
+  const problem = await storedSchemePostingTypeProblem(taxType, now, client)
+  return problem === null ? null : problem.replace(/the scheme posting type/g, 'the reverse-charge sales tax type')
+}
+
+/**
  * What the operator is told when a queued sales-invoice UPDATE was decided under regime settings that differ from the ones in force. The invoice is already in Xero, so there is nothing held to rebuild: a re-import only reconciles HELD invoices (it does not retry or rebuild a queued
  * update), and an update is never superseded or rebuilt in place. The two ways out that work are the ones the credit note and the account-change refusals name: restore the setting and retry the row, or correct the invoice by hand in Xero and record it on the row.
  * `beforeTheSocket` is the pre-socket variant: this attempt's dispatch marker is already minted, so the row is not provably unsent.
