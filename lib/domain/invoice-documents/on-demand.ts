@@ -32,7 +32,7 @@ export const INVOICE_DOCUMENTS_CREDIT_NOTES_SETTING = 'invoice_documents_credit_
 export const INVOICE_DOCUMENTS_LAZY_DAILY_CAP_SETTING = 'invoice_documents_lazy_daily_cap'
 export const INVOICE_DOCUMENTS_LAZY_OUTSTANDING_CAP_SETTING = 'invoice_documents_lazy_outstanding_cap'
 /**
- * CALIBRATED AGAINST THE REAL LIMIT. The Xero client enforces 950 calls per rolling 24 hours per organisation (`XERO_DAY_LIMIT` in lib/connectors/xero/api.ts; Xero's own cap is 1,000 since 2026-03-02, NOT 5,000),
+ * CALIBRATED AGAINST THE REAL LIMIT. The Xero client enforces 950 calls per rolling 24 hours per organisation (`XERO_DAY_CALL_BUDGET`, default 950, in lib/connectors/xero/shared-call-budget and api.ts; Xero's own cap is 1,000 since 2026-03-02, NOT 5,000),
  * shared with every other Xero job. A queued document costs at most three reads, so the daily cap is derived to keep the worst case at or under a fifth of that limit: floor(950 x 20% / 3) = 63, rounded down to 60
  * (worst case 180 calls). Rechecks of stored documents are not counted by this cap and draw on the rest, which is why the sweep also defers queued requests while the shared budget is low (sweep.ts).
  */

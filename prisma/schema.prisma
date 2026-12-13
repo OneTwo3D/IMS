@@ -6859,6 +6859,19 @@ model XeroDayLimitObservation {
   @@map("xero_day_limit_observations")
 }
 
+/// The Xero HTTP attempts every IMS process has spent against one organisation, per UTC hour (lib/connectors/xero/shared-call-budget.ts). Read as a
+/// ROLLING 24 hours (Xero's own window) by summing the hours still inside it, and incremented in the same transaction, under a per-tenant advisory
+/// lock, BEFORE each attempt, so two processes (blue/green, a CLI, a cron) cannot together exceed the day cap. Old hours are purged by the data-retention job.
+model XeroApiCallBudget {
+  tenantId    String   @map("tenant_id")
+  /// UTC hour start, stored without a zone (like every IMS timestamp).
+  bucketStart DateTime @map("bucket_start")
+  used        Int      @default(0)
+
+  @@id([tenantId, bucketStart])
+  @@map("xero_api_call_budget")
+}
+
 /// Per-event FX rates for purchasing (switch `purchase_event_fx_rates_enabled`, off by default): the rate a FOREIGN purchase order's goods lock at,
 /// read READ-ONLY from the supplier prepayment the owner records in Xero (Spend Money > Prepayment at the exact bank rate, Reference = the PO
 /// number). One row per order. Written by lib/domain/purchasing/purchase-receipt-fx.ts only; nothing writes it while the switch is off.

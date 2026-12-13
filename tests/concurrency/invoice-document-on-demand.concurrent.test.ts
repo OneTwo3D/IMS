@@ -272,7 +272,9 @@ test('THE DEFAULT CAP IS DERIVED FROM THE REAL 950-CALL LIMIT: worst case (3 rea
   assert.ok(ctx.onDemand.DEFAULT_LAZY_DAILY_CAP * ctx.onDemand.LAZY_READS_PER_DOCUMENT <= ctx.onDemand.XERO_DAY_CALL_LIMIT * ctx.onDemand.LAZY_BUDGET_SHARE)
   assert.equal(ctx.onDemand.XERO_DAY_CALL_LIMIT, 950)
   const { readFileSync } = await import('node:fs')
-  assert.match(readFileSync('lib/connectors/xero/api.ts', 'utf8'), /const XERO_DAY_LIMIT = 950/, 'the constant the cap is derived from is the client\'s real one')
+  // The client's day limit is the configurable budget (XERO_DAY_CALL_BUDGET), whose DEFAULT is the 950 the cap is derived from, and the client enforces exactly that number.
+  assert.match(readFileSync('lib/connectors/xero/shared-call-budget.ts', 'utf8'), /XERO_SHARED_DAY_BUDGET_DEFAULT = 950\b/, 'the default the cap is derived from is the shared budget\'s real one')
+  assert.match(readFileSync('lib/connectors/xero/api.ts', 'utf8'), /const xeroDayLimit = \(\) => xeroDayCallBudget\(\)/, 'and the client enforces that budget')
 })
 
 test('THE SWEEP DEFERS QUEUED REQUESTS WHILE THE SHARED LEDGER BUDGET IS LOW, and runs them (nothing lost) once it recovers', { skip }, async () => {
