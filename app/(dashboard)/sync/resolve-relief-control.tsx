@@ -22,7 +22,7 @@ export function ResolveReliefControl({ orderId, syncLogId, onResolved }: { order
         variant="ghost"
         size="sm"
         className="h-7 w-7 p-0"
-        title="Resolve relief: state whether this Group B relief journal posted in the ledger, so a withheld full refund's Allocated Inventory credit can be released. Administrators only; logged."
+        title="Resolve relief: say whether this Group B relief journal reached the books, so a withheld full refund's Allocated Inventory credit can be released. Administrators only; logged."
         onClick={() => setOpen(true)}
       >
         <Scale className="h-3 w-3" />
