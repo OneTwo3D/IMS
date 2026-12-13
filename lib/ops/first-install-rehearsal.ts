@@ -129,7 +129,7 @@ export type RehearsalReport = {
   }
   /** The commit and source tree rehearsed; null when git could not say (the gate refuses such a report). */
   build: BuildIdentity | null
-  /** Digest of the non-secret configuration keys (lib/ops/config-identity.ts) of the configuration the rehearsal ran with (a root-written export of the serving container's, or its own environment). */
+  /** Digest of the non-secret configuration keys (lib/ops/config-identity.ts) of the root-written EXPORT of the serving container's environment that the rehearsal was given (`source: 'export'`), or of its own shell (`process-env`, refused by the gate). A freshness binding: the steps themselves run with the rehearsal's fixed throwaway configuration, not this one. */
   config: ConfigIdentity
   steps: StepResult[]
   teardown: TeardownResult | null

@@ -45,8 +45,17 @@ export function isBuildIdentity(value: unknown): value is BuildIdentity {
 
 export type GitRunner = (args: string[]) => string
 
+/**
+ * The argument vector of every git call. `-c safe.directory=<this checkout>`: the gate runs as root on the deploy host (docker) while the
+ * checkout belongs to `ims`, and git >= 2.35.2 refuses another account's repository ("dubious ownership") unless told. It is honoured on the
+ * command line, scoped to this one path, and every command is read-only with GIT_OPTIONAL_LOCKS=0, so nothing root-owned is written into .git.
+ */
+export function gitArgv(repoRoot: string, args: string[]): string[] {
+  return ['-c', `safe.directory=${realpathSync(repoRoot)}`, '-C', repoRoot, ...args]
+}
+
 export function defaultGit(repoRoot: string): GitRunner {
-  return (args) => execFileSync('git', ['-C', repoRoot, ...args], {
+  return (args) => execFileSync('git', gitArgv(repoRoot, args), {
     encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', GIT_OPTIONAL_LOCKS: '0' } as unknown as NodeJS.ProcessEnv,
     stdio: ['ignore', 'pipe', 'pipe'],

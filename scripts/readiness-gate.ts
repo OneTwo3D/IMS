@@ -159,7 +159,7 @@ function defaultDeps(env: Record<string, string | undefined>): GateDeps {
     runScript: runNpmScript,
     readPackageScripts: () => readPackageScriptsFrom(REPO_ROOT),
     readBuildIdentity: () => readBuildIdentity(REPO_ROOT),
-    readServedDeployment: () => readServedDeployment({ repoRoot: REPO_ROOT }),
+    readServedDeployment: () => readServedDeployment(),
     readInstalledConstraints: defaultReadInstalledConstraints,
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,

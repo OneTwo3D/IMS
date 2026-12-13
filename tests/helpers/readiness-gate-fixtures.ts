@@ -110,7 +110,7 @@ export function greenRehearsal(overrides: Partial<RehearsalReport> = {}): Rehear
     schemaVersion: 3,
     tool: 'rehearse-first-install',
     build: { ...GATE_BUILD },
-    config: { digest: GATE_CONFIG.digest, keys: { ...GATE_CONFIG.keys } },
+    config: { digest: GATE_CONFIG.digest, keys: { ...GATE_CONFIG.keys }, source: 'export' },
     runId: 'run-1',
     verdict: 'GREEN',
     exitCode: 0,

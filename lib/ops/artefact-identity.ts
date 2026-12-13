@@ -14,9 +14,13 @@
  *   - `/app/.next/BUILD_ID` (the artefact id; the standalone output copies it).
  *   - the listed non-secret keys of the container's ACTUAL environment (`docker inspect` Config.Env, a JSON array of `KEY=value`, split at the
  *     first `=` in this process and filtered to CONFIG_IDENTITY_KEYS before anything else sees it; the rest, secrets included, is dropped here).
- * A host with NO deploy directory at all (a git-checkout install built by update.sh) has no container: the checkout's `.next/BUILD_ID` and the
- * gate process's own listed keys stand in, and there is no release to compare (source `checkout`). A host with a deploy directory never
- * falls back to that.
+ * THERE IS NO CHECKOUT FALLBACK. A missing deploy directory (the default /srv/ims/deploy, or an IMS_DEPLOY_DIR that was set and does not exist) is an
+ * error, never a reason to read the checkout's `.next` and the caller's own shell: that path had no release to compare and digested the
+ * caller's environment on both sides, so it passed by construction. Non-container installs are retired; a host that is not a blue/green
+ * deployment cannot pass the readiness gate.
+ *
+ * THE FRONT URL is read from IMS_FRONT_URL (as deploy/bin/lib.sh does) but only a loopback origin (http://127.0.0.1:<port> or
+ * http://localhost:<port>) is accepted: the slot must be confirmed by THIS host's nginx, not by any other host that answers with the header.
  *
  * A reader that cannot say throws; the gate reports the check unreadable.
  */
@@ -27,11 +31,10 @@ import path from 'node:path'
 import { pickConfigEnv } from '@/lib/ops/config-identity'
 
 export type ArtefactIdentity = {
-  source: 'slot' | 'checkout'
-  /** `blue` or `green` for source `slot`; null for `checkout`. */
-  slot: 'blue' | 'green' | null
-  /** The full release sha baked into the serving image (source `slot`); null for `checkout`. */
-  release: string | null
+  source: 'slot'
+  slot: 'blue' | 'green'
+  /** The full release sha baked into the serving image. */
+  release: string
   buildId: string
 }
 
@@ -42,7 +45,7 @@ const BUILD_ID = /^[A-Za-z0-9_-]{4,64}$/
 const FULL_SHA = /^[0-9a-f]{40}$/
 
 export function describeArtefact(id: ArtefactIdentity): string {
-  return id.source === 'slot' ? `${id.buildId} (slot ${id.slot}, release ${id.release})` : `${id.buildId} (checkout .next)`
+  return `${id.buildId} (slot ${id.slot}, release ${id.release})`
 }
 
 export const ARTEFACT_IDENTITY_TEXT = {
@@ -52,9 +55,8 @@ export const ARTEFACT_IDENTITY_TEXT = {
 
 /** The one release comparison. Null when it holds (or there is no container to compare); otherwise the operator message naming both shas. */
 export function compareRelease(reportCommit: string | undefined, artefact: ArtefactIdentity): string | null {
-  if (artefact.source !== 'slot') return null
-  if (typeof reportCommit !== 'string' || !FULL_SHA.test(reportCommit)) return ARTEFACT_IDENTITY_TEXT.releaseMismatch(String(reportCommit), artefact.release ?? 'unknown')
-  return reportCommit === artefact.release ? null : ARTEFACT_IDENTITY_TEXT.releaseMismatch(reportCommit, artefact.release ?? 'unknown')
+  if (typeof reportCommit !== 'string' || !FULL_SHA.test(reportCommit)) return ARTEFACT_IDENTITY_TEXT.releaseMismatch(String(reportCommit), artefact.release)
+  return reportCommit === artefact.release ? null : ARTEFACT_IDENTITY_TEXT.releaseMismatch(reportCommit, artefact.release)
 }
 
 export type DeploymentDeps = {
@@ -65,8 +67,6 @@ export type DeploymentDeps = {
   docker: (args: string[]) => string
   /** The value of the X-IMS-Slot header of the front URL's /login, or null when it cannot be read. */
   headerSlot: () => string | null
-  /** The environment of this process, for the checkout fallback. */
-  processEnv: () => Record<string, string | undefined>
 }
 
 /** Docker's own client settings are passed through (rootless and context-based hosts need them); nothing else of the caller's environment is. */
@@ -78,7 +78,10 @@ export function dockerChildEnv(env: Record<string, string | undefined> = process
   return out as unknown as NodeJS.ProcessEnv
 }
 
+const LOOPBACK_FRONT_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/
+
 export function defaultDeploymentDeps(frontUrl: string = process.env.IMS_FRONT_URL ?? 'http://127.0.0.1:3000'): DeploymentDeps {
+  if (!LOOPBACK_FRONT_URL.test(frontUrl)) throw new Error('IMS_FRONT_URL must be http://127.0.0.1:<port> or http://localhost:<port>: the serving slot has to be confirmed by this host\'s own nginx')
   return {
     readFile: (file) => readFileSync(file, 'utf8'),
     exists: (file) => existsSync(file),
@@ -92,7 +95,6 @@ export function defaultDeploymentDeps(frontUrl: string = process.env.IMS_FRONT_U
         return null
       }
     },
-    processEnv: () => process.env,
   }
 }
 
@@ -114,19 +116,10 @@ export function parseContainerEnv(json: string): Record<string, string> {
   return pickConfigEnv(all)
 }
 
-/** Throws when the deployment cannot be identified. `deployDir` is IMS_DEPLOY_DIR (default /srv/ims/deploy), `repoRoot` the checkout. */
-export function readServedDeployment(opts: { repoRoot: string; deployDir?: string }, deps: DeploymentDeps = defaultDeploymentDeps()): ServedDeployment {
+/** Throws when the deployment cannot be identified. `deployDir` is IMS_DEPLOY_DIR (default /srv/ims/deploy). */
+export function readServedDeployment(opts: { deployDir?: string } = {}, deps: DeploymentDeps = defaultDeploymentDeps()): ServedDeployment {
   const deployDir = opts.deployDir ?? process.env.IMS_DEPLOY_DIR ?? '/srv/ims/deploy'
-  if (!deps.exists(deployDir)) {
-    const file = path.join(opts.repoRoot, '.next', 'BUILD_ID')
-    let text: string
-    try {
-      text = deps.readFile(file)
-    } catch (error) {
-      throw new Error(`no deploy directory ${deployDir} and ${file} cannot be read (${(error as Error).message}); there is no built artefact to identify`)
-    }
-    return { artefact: { source: 'checkout', slot: null, release: null, buildId: cleanBuildId(text, file) }, env: pickConfigEnv(deps.processEnv()) }
-  }
+  if (!deps.exists(deployDir)) throw new Error(`the deploy directory ${deployDir}${process.env.IMS_DEPLOY_DIR ? ' (IMS_DEPLOY_DIR)' : ''} does not exist: this host is not a blue/green deployment, so there is no serving container to bind the rehearsal to (the readiness gate has no checkout fallback)`)
   const currentFile = path.join(deployDir, 'current')
   let line: string
   try {

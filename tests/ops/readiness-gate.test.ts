@@ -531,6 +531,7 @@ test('every GO says what the build identity does NOT cover', () => {
     if (verdict.verdict !== 'NO-GO') assert.ok(md.includes(BUILD_SCOPE_TEXT), verdict.verdict)
   }
   assert.match(BUILD_SCOPE_TEXT, /release the SERVING container was built from/)
+  assert.match(BUILD_SCOPE_TEXT, /FRESHNESS binding only/)
   assert.match(BUILD_SCOPE_TEXT, /not signed yet/)
   const pass = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.ok(pass.kind === 'pass' && pass.summary.includes(BUILD_SCOPE_TEXT))

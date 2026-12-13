@@ -47,6 +47,8 @@ export type ConfigIdentity = {
   digest: string
   /** key -> first 12 hex characters of the sha256 of its value; null when the key is unset. */
   keys: Record<string, string | null>
+  /** Where a REPORT's digest came from: `export` (the root-written export of the serving container's keys) or `process-env` (the rehearsal's own shell). The gate accepts only `export`. Absent on a digest the gate computes. */
+  source?: 'export' | 'process-env'
 }
 
 const SHA256 = /^[0-9a-f]{64}$/
@@ -103,22 +105,25 @@ export function isConfigIdentity(value: unknown): value is ConfigIdentity {
   const v = value as Partial<ConfigIdentity> | null
   if (v === null || typeof v !== 'object' || typeof v.digest !== 'string' || !SHA256.test(v.digest)) return false
   if (v.keys === null || typeof v.keys !== 'object' || Array.isArray(v.keys)) return false
+  if (v.source !== undefined && v.source !== 'export' && v.source !== 'process-env') return false
   return Object.values(v.keys).every((entry) => entry === null || (typeof entry === 'string' && SHORT.test(entry)))
 }
 
 export const CONFIG_IDENTITY_TEXT = {
   absent: 'the rehearsal report carries no configuration digest, so it cannot be tied to the deployed configuration; export the deployed configuration (`npm run readiness:config-export`, as root) and run `npm run rehearse:first-install -- --config-file <file>` again',
   malformed: 'the rehearsal report carries a configuration digest this gate cannot read, so it cannot be tied to this configuration',
+  notExport: 'the rehearsal report digests the rehearsal\'s own shell environment, not an export of the serving container\'s configuration; run `npm run readiness:config-export` as root and re-run the rehearsal with --config-file',
   gateUnreadable: 'the configuration digest of this environment could not be read',
   mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, export it again (npm run readiness:config-export, as root) and re-run the rehearsal with --config-file`,
 } as const
 
-export type ConfigComparison = { ok: true } | { ok: false; kind: 'absent' | 'malformed' | 'mismatch'; message: string }
+export type ConfigComparison = { ok: true } | { ok: false; kind: 'absent' | 'malformed' | 'not-export' | 'mismatch'; message: string }
 
 /** The one comparison. `report` is whatever the rehearsal report held (undefined or null = absent). Names the keys that differ, never their values. */
 export function compareConfigIdentity(report: unknown, gate: ConfigIdentity): ConfigComparison {
   if (report === undefined || report === null) return { ok: false, kind: 'absent', message: CONFIG_IDENTITY_TEXT.absent }
   if (!isConfigIdentity(report)) return { ok: false, kind: 'malformed', message: CONFIG_IDENTITY_TEXT.malformed }
+  if (report.source !== 'export') return { ok: false, kind: 'not-export', message: CONFIG_IDENTITY_TEXT.notExport }
   if (report.digest === gate.digest) return { ok: true }
   const names = new Set([...Object.keys(report.keys), ...Object.keys(gate.keys)])
   const differing = [...names].sort().filter((name) => (report.keys[name] ?? null) !== (gate.keys[name] ?? null) || !(name in report.keys) || !(name in gate.keys))

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { realpathSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, parseConfigFile, readConfigIdentity, renderConfigFile } from '../../lib/ops/config-identity.ts'
-import { compareRelease, dockerChildEnv, parseContainerEnv, readServedDeployment, type DeploymentDeps } from '../../lib/ops/artefact-identity.ts'
+import { gitArgv } from '../../lib/ops/build-identity.ts'
+import { compareRelease, defaultDeploymentDeps, dockerChildEnv, parseContainerEnv, readServedDeployment, type DeploymentDeps } from '../../lib/ops/artefact-identity.ts'
 import { rehearsalWriterUids, verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { readNewestRehearsal } from '../../lib/ops/readiness-gate-collect.ts'
 import { assessRehearsalReport } from '../../lib/ops/readiness-gate.ts'
@@ -36,7 +37,7 @@ test('config identity: digest is stable, ignores key order and everything not on
 })
 
 test('config identity: comparison names the differing keys, not their values; absent and malformed are refused', () => {
-  const report = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' })
+  const report = { ...readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }), source: 'export' as const }
   assert.deepEqual(compareConfigIdentity(report, report), { ok: true })
   const gate = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'none', XERO_ACCOUNTING_OUTBOX_ENABLED: 'true' })
   const result = compareConfigIdentity(report, gate)
@@ -59,7 +60,6 @@ function fakeDeps(files: Record<string, string>, containers: Record<string, Cont
     exists: (file) => Object.keys(files).some((name) => name === file || name.startsWith(`${file}/`)),
     readFile: (file) => { if (!(file in files)) throw new Error(`ENOENT ${file}`); return files[file]! },
     headerSlot: () => header,
-    processEnv: () => ({ IMS_INSTANCE_ROLE: 'stage', DATABASE_URL: 'postgres://secret' }),
     docker: (args) => {
       dockerCalls.push(args)
       const name = args[args[0] === 'inspect' ? 3 : 1]!.replace(/^ims-/, '')
@@ -76,7 +76,7 @@ function fakeDeps(files: Record<string, string>, containers: Record<string, Cont
   }
 }
 const CURRENT = { '/d/current': `${SHA_A} blue\n` }
-const read = (deps: DeploymentDeps) => readServedDeployment({ repoRoot: '/r', deployDir: '/d' }, deps)
+const read = (deps: DeploymentDeps) => readServedDeployment({ deployDir: '/d' }, deps)
 
 test('served deployment: reads release, BUILD_ID and ONLY the listed environment keys from the serving container', () => {
   const env = ['PATH=/usr/bin', 'DATABASE_URL=postgres://u:sekrit@h/db', 'AUTH_SECRET=zzz', 'IMS_INSTANCE_ROLE=production', 'XERO_ALLOWED_TENANT_NAMES=OneTwo3D Ltd', 'FILE_SCAN_MODE=a=b']
@@ -104,12 +104,60 @@ test('served deployment: slot disagreement, stopped container, tag mismatch, mis
   assert.doesNotThrow(() => read(fakeDeps(CURRENT, ok, 'blue')), 'control')
 })
 
-test('served deployment: without a deploy directory the checkout BUILD_ID and the process listed keys stand in (no release)', () => {
-  const served = readServedDeployment({ repoRoot: '/r', deployDir: '/nodeploy' }, fakeDeps({ '/r/.next/BUILD_ID': 'CheckoutBuild1\n' }, {}, null))
-  assert.deepEqual(served.artefact, { source: 'checkout', slot: null, release: null, buildId: 'CheckoutBuild1' })
-  assert.deepEqual(served.env, { IMS_INSTANCE_ROLE: 'stage' }, 'only listed keys of the process environment')
-  assert.throws(() => readServedDeployment({ repoRoot: '/r2', deployDir: '/nodeploy' }, fakeDeps({}, {}, null)), /no built artefact/)
-  assert.equal(compareRelease('c'.repeat(40), served.artefact), null, 'nothing to compare against a checkout')
+test('served deployment: NO checkout fallback; a missing deploy directory is an error, never a pass', () => {
+  const files = { '/r/.next/BUILD_ID': 'CheckoutBuild1\n' }
+  assert.throws(() => readServedDeployment({ deployDir: '/nodeploy' }, fakeDeps(files, {}, null)), /does not exist.*no checkout fallback/)
+  assert.throws(() => readServedDeployment({ deployDir: '/nodeploy' }, fakeDeps(files, { blue: {} }, 'blue')), /not a blue\/green deployment/)
+  const saved = process.env.IMS_DEPLOY_DIR
+  process.env.IMS_DEPLOY_DIR = '/srv/ims/deploy-typo'
+  try {
+    assert.throws(() => readServedDeployment({}, fakeDeps(files, {}, null)), /\(IMS_DEPLOY_DIR\) does not exist/)
+  } finally {
+    if (saved === undefined) delete process.env.IMS_DEPLOY_DIR; else process.env.IMS_DEPLOY_DIR = saved
+  }
+})
+
+test('front URL: only a loopback origin is accepted', () => {
+  assert.doesNotThrow(() => defaultDeploymentDeps('http://127.0.0.1:3000'))
+  assert.doesNotThrow(() => defaultDeploymentDeps('http://localhost:3000'))
+  for (const bad of ['https://ims.example.com', 'http://example.com:3000', 'http://127.0.0.1.evil.com:3000', 'http://127.0.0.1', 'http://127.0.0.1:3000/x', 'http://user@127.0.0.1:3000']) assert.throws(() => defaultDeploymentDeps(bad), /IMS_FRONT_URL must be/, bad)
+})
+
+test('git is run with safe.directory for this checkout so a root gate can read an ims-owned repository', () => {
+  const argv = gitArgv(process.cwd(), ['rev-parse', 'HEAD'])
+  assert.deepEqual(argv, ['-c', `safe.directory=${realpathSync(process.cwd())}`, '-C', process.cwd(), 'rev-parse', 'HEAD'])
+})
+
+test('gate wiring: the CLI reads the serving container and applies the rehearsal trust policy', () => {
+  const source = readFileSync(path.join(process.cwd(), 'scripts/readiness-gate.ts'), 'utf8')
+  assert.match(source, /readServedDeployment: \(\) => readServedDeployment\(\)/)
+  assert.match(source, /readNewestRehearsal\(dir, verifyPublishedReport, rehearsalTrustPolicy\(\)\)/)
+})
+
+test('--config-file: the rehearsal refuses a file that is not root-owned, and the digest source is recorded', async (t) => {
+  if (process.getuid!() === 0) { t.skip('the rehearsal refuses root before it reads the file'); return }
+  const { runRehearsal, parseArgs } = await import('../../scripts/rehearse-first-install.ts')
+  assert.deepEqual(parseArgs(['--config-file', '/x']), { configFile: '/x', help: false })
+  const root = mkdtempSync(path.join(scratchRoot(), 'config-file-'))
+  try {
+    const file = path.join(root, 'config.env')
+    writeFileSync(file, 'IMS_INSTANCE_ROLE=production\n', { mode: 0o644 })
+    const outcome = await runRehearsal({ configFile: file, parentDir: root, reportDir: path.join(root, 'reports'), log: () => undefined })
+    assert.equal(outcome.report, null)
+    assert.match(outcome.refusal ?? '', /--config-file .* was not used: .*owned by uid/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the gate refuses a report whose configuration digest is not an export of the serving container', () => {
+  const run = (config: unknown) => assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ config: config as never }), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
+  assert.equal(run({ ...GATE_CONFIG, source: 'export' }).kind, 'pass', 'control')
+  const shell = run({ ...GATE_CONFIG, source: 'process-env' })
+  assert.equal(shell.kind, 'fail')
+  assert.match(JSON.stringify(shell), /rehearsal's own shell environment, not an export/)
+  assert.equal(run({ digest: GATE_CONFIG.digest, keys: GATE_CONFIG.keys }).kind, 'fail', 'no source recorded')
+  assert.equal(run({ ...GATE_CONFIG, source: 'nonsense' }).kind, 'fail')
 })
 
 test('release comparison: the rehearsed commit must be the release the container was built from', () => {

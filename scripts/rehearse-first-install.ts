@@ -723,13 +723,13 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
     // A root-written export of the serving container's listed keys (npm run readiness:config-export). It must be a file only root could have
     // written: this account cannot read /etc/ims/ims.env and nothing here may take the word of a file anyone could have made.
     try {
-      config = readConfigIdentity(parseConfigFile(readTrustedRegularFile(path.resolve(options.configFile), 64 * 1024, { allowedUids: [0] })))
+      config = { ...readConfigIdentity(parseConfigFile(readTrustedRegularFile(path.resolve(options.configFile), 64 * 1024, { allowedUids: [0] }))), source: 'export' }
     } catch (error) {
       return refuse(`--config-file ${options.configFile} was not used: ${error instanceof Error ? error.message : String(error)}`)
     }
   } else {
-    config = readConfigIdentity(process.env)
-    configNote = 'No --config-file was given: the configuration digest is of this process\'s own environment, which is not the serving container\'s unless it was set to match; the readiness gate compares it with the container.'
+    config = { ...readConfigIdentity(process.env), source: 'process-env' }
+    configNote = 'No --config-file was given: the configuration digest is of this process\'s own environment, which is not the serving container\'s unless it was set to match; the readiness gate refuses such a report (it requires an export of the serving container\'s configuration).'
   }
   try {
     pgBinDir()
