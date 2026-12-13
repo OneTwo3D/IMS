@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { isAssertedJournalRefusal } from '@/lib/domain/accounting/allocation-debit-posting-proof'
@@ -39,7 +40,14 @@ import type { db } from '@/lib/db'
 export type WithheldRefundReleaseResult = {
   released: Array<{ refundId: string; orderId: string; outcome: 'reversed' | 'nothing_open' }>
   stillWithheld: Array<{ refundId: string; orderId: string; reason: string }>
+  /** Orders whose release THREW (lock or transaction timeout, DB error): isolated per order so one cannot stop the rest, and reported. */
+  failed: Array<{ refundId: string; orderId: string; error: string }>
 }
+
+/** The refusal records `reverseOrphanedAllocationPosting` writes (ERROR) each time it declines to credit. */
+const REFUSAL_ACTIONS = ['allocation_reversal_unproved', 'allocation_reversal_unqueued']
+/** One row per order that remembers the last refusal the release logged, so the scheduled re-check logs only a CHANGED reason. */
+const REFUSAL_STATE_ACTION = 'refund_release_refusal_state'
 
 const RELEASE_TX_OPTIONS = { maxWait: 30_000, timeout: 60_000 } as const
 const PAGE = 200
@@ -127,17 +135,20 @@ export async function unconfirmedJournalsOfOrder(
     },
     select: { id: true, type: true, ...LEDGER_STANDING_SELECT },
   })
+  // A journal the order NAMES as relief or debit (Group B shipment relief, A2 pass rows) is judged in ANY state: a CANCELLED / FAILED / asserted-never-posted
+  // relief journal does not hold the work slot, yet the recorded relief it names would still be netted at face value. Only the order's other journal-type rows
+  // (its own, its refunds') are limited to those that hold the work slot.
   return rows
-    .filter((row) => workSlotStanding(row).slot === 'OCCUPIED')
+    .filter((row) => namedIds.has(row.id) || workSlotStanding(row).slot === 'OCCUPIED')
     .map((row) => ({ id: row.id, type: row.type, standing: ledgerStanding(row) }))
     .filter((row) => row.standing !== 'CONFIRMED_POSTED')
 }
 
 export async function releaseWithheldFullRefundAllocationReversals(
   client: Pick<typeof db, '$transaction' | 'salesOrderRefund'>,
-  options: { orderIds: readonly string[]; userId: string | null; userLabel: string; reason: string },
+  options: { orderIds: readonly string[]; userId: string | null; userLabel: string; reason: string; /** Scheduled path: drop the refusal records of a refusal whose reason is unchanged since the last one logged. */ dedupeRefusals?: boolean },
 ): Promise<WithheldRefundReleaseResult> {
-  const result: WithheldRefundReleaseResult = { released: [], stillWithheld: [] }
+  const result: WithheldRefundReleaseResult = { released: [], stillWithheld: [], failed: [] }
   const orderIds = [...new Set(options.orderIds)]
   if (orderIds.length === 0) return result
   const candidates = await client.salesOrderRefund.findMany({
@@ -154,7 +165,14 @@ export async function releaseWithheldFullRefundAllocationReversals(
   const done = new Set<string>()
   for (const candidate of candidates) {
     if (done.has(candidate.orderId)) continue
-    const outcome = await releaseOne(client, candidate.id, candidate.orderId, options)
+    let outcome: Awaited<ReturnType<typeof releaseOne>>
+    try {
+      outcome = await releaseOne(client, candidate.id, candidate.orderId, options)
+    } catch (error) {
+      // One order that throws must not stop the others (nor go first, and fail, on every tick).
+      result.failed.push({ refundId: candidate.id, orderId: candidate.orderId, error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })
+      continue
+    }
     if (outcome.released) {
       done.add(candidate.orderId)
       result.released.push({ refundId: candidate.id, orderId: candidate.orderId, outcome: outcome.outcome })
@@ -169,7 +187,7 @@ async function releaseOne(
   client: Pick<typeof db, '$transaction'>,
   refundId: string,
   orderId: string,
-  options: { userId: string | null; userLabel: string; reason: string },
+  options: { userId: string | null; userLabel: string; reason: string; dedupeRefusals?: boolean },
 ): Promise<{ released: true; outcome: 'reversed' | 'nothing_open' } | { released: false; reason: string }> {
   return client.$transaction(async (tx: Prisma.TransactionClient) => {
     await lockSalesOrder(tx, orderId)
@@ -191,12 +209,16 @@ async function releaseOne(
       }
     }
 
+    const knownRefusalIds = new Set((await tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: { in: REFUSAL_ACTIONS } }, select: { id: true } })).map((row) => row.id))
     const reversal = await reverseOrphanedAllocationPosting(tx, orderId, [], {
       why: `full refund ${refundId}: the journals it was withheld on were checked in the ledger`,
     })
     if (reversal === 'not_reversed') {
+      await dedupeRefusalRecords(tx, orderId, knownRefusalIds, options.dedupeRefusals === true)
       return { released: false as const, reason: 'the reversal is still refused (see the Allocated Inventory reversal finding on the order): the open balance cannot be established. It is retried automatically; check the finding on the order.' }
     }
+    // A release that now succeeds forgets the remembered refusal, so a later stuck cycle is logged afresh.
+    await tx.activityLog.deleteMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: REFUSAL_STATE_ACTION } })
     // Credited (or nothing was open): every refund of the order withheld on an assertion is resolved by the order's whole open debit being reversed.
     // The A2 stamp is cleared with it, exactly as a full refund whose basis resolved does.
     const cleared = await tx.salesOrderRefund.updateMany({
@@ -225,13 +247,45 @@ async function releaseOne(
 }
 
 /**
+ * The refusal records the reversal just wrote (ERROR rows it adds on every refused attempt) are kept on Retry release and confirmation, and on the scheduled
+ * re-check only when their content differs from the last refusal remembered for the order: an unchanged refusal repeated every 5 minutes (~288 a day per stuck
+ * order) would bury the genuine ERROR rows. The remembered state is one row per order (signature, reason, at), updated in place.
+ */
+async function dedupeRefusalRecords(tx: Prisma.TransactionClient, orderId: string, knownIds: ReadonlySet<string>, scheduled: boolean): Promise<void> {
+  const written = (await tx.activityLog.findMany({
+    where: { entityType: 'SALES_ORDER', entityId: orderId, action: { in: REFUSAL_ACTIONS } },
+    select: { id: true, action: true, description: true },
+    orderBy: { createdAt: 'asc' },
+  })).filter((row) => !knownIds.has(row.id))
+  if (written.length === 0) return
+  const reason = written.map((row) => `${row.action}: ${row.description}`).join('\n')
+  const signature = createHash('sha256').update(reason).digest('hex')
+  const state = await tx.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: REFUSAL_STATE_ACTION }, select: { id: true, metadata: true }, orderBy: { createdAt: 'desc' } })
+  const lastSignature = (state?.metadata as { signature?: unknown } | null | undefined)?.signature
+  const metadata = { signature, reason: reason.slice(0, 2000), at: new Date().toISOString() }
+  if (scheduled && lastSignature === signature) {
+    // Unchanged since the last refusal that was logged: drop the duplicate rows, keep the state as it was.
+    await tx.activityLog.deleteMany({ where: { id: { in: written.map((row) => row.id) } } })
+    return
+  }
+  if (state) await tx.activityLog.update({ where: { id: state.id }, data: { metadata, description: 'The last Allocated Inventory reversal refusal logged for this order (kept so the scheduled re-check logs only a changed reason).' } })
+  else {
+    await logActivityInTransaction(tx, {
+      entityType: 'SALES_ORDER', entityId: orderId, action: REFUSAL_STATE_ACTION, tag: 'accounting', level: 'INFO',
+      description: 'The last Allocated Inventory reversal refusal logged for this order (kept so the scheduled re-check logs only a changed reason).',
+      metadata, userId: null,
+    })
+  }
+}
+
+/**
  * THE SCHEDULED RE-CHECK: every withheld full refund, in pages, through the same gated release. Idempotent and safe to run on every tick: an order whose
  * journals are not all confirmed is left untouched (the gate refuses before anything is queued), and a released order has no note left to find.
  */
 export async function sweepWithheldFullRefunds(
   client: Pick<typeof db, '$transaction' | 'salesOrderRefund'>,
-): Promise<{ orders: number; released: number; stillWithheld: number }> {
+): Promise<{ orders: number; released: number; stillWithheld: number; failed: Array<{ refundId: string; orderId: string; error: string }> }> {
   const orderIds = await withheldFullRefundOrderIds(client)
-  const result = await releaseWithheldFullRefundAllocationReversals(client, { orderIds, userId: null, userLabel: 'the scheduled re-check', reason: 'scheduled re-check of withheld full refunds' })
-  return { orders: orderIds.length, released: result.released.length, stillWithheld: result.stillWithheld.length }
+  const result = await releaseWithheldFullRefundAllocationReversals(client, { orderIds, userId: null, userLabel: 'the scheduled re-check', reason: 'scheduled re-check of withheld full refunds', dedupeRefusals: true })
+  return { orders: orderIds.length, released: result.released.length, stillWithheld: result.stillWithheld.length, failed: result.failed }
 }

@@ -15,11 +15,13 @@ mock.module('@/lib/domain/accounting/accounting-event-mirror', {
 // The release reaches the allocation reversal through the allocation service; stand-ins record what the release asks of it.
 const reversalCalls: Array<{ orderId: string; orphaned: unknown[]; whole: unknown }> = []
 let reversalAnswer: 'reversed' | 'nothing_open' | 'not_reversed' = 'reversed'
+let reversalThrowsFor: string | null = null
 mock.module('@/lib/domain/sales/allocation-service', {
   namedExports: {
     lockSalesOrder: async () => undefined,
     reverseOrphanedAllocationPosting: async (_tx: unknown, orderId: string, orphaned: unknown[], whole: unknown) => {
       reversalCalls.push({ orderId, orphaned, whole })
+      if (reversalThrowsFor === orderId) throw new Error(`lock timeout on ${orderId}`)
       return reversalAnswer
     },
   },
@@ -426,7 +428,13 @@ function releaseWorld(w: ReleaseWorld) {
           return j.referenceType === clause.referenceType && matchesValue(j.referenceId, clause.referenceId)
         })),
     },
-    activityLog: { create: async ({ data }: { data: Record<string, unknown> }) => { activity.push(data); return data } },
+    activityLog: {
+      create: async ({ data }: { data: Record<string, unknown> }) => { activity.push(data); return data },
+      findMany: async () => [],
+      findFirst: async () => null,
+      update: async () => ({}),
+      deleteMany: async () => ({ count: 0 }),
+    },
   }
   const client = { ...tx, $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx) }
   return { client: client as never, orderUpdates, activity }
@@ -505,14 +513,14 @@ test('PENDING reversal first, then posted: the scheduled re-check releases the r
   const w = world({ journals: [ownJournal({ id: 'a2-1', referenceType: 'DailyBatch', referenceId: 'A2-1' }), queued] })
   const { client } = releaseWorld(w)
   const first = await sweepWithheldFullRefunds(client)
-  assert.deepEqual(first, { orders: 1, released: 0, stillWithheld: 1 })
+  assert.deepEqual(first, { orders: 1, released: 0, stillWithheld: 1, failed: [] })
   assert.equal(reversalCalls.length, 0)
   Object.assign(queued, { status: 'SYNCED', externalTransactionId: 'XERO-J1' }) // the queue drained: a connector-confirmed posting
   const second = await sweepWithheldFullRefunds(client)
-  assert.deepEqual(second, { orders: 1, released: 1, stillWithheld: 0 })
+  assert.deepEqual(second, { orders: 1, released: 1, stillWithheld: 0, failed: [] })
   assert.equal(w.refunds[0].allocationBasisUnresolved, null)
   const third = await sweepWithheldFullRefunds(client)
-  assert.deepEqual(third, { orders: 0, released: 0, stillWithheld: 0 }, 'idempotent: nothing left to find')
+  assert.deepEqual(third, { orders: 0, released: 0, stillWithheld: 0, failed: [] }, 'idempotent: nothing left to find')
   assert.equal(reversalCalls.length, 1)
 })
 
@@ -572,4 +580,40 @@ test('no release while the reversal is still refused; the re-check releases it o
   assert.equal(orderUpdates.length, 0)
   reversalAnswer = 'reversed'
   assert.equal((await sweepWithheldFullRefunds(client)).released, 1)
+})
+
+test('one order whose release throws is isolated: the others still release, and the failure is reported with its order id', async () => {
+  reversalCalls.length = 0
+  reversalAnswer = 'reversed'
+  reversalThrowsFor = 'order-bad'
+  try {
+    const w = world({
+      refunds: [full({ id: 'refund-bad', orderId: 'order-bad' }), full({ id: 'refund-ok', orderId: 'order-ok' })],
+      journals: [ownJournal({ id: 'a2-1', referenceType: 'DailyBatch', referenceId: 'A2-1' })],
+      orders: [{ id: 'order-bad', allocationBatchSyncLogId: null, allocationBatchPasses: null }, { id: 'order-ok', allocationBatchSyncLogId: 'a2-1', allocationBatchPasses: null }],
+    })
+    const { client } = releaseWorld(w)
+    const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-bad', 'order-ok']))
+    assert.deepEqual(result.released.map((r) => r.orderId), ['order-ok'])
+    assert.equal(result.failed.length, 1)
+    assert.equal(result.failed[0].orderId, 'order-bad')
+    assert.match(result.failed[0].error, /lock timeout on order-bad/)
+  } finally {
+    reversalThrowsFor = null
+  }
+})
+
+test('a CANCELLED Group B relief journal the shipment names holds no work slot and still keeps the refund withheld', async () => {
+  reversalCalls.length = 0
+  reversalAnswer = 'reversed'
+  const w = world({
+    journals: [ownJournal({ id: 'a2-1', referenceType: 'DailyBatch', referenceId: 'A2-1' }), journal({ id: 'gb-1', type: 'DAILY_BATCH_GROUP_B', status: 'CANCELLED', externalTransactionId: null, settlementBasis: null, referenceType: 'DailyBatch', referenceId: 'GB-1' })],
+    shipments: [{ id: 'ship-1', orderId: 'order-1', allocatedReliefSyncLogId: 'gb-1' }],
+  })
+  const { client } = releaseWorld(w)
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.equal(result.released.length, 0)
+  assert.match(result.stillWithheld[0].reason, /DAILY_BATCH_GROUP_B gb-1/)
+  assert.equal(reversalCalls.length, 0)
+  assert.equal(w.refunds[0].allocationBasisUnresolved, ASSERTED_NOTE)
 })
