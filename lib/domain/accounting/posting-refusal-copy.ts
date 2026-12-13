@@ -124,11 +124,17 @@ export const ACCOUNTING_POSTING_HAND_POST_CLAIM_LONGEST_HELD_DETAIL =
 /**
  * Owner ruling Q5 (2026-10-01): the UNMARK dialog and toast. States only what the action does at the moment it
  * runs (the "no predictions" rule of hand-post-instruction.ts): the posting goes back to "taken for hand posting"
- * by the person unmarking, so IMS does not post it; queued rows the mark cancelled stay cancelled.
+ * by the person unmarking, so IMS does not post it; queued rows the mark cancelled stay cancelled. It promises NO
+ * automatic posting: a Release lets IMS queue the posting again only where the document is saved or re-driven
+ * again, and for most kinds nothing does, so the honest outcome of a mistaken mark is "post it by hand, then mark
+ * it handled again". Whatever IMS did while the posting was marked handled (retries stopped, nightly clearing
+ * consumed) is not undone, which is why the server refuses kinds where that matters.
  */
 export const UNMARK_HANDLED_WARNING =
   'Use this only if the posting was marked handled by mistake. It reverses the handled status and shows the refusal as outstanding again, '
   + 'and the posting goes back to "taken for hand posting" by you: IMS does not post it while you hold it. '
-  + 'Cancelled sync entries remain cancelled and are not revived; the posting is queued again only after you Release it. '
+  + 'Cancelled sync entries remain cancelled and are not revived. Releasing it does NOT make IMS post it by itself: IMS only queues it again '
+  + 'where the document is saved or re-driven again (for example re-saving the bill), and for most postings nothing does, so you post it by hand and mark it handled again. '
+  + 'Some postings cannot be unmarked at all, and a posting IMS has queued or posted again since it was marked cannot be unmarked; the page says so when you press the button. '
   + 'Check the ledger first: if the posting IS in the ledger, leave it marked.'
-export const UNMARKED_TOAST = 'Unmarked. The posting is taken for hand posting by you again, and IMS does not post it while you hold it. Cancelled sync entries were not revived.'
+export const UNMARKED_TOAST = 'Unmarked. The posting is taken for hand posting by you again, and IMS does not post it while you hold it. Cancelled sync entries were not revived, and releasing it does not make IMS post it by itself: post it by hand and mark it handled again.'

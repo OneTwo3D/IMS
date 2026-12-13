@@ -521,7 +521,7 @@ async function postingSupersedesThisRefusal(
  * creation already take (`runUnderPostingKeyLock`, which also explains why waiting for it is safe from
  * the pool and forbidden inside a caller's transaction). Under it, three things are checked:
  *
- *   1. SUPPRESSED — a posting marked handled stays handled. Reported, never recorded, and the write
+ *   1. SUPPRESSED — a posting marked handled stays handled until an operator unmarks it. Reported, never recorded, and the write
  *      itself refuses suppressed rows (`suppressedAt: null` in its predicate), so this does not rest on
  *      the read alone.
  *   2. QUEUED WHILE THIS REFUSAL WAS SHUT OUT OF ITS KEY — a LIVE sync row for this posting whose id is
@@ -662,7 +662,7 @@ export async function recordAccountingPostingRefusal(
             select: { suppressedAt: true, resolvedBy: true, resolvedAt: true, resolution: true },
           })
           : null
-        // 1. A POSTING MARKED HANDLED STAYS HANDLED (r7). Someone asserted they posted it by hand and IMS
+        // 1. A POSTING MARKED HANDLED STAYS HANDLED (r7) UNTIL AN OPERATOR UNMARKS IT. Someone asserted they posted it by hand and IMS
         //    will never post it (posting-suppression.ts), so a later refusal of the same key is not new
         //    debt: recording it would reopen a row whose only remedy has already been carried out.
         if (existing?.suppressedAt) return { recorded: false, because: 'suppressed', at: existing.suppressedAt }

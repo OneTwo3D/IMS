@@ -15,12 +15,15 @@ type Refusal = {
   suppressedAt: Date | null; firstRefusedAt: Date; refusedCount: number; detail: unknown; reason?: string
   /** o3d-j625 r16: the hand-posting claim's two columns, NULL as the migration leaves every existing row. */
   handPostClaimedAt: Date | null; handPostClaimedBy: string | null
+  /** The unmark's trace of the mark it reversed, and the counters it restates. */
+  lastMarkedBy?: string | null; lastMarkedAt?: Date | null; lastMarkNote?: string | null; unmarkedAt?: Date | null
+  lastRefusedAt?: Date; handPostDeferredCount?: number
 }
 type SyncRow = {
   id: string; connector: string; type: string; referenceType: string; referenceId: string; status: string
   attemptRevision: number; externalTransactionId: string | null; payload: unknown; errorMessage?: string | null
   /** o3d-1e7sl: absent = NULL (the connector's own writeback), as the double's `findMany` fills in. */
-  settlementBasis?: string | null; abandonedBeforeRemoteCall?: boolean | null
+  settlementBasis?: string | null; abandonedBeforeRemoteCall?: boolean | null; createdAt?: Date | null
   /** The canonical never-attempted record; `sync()` defaults to a row created in custody that never attempted. */
   remoteAttemptedAt?: Date | null; attemptStampingCustodyAt?: Date | null
 }
@@ -28,6 +31,8 @@ const refusals: Refusal[] = []
 const syncRows: SyncRow[] = []
 const permissionsAsked: string[] = []
 const activity: Array<{ action: string; metadata?: Record<string, unknown> }> = []
+/** Audit rows written through `logActivityInTransaction`, i.e. INSIDE the caller's transaction. */
+const txActivity: Array<{ action: string; userId?: string | null; description?: string; metadata?: Record<string, unknown> }> = []
 const locks: string[] = []
 const mirrorWrites: Array<{ syncLogId?: string; status: string; voidBasis?: string }> = []
 let denyFresh = false
@@ -177,6 +182,7 @@ const syncTable = {
 /** o3d-j625 r7: fired when the per-key lock is taken — the moment another transaction's commit becomes visible. */
 let onLock: (() => void) | null = null
 const tx = {
+  user: { findMany: async ({ where }: { where: { id: { in: string[] } } }) => users.filter((u) => where.id.in.includes(u.id)) },
   accountingPostingRefusal: refusalTable,
   accountingSyncLog: syncTable,
   $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -221,7 +227,7 @@ mock.module('@/lib/auth/server', {
 mock.module('@/lib/activity-log', {
   namedExports: {
     logActivity: async (entry: { action: string; metadata?: Record<string, unknown> }) => { activity.push(entry) },
-    logActivityInTransaction: async () => {},
+    logActivityInTransaction: async (_client: unknown, entry: { action: string; userId?: string | null; description?: string; metadata?: Record<string, unknown> }) => { txActivity.push(entry) },
     logActivityPersisted: async () => true,
   },
 })
@@ -248,6 +254,7 @@ test.beforeEach(() => {
   syncRows.length = 0
   permissionsAsked.length = 0
   activity.length = 0
+  txActivity.length = 0
   locks.length = 0
   mirrorWrites.length = 0
   denyFresh = false
@@ -1424,8 +1431,9 @@ test('[unmark] reverses a mark: suppression cleared, row reopened, cancelled row
   assert.equal(syncRows[0]!.status, 'CANCELLED', 'owner ruling: the cancelled row is NOT revived')
   assert.ok(permissionsAsked.includes('fresh:sync'), 'same fresh permission as the mark')
   assert.equal(locks.length >= 3, true, 'taken under the per-posting-key lock')
-  const entry = activity.find((e) => e.action === 'accounting_posting_refusal_unmarked_handled') as unknown as { description: string; metadata: Record<string, unknown> }
-  assert.ok(entry, 'an ActivityLog entry is written')
+  const entry = txActivity.find((e) => e.action === 'accounting_posting_refusal_unmarked_handled') as unknown as { description: string; userId: string; metadata: Record<string, unknown> }
+  assert.ok(entry, 'an ActivityLog entry is written, inside the transaction')
+  assert.equal(entry.userId, 'user-1', 'and it carries the user id')
   assert.equal(entry.metadata.unmarkedBy, 'user-1')
   assert.equal(entry.metadata.markedBy, 'user-1')
   assert.match(entry.description, /Viewer One reversed/)
@@ -1454,8 +1462,10 @@ test('[unmark] a not-marked row is a clear error and nothing is written or logge
     assert.match(errorOf(result), /not marked as handled/)
   }
   assert.equal(refusals[1]!.resolution, 'queued')
-  assert.equal(activity.some((e) => e.action === 'accounting_posting_refusal_unmarked_handled'), false)
-  assert.equal(ok(await unmark('nope')), false)
+  assert.equal(txActivity.some((e) => e.action === 'accounting_posting_refusal_unmarked_handled'), false)
+  const gone = await unmark('nope')
+  assert.equal(ok(gone), false)
+  assert.match(errorOf(gone), /no longer exists, so there is nothing to unmark/, 'L1: an unmark-specific message')
   refusals.push(refusal('u3m', 'stock_receipt_journal'))
   await mark('u3m')
   assert.equal(ok(await unmark('u3m')), true)
@@ -1499,4 +1509,197 @@ test('[unmark] H1: unmark -> claimed by the unmarker -> enqueue refused -> Relea
   assert.equal(ok(await markOnly('u6', 'y again')), true, 're-mark succeeds on the claim the unmark left')
   assert.ok(refusals[1]!.resolvedAt && refusals[1]!.suppressedAt, 'handled and suppressed again')
   assert.equal(refusals[1]!.handPostClaimedAt, null, 'and the mark gave the claim back, as always')
+})
+
+
+// ── Follow-ups to the unmark (review of the unmark change) ─────────────────────────────────────────────────────────────
+
+const BILL_PAYMENT = { type: 'BILL_PAYMENT', referenceType: 'PurchaseInvoice', kind: 'bill_payment_ledger_settled' }
+function reusedKeyRefusal(id: string): Refusal {
+  return refusal(id, BILL_PAYMENT.kind, { type: BILL_PAYMENT.type, referenceType: BILL_PAYMENT.referenceType, scope: '' })
+}
+const markedAtOf = (id: string) => refusals.find((r) => r.id === id)!.resolvedAt!
+
+test('[unmark] the audit row is written INSIDE the transaction with the user id and the posting key + markedAt; the row keeps a trace of the mark', async () => {
+  const r = refusal('t1', 'stock_receipt_journal')
+  refusals.push(r)
+  assert.equal(ok(await mark('t1', 'JNL-77')), true)
+  const markedAt = markedAtOf('t1')
+  activity.length = 0
+  assert.equal(ok(await unmark('t1')), true)
+  assert.equal(activity.some((e) => e.action === 'accounting_posting_refusal_unmarked_handled'), false, 'not the best-effort logger that runs after commit')
+  const entry = txActivity.find((e) => e.action === 'accounting_posting_refusal_unmarked_handled')!
+  assert.equal(entry.userId, 'user-1')
+  assert.deepEqual(entry.metadata!.postingKey, { type: r.type, referenceType: r.referenceType, referenceId: r.referenceId, scope: r.scope })
+  assert.equal(entry.metadata!.markedAt, markedAt.toISOString())
+  assert.equal(entry.metadata!.markNote, 'JNL-77')
+  // The trace: who marked it, when, the reference they typed, when it was reversed. The live columns are cleared.
+  assert.equal(refusals[0]!.lastMarkedBy, 'user-1')
+  assert.equal(refusals[0]!.lastMarkNote, 'JNL-77')
+  assert.equal(refusals[0]!.lastMarkedAt?.getTime(), markedAt.getTime())
+  assert.ok(refusals[0]!.unmarkedAt)
+  assert.equal(refusals[0]!.resolutionNote, null)
+  assert.ok(refusals[0]!.lastRefusedAt && refusals[0]!.lastRefusedAt.getTime() >= markedAt.getTime(), 'the reopened row reads as current debt (its last-refused stamp moves to the unmark)')
+})
+
+test('[unmark] the audit write is not the best-effort logger (source pin)', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync('app/actions/sync-exceptions.ts', 'utf8')
+  const body = src.slice(src.indexOf('export async function unmarkAccountingPostingRefusalHandledAction'))
+  const fn = body.slice(0, body.indexOf('\n}\n'))
+  assert.match(fn, /logActivityInTransaction\(tx,/)
+  assert.doesNotMatch(fn, /await logActivity\(/)
+})
+
+test('[unmark] a reused key (bill payment) with nothing since the mark: unmarked, no suppression to clear, the claim is taken', async () => {
+  refusals.push(reusedKeyRefusal('r0'))
+  assert.equal(ok(await mark('r0', 'PAY-1')), true)
+  assert.equal(refusals[0]!.suppressedAt, null, 'PRECONDITION: a reused key writes no suppression')
+  assert.equal(ok(await unmark('r0')), true)
+  assert.equal(refusals[0]!.resolvedAt, null)
+  assert.equal(refusals[0]!.handPostClaimedBy, 'user-1')
+})
+
+test('[unmark] a reused key that IMS has posted or queued SINCE the mark cannot be unmarked: no second hand posting is invited, nothing is written', async () => {
+  for (const status of ['SYNCED', 'PENDING', 'PROCESSING']) {
+    refusals.length = 0
+    syncRows.length = 0
+    txActivity.length = 0
+    const r = reusedKeyRefusal(`v-${status}`)
+    refusals.push(r)
+    assert.equal(ok(await mark(r.id, 'PAY-2')), true)
+    syncRows.push(sync(`later-${status}`, r, {
+      status, createdAt: new Date(markedAtOf(r.id).getTime() + 60_000),
+      externalTransactionId: status === 'SYNCED' ? 'XERO-PAY-9' : null, attemptRevision: status === 'SYNCED' ? 1 : 0,
+    }))
+    const before = { ...refusals[0]! }
+    const result = await unmark(r.id)
+    assert.equal(ok(result), false, status)
+    assert.match(errorOf(result), /after it was marked handled, IMS queued or posted this posting again/)
+    assert.match(errorOf(result), new RegExp(`later-${status}`))
+    assert.match(errorOf(result), /duplicate payment/)
+    assert.deepEqual(refusals[0], before, 'the row is untouched')
+    assert.equal(txActivity.length, 0)
+    assert.equal(syncRows[0]!.status, status, 'and the later row is not cancelled')
+  }
+})
+
+test('[unmark] a reused key: a posting from BEFORE the mark is history, not a reason to refuse', async () => {
+  const r = reusedKeyRefusal('v-old')
+  refusals.push(r)
+  syncRows.push(sync('earlier', r, { status: 'SYNCED', externalTransactionId: 'XERO-PAY-1', attemptRevision: 1, createdAt: new Date('2026-01-01T00:00:00Z') }))
+  assert.equal(ok(await mark('v-old', 'PAY-3')), true)
+  assert.equal(ok(await unmark('v-old')), true)
+})
+
+test('[unmark] the take-for-hand-posting check runs: a row that MAY have been sent refuses the unmark; a provably unsent row is cancelled with a note', async () => {
+  // Blocking: PROCESSING, from before the mark (so it is not the "posted since" case).
+  const a = reusedKeyRefusal('c-block')
+  refusals.push(a)
+  assert.equal(ok(await mark('c-block', 'PAY-4')), true)
+  syncRows.push(sync('inflight', a, { status: 'PROCESSING', attemptRevision: 1, createdAt: new Date('2026-01-01T00:00:00Z') }))
+  const refused = await unmark('c-block')
+  assert.equal(ok(refused), false)
+  assert.match(errorOf(refused), /IMS may already have posted this/)
+  assert.equal(refusals[0]!.resolvedAt !== null, true, 'still marked')
+  assert.equal(syncRows[0]!.status, 'PROCESSING')
+
+  // Cancellable: PENDING, never claimed, with the never-attempted record, created before the mark.
+  syncRows.length = 0
+  syncRows.push(sync('unsent', a, { status: 'PENDING', createdAt: new Date('2026-01-01T00:00:00Z') }))
+  assert.equal(ok(await unmark('c-block')), true)
+  assert.equal(syncRows[0]!.status, 'CANCELLED')
+  assert.match(String(syncRows[0]!.errorMessage), /unmarked this posting as handled and took it for hand posting/)
+  assert.equal(mirrorWrites.some((m) => m.syncLogId === 'unsent' && m.status === 'VOID'), true, 'its mirrored event is voided as source-cancelled')
+  const entry = txActivity.find((e) => e.action === 'accounting_posting_refusal_unmarked_handled')!
+  assert.deepEqual(entry.metadata!.cancelledSyncRows, ['unsent'])
+})
+
+test('[unmark] a processor claiming the unsent row between the read and the cancel makes the unmark fail without reopening anything', async () => {
+  const r = reusedKeyRefusal('c-race')
+  refusals.push(r)
+  assert.equal(ok(await mark('c-race', 'PAY-5')), true)
+  syncRows.push(sync('racy', r, { status: 'PENDING', createdAt: new Date('2026-01-01T00:00:00Z') }))
+  const original = syncTable.findMany
+  syncTable.findMany = async (args) => {
+    const found = await original(args)
+    const snapshot = found.map((row) => ({ ...row }))
+    syncRows[0]!.attemptRevision = 1 // claimed now
+    syncRows[0]!.status = 'PROCESSING'
+    return snapshot
+  }
+  const before = { ...refusals[0]! }
+  let result: unknown
+  try { result = await unmark('c-race') } finally { syncTable.findMany = original }
+  assert.equal(ok(result), false)
+  assert.match(errorOf(result), /changed while it was being marked/)
+  assert.deepEqual(refusals[0], before, 'the reopen write was never reached')
+  assert.equal(syncRows[0]!.status, 'PROCESSING', 'the in-flight row was not cancelled')
+})
+
+test('[unmark] stale deferral counters from before the mark do not start the reopened episode in debt', async () => {
+  const r = refusal('c-count', 'stock_receipt_journal', { handPostDeferredCount: 3 })
+  refusals.push(r)
+  assert.equal(ok(await mark('c-count', 'x')), true)
+  refusals[0]!.handPostDeferredCount = 2 // a leftover
+  assert.equal(ok(await unmark('c-count')), true)
+  assert.equal(refusals[0]!.handPostDeferredCount, 0)
+})
+
+test('[unmark] a SUPPRESSED mark of a kind that other parts of IMS act on is REFUSED in plain words and nothing is written', async () => {
+  const { POSTING_REFUSAL_KINDS, postingRefusalMarkable } = await import('@/lib/domain/accounting/posting-refusal-kinds')
+  const { UNMARK_SAFE_AFTER_SUPPRESSION_KINDS, UNMARK_NOT_SAFE_MESSAGE } = await import('@/lib/domain/accounting/posting-mark-handled')
+  const refusedKinds = (Object.keys(POSTING_REFUSAL_KINDS) as Array<keyof typeof POSTING_REFUSAL_KINDS>)
+    .filter((kind) => postingRefusalMarkable(kind) && !(UNMARK_SAFE_AFTER_SUPPRESSION_KINDS as readonly string[]).includes(kind))
+  assert.ok(refusedKinds.includes('daily_batch_grir_reclass_incumbent_era'), 'the GR/IR reclass (movements consumed) is refused')
+  assert.ok(refusedKinds.includes('refund_credit_note'), 'a retried kind (its retry state is closed) is refused')
+  assert.ok(refusedKinds.includes('purchase_invoice'), 'a kind the non-IMS bill proposals read is refused')
+  assert.ok(refusedKinds.includes('sales_invoice_order'), 'a kind the FX revaluation and delete guard read is refused')
+  for (const kind of refusedKinds) {
+    refusals.length = 0
+    txActivity.length = 0
+    const spec = POSTING_REFUSAL_KINDS[kind]
+    refusals.push(refusal(`s-${kind}`, kind, {
+      type: spec.type, referenceType: spec.referenceType,
+      resolvedAt: new Date('2026-10-02T00:00:00Z'), resolution: 'handled_manually', resolvedBy: 'user-2', suppressedAt: new Date('2026-10-02T00:00:00Z'),
+    }))
+    const before = { ...refusals[0]! }
+    const result = await unmark(`s-${kind}`)
+    assert.equal(ok(result), false, kind)
+    assert.equal(errorOf(result), UNMARK_NOT_SAFE_MESSAGE, kind)
+    assert.deepEqual(refusals[0], before, `${kind}: nothing written`)
+    assert.equal(txActivity.length, 0)
+  }
+  assert.doesNotMatch(UNMARK_NOT_SAFE_MESSAGE, /[a-z]+_[a-z_]+|o3d-|\bGR\/IR\b/, 'plain operator words, no codes')
+})
+
+test('[unmark] the kinds that MAY be unmarked after a suppression are exactly the one-shot manual kinds nothing reads', async () => {
+  const { POSTING_REFUSAL_KINDS } = await import('@/lib/domain/accounting/posting-refusal-kinds')
+  const { UNMARK_SAFE_AFTER_SUPPRESSION_KINDS } = await import('@/lib/domain/accounting/posting-mark-handled')
+  for (const kind of UNMARK_SAFE_AFTER_SUPPRESSION_KINDS) assert.equal(POSTING_REFUSAL_KINDS[kind].clearing, 'manual', kind)
+  // No posting type the FX revaluation, the non-IMS bill proposals or the order delete guard read, and none IMS retries.
+  const types = new Set<string>(UNMARK_SAFE_AFTER_SUPPRESSION_KINDS.map((kind) => POSTING_REFUSAL_KINDS[kind].type))
+  for (const read of ['SALES_INVOICE', 'SALES_INVOICE_UPDATE', 'CREDIT_NOTE', 'PURCHASE_INVOICE', 'ALLOCATION_REVERSAL', 'PURCHASE_FX_VARIANCE', 'HELD_SHADOW']) assert.equal(types.has(read), false, read)
+  assert.equal(UNMARK_SAFE_AFTER_SUPPRESSION_KINDS.length, 11)
+  // A row with no kind at all fails closed too.
+  refusals.push(refusal('nokind', null, { resolvedAt: new Date(), resolution: 'handled_manually', suppressedAt: new Date() }))
+  assert.equal(ok(await unmark('nokind')), false)
+})
+
+test('[unmark] the dialog and toast promise no automatic re-queue after Release, and say to post by hand', async () => {
+  const { UNMARK_HANDLED_WARNING, UNMARKED_TOAST } = await import('@/lib/domain/accounting/posting-refusal-copy')
+  for (const text of [UNMARK_HANDLED_WARNING, UNMARKED_TOAST]) {
+    assert.doesNotMatch(text, /queued again only after you Release/i)
+    assert.match(text, /post it by hand and mark it handled again/)
+  }
+  assert.match(UNMARK_HANDLED_WARNING, /does NOT make IMS post it by itself/)
+})
+
+test('[unmark] the outstanding inbox row of an unmarked posting says who had marked it, with the reference, and when it was reversed', async () => {
+  const { readFileSync } = await import('node:fs')
+  const client = readFileSync('app/(dashboard)/sync/exceptions/exceptions-client.tsx', 'utf8')
+  assert.match(client, /Previously marked handled/)
+  const actions = readFileSync('app/actions/sync-exceptions.ts', 'utf8')
+  assert.match(actions, /previouslyMarked/)
+  assert.match(actions, /lastMarkNote: true/)
 })

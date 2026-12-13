@@ -354,7 +354,7 @@ export async function runUnderPostingKeyLock<T, O = never>(
  * ── o3d-j625 r16 (Codex round 15, HIGH 1) — TWO STATES IN WHICH IMS MUST NOT QUEUE THIS POSTING ──
  *
  * `handled_by_hand`   somebody asserted they POSTED it, and on a key that names one posting for ever that
- *                     assertion is permanent (`suppressedAt`, set once, cleared nowhere).
+ *                     assertion lasts until an operator unmarks it (`suppressedAt`, cleared only by `unmarkPostingHandled`).
  * `hand_post_claim`   somebody is posting it BY HAND RIGHT NOW. r14 tried to make that interval safe with
  *                     an instruction; round 15's finding is that the operator acts outside every
  *                     transaction IMS holds, so only a claim taken BEFORE they go to the ledger can stop
