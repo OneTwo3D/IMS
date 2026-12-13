@@ -42,12 +42,12 @@ test('live probe: a non-loopback IMS_FRONT_URL and a missing deploy directory ar
   assert.throws(() => defaultLiveProbe({ IMS_DEPLOY_DIR: '/nonexistent-ims-deploy-dir' }).readCurrent(), /ENOENT/)
 })
 
-test('the snapshot is believed for at most 10 minutes and lives in a root-owned non-sticky directory, not /var/tmp', () => {
+test('the snapshot is believed for at most 10 minutes and lives in a root-owned non-sticky directory, not the shared temp directory', () => {
   assert.equal(SNAPSHOT_MAX_AGE_MS, 10 * 60 * 1000)
   assert.equal(DEFAULT_SNAPSHOT_FILE, '/var/lib/ims-readiness/deployment.json')
   const bootstrap = readFileSync(path.join(process.cwd(), 'deploy/bin/host-bootstrap.sh'), 'utf8')
   assert.match(bootstrap, /install -d -m 0755 "\$R\/var\/lib\/ims-readiness"/)
-  assert.ok(!/ims-readiness-deployment\.json/.test(readFileSync(path.join(process.cwd(), 'docs/installation.md'), 'utf8')), 'no doc still names the /var/tmp snapshot')
+  assert.ok(!/ims-readiness-deployment\.json/.test(readFileSync(path.join(process.cwd(), 'docs/installation.md'), 'utf8')), 'no doc still names the old shared-temp snapshot path')
   assert.match(readFileSync(path.join(process.cwd(), 'docs/installation.md'), 'utf8'), /under 10 minutes old/)
 })
 
