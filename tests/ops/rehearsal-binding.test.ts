@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { realpathSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readdirSync as readdirSyncNames, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, parseConfigFile, readConfigIdentity, renderConfigFile } from '../../lib/ops/config-identity.ts'
-import { gitArgv } from '../../lib/ops/build-identity.ts'
-import { compareRelease, defaultDeploymentDeps, dockerChildEnv, parseContainerEnv, readServedDeployment, type DeploymentDeps } from '../../lib/ops/artefact-identity.ts'
+import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, readConfigIdentity } from '../../lib/ops/config-identity.ts'
+import { gitSpawnOptions } from '../../lib/ops/build-identity.ts'
+import { compareRelease, parseSnapshot, readDeploymentSnapshot, SNAPSHOT_MAX_AGE_MS } from '../../lib/ops/artefact-identity.ts'
+import { SNAPSHOT_KEYS, buildSnapshot, defaultDeps as defaultDeploymentDeps, dockerChildEnv, parseContainerEnv, readServedDeployment, writeSnapshotFile, type Deps as DeploymentDeps } from '../../deploy/bin/readiness-snapshot.mjs'
 import { rehearsalWriterUids, verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { readNewestRehearsal } from '../../lib/ops/readiness-gate-collect.ts'
 import { assessRehearsalReport } from '../../lib/ops/readiness-gate.ts'
@@ -82,7 +83,7 @@ test('served deployment: reads release, BUILD_ID and ONLY the listed environment
   const env = ['PATH=/usr/bin', 'DATABASE_URL=postgres://u:sekrit@h/db', 'AUTH_SECRET=zzz', 'IMS_INSTANCE_ROLE=production', 'XERO_ALLOWED_TENANT_NAMES=OneTwo3D Ltd', 'FILE_SCAN_MODE=a=b']
   const deps = fakeDeps(CURRENT, { blue: { env } }, 'blue')
   const served = read(deps)
-  assert.deepEqual(served.artefact, { source: 'slot', slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7' })
+  assert.deepEqual({ slot: served.slot, release: served.release, buildId: served.buildId }, { slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7' })
   assert.deepEqual(served.env, { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'OneTwo3D Ltd', FILE_SCAN_MODE: 'a=b' }, 'literal values, split at the first =, secrets dropped')
   assert.ok(deps.dockerCalls.every((call) => call[0] === 'inspect' || (call[0] === 'exec' && call[2] === 'cat')))
 })
@@ -123,15 +124,32 @@ test('front URL: only a loopback origin is accepted', () => {
   for (const bad of ['https://ims.example.com', 'http://example.com:3000', 'http://127.0.0.1.evil.com:3000', 'http://127.0.0.1', 'http://127.0.0.1:3000/x', 'http://user@127.0.0.1:3000']) assert.throws(() => defaultDeploymentDeps(bad), /IMS_FRONT_URL must be/, bad)
 })
 
-test('git is run with safe.directory for this checkout so a root gate can read an ims-owned repository', () => {
-  const argv = gitArgv(process.cwd(), ['rev-parse', 'HEAD'])
-  assert.deepEqual(argv, ['-c', `safe.directory=${realpathSync(process.cwd())}`, '-C', process.cwd(), 'rev-parse', 'HEAD'])
+test('git as root runs AS THE CHECKOUT OWNER with no home config, never with safe.directory', () => {
+  const stat = (map: Record<string, { uid: number; gid: number; mode: number }>) => (p: string) => map[p] ?? { uid: 0, gid: 0, mode: 0o755 }
+  const owned = gitSpawnOptions('/opt/ims/wt', 0, '/nonexistent', stat({ '/opt/ims/wt': { uid: 998, gid: 997, mode: 0o755 }, '/opt/ims/wt/.git': { uid: 998, gid: 997, mode: 0o755 } }))
+  assert.equal(owned.uid, 998)
+  assert.equal(owned.gid, 997)
+  assert.equal(owned.env.HOME, '/nonexistent')
+  assert.equal(owned.env.GIT_CONFIG_GLOBAL, '/dev/null')
+  assert.equal(owned.env.GIT_OPTIONAL_LOCKS, '0')
+  // Not root: nothing changes (no uid switch).
+  const plain = gitSpawnOptions('/opt/ims/wt', 1000, '/nonexistent', stat({}))
+  assert.equal(plain.uid, undefined)
+  // A root-owned checkout or .git that others can write is refused; a root-owned one that they cannot is read as root with the clean home.
+  assert.throws(() => gitSpawnOptions('/r', 0, '/nonexistent', stat({ '/r': { uid: 0, gid: 0, mode: 0o775 } })), /writable by others/)
+  assert.throws(() => gitSpawnOptions('/r', 0, '/nonexistent', stat({ '/r/.git': { uid: 0, gid: 0, mode: 0o777 } })), /writable by others/)
+  const rootOwned = gitSpawnOptions('/r', 0, '/nonexistent', stat({}))
+  assert.equal(rootOwned.uid, undefined)
+  assert.equal(rootOwned.env.GIT_CONFIG_GLOBAL, '/dev/null')
+  assert.ok(!readFileSync(path.join(process.cwd(), 'lib/ops/build-identity.ts'), 'utf8').split('\n').some((line) => !line.trim().startsWith('*') && !line.trim().startsWith('//') && line.includes('safe.directory')), 'safe.directory is never passed to git')
 })
 
-test('gate wiring: the CLI reads the serving container and applies the rehearsal trust policy', () => {
+test('gate wiring: the CLI reads the root-written snapshot, applies the rehearsal trust policy and refuses to run as root', () => {
   const source = readFileSync(path.join(process.cwd(), 'scripts/readiness-gate.ts'), 'utf8')
-  assert.match(source, /readServedDeployment: \(\) => readServedDeployment\(\)/)
+  assert.match(source, /readServedDeployment: \(\) => readDeploymentSnapshot\(snapshotFile, now\(\)\)/)
   assert.match(source, /readNewestRehearsal\(dir, verifyPublishedReport, rehearsalTrustPolicy\(\)\)/)
+  assert.match(source, /refusing to run as root/)
+  assert.ok(!/docker/.test(readFileSync(path.join(process.cwd(), 'lib/ops/artefact-identity.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')), 'no docker call in the repository code that runs as ims')
 })
 
 test('--config-file: the rehearsal refuses a file that is not root-owned, and the digest source is recorded', async (t) => {
@@ -155,7 +173,7 @@ test('the gate refuses a report whose configuration digest is not an export of t
   assert.equal(run({ ...GATE_CONFIG, source: 'export' }).kind, 'pass', 'control')
   const shell = run({ ...GATE_CONFIG, source: 'process-env' })
   assert.equal(shell.kind, 'fail')
-  assert.match(JSON.stringify(shell), /rehearsal's own shell environment, not an export/)
+  assert.match(JSON.stringify(shell), /rehearsal's own shell environment, not a snapshot/)
   assert.equal(run({ digest: GATE_CONFIG.digest, keys: GATE_CONFIG.keys }).kind, 'fail', 'no source recorded')
   assert.equal(run({ ...GATE_CONFIG, source: 'nonsense' }).kind, 'fail')
 })
@@ -176,17 +194,6 @@ test('docker child environment passes the docker client settings through and not
 test('container environment parsing keeps the listed keys and drops the rest', () => {
   assert.deepEqual(parseContainerEnv(JSON.stringify(['A=1', 'IMS_INSTANCE_ROLE=production', 'XERO_REQUIRE_DEMO_ORG='])), { IMS_INSTANCE_ROLE: 'production', XERO_REQUIRE_DEMO_ORG: '' })
   assert.throws(() => parseContainerEnv('{}'), /list of KEY=value/)
-})
-
-test('config file: literal round trip, listed keys only, a foreign or duplicated key refused', () => {
-  const env = { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'A $B `c` "d"', AUTH_SECRET: 'x' }
-  const text = renderConfigFile(env)
-  assert.ok(!text.includes('AUTH_SECRET'))
-  assert.deepEqual(parseConfigFile(text), { IMS_INSTANCE_ROLE: 'production', XERO_ALLOWED_TENANT_NAMES: 'A $B `c` "d"' })
-  assert.throws(() => parseConfigFile('DATABASE_URL=x\n'), /not one of the keys/)
-  assert.throws(() => parseConfigFile('IMS_INSTANCE_ROLE=a\nIMS_INSTANCE_ROLE=b\n'), /twice/)
-  assert.throws(() => parseConfigFile('garbage\n'), /not KEY=value/)
-  assert.equal(readConfigIdentity(parseConfigFile(text)).digest, readConfigIdentity(env).digest, 'the export digests the same as the container env it came from')
 })
 
 test('the gate refuses: release sha mismatch, container env differing from the rehearsed config, unreadable deployment; the control passes', () => {
@@ -213,6 +220,57 @@ test('the gate refuses: release sha mismatch, container env differing from the r
   const unreadable = run({}, { deployment: { unreadable: 'nginx serves the blue slot but /srv/ims/deploy/current names green' } })
   assert.equal(unreadable.kind, 'unreadable')
   assert.match(JSON.stringify(unreadable), /nginx serves the blue slot/)
+})
+
+const snapshotOf = (over: Record<string, unknown> = {}, at = NOW) => ({ version: 1, generatedAt: at.toISOString(), slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7', env: { IMS_INSTANCE_ROLE: 'production' }, ...over })
+
+test('snapshot: parsed, bound to a short age, and refused when malformed, stale or from the future', () => {
+  assert.deepEqual(parseSnapshot(snapshotOf(), NOW), { artefact: { source: 'slot', slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7' }, env: { IMS_INSTANCE_ROLE: 'production' } })
+  assert.throws(() => parseSnapshot(snapshotOf({}, new Date(NOW.getTime() - SNAPSHOT_MAX_AGE_MS - 60_000)), NOW), /minutes old/)
+  assert.throws(() => parseSnapshot(snapshotOf({}, new Date(NOW.getTime() + 3600_000)), NOW), /future/)
+  for (const bad of [{ version: 2 }, { slot: 'red' }, { release: 'abc' }, { buildId: '<x>' }, { env: { A: 1 } }, { generatedAt: 'x' }]) assert.throws(() => parseSnapshot(snapshotOf(bad), NOW), /snapshot/, JSON.stringify(bad))
+  assert.throws(() => parseSnapshot(null, NOW), /not a JSON object/)
+})
+
+test('snapshot file: only a root-owned file is believed (anything the running account or another account wrote is refused)', (t) => {
+  if (process.getuid!() === 0) { t.skip('as root every file owned by root is accepted; run as a normal account'); return }
+  const root = mkdtempSync(path.join(scratchRoot(), 'snapshot-'))
+  try {
+    const file = path.join(root, 'deployment.json')
+    writeFileSync(file, JSON.stringify(snapshotOf({}, new Date())), { mode: 0o644 })
+    assert.throws(() => readDeploymentSnapshot(file), /was not used: .*owned by uid/)
+    assert.throws(() => readDeploymentSnapshot(path.join(root, 'absent.json')), /does not exist; run .*readiness-snapshot\.mjs/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('snapshot writer: replaces on a re-run, mode 0644 whatever the umask, never replaces a symlink', () => {
+  const root = mkdtempSync(path.join(scratchRoot(), 'snapshot-write-'))
+  const oldMask = process.umask(0o077)
+  try {
+    const file = path.join(root, 'deployment.json')
+    const served = { slot: 'blue', release: SHA_A, buildId: 'Xk3pQ9aLmN2vB7', env: { IMS_INSTANCE_ROLE: 'production' } }
+    writeSnapshotFile(file, buildSnapshot(served, NOW))
+    assert.equal(lstatSync(file).mode & 0o777, 0o644)
+    writeSnapshotFile(file, buildSnapshot({ ...served, buildId: 'SecondBuild22' }, NOW))
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).buildId, 'SecondBuild22', 're-run replaces the file')
+    const link = path.join(root, 'link.json')
+    symlinkSync(file, link)
+    assert.throws(() => writeSnapshotFile(link, buildSnapshot(served, NOW)), /not a regular file/)
+    assert.deepEqual(readdirSyncNames(root).filter((n) => n.includes('.tmp-')), [], 'no temporary file is left behind')
+  } finally {
+    process.umask(oldMask)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the root-owned snapshot helper lists exactly the digest keys and imports nothing from the repository', () => {
+  assert.deepEqual([...SNAPSHOT_KEYS], [...CONFIG_IDENTITY_KEYS])
+  const source = readFileSync(path.join(process.cwd(), 'deploy/bin/readiness-snapshot.mjs'), 'utf8')
+  const imports = [...source.matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1])
+  assert.ok(imports.length > 0 && imports.every((name) => name.startsWith('node:')), `only Node built-ins: ${imports.join(', ')}`)
+  assert.match(readFileSync(path.join(process.cwd(), 'deploy/bin/host-bootstrap.sh'), 'utf8'), /cleanup-old-slot\.sh readiness-snapshot\.mjs; do put/)
 })
 
 // ---- report authenticity: who could have written it ----

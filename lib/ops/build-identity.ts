@@ -16,7 +16,8 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
+import path from 'node:path'
 
 export type BuildIdentity = { commit: string; tree: string; clean: boolean; /** realpath of the checkout the identity was read from */ path: string }
 
@@ -46,20 +47,34 @@ export function isBuildIdentity(value: unknown): value is BuildIdentity {
 export type GitRunner = (args: string[]) => string
 
 /**
- * The argument vector of every git call. `-c safe.directory=<this checkout>`: the gate runs as root on the deploy host (docker) while the
- * checkout belongs to `ims`, and git >= 2.35.2 refuses another account's repository ("dubious ownership") unless told. It is honoured on the
- * command line, scoped to this one path, and every command is read-only with GIT_OPTIONAL_LOCKS=0, so nothing root-owned is written into .git.
+ * HOW git IS SPAWNED. Never with `safe.directory`: that would make a root process run git on a repository whose .git/config the `ims` account
+ * controls (core.fsmonitor, filter drivers and hooks run commands), which hands root to `ims`. When this process is root, git runs AS THE
+ * CHECKOUT'S OWNER (uid and gid of the directory, with HOME a directory that does not exist and GIT_CONFIG_GLOBAL=/dev/null), so git's own ownership check passes
+ * naturally and any command a config file defines runs only as that account. A checkout or `.git` owned by root but writable by others is refused.
+ * Run as a non-root account, nothing changes. (The readiness gate itself refuses to run as root; this keeps the other callers safe.)
  */
-export function gitArgv(repoRoot: string, args: string[]): string[] {
-  return ['-c', `safe.directory=${realpathSync(repoRoot)}`, '-C', repoRoot, ...args]
+/** A HOME that does not exist: git reads no global config from it, and nobody can plant one there. */
+const NO_HOME = '/nonexistent'
+
+export type GitSpawn = { uid?: number; gid?: number; env: NodeJS.ProcessEnv }
+
+export function gitSpawnOptions(repoRoot: string, runningUid: number | null, emptyHome: string, stat: (path: string) => { uid: number; gid: number; mode: number } = (p) => statSync(p)): GitSpawn {
+  const env = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', GIT_OPTIONAL_LOCKS: '0' } as unknown as NodeJS.ProcessEnv
+  if (runningUid !== 0) return { env }
+  for (const candidate of [repoRoot, path.join(repoRoot, '.git')]) {
+    const info = stat(candidate)
+    if (info.uid === 0 && (info.mode & 0o022) !== 0) throw new Error(`${candidate} is owned by root but writable by others; refusing to run git as root in it`)
+  }
+  const owner = stat(repoRoot)
+  if (owner.uid === 0) return { env: { ...env, HOME: emptyHome, GIT_CONFIG_GLOBAL: '/dev/null' } as unknown as NodeJS.ProcessEnv }
+  return { uid: owner.uid, gid: owner.gid, env: { ...env, HOME: emptyHome, GIT_CONFIG_GLOBAL: '/dev/null' } as unknown as NodeJS.ProcessEnv }
 }
 
-export function defaultGit(repoRoot: string): GitRunner {
-  return (args) => execFileSync('git', gitArgv(repoRoot, args), {
-    encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp', GIT_OPTIONAL_LOCKS: '0' } as unknown as NodeJS.ProcessEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
+export function defaultGit(repoRoot: string, spawn: typeof execFileSync = execFileSync): GitRunner {
+  return (args) => {
+    const options = gitSpawnOptions(repoRoot, typeof process.getuid === 'function' ? process.getuid() : null, NO_HOME)
+    return spawn('git', ['-C', repoRoot, ...args], { encoding: 'utf8', ...options, stdio: ['ignore', 'pipe', 'pipe'] }) as string
+  }
 }
 
 /** Throws when the identity cannot be read. */

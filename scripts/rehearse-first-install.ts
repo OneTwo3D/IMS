@@ -16,7 +16,7 @@
  *                       RAM-backed file system). Each run creates its own ims-rehearsal-* directory,
  *                       so a re-run never meets the previous run's cluster.
  *   --report-dir <dir>  where the report is written (default /var/tmp/ims-rehearsal-reports).
- *   --config-file <f>   a root-owned export of the deployed configuration (npm run readiness:config-export); its digest goes in the report.
+ *   --config-file <f>   the root-written deployment snapshot (readiness-snapshot.mjs, installed by host-bootstrap.sh); its configuration digest goes in the report.
  *
  * Exit codes (documented once: docs/installation.md, "Fresh-install rehearsal"; the table is
  * REHEARSAL_EXIT in lib/ops/first-install-rehearsal.ts and a test compares the two):
@@ -63,13 +63,13 @@ import { pathToFileURL } from 'node:url'
 import pg from 'pg'
 
 import { readBuildIdentity, type BuildIdentity } from '../lib/ops/build-identity.ts'
-import { parseConfigFile, readConfigIdentity, type ConfigIdentity } from '../lib/ops/config-identity.ts'
+import { readConfigIdentity, type ConfigIdentity } from '../lib/ops/config-identity.ts'
+import { readDeploymentSnapshot } from '../lib/ops/artefact-identity.ts'
 
 import {
   ancestorProblem,
   checkAncestors,
   fsyncDirectory,
-  readTrustedRegularFile,
   verifyPublishedReport,
   writeExclusive,
 } from '../lib/ops/published-report.ts'
@@ -151,7 +151,7 @@ export type RehearsalOptions = {
   repoRoot?: string
   parentDir?: string
   reportDir?: string
-  /** A root-written export of the deployed configuration's listed keys (lib/ops/config-identity.ts parseConfigFile). */
+  /** The root-written deployment snapshot (lib/ops/artefact-identity.ts readDeploymentSnapshot): only its listed non-secret environment keys are digested. */
   configFile?: string
   /** Run only these steps; the rest are omitted from the report. Used by tests, never by the CLI. */
   only?: ReadonlySet<StepId>
@@ -720,10 +720,11 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
   let configNote: string | null = null
   if (hooks.configIdentity) config = hooks.configIdentity()
   else if (options.configFile) {
-    // A root-written export of the serving container's listed keys (npm run readiness:config-export). It must be a file only root could have
-    // written: this account cannot read /etc/ims/ims.env and nothing here may take the word of a file anyone could have made.
+    // The root-written snapshot of the serving container (deploy/bin/readiness-snapshot.mjs). This account cannot read /etc/ims/ims.env or run
+    // docker, and nothing here may take the word of a file anyone could have made: readDeploymentSnapshot accepts only a root-owned file in
+    // root-only directories that nobody else can write, and a fresh one.
     try {
-      config = { ...readConfigIdentity(parseConfigFile(readTrustedRegularFile(path.resolve(options.configFile), 64 * 1024, { allowedUids: [0] }))), source: 'export' }
+      config = { ...readConfigIdentity(readDeploymentSnapshot(path.resolve(options.configFile)).env), source: 'export' }
     } catch (error) {
       return refuse(`--config-file ${options.configFile} was not used: ${error instanceof Error ? error.message : String(error)}`)
     }

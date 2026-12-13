@@ -13,10 +13,10 @@
  * must stay that way. They cannot be dropped: naming the differing keys needs per-key material from BOTH sides, and the rehearsal's side can
  * only travel in the report.
  *
- * WHERE THE ENVIRONMENT COMES FROM. The deployed side is NEVER a shell's environment: the gate reads the SERVING container's own environment
- * (`docker inspect` Config.Env, parsed literally, never through a shell: lib/ops/artefact-identity.ts). The rehearsal (a non-root account
- * that cannot read /etc/ims/ims.env or run docker) digests a root-written file of exactly these keys (`npm run readiness:config-export`,
- * read through `readConfigFile`), or its own process environment when no file is given.
+ * WHERE THE ENVIRONMENT COMES FROM. The deployed side is NEVER a shell's environment: the SERVING container's own environment
+ * (`docker inspect` Config.Env, parsed literally, never through a shell) is read by the root-owned deploy/bin/readiness-snapshot.mjs and
+ * written to a root-owned snapshot file (lib/ops/artefact-identity.ts). The gate digests that file; the rehearsal (which cannot read
+ * /etc/ims/ims.env or run docker) digests the same file when given `--config-file`, or its own process environment otherwise (refused by the gate).
  *
  * Connector enablement and accounting switches that live in the database settings, not in the environment, are NOT in this digest.
  */
@@ -47,7 +47,7 @@ export type ConfigIdentity = {
   digest: string
   /** key -> first 12 hex characters of the sha256 of its value; null when the key is unset. */
   keys: Record<string, string | null>
-  /** Where a REPORT's digest came from: `export` (the root-written export of the serving container's keys) or `process-env` (the rehearsal's own shell). The gate accepts only `export`. Absent on a digest the gate computes. */
+  /** Where a REPORT's digest came from: `export` (the root-written snapshot of the serving container's keys) or `process-env` (the rehearsal's own shell). The gate accepts only `export`. Absent on a digest the gate computes. */
   source?: 'export' | 'process-env'
 }
 
@@ -58,27 +58,6 @@ const SHORT = /^[0-9a-f]{12}$/
 export function pickConfigEnv(env: Record<string, string | undefined>, keys: readonly string[] = CONFIG_IDENTITY_KEYS): Record<string, string> {
   const out: Record<string, string> = {}
   for (const key of keys) if (Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined) out[key] = env[key]!
-  return out
-}
-
-/** The file format the root-side export writes and the rehearsal reads: one `KEY=value` per line, value = everything after the first `=` (docker --env-file semantics, no quoting), listed keys only. */
-export function renderConfigFile(env: Record<string, string | undefined>): string {
-  const picked = pickConfigEnv(env)
-  return `${Object.keys(picked).sort().map((key) => `${key}=${picked[key]}`).join('\n')}${Object.keys(picked).length ? '\n' : ''}`
-}
-
-/** Parses that file literally. Throws on a key that is not listed, a malformed line or a duplicate: a file that holds anything else is not an export. */
-export function parseConfigFile(text: string, keys: readonly string[] = CONFIG_IDENTITY_KEYS): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const line of text.split('\n')) {
-    if (line === '') continue
-    const at = line.indexOf('=')
-    if (at <= 0) throw new Error('the configuration file has a line that is not KEY=value')
-    const key = line.slice(0, at)
-    if (!keys.includes(key)) throw new Error(`the configuration file names ${key}, which is not one of the keys the digest covers`)
-    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error(`the configuration file names ${key} twice`)
-    out[key] = line.slice(at + 1)
-  }
   return out
 }
 
@@ -110,11 +89,11 @@ export function isConfigIdentity(value: unknown): value is ConfigIdentity {
 }
 
 export const CONFIG_IDENTITY_TEXT = {
-  absent: 'the rehearsal report carries no configuration digest, so it cannot be tied to the deployed configuration; export the deployed configuration (`npm run readiness:config-export`, as root) and run `npm run rehearse:first-install -- --config-file <file>` again',
+  absent: 'the rehearsal report carries no configuration digest, so it cannot be tied to the deployed configuration; run /usr/local/lib/ims-deploy/readiness-snapshot.mjs as root and run `npm run rehearse:first-install -- --config-file <snapshot>` again',
   malformed: 'the rehearsal report carries a configuration digest this gate cannot read, so it cannot be tied to this configuration',
-  notExport: 'the rehearsal report digests the rehearsal\'s own shell environment, not an export of the serving container\'s configuration; run `npm run readiness:config-export` as root and re-run the rehearsal with --config-file',
+  notExport: 'the rehearsal report digests the rehearsal\'s own shell environment, not a snapshot of the serving container\'s configuration; take one with readiness-snapshot.mjs as root and re-run the rehearsal with --config-file',
   gateUnreadable: 'the configuration digest of this environment could not be read',
-  mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, export it again (npm run readiness:config-export, as root) and re-run the rehearsal with --config-file`,
+  mismatch: (names: string[]) => `the configuration the rehearsal ran with differs from the SERVING container's environment in ${names.length === 0 ? 'the set of keys covered' : names.join(', ')}; if the container configuration changed, take a new snapshot (readiness-snapshot.mjs, as root) and re-run the rehearsal with --config-file`,
 } as const
 
 export type ConfigComparison = { ok: true } | { ok: false; kind: 'absent' | 'malformed' | 'not-export' | 'mismatch'; message: string }

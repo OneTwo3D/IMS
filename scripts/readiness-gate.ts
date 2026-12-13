@@ -8,7 +8,7 @@
  *
  * Usage:
  *   npm run readiness:gate -- --phase <P0|P1|P2> [--expect-granted <connector[,connector]|none>]
- *                             [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--pack-report-dir <dir>] [--report-dir <dir>] [--json]
+ *                             [--acceptances <file>] [--rehearsal-dir <dir>] [--apply-report-dir <dir>] [--pack-report-dir <dir>] [--report-dir <dir>] [--deployment-snapshot <file>] [--json]
  *
  * Exit codes: READINESS_GATE_EXIT_CODES in lib/ops/readiness-gate-constants.ts, documented once in
  * docs/installation.md ("Readiness gate"); a test compares the two. Operator text lives in the same module.
@@ -56,7 +56,7 @@ import {
   type GateDeps,
 } from '../lib/ops/readiness-gate-collect.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
-import { readServedDeployment } from '../lib/ops/artefact-identity.ts'
+import { DEFAULT_SNAPSHOT_FILE, readDeploymentSnapshot } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
 import { DEFAULT_PACK_REPORT_DIR } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
@@ -75,6 +75,7 @@ export type GateCliArgs = {
   applyReportDir: string
   packReportDir: string
   reportDir: string
+  deploymentSnapshot: string
   json: boolean
   help: boolean
 }
@@ -86,14 +87,14 @@ ${READINESS_GATE_EXIT_CODES.map((row) => `  ${String(row.code).padStart(2)}  ${r
 `
 
 export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: string } {
-  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, json: false, help: false }
+  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, json: false, help: false }
   let phase: ReadinessPhase | null = null
   const seen = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') { out.help = true; continue }
     if (arg === '--json') { out.json = true; continue }
-    if (['--phase', '--expect-granted', '--acceptances', '--rehearsal-dir', '--apply-report-dir', '--pack-report-dir', '--report-dir'].includes(arg)) {
+    if (['--phase', '--expect-granted', '--acceptances', '--rehearsal-dir', '--apply-report-dir', '--pack-report-dir', '--report-dir', '--deployment-snapshot'].includes(arg)) {
       if (seen.has(arg)) return { error: `${arg} was given more than once` }
       seen.add(arg)
       const value = argv[i + 1]
@@ -111,6 +112,7 @@ export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: s
       else if (arg === '--rehearsal-dir') out.rehearsalDir = value
       else if (arg === '--apply-report-dir') out.applyReportDir = value
       else if (arg === '--pack-report-dir') out.packReportDir = value
+      else if (arg === '--deployment-snapshot') out.deploymentSnapshot = value
       else out.reportDir = value
       continue
     }
@@ -149,7 +151,7 @@ export function loadAcceptances(args: Pick<GateCliArgs, 'acceptances'>, repoRoot
   }
 }
 
-function defaultDeps(env: Record<string, string | undefined>): GateDeps {
+function defaultDeps(env: Record<string, string | undefined>, snapshotFile: string): GateDeps {
   const now = () => new Date()
   return {
     now,
@@ -159,7 +161,7 @@ function defaultDeps(env: Record<string, string | undefined>): GateDeps {
     runScript: runNpmScript,
     readPackageScripts: () => readPackageScriptsFrom(REPO_ROOT),
     readBuildIdentity: () => readBuildIdentity(REPO_ROOT),
-    readServedDeployment: () => readServedDeployment(),
+    readServedDeployment: () => readDeploymentSnapshot(snapshotFile, now()),
     readInstalledConstraints: defaultReadInstalledConstraints,
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,
@@ -212,6 +214,9 @@ export async function runReadinessGate(options: GateRunOptions): Promise<number>
       stdout(USAGE)
       return 0
     }
+    // The gate runs as `ims` (or any non-root account). Run as root it would execute code from an ims-writable checkout (npx tsx), which is a
+    // privilege escalation for `ims`; the root-only reads are in deploy/bin/readiness-snapshot.mjs instead.
+    if (options.deps === undefined && typeof process.getuid === 'function' && process.getuid() === 0) return refused('refusing to run as root: the gate executes code from the checkout, which the ims account can modify. Run it as ims; the root-only reads of the serving container are in /usr/local/lib/ims-deploy/readiness-snapshot.mjs, which writes the snapshot the gate reads.')
     if (!env.DATABASE_URL) return refused('DATABASE_URL is not set in the environment. The gate does not read .env files; export it from the installation\'s environment file (without putting it on a command line).')
 
     const reportDir = path.resolve(args.reportDir)
@@ -230,7 +235,7 @@ export async function runReadinessGate(options: GateRunOptions): Promise<number>
     const accepted = loadAcceptances(args, repoRoot)
     if ('refused' in accepted) return refused(accepted.refused)
 
-    const deps = options.deps ?? defaultDeps(env)
+    const deps = options.deps ?? defaultDeps(env, path.resolve(args.deploymentSnapshot))
     stderr(`Readiness gate for ${args.phase}: collecting checks (the schema commands can take a minute).`)
     const { results, notes } = await collectGateResults({ phase: args.phase, expectGranted: args.expectGranted, rehearsalDir: path.resolve(args.rehearsalDir), applyReportDir: path.resolve(args.applyReportDir), packReportDir: path.resolve(args.packReportDir) }, deps)
     const now = deps.now()

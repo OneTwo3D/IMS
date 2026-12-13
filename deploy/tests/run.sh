@@ -943,7 +943,7 @@ t_bootstrap_is_idempotent_and_leaves_secrets_and_postgres_alone() {
   eq "$(stat -c %a "$R/etc/ims")" 700
   log_has '^nginx reload'
   [ ! -e "$R/etc/ims/ims.env" ] && [ ! -e "$R/etc/ims/cron.env" ] || fail "bootstrap created a secrets file"
-  for f in deploy.sh rollback.sh cron-render.sh lib.sh; do [ -x "$R/usr/local/lib/ims-deploy/$f" ] || fail "$f not installed"; done
+  for f in deploy.sh rollback.sh cron-render.sh lib.sh readiness-snapshot.mjs; do [ -x "$R/usr/local/lib/ims-deploy/$f" ] || fail "$f not installed"; done
   [ -f "$R/etc/systemd/system/ims-cron-render.timer" ] && [ -f "$R/etc/systemd/system/ims-cron-render.service" ] || fail "units not installed"
   # a live upstream must survive a re-run
   printf 'upstream ims_active {\n    server 127.0.0.1:3102;\n}\n' > "$R/etc/nginx/ims-upstream.conf"

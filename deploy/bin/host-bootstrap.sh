@@ -11,7 +11,7 @@
 #   3. nginx: writes /etc/nginx/ims-upstream.conf ONLY if absent (never overwrites the active slot), installs the site
 #      /etc/nginx/sites-available/ims on :3000, replaces the `ims-holding` site by it, runs `nginx -t`, and undoes the swap if the
 #      test fails, then reloads gracefully
-#   4. installs the deploy scripts to /usr/local/lib/ims-deploy and the ims-cron-render service + timer, and enables the timer
+#   4. installs the deploy scripts to /usr/local/lib/ims-deploy (including readiness-snapshot.mjs, the root-only reader of the serving container for the readiness gate) and the ims-cron-render service + timer, and enables the timer
 #
 # It does NOT touch PostgreSQL (no config, no roles, no restart), OpenLiteSpeed, the firewall or the container's settings.
 # GHCR: the images (ghcr.io/onetwo3d/ims, ims-migrate) are public; no `docker login` and no token are needed.
@@ -150,7 +150,7 @@ if [ "$need_swap" = 1 ]; then
 fi
 
 # --- 4. deploy scripts and the cron-render timer --------------------------------------------------------------------------------
-for f in lib.sh deploy.sh rollback.sh cron-render.sh cleanup-old-slot.sh; do put "$here/$f" "$R/usr/local/lib/ims-deploy/$f" 0755; done
+for f in lib.sh deploy.sh rollback.sh cron-render.sh cleanup-old-slot.sh readiness-snapshot.mjs; do put "$here/$f" "$R/usr/local/lib/ims-deploy/$f" 0755; done
 unit_changed=0
 for f in ims-cron-render.service ims-cron-render.timer; do
   if [ ! -f "$R/etc/systemd/system/$f" ] || ! cmp -s "$repo_deploy/host/$f" "$R/etc/systemd/system/$f"; then unit_changed=1; fi

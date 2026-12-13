@@ -63,7 +63,6 @@
     "writers:check": "tsx scripts/writers-check.ts",
     "read-sync:status": "tsx scripts/read-sync-status.ts",
     "readiness:gate": "tsx scripts/readiness-gate.ts",
-    "readiness:config-export": "tsx scripts/readiness-config-export.ts",
     "reconcile:pack": "tsx scripts/reconciliation-pack.ts",
     "crm:identity-report": "tsx scripts/report-customer-identity.ts",
     "crm:backfill-order-customer-id": "tsx scripts/crm-backfill-order-customer-id.ts",
