@@ -378,6 +378,20 @@ test('r5 #1: EVERY remote mutation in processEntry is fenced immediately before 
   )
 })
 
+test('the local-outcome claim fence of the allocation completion proof is a NAMED, awaited allow-list entry (no mutation below it by design)', () => {
+  const source = readFileSync(new URL('../../lib/connectors/xero/sync-processor.ts', import.meta.url), 'utf8')
+  const fenceLines = source.split('\n').filter((line) => /await [\w.]*fenceBeforeRemoteWrite\(/.test(line))
+  // The completion proof of a purchase credit-note allocation fences a LOCAL outcome (SYNCED for a row Xero already holds), not a remote
+  // mutation, so it has no mutation below it by design. It is the only such fence and it is listed by name.
+  const ALLOWED_LOCAL_OUTCOME_FENCES = ["fenceBeforeRemoteWrite('purchase-credit-note-allocation-proof')"]
+  // This file has other awaited fences (hosted settlement helpers) that the tests above cover; this one only pins the allow-list entry: the proof's
+  // fence exists, exactly once, in the AWAITED form (so no future fence can hide by dropping the await), and is the only fence on the proof's name.
+  for (const name of ALLOWED_LOCAL_OUTCOME_FENCES) {
+    assert.equal(fenceLines.filter((line) => line.includes(name)).length, 1, `${name} is present once and awaited`)
+  }
+  assert.equal(source.split('purchase-credit-note-allocation-proof').length - 1, 1, 'the proof fence is named in exactly one place')
+})
+
 test('the sweep POSTS NOTHING when the claim was taken between claiming and posting', async () => {
   reset()
   process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'

@@ -6882,6 +6882,35 @@ export async function refundDeleteVoidFailure(args: {
 }
 
 /**
+ * The completion proof of a PURCHASE_CREDIT_NOTE_ALLOCATION row, with the processor's own argument mapping in ONE exported place so a test
+ * runs the mapping that ships (the bill id, the posting date, the row identity) and the lease's fence result is passed through as the
+ * RESULT, not collapsed to a boolean.
+ */
+export function purchaseCreditNoteAllocationProofForEntry(params: {
+  db: Parameters<typeof purchaseCreditNoteAllocationCompletionProof>[0]['db']
+  entryId: string
+  referenceType: string
+  referenceId: string
+  payload: unknown
+  creditNoteId: string
+  accountingInvoiceId: string
+  amount: number
+  allocationDate: string
+  lease: Pick<RemoteWriteLease, 'fenceBeforeRemoteWrite'>
+}) {
+  return purchaseCreditNoteAllocationCompletionProof({
+    db: params.db, connector: XERO_CONNECTOR, entryId: params.entryId, referenceType: params.referenceType, referenceId: params.referenceId,
+    payload: params.payload, creditNoteId: params.creditNoteId, invoiceId: params.accountingInvoiceId, amount: params.amount, date: params.allocationDate,
+    // The claim fence for the proof's success path. A fence of a LOCAL outcome (SYNCED), not of a remote mutation: it is the one fence the
+    // structural test (xero-claim-before-remote-write) allow-lists by name. Awaited, so that test still sees every fence in the file.
+    fence: async () => {
+      const fence = await params.lease.fenceBeforeRemoteWrite('purchase-credit-note-allocation-proof')
+      return fence
+    },
+  })
+}
+
+/**
  * o3d-19gy / o3d-s36z / o3d-gfh: every remote call this entry makes is attributed to this entry's row.
  *
  * WHERE THE PERMISSION IS ACTUALLY GRANTED. Not here. This establishes the INTENT — which row is being
@@ -8640,13 +8669,10 @@ export async function processClaimedEntry(
         // the fence must authorise against the very day the call below creates, and a second
         // wall-clock read here is a second day whenever the two straddle a UTC midnight.
         postingDate: allocationDate,
-        // A RETRY of a row whose earlier PUT was sent and came back unconfirmed is COMPLETION, proven by a
+        // A RETRY of a row whose own record says its PUT was about to be sent (allocationPutSentAt) is COMPLETION, proven by a
         // fresh read of the credit note, taken before the ledger fence would refuse the retry as a duplicate.
-        completionProof: purchaseCreditNoteAllocationCompletionProof({
-          db, connector: XERO_CONNECTOR, entryId, referenceType, referenceId, payload,
-          creditNoteId, invoiceId: accountingInvoiceId, amount, date: allocationDate,
-          // The claim fence for the proof's success path; a .then() rather than a second fenced mutation site.
-          fence: () => lease.fenceBeforeRemoteWrite('purchase-credit-note-allocation-proof').then((f) => f.ok),
+        completionProof: purchaseCreditNoteAllocationProofForEntry({
+          db, entryId, referenceType, referenceId, payload, creditNoteId, accountingInvoiceId, amount, allocationDate, lease,
         }),
       }, async () => {
         // BOTH FENCES, CLAIM FENCE LAST — see the INVOICE_PAYMENT case for why it sits inside this
@@ -8657,7 +8683,12 @@ export async function processClaimedEntry(
         if (!fence.ok) return fence.result
         const result = await allocatePurchaseCreditNote(
           { creditNoteId, invoiceId: accountingInvoiceId, amount, date: allocationDate },
-          { idempotencyKey: moneyPostKey },
+          {
+            idempotencyKey: moneyPostKey,
+            // The row's own durable record that its PUT is about to leave, written after every read and decision and
+            // immediately before the request. A retry's completion proof is gated on it (never on the last error text).
+            beforePut: async () => { await db.accountingSyncLog.update({ where: { id: entryId }, data: { allocationPutSentAt: new Date() } }) },
+          },
         )
         // No externalId to back-reference — the allocation is a sub-resource of the
         // credit note, not a standalone document.

@@ -49,7 +49,13 @@ export default async function InventoryPage({
     getStockUnitOptions(),
     listProductCategories(),
     listProductSupplierOptions(),
-    canEdit ? countPendingHsProposals() : Promise.resolve(null),
+    // A failing count must not take the Products page down: the page renders without the count (no button).
+    canEdit
+      ? countPendingHsProposals().catch((error: unknown) => {
+          console.error('Products page: pending HS proposal count failed', error instanceof Error ? error.message : error)
+          return null
+        })
+      : Promise.resolve(null),
   ])
 
   return (

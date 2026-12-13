@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { NavItem } from './nav-item'
+import { INVENTORY_ALSO_ACTIVE_FOR } from './nav-active'
 import { NavGroup } from './nav-group'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
@@ -163,7 +164,7 @@ export function Sidebar({
       {/* Navigation */}
       <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-2">
         {can('dashboard') && <NavItem href="/dashboard" label="Dashboard" icon={LayoutDashboard} collapsed={collapsed} onNavigate={onNavigate} />}
-        {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} collapsed={collapsed} onNavigate={onNavigate} />}
+        {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} collapsed={collapsed} alsoActiveFor={INVENTORY_ALSO_ACTIVE_FOR} onNavigate={onNavigate} />}
         {can('stock_control') ? (
           <NavGroup label="Stock Control" icon={Warehouse} items={STOCK_CONTROL_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
         ) : can('returns.write_off') && (
