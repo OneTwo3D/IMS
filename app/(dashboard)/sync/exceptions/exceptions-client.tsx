@@ -1683,6 +1683,11 @@ export function ExceptionsClient({ data }: Props) {
                         <PencilLine className="h-3 w-3 mr-1" />Take for hand posting
                       </Button>
                     ) : null}
+                    {row.previouslyMarked ? (
+                      <div className="text-muted-foreground">
+                        Previously marked handled{row.previouslyMarked.byName ? ` by ${row.previouslyMarked.byName}` : ''}{row.previouslyMarked.at ? ` on ${formatDateTime(row.previouslyMarked.at)}` : ''}{row.previouslyMarked.note ? ` (reference: ${row.previouslyMarked.note})` : ''}; unmarked {formatDateTime(row.previouslyMarked.unmarkedAt)}.
+                      </div>
+                    ) : null}
                     {row.handPostClaim && !row.handPostClaim.mine ? (
                       <div className="text-foreground">
                         Being settled by hand by {row.handPostClaim.byName ?? 'another operator'} since {formatDateTime(row.handPostClaim.at)}.

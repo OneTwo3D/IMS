@@ -4212,6 +4212,15 @@ model AccountingPostingRefusal {
   /// claim, and both exits of the mark.
   handPostDeclineUncountedAt DateTime?
 
+  /// TRACE OF THE LAST "MARKED HANDLED", kept when an operator unmarks it. The unmark clears resolvedBy / resolutionNote
+  /// (the hand-posted ledger reference) so the reopened row is outstanding; these four keep who marked it, when, the
+  /// reference they typed and when it was reversed, so the reopened row can say "previously marked handled by X" and the
+  /// reference is not lost with the mistake. NULL = never unmarked. Written only by the unmark; read only for display.
+  lastMarkedBy   String?
+  lastMarkedAt   DateTime?
+  lastMarkNote   String?
+  unmarkedAt     DateTime?
+
   /// o3d-j625 r6 (review H1): named explicitly. The default name is 68 characters; Postgres truncates it to
   /// 63 and Prisma truncates it DIFFERENTLY, so the migration's index and the schema's never matched and the
   /// drift check failed every deploy.

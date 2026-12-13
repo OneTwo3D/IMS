@@ -88,7 +88,7 @@ function payloadString(params: PostingKeyParams, field: string): string | null {
  * discharge in turn.
  *
  * WHY THAT NEEDED A DECLARED SET RATHER THAN A COMMENT. `AccountingPostingRefusal.suppressedAt` is
- * written once by `markPostingHandled` and cleared nowhere, and it is keyed on the POSTING KEY. On a
+ * written by `markPostingHandled` and cleared only by the operator's unmark (`unmarkPostingHandled`), and it is keyed on the POSTING KEY. On a
  * reused key that is a one-way door across every FUTURE posting: an operator marks one refusal handled,
  * the cause later clears, the document is edited again — and the new edit is silently suppressed, the
  * enqueue answers `handled-by-hand`, and nothing is recorded as owed. IMS then holds edit n while the
