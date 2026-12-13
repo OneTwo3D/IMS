@@ -25,7 +25,7 @@ config({ quiet: true })
 
 const SWAP_KEY = 'accounting_reverse_charge_sales_tax_type'
 const STAMP_KEY = 'xero_account_mapping_tenant_id'
-const LIST_KEYS = [SWAP_KEY, STAMP_KEY]
+const LIST_KEYS = [SWAP_KEY, STAMP_KEY, 'xero_sync_attach_pdf']
 const TENANT = 'tenant-rc-swap-save'
 
 async function loadDeps() {
@@ -105,4 +105,34 @@ test('[rc swap save] a save composed for ANOTHER organisation\'s page is refused
   assert.equal(result.success, false)
   assert.match(result.error ?? '', /connected Xero organisation changed after this page was loaded/)
   assert.equal(await stored(d, SWAP_KEY), null)
+})
+
+test('[rc swap save] a STALE stored list says it is not up to date yet (not "choose a zero-rated code"), and the other settings in the same save are still stored', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  await d.db.setting.deleteMany({ where: { key: d.stampKey } })
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES', xero_sync_attach_pdf: 'true' } as never, TENANT)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /stored Xero tax-rate list is not up to date yet; it refreshes hourly, so try again after it has run/)
+  assert.doesNotMatch(result.error ?? '', /Choose a zero-rated/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+  assert.equal(await stored(d, 'xero_sync_attach_pdf'), 'true', 'the unrelated setting was stored')
+  assert.match(result.error ?? '', /The other changes in this save were stored/)
+})
+
+test('[rc swap save] a code created in Xero within the hour (not in the stored list yet) gets the same "not up to date" advice', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'BRANDNEWCODE' }, TENANT)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /not in the stored Xero tax-rate list/)
+  assert.match(result.error ?? '', /not up to date yet; it refreshes hourly/)
+})
+
+test('[rc swap save] a taxable code still says to choose a zero-rated one', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'OUTPUT2' }, TENANT)
+  assert.match(result.error ?? '', /Choose a zero-rated, active Xero tax type/)
+  assert.doesNotMatch(result.error ?? '', /not up to date yet/)
 })

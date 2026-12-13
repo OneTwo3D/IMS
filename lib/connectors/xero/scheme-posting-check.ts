@@ -33,6 +33,20 @@ export async function storedReverseChargeSalesTypeProblem(taxType: string, now: 
 }
 
 /**
+ * The same proof for the SAVE of the setting, which also says WHY it failed: `listNotCurrent` is true when the stored list cannot prove anything about this code (missing, stale or unreadable, or the code is not in it: the stored list refreshes hourly, while the
+ * dropdown the operator chose from is read live from Xero), so the right advice is to wait for the next refresh, not to choose another code. False when the list is current and shows the code is not zero-rated, active revenue.
+ */
+export async function storedReverseChargeSalesTypeCheck(taxType: string, now: Date = new Date(), client: Client = db as unknown as Client): Promise<{ problem: string; listNotCurrent: boolean } | null> {
+  const token = await client.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true } })
+  const read = await readStoredXeroList(client, now, token?.tenantId ?? null)
+  const reword = (text: string) => text.replace(/the scheme posting type/g, 'the reverse-charge sales tax type')
+  if (!read.ok) return { problem: reword(`the scheme posting type ${taxType} cannot be shown to be zero-rated because the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})`), listNotCurrent: true }
+  const problem = schemePostingTypeProblem(read.list.rows, taxType)
+  if (problem === null) return null
+  return { problem: reword(problem), listNotCurrent: !read.list.rows.some((r) => r.taxType === taxType.trim()) }
+}
+
+/**
  * What the operator is told when a queued sales-invoice UPDATE was decided under regime settings that differ from the ones in force. The invoice is already in Xero, so there is nothing held to rebuild: a re-import only reconciles HELD invoices (it does not retry or rebuild a queued
  * update), and an update is never superseded or rebuilt in place. The two ways out that work are the ones the credit note and the account-change refusals name: restore the setting and retry the row, or correct the invoice by hand in Xero and record it on the row.
  * `beforeTheSocket` is the pre-socket variant: this attempt's dispatch marker is already minted, so the row is not provably unsent.
