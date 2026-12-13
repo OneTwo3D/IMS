@@ -14,6 +14,7 @@ const state = {
   uploadRejects: false,
   repairThrows: false,
   reenqueueThrows: false,
+  retireThrows: false,
   provisionalThrows: false,
   readdirThrows: false,
   connected: true,
@@ -73,6 +74,9 @@ mock.module('@/lib/connectors/xero/sync-processor', {
     reenqueueMissingCreditNoteAllocations: async () => { if (state.reenqueueThrows) throw new Error('re-enqueue exploded'); return { enqueued: 0 } },
   },
 })
+mock.module('@/lib/connectors/xero/parallel-draft-retirement', {
+  namedExports: { retireStrandedParallelDrafts: async () => { if (state.retireThrows) throw new Error('draft retirement exploded'); return { skipped: 'none', retired: 0 } } },
+})
 mock.module('@/lib/domain/purchasing/landed-cost-journal-outbox', { namedExports: { processLandedCostJournalOutbox: async () => ({ claimed: 0 }) } })
 mock.module('@/lib/domain/accounting/posting-refusal-reconcile', {
   namedExports: { reconcileProvisionalPostingRefusals: async () => { if (state.provisionalThrows) throw new Error('reconcile exploded'); return { replayed: 0 } } },
@@ -109,7 +113,7 @@ test('accounting-sync: a healthy drain with a throwing sweep answers 500; every 
   const { GET } = await import('@/app/api/cron/accounting-sync/route')
   assert.equal((await GET(request())).status, 200)
 
-  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows'] as const) {
+  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows', 'retireThrows'] as const) {
     state[key] = true
     const response = await GET(request())
     assert.equal(response.status, 500, key)

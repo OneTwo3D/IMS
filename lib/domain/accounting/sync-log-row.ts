@@ -152,7 +152,7 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
   // order's row never carries the contact name or email, whatever the caller read before it got here.
-  let data = await gateAccountingPayloadContact(client, rawData)
+  const data = await gateAccountingPayloadContact(client, rawData)
   const key = accountingPostingKeyForRow({
     type: String(data.type),
     referenceType: data.referenceType,
@@ -284,23 +284,23 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // A parallel-phase DRAFT is ADDITIVE to the shadow evidence: Xeroom may have invoiced this order, and that fact must outlive the draft row (retention removes/compacts it).
   // The record is written BEFORE the draft row and must succeed: without it the draft row is the only trace, and nothing reads a draft row as occupying the order. When it cannot
   // be written the posting degrades to the plain shadow path (what the switch OFF writes), so the evidence is never silently absent.
-  let draftRow = isParallelDraftRow
-  if (draftRow) {
+  // `shadowSource` is what a shadow (if one is written) is made from: the row as enqueued, or, after the fallback below, the real invoice payload.
+  let shadowSource = data
+  if (isParallelDraftRow) {
     const realPayload = options?.draftShadowPayload
     const recorded = realPayload ? await recordDraftShadowEvidence(client, data, realPayload) : false
     if (!recorded) {
       if (!realPayload) throw new Error('createAccountingSyncLogRow: a parallel-phase draft needs draftShadowPayload (the payload of the real invoice) to record its shadow evidence')
       const real = xeroProducerSeamVerdict({ connector: String(data.connector), type: String(data.type), payload: realPayload })
       if (real.kind !== 'shadow') throw new Error('createAccountingSyncLogRow: the real invoice payload of a parallel-phase draft is not a shadow; nothing was queued')
-      data = { ...data, payload: realPayload as Prisma.InputJsonValue }
+      shadowSource = { ...data, payload: realPayload as Prisma.InputJsonValue }
       verdict = real
-      draftRow = false
     }
   }
   let rowData = data
   let shadow: PreparedShadow | null = null
   if (verdict.kind === 'shadow') {
-    const prepared = await prepareShadow(client, data, verdict)
+    const prepared = await prepareShadow(client, shadowSource, verdict)
     // The same work was shadowed before and its row still stands: count the repeat, write nothing.
     if (prepared.existingSyncLogId) return { row: null, suppressed: null, shadowed: { id: prepared.existingSyncLogId } as T }
     shadow = prepared
