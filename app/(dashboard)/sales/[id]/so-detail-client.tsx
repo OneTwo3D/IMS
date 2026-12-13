@@ -1716,7 +1716,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           >
             <AlertTriangle className="h-3.5 w-3.5" />
             {so.handLinkedStatusHold.inWarehouse
-              ? `${so.handLinkedStatusHold.kind === 'withdrawal' ? 'Withdrawal requested in WooCommerce' : 'Cancelled in WooCommerce'} — already sent to the warehouse: stop it in Mintsoft`
+              ? `${so.handLinkedStatusHold.kind === 'withdrawal' ? 'Withdrawal requested in WooCommerce' : 'Cancelled in WooCommerce'} — already sent to the warehouse: stop it in the warehouse system`
               : so.handLinkedStatusHold.kind === 'unverified'
                 ? 'Held from the warehouse: WooCommerce status not verified — check it, then mark handled'
                 : `Held from the warehouse until handled (${so.handLinkedStatusHold.kind === 'withdrawal' ? 'withdrawal requested' : 'cancelled'} in WooCommerce)`}

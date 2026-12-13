@@ -79,9 +79,9 @@ export async function writeHandLinkedStatusRow(tx: HandLinkedRowTx, input: {
 }): Promise<boolean> {
   const { orderId, kind, status, label } = input
   const summary = kind === 'cancelled'
-    ? `${label} was cancelled in WooCommerce, but this order is linked by hand and IMS did not cancel it. ${input.inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in Mintsoft, then cancel the order here if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: check with the customer, cancel the order here if it must not ship, then mark this row handled.'}`
+    ? `${label} was cancelled in WooCommerce, but this order is linked by hand and IMS did not cancel it. ${input.inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in the warehouse system, then cancel the order here if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: check with the customer, cancel the order here if it must not ship, then mark this row handled.'}`
     : kind === 'withdrawal'
-      ? `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not cancel it. ${input.inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in Mintsoft if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: decide here whether it must not ship, then mark this row handled.'}`
+      ? `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not cancel it. ${input.inWarehouse ? 'It is ALREADY IN THE WAREHOUSE: stop it in the warehouse system if it must not ship, then mark this row handled.' : 'It is held from the warehouse until handled: decide here whether it must not ship, then mark this row handled.'}`
       : `The WooCommerce status of ${label} could not be verified when this order was linked, so the order is held from the warehouse. Check the order in WooCommerce (a cancellation or withdrawal means it must not ship), then mark this row handled.`
   const fingerprint = JSON.stringify([kind, status])
   const rowWhere = {

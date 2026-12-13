@@ -6,5 +6,5 @@
 - The ledger invoice-PDF fetch, TrackShip refire, tracking reconcile, and EU VAT shadow check skip hand-linked orders.
 - Retiring the pending-FX retry row of a hand-linked order is no longer counted as a failure.
 - Fail closed: a cancellation or withdrawal on a hand-linked order that cannot be recorded makes the WooCommerce delivery retry instead of being acknowledged; the link writes its hold in the link transaction ("not verified" when the status cannot be proved); the warehouse push re-reads WooCommerce for hand-linked orders too, and the claim re-checks the row under the order lock.
-- An order already in the warehouse raises an operator task and the badge says to stop it in Mintsoft (IMS never cancels it). Mark handled needs the sales-process permission as well; a later cancel after an intervening status is held again.
+- An order already in the warehouse raises an operator task and the badge says to stop it in the warehouse system (IMS never cancels it). Mark handled needs the sales-process permission as well; a later cancel after an intervening status is held again.
 - A data migration moves the open hand-linked status rows written by the first release into the new family.
