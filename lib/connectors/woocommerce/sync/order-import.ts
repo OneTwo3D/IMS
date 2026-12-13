@@ -4345,14 +4345,15 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       const hasStoreCredit = storeCreditForeign.gt(0)
       // STORE-CREDIT SETTLEMENT (switch on): the origin of each credit coupon is read NOW, while the coupon still exists, and recorded on the payload as the plan the poster settles it by.
       // Off: nothing below runs and the order is withheld exactly as before.
-      const settlementSwitchOn = hasStoreCredit && await isStoreCreditSettlementEnabled(db)
+      const settlementEnabled = hasStoreCredit && await isStoreCreditSettlementEnabled(db)
       // A credit order whose invoice number is not yet assigned would be PARKED, and a parked credit invoice cannot be released (its re-check refuses an order that carries credit), so it is not
       // settled: it is withheld exactly as with the switch off, and an Exceptions row says what to do.
       // A reverse-charge line with the swap EMPTY (decided here, before the settlement plan, because the same fact decides the hold below): such an order is not settled when it carries store credit. A parked credit invoice is never released (its re-check refuses an order that carries credit),
       // so a swap hold on it could never be released after the setting is set; it is withheld exactly as with settlement off instead (the poster refuses the credit invoice, so nothing posts on the taxable code) and the log names the setting.
       const reverseChargeSwapLines = await resolveWcReverseChargeLines({ mappedLines, resolution: taxResolution, lineRateIds: lineData.map((l) => l.taxRateId) })
       const reverseChargeSwapUnset = wcReverseChargeSwapMissing(reverseChargeSwapLines, settings.reverseChargeSalesTaxType)
-      const storeCreditSettlementPlan = settlementSwitchOn && heldReason === null && !reverseChargeSwapUnset
+      const settlementSwitchOn = settlementEnabled && !reverseChargeSwapUnset
+      const storeCreditSettlementPlan = settlementSwitchOn && heldReason === null
         ? await buildWcStoreCreditSettlementPlan(wcOrder, wcCouponPostReader((path) => wcFetch(path)))
         : null
       // Once per order and gate: a re-import or a redelivery must not reopen a row the operator closed.
@@ -4363,10 +4364,10 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             + 'Post this invoice by hand in Xero once the number exists, with the credit settled, and mark the sync row handled on Sync > Sync exceptions.'),
         }).catch((error) => console.error('store-credit held-invoice exceptions row could not be written', error instanceof Error ? error.message : String(error)))
       }
-      if (settlementSwitchOn && reverseChargeSwapUnset && heldReason === null) {
+      if (settlementEnabled && reverseChargeSwapUnset && heldReason === null) {
         await logActivity({
           entityType: 'SALES_ORDER', entityId: so.id, action: 'wc_invoice_reverse_charge_swap_not_set', tag: 'accounting', level: 'ERROR',
-          description: `${wcReverseChargeSwapUnsetMessage(wcOrder.number)} The order also carries store credit, so its invoice is not settled and is withheld with the store credit (IMS refuses it at posting); post it by hand once the reverse-charge sales tax type is set.`,
+          description: `${wcReverseChargeSwapUnsetMessage(wcOrder.number)} The order also carries store credit, so its invoice is not settled and is withheld with the store credit (IMS refuses it at posting), whatever the setting.`,
           metadata: { connector: 'woocommerce', externalOrderId: String(wcOrder.id), externalOrderNumber: wcOrder.number, documentPosted: false, reverseChargeLineCount: reverseChargeSwapLines.length },
         })
       }
