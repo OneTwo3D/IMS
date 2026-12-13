@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import {
   closeSync,
   constants as fsConstants,
+  existsSync,
   fstatSync,
   fsyncSync,
   lstatSync,
@@ -176,10 +177,7 @@ export function readTrustedRegularFileBytes(file: string, maxBytes: number, poli
  */
 export function rehearsalWriterUids(env: Record<string, string | undefined> = process.env, passwdText?: string): number[] {
   const names = (env.IMS_REHEARSAL_TRUSTED_ACCOUNTS ?? 'ims').split(',').map((name) => name.trim()).filter((name) => name !== '')
-  let passwd = passwdText
-  if (passwd === undefined) {
-    try { passwd = readFileSync('/etc/passwd', 'utf8') } catch { passwd = '' }
-  }
+  const passwd = passwdText ?? (existsSync('/etc/passwd') ? readFileSync('/etc/passwd', 'utf8') : '')
   const uids = new Set<number>([0])
   for (const line of passwd.split('\n')) {
     const [name, , uid] = line.split(':')

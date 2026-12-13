@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { CONFIG_IDENTITY_KEYS, compareConfigIdentity, isConfigIdentity, readConfigIdentity } from '../../lib/ops/config-identity.ts'
@@ -10,6 +9,7 @@ import { ARTEFACT_IDENTITY_TEXT, compareArtefactIdentity, readArtefactIdentity, 
 import { rehearsalWriterUids, verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { readNewestRehearsal } from '../../lib/ops/readiness-gate-collect.ts'
 import { assessRehearsalReport } from '../../lib/ops/readiness-gate.ts'
+import { scratchRoot } from '../helpers/scratch-root'
 import { GATE_ARTEFACT, GATE_BINDING, GATE_BUILD, GATE_CONFIG, NOW, greenRehearsal } from '../helpers/readiness-gate-fixtures.ts'
 
 const SECRET_NAME = /SECRET|PASSWORD|TOKEN|DATABASE_URL|_KEY|CREDENTIAL|PRIVATE/i
@@ -129,7 +129,7 @@ function publish(root: string, name: string): string {
 }
 
 test('rehearsal report trust: a writer outside root and the service account is refused; hard links are refused', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'rehearsal-trust-'))
+  const root = mkdtempSync(path.join(scratchRoot(), 'rehearsal-trust-'))
   try {
     const dir = publish(root, 'run-1')
     const me = process.getuid!()
