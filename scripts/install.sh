@@ -9178,7 +9178,7 @@ ENV_FILE_GENERATED_AT="$(date -u +"%Y-%m-%d %H:%M:%S UTC")"
 # The role is what this instance IS, not a constant: a re-run on a stage/e2e/development box must keep it, never write `production` over it
 # (a first install is production). A value this build does not know is refused rather than carried forward or silently replaced.
 INSTANCE_ROLE="$(existing_env IMS_INSTANCE_ROLE production)"
-case "${INSTANCE_ROLE}" in production|stage|development|e2e) ;; *) die "${APP_DIR}/.env sets IMS_INSTANCE_ROLE='${INSTANCE_ROLE}', which is not a role this build knows (production | stage | development | e2e). Fix it and run the installer again." ;; esac
+case "${INSTANCE_ROLE}" in production|stage|development|e2e) ;; *) die "The existing application env file sets IMS_INSTANCE_ROLE='${INSTANCE_ROLE}', which is not a role this build knows (production | stage | development | e2e). Fix it and run the installer again." ;; esac
 FILE_SCAN_MODE="$(existing_env FILE_SCAN_MODE disabled)"
 FILE_SCAN_COMMAND_ARGV="$(existing_env FILE_SCAN_COMMAND_ARGV)"
 FILE_SCAN_COMMAND="$(existing_env FILE_SCAN_COMMAND)"
