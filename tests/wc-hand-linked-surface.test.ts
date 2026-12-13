@@ -16,6 +16,7 @@ const partialWhere: unknown[] = []
 
 const tx = {
   $queryRaw: async () => [],
+  wmsOrderPushLink: { findUnique: async () => null },
   shoppingSyncLog: {
     findFirst: async () => existingRow,
     update: async () => undefined,
