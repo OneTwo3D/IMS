@@ -494,8 +494,11 @@ export async function sweepWithheldFullRefunds(
   client: Pick<typeof db, '$transaction' | 'salesOrderRefund'> & Partial<Pick<typeof db, 'accountingSyncLog' | 'accountingReliefDecision' | 'shipment' | 'activityLog'>>,
 ): Promise<{ orders: number; released: number; stillWithheld: number; failed: Array<{ refundId: string; orderId: string; error: string }> }> {
   // Decisions a later ledger fact contradicts are raised first (once each); a failure here must not stop the release re-check.
-  try { if (client.accountingSyncLog && client.accountingReliefDecision && client.shipment && client.activityLog) await raiseContradictedReliefDecisions(client as Parameters<typeof raiseContradictedReliefDecisions>[0]) } catch (error) { console.error('relief decision conflict check failed', error) }
+  let conflictCheckError: string | null = null
+  try { if (client.accountingSyncLog && client.accountingReliefDecision && client.shipment && client.activityLog) await raiseContradictedReliefDecisions(client as Parameters<typeof raiseContradictedReliefDecisions>[0]) } catch (error) { conflictCheckError = (error instanceof Error ? error.message : String(error)).slice(0, 300) }
   const orderIds = await withheldFullRefundOrderIds(client)
   const result = await releaseWithheldFullRefundAllocationReversals(client, { orderIds, userId: null, userLabel: 'the scheduled re-check', reason: 'scheduled re-check of withheld full refunds', dedupeRefusals: true })
-  return { orders: orderIds.length, released: result.released.length, stillWithheld: result.stillWithheld.length, failed: result.failed }
+  // A failed conflict check is REPORTED (the cron carries `failed` into its errors), not swallowed.
+  const failed = conflictCheckError ? [...result.failed, { refundId: '', orderId: 'relief-decision-conflict-check', error: conflictCheckError }] : result.failed
+  return { orders: orderIds.length, released: result.released.length, stillWithheld: result.stillWithheld.length, failed }
 }
