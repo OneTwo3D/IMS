@@ -5069,6 +5069,8 @@ enum WmsOperatorTaskReason {
   MERGE_HOLD_WITHDRAWAL
   /// #1132 R2-MED-2: a refund delete's credit-note void entry used up its retries: the refund still stands in IMS and a person decides. Not a warehouse query: raised with connector 'xero'.
   REFUND_DELETE_VOID_STUCK
+  /// A hand-linked order (linked by an operator, handled outside import) was cancelled or withdrawn in WooCommerce after it may already have reached the warehouse: IMS cancelled nothing, a person stops it in the warehouse system.
+  HAND_LINKED_WC_CANCEL
 }
 
 enum WmsOperatorTaskStatus {

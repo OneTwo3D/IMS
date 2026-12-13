@@ -54,7 +54,7 @@ mock.module('@/lib/db', {
       wmsOrderPushLink: { findUnique: async () => null },
       wmsOperatorTask: { createMany: async () => ({ count: 0 }) },
       salesOrder: { findMany: async () => [] },
-      $transaction: async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } }),
+      $transaction: async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], wmsOrderPushLink: { findUnique: async () => null }, shoppingSyncLog: logTable, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } }),
     },
   },
 })

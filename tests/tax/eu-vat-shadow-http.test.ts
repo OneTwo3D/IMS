@@ -15,6 +15,18 @@ const dbMock = {
   setting: { findMany: async () => settingRows, ...Object.fromEntries(['update', 'updateMany', 'create', 'upsert', 'delete'].map((m) => [m, () => { writes.push(`setting.${m}`); throw new Error('write') }])) },
   activityLog: trap('activityLog'),
 }
+const reservations: string[] = []
+let budget: 'grant' | 'exhausted' | 'unavailable' = 'grant'
+mock.module('@/lib/connectors/xero/shared-call-budget', {
+  namedExports: {
+    reserveSharedXeroCallForDirectRead: async (tenantId: string) => {
+      reservations.push(tenantId)
+      if (budget === 'exhausted') return { ok: false, reason: 'budget-exhausted', waitMs: 1000 }
+      if (budget === 'unavailable') return { ok: false, reason: 'budget-unavailable', waitMs: 0 }
+      return { ok: true, release: async () => undefined }
+    },
+  },
+})
 mock.module('@/lib/db', { namedExports: { db: dbMock } })
 mock.module('@/lib/secrets', { namedExports: { decryptSecret: (v: string) => v.replace(/^enc:/, ''), encryptSecret: () => { writes.push('encryptSecret'); throw new Error('write') }, hasEncryptionKey: () => true, isEncryptedValue: (v: string) => v.startsWith('enc:') } })
 mock.module('@/lib/connectors/xero/auth', {
@@ -60,6 +72,21 @@ test('a valid token is used for a GET only; a vendor failure is a closed code, n
   assert.equal(ok.ok, true)
   assert.deepEqual(requests, [{ url: 'https://api.xero.com/api.xro/2.0/Invoices/abc', method: 'GET' }])
   assert.deepEqual(writes, [])
+  assert.deepEqual(reservations, ['t-1'], 'the GET spent one slot of the shared Xero budget, for the organisation it addresses')
+})
+
+test('a spent or unreadable shared Xero budget refuses the GET: nothing is sent', async () => {
+  const { readShadowXeroGrant, xeroReadOnlyGet } = await import('../../lib/tax/eu-vat-shadow-http')
+  tokenRow = { accessToken: 'enc:tok', expiresAt: new Date(NOW.getTime() + 3_600_000), tenantId: 't-1' }
+  const grant = await readShadowXeroGrant(NOW)
+  if (!grant.ok) throw new Error('grant')
+  requests.length = 0
+  budget = 'exhausted'
+  assert.deepEqual(await xeroReadOnlyGet(grant, 'Invoices/abc'), { ok: false, code: 'budget_refused' })
+  budget = 'unavailable'
+  assert.deepEqual(await xeroReadOnlyGet(grant, 'Invoices/abc'), { ok: false, code: 'budget_unavailable' })
+  budget = 'grant'
+  assert.deepEqual(requests, [])
 })
 
 test('WooCommerce credentials are read without the settings store (no migrate-on-read), and the order read is one GET', async () => {

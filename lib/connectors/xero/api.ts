@@ -11,7 +11,7 @@ import { outboundWriteRefusal, OutboundWriteHeldError } from '@/lib/security/out
 import { recordOutboundWriteRefusal } from '@/lib/security/outbound-write-refusal-log'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
 import { persistDayLimitObservation } from './day-limit-observation'
-import { releaseSharedXeroCall, reserveSharedXeroCall, xeroDayCallBudget } from './shared-call-budget'
+import { releaseSharedXeroCall, reserveSharedXeroCall, xeroDayCallBudget, type SharedBudgetSlot } from './shared-call-budget'
 import { describeLocalBudgetRefusal, neutraliseLocalBudgetToken } from './deferral'
 import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
@@ -506,6 +506,8 @@ export function boundedAbortAfterMs(bounded: XeroBoundedCall, now: number = Date
 
 async function performRequest(auth: { accessToken: string; tenantId: string }, init: RequestInit, url: string, bounded?: XeroBoundedCall) {
   let lastRateLimitMs = 0
+  /** The last REAL reply Xero gave this call (always a 429 when it is read, because anything else returns at once). */
+  let lastReply: Response | null = null
   /**
    * When Xero started this request's Idempotency-Key clock. Null until the first attempt actually
    * goes out: waiting for minute budget BEFORE the first call costs nothing from the window, because
@@ -666,9 +668,13 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     }
 
     // THE SHARED DAY BUDGET (shared-call-budget.ts): one slot spent in Postgres for THIS attempt, a retry included, so every IMS process (both
-    // blue/green slots, CLI, cron) draws on one 24-hour allowance. Placed AFTER the local checks (a refusal there spends nothing) and BEFORE the
-    // egress authorisation, whose "nothing awaits between it and the send" rule it must not break. A refusal further down gives the slot back.
-    // Above `noteRequest`, so a refusal here is provably pre-egress. A database failure is a refusal too (never permission to send).
+    // blue/green slots, CLI, cron) draws on one 24-hour allowance. Placed AFTER the local checks and the outbound-write hold (a refusal at either
+    // spends nothing), and BEFORE the egress authorisation, whose "nothing awaits between it and the send" rule it must not break. The egress authorisation
+    // is deliberately NOT asked a second time here as a pre-flight (see accounting-egress-authorization.ts: one evaluation site, because an authorisation
+    // may re-stake a lease), so a call it refuses has taken a slot by then: a refusal further down gives THIS slot back (the exact bucket it was taken from). Above `noteRequest`, so a refusal here is provably pre-egress on attempt
+    // 0. A database failure is a refusal too (never permission to send); on a retry, an earlier attempt really was answered (429), so that real
+    // answer is handed back instead of an untagged status 0 that callers would read as "may have been sent" and park behind a ledger check.
+    let slot: SharedBudgetSlot
     try {
       const shared = await reserveSharedXeroCall(auth.tenantId)
       if (!shared.ok) {
@@ -681,7 +687,9 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
             (firstCallAt === null ? describeLocalBudgetRefusal('day', shared.waitMs) : ''),
         } as Response)
       }
+      slot = shared.slot
     } catch (error) {
+      if (firstCallAt !== null && lastReply !== null) return lastReply
       return budgetUnavailableResponse(error)
     }
 
@@ -715,7 +723,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     try {
       egressRefusal = await accountingEgressRefusal(XERO_CONNECTOR, { tenantId: auth.tenantId })
     } catch (error) {
-      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-authorisation-unavailable', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,
@@ -726,7 +734,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }) as Response
     }
     if (egressRefusal) {
-      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-unauthorised', {
         ok: false, status: XERO_NOT_SENT_STATUS, text: async () => egressRefusal,
       }) as Response
@@ -749,14 +757,14 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
      */
     const remainingAtSend = budgetRemainingMs()
     if (remainingAtSend <= 0) {
-      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return budgetSpentResponse(XERO_IN_REQUEST_RETRY_BUDGET_MS - remainingAtSend)
     }
     // #1132 R2-MED-1: A BOUNDED CALL'S OWN DEADLINE, RE-READ HERE, after the last await above and synchronously before the attempt is counted.
     // What the caller spent before this call (a claim fence, the egress authorisation) is measured by the clock, not estimated.
     if (bounded?.deadlineAt !== undefined && Date.now() + XERO_BOUNDED_MIN_SEND_WINDOW_MS > bounded.deadlineAt) {
       const leftMs = Math.max(0, bounded.deadlineAt - Date.now())
-      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
+      void releaseSharedXeroCall(auth.tenantId, slot) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('bounded-deadline', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,
@@ -770,6 +778,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     const res = await connectorFetch(url, init, { connectorName: 'Xero' })
     noteLimitHeaders(auth.tenantId, res)
     if (res.status !== 429) return res
+    lastReply = res
     // A bounded call hands Xero's 429 straight back: no Retry-After sleep, no second attempt.
     if (bounded) return res
 

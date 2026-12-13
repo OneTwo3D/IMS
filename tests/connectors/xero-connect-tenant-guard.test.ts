@@ -678,6 +678,18 @@ mock.module('@/lib/integration-plugin-selection-lock', {
     lockAccountingMappingSelection: async () => {},
   },
 })
+const budgetReservations: string[] = []
+let sharedBudget: 'grant' | 'exhausted' | 'unavailable' = 'grant'
+mock.module('@/lib/connectors/xero/shared-call-budget', {
+  namedExports: {
+    reserveSharedXeroCallForDirectRead: async (tenantId: string) => {
+      budgetReservations.push(tenantId)
+      if (sharedBudget === 'exhausted') return { ok: false, reason: 'budget-exhausted', waitMs: 1000 }
+      if (sharedBudget === 'unavailable') return { ok: false, reason: 'budget-unavailable', waitMs: 0 }
+      return { ok: true, release: async () => undefined }
+    },
+  },
+})
 mock.module('@/lib/connectors/xero/api', {
   namedExports: { clearXeroReferenceCache: () => {} },
 })
@@ -726,6 +738,8 @@ beforeEach(() => {
   organisationBody = { Organisations: [{ BaseCurrency: 'GBP' }] }
   organisationCalls = 0
   organisationNotOk = false
+  sharedBudget = 'grant'
+  budgetReservations.length = 0
   settingReadGate = null
   organisationFetchGate = null
   resetTokenDeleteGate = null
@@ -2885,6 +2899,28 @@ test('the OTHER writers of both halves take the pin first too', async () => {
 // cannot be READ is not a base currency that MATCHES. Before this, a null passed a truthy-only test and
 // the tenant was bound.
 // ---------------------------------------------------------------------------
+
+test('the connect-time Organisation read spends one slot of the shared Xero budget, and a spent or unreadable budget sends nothing and binds nothing', async () => {
+  const { exchangeCodeForTokens } = await loadAuth()
+  freshDatabase()
+  connectionsBody = [DEMO]
+  const control = await exchangeCodeForTokens('code-0', 'https://ims.example/cb')
+  assert.equal(control.success, true)
+  assert.equal(budgetReservations.length, 1, 'one reservation for the one Organisation read')
+  assert.equal(organisationCalls, 1)
+  for (const outcome of ['exhausted', 'unavailable'] as const) {
+    freshDatabase()
+    connectionsBody = [DEMO]
+    sharedBudget = outcome
+    budgetReservations.length = 0
+    organisationCalls = 0
+    const refused = await exchangeCodeForTokens('code-0', 'https://ims.example/cb')
+    assert.equal(refused.success, false, `${outcome}: the connection is refused`)
+    assert.equal(organisationCalls, 0, `${outcome}: no request reached Xero`)
+    assert.equal(tokenRow, null, `${outcome}: nothing was bound`)
+    assert.equal(budgetReservations.length, 1)
+  }
+})
 
 test('[o3d-emus] an organisation whose base currency cannot be read is REFUSED, and NOTHING is bound', async () => {
   const { exchangeCodeForTokens } = await loadAuth()

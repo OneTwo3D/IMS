@@ -103,12 +103,16 @@ test('a released slot is spendable again, and the purge removes only buckets old
     await a.$executeRaw`DELETE FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
     await a.$disconnect()
   })
-  assert.equal((await reserveSharedXeroCall(tenant, { client: a as never, limit: 1 })).ok, true)
+  const first = await reserveSharedXeroCall(tenant, { client: a as never, limit: 1 })
+  assert.equal(first.ok, true)
   assert.equal((await reserveSharedXeroCall(tenant, { client: a as never, limit: 1 })).ok, false)
-  await releaseSharedXeroCall(tenant, a as never)
-  assert.equal((await reserveSharedXeroCall(tenant, { client: a as never, limit: 1 })).ok, true, 'the released slot was available again')
-  await releaseSharedXeroCall(tenant, a as never)
-  await releaseSharedXeroCall(tenant, a as never)
+  const slot = first.ok ? first.slot : undefined
+  await releaseSharedXeroCall(tenant, slot, a as never)
+  const again = await reserveSharedXeroCall(tenant, { client: a as never, limit: 1 })
+  assert.equal(again.ok, true, 'the released slot was available again')
+  await releaseSharedXeroCall(tenant, again.ok ? again.slot : undefined, a as never)
+  await releaseSharedXeroCall(tenant, again.ok ? again.slot : undefined, a as never) // a second release of the same slot: the bucket is at zero, nothing more is taken
+  await releaseSharedXeroCall(tenant, undefined, a as never) // no slot: nothing to give back
   const floor = await a.$queryRaw<Array<{ used: number }>>`SELECT "used" FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
   assert.ok(floor.every((row) => row.used >= 0), 'a release never takes a bucket below zero')
 
@@ -119,4 +123,89 @@ test('a released slot is spendable again, and the purge removes only buckets old
     SELECT round(EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "bucket_start")) / 3600)::int AS hours_ago FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant} ORDER BY 1`
   assert.ok(left.every((row) => row.hours_ago < 72), 'the 100-hour bucket was purged')
   assert.ok(left.some((row) => row.hours_ago >= 39 && row.hours_ago <= 41), 'the 40-hour bucket (inside the retention) was kept')
+})
+
+test('a release gives back EXACTLY the bucket the slot was taken from, not the newest hour', SKIP, async (t) => {
+  loadEnv()
+  const { reserveSharedXeroCall, releaseSharedXeroCall } = await import('@/lib/connectors/xero/shared-call-budget')
+  const a = newClient()
+  const tenant = `t-${randomUUID()}`
+  t.after(async () => {
+    await a.$executeRaw`DELETE FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
+    await a.$disconnect()
+  })
+  // The hour turned between the reservation and the release: an older bucket holds the slot being returned, a NEWER bucket exists.
+  await a.$executeRaw`INSERT INTO "xero_api_call_budget" ("tenant_id", "bucket_start", "used") VALUES (${tenant}, date_trunc('hour', (now() AT TIME ZONE 'UTC') - interval '1 hour'), 4)`
+  const current = await reserveSharedXeroCall(tenant, { client: a as never, limit: 100 })
+  assert.equal(current.ok, true)
+  const older = { bucketStart: (await a.$queryRaw<Array<{ b: string }>>`SELECT to_char(date_trunc('hour', (now() AT TIME ZONE 'UTC') - interval '1 hour'), 'YYYY-MM-DD"T"HH24:MI:SS.US') AS b`)[0]!.b }
+  await releaseSharedXeroCall(tenant, older, a as never)
+  const rows = await a.$queryRaw<Array<{ hours_ago: number; used: number }>>`
+    SELECT round(EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - "bucket_start")) / 3600)::int AS hours_ago, "used" FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant} ORDER BY "bucket_start"`
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0]!.used, 3, 'the named (older) bucket gave the slot back')
+  assert.equal(rows[1]!.used, 1, 'the newest bucket was NOT touched')
+  // and a reservation reports the bucket it wrote, in the form a release matches
+  if (current.ok) {
+    await releaseSharedXeroCall(tenant, current.slot, a as never)
+    const after = await a.$queryRaw<Array<{ used: number }>>`SELECT "used" FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant} ORDER BY "bucket_start" DESC LIMIT 1`
+    assert.equal(after[0]!.used, 0, 'the reservation\'s own slot round-trips to the row it wrote')
+  }
+})
+
+test('a reservation behind a stuck lock holder FAILS within the lock timeout instead of hanging, and spends nothing', SKIP, async (t) => {
+  loadEnv()
+  const { reserveSharedXeroCall, XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS } = await import('@/lib/connectors/xero/shared-call-budget')
+  const { XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
+  const holder = newClient()
+  const waiter = newClient()
+  const tenant = `t-${randomUUID()}`
+  t.after(async () => {
+    await holder.$executeRaw`DELETE FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
+    await holder.$disconnect()
+    await waiter.$disconnect()
+  })
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const lockTaken = new Promise<void>((resolve) => { locked = resolve })
+  const holding = holder.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE}::int4, hashtext(${tenant}))`
+    locked()
+    await held
+  }, { timeout: 60_000 })
+  await lockTaken
+  const started = Date.now()
+  await assert.rejects(reserveSharedXeroCall(tenant, { client: waiter as never, limit: 10 }), /lock timeout|55P03|canceling statement/i)
+  const waited = Date.now() - started
+  release()
+  await holding
+  assert.ok(waited >= XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS - 500 && waited < XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS + 4_000, `failed after ${waited}ms, about the lock timeout`)
+  const spent = await holder.$queryRaw<Array<{ total: number }>>`SELECT COALESCE(SUM("used"), 0)::int AS total FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
+  assert.equal(spent[0]!.total, 0, 'the failed reservation recorded nothing')
+  // and with the holder gone the same reservation succeeds
+  assert.equal((await reserveSharedXeroCall(tenant, { client: waiter as never, limit: 10 })).ok, true)
+})
+
+test('the direct-read reservation (a call outside the transport) spends a slot, refuses when spent, and gives the slot back on release', SKIP, async (t) => {
+  loadEnv()
+  const { reserveSharedXeroCallForDirectRead } = await import('@/lib/connectors/xero/shared-call-budget')
+  const a = newClient()
+  const tenant = `t-${randomUUID()}`
+  t.after(async () => {
+    await a.$executeRaw`DELETE FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`
+    await a.$disconnect()
+  })
+  const total = async () => (await a.$queryRaw<Array<{ total: number }>>`SELECT COALESCE(SUM("used"), 0)::int AS total FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenant}`)[0]!.total
+  const one = await reserveSharedXeroCallForDirectRead(tenant, { client: a as never, limit: 1 })
+  assert.equal(one.ok, true)
+  assert.equal(await total(), 1)
+  const two = await reserveSharedXeroCallForDirectRead(tenant, { client: a as never, limit: 1 })
+  assert.equal(two.ok, false)
+  if (!two.ok) assert.equal(two.reason, 'budget-exhausted')
+  assert.equal(await total(), 1, 'a refusal records nothing')
+  if (one.ok) await one.release()
+  assert.equal(await total(), 0)
+  const broken = await reserveSharedXeroCallForDirectRead(tenant, { client: { $transaction: async () => { throw new Error('down') } } as never, limit: 1 })
+  assert.deepEqual(broken, { ok: false, reason: 'budget-unavailable', waitMs: 0 })
 })

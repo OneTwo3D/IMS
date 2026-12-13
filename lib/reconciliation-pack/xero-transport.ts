@@ -13,6 +13,11 @@
  * keeps rate-limit state in the database (writes); the budget and the pacing are the walker's (xero-source.ts). The token is read only
  * on the first request (xero-credentials.ts) and goes only into the Authorization header. Nothing about a response but its status and
  * its parsed JSON is returned, and no error text, URL or body is kept.
+ *
+ * NOT ON THE SHARED XERO DAY BUDGET (lib/connectors/xero/shared-call-budget.ts), ON PURPOSE: reserving a call is a database write, and this command's whole
+ * contract is that it writes nothing to the IMS database and never creates the application's database client (proved by the no-write census and the
+ * no-application-client child test). Its pages still count against Xero's 1,000 per organisation per day, which the 50-call reserve below the
+ * 950 cap absorbs for a bounded manual run; the help page says so.
  */
 
 import { R12_XERO_INVOICE_STATUSES, R16_XERO_DOCUMENT_STATUSES, XERO_API_BASE_URL, XERO_READ_PARAMS, XERO_READ_RESOURCES, XERO_REQUEST_TIMEOUT_MS, type XeroResource } from '@/lib/reconciliation-pack/constants'

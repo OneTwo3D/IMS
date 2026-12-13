@@ -42,8 +42,8 @@ test('physicalReturnProof: refund alone, other warehouse, quarantine, restock, M
 
 /** An in-memory client whose finders HONOUR the where clauses the proof reader sends (a double that ignored them would pass vacuously). */
 function proofClient(data: {
-  inbox: Array<{ orderId: string; productId: string; qty: number | null; status?: string; erasedAt?: Date | null }>
-  refunds: Array<{ id: string; orderId: string; createdAt: Date; returnWarehouseId: string | null; chargeback?: boolean; deletedAt?: Date | null; lines?: Array<{ productId: string; qty: number }> }>
+  inbox: Array<{ orderId: string; productId: string; qty: number | null; status?: string; erasedAt?: Date | null; adopted?: boolean }>
+  refunds: Array<{ id: string; orderId: string; createdAt: Date; returnWarehouseId: string | null; returnInTransit?: boolean; chargeback?: boolean; deletedAt?: Date | null; lines?: Array<{ productId: string; qty: number }> }>
   /** The RETURN_INBOUND movements the refunds booked (COMPONENT units: a kit refund's line names the kit, its movements the components). */
   movements?: Array<{ referenceId: string; productId: string; qty: number; toWarehouseId: string | null; type?: string; referenceType?: string }>
   warehouses: Array<{ id: string; code: string; name: string; type: string }>
@@ -52,8 +52,8 @@ function proofClient(data: {
     wmsReturnsInbox: {
       findMany: async ({ where }: { where: { orderId: string; productId: { in: string[] }; erasedAt: null; status: { not: string } } }) =>
         data.inbox
-          .filter((row) => row.orderId === where.orderId && where.productId.in.includes(row.productId) && (row.erasedAt ?? null) === where.erasedAt && (row.status ?? 'NEW') !== where.status.not)
-          .map((row) => ({ productId: row.productId, qty: row.qty })),
+          .filter((row) => row.orderId === where.orderId && where.productId.in.includes(row.productId) && (row.erasedAt ?? null) === where.erasedAt && (row.status ?? 'NEW') !== where.status.not && !row.adopted)
+          .map((row) => ({ productId: row.productId, qty: row.qty, status: row.status ?? 'NEW', receivedAt: null, createdAt: new Date(0) })),
     },
     warehouse: {
       findUnique: async ({ where }: { where: { id: string } }) => data.warehouses.find((warehouse) => warehouse.id === where.id) ?? null,
@@ -65,8 +65,10 @@ function proofClient(data: {
         data.refunds
           .filter((refund) => refund.orderId === where.orderId && (refund.deletedAt ?? null) === where.deletedAt && refund.returnWarehouseId !== null
             && (refund.chargeback ?? false) === where.chargeback && (!where.id || refund.id !== where.id.not) && (!where.createdAt || refund.createdAt < where.createdAt.lt))
-          .map((refund) => ({ id: refund.id, returnWarehouseId: refund.returnWarehouseId })),
+          .map((refund) => ({ id: refund.id, returnWarehouseId: refund.returnWarehouseId, returnInTransit: refund.returnInTransit ?? false })),
     },
+    // These tests carry no return documents: the real-database tests drive the in-transit claims.
+    returnExpectationLine: { findMany: async () => [] },
     stockMovement: {
       findMany: async ({ where }: { where: { type: string; referenceType: string; referenceId: { in: string[] }; productId: { in: string[] } } }) =>
         (data.movements ?? [])

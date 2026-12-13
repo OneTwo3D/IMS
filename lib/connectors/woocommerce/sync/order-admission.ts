@@ -53,7 +53,7 @@ import {
 } from '../order-status-filter'
 import { WC_ADMISSION_REFUSAL_QUEUE_MARKER } from '@/lib/domain/sales/wc-sync-row-families'
 import type { WcFullOrder } from './types'
-import { classifyHandLinkedWooStatus, readInWarehouse, writeHandLinkedStatusRow } from './hand-link'
+import { classifyHandLinkedWooStatus, writeHandLinkedStatusRow } from './hand-link'
 
 export type WcOrderCreateAdmission = {
   /** May an order IMS has NEVER SEEN be created from this payload? */
@@ -769,7 +769,6 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         label: `WooCommerce order ${sides.payload.externalOrderNumber}`,
         kind: classified.kind ?? 'unverified',
         status: classified.status || 'unverified',
-        inWarehouse: await readInWarehouse(sides.so.id, tx as never),
       })
       await tx.shoppingSyncLog.update({
         where: { id: sides.row.id },
