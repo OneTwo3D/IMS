@@ -3,7 +3,7 @@
  * THE EU VAT SHADOW REPORT (npm run eu-vat:shadow): see lib/tax/eu-vat-shadow-cli.ts for the usage and lib/tax/eu-vat-shadow-live.ts for what it reads.
  *
  * READ ONLY. For the chosen EU orders it builds, in memory, the sales invoice IMS would post (the real builder, the treatment forced on for this build only) and compares it with the invoice Xero holds. It performs GET
- * requests only, and it never enqueues, writes, posts or stamps. It REQUIRES the explicit --live-read flag, because it reads the live Xero organisation and the live store: run it only when the owner has said to.
+ * requests only, and it never enqueues, posts or stamps, and writes nothing to a vendor. Its ONE write in this system is the shared Xero day-budget count (`xero_api_call_budget`, spent before each Xero GET; see lib/tax/eu-vat-shadow-http.ts). It REQUIRES the explicit --live-read flag, because it reads the live Xero organisation and the live store: run it only when the owner has said to.
  *
  * HARDENING (as scripts/eu-vat-preflight.ts): the process environment is REPLACED by a short whitelist before the application's database client is imported; the account must be root or the checkout's owner; an
  * argument that looks like a credential is refused; what is printed about a refusal is a closed code, never a value from a vendor.

@@ -14,10 +14,11 @@
  * on the first request (xero-credentials.ts) and goes only into the Authorization header. Nothing about a response but its status and
  * its parsed JSON is returned, and no error text, URL or body is kept.
  *
- * NOT ON THE SHARED XERO DAY BUDGET (lib/connectors/xero/shared-call-budget.ts), ON PURPOSE: reserving a call is a database write, and this command's whole
- * contract is that it writes nothing to the IMS database and never creates the application's database client (proved by the no-write census and the
- * no-application-client child test). Its pages still count against Xero's 1,000 per organisation per day, which the 50-call reserve below the
- * 950 cap absorbs for a bounded manual run; the help page says so.
+ * RESERVED FROM THE SHARED XERO DAY BUDGET (lib/connectors/xero/shared-call-budget.ts) BY THE PARENT PROCESS, NOT BY THIS TRANSPORT: this module spends nothing call by call
+ * (that is a database write per request, and the command holds no application database client, proved by the no-application-client child test). Instead, before the first
+ * request, the command reserves the run's whole worst case in the shared count in one step (R12's XERO_REQUEST_BUDGET plus R16's R16_XERO_REQUEST_BUDGET when R16 is selected;
+ * lib/reconciliation-pack/xero-run-budget.ts, writing only xero_api_call_budget), refuses when the slots are not there or the count is unreadable, caps the port at the
+ * reserved number for the whole run, and gives the unused part back at the end. The services therefore see the pack's calls like any other and stop at 950, below Xero's 1,000.
  */
 
 import { R12_XERO_INVOICE_STATUSES, R16_XERO_DOCUMENT_STATUSES, XERO_API_BASE_URL, XERO_READ_PARAMS, XERO_READ_RESOURCES, XERO_REQUEST_TIMEOUT_MS, type XeroResource } from '@/lib/reconciliation-pack/constants'

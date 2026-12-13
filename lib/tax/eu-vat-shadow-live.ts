@@ -1,5 +1,5 @@
 /**
- * THE LIVE PORTS OF THE EU VAT SHADOW REPORT (npm run eu-vat:shadow --live-read). Read only, end to end:
+ * THE LIVE PORTS OF THE EU VAT SHADOW REPORT (npm run eu-vat:shadow --live-read). Read only in every vendor and in the domain data; the one write is the shared Xero day-budget count spent by eu-vat-shadow-http.ts before each Xero GET. End to end:
  *
  *   IMS         `shoppingOrderLink.findMany`, the stored Xero tax-rate list, the importer's `buildShadowWcSalesInvoice` (which reads and never writes) and the pure Xero payload builder.
  *   WooCommerce ONE `GET /orders/{id}` per order through `wcReadOnlyGetOrder` (eu-vat-shadow-http.ts: stored credentials read without migrate-on-read; no write path).

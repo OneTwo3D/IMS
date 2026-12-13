@@ -235,3 +235,4 @@ test('a token row that is missing, repeated or malformed, a transaction that is 
   assert.equal(await readXeroBinding(clientRig({ tokens: [token({}), token({})] }).client), null)
   assert.equal(await readXeroBinding(clientRig({ readOnly: 'off' }).client), null)
 })
+

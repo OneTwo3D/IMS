@@ -708,7 +708,12 @@ function storedBinding(token: StoredAccountingToken): XeroStoredBinding {
  * `XERO_REQUIRE_DEMO_ORG` needs no second one (o3d-9tbz r3). Both fields are null when they could not be
  * read; for the demo flag that null is a refusal under that key, not a pass.
  */
-type XeroOrganisationFacts = { baseCurrency: string | null; isDemoCompany: boolean | null }
+type XeroOrganisationFacts = {
+  baseCurrency: string | null
+  isDemoCompany: boolean | null
+  /** Set when the organisation read was NOT SENT because IMS's own shared Xero day budget refused it (spent or unreadable): the facts are then unknown for a reason that is not Xero's. */
+  budgetRefusal?: { reason: 'budget-exhausted' | 'budget-unavailable'; waitMs: number }
+}
 
 /**
  * Is this a Xero DEMO organisation, according to Xero?
@@ -747,12 +752,26 @@ export function xeroBaseCurrencyConnectRefusal(remote: string | null, imsBase: s
   return null
 }
 
+/**
+ * The connect-time refusal when IMS's own shared Xero day budget would not let the organisation read go out. The cause is IMS's count, not Xero's
+ * answer and not the organisation: "try again" only helps after the reset time, and "check the scope" or "pick a demo organisation" would send the
+ * operator the wrong way. Nothing was connected (fails closed). Pure, so it can be tested without a network.
+ */
+export function xeroBudgetConnectRefusal(refusal: { reason: 'budget-exhausted' | 'budget-unavailable'; waitMs: number }, now: Date = new Date()): string {
+  if (refusal.reason === 'budget-unavailable') {
+    return 'IMS could not read its shared Xero daily call count, so it did not contact Xero (it never sends when it cannot count). Nothing was connected; try again in a few minutes.'
+  }
+  const resetAt = new Date(now.getTime() + Math.max(0, refusal.waitMs))
+  return 'The daily Xero call limit for this organisation is used up (IMS counts every call it makes across all its processes in a rolling 24 hours), '
+    + `so IMS did not contact Xero. Nothing was connected; try again after about ${resetAt.toISOString().slice(0, 16).replace('T', ' ')} UTC.`
+}
+
 async function fetchOrganisationFacts(accessToken: string, tenantId: string): Promise<XeroOrganisationFacts> {
   const unknown: XeroOrganisationFacts = { baseCurrency: null, isDemoCompany: null }
   // Xero counts this read against the organisation's 1,000 per rolling 24 hours like every other call, so it spends a slot of the shared budget first.
-  // A spent or unreadable budget yields "unknown", which the connect decision already refuses ("Xero did not return the organisation base currency ... try again").
+  // A spent or unreadable budget yields "unknown" WITH its own cause, so the connect decision refuses with the right message (the day limit, not the base currency or the demo check).
   const reservation = await reserveSharedXeroCallForDirectRead(tenantId)
-  if (!reservation.ok) return unknown
+  if (!reservation.ok) return { ...unknown, budgetRefusal: { reason: reservation.reason, waitMs: reservation.waitMs } }
   const res = await connectorFetch(XERO_ORGANISATION_URL, {
     headers: {
       'Authorization': `Bearer ${accessToken}`,
@@ -968,6 +987,10 @@ export async function exchangeCodeForTokens(
       fetchOrganisationFacts(tokenData.access_token, conn.tenantId),
       getBaseCurrencyCode(),
     ])
+
+    // IMS's own day budget refused the organisation read: say so, before the demo and currency verdicts (which would blame the organisation or the scope).
+    // Not a tenant-guard refusal, so it is not logged as one. Still fails closed: nothing is bound.
+    if (organisation.budgetRefusal) return { success: false, error: xeroBudgetConnectRefusal(organisation.budgetRefusal) }
 
     // The demo requirement is answered BEFORE the currency comparison. A rig pointed at a live
     // organisation whose base currency happens to match would otherwise sail past, and one whose

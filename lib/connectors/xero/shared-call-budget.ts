@@ -162,6 +162,122 @@ export async function reserveSharedXeroCallForDirectRead(tenantId: string, optio
   }
 }
 
+/** The slice of a plain `pg` connection the BULK reservation needs (a command that holds one connection of its own and has no application client). */
+export interface SharedBudgetConnection {
+  query(text: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>
+}
+
+export type BulkReservation =
+  | { ok: true; used: number; limit: number; count: number; slot: SharedBudgetSlot }
+  | { ok: false; reason: 'budget-exhausted'; used: number; limit: number; remaining: number }
+  | { ok: false; reason: 'budget-unavailable' }
+
+/**
+ * RESERVE `count` CALLS AT ONCE, over one plain `pg` connection, in one transaction under the same per-organisation advisory lock as
+ * `reserveSharedXeroCall` (so it is exactly as atomic against the services' single reservations). For a command that makes a bounded run of
+ * Xero reads but holds no application database client (`reconcile:pack`): it takes its whole worst-case number of slots BEFORE its first
+ * request, and sends nothing when they are not all there. It writes only `xero_api_call_budget`. `ok: false` means DO NOT SEND: the room is
+ * short (`budget-exhausted`, nothing recorded) or the count could not be read or written (`budget-unavailable`, never permission).
+ * The slots are all put in the current UTC hour's bucket; `slot` names it so `releaseSharedXeroCallsOnConnection` gives back from that row.
+ */
+export async function reserveSharedXeroCallsOnConnection(
+  client: SharedBudgetConnection,
+  tenantId: string,
+  count: number,
+  options: { limit?: number } = {},
+): Promise<BulkReservation> {
+  const limit = options.limit ?? xeroDayCallBudget()
+  if (!Number.isInteger(count) || count < 1) return { ok: false, reason: 'budget-unavailable' }
+  let open = false
+  try {
+    await client.query('BEGIN')
+    open = true
+    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS}ms`])
+    await client.query(`SELECT pg_advisory_xact_lock($1::int4, hashtext($2))`, [XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE, tenantId])
+    const rows = await client.query(
+      `SELECT COALESCE(SUM("used"), 0)::int AS used FROM "xero_api_call_budget" WHERE "tenant_id" = $1 AND "bucket_start" >= date_trunc('hour', (now() AT TIME ZONE 'UTC') - interval '24 hours')`,
+      [tenantId],
+    )
+    const used = Number(rows.rows[0]?.used)
+    if (rows.rows.length !== 1 || !Number.isFinite(used) || used < 0) throw new Error('the Xero call count was not readable')
+    if (used + count > limit) {
+      await client.query('ROLLBACK')
+      open = false
+      return { ok: false, reason: 'budget-exhausted', used, limit, remaining: Math.max(0, limit - used) }
+    }
+    const written = await client.query(
+      `INSERT INTO "xero_api_call_budget" ("tenant_id", "bucket_start", "used")
+       VALUES ($1, date_trunc('hour', now() AT TIME ZONE 'UTC'), $2::int)
+       ON CONFLICT ("tenant_id", "bucket_start") DO UPDATE SET "used" = "xero_api_call_budget"."used" + $2::int
+       RETURNING to_char("xero_api_call_budget"."bucket_start", 'YYYY-MM-DD"T"HH24:MI:SS.US') AS bucket_start`,
+      [tenantId, count],
+    )
+    const bucketStart = written.rows[0]?.bucket_start
+    if (typeof bucketStart !== 'string') throw new Error('the Xero call budget reservation did not report its bucket')
+    await client.query('COMMIT')
+    open = false
+    return { ok: true, used: used + count, limit, count, slot: { bucketStart } }
+  } catch {
+    if (open) { try { await client.query('ROLLBACK') } catch { /* the connection is closed by the caller */ } }
+    return { ok: false, reason: 'budget-unavailable' }
+  }
+}
+
+/**
+ * Give back `count` slots of a bulk reservation that were never used, from exactly the bucket they were taken from. Best effort and never
+ * throws: a failed release only over-counts, which is the safe direction. Never takes the bucket below zero.
+ */
+export async function releaseSharedXeroCallsOnConnection(client: SharedBudgetConnection, tenantId: string, slot: SharedBudgetSlot, count: number): Promise<void> {
+  if (!Number.isInteger(count) || count < 1) return
+  let open = false
+  try {
+    await client.query('BEGIN')
+    open = true
+    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS}ms`])
+    await client.query(`SELECT pg_advisory_xact_lock($1::int4, hashtext($2))`, [XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE, tenantId])
+    await client.query(`UPDATE "xero_api_call_budget" SET "used" = GREATEST("used" - $3::int, 0) WHERE "tenant_id" = $1 AND "bucket_start" = $2::timestamp`, [tenantId, slot.bucketStart, count])
+    await client.query('COMMIT')
+    open = false
+  } catch {
+    if (open) { try { await client.query('ROLLBACK') } catch { /* over-counted, which is safe */ } }
+  }
+}
+
+/**
+ * MOVE `count` HELD (reserved, not yet sent) SLOTS FROM THE BUCKET THEY WERE RESERVED IN TO THE CURRENT HOUR'S, in one transaction under the same
+ * advisory lock, with no limit check (they were admitted when reserved). A bulk reservation is held across a long run; Xero counts each request from
+ * the moment it is SENT, while this count drops an hour bucket ~25 hours after it starts, so a request sent in a later hour must not stay counted in
+ * an earlier one. The command therefore moves its not-yet-sent remainder forward whenever the hour changes. Returns the bucket now holding them, or
+ * null when the move did not happen (the caller sends nothing more: refusing is the safe side).
+ */
+export async function moveSharedXeroHeldCallsOnConnection(client: SharedBudgetConnection, tenantId: string, from: SharedBudgetSlot, count: number): Promise<SharedBudgetSlot | null> {
+  if (!Number.isInteger(count) || count < 1) return from
+  let open = false
+  try {
+    await client.query('BEGIN')
+    open = true
+    await client.query(`SELECT set_config('lock_timeout', $1, true)`, [`${XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS}ms`])
+    await client.query(`SELECT pg_advisory_xact_lock($1::int4, hashtext($2))`, [XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE, tenantId])
+    const taken = await client.query(`UPDATE "xero_api_call_budget" SET "used" = "used" - $3::int WHERE "tenant_id" = $1 AND "bucket_start" = $2::timestamp AND "used" >= $3::int RETURNING 1 AS ok`, [tenantId, from.bucketStart, count])
+    if (taken.rows.length !== 1) throw new Error('the held slots are not in the bucket they were reserved in')
+    const written = await client.query(
+      `INSERT INTO "xero_api_call_budget" ("tenant_id", "bucket_start", "used")
+       VALUES ($1, date_trunc('hour', now() AT TIME ZONE 'UTC'), $2::int)
+       ON CONFLICT ("tenant_id", "bucket_start") DO UPDATE SET "used" = "xero_api_call_budget"."used" + $2::int
+       RETURNING to_char("xero_api_call_budget"."bucket_start", 'YYYY-MM-DD"T"HH24:MI:SS.US') AS bucket_start`,
+      [tenantId, count],
+    )
+    const bucketStart = written.rows[0]?.bucket_start
+    if (typeof bucketStart !== 'string') throw new Error('the Xero call budget move did not report its bucket')
+    await client.query('COMMIT')
+    open = false
+    return { bucketStart }
+  } catch {
+    if (open) { try { await client.query('ROLLBACK') } catch { /* the connection is closed by the caller */ } }
+    return null
+  }
+}
+
 /** Delete hour buckets that no read can reach any more. Returns the rows deleted. Called by the data-retention job. */
 export async function purgeSharedXeroCallBudget(client?: { $executeRaw: TxClient['$executeRaw'] }): Promise<number> {
   const c = client ?? ((await defaultClient()) as unknown as { $executeRaw: TxClient['$executeRaw'] })

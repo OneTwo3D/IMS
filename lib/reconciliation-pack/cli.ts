@@ -103,10 +103,10 @@ export const KEPT_ENV = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'DATABASE_URL', 'IMS_SC
  */
 export const XERO_TENANT_GUARD_ENV = ['XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'NODE_ENV'] as const
 /**
- * Kept ONLY when the run opted in to vendor reads: the key that decrypts the stored storefront credentials. Without the opt-in the
+ * Kept ONLY when the run opted in to vendor reads: the key that decrypts the stored storefront credentials, and `XERO_DAY_CALL_BUDGET` (lib/connectors/xero/shared-call-budget.ts), which every process must carry with the SAME value because each compares the one shared count with its own limit (a run that dropped it would always enforce 950). Without the opt-in the
  * command never reads a vendor credential, so it has no use for the key and does not keep it.
  */
-export const VENDOR_ENV = ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', ...XERO_TENANT_GUARD_ENV] as const
+export const VENDOR_ENV = ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', ...XERO_TENANT_GUARD_ENV, 'XERO_DAY_CALL_BUDGET'] as const
 
 export function buildPackEnv(parent: Readonly<Record<string, string | undefined>>, home: string, vendorReads = false): Record<string, string> {
   const env: Record<string, string> = { HOME: home }

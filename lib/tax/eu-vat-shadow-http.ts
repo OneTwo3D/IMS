@@ -1,5 +1,5 @@
 /**
- * THE READ-ONLY TRANSPORT OF THE EU VAT SHADOW REPORT. Nothing here can write, in this system or in a vendor.
+ * THE READ-ONLY TRANSPORT OF THE EU VAT SHADOW REPORT. Nothing here can write in a vendor, and the one write it makes in this system is the Xero day-budget count (see THE ONE WRITE below).
  *
  * WHY NOT THE NORMAL CLIENTS. `xeroGet` resolves its token through `getAccessToken`, which REFRESHES an expiring token (a POST to Xero plus a write of the new token to the database) and on a failed refresh logs
  * activity and notifies; `readStoredToken` also re-encrypts a plaintext token row. `getSettingValues` (behind `getWcCredentials`) re-encrypts a plaintext credential setting. The shadow report must be provably free of

@@ -46,6 +46,7 @@ import { memoisedInvariant, readLivenessSafe, runItems, type BasisPort, type Ite
 import { readPackChain } from '../lib/reconciliation-pack/trend.ts'
 import { carriedStateFromChain, type CarriedState } from '../lib/reconciliation-pack/settling.ts'
 import { PACK_ITEM_IDS, getPackItem, type PackItemId } from '../lib/reconciliation-pack/constants.ts'
+import { createXeroRunBudget, xeroRunRequestCap, type XeroRunBudget } from '../lib/reconciliation-pack/xero-run-budget.ts'
 import type { LedgerItemId } from '../lib/reconciliation-pack/ledger-items.ts'
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
@@ -181,6 +182,7 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
     err(`Refused: ${code}\n${meaning}\n(run with --help for the usage and the exit codes)`)
     return packExitCode('refused')
   }
+  let xeroBudgetForRelease: XeroRunBudget | null = null
   try {
     const now = deps.now()
     const args = parsePackArgs(options.argv, now)
@@ -234,11 +236,14 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
     }
 
     // Vendor ports exist only for a run that opted in; without it nothing is constructed, so nothing can be called.
+    // The run's Xero reservation (see readStoredXeroAccess): one cap for the whole run on the shared Xero port.
+    const xeroBudget = createXeroRunBudget(xeroRunRequestCap(args.items), { now: deps.now, open: () => deps.openIms() })
+    xeroBudgetForRelease = deps.xero === undefined ? xeroBudget : null
     const vendor: VendorPorts | undefined = args.vendorReadsOnly
       ? {
         woo: deps.woo ?? createWooGetPort({ readCredentials: () => readStoredWooCredentials(deps) }),
         xero: deps.xero ?? {
-          port: createXeroGetPort({ readAccess: () => readStoredXeroAccess(deps) }),
+          port: xeroBudget.capPort(createXeroGetPort({ readAccess: () => readStoredXeroAccess(deps, err, xeroBudget) })),
           binding: () => readStoredXeroBinding(deps),
         },
         wms: deps.wms ?? createMintsoftReadPort({ readCredentials: () => readStoredMintsoftCredentials(deps) }),
@@ -276,6 +281,8 @@ export async function runPackCli(options: PackCliOptions): Promise<number> {
     err(`The reconciliation pack failed before it reached an outcome (treat as inconclusive): INTERNAL`)
     return packExitCode('internal')
   } finally {
+    // The unused part of the run's Xero reservation goes back (best effort: a failure only over-counts).
+    await xeroBudgetForRelease?.releaseUnused(() => deps.openIms()).catch(() => undefined)
     await deps.disconnect().catch(() => undefined)
   }
 }
@@ -286,10 +293,28 @@ async function readStoredWooCredentials(deps: PackCliDeps) {
   try { return await readWooCredentials(ims.client) } finally { await ims.close().catch(() => undefined) }
 }
 
-/** The stored Xero access, read on the first Xero request over a connection of their own, closed whatever happens. Never refreshed. */
-async function readStoredXeroAccess(deps: PackCliDeps) {
+/**
+ * The stored Xero access, read on the first Xero request over a connection of their own, closed whatever happens. Never refreshed.
+ *
+ * BEFORE the first request it RESERVES the run's worst-case number of Xero requests from the shared Xero day count (lib/reconciliation-pack/
+ * xero-run-budget.ts: R12's budget plus R16's when R16 is selected; one transaction, writing only `xero_api_call_budget`), because the services stop
+ * at 950 by that count and cannot see calls that are not in it. It REFUSES when the slots are not all there, or when the count cannot be read: the
+ * refusal prints its own reason and makes no request (the Xero items are then inconclusive, as for any unusable connection). The Xero port is
+ * capped at the reserved number for the whole run, and the unused part is given back at the end.
+ */
+async function readStoredXeroAccess(deps: PackCliDeps, notice: (text: string) => void, budget: XeroRunBudget) {
   const ims = await deps.openIms()
-  try { return await readXeroAccess(ims.client, { now: deps.now() }) } finally { await ims.close().catch(() => undefined) }
+  try {
+    const access = await readXeroAccess(ims.client, { now: deps.now() })
+    if (access === null) return null
+    if (budget.cap < 1) return null
+    const refusal = await budget.reserve(ims.client, access.tenantId)
+    if (refusal !== null) {
+      notice(refusal)
+      return null
+    }
+    return access
+  } finally { await ims.close().catch(() => undefined) }
 }
 
 /** The stored Xero connection's tenant and generation, read in a connection of its own. */

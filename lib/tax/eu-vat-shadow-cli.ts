@@ -22,7 +22,7 @@ export const EU_VAT_SHADOW_CLI_CODES = {
   CREDENTIAL_ARGUMENT: 'an argument looks like it carries a credential; no credential is ever taken from the command line',
   ACCOUNT_NOT_ALLOWED: 'the account running the command is neither root nor the owner of the checkout',
   DATABASE_URL_MISSING: 'DATABASE_URL is not set',
-  INTERNAL: 'the report failed before it reached an outcome; nothing was written (this command never writes)',
+  INTERNAL: 'the report failed before it reached an outcome; nothing was sent to a vendor (the only write this command makes is the shared Xero day-budget count)',
 } as const
 export type EuVatShadowCliCode = keyof typeof EU_VAT_SHADOW_CLI_CODES
 

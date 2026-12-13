@@ -19,6 +19,8 @@ export const sharedBudgetStub = {
   /** When set, reservations from the Nth call (1-based) on answer with this outcome. */
   refuseFromCall: null as null | { n: number; outcome: { ok: false; used: number; limit: number; waitMs: number } },
   throwOnCall: null as null | { n: number; error: Error },
+  /** When set, a release does not finish until this promise settles (a slow database): the release is recorded first, then waits. */
+  holdRelease: null as null | Promise<void>,
 }
 
 mock.module('@/lib/connectors/xero/shared-call-budget', {
@@ -38,6 +40,7 @@ mock.module('@/lib/connectors/xero/shared-call-budget', {
     releaseSharedXeroCall: async (tenantId: string, slot?: { bucketStart: string }) => {
       sharedBudgetStub.released.push(tenantId)
       sharedBudgetStub.releasedSlots.push(slot?.bucketStart)
+      if (sharedBudgetStub.holdRelease) await sharedBudgetStub.holdRelease
     },
   },
 })

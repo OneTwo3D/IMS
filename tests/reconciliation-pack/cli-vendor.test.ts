@@ -184,7 +184,9 @@ test('the encryption key that reads the stored credentials is kept in the enviro
   assert.ok(!('XERO_WRITE_ALLOWED_TENANT' in buildPackEnv(guarded, '/tmp', true)) && !('E2E_TEST_MODE' in buildPackEnv(guarded, '/tmp', true)))
   // Nothing that loosens the transport survives either way: no loopback allowance, no loader variable, no vendor credential in the environment.
   for (const env of [buildPackEnv(parent, '/tmp'), buildPackEnv(parent, '/tmp', true)]) for (const name of ['E2E_TEST_MODE', 'NODE_OPTIONS', 'WC_CONSUMER_SECRET']) assert.ok(!(name in env), name)
-  assert.deepEqual([...VENDOR_ENV], ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'NODE_ENV'])
+  assert.equal(buildPackEnv({ DATABASE_URL: 'u', XERO_DAY_CALL_BUDGET: '600' }, '/tmp', true).XERO_DAY_CALL_BUDGET, '600', 'the shared day budget limit passes through for a vendor run')
+  assert.ok(!('XERO_DAY_CALL_BUDGET' in buildPackEnv({ DATABASE_URL: 'u', XERO_DAY_CALL_BUDGET: '600' }, '/tmp')), 'and is not kept for a run that reads no vendor')
+  assert.deepEqual([...VENDOR_ENV], ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'NODE_ENV', 'XERO_DAY_CALL_BUDGET'])
   assert.ok(!KEPT_ENV.some((name) => (VENDOR_ENV as readonly string[]).includes(name)))
 })
 
