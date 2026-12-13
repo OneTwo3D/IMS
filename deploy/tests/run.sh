@@ -824,7 +824,7 @@ t_cron_render_heartbeat_flag_accepts_the_same_set_as_the_app_and_refuses_the_res
     : > "$STUB/calls.log"; printf 'IMS_CRON_HEARTBEATS=%s\n' "$v" >> "$IMS_ENV_FILE"
     rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
     [ "$rc" != 0 ] || fail "flag '$v' must be refused"
-    grep -q 'IMS_CRON_HEARTBEATS in .* must be one of 1, true, yes, 0, false, no' "$T/out" || fail "flag '$v': no clear error"
+    grep -q "IMS_CRON_HEARTBEATS in .* must be one of 1, true, yes, 0, false, no (or empty), not '$v'" "$T/out" || fail "flag '$v': no clear error naming the value"
     eq "$(cat "$IMS_CROND_DIR/onetwo3d-ims")" old "flag '$v': the live crontab must be untouched"
     log_lacks 'render-managed-crontab'
   done
@@ -839,17 +839,61 @@ t_cron_render_heartbeat_flag_accepts_the_same_set_as_the_app_and_refuses_the_res
   printf 'IMS_CRON_HEARTBEATS=0\n' >> "$IMS_ENV_FILE"
   rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
   eq "$rc" 0 "an invalid prefix is ignored while heartbeats are off"
+  log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --base-url'
+  log_lacks '--heartbeat'
 }
 
+# Behavioural, not textual: run the real heartbeats_flag over a probe table. Each row is <raw>|<expected on|off|refuse>. The same table is
+# run through parseHeartbeatFlag by tests/ops/cron-heartbeats-shell-parity.test.ts, so the two parsers cannot drift apart unseen.
+HB_PROBES=(
+  '1|on' 'true|on' 'TRUE|on' 'Yes|on' ' yes |on' $'\tY\x65s\t|on'
+  '0|off' 'false|off' 'No|off' '|off' '   |off'
+  'y|refuse' 'on|refuse' 'enabled|refuse' 'ture|refuse' '2|refuse' '1 0|refuse' 'off|refuse'
+  $'\xc2\xa01|refuse' $'1\xc2\xa0|refuse' $'\xef\xbb\xbf1|refuse'
+)
 t_the_flag_values_lib_sh_accepts_are_the_ones_the_app_parser_accepts() {
-  local ts="$BIN/../../lib/ops/cron-heartbeats.ts" on off
+  local ts="$BIN/../../lib/ops/cron-heartbeats.ts" on off row raw want got
+  # the probe table covers every value the app declares
   on="$(sed -n "s/^export const HEARTBEAT_FLAG_ON = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ," )"
   off="$(sed -n "s/^export const HEARTBEAT_FLAG_OFF = \[\(.*\)\] as const$/\1/p" "$ts" | tr -d "' ,")"
-  [ -n "$on" ] && [ -n "$off" ] || fail "could not read the flag sets from cron-heartbeats.ts"
   eq "$on" "1trueyes" "app 'on' set"
   eq "$off" "0falseno" "app 'off' set"
-  grep -qF '1|true|yes) echo on' "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'on' set differs from the app"
-  grep -qF "0|false|no|'') echo off" "$BIN/lib.sh" || fail "lib.sh heartbeats_flag 'off' set differs from the app"
+  # shellcheck source=../bin/lib.sh
+  . "$BIN/lib.sh"
+  for row in "${HB_PROBES[@]}"; do
+    raw="${row%|*}"; want="${row##*|}"
+    got="$(heartbeats_flag "$raw")" || got=refuse
+    eq "$got" "$want" "heartbeats_flag for $(printf '%q' "$raw")"
+  done
+}
+
+t_env_value_reads_the_env_file_the_way_docker_does() {
+  # shellcheck source=../bin/lib.sh
+  . "$BIN/lib.sh"
+  printf '\xef\xbb\xbfIMS_FIRST=bom\n  IMS_CRON_HEARTBEATS=1\n\t IMS_CRON_HEARTBEATS_PREFIX= ims-x- \n# IMS_COMMENTED=1\n  # IMS_COMMENTED2=1\nXIMS_OTHER=1\nIMS_DUP=a\n IMS_DUP=b=c\nIMS_EMPTY=\n' > "$IMS_ENV_FILE"
+  eq "$(env_value IMS_FIRST)" bom "a BOM before the first line's name"
+  eq "$(env_value IMS_CRON_HEARTBEATS)" 1 "an indented setting is still a setting (docker trims leading whitespace)"
+  eq "$(env_value IMS_CRON_HEARTBEATS_PREFIX)" " ims-x- " "the value is the literal text after '=' (the prefix reader trims it itself)"
+  eq "$(env_value IMS_COMMENTED)" "" "a comment is not a setting"
+  eq "$(env_value IMS_COMMENTED2)" "" "an indented comment is not a setting"
+  eq "$(env_value IMS_OTHER)" "" "a longer name is not a match"
+  eq "$(env_value IMS_DUP)" "b=c" "the last line wins; the value keeps later '='"
+  eq "$(env_value IMS_EMPTY)" "" "an empty value"
+}
+
+t_an_indented_heartbeat_flag_in_the_env_file_turns_heartbeats_on_for_the_host_too() {
+  seed_active blue "$A"
+  export IMS_WRAPPER_TEST_ROOT="$T/wroot"; mkdir -p "$T/wroot/usr/local/bin"
+  printf '#!/bin/sh\n' > "$T/wroot/usr/local/bin/o3d-hc"; chmod 0755 "$T/wroot/usr/local/bin/o3d-hc"
+  printf '  IMS_CRON_HEARTBEATS=1\n\tIMS_CRON_HEARTBEATS_PREFIX=ims-y-\n' >> "$IMS_ENV_FILE"
+  rc=0; "$BIN/cron-render.sh" > "$T/out" 2>&1 || rc=$?
+  eq "$rc" 0 "render with indented heartbeat settings"
+  log_has 'render-managed-crontab.mjs --format cron.d --cron-user root --heartbeats --heartbeat-prefix ims-y- --base-url'
+  # a release switch an indented line sets is still refused
+  printf '  XERO_WRITE_ALLOWED_TENANT=t\n' >> "$IMS_ENV_FILE"
+  deploy "$B"
+  [ "$rc" != 0 ] || fail "an indented release variable must be refused like an unindented one"
+  grep -q 'XERO_WRITE_ALLOWED_TENANT' "$T/out" || fail "the refusal does not name the variable"
 }
 
 t_the_checked_wrapper_path_is_the_one_the_renderer_emits() {

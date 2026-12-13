@@ -229,14 +229,10 @@ export type XeroTenantAllowList = {
   /**
    * True when this instance has declared itself NON-PRODUCTION (o3d-iaqy).
    *
-   * Two signals, because neither covers the other. `E2E_TEST_MODE=1` is the repo's existing e2e flag and
-   * the ONLY one that works on the full-chain rig, which serves a PRODUCTION build and therefore reports
-   * `NODE_ENV=production` (the same reason `applyE2eMaxOverride` cannot gate on NODE_ENV). `NODE_ENV`
-   * catches the ordinary dev box and the restored-dump-on-a-laptop case, where E2E_TEST_MODE is unset.
-   *
-   * An ABSENT NODE_ENV counts as non-production. "We cannot tell" is not "this is production", and the
-   * whole subject of this file is that a missing signal must not read as permission — production sets
-   * `NODE_ENV=production` explicitly (`.env.example`), so the absent case is never the production one.
+   * Decided by `IMS_INSTANCE_ROLE` (lib/ops/instance-identity.ts): any role other than `production` is non-production, an UNDECLARED
+   * instance is non-production too (`NODE_ENV` cannot tell production from a production-shaped stage or rig; "we cannot tell" is not
+   * "this is production"), and `E2E_TEST_MODE=1` overrides a declaration, because the full-chain rig serves a production build and may
+   * have been handed a copy of production's env file.
    */
   instanceIsNonProduction: boolean
   /**
@@ -437,19 +433,16 @@ export function readXeroTenantAllowList(env: Record<string, string | undefined> 
 /**
  * Has this instance declared itself NON-PRODUCTION? (o3d-iaqy)
  *
- * See `XeroTenantAllowList.instanceIsNonProduction` for why it takes two signals and why an absent
- * NODE_ENV is counted as non-production. Deliberately reads the injected `env` rather than
- * `process.env` directly, so the question is testable — the o3d-t74p rig is precisely an instance whose
- * environment nobody could interrogate after the fact.
+ * Deliberately reads the injected `env` rather than `process.env` directly, so the question is testable — the o3d-t74p rig is
+ * precisely an instance whose environment nobody could interrogate after the fact.
  *
- * Delegates to `lib/ops/instance-identity.ts`, which answers from an `IMS_INSTANCE_ROLE`
- * declaration and treats an UNDECLARED instance as non-production, so an instance that serves a
- * production build with NODE_ENV=production but has not declared itself production no longer escapes the
- * o3d-iaqy requirement. `E2E_TEST_MODE=1` still overrides a declaration. This function stays
- * module-private with a single call site so the question has exactly one answer.
+ * Delegates to `lib/ops/instance-identity.ts` with NO options (the declaration requirement is that module's one reviewed constant, not
+ * a per-caller choice): an `IMS_INSTANCE_ROLE` declaration decides, an UNDECLARED instance is non-production whatever `NODE_ENV` says,
+ * and `E2E_TEST_MODE=1` overrides a declaration. This function stays module-private with a single call site so the question has
+ * exactly one answer.
  */
 function readInstanceIsNonProduction(env: Record<string, string | undefined>): boolean {
-  return instanceIsNonProduction(env, { requireDeclaration: true })
+  return instanceIsNonProduction(env)
 }
 
 /**

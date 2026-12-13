@@ -34,12 +34,14 @@ import { validateExternalBaseUrl } from '../../lib/security/external-url-safety.
 // The hole, stated as a test
 // ---------------------------------------------------------------------------
 
-test('a production-shaped instance with no declaration still reads as production, and says it is guessing', () => {
+test('a production-shaped instance with no declaration does NOT read as production (the constant decides), and says it is guessing', () => {
   // The stage server, the second production-shaped copy, and the rig whose E2E_TEST_MODE fell out of
   // its .env are all exactly this environment.
   const identity = readInstanceIdentity({ NODE_ENV: 'production' })
 
-  assert.equal(identity.isProduction, true, 'today this still reads as production — that is o3d-l89a')
+  assert.equal(identity.isProduction, !INSTANCE_ROLE_DECLARATION_REQUIRED, 'isProduction follows the constant: with the declaration required, a guess is not production')
+  assert.equal(identity.isProduction, false)
+  assert.equal(identity.legacyNodeEnvProduction, true, 'the legacy reading is still available to the tests that pin it')
   assert.equal(identity.undeclared, true)
   assert.equal(identity.declaredRole, null)
   assert.equal(

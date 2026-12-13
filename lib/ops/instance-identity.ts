@@ -28,14 +28,13 @@
  * check that fails closed on absence, shipped in one step, takes production's Xero connection (or its
  * boot) with it. So this lands in two steps, and `INSTANCE_ROLE_DECLARATION_REQUIRED` is the switch:
  *
- *   Step 1 (this change). `IMS_INSTANCE_ROLE` is read, documented, written by `scripts/install.sh`, and
+ *   Step 1 (done). `IMS_INSTANCE_ROLE` was read, documented, written by `scripts/install.sh`, and
  *     asserted by `lib/ops/production-preflight.ts` — as a WARNING when absent, so an existing
  *     production host still passes, and as a FAILURE when it is present and says something other than
  *     `production`, which no existing host can be. An absent declaration falls back to exactly the
- *     `E2E_TEST_MODE`/`NODE_ENV` reading described above, so no caller's behaviour changes today.
- *   Step 2 (after production's `.env` carries the line). Flip `INSTANCE_ROLE_DECLARATION_REQUIRED` to
- *     true, and the fallback stops applying: undeclared becomes non-production for every caller of
- *     `instanceIsNonProduction`, all at once. `instanceIsNonProduction` already takes both paths, and
+ *     `E2E_TEST_MODE`/`NODE_ENV` reading described above, so no caller's behaviour changed then.
+ *   Step 2 (done, `INSTANCE_ROLE_DECLARATION_REQUIRED` is true). The fallback stopped applying:
+ *     undeclared is non-production for every caller of `instanceIsNonProduction`, all at once. `instanceIsNonProduction` already takes both paths, and
  *     both are tested, so step 2 is the constant and nothing else — which is precisely why a caller
  *     must not hard-code `requireDeclaration: true` and reach step 2 on its own. See the rules on
  *     `instanceIsNonProduction` for that, and for which kinds of caller this verdict is safe for at all.
@@ -85,8 +84,14 @@ export type InstanceIdentity = {
   e2eTestMode: boolean
   /** `NODE_ENV` as read, trimmed — reported so a refusal can show both signals at once. */
   nodeEnv: string
-  /** Is this the production instance? See `basis` for the strength of the claim. */
+  /** Is this the production instance? See `basis` for the strength of the claim. Never true for an undeclared instance while the declaration is required. */
   isProduction: boolean
+  /**
+   * What the legacy `NODE_ENV`/`E2E_TEST_MODE` reading says for an UNDECLARED instance (always false for a declared one). Kept only so
+   * `instanceIsNonProduction(env, { requireDeclaration: false }) can still reproduce the pre-step-2 answer in the tests that pin it;
+   * `isProduction` itself follows `INSTANCE_ROLE_DECLARATION_REQUIRED`.
+   */
+  legacyNodeEnvProduction: boolean
   basis: InstanceIdentityBasis
 }
 
@@ -131,7 +136,9 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
       undeclared: true,
       e2eTestMode,
       nodeEnv,
-      isProduction: !e2eTestMode && nodeEnv === 'production',
+      // Follows the constant: while the declaration is required, "cannot tell" is never production.
+      isProduction: !INSTANCE_ROLE_DECLARATION_REQUIRED && !e2eTestMode && nodeEnv === 'production',
+      legacyNodeEnvProduction: !e2eTestMode && nodeEnv === 'production',
       basis: e2eTestMode ? 'e2e-test-mode' : 'node-env-fallback',
     }
   }
@@ -145,6 +152,7 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
       e2eTestMode,
       nodeEnv,
       isProduction: false,
+      legacyNodeEnvProduction: false,
       basis: 'invalid-declaration',
     }
   }
@@ -161,6 +169,7 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
       e2eTestMode,
       nodeEnv,
       isProduction: false,
+      legacyNodeEnvProduction: false,
       basis: 'e2e-test-mode',
     }
   }
@@ -173,6 +182,7 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
     e2eTestMode,
     nodeEnv,
     isProduction: declaredRole === 'production',
+    legacyNodeEnvProduction: false,
     basis: 'declaration',
   }
 }
@@ -180,9 +190,9 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
 /**
  * The question every existing caller actually asks, in the shape they already ask it.
  *
- * `requireDeclaration` is step 2. With it false (today's default) an undeclared instance is answered by
- * the `NODE_ENV` fallback, which is what those callers do now; with it true, undeclared is
- * non-production and the o3d-l89a hole is closed. Both paths are exercised by
+ * `requireDeclaration` follows `INSTANCE_ROLE_DECLARATION_REQUIRED` (true). Explicitly false it reproduces the pre-step-2 reading:
+ * an undeclared instance is answered by the `NODE_ENV` fallback. Only the tests that pin that legacy reading pass it; with it
+ * true, undeclared is non-production and the o3d-l89a hole is closed. Both paths are exercised by
  * `tests/ops/instance-identity.test.ts`, so flipping `INSTANCE_ROLE_DECLARATION_REQUIRED` does not
  * arrive untested.
  *
@@ -203,28 +213,12 @@ export function readInstanceIdentity(env: Record<string, string | undefined>): I
  *    one of those readers collapses its AND to a single leakable flag. Converting them is a widening
  *    and is not what o3d-l89a asked for.
  *
- * 2. PASS NO OPTIONS. The delegation filed as o3d-c413 — replacing the module-private
- *    `readInstanceIsNonProduction` in `lib/connectors/xero/tenant-guard.ts` (branch o3d-batch-realm)
- *    with a call to this function — is `instanceIsNonProduction(env)` and nothing else. That pointer
- *    comment currently names `instanceIsNonProduction(env, { requireDeclaration: true })`, and passing
- *    the option is wrong twice over:
- *
- *      - It ships step 2 on the day the sibling merges. Production is UNDECLARED today, so
- *        `requireDeclaration: true` makes the live production instance read as non-production
- *        immediately, and `unguardedInstance` is `instanceIsNonProduction && !hasIdentityAnchor` — so a
- *        production host that has not also set `XERO_ALLOWED_TENANT_IDS` starts refusing its own Xero
- *        connector. Taking production's connector offline in one commit is the exact outcome the
- *        two-step rollout exists to prevent, and the pointer's own gate ("after IMS_INSTANCE_ROLE is on
- *        the live server") is a gate on the CONSTANT, which a hard-coded option bypasses.
- *      - It makes step 2 per-call-site. `INSTANCE_ROLE_DECLARATION_REQUIRED` is deliberately one
- *        reviewed constant for everyone; a caller that hard-codes `true` is a second answer to the
- *        question of whether the declaration is mandatory, which is the same defect in a smaller box.
- *
- *    With no options the delegation is provably behaviour-preserving on every host alive today: for an
- *    undeclared environment this returns exactly what the sibling's hand-rolled body returns, which
- *    `tests/ops/instance-identity.test.ts` pins character for character against that body. It differs
- *    only when a declaration is PRESENT — which is the hole being closed, and which no host has yet.
- *    The option stays on the signature for the tests that prove step 2 works before it is switched on.
+ * 2. PASS NO OPTIONS. The delegation (`readInstanceIsNonProduction` in `lib/connectors/xero/tenant-guard.ts`) is
+ *    `instanceIsNonProduction(env)` and nothing else. Passing `{ requireDeclaration: true }` looks harmless
+ *    while the constant is true, but it makes the rule per-call-site: `INSTANCE_ROLE_DECLARATION_REQUIRED` is
+ *    deliberately ONE reviewed constant for everyone, and a caller that hard-codes the option is a second
+ *    answer to the question of whether the declaration is mandatory, which stays wrong the day the constant
+ *    is ever changed. The option stays on the signature for the tests that prove both paths.
  * ---------------------------------------------------------------------------------------------------
  */
 export function instanceIsNonProduction(
@@ -233,7 +227,7 @@ export function instanceIsNonProduction(
 ): boolean {
   const identity = readInstanceIdentity(env)
   const requireDeclaration = options.requireDeclaration ?? INSTANCE_ROLE_DECLARATION_REQUIRED
-  if (requireDeclaration && identity.undeclared) return true
+  if (identity.undeclared) return requireDeclaration ? true : !identity.legacyNodeEnvProduction
   return !identity.isProduction
 }
 

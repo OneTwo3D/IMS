@@ -1073,3 +1073,19 @@ test('re-run: the needle set is bounded, small, and the name shape stays closed'
   assert.match(run(':', 'XERO_ALLOWED_TENANT_NAMES', 'A'.repeat(59) + ',' + 'B'.repeat(60)), /^RC=0 /)
   for (const bad of ['Acme!Widgets', 'Acme@Widgets', 'Acme=1', 'Acme%41']) assert.match(run(':', 'XERO_ALLOWED_TENANT_NAMES', bad), /^RC=1 /, bad)
 })
+
+test('re-run: the instance role is kept (never overwritten with production); an unknown one is refused; a first install is production', () => {
+  const role = shippedBlock(/^INSTANCE_ROLE="\$\(existing_env /, /^case "\$\{INSTANCE_ROLE\}" in /)
+  const ask = (existing: string) => bash(['set -uo pipefail', 'APP_DIR=/opt/x', 'die() { echo "DIE: $*"; exit 1; }', 'declare -A EXISTING_ENV=()', existing,
+    shippedFunction(INSTALL, 'existing_env'), role, 'echo "ROLE=[${INSTANCE_ROLE}]"'].join('\n'))
+  for (const kept of ['stage', 'e2e', 'development', 'production']) {
+    assert.match(ask(`EXISTING_ENV[IMS_INSTANCE_ROLE]=${kept}`).out, new RegExp(`ROLE=\\[${kept}\\]`), `a re-run keeps ${kept}`)
+  }
+  assert.match(ask('').out, /ROLE=\[production\]/, 'a first install is production')
+  const bad = ask('EXISTING_ENV[IMS_INSTANCE_ROLE]=prod')
+  assert.equal(bad.status, 1)
+  assert.match(bad.out, /DIE: .*IMS_INSTANCE_ROLE='prod'.*not a role this build knows/)
+  const rendered = shippedFunction(INSTALL, 'render_app_env_file')
+  assert.match(rendered, /^IMS_INSTANCE_ROLE=\$\{INSTANCE_ROLE\}$/m, 'the template writes the variable, not a literal')
+  assert.doesNotMatch(rendered, /^IMS_INSTANCE_ROLE=production$/m)
+})
