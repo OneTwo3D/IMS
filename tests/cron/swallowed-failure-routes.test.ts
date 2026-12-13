@@ -15,6 +15,7 @@ const state = {
   repairThrows: false,
   reenqueueThrows: false,
   provisionalThrows: false,
+  releaseRecheckThrows: false,
   readdirThrows: false,
   connected: true,
 }
@@ -77,6 +78,9 @@ mock.module('@/lib/domain/purchasing/landed-cost-journal-outbox', { namedExports
 mock.module('@/lib/domain/accounting/posting-refusal-reconcile', {
   namedExports: { reconcileProvisionalPostingRefusals: async () => { if (state.provisionalThrows) throw new Error('reconcile exploded'); return { replayed: 0 } } },
 })
+mock.module('@/lib/domain/sales/refund-allocation-release', {
+  namedExports: { sweepWithheldFullRefunds: async () => { if (state.releaseRecheckThrows) throw new Error('release re-check exploded'); return { orders: 0, released: 0, stillWithheld: 0 } } },
+})
 
 const request = (): Request => new Request('http://localhost/api/cron/x')
 
@@ -109,7 +113,7 @@ test('accounting-sync: a healthy drain with a throwing sweep answers 500; every 
   const { GET } = await import('@/app/api/cron/accounting-sync/route')
   assert.equal((await GET(request())).status, 200)
 
-  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows'] as const) {
+  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows', 'releaseRecheckThrows'] as const) {
     state[key] = true
     const response = await GET(request())
     assert.equal(response.status, 500, key)
