@@ -15,7 +15,7 @@ import {
 } from '@/components/ui/dialog'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { confirmJournalVerifiedInLedgerAction, retryWithheldRefundReleaseAction } from '@/app/actions/accounting-journal-confirmation'
-import { ResolveReliefControl } from './resolve-relief-control'
+import { ResolveReliefControl, type ReliefJournal } from './resolve-relief-control'
 import type { ObservedSyncRow } from '@/lib/domain/accounting/journal-verified-in-ledger'
 
 /**
@@ -56,7 +56,7 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
-  const [withheld, setWithheld] = useState<Array<{ orderId: string; reason: string; needsRelief: boolean }>>([])
+  const [withheld, setWithheld] = useState<Array<{ orderId: string; reason: string; journals: ReliefJournal[] }>>([])
   const [retryNote, setRetryNote] = useState<string | null>(null)
 
   async function retryRelease(orderId: string) {
@@ -92,7 +92,7 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
         if (result.releasedAllocation.length > 0) parts.push(`Raised the Allocated Inventory credit for ${result.releasedAllocation.length} fully refunded order(s).`)
         if (result.stillWithheld.length > 0) {
           parts.push('A fully refunded order is still withheld (listed below). A journal that is queued or only asserted releases it automatically once it is confirmed or has posted (the Retry release button below re-checks it now); a Group B relief journal in an unknown state does not, and an administrator resolves it with the scale button.')
-          setWithheld(result.stillWithheld.map((entry) => ({ orderId: entry.orderId, reason: entry.reason, needsRelief: (entry.operatorExit?.length ?? 0) > 0 })))
+          setWithheld(result.stillWithheld.map((entry) => ({ orderId: entry.orderId, reason: entry.reason, journals: [...new Map((entry.operatorExit ?? []).map((exit) => [exit.journalId, { syncLogId: exit.journalId, standing: exit.standing, recordedRelief: exit.recordedRelief }])).values()] })))
         }
         setDone(parts.join(' '))
         onConfirmed()
@@ -147,7 +147,7 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
                 <p>{entry.reason}</p>
                 <div className="flex items-center gap-2">
                   <Button variant="outline" size="sm" onClick={() => retryRelease(entry.orderId)} disabled={busy}>Retry release</Button>
-                  {entry.needsRelief && <ResolveReliefControl orderId={entry.orderId} onResolved={onConfirmed} />}
+                  {entry.journals.length > 0 && <ResolveReliefControl journals={entry.journals} onResolved={onConfirmed} />}
                 </div>
               </div>
             ))}

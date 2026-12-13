@@ -1419,8 +1419,8 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                                 />
                               )}
                               {/* A cancelled Group B relief journal that cannot say whether it posted keeps a fully refunded order's Allocated Inventory credit withheld: an administrator decides it here. */}
-                              {log.type === 'DAILY_BATCH_GROUP_B' && (standing.standing === 'UNKNOWN' || standing.standing === 'SHADOW_NOT_SENT_BY_IMS') && (
-                                <ResolveReliefControl syncLogId={log.id} onResolved={() => router.refresh()} />
+                              {log.type === 'DAILY_BATCH_GROUP_B' && log.status !== 'FAILED' && log.status !== 'PENDING' && log.status !== 'PROCESSING' && (standing.standing === 'UNKNOWN' || standing.standing === 'SHADOW_NOT_SENT_BY_IMS' || standing.standing === 'ASSERTED_NOT_POSTED') && (
+                                <ResolveReliefControl journals={[{ syncLogId: log.id, standing: standing.standing }]} onResolved={() => router.refresh()} />
                               )}
                               {settlementApplies && (
                                 <SettleSyncRowControl

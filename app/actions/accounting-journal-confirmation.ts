@@ -14,7 +14,7 @@ import {
   type VerifyRefusalCode,
   type VerifyShape,
 } from '@/lib/domain/accounting/journal-verified-in-ledger'
-import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, type ReliefOperatorExit, type ReliefOutcome, type ReliefOverrides, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
+import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, recordReliefDecision, type ReliefOperatorExit, type ReliefOutcome, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
 import { orderIdOfSyncRow, releaseParkedRefundsForOrder } from '@/lib/domain/sales/refund-unearned-hold'
 
 type ConfirmAssertedJournalResult =
@@ -274,68 +274,77 @@ export async function retryWithheldRefundReleaseAction(input: { orderId: string 
 }
 
 /**
- * THE OPERATOR EXIT for a withheld full refund that waits on a Group B relief journal whose state will not change by itself (cancelled without proof, a shadow
- * IMS never sent, or a row retention has deleted). Nothing else can say whether the relief posted, so an administrator does, on the record.
- *   NOT_POSTED  the journal never reached the ledger: that shipment's relief is GBP 0, so the whole A2 amount it would have left open is credited.
+ * THE OPERATOR EXIT for a withheld full refund that waits on Group B relief journals whose state will not change by itself (cancelled without proof, a shadow or an
+ * operator-asserted "not posted" row IMS never sent, or a row retention has deleted). Nothing else can say whether the relief posted, so an administrator does, ON THE RECORD,
+ * ONE ANSWER PER JOURNAL (never one answer for several):
+ *   NOT_POSTED  the journal never reached the ledger: the relief of the shipments naming it is GBP 0, so the whole A2 amount it would have left open is credited.
  *   POSTED      the journal is in the ledger: the recorded relief is netted at face value (as for a confirmed journal).
- * Honoured ONLY for a journal in that state: a journal the ledger or the queue already answers (confirmed, queued, proven or asserted not posted, still able to
- * post) is never overridden, and every other journal of the order must still read confirmed. The credit is queued once, in the same order-locked transaction as
- * the release (a repeat finds nothing to release). Permission `settings.company` (administrators) with a freshly verified session; a note is required and
- * every call writes an audit row (WARNING) against the order. Name the order, or the journal (every order whose shipments name it).
+ * Each decision is STORED against its journal (`accounting_relief_decisions`): the scheduled re-check applies it too (a reversal refused after the gate passed is retried with
+ * the decision still applied), a contradicting second decision is refused, and a decision a later ledger fact contradicts is raised as an ERROR by the re-check. It is accepted ONLY
+ * for a journal in that unknown state (never for one that is confirmed, proven not posted, queued or failed), every other journal of the order must still read confirmed, and the
+ * credit is queued once in the same order-locked transaction as any release. Permission `settings.company` (administrators), a freshly verified session, a note of at least 10
+ * characters; a WARNING audit row is written for each order that actually had a refund withheld.
  */
-export async function resolveWithheldReliefAction(input: { orderId?: string; syncLogId?: string; outcome: ReliefOutcome; note: string }): Promise<
+export async function resolveWithheldReliefAction(input: { decisions: Array<{ syncLogId: string; outcome: ReliefOutcome }>; note: string }): Promise<
   | FreshAuthFailureResult
-  | { success: false; error: string; code: string; failed?: Array<{ refundId: string; orderId: string }> }
-  | { success: true; released: WithheldRefundReleaseResult['released']; stillWithheld: WithheldRefundReleaseResult['stillWithheld'] }
+  | { success: false; error: string; code: string; failed?: Array<{ refundId: string; orderId: string }>; ignored?: Array<{ syncLogId: string; reason: string }> }
+  | { success: true; released: WithheldRefundReleaseResult['released']; stillWithheld: WithheldRefundReleaseResult['stillWithheld']; /** Decisions that were NOT taken, and why. */ ignored: Array<{ syncLogId: string; reason: string }> }
 > {
+  let stage = 'before anything was recorded'
   try {
     const session = await requireFreshPermission('settings.company')
     const userLabel = session.user.name ?? session.user.email ?? session.user.id
-    const outcome = input?.outcome
-    if (outcome !== 'NOT_POSTED' && outcome !== 'POSTED') return { success: false, code: 'OUTCOME_REQUIRED', error: 'Say whether the relief journal posted (POSTED) or did not (NOT_POSTED); nothing was changed.' }
     const note = typeof input?.note === 'string' ? input.note.trim() : ''
     if (note.length < 10) return { success: false, code: 'NOTE_REQUIRED', error: 'A note of at least 10 characters is required: say what you checked in the ledger. Nothing was changed.' }
-    const orderId = typeof input?.orderId === 'string' ? input.orderId : ''
-    const syncLogId = typeof input?.syncLogId === 'string' ? input.syncLogId : ''
-    if (!orderId && !syncLogId) return { success: false, code: 'TARGET_REQUIRED', error: 'No order or journal was named, so nothing was changed.' }
-    const shipments = await db.shipment.findMany({
-      where: syncLogId ? { allocatedReliefSyncLogId: syncLogId } : { orderId },
-      select: { id: true, orderId: true },
-    })
+    const requested = Array.isArray(input?.decisions) ? input.decisions : []
+    if (requested.length === 0) return { success: false, code: 'DECISION_REQUIRED', error: 'No journal was decided, so nothing was changed.' }
+    const seen = new Map<string, ReliefOutcome>()
+    for (const decision of requested) {
+      if (typeof decision?.syncLogId !== 'string' || !decision.syncLogId || (decision.outcome !== 'NOT_POSTED' && decision.outcome !== 'POSTED')) return { success: false, code: 'DECISION_INVALID', error: 'Each decision needs a journal and an outcome (POSTED or NOT_POSTED). Nothing was changed.' }
+      if (seen.has(decision.syncLogId) && seen.get(decision.syncLogId) !== decision.outcome) return { success: false, code: 'DECISION_CONTRADICTS_ITSELF', error: `Journal ${decision.syncLogId} was given two different answers. Nothing was changed.` }
+      seen.set(decision.syncLogId, decision.outcome)
+    }
+    const ignored: Array<{ syncLogId: string; reason: string }> = []
+    const accepted: string[] = []
+    stage = 'while recording the decisions (decisions recorded before this point are kept and applied by the scheduled re-check)'
+    for (const [syncLogId, outcome] of seen) {
+      const recorded = await recordReliefDecision(db, { syncLogId, outcome, userId: session.user.id, note })
+      if (recorded.ok) accepted.push(syncLogId)
+      else ignored.push({ syncLogId, reason: recorded.reason })
+    }
+    if (accepted.length === 0) return { success: false, code: 'NO_DECISION_TAKEN', error: `No decision was taken, so nothing was changed: ${ignored.map((entry) => entry.reason).join('; ')}`, ignored }
+    const shipments = await db.shipment.findMany({ where: { allocatedReliefSyncLogId: { in: accepted } }, select: { orderId: true, allocatedReliefSyncLogId: true } })
     const orderIds = [...new Set(shipments.map((shipment) => shipment.orderId))]
-    if (orderIds.length === 0) return { success: false, code: 'NOTHING_TO_RESOLVE', error: 'No shipment names that journal or belongs to that order, so nothing was changed.' }
-    const reliefOverrides: ReliefOverrides = Object.fromEntries(shipments.map((shipment) => [shipment.id, outcome]))
-    const released = await releaseWithheldFullRefundAllocationReversals(db, {
-      orderIds,
-      userId: session.user.id,
-      userLabel,
-      reason: `an administrator stated the Group B relief journal ${outcome === 'POSTED' ? 'posted' : 'did not post'}`,
-      reliefOverrides,
-      reliefOverrideNote: note,
-    })
+    stage = 'while releasing (the decisions are recorded; a credit may already have been queued)'
+    const released = await releaseWithheldFullRefundAllocationReversals(db, { orderIds, userId: session.user.id, userLabel, reason: 'an administrator decided the Group B relief journal(s)' })
     const failed = released.failed ?? []
-    for (const id of orderIds) {
+    stage = 'after the release ran (a credit may already have been queued and the decisions are recorded)'
+    // Audit only the orders that actually had a refund withheld: a whole-day batch names hundreds of orders that have nothing to release.
+    const touched = new Set([...released.released.map((r) => r.orderId), ...released.stillWithheld.map((r) => r.orderId), ...failed.map((f) => f.orderId)])
+    for (const id of touched) {
+      const decided = [...new Set(shipments.filter((s) => s.orderId === id).map((s) => `${s.allocatedReliefSyncLogId}: ${seen.get(s.allocatedReliefSyncLogId as string)}`))]
       await logActivity({
         entityType: 'SALES_ORDER',
         entityId: id,
         action: 'refund_relief_resolution',
         tag: 'accounting',
         level: 'WARNING',
-        description: `${userLabel} stated that the Group B relief journal for this order's shipments ${outcome === 'POSTED' ? 'POSTED to the ledger' : 'did NOT post (relief GBP 0)'} (${note}). `
-          + (released.released.some((r) => r.orderId === id) ? 'The withheld Allocated Inventory reversal was released.' : failed.some((f) => f.orderId === id) ? 'The release failed and nothing was credited.' : 'The refund stays withheld: another journal still blocks it, or the decision did not apply to any journal in an unknown state.'),
-        metadata: { orderId: id, syncLogId: syncLogId || null, outcome, note, shipmentIds: shipments.filter((s) => s.orderId === id).map((s) => s.id) },
+        description: `${userLabel} decided the Group B relief journal(s) of this order's shipments (${decided.join('; ')}) with the note "${note}". `
+          + (released.released.some((r) => r.orderId === id) ? 'The withheld Allocated Inventory reversal was released.' : failed.some((f) => f.orderId === id) ? 'The release failed; nothing was credited, and the scheduled re-check retries it with the decisions applied.' : 'The refund stays withheld: another journal of the order still blocks it, or the reversal was refused. The decisions are kept and the scheduled re-check applies them.'),
+        metadata: { orderId: id, decisions: decided, note },
         userId: session.user.id,
       })
     }
     if (failed.length > 0) {
       await logReleaseFailures(failed, session.user.id, userLabel, 'resolving the Group B relief')
-      return { success: false, code: 'RELEASE_FAILED', error: RELEASE_FAILED_MESSAGE, failed: failed.map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId })) }
+      return { success: false, code: 'RELEASE_FAILED', error: RELEASE_FAILED_MESSAGE, failed: failed.map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId })), ignored }
     }
     revalidatePath('/sync')
-    return { success: true, released: released.released, stillWithheld: released.stillWithheld }
+    return { success: true, released: released.released, stillWithheld: released.stillWithheld, ignored }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
     if (failure) return failure
-    return { success: false, code: 'ERROR', error: 'The relief could not be resolved because of a temporary error; nothing was changed. Reload and try again, or ask support.' }
+    console.error('resolveWithheldReliefAction failed', stage, error)
+    return { success: false, code: 'ERROR', error: `A temporary error stopped this ${stage}. Reload and check the order before trying again; do not assume nothing happened.` }
   }
 }

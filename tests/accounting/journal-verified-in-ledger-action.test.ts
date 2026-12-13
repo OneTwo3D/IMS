@@ -11,7 +11,10 @@ const calls = {
   activity: [] as Array<Record<string, unknown>>,
   permissions: [] as string[],
   releaseOptions: [] as Array<Record<string, unknown>>,
+  recorded: [] as Array<{ syncLogId: string; outcome: string }>,
 }
+let recordRefusal: string | null = null
+let activityThrows = false
 let confirmAnswer: Record<string, unknown> = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
 let releaseAnswer: { released: Array<Record<string, unknown>>; stillWithheld: Array<Record<string, unknown>>; failed?: Array<Record<string, unknown>> } = { released: [], stillWithheld: [] }
 let freshOk = true
@@ -19,7 +22,7 @@ let freshOk = true
 class FreshAuthRequired extends Error { readonly code = 'fresh_auth_required'; readonly reason = 'stale' }
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
-mock.module('@/lib/db', { namedExports: { db: { marker: 'db', shipment: { findMany: async ({ where }: { where: { orderId?: string; allocatedReliefSyncLogId?: string } }) => (where.orderId ? [{ id: 'ship-1', orderId: where.orderId }] : [{ id: 'ship-1', orderId: 'order-1' }, { id: 'ship-2', orderId: 'order-2' }]) } } } })
+mock.module('@/lib/db', { namedExports: { db: { marker: 'db', shipment: { findMany: async () => [{ orderId: 'order-1', allocatedReliefSyncLogId: 'j1' }, { orderId: 'order-2', allocatedReliefSyncLogId: 'j1' }] } } } })
 mock.module('@/lib/auth/server', {
   namedExports: {
     requireFreshPermission: async (permission: string) => { calls.permissions.push(permission); if (!freshOk) throw new FreshAuthRequired('stale'); return { user: { id: 'user-1', name: 'Pat', email: 'p@x' } } },
@@ -27,7 +30,7 @@ mock.module('@/lib/auth/server', {
   },
 })
 mock.module('@/lib/activity-log', {
-  namedExports: { logActivity: async (entry: Record<string, unknown>) => { calls.activity.push(entry) }, logActivityInTransaction: async () => undefined },
+  namedExports: { logActivity: async (entry: Record<string, unknown>) => { if (activityThrows) throw new Error('activity write failed'); calls.activity.push(entry) }, logActivityInTransaction: async () => undefined },
 })
 mock.module('@/lib/accounting', {
   namedExports: {
@@ -42,6 +45,7 @@ mock.module('@/lib/domain/accounting/journal-verified-in-ledger', {
 mock.module('@/lib/domain/sales/refund-allocation-release', {
   namedExports: {
     orderIdsOfConfirmedJournal: async () => ['order-1', 'order-2'],
+    recordReliefDecision: async (_db: unknown, input: { syncLogId: string; outcome: string }) => { if (recordRefusal) return { ok: false, code: 'NOT_DECIDABLE', reason: recordRefusal }; calls.recorded.push({ syncLogId: input.syncLogId, outcome: input.outcome }); return { ok: true, created: true } },
     releaseWithheldFullRefundAllocationReversals: async (_db: unknown, options: { orderIds: readonly string[] }) => { calls.release.push({ orderIds: options.orderIds }); calls.releaseOptions.push(options as never); return releaseAnswer },
   },
 })
@@ -57,7 +61,7 @@ type Actions = typeof import('@/app/actions/accounting-journal-confirmation')
 let actions: Actions | null = null
 test.before(async () => { actions = await import('@/app/actions/accounting-journal-confirmation') })
 test.beforeEach(() => {
-  calls.confirm.length = 0; calls.release.length = 0; calls.parked.length = 0; calls.activity.length = 0; calls.permissions.length = 0; calls.releaseOptions.length = 0
+  calls.confirm.length = 0; calls.release.length = 0; calls.parked.length = 0; calls.activity.length = 0; calls.permissions.length = 0; calls.releaseOptions.length = 0; calls.recorded.length = 0; recordRefusal = null; activityThrows = false
   freshOk = true
   releaseAnswer = { released: [], stillWithheld: [] }
   confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
@@ -139,18 +143,39 @@ test('a confirmation whose release threw shows the operator a clean reason (no r
   assert.equal(calls.activity.filter((a) => a.level === 'ERROR').length, 1)
 })
 
-test('Resolve relief: administrators only (settings.company), a note is required, the decision reaches the release for that order\'s shipments, and an audit row is written', async () => {
-  const noNote = await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'short' })
+test('Resolve relief: administrators only (settings.company), a note is required, ONE answer per journal is recorded, only orders with a withheld refund are audited', async () => {
+  const noNote = await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }], note: 'short' })
   assert.equal((noNote as { code?: string }).code, 'NOTE_REQUIRED')
   assert.deepEqual(calls.release, [])
+  const selfContradiction = await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }, { syncLogId: 'j1', outcome: 'POSTED' }], note: 'checked the Xero org' })
+  assert.equal((selfContradiction as { code?: string }).code, 'DECISION_CONTRADICTS_ITSELF')
   releaseAnswer = { released: [{ refundId: 'r1', orderId: 'order-1', outcome: 'reversed' }], stillWithheld: [] }
-  const result = await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'checked the Xero org for the day' })
+  const result = await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }, { syncLogId: 'j2', outcome: 'POSTED' }], note: 'checked the Xero org for the day' })
   assert.equal(result.success, true)
   assert.deepEqual(calls.permissions.at(-1), 'settings.company')
-  assert.deepEqual(calls.releaseOptions[0].reliefOverrides, { 'ship-1': 'NOT_POSTED' })
-  assert.equal(calls.releaseOptions[0].reliefOverrideNote, 'checked the Xero org for the day')
-  const audit = calls.activity.find((a) => a.action === 'refund_relief_resolution')
-  assert.equal(audit?.level, 'WARNING')
+  assert.deepEqual(calls.recorded.map((r) => `${r.syncLogId}:${r.outcome}`), ['j1:NOT_POSTED', 'j2:POSTED'])
+  const audits = calls.activity.filter((a) => a.action === 'refund_relief_resolution')
+  assert.equal(audits.length, 1, 'only order-1 had a refund withheld; order-2 (named by the batch) is not audited')
+  assert.equal(audits[0].entityId, 'order-1')
+  assert.equal(audits[0].level, 'WARNING')
   freshOk = false
-  assert.equal(((await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'checked the Xero org' })) as { code?: string }).code, 'fresh_auth_required')
+  assert.equal(((await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }], note: 'checked the Xero org' })) as { code?: string }).code, 'fresh_auth_required')
+})
+
+test('Resolve relief: a refused decision is reported (not silently dropped); when none is taken nothing is released', async () => {
+  recordRefusal = 'journal j1 reads CONFIRMED_POSTED'
+  const result = await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }], note: 'checked the Xero org' }) as { success: boolean; code?: string; ignored?: Array<{ syncLogId: string }>; error?: string }
+  assert.equal(result.success, false)
+  assert.equal(result.code, 'NO_DECISION_TAKEN')
+  assert.equal(result.ignored?.[0].syncLogId, 'j1')
+  assert.deepEqual(calls.release, [])
+})
+
+test('Resolve relief: a failure after the release ran is NOT reported as "nothing was changed"', async () => {
+  releaseAnswer = { released: [{ refundId: 'r1', orderId: 'order-1', outcome: 'reversed' }], stillWithheld: [] }
+  activityThrows = true
+  const result = await actions!.resolveWithheldReliefAction({ decisions: [{ syncLogId: 'j1', outcome: 'NOT_POSTED' }], note: 'checked the Xero org' }) as { success: boolean; error?: string }
+  assert.equal(result.success, false)
+  assert.doesNotMatch(String(result.error), /nothing was changed/i)
+  assert.match(String(result.error), /credit may already have been queued/)
 })

@@ -43,9 +43,9 @@ async function deps() {
 }
 type Deps = Awaited<ReturnType<typeof deps>>
 
-type GroupB = 'none' | 'confirmed' | 'cancelled' | 'unrecorded' | 'proven' | 'asserted_not_posted' | 'shadow' | 'deleted'
+type GroupB = 'none' | 'confirmed' | 'cancelled' | 'unrecorded' | 'proven' | 'asserted_not_posted' | 'shadow' | 'deleted' | 'failed'
 
-async function seed(d: Deps, groupB: GroupB, extraRefunds = 0) {
+async function seed(d: Deps, groupB: GroupB, extraRefunds = 0, secondGroupB: GroupB | null = null) {
   const { db, Prisma } = d
   const D = (v: string) => new Prisma.Decimal(v)
   const suffix = randomUUID().replace(/-/g, '').slice(0, 10)
@@ -82,7 +82,10 @@ async function seed(d: Deps, groupB: GroupB, extraRefunds = 0) {
             // PROVEN_NOT_POSTED: cancelled before any remote call (the orphan sweep's own stamp). 'deleted' is the same row after retention took it.
             ? { status: 'CANCELLED' as const, abandonedBeforeRemoteCall: true, payload: GB_PAYLOAD }
             : groupB === 'asserted_not_posted'
-            ? { status: 'CANCELLED' as const, settlementBasis: 'OPERATOR_ASSERTION', payload: GB_PAYLOAD }
+            // The LIVE shape: the pre-cut-off exit ("the incumbent system owns the period") writes CANCELLED + OPERATOR_ASSERTION + abandonedBeforeRemoteCall.
+            ? { status: 'CANCELLED' as const, settlementBasis: 'OPERATOR_ASSERTION', abandonedBeforeRemoteCall: true, payload: GB_PAYLOAD }
+            : groupB === 'failed'
+            ? { status: 'FAILED' as const, payload: GB_PAYLOAD }
             : groupB === 'shadow'
             ? { status: 'CANCELLED' as const, settlementBasis: 'HELD_SHADOW', payload: GB_PAYLOAD }
             // 'cancelled': CANCELLED with no proof of anything = UNKNOWN (retention keeps such a row for ever).
@@ -108,16 +111,32 @@ async function seed(d: Deps, groupB: GroupB, extraRefunds = 0) {
     data: { orderId: order.id, totalForeign: D('100'), totalBase: D('100'), allocationBasisUnresolved: NOTE, allocatedReliefAmount: D('0'), reversalStagingState: 'STAGED' },
     select: { id: true },
   })
+  let secondShipmentId: string | null = null
+  let secondJournalId: string | null = null
+  if (secondGroupB) {
+    const journal = await db.accountingSyncLog.create({
+      data: { connector: 'xero', type: 'DAILY_BATCH_GROUP_B', referenceType: 'DailyBatch', referenceId: `GB2-RG-${suffix}`, status: 'CANCELLED' as const, payload: { lines: [{ accountCode: ALLOCATED, credit: 10 }, { accountCode: '5000', debit: 10 }] } },
+      select: { id: true },
+    })
+    journalIds.push(journal.id)
+    secondJournalId = journal.id
+    const shipment = await db.shipment.create({
+      data: { orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(), shipmentJournalDate: new Date(), allocatedReliefAmount: D('10'), allocatedReliefSyncLogId: journal.id, allocatedReliefConnector: 'xero', allocatedReliefAccountCode: ALLOCATED },
+      select: { id: true },
+    })
+    secondShipmentId = shipment.id
+  }
   for (let i = 0; i < extraRefunds; i += 1) {
     await db.salesOrderRefund.create({ data: { orderId: order.id, totalForeign: D('1'), totalBase: D('1'), allocationBasisUnresolved: NOTE, allocatedReliefAmount: D('0'), reversalStagingState: 'STAGED' }, select: { id: true } })
   }
-  return { orderId: order.id, refundId: refund.id, warehouseId: warehouse.id, journalIds, shipmentId }
+  return { orderId: order.id, refundId: refund.id, warehouseId: warehouse.id, journalIds, shipmentId, secondShipmentId, secondJournalId }
 }
 type Fixture = Awaited<ReturnType<typeof seed>>
 
 async function cleanup(d: Deps, fx: Fixture) {
   const { db } = d
   await db.activityLog.deleteMany({ where: { entityId: fx.orderId } }).catch(() => {})
+  await db.accountingReliefDecision.deleteMany({ where: { syncLogId: { in: fx.journalIds } } }).catch(() => {})
   await db.accountingSyncLog.deleteMany({ where: { OR: [{ id: { in: fx.journalIds } }, { referenceType: 'SalesOrder', referenceId: fx.orderId }] } }).catch(() => {})
   await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
   await db.shipment.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
@@ -138,7 +157,7 @@ async function withSettings<T>(d: Deps, fn: () => Promise<T>): Promise<T> {
 }
 
 const scheduled = (d: Deps, fx: Fixture) => d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds: [fx.orderId], userId: null, userLabel: 'the scheduled re-check', reason: 'scheduled re-check', dedupeRefusals: true })
-const resolve = (d: Deps, fx: Fixture, outcome: 'NOT_POSTED' | 'POSTED') => d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds: [fx.orderId], userId: null, userLabel: 'Admin', reason: 'resolve relief', reliefOverrides: Object.fromEntries((fx.shipmentId ? [fx.shipmentId] : []).map((id) => [id, outcome])), reliefOverrideNote: 'checked the Xero org' })
+const decide = (d: Deps, journalId: string, outcome: 'NOT_POSTED' | 'POSTED') => d.release.recordReliefDecision(d.db, { syncLogId: journalId, outcome, userId: 'admin-1', note: 'checked the Xero org' })
 const retry = (d: Deps, fx: Fixture) => d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds: [fx.orderId], userId: null, userLabel: 'Pat', reason: 'retry release requested' })
 const reversals = (d: Deps, fx: Fixture) => d.db.accountingSyncLog.findMany({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: fx.orderId }, select: { id: true, payload: true } })
 const creditOf = (payload: unknown) => ((payload as { lines?: Array<{ accountCode?: string; credit?: number }> })?.lines ?? []).filter((l) => l.accountCode === ALLOCATED).reduce((s, l) => s + (l.credit ?? 0), 0)
@@ -207,7 +226,7 @@ test('[db] a gate-passing order whose reversal is refused logs one ERROR across 
 })
 
 // ---- M2: states whose relief is KNOWN to be GBP 0 are resolved at GBP 0 (the whole A2 amount is credited), not refused for ever -------------------------------
-for (const [label, groupB] of [['PROVEN_NOT_POSTED (cancelled before any remote call)', 'proven'], ['ASSERTED_NOT_POSTED (an operator said it did not post)', 'asserted_not_posted']] as const) {
+for (const [label, groupB] of [['PROVEN_NOT_POSTED (cancelled before any remote call)', 'proven']] as const) {
   test(`[db] a ${label} Group B relief journal is resolved at GBP 0: the whole A2 amount is credited, once`, { skip }, async (t) => {
     const d = await deps()
     await withSettings(d, async () => {
@@ -245,18 +264,20 @@ test('[db] a Group B relief journal deleted by retention keeps the refund withhe
     // The scheduled re-check can never apply a decision: only the explicit exit can.
     assert.equal((await scheduled(d, fx)).released.length, 0)
 
-    const notPosted = await resolve(d, fx, 'NOT_POSTED')
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    const notPosted = await scheduled(d, fx) // the CRON applies the stored decision
     assert.equal(notPosted.released.length, 1, JSON.stringify(notPosted))
     assert.equal(creditOf((await reversals(d, fx))[0].payload), 100)
     assert.equal(await noteOf(d, fx), null)
     const audit = await d.db.activityLog.findFirst({ where: { entityId: fx.orderId, action: 'refund_allocation_reversal_released_after_ledger_check' }, select: { description: true } })
-    assert.match(audit?.description ?? '', /an administrator stated it did not post: checked the Xero org/)
+    assert.match(audit?.description ?? '', /an administrator \(user admin-1\) stated it did not post: checked the Xero org/)
 
-    const yes = await resolve(d, posted, 'POSTED')
+    assert.equal((await decide(d, posted.journalIds[1], 'POSTED')).ok, true)
+    const yes = await scheduled(d, posted)
     assert.equal(yes.released.length, 1, JSON.stringify(yes))
     assert.equal(creditOf((await reversals(d, posted))[0].payload), 60, 'POSTED nets the recorded GBP 40')
     // Once: a second decision finds nothing to release and queues nothing more.
-    assert.equal((await resolve(d, fx, 'NOT_POSTED')).released.length, 0)
+    assert.equal((await scheduled(d, fx)).released.length, 0)
     assert.equal((await reversals(d, fx)).length, 1)
   })
 })
@@ -273,8 +294,10 @@ test('[db] a durable shadow Group B relief journal keeps the refund withheld wit
     assert.match(refused.stillWithheld[0].reason, /SHADOW_NOT_SENT_BY_IMS/)
     assert.equal(refused.stillWithheld[0].operatorExit?.length, 1)
     assert.equal((await reversals(d, shadow)).length, 0)
-    // NOT_POSTED stated for a journal that DID post must not zero its relief.
-    const result = await resolve(d, confirmed, 'NOT_POSTED')
+    // A decision for a journal that DID post is refused (the ledger answers), and cannot zero its relief.
+    const refusedDecision = await decide(d, confirmed.journalIds[1], 'NOT_POSTED')
+    assert.equal(refusedDecision.ok, false)
+    const result = await scheduled(d, confirmed)
     assert.equal(result.released.length, 1)
     assert.equal(creditOf((await reversals(d, confirmed))[0].payload), 60, 'the confirmed GBP 40 relief is still netted')
   })
@@ -335,5 +358,112 @@ test('[db] an unqueued refusal (its description embeds a fresh reversal token) a
     for (let tick = 0; tick < 3; tick += 1) await scheduled(d, fx)
     const after = await d.db.activityLog.count({ where: { entityId: fx.orderId, action: 'allocation_reversal_unpostable' } })
     assert.equal(after - before, 1, `unpostable rows added over three ticks: ${after - before}`)
+  })
+})
+
+// ---- r2 -------------------------------------------------------------------------------------------------------------------------------------------------------
+
+test('[db] the LIVE ASSERTED_NOT_POSTED shape (pre-cut-off exit) is NOT zeroed by the cron: it waits for an administrator, like a shadow', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'asserted_not_posted')
+    t.after(() => cleanup(d, fx))
+    const refused = await scheduled(d, fx)
+    assert.equal(refused.released.length, 0)
+    assert.match(refused.stillWithheld[0].reason, /ASSERTED_NOT_POSTED/)
+    assert.equal(refused.stillWithheld[0].operatorExit?.length, 1)
+    assert.equal((await reversals(d, fx)).length, 0, 'no over-credit: GBP 40 of relief may have been posted by the incumbent')
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 100)
+  })
+})
+
+test('[db] an order with two unknown journals needs one answer EACH; an answer for one never decides the other', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled', 0, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    const first = await scheduled(d, fx)
+    assert.equal(first.stillWithheld[0].operatorExit?.length, 2, 'both journals are listed')
+    await decide(d, fx.journalIds[1], 'NOT_POSTED')
+    const second = await scheduled(d, fx)
+    assert.equal(second.released.length, 0, 'the second journal is still undecided')
+    assert.deepEqual(second.stillWithheld[0].operatorExit?.map((e) => e.journalId), [fx.secondJournalId])
+    await decide(d, fx.secondJournalId as string, 'POSTED')
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 90, 'A2 100 less only the GBP 10 that was decided POSTED')
+  })
+})
+
+test('[db] a contradicting second decision on one journal is refused and the first stands; a FAILED journal takes no decision', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    const failed = await seed(d, 'failed')
+    t.after(() => cleanup(d, fx))
+    t.after(() => cleanup(d, failed))
+    assert.deepEqual(await decide(d, fx.journalIds[1], 'NOT_POSTED'), { ok: true, created: true })
+    assert.deepEqual(await decide(d, fx.journalIds[1], 'NOT_POSTED'), { ok: true, created: false })
+    const contradiction = await decide(d, fx.journalIds[1], 'POSTED')
+    assert.equal(contradiction.ok === false && contradiction.code, 'CONTRADICTS_EARLIER_DECISION')
+    assert.equal((await d.db.accountingReliefDecision.findUnique({ where: { syncLogId: fx.journalIds[1] } }))?.outcome, 'NOT_POSTED')
+    const onFailed = await decide(d, failed.journalIds[1], 'NOT_POSTED')
+    assert.equal(onFailed.ok === false && onFailed.code, 'NOT_DECIDABLE')
+  })
+})
+
+test('[db] a decision followed by a REFUSED reversal is retried by the cron with the decision still applied', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'shadow')
+    t.after(() => cleanup(d, fx))
+    await decide(d, fx.journalIds[1], 'NOT_POSTED')
+    await d.db.setting.update({ where: { key: 'xero_allocated_inventory_account' }, data: { value: '' } })
+    const refused = await scheduled(d, fx)
+    assert.equal(refused.released.length, 0, 'the gate passed on the decision but the reversal was refused')
+    assert.match(refused.stillWithheld[0].reason, /still refused/)
+    await d.db.setting.update({ where: { key: 'xero_allocated_inventory_account' }, data: { value: ALLOCATED } })
+    const retried = await scheduled(d, fx) // no caller-supplied decision: the stored one is read
+    assert.equal(retried.released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 100)
+  })
+})
+
+test('[db] a decision that a LATER ledger fact contradicts is raised once as an ERROR by the scheduled re-check', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    await decide(d, fx.journalIds[1], 'NOT_POSTED')
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    // The journal turns out to have posted: a connector writeback gives the CANCELLED row an id (CONFIRMED_POSTED).
+    await d.db.accountingSyncLog.update({ where: { id: fx.journalIds[1] }, data: { externalTransactionId: `JNL-LATE-${fx.orderId}`, status: 'SYNCED', syncedAt: new Date() } })
+    assert.equal(await d.release.raiseContradictedReliefDecisions(d.db), 1)
+    const rows = await d.db.activityLog.findMany({ where: { entityId: fx.journalIds[1], action: 'relief_decision_contradicted' }, select: { level: true, description: true } })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].level, 'ERROR')
+    assert.match(rows[0].description, new RegExp(fx.orderId))
+    assert.equal(await d.release.raiseContradictedReliefDecisions(d.db), 0, 'raised once')
+    await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
+  })
+})
+
+test('[db] one journal naming shipments of SEVERAL orders: a single decision releases every order that has a refund withheld, and only those', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const one = await seed(d, 'cancelled')
+    const two = await seed(d, 'none')
+    t.after(() => cleanup(d, one))
+    t.after(() => cleanup(d, two))
+    // Order two's shipment names order one's journal (a whole-day batch), and order two has no refund withheld.
+    await d.db.salesOrderRefund.deleteMany({ where: { orderId: two.orderId } })
+    await d.db.shipment.create({ data: { orderId: two.orderId, warehouseId: two.warehouseId, status: 'SHIPPED', shippedAt: new Date(), shipmentJournalDate: new Date(), allocatedReliefAmount: new d.Prisma.Decimal('5'), allocatedReliefSyncLogId: one.journalIds[1], allocatedReliefConnector: 'xero', allocatedReliefAccountCode: ALLOCATED } })
+    await decide(d, one.journalIds[1], 'NOT_POSTED')
+    const orderIds = [...new Set((await d.db.shipment.findMany({ where: { allocatedReliefSyncLogId: one.journalIds[1] }, select: { orderId: true } })).map((s) => s.orderId))]
+    assert.equal(orderIds.length, 2)
+    const result = await d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds, userId: null, userLabel: 'Admin', reason: 'decided' })
+    assert.deepEqual(result.released.map((r) => r.orderId), [one.orderId], 'only the order with a withheld refund is released')
+    assert.equal((await reversals(d, two)).length, 0)
   })
 })

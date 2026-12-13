@@ -369,7 +369,7 @@ type RefundRow = { id: string; orderId: string; deletedAt: Date | null; allocati
 const ASSERTED_NOTE = 'the Group A2 journal rests on an OPERATOR typing in a document id. WHAT TO DO: ...'
 type OrderJournal = SyncRow & { orderId?: string }
 type OrderRow = { id: string; allocationBatchSyncLogId: string | null; allocationBatchPasses: unknown }
-type ShipmentRow = { id: string; orderId: string; allocatedReliefSyncLogId: string | null }
+type ShipmentRow = { id: string; orderId: string; allocatedReliefSyncLogId: string | null; allocatedReliefAmount?: number }
 
 type ReleaseWorld = { refunds: RefundRow[]; journals: OrderJournal[]; orders: OrderRow[]; shipments: ShipmentRow[] }
 
@@ -428,6 +428,7 @@ function releaseWorld(w: ReleaseWorld) {
           return j.referenceType === clause.referenceType && matchesValue(j.referenceId, clause.referenceId)
         })),
     },
+    accountingReliefDecision: { findMany: async () => [] },
     activityLog: {
       create: async ({ data }: { data: Record<string, unknown> }) => { activity.push(data); return data },
       findMany: async () => [],
@@ -608,7 +609,7 @@ test('a CANCELLED Group B relief journal the shipment names holds no work slot a
   reversalAnswer = 'reversed'
   const w = world({
     journals: [ownJournal({ id: 'a2-1', referenceType: 'DailyBatch', referenceId: 'A2-1' }), journal({ id: 'gb-1', type: 'DAILY_BATCH_GROUP_B', status: 'CANCELLED', externalTransactionId: null, settlementBasis: null, referenceType: 'DailyBatch', referenceId: 'GB-1' })],
-    shipments: [{ id: 'ship-1', orderId: 'order-1', allocatedReliefSyncLogId: 'gb-1' }],
+    shipments: [{ id: 'ship-1', orderId: 'order-1', allocatedReliefSyncLogId: 'gb-1', allocatedReliefAmount: 40 }],
   })
   const { client } = releaseWorld(w)
   const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))

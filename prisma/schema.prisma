@@ -4266,6 +4266,22 @@ model AccountingJournalConfirmation {
   @@map("accounting_journal_confirmations")
 }
 
+/// An administrator's decision on a Group B relief journal that cannot say whether it posted (cancelled without proof, a shadow, an asserted not-posted row, or a row retention
+/// deleted). One row per journal: the refund release (and its scheduled re-check) reads it, a contradicting second decision is refused, and a decision a later ledger fact
+/// contradicts is raised once (`conflictRaisedAt`). No foreign key: the sync row may be deleted by retention. See lib/domain/sales/refund-allocation-release.ts.
+model AccountingReliefDecision {
+  id              String    @id @default(cuid())
+  syncLogId       String    @unique @map("sync_log_id")
+  /// NOT_POSTED (the relief is 0) or POSTED (the recorded relief is netted); held to those by a CHECK constraint.
+  outcome         String
+  decidedByUserId String    @map("decided_by_user_id")
+  decidedAt       DateTime  @default(now()) @map("decided_at")
+  note            String
+  conflictRaisedAt DateTime? @map("conflict_raised_at")
+
+  @@map("accounting_relief_decisions")
+}
+
 /// An operator's LEDGER CHECK (owner decision C4): "I opened these payment records in the ledger and
 /// none of them is the payment this attempt made, nor a hand-entered payment for this receipt." The
 /// only thing that can lift a hold an UNMEASURABLE ledger settlement puts on a receipt — and only under
