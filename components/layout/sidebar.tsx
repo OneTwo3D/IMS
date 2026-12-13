@@ -32,6 +32,8 @@ const STOCK_CONTROL_CHILDREN = [
   { href: '/stock-control/returns-in-transit', label: 'Returns in transit' },
 ]
 
+const RETURNS_ONLY_CHILDREN = STOCK_CONTROL_CHILDREN.filter((c) => c.href === '/stock-control/returns-in-transit')
+
 const PURCHASES_CHILDREN = [
   { href: '/purchase-orders',           label: 'Purchase Orders' },
   { href: '/purchase-orders/suppliers', label: 'Suppliers' },
@@ -162,8 +164,11 @@ export function Sidebar({
       <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-2">
         {can('dashboard') && <NavItem href="/dashboard" label="Dashboard" icon={LayoutDashboard} collapsed={collapsed} onNavigate={onNavigate} />}
         {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} collapsed={collapsed} onNavigate={onNavigate} />}
-        {can('stock_control') && (
+        {can('stock_control') ? (
           <NavGroup label="Stock Control" icon={Warehouse} items={STOCK_CONTROL_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
+        ) : can('returns.write_off') && (
+          // FINANCE: no general stock control, but it writes off returns that never arrived.
+          <NavGroup label="Stock Control" icon={Warehouse} items={RETURNS_ONLY_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
         )}
         {can('purchasing') && (
           <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />

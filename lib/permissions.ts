@@ -23,6 +23,8 @@ export type Permission =
   | 'dashboard'
   | 'inventory' | 'inventory.edit' | 'inventory.prices'
   | 'stock_control' | 'stock_control.adjust' | 'stock_control.transfer'
+  // returns.write_off: write off a refunded return that never arrived (Returns in transit). Dedicated so FINANCE can do it without general stock adjustment.
+  | 'returns.write_off'
   | 'purchasing' | 'purchasing.create' | 'purchasing.receive' | 'purchasing.invoice' | 'purchasing.approve'
   | 'sales' | 'sales.create' | 'sales.process' | 'sales.refund'
   | 'manufacturing'
@@ -48,6 +50,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     // creates and bills POs (maker role, kept separate from approving), WAREHOUSE receives, READONLY/SUPPLIER only read or are external.
     'purchasing', 'purchasing.create', 'purchasing.receive', 'purchasing.invoice', 'purchasing.approve',
     'sales', 'sales.create', 'sales.process', 'sales.refund',
+    'returns.write_off',
     'manufacturing', 'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing', 'sync',
     'settings', 'settings.company', 'settings.users',
     'activity_log', 'help',
@@ -60,6 +63,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     // creates and bills POs (maker role, kept separate from approving), WAREHOUSE receives, READONLY/SUPPLIER only read or are external.
     'purchasing', 'purchasing.create', 'purchasing.receive', 'purchasing.invoice', 'purchasing.approve',
     'sales', 'sales.create', 'sales.process', 'sales.refund',
+    'returns.write_off',
     'manufacturing', 'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing', 'sync',
     'activity_log', 'help',
   ]),
@@ -78,6 +82,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     'dashboard', 'inventory', 'inventory.prices',
     'purchasing', 'purchasing.create', 'purchasing.invoice',
     'sales', 'sales.refund',
+    'returns.write_off',
     'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing',
     'help',
   ]),
