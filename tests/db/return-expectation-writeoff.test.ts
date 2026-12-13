@@ -284,14 +284,14 @@ async function restockRow(tx: Tx, fx: Fx, row: { id: string; qty: Prisma.Decimal
   const receipt = await receiveReturnAgainstExpectationsTx(tx, { inboxId: row.id, orderId: fx.orderId, productId: fx.product.id, qty, arrivedAt: NOW, accounting })
   const rows = receipt.expectationIds.length > 0 ? receipt.rows : [{ productId: fx.product.id, qty }]
   await applyReturnInboundStockTx(tx, { referenceType: 'WmsReturnsInbox', referenceId: row.id, warehouseId, rows, note: 'Mintsoft return restock' })
-  await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', warehouseId, resolvedAt: NOW } })
+  await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', warehouseId, resolvedAt: NOW, clearedLines: receipt.cleared } })
   return receipt
 }
 /** A logged parcel of `qty` arrives and is restocked, the way the returns-inbox restock does it: the arrival clears only what the shared ledger assigns to THIS row. */
 async function arriveParcel(tx: Tx, fx: Fx, qty: number, accounting: typeof LIVE | typeof OFF = LIVE) {
   const row = await logRow(tx, fx, qty)
   const receipt = await receiveReturnAgainstExpectationsTx(tx, { inboxId: row.id, orderId: fx.orderId, productId: fx.product.id, qty, arrivedAt: NOW, accounting })
-  await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', resolvedAt: NOW } })
+  await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', resolvedAt: NOW, clearedLines: receipt.cleared } })
   return receipt
 }
 const panelRow = async (tx: Tx, expectationId: string) => (await listReturnsInTransit(tx, { now: NOW, includeProven: true })).rows.find((row) => row.expectationId === expectationId)
@@ -606,8 +606,9 @@ test('[db] units an arrival already cleared are not counted as proven twice', { 
     const fx = await seed(tx, { ledger: false })
     const inboxId = randomUUID()
     // The warehouse logs the return and an operator books it in: the arrival clears one unit AND the logged row exists.
-    await tx.wmsReturnsInbox.create({ data: { id: inboxId, connector: 'mintsoft', externalReturnId: `MS-${fx.suffix}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status: 'RESTOCKED' } })
-    await receiveReturnAgainstExpectationsTx(tx, { inboxId, orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: OFF })
+    await tx.wmsReturnsInbox.create({ data: { id: inboxId, connector: 'mintsoft', externalReturnId: `MS-${fx.suffix}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal('1'), status: 'NEW' } })
+    const receipt = await receiveReturnAgainstExpectationsTx(tx, { inboxId, orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: OFF })
+    await tx.wmsReturnsInbox.update({ where: { id: inboxId }, data: { status: 'RESTOCKED', resolvedAt: NOW, clearedLines: receipt.cleared } })
     const panel = await listReturnsInTransit(tx, { now: NOW })
     assert.equal(panel.rows[0].qtyOutstanding.toFixed(0), '2')
     assert.equal(panel.rows[0].qtyInTransit.toFixed(0), '2', 'received units are not subtracted a second time')

@@ -6016,6 +6016,9 @@ export async function restockMintsoftReturnInboxItem(
         productId: item.productId,
         qty,
       }]
+      // What this restock cleared, recorded on the row below (the parcel ledger pins a document's received units to the parcel that cleared them).
+      let clearedLines: Array<{ lineId: string; qty: string }> = []
+      let bookedByRefundQty = 0
       // A parcel for an order whose refund sent its goods in transit CLEARS that refund's return expectation: the
       // units come back at the refund's own dispatch cost and Stock in Transit is released to Inventory. Whatever
       // no expectation covers (an over-return, a legacy refund that already restocked, no refund at all) is booked
@@ -6034,16 +6037,18 @@ export async function restockMintsoftReturnInboxItem(
           accounting: receiptAccounting,
         })
         if (receipt.expectationIds.length > 0) rows = receipt.rows
+        clearedLines = receipt.cleared
+        bookedByRefundQty = receipt.bookedByRefundQty.toNumber()
       }
 
       // Units a refund already restocked (or whose expectation covers them) are not restocked or journalled again: the
       // refund's own COGS reversal already credited them. Only the uncovered remainder is valued below.
       if (item.orderId) {
-        const netted = await netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: item.id, orderId: item.orderId, rows })
+        const netted = await netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: item.id, orderId: item.orderId, rows, bookedByRefundQty })
         if (netted.coveredQty > 0) {
           if (netted.rows.length === 0) {
             throw new Error(
-              `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already restocked by the refund on this order. Mark the item Refunded only; it was not restocked again and nothing was valued or journalled.`,
+              `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark the item Refunded only; it was not restocked again and nothing was valued or journalled.`,
             )
           }
           partlyCoveredQty = netted.coveredQty
@@ -6078,6 +6083,7 @@ export async function restockMintsoftReturnInboxItem(
         data: {
           status: 'RESTOCKED',
           warehouseId: warehouse.id,
+          clearedLines,
           resolvedAt: new Date(),
           resolutionNote: `Restocked ${qty - partlyCoveredQty} unit${qty - partlyCoveredQty === 1 ? '' : 's'} to ${warehouse.code}${conditionCheck && data.condition === 'SELLABLE' ? ' (condition: sellable)' : ''}${partlyCoveredQty > 0 ? `; ${partlyCoveredQty} already restocked by the refund` : ''}`,
         },

@@ -79,7 +79,8 @@ test('a received document with no RESTOCKED parcel left (erased) claims nothing 
 test('a row already RESTOCKED before the claimant existed is an earlier return\'s; one resolved without a restock is fenced only when it says when; NEW/UNDER_REVIEW/QUARANTINED never', () => {
   const d1 = [doc('l1', 'r1', 1, 8)]
   assert.equal(opened(run([parcel('a', 1, 10, { status: 'RESTOCKED', resolvedAt: day(9) })], [], [doc('l1', 'r1', 1, 12)]), 'l1'), '0')
-  assert.equal(opened(run([parcel('a', 1, 10, { status: 'RESTOCKED', resolvedAt: day(13) })], [], [doc('l1', 'r1', 1, 12)]), 'l1'), '1', 'restocked after the document existed')
+  assert.equal(opened(run([parcel('a', 1, 10, { status: 'RESTOCKED', resolvedAt: day(13) })], [], [doc('l1', 'r1', 1, 12)]), 'l1'), '0', 'restocked after the document existed: still spent, an OPEN unit never takes it (#1444 M2)')
+  assert.equal(booked(run([parcel('a', 1, 10, { status: 'RESTOCKED', resolvedAt: day(13) })], [booking('r0', 1, 12)], []), 'r0'), '1', 'a booking may take a parcel restocked after it existed')
   for (const status of ['REPLACED', 'REFUNDED_ONLY', 'INSPECT']) {
     assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(5) })], [], d1), 'l1'), '0', `${status} resolved before`)
     assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(9) })], [], d1), 'l1'), '1', `${status} resolved after`)
@@ -97,4 +98,48 @@ test('a row with no quantity proves nothing; fractional parcels and claims add u
 test('the arrival order is the claim order: oldest document first, ties broken by document then line', () => {
   const result = run([], [], [doc('l2', 'r2', 1, 5), doc('l1', 'r1', 1, 3), doc('l3', 'r3', 1, 5)])
   assert.deepEqual(result.documentOrder, ['l1', 'l2', 'l3'])
+})
+
+// ---- #1444 review round 1 ----------------------------------------------------------------------------------------------------------------------
+
+const pin = (...entries: Array<[string, number]>) => entries.map(([lineId, qty]) => ({ lineId, qty }))
+
+test('#1444 M1: a document\'s received units stay on the parcel whose restock cleared them, whatever restocked parcels are earlier', () => {
+  // R2 (booking, D2) <- P (qty 2, D3). R1 (doc, D4) cleared by P's restock (pin), R3 (doc, D5) cleared by Q's restock (pin). Q (qty 1) is dated AFTER P.
+  const parcels = [
+    parcel('P', 2, 3, { status: 'RESTOCKED', resolvedAt: day(9), clearedLines: pin(['l1', 1]) }),
+    parcel('Q', 1, 6, { status: 'RESTOCKED', resolvedAt: day(8), clearedLines: pin(['l3', 1]) }),
+  ]
+  const result = run(parcels, [booking('r2', 1, 2)], [doc('l1', 'r1', 0, 4, { received: 1 }), doc('l3', 'r3', 0, 5, { received: 1 })])
+  assert.equal(booked(result, 'r2'), '1', 'the released booking keeps its unit of P')
+  assert.equal(result.parcelsLeft.get('P')?.toFixed(0), '0')
+  assert.equal(result.parcelsLeft.get('Q')?.toFixed(0), '0')
+  // The legacy fallback (no pin) would hand P#1 and P#2 to the two received units and leave R2 with nothing: the pin is what prevents it.
+  const legacy = run(parcels.map((row) => ({ ...row, clearedLines: undefined })), [booking('r2', 1, 2)], [doc('l1', 'r1', 0, 4, { received: 1 }), doc('l3', 'r3', 0, 5, { received: 1 })])
+  assert.equal(booked(legacy, 'r2'), '0', 'documented limit of the deterministic fallback for rows restocked before the pin existed')
+})
+
+test('#1444 M1: pinned units are capped by the parcel and by what the line received; the rest of a pinned row is free; an empty pin makes the row a non-candidate for the fallback', () => {
+  const capped = run([parcel('P', 2, 3, { status: 'RESTOCKED', resolvedAt: day(9), clearedLines: pin(['l1', 5]) })], [booking('r2', 1, 5)], [doc('l1', 'r1', 0, 4, { received: 1 })])
+  assert.equal(booked(capped, 'r2'), '1', 'the pin is capped at the 1 unit the line received; the other unit of P is free')
+  const plain = run([parcel('P', 1, 3, { status: 'RESTOCKED', resolvedAt: day(9), clearedLines: [] })], [], [doc('l1', 'r1', 0, 4, { received: 1 })])
+  assert.equal(plain.parcelsLeft.get('P')?.toFixed(0), '1', 'a row that recorded "cleared nothing" is never a fallback for received units')
+})
+
+test('#1444 M2: OPEN document units are never assigned to an already RESTOCKED parcel', () => {
+  // Pre-restocked P (D2, resolved D3), then R4 goes in transit (D5): its unit cannot sit on the spent P.
+  const result = run([parcel('P', 1, 2, { status: 'RESTOCKED', resolvedAt: day(6), clearedLines: [] })], [], [doc('l4', 'r4', 1, 5)])
+  assert.equal(opened(result, 'l4'), '0')
+  // The real parcel logged later is the document's.
+  const later = run([parcel('P', 1, 2, { status: 'RESTOCKED', resolvedAt: day(6), clearedLines: [] }), parcel('Q', 1, 7)], [], [doc('l4', 'r4', 1, 5)])
+  assert.equal(opened(later, 'l4'), '1')
+  assert.equal(later.documents.get('l4')?.byParcel.get('Q')?.toFixed(0), '1')
+  // An earlier parcel being DISMISSED moves the unit to the next un-restocked parcel, never to a restocked one.
+  const moved = run([parcel('P2', 2, 4, { status: 'RESTOCKED', resolvedAt: day(5), clearedLines: [] })], [], [doc('l1', 'r1', 1, 3)])
+  assert.equal(opened(moved, 'l1'), '0')
+})
+
+test('#1444: bookingsByParcel names the parcel units each restock-at-once booking took', () => {
+  const result = run([parcel('P', 2, 3)], [booking('r2', 1, 2)], [])
+  assert.equal(result.bookingsByParcel.get('P')?.toFixed(0), '1')
 })

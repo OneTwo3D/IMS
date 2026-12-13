@@ -129,13 +129,14 @@ test('[db] erasure removes the parcel proof (order-wide: every row of the order 
     const ordinary = (await tx.warehouse.create({ data: { code: `O${fx.suffix}`, name: 'Main', type: 'STANDARD' }, select: { id: true } })).id
     const restockedRows: string[] = []
     const restocked = async (warehouseId: string) => {
-      const row = await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `ITR-${randomUUID()}`, orderId: fx.orderId, productId: fx.productId, qty: D(1), status: 'RESTOCKED', resolvedAt: new Date() } })
+      const row = await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `ITR-${randomUUID()}`, orderId: fx.orderId, productId: fx.productId, qty: D(1), status: 'NEW' } })
+      // The row stays NEW (logged): a RESTOCKED row is spent and can never stand behind an OPEN document unit (#1444), the arrival would have cleared the document.
       await applyReturnInboundStockTx(tx, { referenceType: 'WmsReturnsInbox', referenceId: row.id, warehouseId, rows: [{ productId: fx.productId, qty: 1, unitCostBase: 10 }], note: 'test restock' })
       restockedRows.push(row.id)
     }
     await restocked(ordinary)
     await restocked(quarantine)
-    assert.equal(await cancelled(tx, fx), 0, 'two logged parcels (restocked rows) prove both refunded units')
+    assert.equal(await cancelled(tx, fx), 0, 'two logged parcels prove both refunded units')
     // Erasure works order-wide: every row of the order goes, so nothing proves the open units any more (the booking elsewhere is no proof for a document).
     await tx.wmsReturnsInbox.updateMany({ where: { orderId: fx.orderId }, data: { erasedAt: new Date() } })
     assert.equal(await cancelled(tx, fx), 2, 'erased parcels prove nothing: hold, never release')

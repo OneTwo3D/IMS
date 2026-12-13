@@ -141,49 +141,32 @@ test('an unmapped reason account queues nothing and reports the owed posting', a
   assert.equal(reported[0].kind, 'returns_inbox_restock_journal')
 })
 
-function refundClient(opts: { refundRestocked?: number; expected?: Array<{ qty: number; qtyWrittenOff: number }>; priorInbox?: number }) {
-  return client([], 'SIMPLE', {
-    salesOrderRefund: { findMany: async () => [{ id: 'rf1' }] },
-    returnExpectationLine: { findMany: async () => opts.expected ?? [] },
-    wmsReturnsInbox: { findMany: async () => (opts.priorInbox ? [{ id: 'inboxPrev' }] : []) },
-    stockMovement: {
-      aggregate: async ({ where }: { where: { referenceType: string } }) => ({
-        _sum: { qty: where.referenceType === 'SalesOrderRefund' ? (opts.refundRestocked ?? 0) : (opts.priorInbox ?? 0) },
-      }),
-    },
-  })
-}
-const netRows = async (tx: Prisma.TransactionClient, rows: Array<{ productId: string; qty: number; unitCostBase?: number }>) =>
-  (await loadModule()).netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: 'inbox1', orderId: 'o1', rows })
+// The netting reads no database: the cover is the number of THIS parcel's units the shared ledger assigned to restock-at-once bookings.
+const netRows = async (bookedByRefundQty: number, rows: Array<{ productId: string; qty: number; unitCostBase?: number }>) =>
+  (await loadModule()).netUnpricedReturnRowsAgainstRefunds(client([]) as Prisma.TransactionClient, { inboxId: 'inbox1', orderId: 'o1', rows, bookedByRefundQty })
 
-test('scenario A: a refund that already restocked the unit leaves nothing to value or journal', async () => {
-  const result = await netRows(refundClient({ refundRestocked: 1 }), [{ productId: 'p1', qty: 1 }])
+test('scenario A: a parcel the ledger gave to a restock-at-once refund leaves nothing to value or journal', async () => {
+  const result = await netRows(1, [{ productId: 'p1', qty: 1 }])
   assert.equal(result.coveredQty, 1)
   assert.deepEqual(result.rows, [])
 })
 
 test('scenario A: a part-covered arrival keeps only the uncovered remainder', async () => {
-  const result = await netRows(refundClient({ refundRestocked: 1 }), [{ productId: 'p1', qty: 3 }])
+  const result = await netRows(1, [{ productId: 'p1', qty: 3 }])
   assert.equal(result.coveredQty, 1)
   assert.deepEqual(result.rows, [{ productId: 'p1', qty: 2 }])
 })
 
-test('units an earlier inbox restock already used are not covered twice', async () => {
-  const result = await netRows(refundClient({ refundRestocked: 1, priorInbox: 1 }), [{ productId: 'p1', qty: 1 }])
+test('a parcel no refund owns (or whose open document units sit on ANOTHER parcel) is a plain restock: open document units are never cover', async () => {
+  const result = await netRows(0, [{ productId: 'p1', qty: 1 }])
   assert.equal(result.coveredQty, 0)
   assert.deepEqual(result.rows, [{ productId: 'p1', qty: 1 }])
 })
 
-test('an order with no refund covers nothing, and expectation-priced rows are untouched', async () => {
-  const result = await netRows(refundClient({}), [{ productId: 'p1', qty: 2 }, { productId: 'p1', qty: 1, unitCostBase: 5 }])
-  assert.equal(result.coveredQty, 0)
-  assert.equal(result.rows.length, 2)
-})
-
-test('units held by an expectation (net of write-offs) count as covered', async () => {
-  const result = await netRows(refundClient({ expected: [{ qty: 2, qtyWrittenOff: 1 }] }), [{ productId: 'p1', qty: 2 }])
+test('expectation-priced rows are untouched and cover is spent once across rows', async () => {
+  const result = await netRows(1, [{ productId: 'p1', qty: 1, unitCostBase: 5 }, { productId: 'p1', qty: 1 }, { productId: 'p1', qty: 1 }])
   assert.equal(result.coveredQty, 1)
-  assert.deepEqual(result.rows, [{ productId: 'p1', qty: 1 }])
+  assert.deepEqual(result.rows, [{ productId: 'p1', qty: 1, unitCostBase: 5 }, { productId: 'p1', qty: 1 }])
 })
 
 // ---- o3d-iil0b rounds 1-2: the ledger side of an adoption is an operator task, never a journal -------------

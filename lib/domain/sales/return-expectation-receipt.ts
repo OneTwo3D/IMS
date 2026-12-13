@@ -216,6 +216,10 @@ export type ReceiveAgainstExpectationsResult = {
   matchedQty: Decimal
   remainder: Decimal
   expectationIds: string[]
+  /** The document lines this arrival cleared and by how many units: the restock records it on the returns-inbox row (`clearedLines`), the parcel ledger's pin. */
+  cleared: Array<{ lineId: string; qty: string }>
+  /** Units of THIS parcel the ledger assigned to a refund that restocked at once (booked back when the refund was made): already restocked, not to be valued again. */
+  bookedByRefundQty: Decimal
 }
 
 type Candidate = {
@@ -429,6 +433,8 @@ export async function receiveReturnAgainstExpectationsTx(
     matchedQty: plan.chunks.reduce((sum, chunk) => sum.add(chunk.qty), toDecimal(0)),
     remainder: plan.remainder,
     expectationIds,
+    cleared: plan.chunks.map((chunk) => ({ lineId: chunk.lineId, qty: chunk.qty.toFixed(6) })),
+    bookedByRefundQty: ledger.bookingsByParcel.get(params.inboxId) ?? toDecimal(0),
   }
 }
 

@@ -503,8 +503,11 @@ What changes:
   kit refund uses up its components, and a refund of units that never shipped uses up nothing. A received return document keeps claiming only the
   restocked returns inbox rows that still exist: if they are **erased** (a personal-data erasure removes every row of the order), the document stops
   holding later refunds. A restocked row cannot be dismissed. A returns inbox row that a refund **adopted** is that refund's parcel and is never
-  available to another refund. When a parcel is restocked from the returns inbox it clears only the return document units that parcel was shared to;
-  a parcel shared to an earlier refund that restocked at once clears no document. The same check applies when a refund's accounting is retried. When
+  available to another refund. When a parcel is restocked from the returns inbox it clears only the return document units that parcel was shared to,
+  and the document keeps that parcel as the one that cleared it (a later restock can never take it back from a refund it already proved);
+  a parcel shared to an earlier refund that restocked at once clears no document, and a parcel that has already been restocked is never shared to a
+  return document that is still waiting. Restocking a parcel whose units an earlier refund already booked back is refused with "Mark the item
+  Refunded only"; a parcel that no refund owns (an extra unit) is simply booked in. The same check applies when a refund's accounting is retried. When
   in doubt IMS holds: an unclaimed parcel proves nothing, and a claim with no parcel stays unproven.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it, and a retry of that earlier refund's accounting cannot use it either. A returns inbox row
