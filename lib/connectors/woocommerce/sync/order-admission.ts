@@ -773,7 +773,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         metadata: { connector: 'woocommerce', externalOrderNumber: outcome.externalOrderNumber },
       }).catch(() => undefined)
     }
-    return outcome
+    return outcome.success ? { success: true, orderId: outcome.orderId, externalOrderNumber: outcome.externalOrderNumber } : outcome
   } catch (e) {
     const code = (e as { code?: string } | null)?.code
     if (code === 'P2002') return { success: false, error: 'That sales order or WooCommerce order was linked a moment ago. Refresh the page.' }
