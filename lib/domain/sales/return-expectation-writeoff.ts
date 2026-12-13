@@ -116,6 +116,8 @@ export type InTransitLine = {
 export type LineRow = {
   id: string
   expectationId: string
+  /** The refund line the document line came from (selected by LINE_SELECT). */
+  refundLineId?: string
   productId: string
   sku: string
   qty: Prisma.Decimal
@@ -139,6 +141,7 @@ export type LineRow = {
 export const LINE_SELECT = {
   id: true,
   expectationId: true,
+  refundLineId: true,
   productId: true,
   sku: true,
   qty: true,

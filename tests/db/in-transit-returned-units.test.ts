@@ -64,12 +64,12 @@ async function seed(tx: Tx) {
   })
   const shipment = await tx.shipment.create({ data: { orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date('2026-12-01T00:00:00Z') }, select: { id: true } })
   await tx.shipmentLine.create({ data: { shipmentId: shipment.id, lineId: orderLine.id, productId: product.id, qty: D(2) } })
-  const layerId = `layer-${suffix}`
+  const layerId = (await tx.costLayer.create({ data: { productId: product.id, warehouseId: warehouse.id, receivedQty: D(3), remainingQty: D(0), unitCostBase: D(10) }, select: { id: true } })).id as string
   const refund = await tx.salesOrderRefund.create({
     data: {
       orderId: order.id, creditNoteNumber: `CN-ITR-${suffix}`, totalForeign: D(50), totalBase: D(50),
       returnWarehouseId: warehouse.id, returnInTransit: true,
-      lines: { create: [{ salesOrderLineId: orderLine.id, productId: product.id, description: 'line', qty: D(2), unitPriceBase: D(25), totalBase: D(50), costLayerSnapshot: [{ costLayerId: layerId, qty: '2', unitCostBase: '10' }] }] },
+      lines: { create: [{ salesOrderLineId: orderLine.id, productId: product.id, description: 'line', qty: D(2), unitPriceBase: D(25), totalBase: D(50), costLayerSnapshot: [{ costLayerId: layerId, qty: '2', unitCostBase: '10', source: 'shipment' }] }] },
     },
     select: { id: true, lines: { select: { id: true } } },
   })
@@ -134,5 +134,102 @@ test('[db] a restock into a quarantine or RESTOCK-type warehouse proves the unit
     assert.equal(await cancelled(tx, fx), 2, 'an erased row restocked into an ordinary warehouse proves nothing')
     await restocked(quarantine)
     assert.equal(await cancelled(tx, fx), 1, 'the quarantine booking proves one unit')
+  })
+})
+
+/**
+ * A free-form in-transit refund: `lines` are the refund lines (the product the line names, its snapshot entries, the return-document rows it
+ * produced, keyed by COMPONENT product). Layers are real cost layers, each of a given product, so the reader can tell which component a layer is.
+ */
+async function build(tx: Tx, spec: { lines: Array<{ productKey: string; qty: number; snapshot: Array<{ layer: string; qty: number; source: 'shipment' | 'allocation' }>; rows: Array<{ component: string; qty: number }> }>; products: Record<string, string[]> }) {
+  const suffix = randomUUID().slice(0, 8)
+  const warehouse = await tx.warehouse.create({ data: { code: `IB${suffix}`, name: `itr build ${suffix}` }, select: { id: true } })
+  const productIds: Record<string, string> = {}
+  for (const key of new Set([...Object.keys(spec.products), ...spec.lines.map((line) => line.productKey), ...spec.lines.flatMap((line) => line.rows.map((row) => row.component))])) {
+    productIds[key] = (await tx.product.create({ data: { sku: `ITB-${key}-${suffix}`, name: `itb ${key} ${suffix}`, type: key.startsWith('kit') ? 'KIT' : 'SIMPLE' }, select: { id: true } })).id
+  }
+  const layerIds: Record<string, string> = {}
+  for (const [layer, [component]] of Object.entries(spec.products)) {
+    layerIds[layer] = (await tx.costLayer.create({ data: { productId: productIds[component], warehouseId: warehouse.id, receivedQty: D(10), remainingQty: D(0), unitCostBase: D(10) }, select: { id: true } })).id
+  }
+  const order = await tx.salesOrder.create({
+    data: { orderNumber: `ITB-${suffix}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: D(1), subtotalForeign: D(100), totalForeign: D(100), subtotalBase: D(100), taxBase: D(0), totalBase: D(100) },
+    select: { id: true },
+  })
+  const refund = await tx.salesOrderRefund.create({
+    data: {
+      orderId: order.id, creditNoteNumber: `CN-ITB-${suffix}`, totalForeign: D(50), totalBase: D(50), returnWarehouseId: warehouse.id, returnInTransit: true,
+      lines: {
+        create: spec.lines.map((line) => ({
+          productId: productIds[line.productKey], description: 'line', qty: D(line.qty), unitPriceBase: D(10), totalBase: D(10 * line.qty),
+          costLayerSnapshot: line.snapshot.map((entry) => ({ costLayerId: layerIds[entry.layer], qty: String(entry.qty), unitCostBase: '10', source: entry.source })),
+        })),
+      },
+    },
+    select: { id: true, lines: { select: { id: true, productId: true }, orderBy: { id: 'asc' } } },
+  })
+  // The refund lines come back in id order; map them to the spec lines through their (unique) product, or by position when a product repeats.
+  const created = spec.lines.map((line) => refund.lines.find((l: { productId: string }) => l.productId === productIds[line.productKey]))
+  const lineIdFor = (index: number) => (spec.lines.filter((l) => l.productKey === spec.lines[index].productKey).length > 1
+    ? refund.lines[index].id
+    : created[index].id) as string
+  await createReturnExpectationTx(tx, {
+    valued: true, refundId: refund.id, orderId: order.id, creditNoteNumber: `ITB-${suffix}`,
+    rows: spec.lines.flatMap((line, index) => line.rows.map((row) => ({ productId: productIds[row.component], qty: row.qty, refundLineId: lineIdFor(index), unitCostBase: '10' }))),
+  })
+  const log = (component: string, qty: number) =>
+    tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `ITB-${randomUUID()}`, orderId: order.id, productId: productIds[component], qty: D(qty), status: 'NEW' } })
+  const returned = async (...layers: string[]) => {
+    const out: Record<string, number> = {}
+    for (const layer of layers) out[layer] = Number((await getReturnedQtyForCostLayer(tx, layerIds[layer])).toString())
+    return out
+  }
+  return { log, returned, orderId: order.id as string, productIds, layerIds }
+}
+
+test('[db] a KIT refund: the proof is per component, so a logged component return counts as returned on the component layer (component units, not kit units)', { skip }, async () => {
+  await withRollback(async (tx) => {
+    // One kit refunded, the kit holds 2 of component C: the refund line is the kit (qty 1), its snapshot and its return document are component units (2).
+    const fx = await build(tx, { products: { LC: ['c'] }, lines: [{ productKey: 'kit', qty: 1, snapshot: [{ layer: 'LC', qty: 2, source: 'shipment' }], rows: [{ component: 'c', qty: 2 }] }] })
+    assert.deepEqual(await fx.returned('LC'), { LC: 0 }, 'nothing logged: the customer keeps the kit')
+    await fx.log('c', 1)
+    assert.deepEqual(await fx.returned('LC'), { LC: 1 })
+    await fx.log('c', 1)
+    assert.deepEqual(await fx.returned('LC'), { LC: 2 }, 'both component units are back: the whole snapshot counts, not 2 * 2')
+    await fx.log('c', 5)
+    assert.deepEqual(await fx.returned('LC'), { LC: 2 }, 'a surplus log proves nothing beyond the refunded units')
+  })
+})
+
+test('[db] a partly shipped line: shipped units are counted by the proof, unshipped allocation entries count in full and are never scaled', { skip }, async () => {
+  await withRollback(async (tx) => {
+    // Line of 5: 3 shipped (layer L1, the return document covers these 3), 2 never shipped (allocation entry on L2).
+    const fx = await build(tx, { products: { L1: ['p'], L2: ['p'] }, lines: [{ productKey: 'p', qty: 5, snapshot: [{ layer: 'L1', qty: 3, source: 'shipment' }, { layer: 'L2', qty: 2, source: 'allocation' }], rows: [{ component: 'p', qty: 3 }] }] })
+    assert.deepEqual(await fx.returned('L1', 'L2'), { L1: 0, L2: 2 }, 'nothing proven: the shipped units are not back, the unshipped ones never left')
+    await fx.log('p', 1)
+    assert.deepEqual(await fx.returned('L1', 'L2'), { L1: 1, L2: 2 })
+    await fx.log('p', 2)
+    assert.deepEqual(await fx.returned('L1', 'L2'), { L1: 3, L2: 2 }, 'all 3 shipped units back count 3 (not 1.8), the unshipped 2 stay 2 (not 1.2)')
+  })
+})
+
+test('[db] one proven unit is counted ONCE across the layers: two lines of one product on different layers, and one line spread over two layers', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await build(tx, {
+      products: { L1: ['p'], L2: ['p'], L3: ['q'], L4: ['q'] },
+      lines: [
+        { productKey: 'p', qty: 1, snapshot: [{ layer: 'L1', qty: 1, source: 'shipment' }], rows: [{ component: 'p', qty: 1 }] },
+        { productKey: 'p', qty: 1, snapshot: [{ layer: 'L2', qty: 1, source: 'shipment' }], rows: [{ component: 'p', qty: 1 }] },
+        { productKey: 'q', qty: 2, snapshot: [{ layer: 'L3', qty: 1, source: 'shipment' }, { layer: 'L4', qty: 1, source: 'shipment' }], rows: [{ component: 'q', qty: 2 }] },
+      ],
+    })
+    await fx.log('p', 1)
+    await fx.log('q', 1)
+    const one = await fx.returned('L1', 'L2', 'L3', 'L4')
+    assert.equal(one.L1 + one.L2, 1, 'one proven unit of p is one returned unit across both layers, not one per layer')
+    assert.equal(one.L3 + one.L4, 1, 'one proven unit of q across its line\'s two layers is one unit')
+    await fx.log('p', 1)
+    await fx.log('q', 1)
+    assert.deepEqual(await fx.returned('L1', 'L2', 'L3', 'L4'), { L1: 1, L2: 1, L3: 1, L4: 1 })
   })
 })

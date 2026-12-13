@@ -43,7 +43,9 @@ test('physicalReturnProof: refund alone, other warehouse, quarantine, restock, M
 /** An in-memory client whose finders HONOUR the where clauses the proof reader sends (a double that ignored them would pass vacuously). */
 function proofClient(data: {
   inbox: Array<{ orderId: string; productId: string; qty: number | null; status?: string; erasedAt?: Date | null }>
-  refunds: Array<{ id: string; orderId: string; createdAt: Date; returnWarehouseId: string | null; chargeback?: boolean; deletedAt?: Date | null; lines: Array<{ productId: string; qty: number }> }>
+  refunds: Array<{ id: string; orderId: string; createdAt: Date; returnWarehouseId: string | null; chargeback?: boolean; deletedAt?: Date | null; lines?: Array<{ productId: string; qty: number }> }>
+  /** The RETURN_INBOUND movements the refunds booked (COMPONENT units: a kit refund's line names the kit, its movements the components). */
+  movements?: Array<{ referenceId: string; productId: string; qty: number; toWarehouseId: string | null; type?: string; referenceType?: string }>
   warehouses: Array<{ id: string; code: string; name: string; type: string }>
 }) {
   return {
@@ -59,12 +61,18 @@ function proofClient(data: {
     },
     salesOrderRefund: {
       findUnique: async ({ where }: { where: { id: string } }) => data.refunds.find((refund) => refund.id === where.id) ?? null,
-      findMany: async ({ where }: { where: { orderId: string; deletedAt: null; returnWarehouseId: { not: null }; chargeback: boolean; id?: { not: string }; createdAt?: { lt: Date }; lines: { some: { productId: { in: string[] } } } } }) =>
+      findMany: async ({ where }: { where: { orderId: string; deletedAt: null; returnWarehouseId: { not: null }; chargeback: boolean; id?: { not: string }; createdAt?: { lt: Date } } }) =>
         data.refunds
           .filter((refund) => refund.orderId === where.orderId && (refund.deletedAt ?? null) === where.deletedAt && refund.returnWarehouseId !== null
-            && (refund.chargeback ?? false) === where.chargeback && (!where.id || refund.id !== where.id.not) && (!where.createdAt || refund.createdAt < where.createdAt.lt)
-            && refund.lines.some((line) => where.lines.some.productId.in.includes(line.productId)))
-          .map((refund) => ({ returnWarehouseId: refund.returnWarehouseId, lines: refund.lines })),
+            && (refund.chargeback ?? false) === where.chargeback && (!where.id || refund.id !== where.id.not) && (!where.createdAt || refund.createdAt < where.createdAt.lt))
+          .map((refund) => ({ id: refund.id, returnWarehouseId: refund.returnWarehouseId })),
+    },
+    stockMovement: {
+      findMany: async ({ where }: { where: { type: string; referenceType: string; referenceId: { in: string[] }; productId: { in: string[] } } }) =>
+        (data.movements ?? [])
+          .filter((m) => (m.type ?? 'RETURN_INBOUND') === where.type && (m.referenceType ?? 'SalesOrderRefund') === where.referenceType
+            && where.referenceId.in.includes(m.referenceId) && where.productId.in.includes(m.productId))
+          .map((m) => ({ productId: m.productId, qty: m.qty, toWarehouseId: m.toWarehouseId, referenceId: m.referenceId })),
     },
   }
 }
@@ -79,6 +87,7 @@ test('quantity-aware rule (c): one logged unit proves ONE refunded unit, not eve
       { id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
       { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
     ],
+    movements: [{ referenceId: 'r1', productId: 'p', qty: 1, toWarehouseId: std.id }, { referenceId: 'r2', productId: 'p', qty: 1, toWarehouseId: std.id }],
     warehouses: [std, qua],
   })
   const judge = (refundId: string, qty: number) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId: std.id, productIds: ['p'], quantities: new Map([['p', qty]]), refundId })
@@ -98,6 +107,11 @@ test('quantity-aware rule (c): a refund booked into a proof warehouse leaves the
       { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, chargeback: true, lines: [{ productId: 'p', qty: 1 }] },
       { id: 'r3', orderId: 'o', createdAt: d(3), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
     ],
+    movements: [
+      { referenceId: 'r1', productId: 'p', qty: 1, toWarehouseId: qua.id },
+      { referenceId: 'r2', productId: 'p', qty: 1, toWarehouseId: std.id },
+      { referenceId: 'r3', productId: 'p', qty: 1, toWarehouseId: std.id },
+    ],
     warehouses: [std, qua],
   })
   const judge = (refundId: string, qty: number, warehouseId = std.id) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId, productIds: ['p'], quantities: new Map([['p', qty]]), refundId })
@@ -105,4 +119,35 @@ test('quantity-aware rule (c): a refund booked into a proof warehouse leaves the
   assert.deepEqual((await judge('r3', 2)).unproven, [])
   assert.deepEqual((await judge('r3', 3)).unproven, ['p'])
   assert.equal((await judge('r3', 99, qua.id)).proven.get('p'), 'quarantine_booking', 'a quarantine booking proves the whole product whatever the log holds')
+})
+
+test('quantity-aware rule (c) counts released units in COMPONENT terms: an earlier KIT refund draws on the log through its component movements', async () => {
+  // R1 refunded 1 kit K (component C x2) and restocked into an ordinary warehouse; the refund line names the kit, the movement the component.
+  const client = proofClient({
+    inbox: [{ orderId: 'o', productId: 'c', qty: 2 }],
+    refunds: [
+      { id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: std.id, lines: [{ productId: 'kit', qty: 1 }] },
+      { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, lines: [{ productId: 'kit', qty: 1 }] },
+    ],
+    movements: [{ referenceId: 'r1', productId: 'c', qty: 2, toWarehouseId: std.id }, { referenceId: 'r2', productId: 'c', qty: 2, toWarehouseId: std.id }],
+    warehouses: [std, qua],
+  })
+  const judge = (refundId: string) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId: std.id, productIds: ['c'], quantities: new Map([['c', 2]]), refundId })
+  assert.deepEqual((await judge('r1')).unproven, [], 'the logged component units cover the first kit refund')
+  assert.deepEqual((await judge('r2')).unproven, ['c'], 'the first kit refund already drew on them: the second kit is not proven')
+})
+
+test('quantity-aware rule (c): units a refund never booked back (no movement) release nothing from the log', async () => {
+  // R1 refunded 5 unshipped units (a cancellation, nothing booked); the customer returned 2 shipped units (logged 2): R2 of 2 units is proven.
+  const client = proofClient({
+    inbox: [{ orderId: 'o', productId: 'p', qty: 2 }],
+    refunds: [
+      { id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 5 }] },
+      { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 2 }] },
+    ],
+    movements: [{ referenceId: 'r2', productId: 'p', qty: 2, toWarehouseId: std.id }],
+    warehouses: [std, qua],
+  })
+  const split = await splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId: std.id, productIds: ['p'], quantities: new Map([['p', 2]]), refundId: 'r2' })
+  assert.deepEqual(split.unproven, [])
 })

@@ -65,7 +65,7 @@ export function physicalReturnProof(input: {
   return { proven: false, basis: null }
 }
 
-type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'> & Partial<Pick<Prisma.TransactionClient, 'salesOrderRefund'>>
+type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'> & Partial<Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'stockMovement'>>
 
 /** Rule (c), the row filter: a returns-inbox row is a logged return when it is not erased and not dismissed. Every reader uses this. */
 export const LOGGED_WMS_RETURN_ROW_FILTER = { erasedAt: null, status: { not: 'DISMISSED' } } as const
@@ -103,7 +103,8 @@ export async function productsWithLoggedWmsReturn(
  * already drew on it? A logged return of 1 unit proves ONE refunded unit, not every later refunded unit of the product on the order.
  *
  * pool     = the quantity of the logged (non-erased, non-dismissed) returns-inbox rows for the order and product (a row with no quantity counts 1).
- * released = the units of the order's OTHER earlier refunds of that product that claimed a return into a warehouse that does not prove by itself
+ * released = the units the order's OTHER earlier refunds actually BOOKED BACK (their RETURN_INBOUND movements, which are in COMPONENT units, so a
+ *            kit refund counts its components and an unshipped or never-returned unit counts nothing) into a warehouse that does not prove by itself
  *            (a refund booked into quarantine or a RESTOCK-type warehouse proves on its own booking and leaves the log alone). A refund draws on
  *            the log whether or not it was offered to backorders, so the count is conservative: erring towards "not proven" only holds
  *            backorders back, never releases goods that are not here.
@@ -126,7 +127,7 @@ export async function loggedWmsReturnUnitsAvailable(
     pool.set(row.productId, (pool.get(row.productId) ?? toDecimal(0)).add(row.qty == null ? toDecimal(1) : toDecimal(row.qty as DecimalInput)))
   }
   const released = new Map<string, Decimal>()
-  if (client.salesOrderRefund && pool.size > 0) {
+  if (client.salesOrderRefund && client.stockMovement && pool.size > 0) {
     const self = params.excludeRefundId
       ? await client.salesOrderRefund.findUnique({ where: { id: params.excludeRefundId }, select: { createdAt: true } })
       : null
@@ -138,18 +139,23 @@ export async function loggedWmsReturnUnitsAvailable(
         chargeback: false,
         ...(params.excludeRefundId ? { id: { not: params.excludeRefundId } } : {}),
         ...(self ? { createdAt: { lt: self.createdAt } } : {}),
-        lines: { some: { productId: { in: ids } } },
       },
-      select: { returnWarehouseId: true, lines: { where: { productId: { in: ids } }, select: { productId: true, qty: true } } },
+      select: { id: true, returnWarehouseId: true },
     })
     const warehouseIds = [...new Set(refunds.flatMap((refund) => (refund.returnWarehouseId ? [refund.returnWarehouseId] : [])))]
     const warehouses = warehouseIds.length === 0 ? [] : await client.warehouse.findMany({ where: { id: { in: warehouseIds } }, select: { id: true, code: true, name: true, type: true } })
     const provesItself = new Set(warehouses.filter((warehouse) => warehouseBookingProofBasis(warehouse) != null).map((warehouse) => warehouse.id))
-    for (const refund of refunds) {
-      if (!refund.returnWarehouseId || provesItself.has(refund.returnWarehouseId)) continue
-      for (const line of refund.lines) {
-        if (!line.productId) continue
-        released.set(line.productId, (released.get(line.productId) ?? toDecimal(0)).add(toDecimal(line.qty as DecimalInput)))
+    const releasingRefundIds = refunds.filter((refund) => refund.returnWarehouseId && !provesItself.has(refund.returnWarehouseId)).map((refund) => refund.id)
+    if (releasingRefundIds.length > 0) {
+      const movements = await client.stockMovement.findMany({
+        where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: releasingRefundIds }, productId: { in: ids } },
+        select: { productId: true, qty: true, toWarehouseId: true, referenceId: true },
+      })
+      const warehouseByRefund = new Map(refunds.map((refund) => [refund.id, refund.returnWarehouseId]))
+      for (const movement of movements) {
+        // Only the booking into the warehouse the refund claimed (a later move of the units elsewhere is not a second return).
+        if (movement.toWarehouseId !== warehouseByRefund.get(movement.referenceId ?? '')) continue
+        released.set(movement.productId, (released.get(movement.productId) ?? toDecimal(0)).add(toDecimal(movement.qty as DecimalInput)))
       }
     }
   }
