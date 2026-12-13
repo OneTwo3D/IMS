@@ -15,3 +15,25 @@ export async function isParallelDraftInvoiceEnabled(): Promise<boolean> {
 export async function readParallelDraftPrefix(): Promise<string> {
   return resolveParallelDraftPrefix(await getSettingValue(PARALLEL_DRAFT_PREFIX_KEY))
 }
+
+/**
+ * THE SWITCH AS THE ENQUEUE ASKS IT: remembered for a few seconds, so that with the switch OFF (the state nearly every installation is in) a sales-invoice enqueue does not spend a
+ * settings read on a feature that is not in use. Only the ENQUEUE uses this; every boundary that can SEND a draft (the claim, the delivery hold, the retirement sweep) reads
+ * {@link isParallelDraftInvoiceEnabled} fresh. A stale answer here costs at most one extra shadow, or one extra draft that the claim boundary then refuses or retires, for the
+ * length of the window; it can never send anything.
+ */
+export const PARALLEL_DRAFT_SWITCH_ENQUEUE_TTL_MS = 10_000
+let enqueueSwitch: { value: boolean; at: number } | null = null
+
+export async function isParallelDraftInvoiceEnabledForEnqueue(now: () => number = Date.now): Promise<boolean> {
+  const at = now()
+  if (enqueueSwitch && at - enqueueSwitch.at >= 0 && at - enqueueSwitch.at < PARALLEL_DRAFT_SWITCH_ENQUEUE_TTL_MS) return enqueueSwitch.value
+  const value = await isParallelDraftInvoiceEnabled()
+  enqueueSwitch = { value, at }
+  return value
+}
+
+/** Forget the remembered answer (a settings write that flips the switch, and tests). */
+export function resetParallelDraftSwitchEnqueueCache(): void {
+  enqueueSwitch = null
+}

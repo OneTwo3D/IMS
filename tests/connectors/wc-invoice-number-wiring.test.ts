@@ -403,7 +403,7 @@ test('the recorded attempt reaches the decision as MESSAGE material and nothing 
   // The name and the parameter are both gone; what remains may only be quoted back to an operator.
   const body = ownershipFenceBody()
   assert.ok(
-    body.includes('decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel, ...(isParallelDraftSyncRow({ payload }) ? { draft: true } : {}) })'),
+    body.includes('decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel, ...(isDraftRow ? { draft: true, ...(draftOwnership ? { draftOwnership } : {}) } : {}) })'),
     'the fence must pass the recorded attempt under its honest name',
   )
   assert.ok(!body.includes('ownClaimInvoiceNumber'), 'no parameter may claim the attempt proves ownership')
