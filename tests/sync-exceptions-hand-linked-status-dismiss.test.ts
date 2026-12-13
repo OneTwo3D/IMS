@@ -20,6 +20,10 @@ function matches(row: Row, where: Record<string, unknown>): boolean {
   return Object.entries(where).every(([key, want]) => {
     const have = row[key]
     if (want && typeof want === 'object' && 'in' in (want as object)) return ((want as { in: unknown[] }).in).includes(have)
+    if (want && typeof want === 'object' && 'path' in (want as object)) {
+      const w = want as { path: string[]; equals: unknown }
+      return w.path.reduce<unknown>((acc, k) => (acc && typeof acc === 'object' ? (acc as Record<string, unknown>)[k] : undefined), have) === w.equals
+    }
     return have === want
   })
 }
@@ -40,7 +44,7 @@ const fakeDb = {
   shoppingSyncLog: logTable,
   shoppingOrderLink: { findUnique: async () => ({ orderId: 'so-hand', handLinked: true }) },
   wmsOrderPushLink: { findUnique: async () => pushLink },
-  $transaction: async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask }),
+  $transaction: async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask, wmsOrderPushLink: fakeDb.wmsOrderPushLink }),
 }
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
 mock.module('@/lib/auth/server', {
@@ -140,6 +144,75 @@ test('an order ALREADY IN THE WAREHOUSE raises an operator task (never an automa
   reset()
   await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
   assert.equal(tasks.length, 0)
+})
+
+const pushLinkRow = (over: Record<string, unknown>) => ({ connector: 'mintsoft', externalOrderId: null, externalOrderNumber: null, state: 'PENDING_CREATE', lastAttemptAt: null, dispatchedCallFloor: 0, pushedAt: null, cancelledAt: null, order: { orderNumber: 'SO-9' }, ...over })
+
+test('every push state except "never sent" counts as possibly in the warehouse: a create in flight, DEAD_LETTER, AMBIGUOUS, HELD raise the task; queued/never-dispatched, no-remote-call and cancelled do not', async () => {
+  const { surfaceHandLinkedWooStatusChange } = await import('../lib/connectors/woocommerce/sync/hand-link.ts')
+  const cases: Array<[string, Record<string, unknown> | null, boolean]> = [
+    ['no link', null, false],
+    ['queued, never dispatched', pushLinkRow({}), false],
+    ['create in flight (dispatch stamp)', pushLinkRow({ lastAttemptAt: new Date() }), true],
+    ['validation failed, nothing sent', pushLinkRow({ state: 'VALIDATION_FAILED' }), false],
+    ['validation failed after a remote attempt', pushLinkRow({ state: 'VALIDATION_FAILED', dispatchedCallFloor: 2 }), true],
+    ['cancelled before any create', pushLinkRow({ state: 'CANCELLED', cancelledAt: new Date() }), false],
+    ['dead letter', pushLinkRow({ state: 'DEAD_LETTER', dispatchedCallFloor: 1, externalOrderId: 'M-3' }), true],
+    ['ambiguous create', pushLinkRow({ state: 'AMBIGUOUS_CREATE' }), true],
+    ['held with a warehouse order', pushLinkRow({ state: 'HELD', externalOrderId: 'M-4', pushedAt: new Date() }), true],
+    ['held, cancelled, never created', pushLinkRow({ state: 'HELD', cancelledAt: new Date() }), false],
+    ['synced', pushLinkRow({ state: 'SYNCED', externalOrderId: 'M-5', pushedAt: new Date() }), true],
+  ]
+  for (const [name, link, expectTask] of cases) {
+    reset()
+    pushLink = link
+    await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
+    assert.equal(tasks.length, expectTask ? 1 : 0, name)
+    assert.equal((open()[0].payload as { inWarehouse: boolean }).inWarehouse, expectTask, name)
+  }
+})
+
+test('RACE: a row written while the create was not yet in the warehouse raises the task when the SAME status is surfaced again after the order got there, once', async () => {
+  reset()
+  const { surfaceHandLinkedWooStatusChange } = await import('../lib/connectors/woocommerce/sync/hand-link.ts')
+  await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
+  assert.equal(tasks.length, 0)
+  assert.equal(open().length, 1)
+  pushLink = pushLinkRow({ state: 'SYNCED', externalOrderId: 'M-9', pushedAt: new Date() })
+  assert.equal(await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' }), true)
+  assert.equal(tasks.length, 1, 'the task is raised now')
+  assert.equal(open().length, 1, 'still one open row')
+  assert.equal((open()[0].payload as { inWarehouse: boolean }).inWarehouse, true)
+  assert.match(String(open()[0].errorMessage), /ALREADY IN THE WAREHOUSE/)
+  await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
+  assert.equal(tasks.length, 1, 'not raised a second time')
+})
+
+test('the hand-linked task has its own reason and wording (not "cancel not honoured") and never names the warehouse vendor', async () => {
+  reset()
+  pushLink = pushLinkRow({ state: 'SYNCED', externalOrderId: 'M-9', pushedAt: new Date() })
+  const { surfaceHandLinkedWooStatusChange } = await import('../lib/connectors/woocommerce/sync/hand-link.ts')
+  await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
+  assert.equal(tasks[0].reason, 'HAND_LINKED_WC_CANCEL')
+  const { WMS_OPERATOR_TASK_REASON_LABELS } = await import('../lib/domain/wms/operator-tasks.ts')
+  const label = WMS_OPERATOR_TASK_REASON_LABELS.HAND_LINKED_WC_CANCEL
+  assert.match(label, /Cancelled in WooCommerce after it was sent to the warehouse: stop it in the warehouse system/)
+  assert.doesNotMatch(label + String(tasks[0].queryText), /mintsoft/i)
+  assert.notEqual(label, WMS_OPERATOR_TASK_REASON_LABELS.CANCEL_NOTICE)
+})
+
+test('a later delivery with an ordinary status CLEARS a "not verified" hold but leaves a real cancel row', async () => {
+  reset()
+  const { surfaceHandLinkedWooStatusChange, writeHandLinkedStatusRow } = await import('../lib/connectors/woocommerce/sync/hand-link.ts')
+  const tx = { $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask, wmsOrderPushLink: fakeDb.wmsOrderPushLink }
+  await writeHandLinkedStatusRow(tx as never, { orderId: 'so-hand', externalOrderId: '920', label: 'WooCommerce order 920', kind: 'unverified', status: 'unverified' })
+  assert.equal(open().length, 1)
+  assert.equal(await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'processing' }), false)
+  assert.equal(open().length, 0, 'the unverified hold is gone')
+  await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
+  assert.equal(open().length, 1)
+  await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'processing' })
+  assert.equal(open().length, 1, 'a real cancel row is left for an operator')
 })
 
 test('Mark handled refuses a row of another family (an edit-drift row) and an already handled row, and changes nothing', async () => {
