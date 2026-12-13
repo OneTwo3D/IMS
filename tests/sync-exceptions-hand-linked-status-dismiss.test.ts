@@ -35,11 +35,12 @@ const logTable = {
   updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
     const hit = logs.filter((r) => matches(r, where)); hit.forEach((r) => Object.assign(r, data)); return { count: hit.length }
   },
+  delete: async ({ where }: { where: { id: string } }) => { logs.splice(logs.findIndex((r) => r.id === where.id), 1) },
   deleteMany: async ({ where }: { where: Record<string, unknown> }) => {
     const hit = logs.filter((r) => matches(r, where)); for (const r of hit) logs.splice(logs.indexOf(r), 1); return { count: hit.length }
   },
 }
-const wmsOperatorTask = { createMany: async ({ data }: { data: Row[] }) => { tasks.push(...data); return { count: data.length } } }
+const wmsOperatorTask = { findMany: async () => [] as Row[], update: async () => ({}), createMany: async ({ data }: { data: Row[] }) => { tasks.push(...data); return { count: data.length } } }
 const fakeDb = {
   shoppingSyncLog: logTable,
   shoppingOrderLink: { findUnique: async () => ({ orderId: 'so-hand', handLinked: true }) },
@@ -201,13 +202,19 @@ test('the hand-linked task has its own reason and wording (not "cancel not honou
   assert.notEqual(label, WMS_OPERATOR_TASK_REASON_LABELS.CANCEL_NOTICE)
 })
 
-test('a later delivery with an ordinary status CLEARS a "not verified" hold but leaves a real cancel row', async () => {
+test('a later delivery with an ordinary status that is provably NEWER clears a "not verified" hold, but not a stale, undated, refunded, failed or trash one, and never a real cancel row', async () => {
   reset()
   const { surfaceHandLinkedWooStatusChange, writeHandLinkedStatusRow } = await import('../lib/connectors/woocommerce/sync/hand-link.ts')
   const tx = { $queryRaw: async () => [], shoppingSyncLog: logTable, wmsOperatorTask, wmsOrderPushLink: fakeDb.wmsOrderPushLink }
   await writeHandLinkedStatusRow(tx as never, { orderId: 'so-hand', externalOrderId: '920', label: 'WooCommerce order 920', kind: 'unverified', status: 'unverified' })
   assert.equal(open().length, 1)
+  const future = new Date(Date.now() + 3_600_000).toISOString().replace(/Z$/, '')
+  const past = new Date(Date.now() - 3_600_000).toISOString().replace(/Z$/, '')
   assert.equal(await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'processing' }), false)
+  assert.equal(await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'processing', date_modified_gmt: past }), false)
+  for (const status of ['refunded', 'failed', 'trash']) await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status, date_modified_gmt: future })
+  assert.equal(open().length, 1, 'undated, stale and non-clearing deliveries leave the hold')
+  assert.equal(await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'processing', date_modified_gmt: future }), false)
   assert.equal(open().length, 0, 'the unverified hold is gone')
   await surfaceHandLinkedWooStatusChange({ id: 920, number: '920', status: 'cancelled' })
   assert.equal(open().length, 1)

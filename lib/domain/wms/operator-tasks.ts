@@ -65,6 +65,8 @@ export type WmsOperatorTaskPayload = {
   /** Partial-removal check: the link to settle and the lines that must all be gone first. */
   linkId?: string
   items?: WmsOperatorTaskLine[]
+  /** A hand-linked order cancelled or withdrawn in WooCommerce: what the task is about, and whether the warehouse order id was still unknown when it was raised (the id is then the IMS order id, a placeholder). */
+  handLinked?: { kind: 'cancelled' | 'withdrawal'; wcOrderId: string; fingerprint: string; warehouseIdUnknown: boolean }
   /** Merge candidate: the orders of the group (IMS and warehouse numbers only). */
   members?: Array<{ orderId: string; orderNumber: string | null; externalOrderNumber: string }>
   /** Merge hold: the group this task is about (so a later retry can re-word it), its warnings, and for an unsettled-hold task which case it is. */
