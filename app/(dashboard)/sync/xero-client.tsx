@@ -59,6 +59,7 @@ import { describeDocumentIdClaim, describeLedgerStanding, documentIdText } from 
 import { SettleSyncRowControl } from './settle-sync-row-control'
 import { LedgerCheckControl } from './ledger-check-control'
 import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-control'
+import { ResolveReliefControl } from './resolve-relief-control'
 import { isJournalPayloadSyncType } from '@/lib/domain/accounting/journal-account-nets'
 import { offersOperatorLedgerCheck } from '@/lib/domain/accounting/operator-ledger-check-offer'
 
@@ -1416,6 +1417,10 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                                   observed={{ status: log.status, attemptRevision: log.attemptRevision ?? 0, externalTransactionId: log.externalTransactionId, settlementBasis: log.settlementBasis }}
                                   onConfirmed={() => router.refresh()}
                                 />
+                              )}
+                              {/* A cancelled Group B relief journal that cannot say whether it posted keeps a fully refunded order's Allocated Inventory credit withheld: an administrator decides it here. */}
+                              {log.type === 'DAILY_BATCH_GROUP_B' && log.status !== 'FAILED' && log.status !== 'PENDING' && log.status !== 'PROCESSING' && (standing.standing === 'UNKNOWN' || standing.standing === 'SHADOW_NOT_SENT_BY_IMS' || standing.standing === 'ASSERTED_NOT_POSTED') && (
+                                <ResolveReliefControl journals={[{ syncLogId: log.id, standing: standing.standing }]} onResolved={() => router.refresh()} />
                               )}
                               {settlementApplies && (
                                 <SettleSyncRowControl
