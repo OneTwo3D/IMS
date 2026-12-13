@@ -10,7 +10,9 @@ import { PURCHASE_EVENT_FX_STEPS_COMPLETE, PURCHASE_EVENT_FX_SWITCH_KEY } from '
  * and the order page's prepayment panel.
  *
  * THE INTERLOCK, ON READ TOO: while `PURCHASE_EVENT_FX_STEPS_COMPLETE` is false the switch reads OFF whatever is stored, so a value written around the
- * turn-on refusal (a database edit, a restore) cannot put a half-installed policy into effect.
+ * turn-on refusal (a database edit, a restore) cannot put a half-installed policy into effect. The interlock is now released (true), so a stored `true` DOES
+ * read as on here; the turn-on checks therefore also run when `settings:set` re-asserts `true` over a stored `true` (scripts/settings-cli.ts), and
+ * a stored `true` written around the CLI must be reset with `settings:set --value false` before the switch is relied on.
  */
 type SettingReadClient = { setting: { findUnique(args: { where: { key: string }; select: { value: true } }): Promise<{ value: string } | null> } }
 

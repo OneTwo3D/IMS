@@ -293,12 +293,12 @@ test('purchase_event_fx_rates_enabled: off by default and ADMIN; its account key
   const reader = (value: string | null) => ({ setting: { findUnique: async () => (value === null ? null : { value }) } })
   assert.equal(await isPurchaseEventFxEnabled(reader(null)), false)
   for (const off of ['false', 'TRUE', '1', ' true']) assert.equal(await isPurchaseEventFxEnabled(reader(off)), false, off)
-  // The interlock applies on READ too: while the last step is not installed the switch reads off even when stored 'true'.
-  assert.equal(await isPurchaseEventFxEnabled(reader('true')), false, 'interlock not complete: off')
+  // The interlock is released: a stored 'true' reads on. A build before the release (the override) reads off whatever is stored.
+  assert.equal(await isPurchaseEventFxEnabled(reader('true')), true)
   const { setPurchaseEventFxStepsCompleteForTests } = await import('../lib/domain/purchasing/purchase-event-fx-settings')
-  setPurchaseEventFxStepsCompleteForTests(true)
+  setPurchaseEventFxStepsCompleteForTests(false)
   try {
-    assert.equal(await isPurchaseEventFxEnabled(reader('true')), true)
+    assert.equal(await isPurchaseEventFxEnabled(reader('true')), false, 'interlock not complete: off')
   } finally {
     setPurchaseEventFxStepsCompleteForTests(null)
   }
@@ -315,21 +315,41 @@ async function withStepsInstalled<T>(fn: () => Promise<T>): Promise<T> {
   try { return await fn() } finally { def.turnOnBlockedUntil = before }
 }
 
-test('purchase_event_fx_rates_enabled: INTERLOCK (LOW-18): turning it on is refused until step 3 is installed, however well mapped; turning it off is never refused (MUTATION: drop the check or flip the constant => red)', async () => {
+test('purchase_event_fx_rates_enabled: INTERLOCK (LOW-18) released: the switch still defaults off, and turning it on still goes through every other check; with the interlock closed it is refused (MUTATION: drop the check or flip the constant => red)', async () => {
   const { PURCHASE_EVENT_FX_STEPS_COMPLETE } = await import('../lib/domain/settings/system-switches')
-  assert.equal(PURCHASE_EVENT_FX_STEPS_COMPLETE, false, 'step 3 flips this to true; until then the switch cannot be turned on')
+  assert.equal(PURCHASE_EVENT_FX_STEPS_COMPLETE, true, 'the interlock is released; releasing it does not turn the switch on')
+  assert.equal(findSwitch('purchase_event_fx_rates_enabled')!.defaultValue, 'false')
+  // Released: the other checks still run. Unmapped accounts (Xero sync on) refuse; nothing is written.
+  const unmapped = fakeDb({ xero_sync_enabled: 'true' })
+  const refused = await run('set', FX_ON, unmapped)
+  assert.equal(refused.code, 3, refused.out)
+  assert.doesNotMatch(refused.err, /cannot be turned on yet/)
+  assert.equal(unmapped.settings.get('purchase_event_fx_rates_enabled'), undefined)
+  // The bill-writer check still runs (--env-file is mandatory).
   const mapped = fakeDb({ xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' })
-  for (const argv of [FX_ON.slice(0, -2), FX_ON]) {
-    const r = await run('set', argv, mapped)
-    assert.equal(r.code, 3, r.out)
-    assert.match(r.err, /cannot be turned on yet: the last part of step 3 of the per-event purchase FX work/)
-  }
+  const noFile = await run('set', FX_ON_NO_FILE, mapped)
+  assert.equal(noFile.code, 3, noFile.out)
+  assert.match(noFile.err, /--env-file/)
   assert.equal(mapped.settings.get('purchase_event_fx_rates_enabled'), undefined)
-  assert.equal(mapped.audits.length, 0)
-  const syncOff = fakeDb({ xero_sync_enabled: 'false' })
-  assert.equal((await run('set', FX_ON, syncOff)).code, 3, 'not only while Xero sync is on')
+  // A stored 'true' re-asserted without the installation env file meets the check too (it reads as on now, so it must not skip it).
+  const stored = fakeDb({ purchase_event_fx_rates_enabled: 'true', xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' })
+  assert.equal((await run('set', FX_ON_NO_FILE, stored)).code, 3)
+  // Fully satisfied: it goes through, and turning it off is never refused.
+  assert.equal((await run('set', FX_ON, mapped)).code, 0)
+  assert.equal(mapped.settings.get('purchase_event_fx_rates_enabled')?.value, 'true')
   const on = fakeDb({ purchase_event_fx_rates_enabled: 'true' })
   assert.equal((await run('set', ['--key', 'purchase_event_fx_rates_enabled', '--value', 'false', ...SET, '--yes', '--confirm-admin'], on)).code, 0)
+  // The mechanism: with the interlock closed (a build before the release) the turn-on is refused however well mapped.
+  const def = findSwitch('purchase_event_fx_rates_enabled')! as { turnOnBlockedUntil?: { installed: boolean; why: string } }
+  const before = def.turnOnBlockedUntil
+  def.turnOnBlockedUntil = { installed: false, why: before?.why ?? '' }
+  try {
+    const closed = fakeDb({ xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' })
+    const r = await run('set', FX_ON, closed)
+    assert.equal(r.code, 3, r.out)
+    assert.match(r.err, /cannot be turned on yet: the last part of step 3 of the per-event purchase FX work/)
+    assert.equal(closed.settings.get('purchase_event_fx_rates_enabled'), undefined)
+  } finally { def.turnOnBlockedUntil = before }
 })
 
 test('purchase_event_fx_rates_enabled: refused on while Xero sync is on and the realised FX or PPV account is unmapped, in the dry run and with --yes; nothing is written (MUTATION: drop the check => red)', () => withStepsInstalled(async () => {

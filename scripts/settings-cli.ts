@@ -105,7 +105,9 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
       const interlock = await storefrontEmailSwitchOnRefusal(options.interlock)
       if (interlock) { stderr.error(interlock); return 3 }
     }
-    if (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true' && current.stored !== 'true') {
+    // Also when a `true` is already stored: the interlock is released, so a `true` written around this command (a database edit, a restore) reads as on;
+    // re-asserting it here runs the bill-writer check rather than skipping it as a no-op.
+    if (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true') {
       const { purchaseFxSwitchOnRefusal } = await import('@/lib/domain/purchasing/purchase-event-fx-switch-on')
       // Judged on the installation's env file (the one the application's service runs with) only; --env-file is mandatory here.
       let installationEnv: Record<string, string> | null = null
