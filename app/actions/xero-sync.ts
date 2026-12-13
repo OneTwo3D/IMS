@@ -30,6 +30,7 @@ import { syncChartOfAccounts, getXeroTaxRates } from '@/lib/connectors/xero'
 import { syncXeroAccountBalanceSnapshots } from '@/lib/connectors/xero/account-balances'
 import { processPendingXeroSync } from '@/lib/connectors/xero'
 import { getXeroSettings, XERO_SETTING_KEYS, type XeroSettings } from '@/lib/connectors/xero/settings'
+import { storedReverseChargeSalesTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
 import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
@@ -39,6 +40,7 @@ import { getPublicAppUrl } from '@/lib/public-app-url'
 import { getSettingValue, maskSettingSecret, serializeSettingValue } from '@/lib/settings-store'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
 import {
+  REVERSE_CHARGE_TAX_TYPE_KEYS,
   XERO_ACCOUNT_ROLE_KEYS,
   confirmMappingOwnership,
   gateMappingSave,
@@ -226,6 +228,15 @@ export async function saveXeroSettings(
       }
     }
 
+    // The reverse-charge sales tax type is the code a reverse-charge line posts on instead of its taxable code: a taxable one defeats it (Xero would add VAT the reconciliation models at 0%). A CHANGED value must be shown, by the stored Xero list, to be a known, active, 0% revenue type;
+    // an unchanged one (every other save sends it back) and a blank (clearing it) are not judged.
+    const rcSalesKey = 'accounting_reverse_charge_sales_tax_type'
+    const rcSalesNew = typeof data[rcSalesKey] === 'string' ? data[rcSalesKey]!.trim() : ''
+    if (rcSalesNew !== '' && rcSalesNew !== ((await getSettingValue(rcSalesKey)) ?? '').trim()) {
+      const problem = await storedReverseChargeSalesTypeProblem(rcSalesNew)
+      if (problem !== null) return { success: false, error: `The reverse-charge sales tax type was not saved: ${problem}. Choose a zero-rated, active Xero tax type (typically ECOUTPUTSERVICES).` }
+    }
+
     // Don't overwrite secret with masked value
     const entries = Object.entries(data).filter(([k, v]) => {
       if (!XERO_SETTING_KEYS.includes(k)) return false
@@ -248,7 +259,7 @@ export async function saveXeroSettings(
     // and then the rows in one `ORDER BY key` statement — the same order the plugin-selection writers
     // and `queueAccountingSyncTx` already use, because it is the same lock. This transaction holds no
     // other lock before it, so it cannot invert anything.
-    const writesMapping = entries.some(([k]) => XERO_ACCOUNT_ROLE_KEYS.includes(k))
+    const writesMapping = entries.some(([k]) => XERO_ACCOUNT_ROLE_KEYS.includes(k) || (REVERSE_CHARGE_TAX_TYPE_KEYS as readonly string[]).includes(k))
     const refusal = await db.$transaction(async (tx) => {
       await lockAccountingMappingSelection(tx, 'xero')
       // o3d-6thk1: under the SAME lock the binding takes, decide whether this save may proceed (a page

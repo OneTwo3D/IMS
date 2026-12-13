@@ -1,0 +1,108 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { after, mock } from 'node:test'
+import { config } from 'dotenv'
+
+/**
+ * THE REVERSE-CHARGE SALES TAX TYPE SAVE (saveXeroSettings): a taxable code is refused (Xero would add VAT the reconciliation models at 0%), a zero-rated active one is stored and takes ownership of the mapping,
+ * an unchanged value is not re-judged, clearing it is allowed, and a save composed for another organisation's page is refused by the mapping gate.
+ */
+const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
+
+mock.module('@/lib/auth/server', {
+  namedExports: {
+    requirePermission: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+    requireRole: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+    requireFreshPermission: async () => ({ user: { id: 'test-user', role: 'ADMIN' } }),
+    freshAuthFailureResult: () => null,
+  },
+})
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
+
+config({ path: '.env.local', quiet: true })
+config({ quiet: true })
+
+const SWAP_KEY = 'accounting_reverse_charge_sales_tax_type'
+const STAMP_KEY = 'xero_account_mapping_tenant_id'
+const LIST_KEYS = [SWAP_KEY, STAMP_KEY]
+const TENANT = 'tenant-rc-swap-save'
+
+async function loadDeps() {
+  const [{ db }, actions, store, drift] = await Promise.all([
+    import('../../lib/db/index.ts'),
+    import('../../app/actions/xero-sync.ts'),
+    import('../../lib/connectors/xero/tax-rate-store.ts'),
+    import('../../lib/connectors/xero/tax-rate-drift-sweeper.ts'),
+  ])
+  return { db, saveXeroSettings: actions.saveXeroSettings, replaceXeroTaxRateList: store.replaceXeroTaxRateList, stampKey: drift.TAX_RATE_DRIFT_LAST_CHECKED_SETTING }
+}
+type Deps = Awaited<ReturnType<typeof loadDeps>>
+
+const row = (taxType: string, rate: string) => ({ taxType, name: taxType, status: 'ACTIVE' as const, reportTaxType: null, effectiveRate: rate, displayTaxRate: rate, components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } })
+
+async function seed(d: Deps) {
+  await d.db.setting.deleteMany({ where: { key: { in: [...LIST_KEYS, 'xero_sync_enabled'] } } })
+  await d.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
+  await d.db.accountingToken.create({ data: { connector: 'xero', accessToken: 'a', expiresAt: new Date(Date.now() + 3_600_000), tenantId: TENANT, tenantName: `Org ${randomUUID().slice(0, 6)}` } })
+  const now = new Date()
+  await d.db.$transaction(async (tx) => {
+    await d.replaceXeroTaxRateList(tx, { tenantId: TENANT, fetchedAt: now, rows: [row('OUTPUT2', '20.000000'), row('ECOUTPUTSERVICES', '0.000000')] })
+    await tx.setting.upsert({ where: { key: d.stampKey }, create: { key: d.stampKey, value: now.toISOString() }, update: { value: now.toISOString() } })
+  })
+}
+const stored = async (d: Deps, key: string) => (await d.db.setting.findUnique({ where: { key } }))?.value ?? null
+
+after(async () => {
+  if (!RUN) return
+  const d = await loadDeps()
+  await d.db.setting.deleteMany({ where: { key: { in: LIST_KEYS } } })
+  await d.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
+})
+
+test('[rc swap save] a TAXABLE code is refused and nothing is stored', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'OUTPUT2' }, TENANT)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /OUTPUT2 is 20% in Xero, not zero-rated/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+})
+
+test('[rc swap save] a code the stored Xero list does not hold is refused', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'NOSUCHCODE' }, TENANT)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /not in the stored Xero tax-rate list/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+})
+
+test('[rc swap save] a zero-rated active code is stored, and the save takes ownership of the mapping for the bound organisation', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES' }, TENANT)
+  assert.deepEqual(result, { success: true })
+  assert.equal(await stored(d, SWAP_KEY), 'ECOUTPUTSERVICES')
+  assert.equal(await stored(d, STAMP_KEY), TENANT, 'the reverse-charge key counts as a mapping write: the ownership stamp is set')
+})
+
+test('[rc swap save] an UNCHANGED value is not judged again and clearing it is allowed', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  assert.equal((await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES' }, TENANT)).success, true)
+  // The stored list goes stale (the drift job is down): the same value saved again with other settings is not refused.
+  await d.db.setting.deleteMany({ where: { key: d.stampKey } })
+  assert.equal((await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES' }, TENANT)).success, true)
+  assert.equal((await d.saveXeroSettings({ [SWAP_KEY]: '' }, TENANT)).success, true)
+  assert.equal(await stored(d, SWAP_KEY), '')
+})
+
+test('[rc swap save] a save composed for ANOTHER organisation\'s page is refused by the mapping gate and stores nothing', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES' }, 'some-other-tenant')
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /connected Xero organisation changed after this page was loaded/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+})

@@ -810,11 +810,12 @@ test('[eu vat] the reverse-charge flag flips with a reverse-charge setting in fo
   assert.match(after.errorMessage ?? '', /line 1: the resolved tax rate and type changed from .*OUTPUT2.* to .*ECOUTPUTSERVICES/)
 })
 
-test('[eu vat] the reverse-charge SALES tax type SETTING changes while the hold waits: refused', { skip }, async (t) => {
+test('[eu vat] the reverse-charge SALES tax type is SET while a TREATED hold with no reverse-charge line waits: the setting decides nothing for it, so it is RELEASED (not order_changed)', { skip }, async (t) => {
   const { after, rows } = await domesticHold(t, false, async () => { rcSetting = 'ECOUTPUTSERVICES' })
-  assert.equal(rows.length, 0)
-  assert.equal(after.status, 'PENDING')
-  assert.match(after.errorMessage ?? '', /the reverse-charge sales tax type setting changed from "" to "ECOUTPUTSERVICES"/)
+  assert.equal(after.status, 'SYNCED', `released (${after.errorMessage ?? 'no message'})`)
+  assert.equal(rows.length, 1)
+  assert.deepEqual((rows[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['OUTPUT2'], 'a non-reverse-charge line is not touched by the setting')
+  assert.doesNotMatch(after.errorMessage ?? '', /changed/)
 })
 
 test('[eu vat] the mapped rate is made INACTIVE (archived) while the hold waits: refused', { skip }, async (t) => {
@@ -854,7 +855,392 @@ test('[eu vat] an UNTREATED hold: the reverse-charge setting and flag change so 
   assert.equal(await db.accountingSyncLog.count({ where: { type: 'SALES_INVOICE', referenceId: orderId } }), 0)
   const after = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
   assert.equal(after.status, 'PENDING')
-  assert.match(after.errorMessage ?? '', /line 1: the parked tax type is OUTPUT2, the order's line now resolves to ECOUTPUTSERVICES/)
+  // The flag flip with a taxed order: the line is re-typed to the swap (the data say it is what a fresh import would send), and the document's total then no longer reproduces the order's, which is still an order change.
+  assert.match(after.errorMessage ?? '', /order changed after it was held[\s\S]*needs its invoice rebuilt/)
+})
+
+// ---- a reverse-charge line with the reverse-charge sales tax type EMPTY: the invoice is held with the setting named, never posted on the taxable code ----
+type RcCountry = 'GB' | 'DE'
+/** A reverse-charge order: the goods and the shipping carry NO tax (WooCommerce charged none), the rate they name is flagged reverse-charge, base type OUTPUT2. DE adds the B2B VAT-exempt flag the EU treatment re-types on. */
+function rcPayload(externalId: number, wcRateId: number, country: RcCountry, meta: Meta) {
+  const address = country === 'GB' ? GB_ADDRESS : ADDRESS
+  return {
+    ...payload(externalId, wcRateId, meta), billing: address, shipping: address,
+    line_items: [{ id: 1, name: 'Widget', product_id: 1, variation_id: 0, quantity: 1, tax_class: '', subtotal: '100.00', subtotal_tax: '0.00', total: '100.00', total_tax: '0.00', sku: `NOSKU-${externalId}`, price: 100, taxes: [{ id: wcRateId, total: '0.00', subtotal: '0.00' }], meta_data: [] }],
+    fee_lines: [],
+    tax_lines: [{ id: 21, rate_code: `${country}-RC-1`, rate_id: wcRateId, label: 'Reverse charge', compound: false, tax_total: '0.00', shipping_tax_total: '0.00', meta_data: [] }],
+    shipping_lines: [{ id: 31, method_title: 'Flat', method_id: 'flat_rate', total: '10.00', total_tax: '0.00', taxes: [{ id: wcRateId, total: '0.00' }], meta_data: [] }],
+    total: '110.00', total_tax: '0.00', shipping_tax: '0.00',
+  }
+}
+async function seedRc(db: Awaited<ReturnType<typeof loadDb>>, wcRateId: number, country: RcCountry) {
+  const rate = await db.taxRate.create({ data: { name: `${country} RC ${randomUUID()}`, rate: 0, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', reverseCharge: true, countryCode: country, taxCategory: 'STANDARD', active: true } })
+  await db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: String(wcRateId), externalName: 'RC', externalCountry: country, externalRatePct: 0, taxRateId: rate.id } })
+  const warehouse = await db.warehouse.create({ data: { code: `RC-${randomUUID().slice(0, 8)}`, name: 'Reverse-charge swap test warehouse', syncToStore: true, availableForSale: true } })
+  if (country === 'DE') await seedXeroList(db, {})
+  return { rate, warehouse }
+}
+async function rcOrder(t: test.TestContext, country: RcCountry, setting: string, numbered: boolean, mutate?: (p: ReturnType<typeof rcPayload>) => void) {
+  const db = await loadDb()
+  await mockAccounting()
+  switchOn = true
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { heldSalesInvoiceQueueWhere } = await import('@/lib/connectors/woocommerce/sync/held-sales-invoice')
+  const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
+  const externalId = Math.floor(Math.random() * 2_000_000_000)
+  const ctx = await seedRc(db, wcRateId, country)
+  t.after(async () => { switchOn = false; rcSetting = ''; await cleanup(db, externalId, ctx) })
+  const meta: Meta = [{ id: 2, key: 'is_vat_exempt', value: country === 'DE' ? 'yes' : 'no' }]
+  const withNumber: Meta = [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...meta]
+  const send = async (m: Meta) => { const p = rcPayload(externalId, wcRateId, country, m); mutate?.(p); return importWcOrder(p as never) }
+  rcSetting = setting
+  const first = await send(numbered ? withNumber : meta)
+  assert.equal(first.success, true, `import succeeded: ${JSON.stringify(first)}`)
+  const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
+  const rows = () => db.accountingSyncLog.findMany({ where: { type: 'SALES_INVOICE', referenceId: orderId } })
+  const hold = () => db.shoppingSyncLog.findFirst({ where: heldSalesInvoiceQueueWhere({ salesOrderId: orderId }), orderBy: { createdAt: 'desc' } })
+  return { db, orderId, send, withNumber, rows, hold }
+}
+const WC_RC_HOLD_MARKER = (held: { payload: unknown } | null) => ((held?.payload as { accountingPayload?: Invoice } | undefined)?.accountingPayload?._euVatTreatment ?? {}) as Record<string, unknown>
+
+test('[rc swap] an ordinary reverse-charge order with the swap setting EMPTY is held, not posted on its taxable code, and the log names the setting', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'GB', '', false)
+  assert.equal((await rows()).length, 0, 'nothing is queued')
+  const held = await hold()
+  assert.ok(held, 'the invoice is parked')
+  const marker = WC_RC_HOLD_MARKER(held)
+  assert.deepEqual([marker.applied, marker.reason, marker.reverseChargeSwapUnset], [false, 'reverse_charge_swap_not_set', true])
+  assert.match(String(marker.refusal), /accounting_reverse_charge_sales_tax_type/)
+  assert.equal(((held!.payload as { accountingPayload: Invoice }).accountingPayload).lines[0]!.taxType, 'OUTPUT2', 'parked as built')
+  const logged = await db.activityLog.findFirst({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } })
+  assert.ok(logged, 'the operator is told')
+  assert.match(logged!.description ?? '', /Reverse-charge sales tax type" field[\s\S]*Sync, Xero, Accounts tab, Reverse-charge tax types[\s\S]*re-import the order from WooCommerce/)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_eu_vat_treatment_refused' } }), 0, 'the advice is not the treatment refusal\'s')
+})
+
+test('[rc swap] a NUMBERED reverse-charge order with the swap setting empty is held too: no invoice row, no payment', { skip }, async (t) => {
+  const { orderId, db, rows, hold } = await rcOrder(t, 'GB', '', true)
+  assert.equal((await rows()).length, 0)
+  assert.equal(WC_RC_HOLD_MARKER(await hold()).reason, 'reverse_charge_swap_not_set')
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 1)
+})
+
+test('[rc swap] once the swap is set, the re-import RELEASES the held order on the swapped code, and it is not read as an order change', { skip }, async (t) => {
+  const { db, rows, hold, send, withNumber } = await rcOrder(t, 'GB', '', false)
+  const held = (await hold())!
+  // Still empty: it stays PENDING with the reason, and is NOT marked order_changed.
+  await send(withNumber)
+  const stillHeld = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.equal(stillHeld.status, 'PENDING')
+  assert.match(stillHeld.errorMessage ?? '', /Reverse-charge sales tax type" field[\s\S]*Sync, Xero, Accounts tab[\s\S]*re-import the order from WooCommerce/)
+  assert.equal((await rows()).length, 0)
+  assert.notEqual(WC_RC_HOLD_MARKER(await hold()).reason, 'order_changed')
+  // The setting is set; the order is re-imported.
+  rcSetting = 'ECOUTPUTSERVICES'
+  await send(withNumber)
+  const after = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.equal(after.status, 'SYNCED', `released (${after.errorMessage ?? 'no message'})`)
+  assert.doesNotMatch(after.errorMessage ?? '', /changed/)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(invoice.shippingTaxType, 'OUTPUT2', 'shipping is never swapped')
+  assert.equal(invoice._taxUnreconciled, undefined)
+})
+
+test('[rc swap] a reverse-charge order imported with the swap SET posts on the swapped code, as before: no hold', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'GB', 'ECOUTPUTSERVICES', true)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  assert.deepEqual((queued[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(await hold(), null)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 0)
+})
+
+test('[rc swap] an order the EU VAT treatment posts on ZERORATEDOUTPUT is EXEMPT: the empty swap holds nothing and the invoice posts', { skip }, async (t) => {
+  const { db, orderId, rows, hold } = await rcOrder(t, 'DE', '', true)
+  const queued = await rows()
+  assert.equal(queued.length, 1, 'queued, not held')
+  const invoice = queued[0]!.payload as unknown as Invoice
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ZERORATEDOUTPUT'])
+  assert.equal(invoice._euVatTreatment?.route, 'b2b_zero_rate')
+  assert.equal(await hold(), null)
+  assert.equal(await db.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 0)
+})
+
+/** A reverse-charge order parked UNNUMBERED under `parkWith` (the switch and the swap setting at the time), whose hold is then mutated by `mutate`, then re-imported numbered with the switch on and the swap `releaseWith`. */
+async function rcParkedThenSet(t: test.TestContext, opts: { parkSwitch: boolean; parkSwap?: string; beforePark?: (db: Awaited<ReturnType<typeof loadDb>>, rateId: string) => Promise<void>; parkPayload?: (p: ReturnType<typeof rcPayload>) => void; releasePayload?: (p: ReturnType<typeof rcPayload>) => void; mutateHold?: (db: Awaited<ReturnType<typeof loadDb>>, id: string, payload: Record<string, unknown>) => Promise<void> }) {
+  const db = await loadDb()
+  await mockAccounting()
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { heldSalesInvoiceQueueWhere } = await import('@/lib/connectors/woocommerce/sync/held-sales-invoice')
+  const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
+  const externalId = Math.floor(Math.random() * 2_000_000_000)
+  const ctx = await seedRc(db, wcRateId, 'GB')
+  t.after(async () => { switchOn = false; rcSetting = ''; await cleanup(db, externalId, ctx) })
+  const meta: Meta = [{ id: 2, key: 'is_vat_exempt', value: 'no' }]
+  const numbered: Meta = [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...meta]
+  const build = (m: Meta, mutate?: (p: ReturnType<typeof rcPayload>) => void) => { const p = rcPayload(externalId, wcRateId, 'GB', m); mutate?.(p); return p }
+  switchOn = opts.parkSwitch
+  rcSetting = opts.parkSwap ?? ''
+  if (opts.beforePark) await opts.beforePark(db, ctx.rate.id)
+  assert.equal((await importWcOrder(build(meta, opts.parkPayload) as never)).success, true)
+  const orderId = (await db.shoppingOrderLink.findFirstOrThrow({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })).orderId
+  const held = await db.shoppingSyncLog.findFirstOrThrow({ where: heldSalesInvoiceQueueWhere({ salesOrderId: orderId }) })
+  if (opts.mutateHold) await opts.mutateHold(db, held.id, held.payload as unknown as Record<string, unknown>)
+  const reimport = async (m: Meta = numbered) => importWcOrder(build(m, opts.releasePayload) as never)
+  return { db, orderId, held, numbered, reimport, rateId: ctx.rate.id, rows: () => db.accountingSyncLog.findMany({ where: { type: 'SALES_INVOICE', referenceId: orderId } }), after: () => db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } }) }
+}
+
+test('[rc swap] a hold parked while the Sales Invoices switch was OFF is RELEASED once the switch is on and the swap is set, not marked order_changed', { skip }, async (t) => {
+  const { reimport, rows, after, held } = await rcParkedThenSet(t, { parkSwitch: false })
+  assert.equal('_euVatTreatment' in (held.payload as unknown as { accountingPayload: Invoice }).accountingPayload, false, 'parked untreated, no marker')
+  // Switch on, swap still empty: stays PENDING with the setting named (not order_changed).
+  switchOn = true
+  await reimport()
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /Reverse-charge sales tax type" field/)
+  assert.equal((await rows()).length, 0)
+  // The swap is set: released on the swapped code.
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.doesNotMatch(done.errorMessage ?? '', /changed/)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  assert.deepEqual((queued[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+test('[rc swap] a _taxUnreconciled hold on a reverse-charge order is RELEASED once the cause is fixed and the swap is set', { skip }, async (t) => {
+  const { reimport, rows, after, held } = await rcParkedThenSet(t, {
+    parkSwitch: true,
+    parkPayload: (p) => { p.shipping_lines[0]!.total_tax = '5.00'; p.tax_lines[0]!.shipping_tax_total = '5.00'; p.total = '115.00'; p.total_tax = '5.00' },
+  })
+  assert.ok('_taxUnreconciled' in (held.payload as unknown as { accountingPayload: Record<string, unknown> }).accountingPayload, 'parked as not totalling the order')
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice & Record<string, unknown>
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(invoice._taxUnreconciled, undefined)
+})
+
+test('[rc swap] a hold parked before the swap hold existed (no marker, parked on the taxable code) is RELEASED once the swap is set', { skip }, async (t) => {
+  const { reimport, rows, after } = await rcParkedThenSet(t, {
+    parkSwitch: true,
+    // A hold as the previous release parked it: the original payload with no marker at all.
+    mutateHold: async (db, id, payload) => {
+      const wrapper = payload as { accountingPayload: Record<string, unknown> }
+      const { _euVatTreatment: _drop, ...bare } = wrapper.accountingPayload
+      void _drop
+      await db.shoppingSyncLog.update({ where: { id }, data: { payload: { ...wrapper, accountingPayload: bare } as never } })
+    },
+  })
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+test('[rc swap] a reverse-charge rate whose BASE type changed while an untreated hold waited is still an order change: the shipping posts on the base type, never the swap', { skip }, async (t) => {
+  const { reimport, rows, after, db, rateId } = await rcParkedThenSet(t, { parkSwitch: false })
+  await db.taxRate.update({ where: { id: rateId }, data: { accountingTaxType: 'OUTPUT3' } })
+  switchOn = true
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'PENDING')
+  assert.match(done.errorMessage ?? '', /parked shipping tax type is OUTPUT2, the order's shipping now resolves to OUTPUT3/)
+  assert.equal((await rows()).length, 0)
+})
+
+test('[rc swap] a 0% rate flagged reverse-charge while an UNTREATED hold waited is released on the swap, as a fresh import would send it (a hold with no binding cannot show what the flag was)', { skip }, async (t) => {
+  const { reimport, rows, after, db, rateId } = await rcParkedThenSet(t, {
+    parkSwitch: false,
+    beforePark: async (d, id) => { await d.taxRate.update({ where: { id }, data: { reverseCharge: false } }) },
+  })
+  assert.equal((await rows()).length, 0)
+  await db.taxRate.update({ where: { id: rateId }, data: { reverseCharge: true } })
+  switchOn = true
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+// ---- a TREATED hold (applied:true, route none) with a reverse-charge line: the swap is set or changed while it waits ----
+/** A treated hold of a reverse-charge order parked with the swap `parkSwap`, rewritten to look as a hold parked before the swap had a writer (recorded swap empty, the line on its taxable code). */
+async function rcTreatedHold(t: test.TestContext, parkSwap: string, legacyEmptySwap: boolean) {
+  return rcParkedThenSet(t, {
+    parkSwitch: true,
+    parkSwap,
+    mutateHold: async (db, id, payload) => {
+      if (!legacyEmptySwap) return
+      const wrapper = payload as { accountingPayload: Record<string, unknown> & { lines: Array<Record<string, unknown>>; _euVatTreatment: { applied?: boolean; taxBinding: { lines: Array<Record<string, unknown>>; reverseChargeSalesTaxType: string } } } }
+      const acc = wrapper.accountingPayload
+      assert.equal(acc._euVatTreatment.applied, true, 'parked treated')
+      acc.lines[0]!.taxType = 'OUTPUT2'
+      acc._euVatTreatment.taxBinding.lines[0]!.type = 'OUTPUT2'
+      acc._euVatTreatment.taxBinding.reverseChargeSalesTaxType = ''
+      await db.shoppingSyncLog.update({ where: { id }, data: { payload: wrapper as never } })
+    },
+  })
+}
+
+test('[rc swap] a TREATED route-none hold with a reverse-charge line, parked before the swap was set, is RELEASED re-typed to the swap once it is set (not order_changed)', { skip }, async (t) => {
+  const { reimport, rows, after, held } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true)
+  assert.equal(((held.payload as unknown as { accountingPayload: Invoice }).accountingPayload._euVatTreatment as { applied?: boolean }).applied, true)
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.doesNotMatch(done.errorMessage ?? '', /changed/)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+  assert.equal(invoice.shippingTaxType, 'OUTPUT2')
+  const marker = invoice._euVatTreatment as unknown as { taxBinding: { reverseChargeSalesTaxType: string; lines: Array<{ type: string }> } }
+  assert.deepEqual([marker.taxBinding.reverseChargeSalesTaxType, marker.taxBinding.lines[0]!.type], ['ECOUTPUTSERVICES', 'ECOUTPUTSERVICES'], 'the binding is re-recorded')
+})
+
+test('[rc swap] a TREATED hold whose swap CHANGED while it waited is re-typed to the new swap and released', { skip }, async (t) => {
+  const { reimport, rows, after } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', false)
+  rcSetting = 'ECOUTPUTOTHER'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTOTHER'])
+})
+
+test('[rc swap] a TREATED hold whose swap was CLEARED while it waited stays PENDING (a settings gap, not an order change) and is released on the next valid setting', { skip }, async (t) => {
+  const { reimport, rows, after, db, held } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', false)
+  rcSetting = ''
+  await reimport()
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /Reverse-charge sales tax type" field/)
+  assert.equal((await rows()).length, 0)
+  const row = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.notEqual(WC_RC_HOLD_MARKER(row).reason, 'order_changed')
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+test('[rc swap] a TREATED hold whose reverse-charge FLAG flipped off while it waited is still an order change', { skip }, async (t) => {
+  const { reimport, rows, after, db, rateId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', false)
+  await db.taxRate.update({ where: { id: rateId }, data: { reverseCharge: false } })
+  rcSetting = 'ECOUTPUTOTHER'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'PENDING')
+  assert.match(done.errorMessage ?? '', /changed/)
+  assert.equal((await rows()).length, 0)
+})
+
+test('[rc swap] an UNTREATED hold parked on swap A, the swap CHANGED to B while it waited, is released on B (a settings change, not an order change)', { skip }, async (t) => {
+  const { reimport, rows, after } = await rcParkedThenSet(t, { parkSwitch: false, parkSwap: 'ECOUTPUTSERVICES' })
+  switchOn = true
+  rcSetting = 'ECOUTPUTOTHER'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTOTHER'])
+})
+
+test('[rc swap] an UNTREATED hold parked on a swap that was then CLEARED (a Xero rebind) stays PENDING, not order_changed, and is released on the next valid setting', { skip }, async (t) => {
+  const { reimport, rows, after } = await rcParkedThenSet(t, { parkSwitch: false, parkSwap: 'ECOUTPUTSERVICES' })
+  switchOn = true
+  rcSetting = ''
+  await reimport()
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /Reverse-charge sales tax type" field/)
+  assert.doesNotMatch(waiting.errorMessage ?? '', /order changed/)
+  assert.equal((await rows()).length, 0)
+  rcSetting = 'ECOUTPUTSERVICES'
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+test('[rc swap] a NUMBERED hold is released by a LATER re-import with the payment registered exactly once', { skip }, async (t) => {
+  const { db, orderId, rows, hold, send, withNumber } = await rcOrder(t, 'GB', '', true)
+  const held = (await hold())!
+  assert.equal((await rows()).length, 0)
+  rcSetting = 'ECOUTPUTSERVICES'
+  await send(withNumber)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice & Record<string, unknown>
+  assert.equal(invoice._registerPayment, true)
+  assert.equal(invoice._paymentAmount, 110)
+  assert.equal(invoice.invoiceNumber, `INV-${(await db.shoppingOrderLink.findFirstOrThrow({ where: { orderId }, select: { externalOrderId: true } })).externalOrderId}`)
+  assert.equal((await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })).status, 'SYNCED')
+  // A further delivery of the same order adds neither a second invoice nor a second payment leg.
+  await send(withNumber)
+  assert.equal((await rows()).length, 1)
+  assert.equal(await db.accountingSyncLog.count({ where: { type: 'INVOICE_PAYMENT', referenceId: orderId } }), 0, 'the payment is carried on the one invoice row')
+})
+
+test('[rc swap] an order with SETTLED store credit and an empty swap is not parked as a swap hold (it could never be released): it is withheld with the store credit and the log names the setting', { skip }, async (t) => {
+  const db = await loadDb()
+  await db.setting.upsert({ where: { key: 'xero_store_credit_settlement_enabled' }, create: { key: 'xero_store_credit_settlement_enabled', value: 'true' }, update: { value: 'true' } })
+  t.after(async () => { await db.setting.deleteMany({ where: { key: 'xero_store_credit_settlement_enabled' } }) })
+  const credit = (p: ReturnType<typeof rcPayload>) => {
+    p.coupon_lines = [{ id: 41, code: 'sc', discount: '5.00', discount_tax: '0.00', meta_data: [{ id: 9, key: 'coupon_info', value: '[1,"sc","smart_coupon","50"]' }] }] as never
+    p.total = '105.00'; p.discount_total = '5.00' as never
+  }
+  const { orderId, db: db2, hold, send, withNumber, rows } = await rcOrder(t, 'GB', '', true, credit)
+  assert.equal(await hold(), null, 'no swap hold is parked: it could never be released')
+  const logged = await db2.activityLog.findFirst({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } })
+  assert.ok(logged, 'the operator is told')
+  assert.match(logged!.description ?? '', /Reverse-charge sales tax type" field[\s\S]*store credit/)
+  // THE INVOICE IS ACTUALLY WITHHELD: the row is the store-credit refusal's (no settlement plan, the lines unchanged on the taxable code), so the poster refuses it; it is not a settled or an ordinary queued invoice.
+  const queuedRows = await rows()
+  assert.equal(queuedRows.length, 1, 'the withheld invoice is the one row')
+  const withheld = queuedRows[0]!.payload as unknown as Invoice & Record<string, unknown>
+  assert.equal('_storeCreditSettlement' in withheld, false, 'no settlement plan on the payload')
+  assert.equal(withheld._registerPayment, false, 'no payment registered')
+  assert.deepEqual(withheld.lines.map((l) => l.taxType), ['OUTPUT2'])
+  assert.ok(await db2.activityLog.findFirst({ where: { entityId: orderId, action: 'wc_store_credit_invoice_withheld' } }), 'the withholding is logged')
+  // Setting the swap and re-importing leaves the order alone: nothing is marked changed, no second row.
+  const before = queuedRows.length
+  rcSetting = 'ECOUTPUTSERVICES'
+  assert.equal((await send(withNumber)).success, true)
+  assert.equal((await rows()).length, before)
+  assert.equal(await db2.shoppingSyncLog.count({ where: { entityId: orderId, errorMessage: { contains: 'changed' } } }), 0)
+})
+
+test('[rc swap] a DE B2B reverse-charge order with SETTLED store credit and an empty swap is settled and posted as without the swap check (the swap does not change its route)', { skip }, async (t) => {
+  const db = await loadDb()
+  await db.setting.upsert({ where: { key: 'xero_store_credit_settlement_enabled' }, create: { key: 'xero_store_credit_settlement_enabled', value: 'true' }, update: { value: 'true' } })
+  t.after(async () => { await db.setting.deleteMany({ where: { key: 'xero_store_credit_settlement_enabled' } }) })
+  const credit = (p: ReturnType<typeof rcPayload>) => {
+    p.coupon_lines = [{ id: 41, code: 'sc', discount: '5.00', discount_tax: '0.00', meta_data: [{ id: 9, key: 'coupon_info', value: '[1,"sc","smart_coupon","50"]' }] }] as never
+    p.total = '105.00'; p.discount_total = '5.00' as never
+  }
+  const { orderId, db: db2, hold, rows } = await rcOrder(t, 'DE', '', true, credit)
+  assert.equal(await hold(), null)
+  assert.equal(await db2.activityLog.count({ where: { entityId: orderId, action: 'wc_invoice_reverse_charge_swap_not_set' } }), 0, 'the swap is not named: it changes nothing here')
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  const invoice = queued[0]!.payload as unknown as Invoice & Record<string, unknown>
+  assert.deepEqual(invoice.lines.map((l) => l.taxType), ['ZERORATEDOUTPUT'])
+  assert.equal(invoice._euVatTreatment?.route, 'b2b_zero_rate')
+  assert.ok('_storeCreditSettlement' in invoice, 'the settlement plan is on the payload')
 })
 
 // ---- a line that names NO WooCommerce rate still resolves to a rate (category resolver, else the order default): that selection is compared too ----

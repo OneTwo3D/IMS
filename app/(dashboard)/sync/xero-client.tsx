@@ -43,6 +43,9 @@ import { confirmXeroAccountMappingOwnership } from '@/app/actions/xero-sync'
 import {
   ACCOUNT_FIELDS,
   GRIR_POSTING_SETTING_KEY,
+  REVERSE_CHARGE_PURCHASE_SETTING_KEY,
+  REVERSE_CHARGE_SALES_FIELD_LABEL,
+  REVERSE_CHARGE_SALES_SETTING_KEY,
   SYNC_TYPE_TOGGLES,
   buildAccountingSettingsPayload,
   isFieldAvailableForConnector,
@@ -854,6 +857,52 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
               )}
             </div>
           </Card>
+
+          {/* Reverse-charge tax types: the codes a reverse-charge line posts on instead of its rate's own code. */}
+          {connectorId === 'xero' && (
+            <Card className="p-6 space-y-4" data-testid="reverse-charge-tax-types">
+              <div>
+                <h3 className="text-base font-semibold flex items-center gap-2">
+                  <Receipt className="h-4 w-4 text-muted-foreground" />
+                  Reverse-charge tax types
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  The Xero tax codes IMS posts a line on when its IMS VAT rate is marked reverse charge, instead of the rate&apos;s own code. Changes are saved with Save Settings.
+                </p>
+              </div>
+              {([
+                { key: REVERSE_CHARGE_SALES_SETTING_KEY, label: REVERSE_CHARGE_SALES_FIELD_LABEL, hint: 'Typical Xero code: ECOUTPUTSERVICES. Leave empty only if no sales line is reverse charge: while it is empty, a WooCommerce order with a reverse-charge line is held (nothing is sent, no payment registered) until you set it here and re-import the order, and a native sales invoice with a reverse-charge line is refused.' },
+                { key: REVERSE_CHARGE_PURCHASE_SETTING_KEY, label: 'Reverse-charge purchase tax type', hint: 'Typical Xero code: REVERSECHARGES. Empty: a bill line keeps its rate\'s own code.' },
+              ] as const).map(f => {
+                const stored = s[f.key] ?? ''
+                const storedKnown = !stored || xeroTaxRates.some(x => x.taxType === stored)
+                return (
+                  <div key={f.key} className="space-y-1">
+                    <Label htmlFor={f.key} className="text-xs">{f.label}</Label>
+                    <select
+                      id={f.key}
+                      className="flex h-8 w-full rounded-md border border-input bg-transparent px-2 py-1 text-xs shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      value={stored}
+                      onChange={e => handleField(f.key, e.target.value)}
+                    >
+                      <option value="">— Not set —</option>
+                      {/* The sales swap must be a 0% code (a taxable one would add VAT the reconciliation models at 0%): only zero-rated codes are offered, and the server refuses any other. */}
+                      {xeroTaxRates.filter(x => f.key !== REVERSE_CHARGE_SALES_SETTING_KEY || x.rate === 0 || x.taxType === stored).map(x => (
+                        <option key={x.taxType} value={x.taxType}>
+                          {x.name} ({x.rate.toFixed(2)}%) — {x.taxType}
+                        </option>
+                      ))}
+                      {!storedKnown && stored && <option value={stored}>{stored} (unknown)</option>}
+                    </select>
+                    <p className="text-[11px] text-muted-foreground">{f.hint}</p>
+                  </div>
+                )
+              })}
+              {xeroTaxRates.length === 0 && (
+                <p className="text-xs text-muted-foreground">No Xero tax codes loaded yet: connect to Xero and use Refresh from Xero on the Tax tab, then choose the codes here.</p>
+              )}
+            </Card>
+          )}
 
           {/* Numbering settings pointer */}
           <Card className="p-4">

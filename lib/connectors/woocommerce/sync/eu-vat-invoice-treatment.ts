@@ -229,3 +229,27 @@ export async function previewTreatedSalesInvoice(
   }
   return completeTreatment(params, stored, decision, input, options?.provisionalStamp === true && decision.kind !== 'REFUSE' ? decision.warnings : [], taxBinding, policy, options?.provisionalStamp === true ? 'stored' : undefined)
 }
+
+/**
+ * WHETHER THE EU TREATMENT WOULD POST THE GOODS LINES ON ITS OWN ZERO-RATED TYPE (a scheme or B2B zero-rate route), WRITING NOTHING. The reverse-charge swap setting changes nothing about such an order, so the importer asks this
+ * before it decides whether an empty swap withholds a credit order's settlement. The order's own stamp is used when it has one, else the decision made in memory (never stored). Anything that cannot be decided answers false (the order is then
+ * treated as one the swap matters to, the cautious side: it is withheld, never posted on a taxable code).
+ */
+export async function euTreatmentRetypesGoodsLines(
+  client: Prisma.TransactionClient,
+  params: { orderId: string; wcOrder: WcFullOrder; connector: string | null; accounts: EuVatTreatmentAccounts; now: Date },
+): Promise<boolean> {
+  if (params.connector !== 'xero') return false
+  try {
+    const read = await readRegimeInputOnce(client, params.wcOrder, params.accounts)
+    if (!read.ok) return false
+    const decision = resolveEuVatRegime(read.input)
+    const stored = await readEuVatRegimeStamp(client, params.orderId)
+    const stamp = stored ?? provisionalStampFromDecision(decision, params.now)
+    if (stamp === null) return false
+    const routed = routeFor(stamp, decision, read.input)
+    return routed.ok && (routed.route.kind === 'scheme' || routed.route.kind === 'b2b_zero_rate')
+  } catch {
+    return false
+  }
+}
