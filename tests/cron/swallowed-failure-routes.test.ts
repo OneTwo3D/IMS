@@ -17,6 +17,7 @@ const state = {
   retireThrows: false,
   provisionalThrows: false,
   releaseRecheckThrows: false,
+  releaseOrderFails: false,
   readdirThrows: false,
   connected: true,
 }
@@ -83,7 +84,7 @@ mock.module('@/lib/domain/accounting/posting-refusal-reconcile', {
   namedExports: { reconcileProvisionalPostingRefusals: async () => { if (state.provisionalThrows) throw new Error('reconcile exploded'); return { replayed: 0 } } },
 })
 mock.module('@/lib/domain/sales/refund-allocation-release', {
-  namedExports: { sweepWithheldFullRefunds: async () => { if (state.releaseRecheckThrows) throw new Error('release re-check exploded'); return { orders: 0, released: 0, stillWithheld: 0 } } },
+  namedExports: { sweepWithheldFullRefunds: async () => { if (state.releaseRecheckThrows) throw new Error('release re-check exploded'); if (state.releaseOrderFails) return { orders: 2, released: 1, stillWithheld: 0, failed: [{ refundId: 'refund-9', orderId: 'order-9', error: 'lock timeout' }] }; return { orders: 0, released: 0, stillWithheld: 0, failed: [] } } },
 })
 
 const request = (): Request => new Request('http://localhost/api/cron/x')
@@ -126,6 +127,18 @@ test('accounting-sync: a healthy drain with a throwing sweep answers 500; every 
     assert.equal(body.errors?.length, 1, key)
     state[key] = false
   }
+})
+
+test('accounting-sync: one order whose withheld-refund release failed is reported in errors by order id and answers 500, with the others released', async () => {
+  const { GET } = await import('@/app/api/cron/accounting-sync/route')
+  state.releaseOrderFails = true
+  const response = await GET(request())
+  state.releaseOrderFails = false
+  assert.equal(response.status, 500)
+  const body = await response.json() as { errors?: string[]; withheldRefundRelease?: { released: number } }
+  assert.equal(body.errors?.length, 1)
+  assert.match(body.errors?.[0] ?? '', /order-9.*lock timeout/)
+  assert.equal(body.withheldRefundRelease?.released, 1)
 })
 
 test('accounting-sync: a sweep failure on a tick that skipped by design still answers 500', async () => {

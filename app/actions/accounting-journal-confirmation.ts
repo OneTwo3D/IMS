@@ -186,7 +186,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
     // The Allocated Inventory release runs ONLY for a journal confirmed by THIS call (a repeat on an already-confirmed journal releases nothing), only for the
     // orders that journal belongs to, and only when every other journal of the order is confirmed too.
     const release = result.alreadyConfirmed
-      ? { released: [], stillWithheld: [] }
+      ? { released: [], stillWithheld: [], failed: [] }
       : await releaseWithheldFullRefundAllocationReversals(db, {
           orderIds: await orderIdsOfConfirmedJournal(db, confirmed),
           userId: session.user.id,
@@ -200,7 +200,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
       alreadyConfirmed: result.alreadyConfirmed,
       releasedUnearned,
       releasedAllocation: release.released,
-      stillWithheld: release.stillWithheld,
+      stillWithheld: [...release.stillWithheld, ...(release.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: `the release failed (${entry.error}); it is retried automatically` }))],
     }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
@@ -225,7 +225,8 @@ export async function retryWithheldRefundReleaseAction(input: { orderId: string 
     const userLabel = session.user.name ?? session.user.email ?? session.user.id
     const orderId = String(input?.orderId ?? '')
     if (!orderId) return { success: false, code: 'ORDER_REQUIRED', error: 'No order was named, so nothing was retried.' }
-    const result = await releaseWithheldFullRefundAllocationReversals(db, { orderIds: [orderId], userId: session.user.id, userLabel, reason: 'retry release requested' })
+    const released = await releaseWithheldFullRefundAllocationReversals(db, { orderIds: [orderId], userId: session.user.id, userLabel, reason: 'retry release requested' })
+    const result = { released: released.released, stillWithheld: [...released.stillWithheld, ...(released.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: `the release failed (${entry.error})` }))], failed: released.failed ?? [] }
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,

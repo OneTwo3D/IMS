@@ -104,7 +104,8 @@ export async function productsWithLoggedWmsReturn(
  *
  * pool     = the quantity of the logged (non-erased, non-dismissed) returns-inbox rows for the order and product (a row with no quantity counts 1).
  * released = the units the order's OTHER earlier refunds actually BOOKED BACK (their RETURN_INBOUND movements, which are in COMPONENT units, so a
- *            kit refund counts its components and an unshipped or never-returned unit counts nothing) into a warehouse that does not prove by itself
+ *            kit refund counts its components and an unshipped or never-returned unit counts nothing; an earlier IN-TRANSIT refund, which books
+ *            no movement, counts the units its return document claims, in component units, less those written off) into a warehouse that does not prove by itself
  *            (a refund booked into quarantine or a RESTOCK-type warehouse proves on its own booking and leaves the log alone). A refund draws on
  *            the log whether or not it was offered to backorders, so the count is conservative: erring towards "not proven" only holds
  *            backorders back, never releases goods that are not here.
@@ -140,12 +141,30 @@ export async function loggedWmsReturnUnitsAvailable(
         ...(params.excludeRefundId ? { id: { not: params.excludeRefundId } } : {}),
         ...(self ? { createdAt: { lt: self.createdAt } } : {}),
       },
-      select: { id: true, returnWarehouseId: true },
+      select: { id: true, returnWarehouseId: true, returnInTransit: true },
     })
     const warehouseIds = [...new Set(refunds.flatMap((refund) => (refund.returnWarehouseId ? [refund.returnWarehouseId] : [])))]
     const warehouses = warehouseIds.length === 0 ? [] : await client.warehouse.findMany({ where: { id: { in: warehouseIds } }, select: { id: true, code: true, name: true, type: true } })
     const provesItself = new Set(warehouses.filter((warehouse) => warehouseBookingProofBasis(warehouse) != null).map((warehouse) => warehouse.id))
-    const releasingRefundIds = refunds.filter((refund) => refund.returnWarehouseId && !provesItself.has(refund.returnWarehouseId)).map((refund) => refund.id)
+    const releasing = refunds.filter((refund) => refund.returnWarehouseId && !provesItself.has(refund.returnWarehouseId))
+    const releasingRefundIds = releasing.filter((refund) => !refund.returnInTransit).map((refund) => refund.id)
+    // An earlier IN-TRANSIT refund books no movement of its own: its parcel is booked later (by the WMS restock or the return document's arrival), yet
+    // that parcel is the one the log holds for it, and it stays drawn after the returns-in-transit switch is turned off (a later restock-at-once refund
+    // cannot be proven by the same parcel). Its return document claims the log first (oldest document first): its units, in COMPONENT units, less the
+    // units written off (those never came back) count as released. Deliberately NOT "the units proven so far": a later restock-at-once refund's own
+    // booking uses up the earliest rows in the proof allocation, so the document would read as unproven exactly when it needs to hold the parcel.
+    const inTransitRefundIds = releasing.filter((refund) => refund.returnInTransit).map((refund) => refund.id)
+    const expectationLines = (client as { returnExpectationLine?: Pick<Prisma.TransactionClient['returnExpectationLine'], 'findMany'> }).returnExpectationLine
+    if (inTransitRefundIds.length > 0 && expectationLines) {
+      const documentLines = await expectationLines.findMany({
+        where: { expectation: { refundId: { in: inTransitRefundIds } }, productId: { in: ids } },
+        select: { productId: true, qty: true, qtyWrittenOff: true },
+      })
+      for (const line of documentLines) {
+        const claimed = toDecimal(line.qty as DecimalInput).sub(toDecimal(line.qtyWrittenOff as DecimalInput))
+        if (claimed.gt(0)) released.set(line.productId, (released.get(line.productId) ?? toDecimal(0)).add(claimed))
+      }
+    }
     if (releasingRefundIds.length > 0) {
       const movements = await client.stockMovement.findMany({
         where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: releasingRefundIds }, productId: { in: ids } },

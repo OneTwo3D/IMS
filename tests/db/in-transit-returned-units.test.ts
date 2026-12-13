@@ -9,6 +9,7 @@ import { ALL_WAREHOUSES, readPreShippedUnits } from '../../lib/domain/wms/pre-sh
 import { loadNettedRefundLines } from '../../lib/domain/sales/refund-demand-netting'
 import { applyReturnInboundStockTx } from '../../lib/domain/sales/refund-service'
 import { createReturnExpectationTx } from '../../lib/domain/sales/return-expectation'
+import { splitReturnedProductsByProof } from '../../lib/domain/inventory/physical-return-proof'
 
 /**
  * RETURNS IN TRANSIT: the readers that net refunded units out of demand (and the cost-layer return exclusion) count an in-transit refund's units as
@@ -231,5 +232,30 @@ test('[db] one proven unit is counted ONCE across the layers: two lines of one p
     await fx.log('p', 1)
     await fx.log('q', 1)
     assert.deepEqual(await fx.returned('L1', 'L2', 'L3', 'L4'), { L1: 1, L2: 1, L3: 1, L4: 1 })
+  })
+})
+
+test('[db] an earlier IN-TRANSIT refund draws on the log: after the switch goes ON -> OFF its logged parcel cannot prove a later restock-at-once refund of another unit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // R1 (the seeded in-transit refund of 2 units): one parcel is logged. The switch is then turned OFF, and R2 restocks ANOTHER unit at once.
+    await logRow(tx, fx, 1)
+    const r2 = await tx.salesOrderRefund.create({
+      data: { orderId: fx.orderId, creditNoteNumber: `CN-ITR2-${fx.suffix}`, totalForeign: D(25), totalBase: D(25), returnWarehouseId: fx.warehouseId, createdAt: new Date(Date.now() + 86_400_000), lines: { create: [{ productId: fx.productId, description: 'line', qty: D(1), unitPriceBase: D(25), totalBase: D(25) }] } },
+      select: { id: true },
+    })
+    await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.productId, toWarehouseId: fx.warehouseId, qty: D(1), referenceType: 'SalesOrderRefund', referenceId: r2.id } })
+    const judge = () => splitReturnedProductsByProof(tx, { orderId: fx.orderId, warehouseId: fx.warehouseId, productIds: [fx.productId], quantities: new Map([[fx.productId, 1]]), refundId: r2.id })
+    assert.deepEqual((await judge()).unproven, [fx.productId], 'the one logged parcel belongs to R1; R2 is held')
+    // R1's document claims 2 units, so two more parcels are needed before R2 has its own.
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judge()).unproven, [fx.productId], 'two parcels logged are still R1\'s two units')
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judge()).unproven, [], 'three parcels logged: two for R1, one for R2')
+    // Units R1 wrote off never came back, so they claim no parcel: with the log back at one parcel R2 would have it.
+    await tx.returnExpectationLine.updateMany({ where: { expectation: { refundId: fx.refundId } }, data: { qtyWrittenOff: D(2) } })
+    await tx.wmsReturnsInbox.updateMany({ where: { orderId: fx.orderId, productId: fx.productId }, data: { status: 'DISMISSED' } })
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judge()).unproven, [], 'a written-off document claims nothing: the one logged parcel proves R2')
   })
 })

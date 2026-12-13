@@ -228,5 +228,7 @@ export async function rejectHsCodeProposal(input: unknown): Promise<HsProposalAc
   })
 
   revalidatePath('/trade/hs-code-review')
+  // The Products page shows the pending count in its header button; a rejection lowers it.
+  revalidatePath('/inventory')
   return { success: true }
 }

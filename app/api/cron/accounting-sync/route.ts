@@ -112,10 +112,13 @@ async function drainLandedCostJournalOutbox(sweepErrors: string[]): Promise<Awai
 // o3d-j625 r10: replay the refusals that could not take their posting key inside a caller's
 // transaction. Never allowed to fail the tick — a drain outage must not stop the sync queue — and a
 // failure leaves the claims PENDING, which the exception inbox surfaces past its grace.
-async function recheckWithheldRefunds(sweepErrors: string[]): Promise<{ orders: number; released: number; stillWithheld: number } | undefined> {
+async function recheckWithheldRefunds(sweepErrors: string[]): Promise<{ orders: number; released: number; stillWithheld: number; failed?: unknown[] } | undefined> {
   try {
     const { sweepWithheldFullRefunds } = await import('@/lib/domain/sales/refund-allocation-release')
-    return await sweepWithheldFullRefunds(db)
+    const swept = await sweepWithheldFullRefunds(db)
+    // One order that threw does not stop the rest; each is reported here so the tick still answers an error.
+    for (const failure of swept.failed ?? []) sweepErrors.push(`Withheld refund release re-check failed for order ${failure.orderId} (refund ${failure.refundId}): ${failure.error}`)
+    return swept
   } catch (recheckError) {
     console.error('accounting-sync cron: withheld refund release re-check failed', recheckError)
     sweepErrors.push(`Withheld refund release re-check failed: ${failureText(recheckError)}`)

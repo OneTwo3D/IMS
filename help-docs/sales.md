@@ -494,7 +494,9 @@ What changes:
   unit, not every later refunded unit of that product on the order: refunds that already drew on the logged return use it up, and a later refund is
   held (no backorder allocation) until enough logged units cover it. A refund booked into a quarantine or Restock-type warehouse proves itself and
   does not use up the log. The count is in component units: a kit refund uses up its components, and a refund of units that never shipped (so nothing
-  came back) uses up nothing. The same quantity-aware check applies when a refund's accounting is retried.
+  came back) uses up nothing. An earlier refund that went **in transit** books nothing itself, but its return document claims the logged parcels first (its
+  units, less any written off), so after the returns-in-transit switch is turned off a later restock-at-once refund is not proven by a parcel that
+  belongs to the earlier return. The same quantity-aware check applies when a refund's accounting is retried.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it. A returns inbox row
   an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.
