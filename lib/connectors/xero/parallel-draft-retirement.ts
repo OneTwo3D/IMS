@@ -4,6 +4,7 @@ import { INTEGRATION_OUTBOX_STATUS } from '@/lib/domain/integrations/outbox'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { buildXeroAccountingOutboxIdempotencyKey } from '@/lib/connectors/xero/outbox'
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 
 /**
  * WHAT HAPPENS TO QUEUED PARALLEL-PHASE DRAFTS WHEN THE SWITCH IS TURNED OFF.
@@ -14,7 +15,10 @@ import { buildXeroAccountingOutboxIdempotencyKey } from '@/lib/connectors/xero/o
  * retired and which orders they belonged to (so the operator sees that the comparison for those orders will not appear in Xero). Turning the switch back ON queues a fresh
  * draft the next time the order's invoice is enqueued; nothing is resurrected.
  *
- * Only rows that never reached Xero and never recorded a document id are touched. A row with a recorded attempt may have created a draft in Xero: it is retired just the same
+ * A draft left PROCESSING by a worker that died is retired the same way once its claim is stale (the processor's own stale-claim threshold): with the switch OFF no drain re-claims it
+ * (SALES_INVOICE is held), so without this it would stay PROCESSING for ever. It was being posted, so it is worded as possibly sent.
+ *
+ * Only rows that never recorded a document id are touched. A row with a recorded attempt may have created a draft in Xero: it is retired just the same
  * (nothing is owed), but its sentence says the outcome is unknown and that a stray DRAFT may exist in Xero, and its outbox job is not recorded as proof of "never sent".
  *
  * Cost with the switch OFF and nothing to retire: at most one settings read and one indexed-by-status query per throttle window ({@link SWEEP_MIN_INTERVAL_MS}).
@@ -27,6 +31,9 @@ export const DRAFT_SWITCH_OFF_REASON =
   'Parallel-phase comparison draft retired: the "IMS draft sales invoices beside Xeroom" switch was turned off before it was sent. It is a comparison draft only (Xeroom\'s invoice is the real one); nothing is owed and nothing needs to be posted. Turn the switch on and re-send the order\'s invoice to get a fresh draft.'
 export const DRAFT_SWITCH_OFF_REASON_ATTEMPTED =
   `${DRAFT_SWITCH_OFF_REASON} An earlier attempt of this row may have reached Xero, so a stray DRAFT under the IMS number may exist there: check it and void it if it is not wanted.`
+
+/** The processor's stale-claim threshold (the longest drain lease): a PROCESSING row older than this has no live worker. */
+export const SWEEP_STALE_CLAIM_MS = INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry
 
 export type StrandedDraftSweepResult = { skipped: 'throttled' | 'switch-on' | 'none'; retired: number }
 
@@ -47,24 +54,36 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     where: {
       connector: 'xero',
       type: 'SALES_INVOICE',
-      status: 'PENDING',
       externalTransactionId: null,
+      OR: [{ status: 'PENDING' }, { status: 'PROCESSING', processingStartedAt: { lt: new Date(now - SWEEP_STALE_CLAIM_MS) } }],
       payload: { path: ['_parallelDraft', 'version'], equals: 1 },
     },
     orderBy: { createdAt: 'asc' },
     take: SWEEP_BATCH,
-    select: { id: true, referenceId: true, payload: true, remoteAttemptedAt: true, retryCount: true },
+    select: { id: true, referenceId: true, payload: true, status: true, processingStartedAt: true, remoteAttemptedAt: true, retryCount: true, attemptRevision: true },
   })
   const drafts = candidates.filter((row) => isParallelDraftSyncRow(row))
   if (drafts.length === 0) return { skipped: 'none', retired: 0 }
   const orders = new Set<string>()
   let retired = 0
   for (const row of drafts) {
-    const attempted = row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0
+    const stale = row.status === 'PROCESSING'
+    // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
+    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0
     const done = await db.$transaction(async (tx) => {
-      // Compare-and-set on what was read: a row that was claimed, posted or retired since is left alone.
+      // Compare-and-set on what was read, ATTEMPT STATE INCLUDED: a row that was claimed, attempted, posted or retired since is left alone (a row read as never attempted that
+      // a worker has attempted in between must not be stamped abandonedBeforeRemoteCall).
       const moved = await tx.accountingSyncLog.updateMany({
-        where: { id: row.id, status: 'PENDING', externalTransactionId: null },
+        where: {
+          id: row.id,
+          status: { in: ['PENDING', 'PROCESSING'] },
+          externalTransactionId: null,
+          attemptRevision: row.attemptRevision,
+          remoteAttemptedAt: row.remoteAttemptedAt,
+          retryCount: row.retryCount,
+          // the exact claim / retry-gate instant that was read: a PENDING row claimed since (PROCESSING, new instant) no longer matches, and a PROCESSING row is retired only under the claim it was judged stale under
+          processingStartedAt: { equals: row.processingStartedAt },
+        },
         data: {
           status: 'CANCELLED',
           errorMessage: attempted ? DRAFT_SWITCH_OFF_REASON_ATTEMPTED : DRAFT_SWITCH_OFF_REASON,
@@ -74,7 +93,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
       })
       if (moved.count === 0) return false
       await tx.integrationOutbox.updateMany({
-        where: { idempotencyKey: buildXeroAccountingOutboxIdempotencyKey(row.id), status: { in: [INTEGRATION_OUTBOX_STATUS.PENDING, INTEGRATION_OUTBOX_STATUS.RETRYABLE_FAILED] } },
+        where: { idempotencyKey: buildXeroAccountingOutboxIdempotencyKey(row.id), status: { in: stale ? [INTEGRATION_OUTBOX_STATUS.PENDING, INTEGRATION_OUTBOX_STATUS.RETRYABLE_FAILED, INTEGRATION_OUTBOX_STATUS.PROCESSING] : [INTEGRATION_OUTBOX_STATUS.PENDING, INTEGRATION_OUTBOX_STATUS.RETRYABLE_FAILED] } },
         data: { status: attempted ? INTEGRATION_OUTBOX_STATUS.SUCCEEDED : INTEGRATION_OUTBOX_STATUS.SHADOWED, lastError: null, lockedAt: null, lockedBy: null },
       })
       return true

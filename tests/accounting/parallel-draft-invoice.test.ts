@@ -201,7 +201,7 @@ test('the processor raises no follow-up and writes no back-reference for a draft
   const backRef = src.slice(src.indexOf('async function updateBackReference('))
   assert.match(backRef.slice(0, backRef.indexOf('completeAccountingDocumentDeletion')), /type === 'SALES_INVOICE' && isParallelDraftSyncRow\(\{ payload: postedPayload \}\)\) return/)
   // the claim boundary asks the switch NOW, before the seam and the delivery gate
-  assert.match(src, /isParallelDraftPayload\(payload\) \? await parallelDraftSwitchNow\(\) : false/)
+  assert.match(src, /isParallelDraftPayload\(payload\) \? await parallelDraftSwitchReading\(\) : false/)
   const sweep = readFileSync('lib/domain/accounting/back-reference-sweep.ts', 'utf8')
   assert.match(sweep, /row\.type === 'SALES_INVOICE' && isParallelDraftSyncRow\(row\)/)
 })

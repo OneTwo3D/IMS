@@ -40,7 +40,7 @@ import {
   namesADocument,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
-import { DRAFT_SWITCH_OFF_REASON } from '@/lib/connectors/xero/parallel-draft-retirement'
+import { DRAFT_SWITCH_OFF_REASON, DRAFT_SWITCH_OFF_REASON_ATTEMPTED } from '@/lib/connectors/xero/parallel-draft-retirement'
 import { logActivity, logActivityInTransaction, logActivityPersisted, redactActivityLogText, sanitizeActivityLogMetadata } from '@/lib/activity-log'
 import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import { pushSalesInvoice, updateSalesInvoice, type BeforeRemoteWrite } from './invoices'
@@ -91,7 +91,7 @@ import { lockOrderForRow, recomputeInvoicingStateForRow } from '@/lib/domain/sal
 import { readClaimedSyncLogOriginRecord } from '@/lib/domain/accounting/claimed-sync-payload'
 import { CREATE_DISPATCH_REPLAY_MARGIN_MS, decideCreateDispatchRelease, describeCreateDispatchNotSent, planCreateDispatch, readCreateDispatchAge, type CreateDispatchAge, type CreateDispatchFenceWrite } from '@/lib/domain/accounting/create-dispatch-record'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
-import { isParallelDraftPayload, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { collectOwnDraftDocumentIds, isParallelDraftPayload, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { decideInvoiceNumberPost, xeroInvoiceNumberIdentity } from '@/lib/domain/accounting/invoice-number-ownership'
 import { lookupXeroInvoiceNumberClaim } from './invoice-number-claim'
@@ -4392,6 +4392,17 @@ async function parallelDraftSwitchNow(): Promise<boolean> {
   try { return await isParallelDraftInvoiceEnabled() } catch { return false }
 }
 
+/** Was this sync row attempted before: a remote attempt stamp, or a spent retry (a retry spends the count whether or not the stamp survived)? Read before the retirement write. */
+async function draftRowWasAttempted(entryId: string): Promise<boolean> {
+  const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true } })
+  return before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0
+}
+
+/** The switch NOW, or null when it cannot be read (the claim boundary hands a stamped draft back on null: an unreadable switch is not an OFF switch). */
+async function parallelDraftSwitchReading(): Promise<boolean | null> {
+  try { return await isParallelDraftInvoiceEnabled() } catch { return null }
+}
+
 async function processPendingXeroSyncDirect(): Promise<ProcessResult> {
   const result: ProcessResult = { processed: 0, succeeded: 0, failed: 0, skipped: 0 }
   const staleClaimCutoff = new Date(Date.now() - CLAIM_STALE_MS)
@@ -6434,7 +6445,7 @@ async function guardSalesInvoiceNumberOwnership(
           })
         : []
       draftOwnership = {
-        ownDocumentIds: siblings.filter((row) => isParallelDraftSyncRow(row)).map((row) => row.externalTransactionId).filter((id): id is string => typeof id === 'string' && id !== ''),
+        ownDocumentIds: collectOwnDraftDocumentIds(siblings),
         reference: typeof payload.reference === 'string' ? payload.reference : null,
       }
     } catch (error) {
@@ -7745,18 +7756,27 @@ export async function processClaimedEntry(
   // without passing it: the census (SEAM-4) holds every Xero transport call in this file to this function and this check
   // to come before the first of them.
   // A parallel-phase DRAFT sales invoice is let through the hold only while the admin switch is ON NOW (the stamp on the row is only what it was queued under).
-  const parallelDraftSwitchOn = type === 'SALES_INVOICE' && isParallelDraftPayload(payload) ? await parallelDraftSwitchNow() : false
+  const switchReading = type === 'SALES_INVOICE' && isParallelDraftPayload(payload) ? await parallelDraftSwitchReading() : false
+  // A switch that cannot be read right now is neither ON nor OFF: the stamped draft is handed back unsent (no attempt spent, retried) exactly as before the retirement existed. It is retired only on a SUCCESSFUL read of OFF.
+  if (switchReading === null) {
+    const message = 'The parallel-phase draft switch could not be read; the comparison draft was handed back unsent and will be retried.'
+    return { success: false, error: message, notPosted: { reason: 'producer-held', operation: type, message } }
+  }
+  const parallelDraftSwitchOn = switchReading
   // A stamped draft reaching the claim with the switch OFF is RETIRED (claim-fenced, CANCELLED, nothing sent), not shadowed into a dead letter: it is a comparison draft and nothing is owed
   // (lib/connectors/xero/parallel-draft-retirement.ts holds the decision; its sweep retires the ones no drain ever claims).
   if (type === 'SALES_INVOICE' && isParallelDraftSyncRow({ payload }) && !parallelDraftSwitchOn) {
-    const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId, claim: lease, reason: DRAFT_SWITCH_OFF_REASON }))
+    // Worded like the sweep: a row attempted before (a stamp, or a spent retry) may have left a DRAFT in Xero.
+    const attempted = await draftRowWasAttempted(entryId)
+    const switchOffReason = attempted ? DRAFT_SWITCH_OFF_REASON_ATTEMPTED : DRAFT_SWITCH_OFF_REASON
+    const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId, claim: lease, reason: switchOffReason }))
     await logActivity({
       entityType: 'SYSTEM',
       action: 'xero_parallel_draft_retired_switch_off',
       tag: 'accounting',
       level: 'WARNING',
-      description: `${DRAFT_SWITCH_OFF_REASON} (sync row ${entryId}, ${referenceType} ${referenceId}${retired ? '' : '; not retired by this attempt: the row is no longer held by it'}).`,
-      metadata: { syncLogId: entryId, referenceType, referenceId, retired },
+      description: `${switchOffReason} (sync row ${entryId}, ${referenceType} ${referenceId}${retired ? '' : '; not retired by this attempt: the row is no longer held by it'}).`,
+      metadata: { syncLogId: entryId, referenceType, referenceId, retired, earlierAttemptPossible: attempted },
       resolveUser: false,
     }).catch(() => { /* logging must never turn a safe retirement into a failure */ })
     return { success: true, skipped: true }

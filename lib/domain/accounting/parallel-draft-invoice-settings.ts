@@ -33,7 +33,11 @@ export async function isParallelDraftInvoiceEnabledForEnqueue(now: () => number 
   return value
 }
 
-/** Forget the remembered answer (a settings write that flips the switch, and tests). */
+/**
+ * Forget the remembered answer (tests). Nothing in the application calls this: the switch is an admin-only system switch written by the settings CLI (scripts/settings-cli.ts) in
+ * ANOTHER process, so a reset from the write path could not reach this process's memo. The memo expires by itself after {@link PARALLEL_DRAFT_SWITCH_ENQUEUE_TTL_MS}; see the safety
+ * argument above for why a stale answer inside that window is harmless.
+ */
 export function resetParallelDraftSwitchEnqueueCache(): void {
   enqueueSwitch = null
 }
