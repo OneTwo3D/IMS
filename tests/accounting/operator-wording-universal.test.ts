@@ -670,7 +670,7 @@ const UNGUARDED_SITES: Array<{ file: string; prefix: string; verdict: SiteVerdic
   { file: 'lib/domain/accounting/ledger-standing-display.ts', prefix: 'Checked in the ledger by an OPERATOR, on the record', verdict: 'DESCRIPTION', why: 'tooltip stating whose word the standing is' },
   { file: 'lib/domain/sales/refund-accounting-discharge.ts', prefix: 'If the connector has been retired, open the journal in the ledger', verdict: 'CHECKS_FIRST', why: 'is itself the ledger check: the operator opens the journal in the ledger first, then confirms it on the Sync page; nothing is posted by hand', count: 2 },
   { file: 'lib/domain/sales/refund-accounting-discharge.ts', prefix: 'Open the journal in the ledger and use "Confirm in ledger"', verdict: 'CHECKS_FIRST', why: 'is itself the ledger check: the operator opens the journal in the ledger first, then confirms it on the Sync page; nothing is posted by hand', count: 2 },
-  { file: 'lib/domain/sales/refund-allocation-release.ts', prefix: 'full refund {}: the journal it was withheld on was checked in the ledger', verdict: 'DESCRIPTION', why: 'narration of the reversal IMS queues itself' },
+  { file: 'lib/domain/sales/refund-allocation-release.ts', prefix: 'another journal on this order is not confirmed in the ledger yet', verdict: 'CHECKS_FIRST', why: 'states why the release was refused and tells the operator to confirm the other journal, which is itself the ledger check; nothing is posted by hand' },
 ]
 
 test('[o3d-1e7sl Codex r17] every instruction site in the tree is guarded by construction or declared per sentence (verdict + justification), exactly (shrink-only)', () => {

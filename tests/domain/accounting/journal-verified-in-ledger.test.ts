@@ -285,80 +285,186 @@ test('a work-slot collision when moving to SYNCED is refused as such, not thrown
 })
 
 // ------------------------------------------------------------------------------------------------------------------------------
+// Mixed journal, claims, audit kind
+// ------------------------------------------------------------------------------------------------------------------------------
+
+test('an UNEARNED_REV_REVERSAL that also carries allocation lines is confirmed on its TOTAL debit; the unearned part alone is refused, with nothing written', async () => {
+  const mixed = journal({
+    type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: 'refund-1',
+    payload: { lines: [
+      { accountCode: '2100', description: 'Unearned revenue reversal: SO-1', debit: 30 }, { accountCode: '4000', credit: 30 },
+      { accountCode: '1000', description: 'Allocation reversal', debit: 12 }, { accountCode: '1400', credit: 12 },
+    ] },
+  })
+  const w: World = { syncs: [mixed], confirmations: [], activity: [] }
+  const unearnedOnly = await confirmJournalVerifiedInLedger(input(mixed, { amount: 30 }), deps(w))
+  assert.equal(!unearnedOnly.ok && unearnedOnly.code, 'AMOUNT_MISMATCH')
+  assert.equal(w.confirmations.length, 0)
+  assert.equal(mixed.settlementBasis, 'OPERATOR_ASSERTION')
+  const total = await confirmJournalVerifiedInLedger(input(mixed, { amount: 42 }), deps(w))
+  assert.equal(total.ok, true)
+  assert.equal(mixed.settlementBasis, 'OPERATOR_CONFIRMED')
+})
+
+test('an earlier unearned-revenue confirmation (kind ASSERTED_JOURNAL) is brought up to LEDGER_VERIFIED with the document and prior state', async () => {
+  const row = journal({ type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: 'refund-1' })
+  const w: World = { syncs: [row], confirmations: [{ syncLogId: row.id, kind: 'ASSERTED_JOURNAL', confirmedAmount: 20, confirmedByUserId: 'user-0' }], activity: [] }
+  const client = fakeClient(w) as unknown as { accountingJournalConfirmation?: unknown }
+  void client
+  // The fake has no `update`: add it for this case through a wrapper world.
+  const base = fakeClient(w) as unknown as { $transaction: (fn: (t: Record<string, unknown>) => Promise<unknown>) => Promise<unknown> }
+  const wrapped = {
+    $transaction: (fn: (t: Record<string, unknown>) => Promise<unknown>) => base.$transaction(async (tx) => {
+      const conf = tx.accountingJournalConfirmation as Record<string, unknown>
+      conf.update = async ({ where, data }: { where: { syncLogId: string }; data: Record<string, unknown> }) => { Object.assign(w.confirmations.find((c) => c.syncLogId === where.syncLogId)!, data); return {} }
+      return fn(tx)
+    }),
+    accountingSyncLog: (base as unknown as Record<string, unknown>).accountingSyncLog,
+  }
+  const result = await confirmJournalVerifiedInLedger(input(row), { client: wrapped as never, connectorRetired: async () => false, now: NOW })
+  assert.equal(result.ok, true)
+  assert.equal(w.confirmations.length, 1)
+  assert.equal(w.confirmations[0].kind, 'LEDGER_VERIFIED')
+  assert.equal(w.confirmations[0].documentNumber, 'TYPED-A2')
+  assert.equal(w.confirmations[0].priorSettlementBasis, 'OPERATOR_ASSERTION')
+  assert.equal(w.confirmations[0].confirmedByUserId, 'user-0', 'who confirmed first stays; the activity log names this operator')
+})
+
+test('a PROCESSING entry is confirmable only once its claim is stale, and the write itself requires the same', async () => {
+  const claimed = journal({ type: 'COGS_REVERSAL', status: 'PROCESSING', externalTransactionId: null, settlementBasis: null })
+  ;(claimed as SyncRow & { processingStartedAt: Date }).processingStartedAt = new Date('2026-12-13T09:55:00Z') // 5 minutes before NOW
+  const w: World = { syncs: [claimed], confirmations: [], activity: [] }
+  const live = await confirmJournalVerifiedInLedger(input(claimed, { documentNumber: 'J-1' }), deps(w, true))
+  assert.equal(!live.ok && live.code, 'NOT_CONFIRMABLE')
+  assert.equal(claimed.status, 'PROCESSING')
+  const old = journal({ id: 'a2-2', type: 'COGS_REVERSAL', status: 'PROCESSING', externalTransactionId: null, settlementBasis: null })
+  ;(old as SyncRow & { processingStartedAt: Date }).processingStartedAt = new Date('2026-12-13T08:00:00Z')
+  const w2: World = { syncs: [old], confirmations: [], activity: [] }
+  const stale = await confirmJournalVerifiedInLedger(input(old, { documentNumber: 'J-2' }), deps(w2, true))
+  assert.equal(stale.ok, true)
+})
+
+test('the retired test is asked again inside the transaction: a sync switch turned back on in between refuses', async () => {
+  const live = journal({ type: 'COGS_REVERSAL', status: 'FAILED', externalTransactionId: null, settlementBasis: null })
+  const w: World = { syncs: [live], confirmations: [], activity: [] }
+  let calls = 0
+  const result = await confirmJournalVerifiedInLedger(input(live, { documentNumber: 'J-1' }), { client: fakeClient(w), connectorRetired: async () => (++calls) === 1, now: NOW })
+  assert.equal(!result.ok && result.code, 'CONNECTOR_NOT_RETIRED')
+  assert.equal(live.status, 'FAILED')
+})
+
+// ------------------------------------------------------------------------------------------------------------------------------
 // Releasing a withheld FULL refund after the confirmation.
 // ------------------------------------------------------------------------------------------------------------------------------
 
 type RefundRow = { id: string; orderId: string; deletedAt: Date | null; createdAt: Date; allocationBasisUnresolved: string | null; order: { refundStatus: string } }
 const ASSERTED_NOTE = 'the Group A2 journal rests on an OPERATOR typing in a document id. WHAT TO DO: ...'
 
-function releaseWorld(refunds: RefundRow[]) {
+type OrderJournal = SyncRow & { orderId: string }
+function releaseWorld(refunds: RefundRow[], journals: OrderJournal[] = []) {
   const orderUpdates: Array<Record<string, unknown>> = []
   const activity: Array<Record<string, unknown>> = []
   const tx = {
     salesOrderRefund: {
       findUnique: async ({ where }: { where: { id: string } }) => refunds.find((r) => r.id === where.id) ?? null,
+      findMany: async ({ where }: { where: { orderId: string | { in: string[] } } }) => refunds.filter((r) => (typeof where.orderId === 'string' ? r.orderId === where.orderId : where.orderId.in.includes(r.orderId))),
       updateMany: async ({ where, data }: { where: { orderId: string }; data: Partial<RefundRow> }) => {
         const hit = refunds.filter((r) => r.orderId === where.orderId && r.deletedAt == null && r.allocationBasisUnresolved != null)
         for (const refund of hit) Object.assign(refund, data)
         return { count: hit.length }
       },
     },
-    salesOrder: { update: async (args: Record<string, unknown>) => { orderUpdates.push(args); return {} } },
+    salesOrder: { findUnique: async () => ({ allocationBatchSyncLogId: null }), update: async (args: Record<string, unknown>) => { orderUpdates.push(args); return {} } },
+    accountingSyncLog: {
+      // The release asks for the journals of ONE order: the fake answers from the order the OR clause names.
+      findMany: async ({ where }: { where: { OR: Array<{ referenceType?: string; referenceId?: string | { in: string[] } }> } }) => {
+        const orderClause = where.OR.find((clause) => clause.referenceType === 'SalesOrder')
+        return journals.filter((j) => j.orderId === orderClause?.referenceId)
+      },
+    },
     activityLog: { create: async ({ data }: { data: Record<string, unknown> }) => { activity.push(data); return data } },
   }
-  const client = {
-    ...tx,
-    salesOrderRefund: { ...tx.salesOrderRefund, findMany: async () => refunds.filter((r) => r.deletedAt == null && r.allocationBasisUnresolved != null && r.order.refundStatus === 'FULL') },
-    $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
-  }
+  const client = { ...tx, $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx) }
   return { client: client as never, orderUpdates, activity }
 }
 const full = (over: Partial<RefundRow> = {}): RefundRow => ({ id: 'refund-1', orderId: 'order-1', deletedAt: null, createdAt: new Date(0), allocationBasisUnresolved: ASSERTED_NOTE, order: { refundStatus: 'FULL' }, ...over })
-const releaseOptions = { userId: 'user-1', userLabel: 'Pat', reason: 'test' }
+const confirmedJournal = (over: Partial<OrderJournal> = {}): OrderJournal => ({ ...journal({ settlementBasis: 'OPERATOR_CONFIRMED' }), orderId: 'order-1', referenceType: 'SalesOrder', referenceId: 'order-1', ...over })
+const options = (orderIds: string[]) => ({ orderIds, userId: 'user-1', userLabel: 'Pat', reason: 'test' })
 
-test('a withheld FULL refund is released once the journal is confirmed: the order\'s whole open debit is reversed, the note and the A2 stamp are cleared', async () => {
+test('a withheld FULL refund is released once every journal of the order is confirmed: the whole open debit is reversed, the note and the A2 stamp are cleared', async () => {
   reversalCalls.length = 0
   reversalAnswer = 'reversed'
   const refunds = [full()]
-  const { client, orderUpdates, activity } = releaseWorld(refunds)
-  const result = await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
+  const { client, orderUpdates, activity } = releaseWorld(refunds, [confirmedJournal()])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
   assert.deepEqual(result.released, [{ refundId: 'refund-1', orderId: 'order-1', outcome: 'reversed' }])
   assert.equal(reversalCalls.length, 1)
-  assert.equal(reversalCalls[0].orderId, 'order-1')
   assert.deepEqual(reversalCalls[0].orphaned, [], 'the whole-open-debit mode, not a unit trim')
-  assert.ok(reversalCalls[0].whole, 'the whole-open-debit mode')
+  assert.ok(reversalCalls[0].whole)
   assert.equal(refunds[0].allocationBasisUnresolved, null)
   assert.equal((orderUpdates[0] as { data: Record<string, unknown> }).data.inventoryAllocatedDate, null)
   assert.equal(activity[0].action, 'refund_allocation_reversal_released_after_ledger_check')
 })
 
-test('no release while the reversal is still refused: the refund keeps its note, nothing is cleared, and a later retry can release it', async () => {
+test('A2 confirmed but an unconfirmed asserted £30 trim reversal on the order: the refund stays withheld and nothing is queued', async () => {
+  reversalCalls.length = 0
+  reversalAnswer = 'reversed'
+  const refunds = [full()]
+  const trim = confirmedJournal({ id: 'trim-1', type: 'ALLOCATION_REVERSAL', settlementBasis: 'OPERATOR_ASSERTION', externalTransactionId: 'TYPED-TRIM', payload: { lines: [{ accountCode: '1000', debit: 30 }, { accountCode: '1400', credit: 30 }] } })
+  const { client, orderUpdates } = releaseWorld(refunds, [confirmedJournal({ id: 'a2-1' }), trim])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.equal(result.released.length, 0)
+  assert.equal(result.stillWithheld.length, 1)
+  assert.match(result.stillWithheld[0].reason, /ALLOCATION_REVERSAL trim-1: ASSERTED_POSTED/)
+  assert.equal(reversalCalls.length, 0, 'no credit is raised while a relief journal is only an operator\'s word')
+  assert.equal(refunds[0].allocationBasisUnresolved, ASSERTED_NOTE)
+  assert.equal(orderUpdates.length, 0)
+  // Once the trim is confirmed as well, the same call releases.
+  trim.settlementBasis = 'OPERATOR_CONFIRMED'
+  const after = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.equal(after.released.length, 1)
+})
+
+test('a prior refund\'s asserted or still-queued reversal journal also keeps the refund withheld', async () => {
+  reversalCalls.length = 0
+  const refunds = [full()]
+  const queued = confirmedJournal({ id: 'cogs-1', type: 'COGS_REVERSAL', status: 'PENDING', externalTransactionId: null, settlementBasis: null })
+  const { client } = releaseWorld(refunds, [queued])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.equal(result.released.length, 0)
+  assert.match(result.stillWithheld[0].reason, /LIVE_WORK/)
+  assert.equal(reversalCalls.length, 0)
+})
+
+test('confirming a journal on order X never releases order Y', async () => {
+  reversalCalls.length = 0
+  reversalAnswer = 'reversed'
+  const refunds = [full({ id: 'refund-x', orderId: 'order-x' }), full({ id: 'refund-y', orderId: 'order-y' })]
+  const { client } = releaseWorld(refunds, [confirmedJournal({ orderId: 'order-x', referenceId: 'order-x' }), confirmedJournal({ id: 'y-1', orderId: 'order-y', referenceId: 'order-y' })])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-x']))
+  assert.deepEqual(result.released.map((r) => r.orderId), ['order-x'])
+  assert.equal(reversalCalls.length, 1)
+  assert.equal(reversalCalls[0].orderId, 'order-x')
+  assert.notEqual(refunds[1].allocationBasisUnresolved, null, 'order Y is untouched')
+  const none = await releaseWithheldFullRefundAllocationReversals(client, options([]))
+  assert.equal(none.released.length, 0, 'no orders in scope, no release')
+})
+
+test('no release while the reversal is still refused; a later confirm can release it', async () => {
   reversalCalls.length = 0
   reversalAnswer = 'not_reversed'
   const refunds = [full()]
-  const { client, orderUpdates } = releaseWorld(refunds)
-  const result = await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
+  const { client, orderUpdates } = releaseWorld(refunds, [confirmedJournal()])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
   assert.equal(result.released.length, 0)
   assert.equal(result.stillWithheld.length, 1)
   assert.equal(refunds[0].allocationBasisUnresolved, ASSERTED_NOTE)
   assert.equal(orderUpdates.length, 0)
   reversalAnswer = 'reversed'
-  const retry = await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
-  assert.equal(retry.released.length, 1, 'confirming the other journal and retrying releases it')
+  assert.equal((await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))).released.length, 1)
 })
 
-test('the release is not repeated: a second run finds no note and queues nothing more', async () => {
-  reversalCalls.length = 0
-  reversalAnswer = 'reversed'
-  const refunds = [full()]
-  const { client } = releaseWorld(refunds)
-  await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
-  const again = await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
-  assert.equal(again.released.length, 0)
-  assert.equal(reversalCalls.length, 1, 'the order\'s open debit was reversed exactly once')
-})
-
-test('two refunds on one order are released by ONE reversal; a partial refund and a refund withheld for another reason are left alone', async () => {
+test('the release is not repeated, and a partial refund or a refund withheld for another reason is left alone', async () => {
   reversalCalls.length = 0
   reversalAnswer = 'reversed'
   const refunds = [
@@ -367,11 +473,14 @@ test('two refunds on one order are released by ONE reversal; a partial refund an
     full({ id: 'refund-3', orderId: 'order-2', order: { refundStatus: 'PARTIAL' } }),
     full({ id: 'refund-4', orderId: 'order-3', allocationBasisUnresolved: 'the A2 journal is FAILED, not SYNCED' }),
   ]
-  const { client } = releaseWorld(refunds)
-  const result = await releaseWithheldFullRefundAllocationReversals(client, releaseOptions)
+  const { client } = releaseWorld(refunds, [confirmedJournal()])
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1', 'order-2', 'order-3']))
   assert.equal(reversalCalls.length, 1, 'one whole-open-debit reversal for order-1')
   assert.deepEqual(result.released.map((r) => r.refundId), ['refund-1'])
   assert.equal(refunds[1].allocationBasisUnresolved, null, 'the second refund of the order is cleared by the same reversal')
-  assert.notEqual(refunds[2].allocationBasisUnresolved, null, 'a partial refund is never released here: the order\'s debit also covers units the customer still holds')
-  assert.notEqual(refunds[3].allocationBasisUnresolved, null, 'a refund withheld for another reason has its own remedy')
+  assert.notEqual(refunds[2].allocationBasisUnresolved, null)
+  assert.notEqual(refunds[3].allocationBasisUnresolved, null)
+  const again = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.equal(again.released.length, 0)
+  assert.equal(reversalCalls.length, 1)
 })

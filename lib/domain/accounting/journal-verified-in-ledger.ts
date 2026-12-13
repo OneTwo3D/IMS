@@ -10,6 +10,7 @@ import {
   OPERATOR_CONFIRMED_SETTLEMENT_BASIS,
   settlementMirrorGuard,
 } from '@/lib/domain/accounting/sync-row-settlement'
+import { STALE_PROCESSING_MS } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import type { db } from '@/lib/db'
 
 /**
@@ -51,6 +52,15 @@ import type { db } from '@/lib/db'
  */
 export const LEDGER_VERIFIED_KIND = 'LEDGER_VERIFIED'
 
+/**
+ * ON THE DOCUMENT NUMBER OF AN UNFINISHED ENTRY ON A RETIRED CONNECTOR: it is what the operator typed from the ledger, stored as the row's
+ * `externalTransactionId` (a CONFIRMED_POSTED standing needs one) and ALSO in the confirmation row's `documentNumber`, and the row's basis
+ * OPERATOR_CONFIRMED is the marker that this id is operator-entered and may not be the connector's own identifier (for Xero a GUID). A
+ * reader that would call the connector with a row's id (void, delete, ledger check) must treat an OPERATOR_CONFIRMED row's id as not addressable.
+ * The mirrored event is written under the settlement guard, so its post basis is OPERATOR_ASSERTION (its body is the queued lines, never rebuilt
+ * from an operator's word) while the sync row reads CONFIRMED_POSTED: the two are deliberately not the same claim - the sync row says "an
+ * operator checked this amount", the mirror reserves CONFIRMED for lines the connector itself returned.
+ */
 /** The sync types this action may confirm: journals whose own lines carry the amount. */
 export const VERIFIABLE_JOURNAL_TYPES: readonly string[] = JOURNAL_PAYLOAD_SYNC_TYPES
 
@@ -84,6 +94,7 @@ type ClassifiableRow = {
   externalTransactionId: string | null
   settlementBasis: string | null
   abandonedBeforeRemoteCall: boolean | null
+  processingStartedAt?: Date | null
 }
 
 const UNFINISHED_STATUSES = ['PENDING', 'PROCESSING', 'FAILED']
@@ -96,10 +107,19 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100
 }
 
+export function staleClaimCutoff(now: Date): Date {
+  return new Date(now.getTime() - STALE_PROCESSING_MS)
+}
+
+function isStaleClaim(startedAt: Date | null | undefined, now: Date): boolean {
+  return startedAt != null && startedAt.getTime() < staleClaimCutoff(now).getTime()
+}
+
 /** WHICH SHAPE THIS ROW IS, or why it may not be confirmed. Pure. */
 export function classifyVerifiableRow(
   row: ClassifiableRow,
   connectorRetired: boolean,
+  now: Date = new Date(),
 ): { ok: true; shape: VerifyShape } | { ok: false; code: VerifyRefusalCode; error: string } {
   if (!VERIFIABLE_JOURNAL_TYPES.includes(row.type)) {
     return { ok: false, code: 'NOT_A_JOURNAL', error: `${row.type} is not a journal whose amount IMS can check, so it cannot be confirmed here.` }
@@ -115,6 +135,11 @@ export function classifyVerifiableRow(
     return { ok: true, shape: 'ASSERTED_POSTED' }
   }
   if (UNFINISHED_STATUSES.includes(row.status) && row.settlementBasis === null && !hasId) {
+    // A PROCESSING row is confirmable only once its claim is STALE: switching a connector's sync off does not stop a worker already inside its remote call,
+    // so a live claim may still post, and an operator who hand-posted the journal would leave two in the ledger.
+    if (row.status === 'PROCESSING' && !isStaleClaim(row.processingStartedAt, now)) {
+      return { ok: false, code: 'NOT_CONFIRMABLE', error: 'A worker claimed this entry recently and may still be sending it, so it cannot be confirmed yet. Confirm it once the claim has gone stale (about 15 minutes after it started) and reload the page.' }
+    }
     return connectorRetired
       ? { ok: true, shape: 'RETIRED_UNSETTLED' }
       : {
@@ -198,14 +223,15 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
   const row = await client.accountingSyncLog.findUnique({
     where: { id: input.syncLogId },
     select: {
-      id: true, connector: true, type: true, referenceType: true, referenceId: true, attemptRevision: true,
+      id: true, connector: true, type: true, referenceType: true, referenceId: true, attemptRevision: true, processingStartedAt: true,
       payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT,
     },
   })
   if (!row) return { ok: false, code: 'ROW_MISSING', error: 'That sync entry no longer exists. Reload the sync page.' }
 
+  const now = (deps.now ?? (() => new Date()))()
   const retired = await deps.connectorRetired(row.connector)
-  const shape = classifyVerifiableRow(row, retired)
+  const shape = classifyVerifiableRow(row, retired, now)
   if (!shape.ok) return shape
   const base = { type: row.type, referenceType: row.referenceType, referenceId: row.referenceId, connector: row.connector }
   // IDEMPOTENT: a journal already confirmed is a success that writes nothing (a double click, a lost response, a second operator).
@@ -237,10 +263,13 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
     }
   }
 
-  const now = (deps.now ?? (() => new Date()))()
   try {
     return await client.$transaction(async (tx) => {
       await lockFollowUpScope(tx, { connector: row.connector, type: row.type, referenceType: row.referenceType, referenceId: row.referenceId })
+      // The retired test again, INSIDE the transaction and under the scope lock: a sync switch turned back on since the read refuses the confirmation.
+      if (shape.shape === 'RETIRED_UNSETTLED' && !(await deps.connectorRetired(row.connector))) {
+        return { ok: false as const, code: 'CONNECTOR_NOT_RETIRED' as const, error: 'The connector can claim its entries again (its sync switch is on), so nothing was confirmed. Retry the entry instead.' }
+      }
       // THE COMPARE-AND-SWAP: the write lands only on the exact state that was shown. A row that moved between the read and here matches nothing.
       const claimed = await tx.accountingSyncLog.updateMany({
         where: {
@@ -249,6 +278,8 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
           attemptRevision: row.attemptRevision,
           externalTransactionId: row.externalTransactionId,
           settlementBasis: row.settlementBasis,
+          // A PROCESSING claim must STILL be the stale one that was read.
+          ...(row.status === 'PROCESSING' ? { processingStartedAt: { lt: staleClaimCutoff(now) } } : {}),
         },
         data: shape.shape === 'RETIRED_UNSETTLED'
           ? {
@@ -262,21 +293,20 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
       })
       if (claimed.count !== 1) return { ok: false as const, code: 'STALE_ROW' as const, error: 'This entry changed while you were confirming it, so nothing was confirmed. Reload the sync page and check it again.' }
 
-      // The audit row. One per sync row (unique): an earlier confirmation of the same journal (the unearned-revenue confirm) stays the record.
+      // The audit row. One per sync row (unique). An earlier confirmation of the same journal (the older unearned-revenue "Confirm in Xero", kind ASSERTED_JOURNAL)
+      // is brought up to LEDGER_VERIFIED in place, carrying the document number and the prior state, so the kind always says what the sync row now is.
+      const verified = {
+        kind: LEDGER_VERIFIED_KIND,
+        documentNumber: documentNumber || trimmedId(row.externalTransactionId) || null,
+        priorStatus: row.status,
+        priorSettlementBasis: row.settlementBasis,
+      }
       const existing = await tx.accountingJournalConfirmation.findUnique({ where: { syncLogId: row.id }, select: { id: true } })
-      if (!existing) {
+      if (existing) {
+        await tx.accountingJournalConfirmation.update({ where: { syncLogId: row.id }, data: verified })
+      } else {
         await tx.accountingJournalConfirmation.create({
-          data: {
-            syncLogId: row.id,
-            confirmedAmount: round2(stated),
-            confirmedByUserId: input.userId,
-            confirmedAt: now,
-            note: input.note?.trim() || null,
-            kind: LEDGER_VERIFIED_KIND,
-            documentNumber: documentNumber || trimmedId(row.externalTransactionId) || null,
-            priorStatus: row.status,
-            priorSettlementBasis: row.settlementBasis,
-          },
+          data: { syncLogId: row.id, confirmedAmount: round2(stated), confirmedByUserId: input.userId, confirmedAt: now, note: input.note?.trim() || null, ...verified },
         })
       }
 
@@ -319,6 +349,7 @@ export async function confirmJournalVerifiedInLedger(input: ConfirmVerifiedInput
           attemptRevision: row.attemptRevision,
           confirmedAmount: round2(stated),
           documentNumber: documentNumber || trimmedId(row.externalTransactionId),
+          documentNumberIsOperatorEntered: shape.shape === 'RETIRED_UNSETTLED',
           mirrorUpdate: mirror,
           userId: input.userId,
         },

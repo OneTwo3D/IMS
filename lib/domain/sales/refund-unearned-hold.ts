@@ -123,24 +123,44 @@ export async function confirmAssertedUnearnedReversal(
     }
   }
 
-  const orderId = row.referenceType === 'SalesOrder'
+  const orderId = await orderIdOfSyncRow(client, row)
+  const { released, stillParked } = orderId ? await releaseParkedRefundsForOrder(orderId, deps) : { released: [], stillParked: [] }
+  return { ok: true, alreadyConfirmed, released, stillParked }
+}
+
+/** The order a journal row belongs to (its own reference, or its refund's order), or null. */
+export async function orderIdOfSyncRow(
+  client: ConfirmDeps['client'],
+  row: { referenceType: string; referenceId: string },
+): Promise<string | null> {
+  return row.referenceType === 'SalesOrder'
     ? row.referenceId
-    : (await client.salesOrderRefund.findUnique({ where: { id: row.referenceId }, select: { orderId: true } }))?.orderId ?? null
+    : row.referenceType === 'SalesOrderRefund'
+      ? (await client.salesOrderRefund.findUnique({ where: { id: row.referenceId }, select: { orderId: true } }))?.orderId ?? null
+      : null
+}
+
+/**
+ * Releases every refund of the order still parked on its unearned revenue reversal, oldest first (each under its own order-locked transaction;
+ * a refund another asserted journal on the order still holds stays parked). Idempotent: nothing parked, nothing done.
+ */
+export async function releaseParkedRefundsForOrder(
+  orderId: string,
+  deps: ConfirmDeps,
+): Promise<{ released: Array<{ refundId: string; amount: number }>; stillParked: Array<{ refundId: string; reason: string }> }> {
   const released: Array<{ refundId: string; amount: number }> = []
   const stillParked: Array<{ refundId: string; reason: string }> = []
-  if (orderId) {
-    const parked = await client.salesOrderRefund.findMany({
-      where: { orderId, deletedAt: null, unearnedReversalParkedAmount: { not: null } },
-      orderBy: { createdAt: 'asc' },
-      select: { id: true, unearnedReversalParkedAmount: true },
-    })
-    for (const refund of parked) {
-      const outcome = await releaseParkedRefund(refund.id, orderId, deps)
-      if (outcome.released) released.push({ refundId: refund.id, amount: outcome.amount })
-      else stillParked.push({ refundId: refund.id, reason: outcome.reason })
-    }
+  const parked = await deps.client.salesOrderRefund.findMany({
+    where: { orderId, deletedAt: null, unearnedReversalParkedAmount: { not: null } },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, unearnedReversalParkedAmount: true },
+  })
+  for (const refund of parked) {
+    const outcome = await releaseParkedRefund(refund.id, orderId, deps)
+    if (outcome.released) released.push({ refundId: refund.id, amount: outcome.amount })
+    else stillParked.push({ refundId: refund.id, reason: outcome.reason })
   }
-  return { ok: true, alreadyConfirmed, released, stillParked }
+  return { released, stillParked }
 }
 
 async function releaseParkedRefund(
