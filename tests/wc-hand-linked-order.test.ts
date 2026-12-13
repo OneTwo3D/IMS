@@ -33,7 +33,7 @@ const fakeDb = new Proxy({} as Record<string, unknown>, {
     // "nothing else touched" assertions below, which are about the ORDER.
     if (prop === 'shoppingSyncLog') return surfaceLog
     if (prop === 'wmsOrderPushLink') return { findUnique: async () => null }
-    if (prop === '$transaction') return async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], shoppingSyncLog: surfaceLog, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } })
+    if (prop === '$transaction') return async (fn: (t: unknown) => unknown) => fn({ $queryRaw: async () => [], wmsOrderPushLink: { findUnique: async () => null }, shoppingSyncLog: surfaceLog, wmsOperatorTask: { createMany: async () => ({ count: 0 }) } })
     return forbidden(String(prop))
   },
 })
