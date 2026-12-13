@@ -83,7 +83,7 @@ const WRITERS: Record<string, Record<string, number>> = {
     // The soft delete marks the row (`deletedAt`, `deletedById`, `deleteReason`); the reason is the operator's own text, retained like the refund reason, and carries no customer detail by contract. Pinned all the same.
     'lib/domain/sales/refund-delete-service.ts': 1,
     // Clears `unearnedReversalParkedAmount` and records `unearnedReversedAmount` (amounts) when an operator confirms the asserted journal a refund's unearned reversal was parked on: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
-    'lib/domain/sales/refund-unearned-hold.ts': 1,
+    'lib/domain/sales/refund-unearned-hold.ts': 2,
   },
 }
 
