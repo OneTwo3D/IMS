@@ -472,6 +472,8 @@ warehouse, or as a return expectation in transit when the switch above is on) an
 
 "No early stock, no back-in-stock emails" holds only with `refund_returns_in_transit_enabled` on, or when the default return warehouse does not sync to the store: with the switch off IMS restocks into the default return warehouse at refund time and forces a stock push, so if that warehouse syncs to the store the store shows the units (and may send back-in-stock emails) before the parcel arrives.
 
+**Cost changes while a unit is in transit.** If a landed cost or a manufacturing revaluation changes the cost of a refunded unit that is still in transit and not yet proven back, the difference stays in cost of goods sold. When the parcel arrives, the unit is restocked at the cost recorded on the return document, and the difference is not moved back to stock. This is accepted behaviour.
+
 ### What proves a refunded unit is physically back
 
 A refund quantity, or a "restock" tick on a refund, is **never** proof that the goods came back: it is money going back to the customer
@@ -496,9 +498,13 @@ What changes:
   does not use up the log. The count is in component units: a kit refund uses up its components, and a refund of units that never shipped (so nothing
   came back) uses up nothing. An earlier refund that went **in transit** books nothing itself, but its return document claims the logged parcels first (its
   units, less any written off), so after the returns-in-transit switch is turned off a later restock-at-once refund is not proven by a parcel that
-  belongs to the earlier return. The same quantity-aware check applies when a refund's accounting is retried.
+  belongs to the earlier return. This holds even where the earlier return was aimed at a quarantine or Restock warehouse: nothing is booked until the parcel
+  arrives, and the arrival can be restocked into any warehouse, so only a refund that restocked **at once** into such a warehouse proves itself. A return
+  document that has been fully received keeps holding only while the restocked returns inbox row it came from still exists; if that row is erased or
+  dismissed, the document stops holding later refunds. A returns inbox row that a refund **adopted** is that refund's parcel and is never available to
+  another refund. The same quantity-aware check applies when a refund's accounting is retried.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
-  warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it. A returns inbox row
+  warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it, and a retry of that earlier refund's accounting cannot use it either. A returns inbox row
   an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.
 - **Returns in transit OFF:** the refund still books the units into the return warehouse exactly as before, but the **immediate backorder
   allocation** that used to follow every refund booking now happens only for proven products. For an unproven product the order's activity

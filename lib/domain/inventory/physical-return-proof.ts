@@ -65,7 +65,7 @@ export function physicalReturnProof(input: {
   return { proven: false, basis: null }
 }
 
-type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'> & Partial<Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'stockMovement'>>
+type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox' | 'salesOrderRefund' | 'stockMovement' | 'returnExpectationLine'>
 
 /** Rule (c), the row filter: a returns-inbox row is a logged return when it is not erased and not dismissed. Every reader uses this. */
 export const LOGGED_WMS_RETURN_ROW_FILTER = { erasedAt: null, status: { not: 'DISMISSED' } } as const
@@ -105,8 +105,10 @@ export async function productsWithLoggedWmsReturn(
  * pool     = the quantity of the logged (non-erased, non-dismissed) returns-inbox rows for the order and product (a row with no quantity counts 1).
  * released = the units the order's OTHER earlier refunds actually BOOKED BACK (their RETURN_INBOUND movements, which are in COMPONENT units, so a
  *            kit refund counts its components and an unshipped or never-returned unit counts nothing; an earlier IN-TRANSIT refund, which books
- *            no movement, counts the units its return document claims, in component units, less those written off) into a warehouse that does not prove by itself
- *            (a refund booked into quarantine or a RESTOCK-type warehouse proves on its own booking and leaves the log alone). A refund draws on
+ *            no movement, counts the units its return document claims, in component units, less those written off, whatever warehouse it was aimed at)
+ *            into a warehouse that does not prove by itself (a refund NOT in transit booked into quarantine or a RESTOCK-type warehouse proves on its
+ *            own booking and leaves the log alone). Rows adopted by a refund are not in the pool, and rows logged once a LATER return document existed
+ *            are that document's (the fence allocateProofToLines applies). A refund draws on
  *            the log whether or not it was offered to backorders, so the count is conservative: erring towards "not proven" only holds
  *            backorders back, never releases goods that are not here.
  * Returns max(0, pool - released) per product.
@@ -119,19 +121,44 @@ export async function loggedWmsReturnUnitsAvailable(
   const out = new Map<string, Decimal>()
   if (ids.length === 0) return out
   const rows = await client.wmsReturnsInbox.findMany({
-    where: { orderId: params.orderId, productId: { in: ids }, ...LOGGED_WMS_RETURN_ROW_FILTER },
-    select: { productId: true, qty: true },
+    // A row a refund ADOPTED is that refund's parcel (it books no movement and has no document line for it), so it is never available to another refund.
+    where: { orderId: params.orderId, productId: { in: ids }, refundAdoptions: { none: {} }, ...LOGGED_WMS_RETURN_ROW_FILTER },
+    select: { productId: true, qty: true, status: true, receivedAt: true, createdAt: true },
   })
+  const zero = toDecimal(0)
+  const self = params.excludeRefundId
+    ? await client.salesOrderRefund.findUnique({ where: { id: params.excludeRefundId }, select: { createdAt: true } })
+    : null
+  // THE FENCE (the same one allocateProofToLines applies to a restock-at-once booking): a parcel logged once a LATER return document of the order and
+  // product existed is that document's, so the judged refund cannot use it. Per product: the earliest later document's creation time.
+  const fenceAt = new Map<string, number>()
+  if (self) {
+    const laterLines = await client.returnExpectationLine.findMany({
+      where: {
+        productId: { in: ids },
+        expectation: { orderId: params.orderId, createdAt: { gt: self.createdAt }, ...(params.excludeRefundId ? { refundId: { not: params.excludeRefundId } } : {}) },
+      },
+      select: { productId: true, expectation: { select: { createdAt: true } } },
+    })
+    for (const line of laterLines) {
+      const created = line.expectation.createdAt.getTime()
+      const known = fenceAt.get(line.productId)
+      if (known === undefined || created < known) fenceAt.set(line.productId, created)
+    }
+  }
   const pool = new Map<string, Decimal>()
+  const restockedPool = new Map<string, Decimal>()
   for (const row of rows) {
     if (!row.productId) continue
-    pool.set(row.productId, (pool.get(row.productId) ?? toDecimal(0)).add(row.qty == null ? toDecimal(1) : toDecimal(row.qty as DecimalInput)))
+    const fence = fenceAt.get(row.productId)
+    if (fence !== undefined && (row.receivedAt ?? row.createdAt).getTime() >= fence) continue
+    const units = row.qty == null ? toDecimal(1) : toDecimal(row.qty as DecimalInput)
+    pool.set(row.productId, (pool.get(row.productId) ?? zero).add(units))
+    if (row.status === 'RESTOCKED') restockedPool.set(row.productId, (restockedPool.get(row.productId) ?? zero).add(units))
   }
   const released = new Map<string, Decimal>()
-  if (client.salesOrderRefund && client.stockMovement && pool.size > 0) {
-    const self = params.excludeRefundId
-      ? await client.salesOrderRefund.findUnique({ where: { id: params.excludeRefundId }, select: { createdAt: true } })
-      : null
+  const release = (productId: string, units: Decimal) => released.set(productId, (released.get(productId) ?? zero).add(units))
+  if (pool.size > 0) {
     const refunds = await client.salesOrderRefund.findMany({
       where: {
         orderId: params.orderId,
@@ -146,23 +173,37 @@ export async function loggedWmsReturnUnitsAvailable(
     const warehouseIds = [...new Set(refunds.flatMap((refund) => (refund.returnWarehouseId ? [refund.returnWarehouseId] : [])))]
     const warehouses = warehouseIds.length === 0 ? [] : await client.warehouse.findMany({ where: { id: { in: warehouseIds } }, select: { id: true, code: true, name: true, type: true } })
     const provesItself = new Set(warehouses.filter((warehouse) => warehouseBookingProofBasis(warehouse) != null).map((warehouse) => warehouse.id))
-    const releasing = refunds.filter((refund) => refund.returnWarehouseId && !provesItself.has(refund.returnWarehouseId))
+    // An IN-TRANSIT refund books nothing at refund time: its parcel is booked later, into whichever warehouse the operator picks on the restock (the
+    // intended warehouse is informational), so even an in-transit refund aimed at a quarantine or RESTOCK warehouse can have its parcel restocked into an
+    // ordinary one. Only a refund that is NOT in transit proves itself by its own booking into such a warehouse and leaves the log alone.
+    const releasing = refunds.filter((refund) => refund.returnWarehouseId && (refund.returnInTransit || !provesItself.has(refund.returnWarehouseId)))
     const releasingRefundIds = releasing.filter((refund) => !refund.returnInTransit).map((refund) => refund.id)
-    // An earlier IN-TRANSIT refund books no movement of its own: its parcel is booked later (by the WMS restock or the return document's arrival), yet
-    // that parcel is the one the log holds for it, and it stays drawn after the returns-in-transit switch is turned off (a later restock-at-once refund
-    // cannot be proven by the same parcel). Its return document claims the log first (oldest document first): its units, in COMPONENT units, less the
-    // units written off (those never came back) count as released. Deliberately NOT "the units proven so far": a later restock-at-once refund's own
-    // booking uses up the earliest rows in the proof allocation, so the document would read as unproven exactly when it needs to hold the parcel.
+    // An earlier IN-TRANSIT refund books no movement of its own, yet its parcel is the one the log holds for it, and it stays drawn after the
+    // returns-in-transit switch is turned off. Its return document claims the log (oldest document first), in COMPONENT units:
+    //  - the units still OPEN (qty - received - written off): the parcel has not been received, so any logged parcel may be it. Written-off units never came back.
+    //  - the units RECEIVED: the arrival booked them from RESTOCKED rows, so they claim only what the RESTOCKED rows still in the pool hold. A received
+    //    document whose row was later erased or dismissed has nothing left to claim (it is closed, so it cannot be written off, and must not hold a later
+    //    refund's own parcel for ever). This never over-proves: the claim is capped by rows that are really there.
+    // Deliberately NOT "the units proven so far": a later restock-at-once refund's booking uses up the earliest rows in the proof allocation, so the
+    // document would read as unproven exactly when it needs to hold the parcel.
     const inTransitRefundIds = releasing.filter((refund) => refund.returnInTransit).map((refund) => refund.id)
-    const expectationLines = (client as { returnExpectationLine?: Pick<Prisma.TransactionClient['returnExpectationLine'], 'findMany'> }).returnExpectationLine
-    if (inTransitRefundIds.length > 0 && expectationLines) {
-      const documentLines = await expectationLines.findMany({
+    if (inTransitRefundIds.length > 0) {
+      const documentLines = await client.returnExpectationLine.findMany({
         where: { expectation: { refundId: { in: inTransitRefundIds } }, productId: { in: ids } },
-        select: { productId: true, qty: true, qtyWrittenOff: true },
+        select: { productId: true, qty: true, qtyReceived: true, qtyWrittenOff: true },
       })
+      const receivedClaim = new Map<string, Decimal>()
       for (const line of documentLines) {
-        const claimed = toDecimal(line.qty as DecimalInput).sub(toDecimal(line.qtyWrittenOff as DecimalInput))
-        if (claimed.gt(0)) released.set(line.productId, (released.get(line.productId) ?? toDecimal(0)).add(claimed))
+        const qty = toDecimal(line.qty as DecimalInput)
+        const receivedUnits = toDecimal(line.qtyReceived as DecimalInput)
+        const writtenOff = toDecimal(line.qtyWrittenOff as DecimalInput)
+        const open = qty.sub(receivedUnits).sub(writtenOff)
+        if (open.gt(0)) release(line.productId, open)
+        if (receivedUnits.gt(0)) receivedClaim.set(line.productId, (receivedClaim.get(line.productId) ?? zero).add(receivedUnits))
+      }
+      for (const [productId, receivedUnits] of receivedClaim) {
+        const held = restockedPool.get(productId) ?? zero
+        release(productId, receivedUnits.lt(held) ? receivedUnits : held)
       }
     }
     if (releasingRefundIds.length > 0) {
@@ -174,13 +215,13 @@ export async function loggedWmsReturnUnitsAvailable(
       for (const movement of movements) {
         // Only the booking into the warehouse the refund claimed (a later move of the units elsewhere is not a second return).
         if (movement.toWarehouseId !== warehouseByRefund.get(movement.referenceId ?? '')) continue
-        released.set(movement.productId, (released.get(movement.productId) ?? toDecimal(0)).add(toDecimal(movement.qty as DecimalInput)))
+        release(movement.productId, toDecimal(movement.qty as DecimalInput))
       }
     }
   }
   for (const [productId, total] of pool) {
-    const left = total.sub(released.get(productId) ?? toDecimal(0))
-    out.set(productId, left.gt(0) ? left : toDecimal(0))
+    const left = total.sub(released.get(productId) ?? zero)
+    out.set(productId, left.gt(0) ? left : zero)
   }
   return out
 }

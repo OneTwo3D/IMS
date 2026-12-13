@@ -185,7 +185,7 @@ async function build(tx: Tx, spec: { lines: Array<{ productKey: string; qty: num
     for (const layer of layers) out[layer] = Number((await getReturnedQtyForCostLayer(tx, layerIds[layer])).toString())
     return out
   }
-  return { log, returned, orderId: order.id as string, productIds, layerIds }
+  return { log, returned, orderId: order.id as string, refundId: refund.id as string, warehouseId: warehouse.id as string, productIds, layerIds }
 }
 
 test('[db] a KIT refund: the proof is per component, so a logged component return counts as returned on the component layer (component units, not kit units)', { skip }, async () => {
@@ -257,5 +257,99 @@ test('[db] an earlier IN-TRANSIT refund draws on the log: after the switch goes 
     await tx.wmsReturnsInbox.updateMany({ where: { orderId: fx.orderId, productId: fx.productId }, data: { status: 'DISMISSED' } })
     await logRow(tx, fx, 1)
     assert.deepEqual((await judge()).unproven, [], 'a written-off document claims nothing: the one logged parcel proves R2')
+  })
+})
+
+// ---- One logged parcel must never prove two refunds (the double-proof paths of an in-transit document) -----------------------------------------------
+
+/** A LATER restock-at-once refund of one unit of the seeded product (what the returns-in-transit switch being OFF produces), with its RETURN_INBOUND booking. */
+async function restockAtOnce(tx: Tx, orderId: string, productId: string, warehouseId: string, createdAt: Date, qty = 1) {
+  const refund = await tx.salesOrderRefund.create({
+    data: { orderId, creditNoteNumber: `CN-ITR-R2-${randomUUID().slice(0, 8)}`, totalForeign: D(25), totalBase: D(25), returnWarehouseId: warehouseId, createdAt, lines: { create: [{ productId, description: 'line', qty: D(qty), unitPriceBase: D(25), totalBase: D(25) }] } },
+    select: { id: true },
+  })
+  await tx.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId, toWarehouseId: warehouseId, qty: D(qty), referenceType: 'SalesOrderRefund', referenceId: refund.id } })
+  return refund.id as string
+}
+const judgeRefund = (tx: Tx, orderId: string, warehouseId: string, productId: string, refundId: string, qty = 1) =>
+  splitReturnedProductsByProof(tx, { orderId, warehouseId, productIds: [productId], quantities: new Map([[productId, qty]]), refundId })
+const tomorrow = () => new Date(Date.now() + 86_400_000)
+
+test('[db] an in-transit refund AIMED at a quarantine warehouse still claims its parcels (its arrival can be restocked into an ordinary warehouse): a later restock-at-once refund is not proven by them', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const quarantine = (await tx.warehouse.create({ data: { code: `Q${fx.suffix}`, name: 'Quarantine', type: 'QUARANTINE' }, select: { id: true } })).id as string
+    await tx.salesOrderRefund.update({ where: { id: fx.refundId }, data: { returnWarehouseId: quarantine } })
+    await tx.returnExpectation.update({ where: { refundId: fx.refundId }, data: { expectedWarehouseId: quarantine } })
+    await logRow(tx, fx, 1)
+    await logRow(tx, fx, 1)
+    const r2 = await restockAtOnce(tx, fx.orderId, fx.productId, fx.warehouseId, tomorrow())
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [fx.productId], 'both parcels are R1\'s two units: nothing is left for R2')
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [], 'a third parcel is R2\'s own')
+  })
+})
+
+test('[db] a KIT refund in transit aimed at quarantine claims its COMPONENT units; the later restock-at-once refund of a component is held until its own parcel is logged', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await build(tx, { products: { LC: ['c'] }, lines: [{ productKey: 'kit', qty: 1, snapshot: [{ layer: 'LC', qty: 2, source: 'shipment' }], rows: [{ component: 'c', qty: 2 }] }] })
+    const quarantine = (await tx.warehouse.create({ data: { code: `QK${randomUUID().slice(0, 8)}`, name: 'Quarantine', type: 'QUARANTINE' }, select: { id: true } })).id as string
+    await tx.salesOrderRefund.update({ where: { id: fx.refundId }, data: { returnWarehouseId: quarantine } })
+    await fx.log('c', 2)
+    const c = fx.productIds.c
+    const r2 = await restockAtOnce(tx, fx.orderId, c, fx.warehouseId, tomorrow())
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, c, r2)).unproven, [c], 'the two logged component units are the kit refund\'s')
+    await fx.log('c', 1)
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, c, r2)).unproven, [], 'a third component unit is R2\'s own')
+  })
+})
+
+test('[db] the later-document FENCE: a parcel logged after a LATER in-transit document existed is that document\'s, so a retry of an earlier restock-at-once refund cannot use it', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // R2 (restock at once) is from 3 Dec; R1's return document (the seeded one, 2 units) came into being on 5 Dec.
+    await tx.returnExpectation.update({ where: { refundId: fx.refundId }, data: { createdAt: new Date('2026-12-05T10:00:00Z') } })
+    const r2 = await restockAtOnce(tx, fx.orderId, fx.productId, fx.warehouseId, new Date('2026-12-03T10:00:00Z'))
+    const parcel = (receivedAt: string) => tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `ITR-${randomUUID()}`, orderId: fx.orderId, productId: fx.productId, qty: D(1), receivedAt: new Date(receivedAt) } })
+    await parcel('2026-12-06T10:00:00Z')
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [fx.productId], 'the only parcel was logged after R1\'s document existed: it is R1\'s')
+    await parcel('2026-12-04T10:00:00Z')
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [], 'a parcel logged BEFORE the later document existed can prove R2')
+    // The in-transit refund itself is not fenced by its own document.
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, fx.refundId, 1)).unproven, [])
+  })
+})
+
+test('[db] a returns-inbox row ADOPTED by a refund is that refund\'s parcel: it is not in the pool a later restock-at-once refund can use', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // R1 (in transit) is written off, so it claims nothing: the only holder of the parcel is the adopting refund R0.
+    await tx.returnExpectationLine.updateMany({ where: { expectation: { refundId: fx.refundId } }, data: { qtyWrittenOff: D(2) } })
+    const r0 = await tx.salesOrderRefund.create({
+      data: { orderId: fx.orderId, creditNoteNumber: `CN-ITR-R0-${fx.suffix}`, totalForeign: D(25), totalBase: D(25), returnWarehouseId: fx.warehouseId, createdAt: new Date('2026-12-02T10:00:00Z'), lines: { create: [{ productId: fx.productId, description: 'line', qty: D(1), unitPriceBase: D(25), totalBase: D(25) }] } },
+      select: { id: true },
+    })
+    const row = await logRow(tx, fx, 1, 'RESTOCKED')
+    await tx.salesOrderRefundInboxAdoption.create({ data: { refundId: r0.id, inboxId: row.id, qty: D(1) } })
+    const r3 = await restockAtOnce(tx, fx.orderId, fx.productId, fx.warehouseId, tomorrow())
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r3)).unproven, [fx.productId], 'the adopted parcel is R0\'s, not R3\'s')
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r3)).unproven, [], 'R3\'s own parcel proves it')
+  })
+})
+
+test('[db] a RECEIVED in-transit document claims only the restocked rows still in the pool: once its row is erased it stops holding later refunds', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    // R1's document is fully received (2 units): the arrival restocked a returns-inbox row of 2.
+    await tx.returnExpectationLine.updateMany({ where: { expectation: { refundId: fx.refundId } }, data: { qtyReceived: D(2) } })
+    await tx.returnExpectation.update({ where: { refundId: fx.refundId }, data: { status: 'RECEIVED', closedAt: new Date() } })
+    const row = await logRow(tx, fx, 2, 'RESTOCKED')
+    const r2 = await restockAtOnce(tx, fx.orderId, fx.productId, fx.warehouseId, tomorrow())
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [fx.productId], 'the restocked row is R1\'s received parcel: it still holds')
+    // The row is erased: R1 is closed (cannot be written off), so its claim goes with the row, and R2's own parcel proves it.
+    await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { erasedAt: new Date() } })
+    await logRow(tx, fx, 1)
+    assert.deepEqual((await judgeRefund(tx, fx.orderId, fx.warehouseId, fx.productId, r2)).unproven, [], 'the erased row no longer holds R2\'s own parcel')
   })
 })
