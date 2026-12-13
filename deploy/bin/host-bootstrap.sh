@@ -65,17 +65,19 @@ if [ -z "$R" ] || [ -n "${IMS_BOOTSTRAP_PACKAGES:-}" ]; then
   docker info >/dev/null 2>&1 || die "docker is installed but 'docker info' fails; see deploy/README.md \"Docker in the LXC container\""
   # readiness-snapshot.mjs runs as ROOT, so the node that runs it must be root's: a root-owned binary with root-only ancestors. A node that exists only
   # under an ims-owned directory (nvm in ~ims) would run ims's binary as root. The helper checks its own interpreter again at run time.
-  node_bin="$(command -v node 2>/dev/null || true)"
-  [ -n "$node_bin" ] || die "no 'node' on root's PATH: install nodejs (apt-get install nodejs) as root; readiness-snapshot.mjs needs a root-owned node"
-  node_real="$(readlink -f "$node_bin")"
-  node_walk="$node_real"
-  while :; do
-    [ "$(stat -c %u "$node_walk")" = 0 ] || die "$node_walk is not owned by root, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
-    node_mode="$(stat -c %a "$node_walk")"
-    [ $(( 8#$node_mode & 8#022 )) = 0 ] || die "$node_walk is writable by group or others, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
-    [ "$node_walk" != / ] || break
-    node_walk="$(dirname "$node_walk")"
-  done
+  if [ -z "$R" ]; then # a real host only: the tests run with a fake root and an unrelated node
+    node_bin="$(command -v node 2>/dev/null || true)"
+    [ -n "$node_bin" ] || die "no 'node' on root's PATH: install nodejs (apt-get install nodejs) as root; readiness-snapshot.mjs needs a root-owned node"
+    node_real="$(readlink -f "$node_bin")"
+    node_walk="$node_real"
+    while :; do
+      [ "$(stat -c %u "$node_walk")" = 0 ] || die "$node_walk is not owned by root, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
+      node_mode="$(stat -c %a "$node_walk")"
+      [ $(( 8#$node_mode & 8#022 )) = 0 ] || die "$node_walk is writable by group or others, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
+      [ "$node_walk" != / ] || break
+      node_walk="$(dirname "$node_walk")"
+    done
+  fi
 fi
 
 T_LOGROTATE_TMP="$(mktemp)"; trap 'rm -f "$T_LOGROTATE_TMP"' EXIT
