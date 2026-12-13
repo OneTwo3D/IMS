@@ -4221,6 +4221,13 @@ model AccountingPostingRefusal {
   lastMarkNote   String?
   unmarkedAt     DateTime?
 
+  /// THE SYNC ROWS OF THE POSTING KEY THAT EXISTED WHEN THE MARK WAS MADE (a JSON array of ids), written by the mark under the
+  /// key lock, read by the unmark. "Did IMS queue or post this again after the mark?" is answered by set membership, never by
+  /// comparing a sync row's createdAt (the database's transaction-start time) with the mark's application-clock time: a payment
+  /// enqueue that began before the mark and waited on the key lock inserts AFTER the mark with an earlier createdAt. NULL = the
+  /// mark predates this column (the unmark then fails closed on any row that is not provably clean).
+  markedSyncRowIds Json?
+
   /// o3d-j625 r6 (review H1): named explicitly. The default name is 68 characters; Postgres truncates it to
   /// 63 and Prisma truncates it DIFFERENTLY, so the migration's index and the schema's never matched and the
   /// drift check failed every deploy.

@@ -1757,15 +1757,21 @@ export function ExceptionsClient({ data }: Props) {
                   <TableCell className="text-xs text-muted-foreground">{row.resolutionNote ?? '—'}</TableCell>
                   <TableCell className="text-right">
                     {row.resolution === 'handled_manually' ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={isPending}
-                        onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}` })}
-                      >
-                        <RotateCcw className="h-3 w-3 mr-1" />Unmark
-                      </Button>
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isPending || !row.unmarkable}
+                          title={row.unmarkable ? undefined : (row.unmarkUnavailableReason ?? undefined)}
+                          onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}` })}
+                        >
+                          <RotateCcw className="h-3 w-3 mr-1" />Unmark
+                        </Button>
+                        {row.unmarkable ? null : (
+                          <p className="mt-1 text-xs text-muted-foreground text-left">{row.unmarkUnavailableReason}</p>
+                        )}
+                      </>
                     ) : null}
                   </TableCell>
                 </TableRow>

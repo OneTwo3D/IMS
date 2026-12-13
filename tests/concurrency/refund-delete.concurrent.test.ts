@@ -284,6 +284,55 @@ test('an unsent credit note is retired instead of voided, and no void is queued'
   }
 })
 
+test('an adoption reclass an UNMARK reopened (claimed automatically by the unmarker) is closed with the refund; a claim a person took later is left to them', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    await enable(rig)
+    const refundId = await recordRefund(rig, w)
+    const at = new Date('2026-12-01T10:00:00Z')
+    const owed = await rig.db.accountingPostingRefusal.create({
+      data: {
+        type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refundId, scope: 'adoption-reclass', kind: 'refund_adoption_reclass_journal', reason: 'refused', committed: 'c', remedy: 'r',
+        // What the unmark leaves: reopened, claimed by the unmarker at the very instant it was unmarked.
+        unmarkedAt: at, handPostClaimedAt: at, handPostClaimedBy: 'op-B', lastMarkedBy: 'op-A', lastMarkedAt: new Date('2026-11-30T10:00:00Z'),
+      },
+      select: { id: true },
+    })
+    const first = await rig.deleteSalesOrderRefund(rig.db, { refundId, actorUserId: null, reason: 'entered twice' })
+    assert.equal(first.success, true, first.success ? '' : first.error)
+    const closed = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id: owed.id } })
+    assert.ok(closed.resolvedAt, 'no stray "post by hand" task for a deleted refund')
+    assert.equal(closed.resolution, 'refund_deleted')
+    assert.equal(closed.handPostClaimedAt, null, 'the automatic claim is given back with the resolution')
+    assert.equal(closed.handPostClaimedBy, null)
+
+    // A claim a PERSON took (or re-took after a Release) later than the unmark is theirs, and the delete leaves the row open.
+    const w2 = await buildWorld(rig)
+    try {
+      const refund2 = await recordRefund(rig, w2)
+      const kept = await rig.db.accountingPostingRefusal.create({
+        data: {
+          type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refund2, scope: 'adoption-reclass', kind: 'refund_adoption_reclass_journal', reason: 'refused', committed: 'c', remedy: 'r',
+          unmarkedAt: at, handPostClaimedAt: new Date('2026-12-01T11:00:00Z'), handPostClaimedBy: 'op-C',
+        },
+        select: { id: true },
+      })
+      const second = await rig.deleteSalesOrderRefund(rig.db, { refundId: refund2, actorUserId: null, reason: 'entered twice' })
+      assert.equal(second.success, true, second.success ? '' : second.error)
+      const still = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id: kept.id } })
+      assert.equal(still.resolvedAt, null)
+      assert.equal(still.handPostClaimedBy, 'op-C')
+    } finally {
+      await w2.cleanup()
+    }
+  } finally {
+    await w.cleanup()
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+})
+
 test('setting off: the delete is refused and changes nothing', { skip }, async () => {
   const rig = await openRig()
   const w = await buildWorld(rig)

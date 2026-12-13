@@ -214,6 +214,8 @@ type PostingKeyRows = {
    * already holds posts it twice. Reported, never dropped in silence.
    */
   retiredUnproven: PostingKeyRow[]
+  /** EVERY sync row of the key, whatever its status. The mark records their ids; the unmark compares against them. */
+  all: PostingKeyRow[]
 }
 type PostingKeyRow = {
   id: string; connector: string; status: string; attemptRevision: number | null
@@ -247,6 +249,7 @@ async function postingKeyRows(tx: MarkHandledClient, key: { type: string; refere
     blocking: couldPost.filter((sync) => !accountingSyncRowIsProvablyUnsent(sync)),
     cancellable: couldPost.filter((sync) => accountingSyncRowIsProvablyUnsent(sync)),
     retiredUnproven: retiredUnprovenRows(everyRow),
+    all: everyRow,
   }
 }
 
@@ -793,6 +796,9 @@ export async function markPostingHandled(
       resolvedBy: params.userId,
       resolutionNote: params.note,
       ...(keyIsReused ? {} : { suppressedAt: now }),
+      // The sync rows the mark saw, under the key lock. The unmark answers "queued or posted since the mark" from this set,
+      // never from a clock comparison (see `markedSyncRowIds` in the schema).
+      markedSyncRowIds: rows.all.map((sync) => sync.id),
       // o3d-j625 r18: the count is DISCHARGED here too. On this branch the postponed enqueues were retries
       // of the posting just made by hand (or there were none), so closing the row settles them — but leaving
       // a non-zero count behind would make a LATER episode of the same key start already "in debt".
@@ -850,10 +856,9 @@ export async function markPostingHandled(
  *      warned and audited act that lets IMS queue it again.
  *   4. NEVER REVIVES A CANCELLED SYNC ROW (owner ruling 2026-10-01): the PENDING rows the mark cancelled stay
  *      CANCELLED (a source-cancelled void, by design), so IMS queues the posting AFRESH, and only where something
- *      re-drives it after a Release. It DOES run the same check-and-cancel as taking a posting for hand posting
- *      : a row that may already have been sent refuses the unmark, and a queued row nothing picked up is
- *      cancelled, so the claim means "nothing queued will post this". A row queued or posted AFTER the mark refuses
- *      it outright (on a reused key the ledger already holds a later version).
+ *      re-drives it after a Release. Any row IMS queued, posted or attempted AFTER the mark (judged
+ *      by the ids the mark recorded, never by comparing clocks) refuses the unmark, live or not, and so does a live row of
+ *      any age: the unmark never cancels anything. On a reused key the ledger may already hold a later version.
  *   5. REFUSES a suppressed mark of any kind other than UNMARK_SAFE_AFTER_SUPPRESSION_KINDS, because
  *      other parts of IMS have already acted on the handled answer and that cannot be undone.
  *
@@ -868,6 +873,7 @@ export type UnmarkHandledClient = PostingSuppressionClient & {
       id: string; type: string; referenceType: string; referenceId: string; scope: string
       kind: string | null; resolvedAt: Date | null; resolution: string | null
       resolvedBy: string | null; resolutionNote: string | null; suppressedAt: Date | null
+      markedSyncRowIds?: unknown
     } | null>
     updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<{ count: number }>
   }
@@ -888,8 +894,6 @@ export type UnmarkHandledResult =
       markedBy: string | null
       markedAt: Date
       markNote: string | null
-      /** Queued rows the unmark cancelled because nothing had picked them up (reused keys only; see UNMARK, point 4). */
-      cancelledSyncRows: string[]
     }
   | { ok: false; code: 'not_found' | 'not_marked' | 'not_safe_to_unmark' | 'posted_since_mark' | 'may_be_posted'; message: string }
 
@@ -935,9 +939,23 @@ export const UNMARK_NOT_SAFE_MESSAGE = withLedgerCheck(
   + 'something else depends on it, ask support to reopen it.',
 )
 
+/**
+ * Whether a handled mark may be undone as far as its KIND goes (the same test the unmark itself applies first), so the page can
+ * disable the button instead of letting the operator confirm a dialog that is certain to refuse. A mark that wrote no suppression
+ * is judged by the posting-key rows at unmark time, so it is offered.
+ */
+export function unmarkAllowedForKind(row: { kind: string | null; suppressedAt: Date | null }): boolean {
+  return row.suppressedAt == null || (UNMARK_SAFE_AFTER_SUPPRESSION_KINDS as readonly string[]).includes(row.kind ?? '')
+}
+
+/** The short reason shown beside a disabled Unmark button; the full explanation is UNMARK_NOT_SAFE_MESSAGE. */
+export const UNMARK_UNAVAILABLE_REASON = withLedgerCheck(
+  'Cannot be unmarked: while it was marked handled, IMS treated it as already posted and other checks relied on that. If it is not in the ledger, post it there by hand and leave it marked.',
+)
+
 const UNMARK_SELECT = {
   id: true, type: true, referenceType: true, referenceId: true, scope: true, kind: true,
-  resolvedAt: true, resolution: true, resolvedBy: true, resolutionNote: true, suppressedAt: true,
+  resolvedAt: true, resolution: true, resolvedBy: true, resolutionNote: true, suppressedAt: true, markedSyncRowIds: true,
 } as const
 
 export async function unmarkPostingHandled(
@@ -959,33 +977,47 @@ export async function unmarkPostingHandled(
     }
   }
   // A suppressed mark has been READ by other parts of IMS; only kinds nothing reads may be undone.
-  if (row.suppressedAt != null && !(UNMARK_SAFE_AFTER_SUPPRESSION_KINDS as readonly string[]).includes(row.kind ?? '')) {
+  if (!unmarkAllowedForKind(row)) {
     return { ok: false, code: 'not_safe_to_unmark', message: UNMARK_NOT_SAFE_MESSAGE }
   }
 
-  // Judge the sync rows of this posting key, under the lock, as the take-for-hand-posting does.
+  /**
+   * Judge the sync rows of this posting key, under the lock. NO CLOCK DECIDES ANYTHING HERE. A sync row's createdAt is the
+   * inserting transaction's START time and the mark's time is the application's, so a payment enqueue that began before the
+   * mark and waited on the key lock inserts AFTER it with an earlier createdAt, and a comparison reads it as history (a
+   * duplicate hand payment) or, if it is still queued, as something to cancel (a lost payment). The mark records the ids of
+   * the rows it saw (`markedSyncRowIds`); a row that is not in that set came after it.
+   *
+   * Under the lock the mark cancelled or refused every live row, so a LIVE row now is one queued after the mark. It is never
+   * cancelled here: the unmark refuses and names it.
+   */
   const rows = await postingKeyRows(tx, key)
   const markedAt = row.resolvedAt
-  const sinceMark = [...rows.blocking, ...rows.cancellable, ...rows.earlier]
-    .filter((sync) => sync.createdAt != null && sync.createdAt.getTime() >= markedAt.getTime())
+  const sawAtMark = Array.isArray(row.markedSyncRowIds) ? new Set(row.markedSyncRowIds.filter((id): id is string => typeof id === 'string')) : null
+  // Rows that may have posted, can still post, or are retired without proof they never reached the ledger. A cancelled row with
+  // pre-call proof of never having been sent is not among them: it cannot be in the ledger.
+  const standing = new Set<PostingKeyRow>([...rows.blocking, ...rows.cancellable, ...rows.earlier, ...rows.retiredUnproven])
+  const sinceMark = rows.all.filter((sync) => standing.has(sync) && (sawAtMark === null || !sawAtMark.has(sync.id)))
   if (sinceMark.length > 0) {
     return {
       ok: false,
       code: 'posted_since_mark',
-      message: 'This cannot be unmarked: after it was marked handled, IMS queued or posted this posting again ('
-        + `${sinceMark.map((sync) => `accounting sync row ${sync.id} is ${describeSyncRowStanding(sync)}`).join('; ')}). `
-        + 'The ledger already holds a later version, so reopening the old one would invite a second hand posting (for a bill payment, a duplicate payment). '
-        + 'Check that row in the accounting sync log instead.',
+      message: sawAtMark === null
+        ? 'This cannot be unmarked safely: it was marked handled before IMS recorded which accounting sync rows existed at that moment, so '
+          + 'a later queued or posted attempt cannot be told from earlier history ('
+          + `${sinceMark.map((sync) => `accounting sync row ${sync.id} is ${describeSyncRowStanding(sync)}`).join('; ')}). `
+          + 'Check those rows in the accounting sync log; if the ledger holds the posting, leave it marked.'
+        : 'This cannot be unmarked: after it was marked handled, IMS queued, posted or attempted this posting again ('
+          + `${sinceMark.map((sync) => `accounting sync row ${sync.id} is ${describeSyncRowStanding(sync)}`).join('; ')}). `
+          + 'The ledger may already hold a later version, so reopening the old one would invite a second hand posting (for a bill payment, a duplicate payment). '
+          + 'Check that row in the accounting sync log instead.',
     }
   }
-  if (rows.blocking.length > 0) return { ok: false, code: 'may_be_posted', message: mayBePostedMessage(rows) }
+  // Anything live that the mark DID see cannot exist (the mark cancels or refuses it); fail closed rather than cancel it.
+  if (rows.blocking.length > 0 || rows.cancellable.length > 0) {
+    return { ok: false, code: 'may_be_posted', message: mayBePostedMessage({ ...rows, blocking: [...rows.blocking, ...rows.cancellable] }) }
+  }
   const now = params.now ?? new Date()
-  // Anything queued that nothing has picked up is cancelled (with a note), exactly as taking the posting would: the claim the
-  // unmark writes below must mean "nothing queued will post this". Conditional, so a worker claiming one makes this roll back.
-  const cancelledSyncRows = await cancelProvablyUnsentRows(
-    tx, key, rows.cancellable,
-    'Cancelled: an operator unmarked this posting as handled and took it for hand posting, so IMS must not post it too.',
-  )
   const reopened = await tx.accountingPostingRefusal.updateMany({
     where: { id: row.id, resolvedAt: { not: null }, resolution: 'handled_manually' },
     data: {
@@ -999,6 +1031,7 @@ export async function unmarkPostingHandled(
       resolvedBy: null,
       resolutionNote: null,
       suppressedAt: null,
+      markedSyncRowIds: null,
       // The reopened row is current debt again; its last-refused stamp moves to now like a Release's does.
       lastRefusedAt: now,
       // A resolved row cannot hold a claim (both mark exits give it back), so there is nothing to collide with;
@@ -1024,6 +1057,5 @@ export async function unmarkPostingHandled(
     markedBy: row.resolvedBy,
     markedAt,
     markNote: row.resolutionNote,
-    cancelledSyncRows,
   }
 }
