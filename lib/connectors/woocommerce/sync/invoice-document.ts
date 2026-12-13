@@ -62,11 +62,11 @@ export async function publishInvoiceDocumentFlagToWc(
     where: { id: orderId },
     select: {
       invoiceStorePublication: { select: { flagDocumentId: true, flagWrittenAt: true } },
-      shoppingLinks: { where: { connector: 'woocommerce' }, select: { externalOrderId: true }, take: 1 },
+      shoppingLinks: { where: { connector: 'woocommerce' }, select: { externalOrderId: true, handLinked: true }, take: 1 },
     },
   })
   const externalOrderId = order?.shoppingLinks[0]?.externalOrderId
-  if (!order || !externalOrderId) return { kind: 'not-applicable' }
+  if (!order || !externalOrderId || order.shoppingLinks[0]?.handLinked) return { kind: 'not-applicable' }
 
   // Only what the customer could actually be served.
   if ((await loadCurrentInvoicePdf(orderId)) === null) return { kind: 'no-servable-document' }

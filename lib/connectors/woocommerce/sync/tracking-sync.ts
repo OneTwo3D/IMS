@@ -116,7 +116,7 @@ async function buildOutboundTracking(orderId: string): Promise<{
       shippedAt: true,
       shoppingLinks: {
         where: { connector: 'woocommerce' },
-        select: { externalOrderId: true, externalOrderNumber: true },
+        select: { externalOrderId: true, externalOrderNumber: true, handLinked: true },
         take: 1,
       },
       shipments: {
@@ -156,7 +156,8 @@ async function buildOutboundTracking(orderId: string): Promise<{
   const items = rows.map(toWcTrackingItem)
   const wcLink = order.shoppingLinks[0]
   return {
-    externalOrderId: wcLink?.externalOrderId ? Number(wcLink.externalOrderId) : null,
+    // A hand-linked order is managed entirely in IMS: no tracking is written to the storefront order.
+    externalOrderId: wcLink?.externalOrderId && !wcLink.handLinked ? Number(wcLink.externalOrderId) : null,
     orderNumber: order.orderNumber ?? null,
     externalOrderNumber: wcLink?.externalOrderNumber ?? null,
     rows,

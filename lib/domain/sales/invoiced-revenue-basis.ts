@@ -24,6 +24,7 @@
  */
 
 import type { Prisma, SalesOrderStatus } from '@/app/generated/prisma/client'
+import { nonHandLinkedConnectors, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { EXTERNAL_INVOICE_NUMBER_CONNECTORS, invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 
 /** Statuses an order may be in and still be invoiced sales. */
@@ -52,7 +53,7 @@ export const INVOICED_ORDER_WHERE: Prisma.SalesOrderWhereInput = {
     { accountingInvoiceId: { not: null } },
     {
       invoiceNumber: { not: null },
-      shoppingLinks: { some: { connector: { in: [...EXTERNAL_INVOICE_NUMBER_CONNECTORS] } } },
+      shoppingLinks: { some: { connector: { in: [...EXTERNAL_INVOICE_NUMBER_CONNECTORS] }, handLinked: false } },
     },
   ],
 }
@@ -66,11 +67,11 @@ export function isInvoicedOrder(order: {
   status: string
   accountingInvoiceId?: string | null
   invoiceNumber?: string | null
-  shoppingLinks?: ReadonlyArray<{ connector: string }>
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis>
 }): boolean {
   if ((INVOICED_BASIS_EXCLUDED_STATUSES as readonly string[]).includes(order.status)) return false
   if (order.accountingInvoiceId) return true
-  return Boolean(order.invoiceNumber) && invoiceNumberIsExternallySupplied((order.shoppingLinks ?? []).map((l) => l.connector))
+  return Boolean(order.invoiceNumber) && invoiceNumberIsExternallySupplied(nonHandLinkedConnectors(order.shoppingLinks))
 }
 
 /**

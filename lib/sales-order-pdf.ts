@@ -4,6 +4,7 @@
  * document with a QUOTE heading, the date the prices are valid until, its own template (type `quote`) and no payment terms.
  * Money goes through the one shared helper (lib/pdf-order-money.ts), so the figures reconcile on every variant.
  */
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { db } from '@/lib/db'
 import { formatCountryDisplay } from '@/lib/countries'
 import {
@@ -27,7 +28,7 @@ export type SalesOrderPdfSource = {
   externalOrderNumber: string | null
   orderNumber?: string | null
   pricesIncludeVat?: boolean | null
-  shoppingLinks?: { connector: string }[] | null
+  shoppingLinks?: ShoppingLinkBasis[] | null
   currency: string
   customerName: string | null
   customerEmail: string | null
@@ -82,7 +83,7 @@ export async function loadSalesOrderForPdf(orderId: string): Promise<(SalesOrder
   return db.salesOrder.findUnique({
     where: { id: orderId },
     include: {
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: SALES_ORDER_PDF_LINE_SELECT },
     },
   })

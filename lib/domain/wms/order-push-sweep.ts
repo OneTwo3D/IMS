@@ -5268,9 +5268,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         // the intended trade.
         const link = await tx.shoppingOrderLink.findFirst({
           where: { orderId, connector: 'woocommerce' },
-          select: { externalOrderId: true },
+          select: { externalOrderId: true, handLinked: true },
         })
-        if (link) {
+        // A hand-linked order is the operator's own: a withdrawal tombstone for the refused WooCommerce order never gates its push.
+        if (link && !link.handLinked) {
           const suppressed = await tx.wcWithdrawalSuppression.findUnique({
             where: {
               connector_externalOrderId: { connector: 'woocommerce', externalOrderId: link.externalOrderId },

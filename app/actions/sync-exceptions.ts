@@ -1,5 +1,6 @@
 'use server'
 
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
 import { creditNoteBelongsTo, lookupSalesCreditNoteByNumber, readNotDuplicateAcks, readSalesCreditNoteStatus } from '@/lib/connectors/xero/order-credit-notes'
@@ -155,7 +156,7 @@ import {
 } from '@/lib/connectors/wms/enabled-connector'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { loadOpenWcCompletionRefusals } from '@/lib/connectors/woocommerce/sync/completion-refusal'
-import { isWcAdmissionRefusalPayload, wcBlockedOrderQueueWhere } from '@/lib/connectors/woocommerce/sync/order-admission'
+import { isWcAdmissionRefusalPayload, linkHandMadeOrderToWcRefusal, previewHandLinkToWcRefusal, wcBlockedOrderQueueWhere, type WcHandLinkPreview } from '@/lib/connectors/woocommerce/sync/order-admission'
 import { countConfirmedDeletedDirtyOrders } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 
 // q66in.4.2: the dead-letter / exception inbox. One aggregated read model over
@@ -377,8 +378,8 @@ type RefundPostingTaxContext = {
  * Fails closed: any other provenance (no link, or a link from a connector whose import arithmetic is
  * not known to be a plain sum) keeps the conservative reading and a discounted order is still refused.
  */
-function orderTaxIsSumOfComponents(shoppingLinks: readonly { connector: string }[]): boolean {
-  return shoppingLinks.some((link) => link.connector === 'woocommerce')
+function orderTaxIsSumOfComponents(shoppingLinks: readonly ShoppingLinkBasis[]): boolean {
+  return hasImportedWooLink(shoppingLinks)
 }
 
 async function loadRefundPostingTaxContext(): Promise<RefundPostingTaxContext> {
@@ -627,6 +628,11 @@ export type BlockedWcOrderRow = {
   detail: string | null
   attempts: number
   blockedAt: string
+  /**
+   * Set when the strict store-credit reconcile refused the order: it will NOT import by itself and needs a MANUAL import.
+   * Carries the order's currency and the figures the refusal was decided on.
+   */
+  manualImport: { kind: 'credit_reconcile' | 'total_shortfall'; difference: string; tolerance: string; currency: string; orderTotal: string | null; customerName: string | null; customerEmail: string | null } | null
 }
 
 /**
@@ -1307,6 +1313,9 @@ async function loadBlockedWcOrders(): Promise<BlockedWcOrderRow[]> {
       detail: payload?.detail ?? row.errorMessage,
       attempts: payload?.attempts ?? 0,
       blockedAt: payload?.refusedAt ?? row.createdAt.toISOString(),
+      manualImport: payload?.manualImport
+        ? { kind: payload.manualImport.kind, difference: payload.manualImport.difference, tolerance: payload.manualImport.tolerance, currency: payload.manualImport.currency, orderTotal: payload.manualImport.orderTotal ?? null, customerName: payload.manualImport.customerName ?? null, customerEmail: payload.manualImport.customerEmail ?? null }
+        : null,
     }
   })
 }
@@ -1755,7 +1764,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             // component VAT figures — nothing is netted off it for an order-level discount, the way
             // createSalesOrder does. Without this the shipping derivation refused every WC order
             // carrying an unallocated coupon residual.
-            shoppingLinks: { select: { connector: true } },
+            shoppingLinks: { select: { connector: true, handLinked: true } },
             // o3d-w00 (Codex r5 #1): shipping's CHARGED rate is derived from the order's own money —
             // the VAT it records over and above its lines, on the net shipping charge. taxRatePercent
             // is deliberately NOT read: it is the order's header default, which is shipping's rate only
@@ -3316,7 +3325,7 @@ export async function recordRefundParkManually(
         taxForeign: true,
         discountAmount: true,
         // Codex r6 #3: the writer's own mark — see orderTaxIsSumOfComponents.
-        shoppingLinks: { select: { connector: true } },
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
             id: true,
@@ -4986,6 +4995,43 @@ export async function clearDoublePostageFlag(orderId: string): Promise<MutationR
       return true
     })
     if (!cleared) return { success: false, error: 'The flag was already cleared.' }
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Side-by-side check before linking: the WooCommerce order (number, currency, total, customer, from the refusal row) against the chosen sales order,
+ * and what would make the link refuse. Read-only. Same permissions as the link.
+ */
+export async function previewHandMadeOrderLink(rowId: string, salesOrderId: string): Promise<WcHandLinkPreview> {
+  try {
+    await requireFreshPermission('sync')
+    await requirePermission('sales.create')
+    return await previewHandLinkToWcRefusal({ rowId, salesOrderId })
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Link the sales order an operator created BY HAND to a WooCommerce order the exact store-credit check refused. The order is handled OUTSIDE
+ * import from then on (no WooCommerce delivery changes it). Needs the sync permission AND the sales-order write permission (`sales.create`, the one
+ * editing an order takes), plus a fresh sign-in. Refused when the sales order already carries a storefront link or is not the same sale
+ * (currency, total within 0.01, customer email).
+ */
+export async function linkHandMadeOrderToBlockedWcOrder(rowId: string, salesOrderId: string): Promise<MutationResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    await requirePermission('sales.create')
+    const result = await linkHandMadeOrderToWcRefusal({ rowId, salesOrderId, userId: session.user.id })
+    if (!result.success) return { success: false, error: result.error }
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {

@@ -572,6 +572,9 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     activeOrdersSkipped: number
     /** Orders a guard blocked, each recorded under Sync > Exceptions. Absent on progress saved before the field existed. */
     ordersBlocked?: number
+    /** Blocked orders that need a MANUAL import (the exact store-credit check refused them); a subset of ordersBlocked. */
+    manualImportOrders?: Array<{ orderNumber: string; reason: string; difference: string; tolerance: string; currency: string }>
+    manualImportTotal?: number
     totalOrders: number
     currentPage: number
     totalPages: number
@@ -1099,6 +1102,16 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                   <span className="text-sm">Import completed</span>
                 </div>
                 <p className="text-xs text-muted-foreground">{importProgress.message}</p>
+                {(importProgress.manualImportOrders?.length ?? 0) > 0 && (
+                  <div className="space-y-1 text-xs">
+                    <p className="font-medium">Orders that need a manual import ({importProgress.manualImportTotal ?? importProgress.manualImportOrders?.length})</p>
+                    <ul className="list-disc pl-5 text-muted-foreground">
+                      {importProgress.manualImportOrders?.map((o) => (
+                        <li key={o.orderNumber}>#{o.orderNumber}: {o.reason}; difference {o.difference} {o.currency} (allowed {o.tolerance})</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 <Button size="sm" variant="outline" onClick={handleStartInitialImport} disabled={importStarting}>
                   {importStarting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
                   Re-import active orders

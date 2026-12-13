@@ -4660,6 +4660,10 @@ model ShoppingOrderLink {
   externalOrderId     String
   externalOrderNumber String?
   metadata            Json?
+  // True when an operator linked a hand-made sales order to the storefront order the import refused (Sync > Exceptions "Link hand-made order").
+  // A hand-linked order is HANDLED OUTSIDE IMPORT: no storefront delivery (webhook, drain, poll, refund sweep) updates it. A column, not a metadata key,
+  // because the import rewrites `metadata` on every delivery.
+  handLinked          Boolean  @default(false)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 

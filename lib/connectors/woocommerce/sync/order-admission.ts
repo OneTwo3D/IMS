@@ -142,6 +142,31 @@ export function isWcBlockedImportReason(reason: unknown): reason is (typeof WC_B
   return typeof reason === 'string' && (WC_BLOCKED_IMPORT_REASONS as readonly string[]).includes(reason)
 }
 
+/**
+ * A guard refusal that will NOT clear by itself and needs a person to import the order: the strict store-credit reconcile
+ * (and its no-credit shortfall twin) refused the order, and the owner's ruling is that the tolerance stays exact. The figures
+ * are kept on the queue row so Sync > Exceptions and the first-load report can show them without parsing a sentence.
+ * Amounts are decimal strings in the ORDER's currency.
+ */
+export type WcManualImportNote = {
+  kind: 'credit_reconcile' | 'total_shortfall'
+  /** Expected total (lines + tax + shipping - order discount - credit) minus the order total WooCommerce reports. */
+  difference: string
+  /** The tolerance the difference exceeded. */
+  tolerance: string
+  currency: string
+  /** Store credit on the order, gross; '0' for a shortfall refusal. */
+  storeCredit: string
+  /**
+   * The order as WooCommerce states it, kept so the operator can confirm the hand-made order is the same sale before linking it (and so the
+   * server can refuse a mismatch). Optional: rows written before this field existed lack them and are re-stamped by the next by-id check.
+   * `orderTotal` is a decimal string in the order's currency; the customer fields are the BILLING contact.
+   */
+  orderTotal?: string
+  customerEmail?: string
+  customerName?: string
+}
+
 export type WcAdmissionRefusalPayload = {
   queue: typeof WC_ADMISSION_REFUSAL_QUEUE
   reason: WcAdmissionRefusalReason
@@ -158,6 +183,8 @@ export type WcAdmissionRefusalPayload = {
   currency?: string
   /** The guard's own sentence, for the blocked-import reasons. Absent on the three admission reasons. */
   detail?: string
+  /** Set when the order needs a MANUAL import (the strict reconcile refused it); absent for every other refusal. */
+  manualImport?: WcManualImportNote
   /** When the boundary FIRST turned this order away. Preserved across re-refusals. */
   refusedAt: string
   attempts: number
@@ -234,7 +261,14 @@ function refusalDescription(
   configured: string[],
   currency: string,
   detail: string,
+  manualImport?: WcManualImportNote,
 ): string {
+  if (isWcBlockedImportReason(reason) && manualImport) {
+    return `${detail} The order was NOT imported and NEEDS A MANUAL IMPORT: the check is exact on purpose (it cannot tell a rounding `
+      + `difference from a credit that is also inside the lines), so the order will not import by itself. Difference ${manualImport.difference} ${manualImport.currency}, `
+      + `allowed ${manualImport.tolerance}. Check the order in WooCommerce, create the sales order by hand in IMS, then press Link on this row and enter that sales order's id. `
+      + 'Do not leave the hand-made order unlinked: the order could then be imported a second time. The row clears when the link is made, and from then on changes to that WooCommerce order are NOT imported: refunds and payments are recorded in IMS on the sales order.'
+  }
   if (isWcBlockedImportReason(reason)) {
     return `${detail} The order was NOT imported, and the sync will not move past it unrecorded: this row is `
       + 'its record. Fix the cause (for a tax rate, map it on the Tax Rates tab); '
@@ -311,6 +345,7 @@ export async function recordWcOrderAdmissionRefusal(
   reason: WcAdmissionRefusalReason,
   configured: string[],
   detail = '',
+  manualImport?: WcManualImportNote,
 ): Promise<WcAdmissionRefusalRecord> {
   try {
     const externalOrderId = String(wcOrder.id)
@@ -333,6 +368,7 @@ export async function recordWcOrderAdmissionRefusal(
       configured,
       currency: statedCurrency,
       ...(detail ? { detail } : {}),
+      ...(manualImport ? { manualImport } : {}),
       refusedAt: previous?.refusedAt ?? new Date().toISOString(),
       attempts: previous?.attempts ?? 0,
     }
@@ -343,7 +379,7 @@ export async function recordWcOrderAdmissionRefusal(
       entityType: 'SalesOrder',
       externalId: externalOrderId,
       payload: JSON.parse(JSON.stringify(payload)) as Prisma.InputJsonValue,
-      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail),
+      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail, manualImport),
       syncedAt: null,
     }
     if (existing) await db.shoppingSyncLog.update({ where: { id: existing.id }, data })
@@ -513,6 +549,11 @@ export async function drainWcOrderAdmissionRefusals(limit = 50): Promise<WcAdmis
         result.retired++
         continue
       }
+      if (guarded.outcome === 'hand-linked') {
+        await resolveRefusalRow(row.id, 'Linked to a sales order by hand; handled outside import')
+        result.retired++
+        continue
+      }
       if (guarded.outcome === 'unresolved') {
         result.unresolved++
         continue
@@ -609,4 +650,133 @@ export async function drainWcOrderAdmissionRefusals(limit = 50): Promise<WcAdmis
   }
 
   return result
+}
+
+export type WcHandLinkResult = { success: true; orderId: string; externalOrderNumber: string } | { success: false; error: string }
+
+/** The two sides of the "is this the same sale?" check, shown to the operator and re-checked by the server. */
+export type WcHandLinkSide = { number: string; currency: string; total: string | null; customerName: string | null; customerEmail: string | null }
+export type WcHandLinkPreview =
+  | { success: true; wc: WcHandLinkSide; salesOrder: WcHandLinkSide & { id: string }; problems: string[] }
+  | { success: false; error: string }
+
+/** A total may differ by at most this (in the order currency) between the WooCommerce order and the hand-made one. */
+export const WC_HAND_LINK_TOTAL_TOLERANCE = 0.01
+
+/** The refusals, in operator words. Empty when the two are the same sale as far as IMS can tell. Currency compares exactly (case aside); emails only when both are known. */
+export function wcHandLinkProblems(wc: WcHandLinkSide, so: WcHandLinkSide): string[] {
+  const problems: string[] = []
+  if (!wc.currency || wc.currency.trim().toUpperCase() !== so.currency.trim().toUpperCase()) {
+    problems.push(`The currencies differ: WooCommerce ${wc.currency || '(not recorded)'}, the sales order ${so.currency}.`)
+  }
+  if (wc.total === null) {
+    problems.push('The WooCommerce order total is not recorded on this row yet (it is stored the next time the order is re-checked, within 15 minutes). Refresh and try again.')
+  } else if (so.total === null || Math.abs(Number(wc.total) - Number(so.total)) > WC_HAND_LINK_TOTAL_TOLERANCE + 1e-9) {
+    problems.push(`The totals differ by more than ${WC_HAND_LINK_TOTAL_TOLERANCE.toFixed(2)}: WooCommerce ${wc.total}, the sales order ${so.total ?? '(none)'}.`)
+  }
+  const a = wc.customerEmail?.trim().toLowerCase()
+  const b = so.customerEmail?.trim().toLowerCase()
+  if (a && b && a !== b) problems.push(`The customer emails differ: WooCommerce ${wc.customerEmail}, the sales order ${so.customerEmail}.`)
+  return problems
+}
+
+type HandLinkReader = Pick<typeof db, 'shoppingSyncLog' | 'salesOrder' | 'shoppingOrderLink'>
+
+async function readHandLinkSides(tx: HandLinkReader, rowId: string, rawSalesOrderId: string):
+  Promise<{ ok: false; error: string } | { ok: true; row: { id: string }; payload: WcAdmissionRefusalPayload; wc: WcHandLinkSide; so: WcHandLinkSide & { id: string } }> {
+  const salesOrderId = rawSalesOrderId.trim()
+  if (!salesOrderId) return { ok: false, error: 'A sales order id is required to link.' }
+  const row = await tx.shoppingSyncLog.findUnique({ where: { id: rowId } })
+  const payload = row?.payload
+  if (!row || row.status !== 'PENDING' || !isWcAdmissionRefusalPayload(payload) || !isWcBlockedImportReason(payload.reason) || !payload.manualImport) {
+    return { ok: false, error: 'This row is no longer waiting for a manual import (it may already be linked or imported). Refresh the page.' }
+  }
+  const order = await tx.salesOrder.findUnique({
+    where: { id: salesOrderId },
+    select: { id: true, orderNumber: true, externalOrderNumber: true, currency: true, totalForeign: true, customerName: true, customerEmail: true, customer: { select: { firstName: true, lastName: true, email: true } } },
+  })
+  if (!order) return { ok: false, error: `No IMS sales order with id "${salesOrderId}". Use the id from the order's page address (/sales/<id>).` }
+  const orderLink = await tx.shoppingOrderLink.findFirst({ where: { orderId: order.id }, select: { connector: true, externalOrderId: true } })
+  if (orderLink) return { ok: false, error: `That sales order is already linked to storefront order ${orderLink.externalOrderId}. Link a sales order that has no storefront link.` }
+  const taken = await tx.shoppingOrderLink.findFirst({ where: { connector: 'woocommerce', externalOrderId: payload.externalOrderId }, select: { orderId: true } })
+  if (taken) return { ok: false, error: 'This WooCommerce order is already linked to an IMS sales order.' }
+  const note = payload.manualImport
+  return {
+    ok: true,
+    row,
+    payload,
+    wc: { number: payload.externalOrderNumber, currency: note.currency || payload.currency || '', total: note.orderTotal ?? null, customerName: note.customerName ?? null, customerEmail: note.customerEmail ?? null },
+    so: {
+      id: order.id,
+      number: order.orderNumber ?? order.externalOrderNumber ?? order.id,
+      currency: order.currency,
+      total: order.totalForeign.toString(),
+      customerName: order.customerName ?? (order.customer ? `${order.customer.firstName} ${order.customer.lastName}`.trim() : null) ?? null,
+      customerEmail: order.customerEmail ?? order.customer?.email ?? null,
+    },
+  }
+}
+
+/** Read-only: the two orders side by side and what would make the server refuse the link. Writes nothing. */
+export async function previewHandLinkToWcRefusal(input: { rowId: string; salesOrderId: string }): Promise<WcHandLinkPreview> {
+  const sides = await readHandLinkSides(db, input.rowId, input.salesOrderId)
+  if (!sides.ok) return { success: false, error: sides.error }
+  return { success: true, wc: sides.wc, salesOrder: sides.so, problems: wcHandLinkProblems(sides.wc, sides.so) }
+}
+
+/**
+ * THE SAFE MANUAL PATH for an order the exact store-credit check refused (a row carrying `manualImport`).
+ *
+ * The operator creates the sales order by hand, then LINKS it here. The link (`handLinked = true`) means two things: a later delivery for that WooCommerce
+ * order finds the order IMS holds, so it is never imported a second time; and the order is HANDLED OUTSIDE IMPORT (hand-link.ts), so nothing the store
+ * sends afterwards (a status, a refund, a payment, an address, a note) changes it. The operator records refunds and payments in IMS.
+ *
+ * Refused: a row that is not a manual-import row or is no longer pending; an unknown sales order; a sales order that already has ANY storefront link;
+ * a WooCommerce order id that is already linked; and a sales order that is not the same sale (a different currency, a total more than 0.01 away, or a
+ * different customer email when both are known). One transaction: the link and the resolved row commit together.
+ */
+export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; salesOrderId: string; userId?: string }): Promise<WcHandLinkResult> {
+  try {
+    const outcome = await db.$transaction(async (tx) => {
+      const sides = await readHandLinkSides(tx as never, input.rowId, input.salesOrderId)
+      if (!sides.ok) return { success: false as const, error: sides.error }
+      const problems = wcHandLinkProblems(sides.wc, sides.so)
+      if (problems.length > 0) return { success: false as const, error: `This sales order does not match the WooCommerce order. ${problems.join(' ')}` }
+      await tx.shoppingOrderLink.create({
+        data: {
+          orderId: sides.so.id,
+          connector: 'woocommerce',
+          externalOrderId: sides.payload.externalOrderId,
+          externalOrderNumber: sides.payload.externalOrderNumber,
+          handLinked: true,
+        },
+      })
+      // A withdrawal tombstone recorded while the WooCommerce order was refused and unlinked would keep the order out of the warehouse push for good
+      // (the sweeps see a live suppression). The order is now the operator's own, so the tombstone is removed with the link (and the push sweep ignores one for a hand-linked order).
+      const retiredTombstones = await tx.wcWithdrawalSuppression.deleteMany({
+        where: { connector: 'woocommerce', externalOrderId: sides.payload.externalOrderId },
+      })
+      await tx.shoppingSyncLog.update({
+        where: { id: sides.row.id },
+        data: { status: 'SYNCED', entityId: sides.so.id, errorMessage: 'Linked to a sales order created by hand; handled outside import', syncedAt: new Date() },
+      })
+      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, retiredWithdrawal: retiredTombstones.count > 0 }
+    })
+    if (outcome.success) {
+      await logActivity({
+        userId: input.userId,
+        entityType: 'SALES_ORDER',
+        entityId: outcome.orderId,
+        tag: 'sync',
+        action: 'wc_order_linked_by_hand',
+        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the hold was retired so the order can reach the warehouse, so check the order is still wanted.' : ''}`,
+        metadata: { connector: 'woocommerce', externalOrderNumber: outcome.externalOrderNumber },
+      }).catch(() => undefined)
+    }
+    return outcome.success ? { success: true, orderId: outcome.orderId, externalOrderNumber: outcome.externalOrderNumber } : outcome
+  } catch (e) {
+    const code = (e as { code?: string } | null)?.code
+    if (code === 'P2002') return { success: false, error: 'That sales order or WooCommerce order was linked a moment ago. Refresh the page.' }
+    throw e
+  }
 }

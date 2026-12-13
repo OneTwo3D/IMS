@@ -20,6 +20,7 @@ import {
   type FxSettlementSide,
 } from '@/lib/accounting-fx'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
+import { nonHandLinkedConnectors } from '@/lib/domain/sales/imported-woo-link'
 import { invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { endOfBusinessDateUtc, isMissingFxRateError, type FxMissingReason } from '@/lib/currencies/fx-lookup'
@@ -520,7 +521,7 @@ export async function getOpenReceivables(baseCurrency: string): Promise<OpenBala
       externalOrderNumber: true,
       invoiceNumber: true,
       accountingInvoiceId: true,
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       currency: true,
       totalForeign: true,
       totalBase: true,
@@ -541,7 +542,7 @@ export async function getOpenReceivables(baseCurrency: string): Promise<OpenBala
     // An order admitted ONLY through the incumbent arm (no IMS-posted invoice, a Xeroom-era invoice number) has its credit notes posted by Xeroom, which owns them
     // in P1/P2 and writes no IMS back-reference, handled refusal or assertion: every live refund is netted, as before. An IMS-posted invoice keeps the ledger test.
     const incumbentOnly = !order.accountingInvoiceId && Boolean(order.invoiceNumber)
-      && invoiceNumberIsExternallySupplied((order.shoppingLinks ?? []).map((link) => link.connector))
+      && invoiceNumberIsExternallySupplied(nonHandLinkedConnectors(order.shoppingLinks))
     const netted = incumbentOnly
       ? order.refunds
       : order.refunds.filter((refund) => refund.accountingCreditNoteId || handPostedCreditNotes.has(refund.id))

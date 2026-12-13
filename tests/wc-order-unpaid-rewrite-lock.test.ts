@@ -30,6 +30,8 @@ const tx = {
 const fakeDb = {
   salesOrder: { findUnique: async () => ({ fxRateToBase: 1, currency: 'GBP' }) },
   taxRate: { findFirst: async () => null },
+  // The shop base currency, read for the contribution check's base-currency fallback.
+  organisation: { findFirst: async () => ({ baseCurrency: 'GBP' }) },
   $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
   shoppingSyncLog: tx.shoppingSyncLog,
 }

@@ -114,7 +114,8 @@ function parseJsonMaybe(value: unknown): unknown {
  * THE CLEAN SHAPES (nothing else is positive):
  *   - credit line: every readable source says `smart_coupon` (item `coupon_info` and/or `coupon_data`, or, when
  *     the item carries no type at all, the contribution map lists its code), no source disagrees or is
- *     unreadable, and both `discount` and `discount_tax` are present, finite and non-negative.
+ *     unreadable, and both `discount` and `discount_tax` are present, finite and non-negative. A `coupon_info` whose type slot is null
+ *     or blank records NO TYPE (it is not unreadable): the same as the item carrying no type at all.
  *   - contribution record: a NON-EMPTY `{code: amount}` map, every amount finite and non-negative, every code
  *     matched (case / whitespace normalised) by a coupon line.
  *   - genuine discount line: every readable source names the same known genuine type, none says anything
@@ -129,13 +130,21 @@ type TypeRead = { present: boolean; type: string | null; unreadable: boolean }
 function readCouponInfoType(meta: WcMeta[] | undefined): TypeRead {
   const entries = (meta ?? []).filter((m) => m.key === 'coupon_info')
   if (entries.length === 0) return { present: false, type: null, unreadable: false }
-  const types = entries.map((entry) => {
+  // A readable record `[id, code, type, amount]` whose type slot is null or blank records NO TYPE (WooCommerce writes that for
+  // coupons that are not typed, e.g. loyalty-points vouchers): that is "nothing recorded", not an unreadable record. A record that
+  // is not an array of at least three slots, or whose type slot is something other than a string or null, is unreadable.
+  const types = entries.map((entry): { bad: boolean; type: string | null } => {
     const parsed = parseJsonMaybe(entry.value)
-    return Array.isArray(parsed) && typeof parsed[2] === 'string' && parsed[2].trim() ? parsed[2].trim() : null
+    if (!Array.isArray(parsed) || parsed.length < 3) return { bad: true, type: null }
+    const slot: unknown = parsed[2]
+    if (slot === null || slot === undefined) return { bad: false, type: null }
+    if (typeof slot !== 'string') return { bad: true, type: null }
+    const trimmed = slot.trim()
+    return { bad: false, type: trimmed || null }
   })
   const first = types[0]
-  const consistent = first !== null && types.every((t) => t === first)
-  return { present: true, type: consistent ? first : null, unreadable: !consistent }
+  const consistent = types.every((t) => !t.bad && t.type === first.type)
+  return { present: true, type: consistent ? first.type : null, unreadable: !consistent }
 }
 
 function readCouponDataType(meta: WcMeta[] | undefined): TypeRead {
@@ -178,6 +187,36 @@ function parseStrictMoney(value: unknown): Decimal | null {
  * minor unit, so honest data is equal to the digit; a whole penny apart is a disagreement.
  */
 export const WC_CONTRIBUTION_AMOUNT_TOLERANCE = toDecimal('0.0025')
+
+/**
+ * The same comparison against the coupon line's BASE-currency figures. Two base-currency amounts (net and tax) each rounded to the
+ * minor unit can sum one minor unit away from a contribution rounded once, so the allowance is one minor unit of a two-decimal
+ * currency, inclusive.
+ */
+export const WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE = toDecimal('0.01')
+
+/** Aelia Currency Switcher's per-coupon-line meta: the discount (net, tax) in the shop's base currency. */
+const WC_COUPON_BASE_NET_META_KEY = 'discount_amount_base_currency'
+const WC_COUPON_BASE_TAX_META_KEY = 'discount_amount_tax_base_currency'
+
+/** Gross (net + tax) of the coupon line(s) for `code` in the BASE currency, or null when any matching line lacks a readable figure. */
+function baseCurrencyGross(couponLines: WcCouponLine[], code: string): Decimal | null {
+  const matching = (couponLines ?? []).filter((l) => normaliseWcCouponCode(l.code) === code)
+  if (matching.length === 0) return null
+  let total = toDecimal(0)
+  for (const line of matching) {
+    const read = (key: string): Decimal | null => {
+      const entries = (line.meta_data ?? []).filter((m) => m.key === key)
+      if (entries.length !== 1) return null
+      return parseStrictMoney(entries[0].value)
+    }
+    const net = read(WC_COUPON_BASE_NET_META_KEY)
+    const tax = read(WC_COUPON_BASE_TAX_META_KEY)
+    if (net === null || tax === null) return null
+    total = addMoney(total, addMoney(net, tax))
+  }
+  return total
+}
 
 export type WcContribution ={ code: string; amount: Decimal | null }
 
@@ -274,7 +313,7 @@ function classifyOne(line: WcCouponLine, contributionCodes: Set<string>, problem
   const sawOtherType = types.some((t) => t !== WC_STORE_CREDIT_DISCOUNT_TYPE)
   const unreadableRecord = info.unreadable || data.unreadable
   const typeLabel = types[0] ?? null
-  const describeSources = `coupon_info: ${info.present ? info.type ?? 'unreadable' : 'absent'}, coupon_data: ${data.present ? data.type ?? 'unreadable' : 'absent'}, `
+  const describeSources = `coupon_info: ${info.present ? info.type ?? (info.unreadable ? 'unreadable' : 'no type recorded') : 'absent'}, coupon_data: ${data.present ? data.type ?? 'unreadable' : 'absent'}, `
     + `smart_coupons_contribution: ${inContribution ? 'lists it' : 'does not list it'}`
 
   // 1. A type record that is present but cannot be read is never "no information".
@@ -302,8 +341,16 @@ function classifyOne(line: WcCouponLine, contributionCodes: Set<string>, problem
   // 5. Not a cleanly typed genuine discount: credit words anywhere on the line are evidence.
   const text = `${code} ${JSON.stringify(line.meta_data ?? [])}`
   if (CREDIT_WORDS.test(text)) return problem(`the code or records of "${code}" say store credit / gift card / wallet, but its type does not (${describeSources})`, typeLabel)
-  // 6. No type at all is a missing discount_type: not provably a discount.
-  if (types.length === 0) return problem(`WooCommerce recorded no coupon type for "${code}" (${describeSources})`, null)
+  // 6. No type at all is a missing discount_type: not provably a discount. When a type record IS present but carries no type (a null
+  //    type slot, e.g. a loyalty-points voucher) and nothing above found credit evidence, the line is UNKNOWN, not a conflict:
+  //    the allocation path decides (carried as a discount when Woo put it on the lines, refused when money is left off them).
+  //    No record at all stays a refusal.
+  if (types.length === 0) {
+    if (info.present || data.present) {
+      return { ...base, kind: 'UNKNOWN', discountType: null, unknownReason: `WooCommerce recorded no coupon type for "${code}"`, creditConflict: false }
+    }
+    return problem(`WooCommerce recorded no coupon type for "${code}" (${describeSources})`, null)
+  }
   // 7. A type IMS does not recognise, with no credit evidence: allocation-based handling.
   if (distinct.size > 1) return problem(`the coupon type records for "${code}" disagree (${describeSources})`, typeLabel)
   return { ...base, kind: 'UNKNOWN', discountType: typeLabel, unknownReason: `the coupon type "${typeLabel}" is not one IMS recognises`, creditConflict: false }
@@ -314,7 +361,21 @@ function classifyOne(line: WcCouponLine, contributionCodes: Set<string>, problem
  * `meta_data`. A non-empty `signalProblems` means the order is not cleanly assessable: refuse it on import, hold it
  * for review on update.
  */
-export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: WcMeta[], feeLines?: WcFeeLine[]): ClassifiedWcCoupons {
+export type WcCouponCurrencies = { orderCurrency: string; baseCurrency: string }
+
+/** True only for an order placed in a currency other than the shop's base currency (both known): the one case Aelia's base-currency figures are a conversion. */
+function isForeignCurrencyOrder(currencies: WcCouponCurrencies | undefined): boolean {
+  if (!currencies) return false
+  const order = currencies.orderCurrency.trim().toUpperCase()
+  const base = currencies.baseCurrency.trim().toUpperCase()
+  return order !== '' && base !== '' && order !== base
+}
+
+/**
+ * `currencies` (the order's currency and the shop's base currency) gates the AMOUNT RULE's base-currency fallback: without it, or when the order is
+ * in the base currency, a contribution must match the coupon line gross within WC_CONTRIBUTION_AMOUNT_TOLERANCE and nothing wider is allowed.
+ */
+export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: WcMeta[], feeLines?: WcFeeLine[], currencies?: WcCouponCurrencies): ClassifiedWcCoupons {
   const problems: Problem[] = []
   const record = readStoreCreditContributionRecord(orderMeta)
   const contributionCodes = new Set(record.entries.map((c) => c.code))
@@ -337,6 +398,14 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
     if (matching.some((l) => l.kind !== 'STORE_CREDIT')) continue // already a problem (the line is not cleanly credit)
     const lineGross = matching.reduce((s, l) => addMoney(s, addMoney(l.net, l.tax)), toDecimal(0))
     if (roundQuantity(lineGross.sub(c.amount), 4).abs().lt(WC_CONTRIBUTION_AMOUNT_TOLERANCE)) continue
+    // A multi-currency store (Aelia) records the contribution in the BASE currency while the coupon lines are in the order's
+    // currency. Each coupon line also carries its own base-currency figures; when every matching line has both, the contribution
+    // is compared against those. The credit amount itself is still proved independently, in the order's currency, by the strict
+    // reconcile against the order total, so this only stops a currency mismatch being read as a disagreement about the amount.
+    // ONLY for an order whose currency differs from the shop's base currency: decided by the CURRENCY, never by how far the base figures sit from the line
+    // (on a base-currency order Aelia writes base figures equal to the line, and stale or per-component-rounded ones must not widen the allowance).
+    const baseGross = isForeignCurrencyOrder(currencies) ? baseCurrencyGross(couponLines, c.code) : null
+    if (baseGross !== null && roundQuantity(baseGross.sub(c.amount), 4).abs().lte(WC_CONTRIBUTION_BASE_AMOUNT_TOLERANCE)) continue
     problems.push({
       code: c.code,
       why: `smart_coupons_contribution records ${c.amount.toString()} for it but its coupon line(s) carry ${lineGross.toString()} (discount + discount_tax); IMS will not choose which is the amount paid by store credit`,
@@ -395,9 +464,10 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
 export function wcUpdateNeedsStoreCreditReview(
   payload: { coupon_lines?: WcCouponLine[]; meta_data?: WcMeta[]; fee_lines?: WcFeeLine[] },
   stored: { storeCreditForeign: unknown; storeCreditAssessment: unknown },
+  currencies?: WcCouponCurrencies,
 ): boolean {
   if (stored.storeCreditAssessment === 'REVIEW_REQUIRED') return false // already held
-  const classified = classifyWcCouponLines(payload.coupon_lines ?? [], payload.meta_data, payload.fee_lines)
+  const classified = classifyWcCouponLines(payload.coupon_lines ?? [], payload.meta_data, payload.fee_lines, currencies)
   if (classified.signalProblems.length > 0) return true
   const credit = roundQuantity(classified.creditGross, 4)
   if (!credit.gt(0)) return false
@@ -459,12 +529,14 @@ export function planWcOrderCoupons(input: {
   feeLines?: WcFeeLine[]
   lineDiscountTotalForeign: Decimal
   currency: string
+  /** The shop's base currency: with `currency` it decides whether the AMOUNT RULE's base-currency fallback applies (only when they differ). */
+  baseCurrency?: string
   resolveResidual: (args: { couponTotalForeign: Decimal; lineDiscountTotalForeign: Decimal; currency: string }) => {
     orderLevelDiscount: number
     unallocated: number
   }
 }): WcCouponPlan {
-  const classified = classifyWcCouponLines(input.couponLines, input.orderMeta, input.feeLines)
+  const classified = classifyWcCouponLines(input.couponLines, input.orderMeta, input.feeLines, input.baseCurrency ? { orderCurrency: input.currency, baseCurrency: input.baseCurrency } : undefined)
   const { orderLevelDiscount, unallocated } = input.resolveResidual({
     couponTotalForeign: classified.genuineNet,
     lineDiscountTotalForeign: input.lineDiscountTotalForeign,

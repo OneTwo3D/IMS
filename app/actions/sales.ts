@@ -163,6 +163,7 @@ import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxTyp
 import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
+import { nonHandLinkedConnectors } from '@/lib/domain/sales/imported-woo-link'
 import { invoiceNumberIsExternallySupplied, resolveInvoiceNumberToRecord, resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
 import { decideChargebackDiscountLine, readPostedSalesInvoiceDiscountForOrder } from '@/lib/domain/accounting/posted-document-discount'
 import {
@@ -603,7 +604,7 @@ const SO_SELECT = {
   quoteSentAt: true,
   externalOrderNumber: true,
   shoppingLinks: {
-    select: { connector: true, externalOrderId: true },
+    select: { connector: true, externalOrderId: true, handLinked: true },
     orderBy: { createdAt: 'asc' },
     take: 1,
   },
@@ -677,7 +678,7 @@ function mapSoRow(so: {
   quoteValidUntil: Date | null
   quoteSentAt: Date | null
   externalOrderNumber: string | null
-  shoppingLinks: { connector: string; externalOrderId: string }[]
+  shoppingLinks: { connector: string; externalOrderId: string; handLinked: boolean }[]
   orderNumber: string | null
   status: string
   refundStatus: string
@@ -2144,7 +2145,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       taxRateName: true,
       taxRatePercent: true,
       pricesIncludeVat: true,
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       discountAmount: true,
       discountTaxSplit: true,
       totalForeign: true,
@@ -2686,7 +2687,7 @@ export async function applySalesOrderStatusTransition(
         withdrawalApprovedAt: true,
         // b8i6.1: detect a shopping order via ANY connector (not just WooCommerce)
         // so an order linked to any registered storefront also gets its IMS status pushed back.
-        shoppingLinks: { select: { id: true, connector: true }, take: 1 },
+        shoppingLinks: { select: { id: true, connector: true, handLinked: true }, take: 1 },
         // The VAT basis a draft's invoice will be built from (see lib/domain/sales/sales-order-vat-basis.ts).
         pricesIncludeVat: true,
         taxRatePercent: true,
@@ -4433,7 +4434,7 @@ export async function raiseChargebackForReversedOrder(
       accountingInvoiceId: true,
       fxRateToBase: true,
       pricesIncludeVat: true,
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       taxRatePercent: true,
       orderNumber: true,
       externalOrderNumber: true,
@@ -4898,7 +4899,7 @@ export async function cloneSalesOrder(id: string): Promise<{ success: boolean; n
     await requirePermission('sales.create')
     const so = await db.salesOrder.findUnique({
       where: { id },
-      include: { lines: true, shoppingLinks: { select: { connector: true } } },
+      include: { lines: true, shoppingLinks: { select: { connector: true, handLinked: true } } },
     })
     if (!so) return { success: false, error: 'Order not found' }
     // The clone copies the amounts as stored, so its flag is the BASIS those amounts are stored in (storedAmountsIncludeVat): net for a WooCommerce source whatever
@@ -5304,7 +5305,7 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
           invoiceNumber: true,
           accountingInvoiceId: true,
           isQuote: true,
-          shoppingLinks: { select: { connector: true } },
+          shoppingLinks: { select: { connector: true, handLinked: true } },
         },
       })
       if (!so) throw new Error('Order not found')
@@ -5316,7 +5317,8 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
       // the real one. Refuse rather than fill the gap. Returned as a plain refusal, not thrown:
       // the on-shipped trigger calls this for every order and a WooCommerce order having no IMS
       // number is the normal case, not a failure to log.
-      if (invoiceNumberIsExternallySupplied(so.shoppingLinks.map((l) => l.connector))) {
+      // A hand-linked order is handled outside import: no storefront number will ever arrive for it, so IMS mints one as for any hand-made order.
+      if (invoiceNumberIsExternallySupplied(nonHandLinkedConnectors(so.shoppingLinks))) {
         return { externallySupplied: true as const, orderNumber: getSalesOrderReference({ id, ...so }) }
       }
       // o3d-hqvrp.69: an invoice already queued (or posted) for this order owns the number it was queued under; minting another is what the

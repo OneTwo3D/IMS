@@ -78,6 +78,8 @@ import {
   acknowledgeRefundParkSettledOutsideIms,
   acknowledgeFeeRepaymentApplied,
   acknowledgeCreditNoteNotDuplicate,
+  linkHandMadeOrderToBlockedWcOrder,
+  previewHandMadeOrderLink,
   confirmCreditNoteIsThisRefunds,
   type ExceptionInboxData,
   type RefundParkAllocationInput,
@@ -121,6 +123,10 @@ export function ExceptionsClient({ data }: Props) {
   const [settledOutsideNoCreditNote, setSettledOutsideNoCreditNote] = useState(false)
   // #1127 R1 M6: the held credit note being acknowledged as not a duplicate ("refundId:creditNoteId"), and why.
   const [notDuplicateKey, setNotDuplicateKey] = useState<string | null>(null)
+  const [linkingBlockedRowId, setLinkingBlockedRowId] = useState<string | null>(null)
+  const [linkSalesOrderId, setLinkSalesOrderId] = useState('')
+  // The side-by-side check for the order being linked (set by "Check", cleared when the id changes or the dialog closes).
+  const [linkPreview, setLinkPreview] = useState<Awaited<ReturnType<typeof previewHandMadeOrderLink>> | null>(null)
   const [notDuplicateReason, setNotDuplicateReason] = useState('')
   const [applyingFeeRefundId, setApplyingFeeRefundId] = useState<string | null>(null)
   const [feeAppliedNote, setFeeAppliedNote] = useState('')
@@ -1941,7 +1947,7 @@ export function ExceptionsClient({ data }: Props) {
         <Card className="p-4 space-y-3">
           <SectionHeading
             title={`WooCommerce orders — blocked from import (${data.summary.blockedWcOrders})`}
-            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports."
+            detail="A safety check refused to import these WooCommerce orders (for example a line would be taxed at the order's default rate because its WooCommerce tax rate is not mapped, or a coupon does not reconcile with the order total). IMS does not import them in a degraded way, and it does not forget them: each order is re-checked by order id (up to 50 orders every 15 minutes) and imports itself as soon as the cause is fixed. Fix the cause (for a tax rate, map it on the Tax Rates tab); there is nothing to acknowledge here, the row clears when the order imports. Orders marked Needs manual import were refused by the exact store-credit check and will not import by themselves: check each in WooCommerce, create the sales order by hand, then press Link hand-made order and enter that sales order's id. Linking records the WooCommerce order on your order so it is never imported a second time, and clears this row. After linking, changes to that WooCommerce order are no longer imported: refunds and payments are recorded in IMS on the sales order. Do not leave a hand-made order unlinked."
             shown={data.blockedWcOrders.length}
             total={data.summary.blockedWcOrders}
           />
@@ -1953,16 +1959,92 @@ export function ExceptionsClient({ data }: Props) {
                 <TableHead>What to fix</TableHead>
                 <TableHead>Re-checks</TableHead>
                 <TableHead>Blocked since</TableHead>
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
               {data.blockedWcOrders.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs font-mono">#{row.externalOrderNumber || row.externalOrderId}</TableCell>
-                  <TableCell className="text-xs">{row.reason === 'tax_rate_unmapped' ? 'Tax rate not mapped' : 'Coupon does not reconcile'}</TableCell>
+                  <TableCell className="text-xs">
+                    {row.reason === 'tax_rate_unmapped' ? 'Tax rate not mapped' : row.manualImport ? 'Needs manual import: coupon does not reconcile' : 'Coupon does not reconcile'}
+                    {row.manualImport ? (
+                      <span className="block text-muted-foreground">
+                        Difference {row.manualImport.difference} {row.manualImport.currency} (allowed {row.manualImport.tolerance})
+                      </span>
+                    ) : null}
+                  </TableCell>
                   <TableCell className="text-xs text-muted-foreground max-w-[420px]" title={row.detail ?? ''}>{row.detail ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{row.attempts}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.blockedAt)}</TableCell>
+                  <TableCell className="text-xs">
+                    {row.manualImport ? (
+                      linkingBlockedRowId === row.id ? (
+                        <div className="space-y-2 min-w-[280px]">
+                          <p className="text-muted-foreground">
+                            After linking, changes to this WooCommerce order are <strong>no longer imported</strong>: the sales order is yours to manage in IMS. Record refunds and payments there by hand.
+                          </p>
+                          <Label htmlFor={`link-so-${row.id}`} className="text-xs">Id of the sales order you created by hand (from its page address, /sales/&lt;id&gt;)</Label>
+                          <Input id={`link-so-${row.id}`} value={linkSalesOrderId} maxLength={64} onChange={(event) => { setLinkSalesOrderId(event.target.value); setLinkPreview(null) }} />
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={isPending || linkSalesOrderId.trim() === ''}
+                            onClick={() => {
+                              const salesOrderId = linkSalesOrderId
+                              setError('')
+                              startTransition(async () => {
+                                const result = await withStepUp(() => previewHandMadeOrderLink(row.id, salesOrderId))
+                                if (isFreshAuthFailure(result)) { setError('Fresh sign-in required.'); return }
+                                setLinkPreview(result)
+                              })
+                            }}
+                          >
+                            Check
+                          </Button>
+                          {linkPreview && !linkPreview.success ? <p className="text-destructive">{linkPreview.error}</p> : null}
+                          {linkPreview && linkPreview.success ? (
+                            <div className="space-y-1">
+                              <Table className="text-xs">
+                                <TableHeader>
+                                  <TableRow><TableHead /><TableHead>WooCommerce</TableHead><TableHead>Sales order</TableHead></TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                  <TableRow><TableCell>Order</TableCell><TableCell>#{linkPreview.wc.number}</TableCell><TableCell>{linkPreview.salesOrder.number}</TableCell></TableRow>
+                                  <TableRow><TableCell>Currency</TableCell><TableCell>{linkPreview.wc.currency || '—'}</TableCell><TableCell>{linkPreview.salesOrder.currency}</TableCell></TableRow>
+                                  <TableRow><TableCell>Total</TableCell><TableCell>{linkPreview.wc.total ?? '—'}</TableCell><TableCell>{linkPreview.salesOrder.total ?? '—'}</TableCell></TableRow>
+                                  <TableRow><TableCell>Customer</TableCell><TableCell>{linkPreview.wc.customerName ?? '—'}<span className="block text-muted-foreground">{linkPreview.wc.customerEmail ?? ''}</span></TableCell><TableCell>{linkPreview.salesOrder.customerName ?? '—'}<span className="block text-muted-foreground">{linkPreview.salesOrder.customerEmail ?? ''}</span></TableCell></TableRow>
+                                </TableBody>
+                              </Table>
+                              {linkPreview.problems.map((problem) => <p key={problem} className="text-destructive">{problem}</p>)}
+                            </div>
+                          ) : null}
+                          <div className="space-x-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isPending || !linkPreview || !linkPreview.success || linkPreview.problems.length > 0}
+                              onClick={() => {
+                                const salesOrderId = linkSalesOrderId
+                                setLinkingBlockedRowId(null)
+                                setLinkSalesOrderId('')
+                                setLinkPreview(null)
+                                runAction(() => linkHandMadeOrderToBlockedWcOrder(row.id, salesOrderId), `Linked the sales order to WooCommerce order #${row.externalOrderNumber || row.externalOrderId}. Changes to that WooCommerce order are no longer imported: refunds and payments are recorded in IMS on the sales order.`)
+                              }}
+                            >
+                              Link
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={isPending} onClick={() => { setLinkingBlockedRowId(null); setLinkSalesOrderId(''); setLinkPreview(null) }}>Cancel</Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => { setLinkingBlockedRowId(row.id); setLinkSalesOrderId(''); setLinkPreview(null) }}>
+                          Link hand-made order
+                        </Button>
+                      )
+                    ) : null}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

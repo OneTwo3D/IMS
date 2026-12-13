@@ -45,7 +45,7 @@ export async function pushInvoiceNoteToWc(orderId: string): Promise<{ success: b
       invoiceStorePublication: { select: { noteInvoiceId: true, noteWrittenAt: true } },
       shoppingLinks: {
         where: { connector: 'woocommerce' },
-        select: { externalOrderId: true, externalOrderNumber: true },
+        select: { externalOrderId: true, externalOrderNumber: true, handLinked: true },
         take: 1,
       },
     },
@@ -53,6 +53,8 @@ export async function pushInvoiceNoteToWc(orderId: string): Promise<{ success: b
   if (!so) return { success: true }
   const wcLink = so.shoppingLinks[0]
   if (!wcLink?.externalOrderId) return { success: true }
+  // A hand-linked order is managed entirely in IMS: nothing is written to the storefront order (no invoice note, no invoice-number meta).
+  if (wcLink.handLinked) return { success: true }
 
   const wcOrderLabel = wcLink.externalOrderNumber ?? so.externalOrderNumber ?? wcLink.externalOrderId
   let failure: string | null = null

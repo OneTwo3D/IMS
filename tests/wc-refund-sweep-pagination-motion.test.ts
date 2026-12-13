@@ -121,6 +121,8 @@ mock.module('@/lib/activity-log', {
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      // The hand-link read every import route makes first (hand-link.ts): an ordinary link.
+      shoppingOrderLink: { findUnique: async () => null },
       salesOrder: { findFirst: async () => null },
       salesOrderRefund: { findFirst: async () => null },
       shoppingSyncLog: { findFirst: async () => null },

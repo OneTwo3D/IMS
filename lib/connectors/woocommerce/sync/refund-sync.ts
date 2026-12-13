@@ -22,6 +22,7 @@ import { easRefundRefusal, refundStatedTax, refundTaxOnEasRate } from '@/lib/dom
 import { matchRefundedFeeLines, refundedOrderLineId } from './refund-line-link'
 export { refundedOrderLineId }
 import type { WcMeta, WcRefund } from './types'
+import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
 import { decideAmountGap, earlierFeeOwedMinor, PARITY_NO_MANUAL_RECORD, feeRepaymentHold, isRefundCnParityEnabled, parityRefundBreakdown, SETTLED_OUTSIDE_IMS_NOTE_PREFIX, storeCreditAttemptOf, storeCreditUndatedVerdict, storeCreditVerdict, vatOnlyRefundHold, WCLC_FEE_MARKER_META, type EarlierRefundFacts, type ParityRefundItem, type ParityShippingLine, type RefundParityFactsInput, type StoreCreditCoupon } from '@/lib/domain/sales/refund-cn-parity'
 import type { createRefund as createRefundAction } from '@/app/actions/sales'
 
@@ -846,6 +847,8 @@ export async function syncWcRefund(
       },
       select: {
         id: true,
+        // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT (hand-link.ts), see the check below.
+        shoppingLinks: { where: { connector: 'woocommerce', externalOrderId: String(externalOrderId) }, select: { handLinked: true }, take: 1 },
         externalOrderNumber: true,
         // Set when an operator edited the order's lines in IMS: a refund line naming a storefront line the edit removed can no longer be linked (see the quarantine below).
         editedInImsAt: true,
@@ -888,6 +891,12 @@ export async function syncWcRefund(
     })
     // RETRYABLE: the order may simply not have been imported yet, and the next delivery re-resolves it.
     if (!so) return { outcome: 'retryable-failure', error: `IMS order not found for WC order ${externalOrderId}` }
+    // Handled outside import: the operator records this order's refunds by hand in IMS, so a storefront refund is never replayed onto it (that would double-apply
+    // one already recorded, or park it forever). Not a failure: a terminal, handled ending.
+    if (so.shoppingLinks?.[0]?.handLinked) {
+      noteHandLinkedSkip('refund', externalOrderId)
+      return { outcome: 'handled-unapplied-terminal' }
+    }
 
     // Check if already processed. externalRefundId is GLOBALLY unique, so a matching refund may belong to
     // ANOTHER order — o3d-7yf: verify ownership. Same order => idempotent success; different order => fail
@@ -2150,6 +2159,11 @@ export type RefundSweepResult = {
  * Check for new refunds on synced orders and process them.
  */
 export async function syncRefundsForOrder(externalOrderId: number): Promise<RefundSweepResult> {
+  // Handled outside import: no storefront read, no replay (an empty, complete sweep).
+  if (await isWcOrderHandLinked(externalOrderId)) {
+    noteHandLinkedSkip('refund-sweep', externalOrderId)
+    return { synced: 0, fetched: 0, unapplied: 0, outstanding: 0, complete: true }
+  }
   // Every page of refunds on the order, not just the first (o3d-okbd).
   const { refunds, error } = await fetchAllWcRefundsForOrder(externalOrderId)
   let synced = 0

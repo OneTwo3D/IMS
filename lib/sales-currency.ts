@@ -1,3 +1,4 @@
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { addMoney, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 type NumericLike = unknown
@@ -6,7 +7,7 @@ type DiscountOrderContext = {
   fxRateToBase: NumericLike
   pricesIncludeVat: boolean
   taxRatePercent: NumericLike
-  shoppingLinks?: Array<{ connector: string }>
+  shoppingLinks?: Array<ShoppingLinkBasis>
 }
 
 type DiscountLineContext = {
@@ -39,7 +40,7 @@ function fxRateOf(order: DiscountOrderContext): Decimal {
 }
 
 function isWooCommerceOrder(order: DiscountOrderContext): boolean {
-  return !!order.shoppingLinks?.some((link) => link.connector === 'woocommerce')
+  return hasImportedWooLink(order.shoppingLinks)
 }
 
 function lineTaxRate(order: DiscountOrderContext, line?: DiscountLineContext): Decimal {

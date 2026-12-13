@@ -26,7 +26,9 @@ const tx = {
     update: async ({ data }: { data: Record<string, unknown> }) => { state.writes.push(data); return {} },
   },
 }
-mock.module('@/lib/db', { namedExports: { db: { $transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(tx) } } })
+mock.module('@/lib/db', { namedExports: { db: {
+      // The hand-link read every import route makes first (hand-link.ts): an ordinary link.
+      shoppingOrderLink: { findUnique: async () => null }, $transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(tx) } } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
 mock.module('@/lib/settings-store', {
   namedExports: {

@@ -14,12 +14,14 @@ import test, { mock } from 'node:test'
 
 type Row = Record<string, unknown>
 
-type OrderRow = { id: string; status: string }
+type OrderRow = { id: string; status: string; currency?: string; totalForeign?: string; customerEmail?: string | null }
 
 const store = {
   orders: new Map<string, OrderRow>(),
   /** externalOrderId -> salesOrder id. The unique constraint that arbitrates a concurrent create. */
   links: new Map<string, string>(),
+  /** externalOrderIds whose link was made by hand (ShoppingOrderLink.handLinked). */
+  handLinked: new Set<string>(),
   syncLogs: [] as Array<Row & { id: string }>,
   settings: new Map<string, string>(),
   statusMappings: [{ externalStatus: 'processing', imsStatus: 'PROCESSING' }] as Row[],
@@ -159,7 +161,13 @@ function txDelegates() {
   },
   salesOrder: {
     // The existing-order branch asks whether a sales invoice is still owed by the order: not in this store.
-    findUnique: async () => ({ salesInvoiceOwedAt: null }),
+    findUnique: async ({ where, select }: { where?: { id?: string }; select?: { currency?: boolean } } = {}) => {
+      if (select?.currency) {
+        const o = where?.id ? store.orders.get(where.id) : undefined
+        return o ? { id: o.id, orderNumber: o.id, externalOrderNumber: null, currency: o.currency ?? 'GBP', totalForeign: { toString: () => o.totalForeign ?? '110.02' }, customerName: null, customerEmail: o.customerEmail ?? null, customer: null } : null
+      }
+      return { salesInvoiceOwedAt: null }
+    },
     findFirst: async ({ where }: { where?: Record<string, unknown> } = {}) => {
       const some = (where as {
         shoppingLinks?: { some?: { connector?: string; externalOrderId?: string } }
@@ -185,7 +193,30 @@ function txDelegates() {
     },
     update: async () => ({}),
   },
-  shoppingOrderLink: { updateMany: async () => ({ count: 1 }), findFirst: async () => null, findMany: async () => [] },
+  shoppingOrderLink: {
+    updateMany: async () => ({ count: 1 }),
+    findMany: async () => [],
+    // By sales order id, or by WooCommerce order id (store.links: externalOrderId -> salesOrder id).
+    findFirst: async ({ where }: { where: { orderId?: string; externalOrderId?: string } }) => {
+      if (where.externalOrderId !== undefined) { const o = store.links.get(where.externalOrderId); return o ? { orderId: o } : null }
+      if (where.orderId !== undefined) {
+        const ext = [...store.links.entries()].find(([, o]) => o === where.orderId)?.[0]
+        return ext ? { connector: 'woocommerce', externalOrderId: ext } : null
+      }
+      return null
+    },
+    // The link's `handLinked` column, read by every import route (hand-link.ts).
+    findUnique: async ({ where }: { where: { connector_externalOrderId?: { externalOrderId: string } } }) => {
+      const ext = where.connector_externalOrderId?.externalOrderId
+      return ext !== undefined && store.links.has(ext) ? { handLinked: store.handLinked.has(ext) } : null
+    },
+    create: async ({ data }: { data: { orderId: string; externalOrderId: string; handLinked?: boolean } }) => {
+      store.links.set(data.externalOrderId, data.orderId)
+      if (data.handLinked) store.handLinked.add(data.externalOrderId)
+      return data
+    },
+  },
+  wcWithdrawalSuppression: { deleteMany: async () => ({ count: 0 }) },
   shoppingStatusMapping: {
     findMany: async ({ where }: { where: { OR?: Array<{ externalStatus?: { equals?: string } }> } }) => {
       const wanted = (where.OR ?? [])
@@ -248,7 +279,13 @@ function txClient() {
     $executeRaw: cursorRaw((key, value) => { store.settings.set(key, value) }),
     salesOrder: {
       ...base.salesOrder,
-      findUnique: async () => ({ erasedAt: null }),
+      findUnique: async ({ where, select }: { where?: { id?: string }; select?: { id?: boolean; currency?: boolean } } = {}) => {
+        if (select?.currency) {
+          const o = where?.id ? store.orders.get(where.id) : undefined
+          return o ? { id: o.id, orderNumber: o.id, externalOrderNumber: null, currency: o.currency ?? 'GBP', totalForeign: { toString: () => o.totalForeign ?? '110.02' }, customerName: null, customerEmail: o.customerEmail ?? null, customer: null } : null
+        }
+        return select?.id ? (where?.id && store.orders.has(where.id) ? { id: where.id } : null) : { erasedAt: null }
+      },
       updateMany: async () => ({ count: 1 }),
       update: async ({ where }: { where: { id: string } }) => {
         store.updatedOrderIds.push(where.id)
@@ -344,6 +381,7 @@ function wcOrder(id: number, status: string) {
 function reset() {
   store.orders.clear()
   store.links.clear()
+  store.handLinked.clear()
   store.syncLogs.length = 0
   store.activity.length = 0
   store.live.clear()
@@ -664,4 +702,188 @@ test('the drain keeps the row pending while a refund may still reach IMS', async
   assert.equal(result.unresolved, 1, 'a still-pending refund is an expected state, not a failure')
   assert.equal(result.failed, 0)
   assert.equal(queued().length, 1)
+})
+
+// --- store-credit reconcile refusals need a MANUAL import and are reported as such ---------------------
+
+/** A store-credit order whose total is `total` while its lines + tax - credit come to 110.00: off by a hair, so the strict reconcile refuses it. */
+function creditOffByOrder(id: number, total = '110.02') {
+  return {
+    ...wcOrder(id, 'processing'),
+    total,
+    line_items: [{ total: '100.00', total_tax: '20.00' }],
+    coupon_lines: [{ id: 1, code: 'sc', discount: '10.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: '[1,"sc","smart_coupon","10"]' }] }],
+    meta_data: [{ id: 2, key: 'smart_coupons_contribution', value: { sc: 10 } }],
+  }
+}
+
+test('a reconcile-refused credit order is recorded for MANUAL import with its order number, reason and difference', async () => {
+  reset()
+  const result = await importOrder(creditOffByOrder(901) as never)
+
+  assert.equal(result.skipped, 'coupon_refused')
+  assert.equal(result.manualImport?.kind, 'credit_reconcile')
+  assert.equal(result.manualImport?.difference, '-0.02')
+  assert.equal(store.links.has('901'), false, 'nothing is imported')
+
+  const rows = await listedAsBlocked()
+  assert.equal(rows.length, 1, 'listed under Sync > Exceptions')
+  const payload = rows[0].payload as { externalOrderNumber: string; manualImport?: { kind: string; difference: string; currency: string } }
+  assert.equal(payload.externalOrderNumber, '901')
+  assert.deepEqual({ kind: payload.manualImport?.kind, difference: payload.manualImport?.difference, currency: payload.manualImport?.currency }, { kind: 'credit_reconcile', difference: '-0.02', currency: 'GBP' })
+  assert.match(String(rows[0].errorMessage), /NEEDS A MANUAL IMPORT/)
+  assert.match(String(rows[0].errorMessage), /Difference -0\.02 GBP/)
+})
+
+test('a no-credit shortfall refusal is also listed for manual import; a tax-rate block is not', async () => {
+  reset()
+  const shortfall = { ...wcOrder(902, 'processing'), total: '119.00', line_items: [{ total: '100.00', total_tax: '20.00' }] }
+  const result = await importOrder(shortfall as never)
+  assert.equal(result.manualImport?.kind, 'total_shortfall')
+
+  const tax = await importOrder(blockedOrder(903))
+  assert.equal(tax.skipped, 'tax_rate_unmapped')
+  assert.equal(tax.manualImport, undefined)
+  const byId = new Map((await listedAsBlocked()).map((r) => [String((r.payload as Record<string, unknown>).externalOrderId), r.payload as Record<string, unknown>]))
+  assert.ok(byId.get('902')?.manualImport)
+  assert.equal(byId.get('903')?.manualImport, undefined)
+})
+
+test('re-refusing a manual-import order keeps one row with its figures and does not log the refusal again', async () => {
+  reset()
+  await importOrder(creditOffByOrder(904) as never)
+  await importOrder(creditOffByOrder(904) as never)
+  const rows = await listedAsBlocked()
+  assert.equal(rows.length, 1)
+  assert.equal((rows[0].payload as { manualImport?: { difference: string } }).manualImport?.difference, '-0.02')
+  assert.equal(store.activity.filter((e) => e.action === 'wc_coupon_import_refused').length, 1)
+})
+
+test('the initial import reports every manual-import order by number, reason and difference', async () => {
+  reset()
+  store.listed = [wcOrder(911, 'processing'), creditOffByOrder(912) as never, blockedOrder(913), creditOffByOrder(914, '110.50') as never]
+
+  const run = await runInitial()
+
+  assert.equal(run.progress.activeOrdersImported, 1)
+  assert.equal(run.progress.ordersBlocked, 3)
+  assert.equal(run.progress.manualImportTotal, 2)
+  assert.deepEqual(
+    (run.progress.manualImportOrders ?? []).map((o) => [o.orderNumber, o.difference, o.currency]),
+    [['912', '-0.02', 'GBP'], ['914', '-0.5', 'GBP']],
+  )
+  assert.match(run.progress.message, /2 need a MANUAL import/)
+  assert.match(run.progress.message, /#912 .*difference -0\.02 GBP/)
+  assert.match(run.progress.message, /1 blocked and listed under Sync > Exceptions \(they import by themselves/, 'the tax-rate block keeps its own wording')
+  assert.equal(run.outcome, 'complete', 'a recorded manual-import order does not stop the pass')
+})
+
+test('linking the hand-made sales order resolves the row, and the drain, a re-import and a webhook then never create a second order', async () => {
+  reset()
+  const { linkHandMadeOrderToWcRefusal } = await import('@/lib/connectors/woocommerce/sync/order-admission')
+  await importOrder(creditOffByOrder(920) as never)
+  const row = store.syncLogs.find((r) => (r.payload as { externalOrderId?: string })?.externalOrderId === '920')
+  assert.ok(row)
+  store.orders.set('so-hand', { id: 'so-hand', status: 'PROCESSING' })
+
+  const linked = await linkHandMadeOrderToWcRefusal({ rowId: String(row.id), salesOrderId: 'so-hand' })
+  assert.deepEqual(linked, { success: true, orderId: 'so-hand', externalOrderNumber: '920' })
+  assert.equal(store.links.get('920'), 'so-hand', 'the WooCommerce order id is recorded on the hand-made order')
+  assert.equal(queued().length, 0, 'the refusal row is resolved')
+  assert.equal((await listedAsBlocked()).length, 0)
+
+  assert.equal(store.handLinked.has('920'), true, 'the hand link is a durable column, not a metadata key')
+
+  const ordersBefore = store.orders.size
+  store.live.set('920', 'processing')
+  await drain()
+  // THE ORIGINAL CREDIT PAYLOAD, delivered again after the link (a webhook, the poll, the drain): handled outside import, so the hand-made order is untouched.
+  store.updatedOrderIds.length = 0
+  const again = await importOrder(creditOffByOrder(920) as never)
+  assert.equal(again.skipped, undefined, 'not a refusal')
+  assert.equal(again.success, true)
+  assert.equal(again.orderId, 'so-hand')
+  assert.equal(store.orders.size, ordersBefore, 'no second sales order')
+  assert.equal(queued().length, 0, 'and no new refusal row')
+  assert.deepEqual(store.updatedOrderIds, [], 'the hand-made order is not written to')
+  assert.equal(store.activity.some((e) => e.action === 'wc_store_credit_review_required' || /store-credit review/i.test(String(e.description ?? ''))), false, 'no store-credit hold')
+})
+
+test('a hand-linked order ignores later deliveries of every kind (status change, paid payload, edited payload) through the shipped import', async () => {
+  reset()
+  const { linkHandMadeOrderToWcRefusal } = await import('@/lib/connectors/woocommerce/sync/order-admission')
+  await importOrder(creditOffByOrder(921) as never)
+  const row = store.syncLogs.find((r) => (r.payload as { externalOrderId?: string })?.externalOrderId === '921')
+  store.orders.set('so-hand2', { id: 'so-hand2', status: 'PROCESSING', totalForeign: '110.02' })
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId: String(row?.id), salesOrderId: 'so-hand2' })).success, true)
+  store.updatedOrderIds.length = 0
+  const variants = [
+    { ...creditOffByOrder(921), status: 'completed' },
+    { ...creditOffByOrder(921), date_paid_gmt: '2026-08-02T09:00:00' },
+    { ...creditOffByOrder(921), billing: { first_name: 'Changed' }, customer_note: 'new note', meta_data: [{ id: 9, key: '_wcpdf_invoice_number', value: 'INV-1' }] },
+  ]
+  for (const variant of variants) {
+    const result = await importOrder(variant as never)
+    assert.equal(result.success, true)
+    assert.equal(result.orderId, 'so-hand2')
+  }
+  assert.deepEqual(store.updatedOrderIds, [], 'nothing is written to the hand-made order')
+  assert.equal(store.orders.size, 1)
+})
+
+test('linking is refused for a sales order that already has a storefront link, an unknown order, a resolved row and a non-manual row', async () => {
+  reset()
+  const { linkHandMadeOrderToWcRefusal } = await import('@/lib/connectors/woocommerce/sync/order-admission')
+  await importOrder(creditOffByOrder(930) as never)
+  await importOrder(blockedOrder(931))
+  const rowOf = (id: string) => String(store.syncLogs.find((r) => (r.payload as { externalOrderId?: string })?.externalOrderId === id)?.id)
+  store.orders.set('so-linked', { id: 'so-linked', status: 'PROCESSING' })
+  store.links.set('777', 'so-linked')
+
+  const other = await linkHandMadeOrderToWcRefusal({ rowId: rowOf('930'), salesOrderId: 'so-linked' })
+  assert.equal(other.success, false)
+  assert.match(String((other as { error: string }).error), /already linked to storefront order 777/)
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId: rowOf('930'), salesOrderId: 'nope' })).success, false)
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId: rowOf('931'), salesOrderId: 'so-linked' })).success, false, 'a tax-rate block is not a manual-import row')
+  assert.equal(store.links.has('930'), false, 'nothing was linked')
+  assert.equal(queued().length, 2, 'both rows still waiting')
+
+  store.orders.set('so-new', { id: 'so-new', status: 'PROCESSING' })
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId: rowOf('930'), salesOrderId: 'so-new' })).success, true)
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId: rowOf('930'), salesOrderId: 'so-new' })).success, false, 'a second link of the same row is refused')
+})
+
+test('linking is refused when the sales order is not the same sale: currency, total beyond 0.01, customer email', async () => {
+  reset()
+  const { linkHandMadeOrderToWcRefusal, previewHandLinkToWcRefusal } = await import('@/lib/connectors/woocommerce/sync/order-admission')
+  const wc = creditOffByOrder(940) as ReturnType<typeof creditOffByOrder> & { billing: Record<string, string> }
+  wc.billing = { first_name: 'Ada', last_name: 'Lovelace', email: 'Ada@Example.com' }
+  await importOrder(wc as never)
+  const rowId = String(store.syncLogs.find((r) => (r.payload as { externalOrderId?: string })?.externalOrderId === '940')?.id)
+  const refusal = async (so: OrderRow) => {
+    store.orders.set(so.id, so)
+    const result = await linkHandMadeOrderToWcRefusal({ rowId, salesOrderId: so.id })
+    assert.equal(result.success, false, so.id)
+    assert.equal(store.links.has('940'), false, 'nothing linked')
+    assert.equal(queued().length, 1, 'the row keeps waiting')
+    return String((result as { error: string }).error)
+  }
+  assert.match(await refusal({ id: 'so-eur', status: 'PROCESSING', currency: 'EUR', totalForeign: '110.02' }), /currencies differ/)
+  assert.match(await refusal({ id: 'so-total', status: 'PROCESSING', totalForeign: '110.04' }), /totals differ/)
+  assert.match(await refusal({ id: 'so-total2', status: 'PROCESSING', totalForeign: '109.00' }), /totals differ/)
+  assert.match(await refusal({ id: 'so-mail', status: 'PROCESSING', totalForeign: '110.02', customerEmail: 'other@example.com' }), /customer emails differ/)
+
+  // The preview shows both sides and the same problems the link refuses with; it writes nothing.
+  const preview = await previewHandLinkToWcRefusal({ rowId, salesOrderId: 'so-mail' })
+  assert.equal(preview.success, true)
+  if (preview.success) {
+    assert.deepEqual({ number: preview.wc.number, currency: preview.wc.currency, total: preview.wc.total, name: preview.wc.customerName, email: preview.wc.customerEmail }, { number: '940', currency: 'GBP', total: '110.02', name: 'Ada Lovelace', email: 'Ada@Example.com' })
+    assert.equal(preview.salesOrder.currency, 'GBP')
+    assert.equal(preview.problems.length, 1)
+  }
+
+  // A penny off the total and a matching email (case aside) are accepted; an unknown email on the sales order is not a mismatch.
+  store.orders.set('so-ok', { id: 'so-ok', status: 'PROCESSING', totalForeign: '110.01', customerEmail: 'ada@example.com' })
+  assert.equal((await linkHandMadeOrderToWcRefusal({ rowId, salesOrderId: 'so-ok' })).success, true)
+  assert.equal(store.handLinked.has('940'), true)
 })

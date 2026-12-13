@@ -156,7 +156,7 @@ function txDelegates() {
     },
     update: async () => ({}),
   },
-  shoppingOrderLink: { updateMany: async () => ({ count: 1 }), findFirst: async () => null },
+  shoppingOrderLink: { findUnique: async () => null, updateMany: async () => ({ count: 1 }), findFirst: async () => null },
   shoppingStatusMapping: {
     findMany: async ({ where }: { where: { OR?: Array<{ externalStatus?: { equals?: string } }> } }) => {
       const wanted = (where.OR ?? [])

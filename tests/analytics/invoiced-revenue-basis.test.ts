@@ -64,7 +64,7 @@ function row(id: string, total: number, over: Row): Row {
     currency: 'GBP', expectedDelivery: null,
     totalBase: D(total), totalForeign: D(total), taxBase: D(0), taxForeign: D(0), subtotalBase: D(total),
     shippingBase: D(0), shippingForeign: D(0), discountAmount: D(0), fxRateToBase: D(1),
-    pricesIncludeVat: false, taxRatePercent: 0, shoppingLinks: over.invoiceNumber ? [{ connector: 'woocommerce' }] : [], shipFromWarehouse: { code: 'W1' },
+    pricesIncludeVat: false, taxRatePercent: 0, shoppingLinks: over.invoiceNumber ? [{ connector: 'woocommerce', handLinked: false }] : [], shipFromWarehouse: { code: 'W1' },
     payments: paid ? [{ amount: D(total), paidAt: TODAY_START, refundId: null, currency: 'GBP' }] : [],
     refunds: [],
     lines: [{
@@ -91,7 +91,7 @@ const ORDERS: Row[] = [
   // IMS-minted number on a manual order (no WooCommerce link), never posted: not proof of an invoice.
   row('M', 19, { status: SalesOrderStatus.SHIPPED, invoiceNumber: 'INV-IMS-1', shoppingLinks: [] }),
   // Linked to WooCommerce but carrying no invoice number and no posted invoice: nothing proves an invoice.
-  row('W', 21, { status: SalesOrderStatus.PROCESSING, shoppingLinks: [{ connector: 'woocommerce' }] }),
+  row('W', 21, { status: SalesOrderStatus.PROCESSING, shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }),
   row('Z', 17, { status: SalesOrderStatus.CANCELLED, invoiceNumber: 'INV-6', accountingInvoiceId: 'xero-z' }),
 ]
 const COUNTED = ['A', 'B', 'C', 'D']

@@ -96,13 +96,13 @@ test('getOpenReceivables: the population query carries the invoiced-basis arms a
 test('getOpenReceivables: an order admitted only through the Xeroom arm nets every live refund (Xeroom posts the credit notes); an IMS-posted order still needs ledger evidence', async () => {
   reset()
   const { getOpenReceivables } = await import('@/lib/accounting-fx-revaluation')
-  const xeroom = { accountingInvoiceId: null, invoiceNumber: 'WC-1', shoppingLinks: [{ connector: 'woocommerce' }] }
+  const xeroom = { accountingInvoiceId: null, invoiceNumber: 'WC-1', shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }
   orders = [
     baseOrder({ id: 'so-xeroom', totalForeign: '1000', totalBase: '800', ...xeroom, refunds: [refund('x-1', '300', null)] }),
     // Control: the same unreferenced refund on an IMS-posted invoice is not netted.
     baseOrder({ id: 'so-ims', totalForeign: '1000', totalBase: '800', refunds: [refund('i-1', '300', null)] }),
     // Both an IMS back-reference and a Xeroom-style number: the IMS-posted rule wins.
-    baseOrder({ id: 'so-both', totalForeign: '1000', totalBase: '800', accountingInvoiceId: 'XI-9', invoiceNumber: 'WC-2', shoppingLinks: [{ connector: 'woocommerce' }], refunds: [refund('b-1', '300', null)] }),
+    baseOrder({ id: 'so-both', totalForeign: '1000', totalBase: '800', accountingInvoiceId: 'XI-9', invoiceNumber: 'WC-2', shoppingLinks: [{ connector: 'woocommerce', handLinked: false }], refunds: [refund('b-1', '300', null)] }),
   ]
   const open = await getOpenReceivables('GBP')
   assert.deepEqual(open.map((o) => [o.id, o.outstandingForeign]), [['so-xeroom', 700], ['so-ims', 1000], ['so-both', 1000]])

@@ -13,6 +13,8 @@
  * stored order that already holds it is refused where its invoice would be built.
  */
 
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
+
 export const INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE =
   'Prices are marked as including VAT, but the order has no default VAT rate while at least one line carries VAT. '
   + 'The amounts cannot be read two ways: choose the order\'s default VAT rate (the VAT is then taken out of the prices '
@@ -45,9 +47,9 @@ export function inclusivePricesWithoutOrderRate(input: {
  *  WooCommerce order                unit prices, shipping and discounts are NET whatever the store displays (order-import.ts): its
  *                                   `pricesIncludeVat` is the storefront's display setting, not the basis of the stored amounts          -> net
  *
- * `pricesIncludeVat` alone is therefore not the basis. A WooCommerce-linked order is always net; any other order follows its flag.
+ * `pricesIncludeVat` alone is therefore not the basis. A WooCommerce-IMPORTED order (a link not joined by hand, see imported-woo-link.ts) is always net; any other order follows its flag.
  */
-export function storedAmountsIncludeVat(order: { pricesIncludeVat: boolean | null | undefined; shoppingLinks?: ReadonlyArray<{ connector: string }> | null }): boolean {
-  if (order.shoppingLinks?.some((link) => link.connector === 'woocommerce')) return false
+export function storedAmountsIncludeVat(order: { pricesIncludeVat: boolean | null | undefined; shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null }): boolean {
+  if (hasImportedWooLink(order.shoppingLinks)) return false
   return !!order.pricesIncludeVat
 }

@@ -46,6 +46,7 @@
 
 import { Prisma } from '@/app/generated/prisma/client'
 import type { InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
+import { nonHandLinkedConnectors, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { invoiceNumberIsExternallySupplied } from '@/lib/domain/accounting/sales-invoice-number'
 import { LEDGER_STANDING_SELECT, namesADocument, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
@@ -131,13 +132,13 @@ async function readEvidence(client: InvoicingStateClient, orderId: string): Prom
     select: {
       accountingInvoiceId: true,
       invoiceNumber: true,
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { qty: true } },
     },
   })) as {
     accountingInvoiceId: string | null
     invoiceNumber: string | null
-    shoppingLinks: { connector: string }[]
+    shoppingLinks: ShoppingLinkBasis[]
     lines: { qty: Prisma.Decimal | number | string }[]
   } | null
   if (!order) return null
@@ -148,7 +149,7 @@ async function readEvidence(client: InvoicingStateClient, orderId: string): Prom
   return {
     accountingInvoiceId: order.accountingInvoiceId,
     invoiceNumber: order.invoiceNumber,
-    linkedConnectors: (order.shoppingLinks ?? []).map((l) => l.connector),
+    linkedConnectors: nonHandLinkedConnectors(order.shoppingLinks),
     orderedQuantity: (order.lines ?? []).reduce((sum, l) => sum + Number(l.qty), 0),
     rows: Array.isArray(rows) ? rows : [],
   }
