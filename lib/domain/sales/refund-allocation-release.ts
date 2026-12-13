@@ -26,6 +26,12 @@ import type { db } from '@/lib/db'
  *   - ONCE. One transaction under the order lock re-reads the refund, runs the whole-open-debit reversal and clears the note it acts on; a repeat finds
  *     nothing and the reversal is net of its own earlier journal.
  *
+ * GROUP B RELIEF is judged per shipment by what its journal says about the figure the reversal nets (`assessJournalsOfOrder`): a journal proven or asserted
+ * NOT posted resolves that shipment's relief at GBP 0 (the credit is the whole open amount, not a refusal); a journal that is cancelled without proof, a shadow, or no
+ * longer on record (retention deletes cancelled and shadow rows) is UNKNOWN and keeps the refund withheld: a missing row is never read as a settled one. Those
+ * cannot clear by themselves, so an administrator decides them with `resolveWithheldReliefAction` (permission `settings.company`, fresh session, note,
+ * audit row), honoured only for a journal in that state and applied in the same locked transaction as the credit, which is queued once.
+ *
  * A PARTIAL refund is deliberately NOT released here (the order's open debit also covers units the customer still holds); the order's own later
  * cancel / close / full refund / unwind reverses the whole open debit, which proves once the journals are confirmed.
  *
@@ -35,17 +41,22 @@ import type { db } from '@/lib/db'
  * RETRYABLE ON ITS OWN TERMS. The release is an idempotent, gated check, so it runs from three places: the confirmation of a journal (for that journal's
  * orders), the per-order "Retry release" action, and the accounting cron's re-check of every withheld full refund (`sweepWithheldFullRefunds`). A refund
  * withheld because a reversal was still queued, or because the release failed after the confirmation, is therefore picked up automatically once everything it
- * waits on is confirmed; nobody needs to "confirm again".
+ * waits on is confirmed; nobody needs to "confirm again". (A Group B relief journal in an unknown state does NOT clear by itself: see above.)
  */
 export type WithheldRefundReleaseResult = {
   released: Array<{ refundId: string; orderId: string; outcome: 'reversed' | 'nothing_open' }>
-  stillWithheld: Array<{ refundId: string; orderId: string; reason: string }>
+  stillWithheld: Array<{ refundId: string; orderId: string; reason: string; /** Group B relief the refusal waits on that will NOT change by itself: the operator exit (`resolveWithheldReliefAction`) decides these. */ operatorExit?: ReliefOperatorExit[] }>
   /** Orders whose release THREW (lock or transaction timeout, DB error): isolated per order so one cannot stop the rest, and reported. */
   failed: Array<{ refundId: string; orderId: string; error: string }>
 }
 
-/** The refusal records `reverseOrphanedAllocationPosting` writes (ERROR) each time it declines to credit. */
-const REFUSAL_ACTIONS = ['allocation_reversal_unproved', 'allocation_reversal_unqueued']
+/**
+ * The refusal records `reverseOrphanedAllocationPosting` writes each time it declines to credit: the ERROR unproved / unqueued rows and the WARNING
+ * unpostable one (accounts not configured). All three repeat on every tick for a persistent cause.
+ */
+const REFUSAL_ACTIONS = ['allocation_reversal_unproved', 'allocation_reversal_unqueued', 'allocation_reversal_unpostable']
+/** A random token / id inside a refusal's description (the unqueued row embeds the reversal token, a fresh UUID per call) must not make a repeat read as new. */
+const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 /** One row per order that remembers the last refusal the release logged, so the scheduled re-check logs only a CHANGED reason. */
 const REFUSAL_STATE_ACTION = 'refund_release_refusal_state'
 
@@ -111,19 +122,58 @@ export async function withheldFullRefundOrderIds(client: Pick<typeof db, 'salesO
   return [...ids]
 }
 
-/** The journals of an order that hold the work slot and do NOT stand CONFIRMED_POSTED (empty = every one is confirmed). */
-export async function unconfirmedJournalsOfOrder(
+/** What the operator can say about a Group B relief journal whose state will not change by itself. */
+export type ReliefOutcome = 'NOT_POSTED' | 'POSTED'
+export type ReliefOperatorExit = { shipmentId: string; journalId: string; standing: string; recordedRelief: number }
+export type ReliefOverrides = { readonly [shipmentId: string]: ReliefOutcome }
+
+export type JournalAssessment = {
+  /** Journals the release still waits on. A Group B relief journal that will not change by itself carries `operatorExit`. */
+  unconfirmed: Array<{ id: string; type: string; standing: string; operatorExit?: ReliefOperatorExit[] }>
+  /** Shipments whose Group B relief is KNOWN to be GBP 0 (journal proven or asserted not posted, or an operator said so): the reversal nets nothing for them. */
+  zeroedReliefShipmentIds: Set<string>
+  /** Why each shipment is zeroed, for the audit record. */
+  zeroedBecause: Array<{ shipmentId: string; journalId: string; standing: string; by: 'standing' | 'operator'; recordedRelief: number }>
+  /** Operator decisions that were NOT honoured because the journal's own state already answers (confirmed, queued or still able to post). */
+  overridesIgnored: string[]
+}
+
+/** The Group B relief journal states that cannot change by themselves and are not an answer: only a person can say whether the relief posted. */
+const OPERATOR_EXIT_STANDINGS = new Set(['UNKNOWN', 'SHADOW_NOT_SENT_BY_IMS', 'NOT_ON_RECORD'])
+
+/**
+ * JUDGE EVERY JOURNAL THE RELEASE DEPENDS ON, under the order lock.
+ *
+ * A journal the order NAMES as relief or debit (A2 pass rows) is judged in ANY state: a CANCELLED / FAILED relief journal does not hold the work slot,
+ * yet the recorded relief it names would still be netted at face value. The order's other journal-type rows (its own, its refunds') are limited to
+ * those that hold the work slot.
+ *
+ * GROUP B SHIPMENT RELIEF is judged per shipment, by what its named journal says about the relief figure the reversal would net:
+ *   CONFIRMED_POSTED                           the relief posted: netted at face value (a ledger fact).
+ *   PROVEN_NOT_POSTED / ASSERTED_NOT_POSTED    the relief is KNOWN to be GBP 0 (the same evidence the refund service nets with): the shipment is resolved at GBP 0
+ *                                              and the whole A2 amount it would have left open is credited. No refusal.
+ *   queued / asserted-posted / FAILED          waits: it can still change by itself (confirm it, or it posts).
+ *   UNKNOWN (cancelled without proof) / SHADOW / the row is NOT ON RECORD
+ *                                              unknown, and it will not change by itself. A row that retention deleted (a cancelled one, a proven-not-posted
+ *                                              one, a shadow) cannot be told apart from a settled one: the gate FAILS SAFE and refuses, so what
+ *                                              retention does to a row never turns a refusal into a credit. The operator exit decides it.
+ * An operator decision (`overrides`) is honoured only for a shipment in that last state; it never overrides a journal the ledger or the queue already answers.
+ */
+export async function assessJournalsOfOrder(
   tx: Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'salesOrder' | 'salesOrderRefund' | 'shipment'>,
   orderId: string,
-): Promise<Array<{ id: string; type: string; standing: string }>> {
+  overrides: ReliefOverrides = {},
+): Promise<JournalAssessment> {
   const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchSyncLogId: true, allocationBatchPasses: true } })
   const refunds = await tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true } })
   // The Group B shipment-relief journals the order's shipments name, and every A2 pass journal (not only the latest): each is relief or debit the credit nets.
-  const shipments = await tx.shipment.findMany({ where: { orderId }, select: { allocatedReliefSyncLogId: true } })
-  const namedIds = new Set<string>()
-  for (const shipment of shipments) if (shipment.allocatedReliefSyncLogId) namedIds.add(shipment.allocatedReliefSyncLogId)
-  if (order?.allocationBatchSyncLogId) namedIds.add(order.allocationBatchSyncLogId)
-  for (const pass of parseAllocationDebitPasses(order?.allocationBatchPasses) ?? []) if (pass.syncLogId) namedIds.add(pass.syncLogId)
+  const shipments = await tx.shipment.findMany({ where: { orderId }, select: { id: true, allocatedReliefSyncLogId: true, allocatedReliefAmount: true } })
+  const debitIds = new Set<string>()
+  if (order?.allocationBatchSyncLogId) debitIds.add(order.allocationBatchSyncLogId)
+  for (const pass of parseAllocationDebitPasses(order?.allocationBatchPasses) ?? []) if (pass.syncLogId) debitIds.add(pass.syncLogId)
+  const reliefShipments = shipments.filter((shipment) => shipment.allocatedReliefSyncLogId && !debitIds.has(shipment.allocatedReliefSyncLogId))
+  const reliefIds = new Set(reliefShipments.map((shipment) => shipment.allocatedReliefSyncLogId as string))
+  const namedIds = new Set<string>([...debitIds, ...reliefIds])
   const rows = await tx.accountingSyncLog.findMany({
     where: {
       type: { in: [...JOURNAL_PAYLOAD_SYNC_TYPES] as never },
@@ -135,18 +185,77 @@ export async function unconfirmedJournalsOfOrder(
     },
     select: { id: true, type: true, ...LEDGER_STANDING_SELECT },
   })
-  // A journal the order NAMES as relief or debit (Group B shipment relief, A2 pass rows) is judged in ANY state: a CANCELLED / FAILED / asserted-never-posted
-  // relief journal does not hold the work slot, yet the recorded relief it names would still be netted at face value. Only the order's other journal-type rows
-  // (its own, its refunds') are limited to those that hold the work slot.
-  return rows
-    .filter((row) => namedIds.has(row.id) || workSlotStanding(row).slot === 'OCCUPIED')
+  const unconfirmed: JournalAssessment['unconfirmed'] = rows
+    .filter((row) => !reliefIds.has(row.id) && (debitIds.has(row.id) || workSlotStanding(row).slot === 'OCCUPIED'))
     .map((row) => ({ id: row.id, type: row.type, standing: ledgerStanding(row) }))
     .filter((row) => row.standing !== 'CONFIRMED_POSTED')
+
+  const zeroedReliefShipmentIds = new Set<string>()
+  const zeroedBecause: JournalAssessment['zeroedBecause'] = []
+  const overridesIgnored: string[] = []
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const blockingRelief = new Map<string, JournalAssessment['unconfirmed'][number]>()
+  const addBlocking = (journalId: string, type: string, standing: string, exit?: ReliefOperatorExit) => {
+    const existing = blockingRelief.get(journalId)
+    if (existing) { if (exit) (existing.operatorExit ??= []).push(exit); return }
+    blockingRelief.set(journalId, { id: journalId, type, standing, ...(exit ? { operatorExit: [exit] } : {}) })
+  }
+  for (const shipment of reliefShipments) {
+    const journalId = shipment.allocatedReliefSyncLogId as string
+    const recordedRelief = shipment.allocatedReliefAmount ? Number(shipment.allocatedReliefAmount.toString()) : 0
+    const row = byId.get(journalId)
+    const standing = row ? ledgerStanding(row) : 'NOT_ON_RECORD'
+    const decision = overrides[shipment.id]
+    if (standing === 'CONFIRMED_POSTED') { if (decision) overridesIgnored.push(shipment.id); continue }
+    if (standing === 'PROVEN_NOT_POSTED' || standing === 'ASSERTED_NOT_POSTED') {
+      zeroedReliefShipmentIds.add(shipment.id)
+      zeroedBecause.push({ shipmentId: shipment.id, journalId, standing, by: 'standing', recordedRelief })
+      if (decision) overridesIgnored.push(shipment.id)
+      continue
+    }
+    // A row that is gone but whose shipment recorded no relief has nothing to net either way: nothing depends on it.
+    if (!row && recordedRelief <= 0.005) continue
+    const operatorOnly = OPERATOR_EXIT_STANDINGS.has(standing) && (!row || !['PENDING', 'PROCESSING', 'FAILED'].includes(row.status))
+    if (!operatorOnly) { if (decision) overridesIgnored.push(shipment.id); addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', standing); continue }
+    if (decision === 'NOT_POSTED') {
+      zeroedReliefShipmentIds.add(shipment.id)
+      zeroedBecause.push({ shipmentId: shipment.id, journalId, standing, by: 'operator', recordedRelief })
+      continue
+    }
+    if (decision === 'POSTED') continue
+    addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', standing, { shipmentId: shipment.id, journalId, standing, recordedRelief })
+  }
+  unconfirmed.push(...blockingRelief.values())
+  return { unconfirmed, zeroedReliefShipmentIds, zeroedBecause, overridesIgnored }
+}
+
+/** The journals of an order that do NOT stand CONFIRMED_POSTED and are not resolved (empty = nothing blocks the release). See {@link assessJournalsOfOrder}. */
+export async function unconfirmedJournalsOfOrder(
+  tx: Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'salesOrder' | 'salesOrderRefund' | 'shipment'>,
+  orderId: string,
+): Promise<Array<{ id: string; type: string; standing: string }>> {
+  return (await assessJournalsOfOrder(tx, orderId)).unconfirmed.map(({ id, type, standing }) => ({ id, type, standing }))
+}
+
+/** The reason a refusal on unconfirmed journals gives: what waits on itself, and what only a person can resolve. */
+function unconfirmedReason(unconfirmed: JournalAssessment['unconfirmed']): string {
+  const list = unconfirmed.map((row) => `${row.type} ${row.id}: ${row.standing}`).join('; ')
+  const stuck = unconfirmed.filter((row) => row.operatorExit)
+  const waiting = unconfirmed.length - stuck.length
+  const parts = [`another journal on this order is not confirmed in the ledger yet (${list})`]
+  if (waiting > 0) parts.push('for a journal that is queued or only asserted the credit is raised automatically once it is confirmed or has posted')
+  if (stuck.length > 0) {
+    parts.push(
+      'a Group B relief journal that is cancelled without proof, a shadow, or no longer on record will NOT change by itself and nothing releases it automatically: an administrator must state whether its relief posted '
+      + '("Resolve relief" on the Sync page, with a note; it is logged against the order)',
+    )
+  }
+  return parts.join('; ')
 }
 
 export async function releaseWithheldFullRefundAllocationReversals(
   client: Pick<typeof db, '$transaction' | 'salesOrderRefund'>,
-  options: { orderIds: readonly string[]; userId: string | null; userLabel: string; reason: string; /** Scheduled path: drop the refusal records of a refusal whose reason is unchanged since the last one logged. */ dedupeRefusals?: boolean },
+  options: { orderIds: readonly string[]; userId: string | null; userLabel: string; reason: string; /** An administrator's decision per shipment whose Group B relief journal cannot answer by itself (honoured only for those). */ reliefOverrides?: ReliefOverrides; /** Why: kept in the audit row. */ reliefOverrideNote?: string; /** Scheduled path: drop the refusal records of a refusal whose reason is unchanged since the last one logged. */ dedupeRefusals?: boolean },
 ): Promise<WithheldRefundReleaseResult> {
   const result: WithheldRefundReleaseResult = { released: [], stillWithheld: [], failed: [] }
   const orderIds = [...new Set(options.orderIds)]
@@ -163,13 +272,16 @@ export async function releaseWithheldFullRefundAllocationReversals(
   })
   // One order's whole open debit is reversed once: the first refund of the order that releases clears every refund's note on it.
   const done = new Set<string>()
+  // An order that threw is not tried again by its other withheld refunds in this pass (N timeouts per tick otherwise, and N failures reported).
+  const failedOrders = new Set<string>()
   for (const candidate of candidates) {
-    if (done.has(candidate.orderId)) continue
+    if (done.has(candidate.orderId) || failedOrders.has(candidate.orderId)) continue
     let outcome: Awaited<ReturnType<typeof releaseOne>>
     try {
       outcome = await releaseOne(client, candidate.id, candidate.orderId, options)
     } catch (error) {
       // One order that throws must not stop the others (nor go first, and fail, on every tick).
+      failedOrders.add(candidate.orderId)
       result.failed.push({ refundId: candidate.id, orderId: candidate.orderId, error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })
       continue
     }
@@ -177,7 +289,7 @@ export async function releaseWithheldFullRefundAllocationReversals(
       done.add(candidate.orderId)
       result.released.push({ refundId: candidate.id, orderId: candidate.orderId, outcome: outcome.outcome })
     } else if (outcome.reason !== 'already released') {
-      result.stillWithheld.push({ refundId: candidate.id, orderId: candidate.orderId, reason: outcome.reason })
+      result.stillWithheld.push({ refundId: candidate.id, orderId: candidate.orderId, reason: outcome.reason, ...(outcome.operatorExit ? { operatorExit: outcome.operatorExit } : {}) })
     }
   }
   return result
@@ -187,8 +299,8 @@ async function releaseOne(
   client: Pick<typeof db, '$transaction'>,
   refundId: string,
   orderId: string,
-  options: { userId: string | null; userLabel: string; reason: string; dedupeRefusals?: boolean },
-): Promise<{ released: true; outcome: 'reversed' | 'nothing_open' } | { released: false; reason: string }> {
+  options: { userId: string | null; userLabel: string; reason: string; dedupeRefusals?: boolean; reliefOverrides?: ReliefOverrides; reliefOverrideNote?: string },
+): Promise<{ released: true; outcome: 'reversed' | 'nothing_open' } | { released: false; reason: string; operatorExit?: ReliefOperatorExit[] }> {
   return client.$transaction(async (tx: Prisma.TransactionClient) => {
     await lockSalesOrder(tx, orderId)
     // Re-read under the lock: a concurrent release (or a staging) may have cleared the note already.
@@ -201,17 +313,16 @@ async function releaseOne(
     if (!isAssertedJournalRefusal(refund.allocationBasisUnresolved)) return { released: false as const, reason: 'not withheld on an operator assertion' }
 
     // EVERY journal the refusal may depend on must read confirmed, judged now, under the lock. Nothing is queued while one does not.
-    const unconfirmed = await unconfirmedJournalsOfOrder(tx, orderId)
-    if (unconfirmed.length > 0) {
-      return {
-        released: false as const,
-        reason: `another journal on this order is not confirmed in the ledger yet (${unconfirmed.map((row) => `${row.type} ${row.id}: ${row.standing}`).join('; ')}); the credit is raised automatically once every one of them is confirmed or has posted`,
-      }
+    const assessment = await assessJournalsOfOrder(tx, orderId, options.reliefOverrides)
+    if (assessment.unconfirmed.length > 0) {
+      const operatorExit = assessment.unconfirmed.flatMap((row) => row.operatorExit ?? [])
+      return { released: false as const, reason: unconfirmedReason(assessment.unconfirmed), ...(operatorExit.length > 0 ? { operatorExit } : {}) }
     }
 
     const knownRefusalIds = new Set((await tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: { in: REFUSAL_ACTIONS } }, select: { id: true } })).map((row) => row.id))
     const reversal = await reverseOrphanedAllocationPosting(tx, orderId, [], {
       why: `full refund ${refundId}: the journals it was withheld on were checked in the ledger`,
+      zeroedReliefShipmentIds: assessment.zeroedReliefShipmentIds,
     })
     if (reversal === 'not_reversed') {
       await dedupeRefusalRecords(tx, orderId, knownRefusalIds, options.dedupeRefusals === true)
@@ -238,8 +349,12 @@ async function releaseOne(
       level: 'WARNING',
       description: `${options.userLabel} checked the journal that withheld the Allocated Inventory reversal of full refund ${refundId} (${options.reason}). `
         + (reversal === 'reversed' ? 'The order\'s whole open Allocated Inventory debit was queued for reversal (DR Inventory / CR Allocated Inventory), capped by the relief already recorded.' : 'Nothing was open to reverse.')
-        + ` ${cleared.count} refund note(s) on this order were cleared.`,
-      metadata: { orderId, refundId, reversal, clearedNotes: cleared.count },
+        + ` ${cleared.count} refund note(s) on this order were cleared.`
+        + (assessment.zeroedBecause.length > 0
+          ? ` Group B relief was netted as GBP 0 for ${assessment.zeroedBecause.length} shipment(s) because its journal did not post: `
+            + assessment.zeroedBecause.map((z) => `shipment ${z.shipmentId} (journal ${z.journalId}, ${z.by === 'operator' ? `an administrator stated it did not post${options.reliefOverrideNote ? `: ${options.reliefOverrideNote}` : ''}` : z.standing}, recorded relief £${z.recordedRelief.toFixed(2)})`).join('; ') + '.'
+          : ''),
+      metadata: { orderId, refundId, reversal, clearedNotes: cleared.count, zeroedRelief: assessment.zeroedBecause, ...(assessment.zeroedBecause.some((z) => z.by === 'operator') ? { reliefOverrideNote: options.reliefOverrideNote ?? null } : {}) },
       userId: options.userId,
     })
     return { released: true as const, outcome: reversal }
@@ -259,7 +374,8 @@ async function dedupeRefusalRecords(tx: Prisma.TransactionClient, orderId: strin
   })).filter((row) => !knownIds.has(row.id))
   if (written.length === 0) return
   const reason = written.map((row) => `${row.action}: ${row.description}`).join('\n')
-  const signature = createHash('sha256').update(reason).digest('hex')
+  // A STABLE KEY: the random token / ids a description embeds are stripped, so the same cause reads as the same refusal tick after tick.
+  const signature = createHash('sha256').update(reason.replace(UUID_PATTERN, '<id>')).digest('hex')
   const state = await tx.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: REFUSAL_STATE_ACTION }, select: { id: true, metadata: true }, orderBy: { createdAt: 'desc' } })
   const lastSignature = (state?.metadata as { signature?: unknown } | null | undefined)?.signature
   const metadata = { signature, reason: reason.slice(0, 2000), at: new Date().toISOString() }

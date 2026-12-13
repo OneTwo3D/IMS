@@ -9,18 +9,20 @@ const calls = {
   release: [] as Array<{ orderIds: readonly string[] }>,
   parked: [] as string[],
   activity: [] as Array<Record<string, unknown>>,
+  permissions: [] as string[],
+  releaseOptions: [] as Array<Record<string, unknown>>,
 }
 let confirmAnswer: Record<string, unknown> = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
-let releaseAnswer = { released: [] as Array<Record<string, unknown>>, stillWithheld: [] as Array<Record<string, unknown>> }
+let releaseAnswer: { released: Array<Record<string, unknown>>; stillWithheld: Array<Record<string, unknown>>; failed?: Array<Record<string, unknown>> } = { released: [], stillWithheld: [] }
 let freshOk = true
 
 class FreshAuthRequired extends Error { readonly code = 'fresh_auth_required'; readonly reason = 'stale' }
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
-mock.module('@/lib/db', { namedExports: { db: { marker: 'db' } } })
+mock.module('@/lib/db', { namedExports: { db: { marker: 'db', shipment: { findMany: async ({ where }: { where: { orderId?: string; allocatedReliefSyncLogId?: string } }) => (where.orderId ? [{ id: 'ship-1', orderId: where.orderId }] : [{ id: 'ship-1', orderId: 'order-1' }, { id: 'ship-2', orderId: 'order-2' }]) } } } })
 mock.module('@/lib/auth/server', {
   namedExports: {
-    requireFreshPermission: async () => { if (!freshOk) throw new FreshAuthRequired('stale'); return { user: { id: 'user-1', name: 'Pat', email: 'p@x' } } },
+    requireFreshPermission: async (permission: string) => { calls.permissions.push(permission); if (!freshOk) throw new FreshAuthRequired('stale'); return { user: { id: 'user-1', name: 'Pat', email: 'p@x' } } },
     freshAuthFailureResult: (error: unknown) => (error instanceof FreshAuthRequired ? { success: false, code: 'fresh_auth_required', reason: 'stale', error: 'stale' } : null),
   },
 })
@@ -40,7 +42,7 @@ mock.module('@/lib/domain/accounting/journal-verified-in-ledger', {
 mock.module('@/lib/domain/sales/refund-allocation-release', {
   namedExports: {
     orderIdsOfConfirmedJournal: async () => ['order-1', 'order-2'],
-    releaseWithheldFullRefundAllocationReversals: async (_db: unknown, options: { orderIds: readonly string[] }) => { calls.release.push({ orderIds: options.orderIds }); return releaseAnswer },
+    releaseWithheldFullRefundAllocationReversals: async (_db: unknown, options: { orderIds: readonly string[] }) => { calls.release.push({ orderIds: options.orderIds }); calls.releaseOptions.push(options as never); return releaseAnswer },
   },
 })
 mock.module('@/lib/domain/sales/refund-unearned-hold', {
@@ -55,7 +57,7 @@ type Actions = typeof import('@/app/actions/accounting-journal-confirmation')
 let actions: Actions | null = null
 test.before(async () => { actions = await import('@/app/actions/accounting-journal-confirmation') })
 test.beforeEach(() => {
-  calls.confirm.length = 0; calls.release.length = 0; calls.parked.length = 0; calls.activity.length = 0
+  calls.confirm.length = 0; calls.release.length = 0; calls.parked.length = 0; calls.activity.length = 0; calls.permissions.length = 0; calls.releaseOptions.length = 0
   freshOk = true
   releaseAnswer = { released: [], stillWithheld: [] }
   confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
@@ -114,4 +116,41 @@ test('Retry release: needs a fresh sign-in, releases one order through the same 
 
   const none = await actions!.retryWithheldRefundReleaseAction({ orderId: '' })
   assert.equal(none.success, false)
+})
+
+test('Retry release that THROWS: success false, logged at ERROR with the raw error, the operator sees a clean message, the failure is listed once', async () => {
+  releaseAnswer = { released: [], stillWithheld: [], failed: [{ refundId: 'r1', orderId: 'order-1', error: 'PrismaClientKnownRequestError: Transaction API error: Unable to start a transaction in the given time (secret-table)' }] }
+  const result = await actions!.retryWithheldRefundReleaseAction({ orderId: 'order-1' }) as { success: boolean; error?: string; failed?: unknown[] }
+  assert.equal(result.success, false)
+  assert.doesNotMatch(String(result.error), /Prisma|secret-table|Transaction API/)
+  assert.deepEqual(result.failed, [{ refundId: 'r1', orderId: 'order-1' }], 'listed once, without the raw error')
+  assert.equal(calls.activity.length, 1)
+  assert.equal(calls.activity[0].level, 'ERROR')
+  assert.equal(calls.activity[0].action, 'refund_allocation_release_failed')
+  assert.match(String(calls.activity[0].description), /Transaction API error/)
+})
+
+test('a confirmation whose release threw shows the operator a clean reason (no raw error) and logs the failure at ERROR', async () => {
+  releaseAnswer = { released: [], stillWithheld: [], failed: [{ refundId: 'r1', orderId: 'order-1', error: 'raw db error text' }] }
+  const result = await actions!.confirmJournalVerifiedInLedgerAction({ syncLogId: 'a2-1', observed, amount: 20 }) as { success: boolean; stillWithheld: Array<{ reason: string }> }
+  assert.equal(result.success, true)
+  assert.equal(result.stillWithheld.length, 1)
+  assert.doesNotMatch(result.stillWithheld[0].reason, /raw db error/)
+  assert.equal(calls.activity.filter((a) => a.level === 'ERROR').length, 1)
+})
+
+test('Resolve relief: administrators only (settings.company), a note is required, the decision reaches the release for that order\'s shipments, and an audit row is written', async () => {
+  const noNote = await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'short' })
+  assert.equal((noNote as { code?: string }).code, 'NOTE_REQUIRED')
+  assert.deepEqual(calls.release, [])
+  releaseAnswer = { released: [{ refundId: 'r1', orderId: 'order-1', outcome: 'reversed' }], stillWithheld: [] }
+  const result = await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'checked the Xero org for the day' })
+  assert.equal(result.success, true)
+  assert.deepEqual(calls.permissions.at(-1), 'settings.company')
+  assert.deepEqual(calls.releaseOptions[0].reliefOverrides, { 'ship-1': 'NOT_POSTED' })
+  assert.equal(calls.releaseOptions[0].reliefOverrideNote, 'checked the Xero org for the day')
+  const audit = calls.activity.find((a) => a.action === 'refund_relief_resolution')
+  assert.equal(audit?.level, 'WARNING')
+  freshOk = false
+  assert.equal(((await actions!.resolveWithheldReliefAction({ orderId: 'order-1', outcome: 'NOT_POSTED', note: 'checked the Xero org' })) as { code?: string }).code, 'fresh_auth_required')
 })

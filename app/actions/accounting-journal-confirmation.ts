@@ -14,7 +14,7 @@ import {
   type VerifyRefusalCode,
   type VerifyShape,
 } from '@/lib/domain/accounting/journal-verified-in-ledger'
-import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
+import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, type ReliefOperatorExit, type ReliefOutcome, type ReliefOverrides, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
 import { orderIdOfSyncRow, releaseParkedRefundsForOrder } from '@/lib/domain/sales/refund-unearned-hold'
 
 type ConfirmAssertedJournalResult =
@@ -108,7 +108,7 @@ type VerifyInLedgerResult =
       /** Full refunds whose withheld Allocated Inventory reversal this released (credit queued once, or nothing open). */
       releasedAllocation: Array<{ refundId: string; orderId: string; outcome: 'reversed' | 'nothing_open' }>
       /** Withheld full refunds that stay withheld, and why. */
-      stillWithheld: Array<{ refundId: string; orderId: string; reason: string }>
+      stillWithheld: Array<{ refundId: string; orderId: string; reason: string; operatorExit?: ReliefOperatorExit[] }>
     }
 
 /**
@@ -193,6 +193,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
           userLabel,
           reason: `sync entry ${syncLogId} checked in the ledger`,
         })
+    await logReleaseFailures(release.failed ?? [], session.user.id, userLabel, `confirming sync entry ${syncLogId}`)
     revalidatePath('/sync')
     return {
       success: true,
@@ -200,12 +201,31 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
       alreadyConfirmed: result.alreadyConfirmed,
       releasedUnearned,
       releasedAllocation: release.released,
-      stillWithheld: [...release.stillWithheld, ...(release.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: `the release failed (${entry.error}); it is retried automatically` }))],
+      stillWithheld: [...release.stillWithheld, ...(release.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: RELEASE_FAILED_MESSAGE }))],
     }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
     if (failure) return failure
     return { success: false, code: 'ERROR', error: String(error instanceof Error ? error.message : error) }
+  }
+}
+
+/** What the operator sees when a release THREW (a lock or transaction timeout, a database error): never the raw error. */
+const RELEASE_FAILED_MESSAGE = 'The release could not be completed because of a temporary error, and nothing was credited by this attempt. The scheduled re-check tries again every few minutes; if it keeps failing, ask support (the error is in the activity log).'
+
+/** A release that threw is logged at ERROR with the raw error (the operator is not shown it). */
+async function logReleaseFailures(failed: ReadonlyArray<{ refundId: string; orderId: string; error: string }>, userId: string, userLabel: string, during: string): Promise<void> {
+  for (const entry of failed) {
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: entry.orderId,
+      action: 'refund_allocation_release_failed',
+      tag: 'accounting',
+      level: 'ERROR',
+      description: `The release of the withheld Allocated Inventory reversal of full refund ${entry.refundId} FAILED while ${userLabel} was ${during}: ${entry.error}. Nothing was credited by this attempt; the scheduled re-check retries it.`,
+      metadata: { orderId: entry.orderId, refundId: entry.refundId, error: entry.error },
+      userId,
+    })
   }
 }
 
@@ -217,7 +237,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
  */
 export async function retryWithheldRefundReleaseAction(input: { orderId: string }): Promise<
   | FreshAuthFailureResult
-  | { success: false; error: string; code: string }
+  | { success: false; error: string; code: string; failed?: Array<{ refundId: string; orderId: string }> }
   | ({ success: true } & WithheldRefundReleaseResult)
 > {
   try {
@@ -226,7 +246,13 @@ export async function retryWithheldRefundReleaseAction(input: { orderId: string 
     const orderId = String(input?.orderId ?? '')
     if (!orderId) return { success: false, code: 'ORDER_REQUIRED', error: 'No order was named, so nothing was retried.' }
     const released = await releaseWithheldFullRefundAllocationReversals(db, { orderIds: [orderId], userId: session.user.id, userLabel, reason: 'retry release requested' })
-    const result = { released: released.released, stillWithheld: [...released.stillWithheld, ...(released.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: `the release failed (${entry.error})` }))], failed: released.failed ?? [] }
+    const failed = released.failed ?? []
+    if (failed.length > 0) {
+      // A release that THREW is not a result: it is reported once, as a failure, logged loudly with the raw error, and the operator sees a clean message.
+      await logReleaseFailures(failed, session.user.id, userLabel, 'retry release')
+      return { success: false, code: 'RELEASE_FAILED', error: RELEASE_FAILED_MESSAGE, failed: failed.map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId })) }
+    }
+    const result = { released: released.released, stillWithheld: released.stillWithheld, failed: [] as WithheldRefundReleaseResult['failed'] }
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
@@ -244,5 +270,72 @@ export async function retryWithheldRefundReleaseAction(input: { orderId: string 
     const failure = freshAuthFailureResult(error)
     if (failure) return failure
     return { success: false, code: 'ERROR', error: String(error instanceof Error ? error.message : error) }
+  }
+}
+
+/**
+ * THE OPERATOR EXIT for a withheld full refund that waits on a Group B relief journal whose state will not change by itself (cancelled without proof, a shadow
+ * IMS never sent, or a row retention has deleted). Nothing else can say whether the relief posted, so an administrator does, on the record.
+ *   NOT_POSTED  the journal never reached the ledger: that shipment's relief is GBP 0, so the whole A2 amount it would have left open is credited.
+ *   POSTED      the journal is in the ledger: the recorded relief is netted at face value (as for a confirmed journal).
+ * Honoured ONLY for a journal in that state: a journal the ledger or the queue already answers (confirmed, queued, proven or asserted not posted, still able to
+ * post) is never overridden, and every other journal of the order must still read confirmed. The credit is queued once, in the same order-locked transaction as
+ * the release (a repeat finds nothing to release). Permission `settings.company` (administrators) with a freshly verified session; a note is required and
+ * every call writes an audit row (WARNING) against the order. Name the order, or the journal (every order whose shipments name it).
+ */
+export async function resolveWithheldReliefAction(input: { orderId?: string; syncLogId?: string; outcome: ReliefOutcome; note: string }): Promise<
+  | FreshAuthFailureResult
+  | { success: false; error: string; code: string; failed?: Array<{ refundId: string; orderId: string }> }
+  | { success: true; released: WithheldRefundReleaseResult['released']; stillWithheld: WithheldRefundReleaseResult['stillWithheld'] }
+> {
+  try {
+    const session = await requireFreshPermission('settings.company')
+    const userLabel = session.user.name ?? session.user.email ?? session.user.id
+    const outcome = input?.outcome
+    if (outcome !== 'NOT_POSTED' && outcome !== 'POSTED') return { success: false, code: 'OUTCOME_REQUIRED', error: 'Say whether the relief journal posted (POSTED) or did not (NOT_POSTED); nothing was changed.' }
+    const note = typeof input?.note === 'string' ? input.note.trim() : ''
+    if (note.length < 10) return { success: false, code: 'NOTE_REQUIRED', error: 'A note of at least 10 characters is required: say what you checked in the ledger. Nothing was changed.' }
+    const orderId = typeof input?.orderId === 'string' ? input.orderId : ''
+    const syncLogId = typeof input?.syncLogId === 'string' ? input.syncLogId : ''
+    if (!orderId && !syncLogId) return { success: false, code: 'TARGET_REQUIRED', error: 'No order or journal was named, so nothing was changed.' }
+    const shipments = await db.shipment.findMany({
+      where: syncLogId ? { allocatedReliefSyncLogId: syncLogId } : { orderId },
+      select: { id: true, orderId: true },
+    })
+    const orderIds = [...new Set(shipments.map((shipment) => shipment.orderId))]
+    if (orderIds.length === 0) return { success: false, code: 'NOTHING_TO_RESOLVE', error: 'No shipment names that journal or belongs to that order, so nothing was changed.' }
+    const reliefOverrides: ReliefOverrides = Object.fromEntries(shipments.map((shipment) => [shipment.id, outcome]))
+    const released = await releaseWithheldFullRefundAllocationReversals(db, {
+      orderIds,
+      userId: session.user.id,
+      userLabel,
+      reason: `an administrator stated the Group B relief journal ${outcome === 'POSTED' ? 'posted' : 'did not post'}`,
+      reliefOverrides,
+      reliefOverrideNote: note,
+    })
+    const failed = released.failed ?? []
+    for (const id of orderIds) {
+      await logActivity({
+        entityType: 'SALES_ORDER',
+        entityId: id,
+        action: 'refund_relief_resolution',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: `${userLabel} stated that the Group B relief journal for this order's shipments ${outcome === 'POSTED' ? 'POSTED to the ledger' : 'did NOT post (relief GBP 0)'} (${note}). `
+          + (released.released.some((r) => r.orderId === id) ? 'The withheld Allocated Inventory reversal was released.' : failed.some((f) => f.orderId === id) ? 'The release failed and nothing was credited.' : 'The refund stays withheld: another journal still blocks it, or the decision did not apply to any journal in an unknown state.'),
+        metadata: { orderId: id, syncLogId: syncLogId || null, outcome, note, shipmentIds: shipments.filter((s) => s.orderId === id).map((s) => s.id) },
+        userId: session.user.id,
+      })
+    }
+    if (failed.length > 0) {
+      await logReleaseFailures(failed, session.user.id, userLabel, 'resolving the Group B relief')
+      return { success: false, code: 'RELEASE_FAILED', error: RELEASE_FAILED_MESSAGE, failed: failed.map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId })) }
+    }
+    revalidatePath('/sync')
+    return { success: true, released: released.released, stillWithheld: released.stillWithheld }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return failure
+    return { success: false, code: 'ERROR', error: 'The relief could not be resolved because of a temporary error; nothing was changed. Reload and try again, or ask support.' }
   }
 }

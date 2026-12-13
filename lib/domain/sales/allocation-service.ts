@@ -1039,6 +1039,8 @@ async function recordStandingAllocationDebitOnCancel(
 export async function recordedAllocatedRelief(
   tx: Prisma.TransactionClient,
   orderId: string,
+  /** Shipments whose recorded Group B relief is resolved at GBP 0 by the caller (their relief journal is proven or asserted not posted, or an operator said so on the record): they contribute nothing and are never `unreadable`. */
+  zeroedReliefShipmentIds: ReadonlySet<string> = new Set(),
 ): Promise<{ groupB: Prisma.Decimal; refunds: Prisma.Decimal; unreadable: { reason: string; /** Journaling will change the answer: wait for the daily batch rather than post by hand. */ wait?: true } | null }> {
   const [shipments, refunds] = await Promise.all([
     tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
@@ -1048,6 +1050,7 @@ export async function recordedAllocatedRelief(
   let refundTotal = toDecimal(0)
   let unreadable: { reason: string; wait?: true } | null = null
   for (const shipment of shipments) {
+    if (zeroedReliefShipmentIds.has(shipment.id)) continue
     // A dispatched shipment the daily batch has not journaled yet WILL relieve Allocated Inventory when it is journaled (Group B credits it without a cap),
     // so reversing the whole open debit now would credit the same units twice. Refused (retry once it is journaled).
     if (shipment.status === 'SHIPPED' && shipment.shipmentJournalDate == null) { unreadable ??= { reason: `dispatched shipment ${shipment.id} has not been journaled yet, and journaling it will relieve Allocated Inventory itself`, wait: true }; continue }
@@ -1186,7 +1189,7 @@ export async function reverseOrphanedAllocationPosting(
   tx: Prisma.TransactionClient,
   orderId: string,
   orphaned: CostLayerSnapshotEntry[],
-  wholeOpenDebit?: { why: string; retriedByUnwind?: boolean },
+  wholeOpenDebit?: { why: string; retriedByUnwind?: boolean; zeroedReliefShipmentIds?: ReadonlySet<string> },
 ): Promise<OrphanedReversalResult> {
   const result = await reverseOrphanedAllocationPostingInner(tx, orderId, orphaned, wholeOpenDebit)
   // The order's whole open debit is now reversed (queued) or was not open: the refusal rows only that reversal can discharge (the nightly unwind's
@@ -1331,6 +1334,8 @@ async function reverseOrphanedAllocationPostingInner(
      * Inventory a second time. The records say so instead.
      */
     retriedByUnwind?: boolean
+    /** Shipments whose Group B relief is resolved at GBP 0 (see `recordedAllocatedRelief`): the refund release's gate decides it, under the order lock. */
+    zeroedReliefShipmentIds?: ReadonlySet<string>
   },
 ): Promise<OrphanedReversalResult> {
   if (orphaned.length === 0 && !wholeOpenDebit) return 'nothing_open'
@@ -1540,7 +1545,7 @@ async function reverseOrphanedAllocationPostingInner(
   // the reversals, so a shrink after a dispatch or refund could credit back pounds already relieved and drive the contra
   // negative. A relief that cannot be read refuses the WHOLE-open-debit reversal (below); a trim, which names only its own
   // units, nets what IS recorded and does not refuse over the rest.
-  const recordedRelief = await recordedAllocatedRelief(tx, orderId)
+  const recordedRelief = await recordedAllocatedRelief(tx, orderId, wholeOpenDebit?.zeroedReliefShipmentIds)
   // Unpaid-invoice deferral: the WHOLE open debit is reckoned against every relief. A relief that cannot be read refuses:
   // crediting the whole recorded debit over a relief already taken would drive Allocated Inventory below zero.
   if (wholeOpenDebit && recordedRelief.unreadable) {
