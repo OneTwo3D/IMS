@@ -69,12 +69,20 @@ export function heartbeatCheckSlug(prefix: string, jobSlug: string): string {
 export const HEARTBEAT_FLAG_ON = ['1', 'true', 'yes'] as const
 export const HEARTBEAT_FLAG_OFF = ['0', 'false', 'no'] as const
 
+/**
+ * Trim ASCII whitespace only (space, tab, LF, CR, FF, VT). `String.prototype.trim()` also strips NBSP, BOM and other Unicode spaces,
+ * which the host scripts (deploy/bin/lib.sh, LC_ALL=C) do not, so a value padded with one would read differently in the two places.
+ */
+export function trimAscii(text: string): string {
+  return text.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, '')
+}
+
 export function parseHeartbeatFlag(raw: string | undefined): { ok: true; on: boolean } | { ok: false; error: string } {
-  const flag = (raw ?? '').trim().toLowerCase()
+  const flag = trimAscii(raw ?? '').toLowerCase()
   if (flag === '') return { ok: true, on: false }
   if ((HEARTBEAT_FLAG_ON as readonly string[]).includes(flag)) return { ok: true, on: true }
   if ((HEARTBEAT_FLAG_OFF as readonly string[]).includes(flag)) return { ok: true, on: false }
-  return { ok: false, error: `${HEARTBEATS_ENV} must be one of 1, true, yes, 0, false, no (or empty), not ${JSON.stringify(raw)}; the crontab was NOT written.` }
+  return { ok: false, error: `${HEARTBEATS_ENV} must be one of 1, true, yes, 0, false, no (or empty), not ${JSON.stringify(raw)}.` }
 }
 
 export type HeartbeatConfig = { ok: true; heartbeats: HeartbeatOptions | null } | { ok: false; error: string }
@@ -83,16 +91,17 @@ export type HeartbeatConfig = { ok: true; heartbeats: HeartbeatOptions | null } 
  * Pure. Heartbeat options from the environment: `heartbeats` null when off. The prefix is IMS_CRON_HEARTBEATS_PREFIX when set, else
  * `ims-` in container mode (the production cron.d layout) and `ims-stage-` everywhere else, so stage and production checks are
  * distinct. A malformed flag, or an invalid prefix while heartbeats are on, is a config error (`ok: false`) so callers refuse the
- * crontab write instead of guessing. An invalid prefix is ignored while heartbeats are off.
+ * crontab write instead of guessing. The error text only describes the setting, because it also reaches read-only status readers;
+ * the writers add "the crontab was NOT written" themselves (`heartbeatsForCrontabWrite`). An invalid prefix is ignored while heartbeats are off.
  */
 export function resolveHeartbeatConfig(env: Readonly<Record<string, string | undefined>> = process.env): HeartbeatConfig {
   const flag = parseHeartbeatFlag(env[HEARTBEATS_ENV])
   if (!flag.ok) return flag
   if (!flag.on) return { ok: true, heartbeats: null }
-  const explicit = env[HEARTBEATS_PREFIX_ENV]?.trim()
+  const explicit = trimAscii(env[HEARTBEATS_PREFIX_ENV] ?? '')
   if (explicit) {
     if (!validHeartbeatPrefix(explicit)) {
-      return { ok: false, error: `${HEARTBEATS_PREFIX_ENV} ${JSON.stringify(explicit)} is not a valid prefix (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters); the crontab was NOT written.` }
+      return { ok: false, error: `${HEARTBEATS_PREFIX_ENV} ${JSON.stringify(explicit)} is not a valid prefix (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters).` }
     }
     return { ok: true, heartbeats: { slugPrefix: explicit } }
   }
@@ -147,4 +156,23 @@ export function heartbeatWrapperProblem(
   } catch {
     return `heartbeats enabled but ${HEARTBEAT_WRAPPER_PATH} is missing or not executable; crontab NOT replaced`
   }
+}
+
+/** Appended by writers (never by readers) to a heartbeat configuration error. */
+export const CRONTAB_NOT_WRITTEN_SUFFIX = ' The crontab was NOT written.'
+
+/**
+ * The heartbeat decision a crontab WRITER makes before it reads or touches the crontab: the options to render with (null = plain
+ * lines), or the reason to refuse (bad flag or prefix, or heartbeats on with no executable wrapper). Pure apart from the injectable
+ * environment and `access`.
+ */
+export function heartbeatsForCrontabWrite(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  access?: (file: string, mode: number) => void,
+): { ok: true; heartbeats: HeartbeatOptions | null } | { ok: false; error: string } {
+  const config = resolveHeartbeatConfig(env)
+  if (!config.ok) return { ok: false, error: `${config.error}${CRONTAB_NOT_WRITTEN_SUFFIX}` }
+  const problem = heartbeatWrapperProblem(config.heartbeats, access)
+  if (problem) return { ok: false, error: problem }
+  return { ok: true, heartbeats: config.heartbeats }
 }

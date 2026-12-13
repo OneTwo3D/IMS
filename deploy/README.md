@@ -323,10 +323,11 @@ checkout. It reads the SAVED scheduler settings (which jobs are enabled and thei
 from the database with the app's own reader, so it needs `DATABASE_URL`; a job with no saved row uses its registry default, exactly
 as the in-app writer does. The output starts with a comment line saying where the values came from.
 
-Install (render to a temporary file, validate it, then install it atomically):
+Install (render to a temporary file, validate it, then install it atomically). This renders the plain (no heartbeat) form; production's
+`install_host_cron` adds `--heartbeats` itself when `ims.env` asks for it (see *Healthchecks heartbeats* below), so a manual render is for one-off inspection:
 
 ```bash
-tmp=$(mktemp) && docker run --rm --network <db-network> -e DATABASE_URL -e IMS_CRON_HEARTBEATS_PREFIX --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
+tmp=$(mktemp) && docker run --rm --network <db-network> -e DATABASE_URL --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
   /app/dist-scripts/render-managed-crontab.mjs --format cron.d --cron-user root \
   --base-url http://127.0.0.1:3000 --secret-file /etc/ims/cron.env --log-path /var/log/ims/cron.log > "$tmp" \
   && [ "$(grep -c '^# --- OTI CRON \(START\|END\) ---$' "$tmp")" = 2 ] \
@@ -388,7 +389,7 @@ a longer name ends in a hash so two long names never collide).
 | Production | set `IMS_CRON_HEARTBEATS=1` (and optionally `IMS_CRON_HEARTBEATS_PREFIX=<p->`, default `ims-`) in the host's `/etc/ims/ims.env`. That file is the single switch: `install_host_cron` (deploy, rollback and the 5-minute `ims-cron-render` timer) adds `--heartbeats` / `--heartbeat-prefix` to the renderer when it says so, and the app containers read the same file through `--env-file`, so the renderer and the status reader cannot disagree. A manual `render-managed-crontab.mjs --heartbeats` render is only for one-off inspection; the next timer run would replace it with what ims.env says. |
 | Stage (in-app crontab writer on the host) | set `IMS_CRON_HEARTBEATS=1` in the app's environment (prefix `ims-stage-`, or `IMS_CRON_HEARTBEATS_PREFIX`), restart, then Save & Apply on the Scheduler page. |
 
-`IMS_CRON_HEARTBEATS` is read the same way by the host scripts and the app (one accepted set, tested): `1`, `true` or `yes` turn heartbeats on; `0`, `false`, `no`, empty or unset leave them off (trimmed, any case). Any other value is a configuration error: `install_host_cron` and the in-app stage writer refuse to write the crontab and say why. The same applies to an invalid `IMS_CRON_HEARTBEATS_PREFIX` while heartbeats are on (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters); it is ignored while they are off. The app reads the variable at start, so restart the slot after editing `ims.env`.
+`IMS_CRON_HEARTBEATS` is read the same way by the host scripts and the app (one accepted set, tested): `1`, `true` or `yes` turn heartbeats on; `0`, `false`, `no`, empty or unset leave them off (trimmed, any case). Any other value is a configuration error: `install_host_cron` and the in-app stage writer refuse to write the crontab and say why (the host log quotes the offending value). Whitespace here means ASCII whitespace only (a non-breaking space or BOM is not trimmed, in the host scripts and the app alike), and the host scripts read `ims.env` the way docker does: leading whitespace on a line and a BOM at the start of the file are ignored. The same applies to an invalid `IMS_CRON_HEARTBEATS_PREFIX` while heartbeats are on (lowercase letters, digits and hyphens, ending in a hyphen, at most 20 characters); it is ignored while they are off. The app reads the variable at start, so restart the slot after editing `ims.env`.
 
 With heartbeats on, `install_host_cron` refuses to replace the live crontab (deploy exits 4, the timer retries); the in-app stage writer refuses the same way and shows the error on the Scheduler page while `/usr/local/bin/o3d-hc` is missing or not executable, because every wrapped job would otherwise stop.
 
@@ -405,11 +406,11 @@ re-render and reinstall (production) or Save & Apply (stage); in between, the ha
 zone the host's cron uses; the default is `UTC`):
 
 ```bash
-docker run --rm --network <db-network> -e DATABASE_URL -e IMS_CRON_HEARTBEATS_PREFIX --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
-  /app/dist-scripts/render-managed-crontab.mjs --print-heartbeat-checks --format cron.d [--heartbeat-tz Europe/London] [--defaults-only]
+docker run --rm --network <db-network> -e DATABASE_URL --entrypoint node ghcr.io/onetwo3d/ims:<sha> \
+  /app/dist-scripts/render-managed-crontab.mjs --print-heartbeat-checks --heartbeat-prefix <the prefix the jobs ping, e.g. ims-> --format cron.d [--heartbeat-tz Europe/London] [--defaults-only]
 ```
 
-The prefix is `--heartbeat-prefix`, else `IMS_CRON_HEARTBEATS_PREFIX` from the environment (hence the `-e` above; export it from `/etc/ims/ims.env` first, or pass `--heartbeat-prefix` explicitly), else the layout's default. Use the same prefix the jobs ping, or the checks you create will never be pinged.
+The prefix is `--heartbeat-prefix`, else `IMS_CRON_HEARTBEATS_PREFIX` from the environment (pass `-e IMS_CRON_HEARTBEATS_PREFIX=<p->` if you rely on it), else the layout's default. Do not `source` or `export` from `/etc/ims/ims.env`: it is a docker env-file (literal values, no shell quoting), not shell syntax, so read the `IMS_CRON_HEARTBEATS_PREFIX` line from it and pass that value explicitly. Use the same prefix the jobs ping, or the checks you create will never be pinged. The prefix is only validated when it is used (with `--heartbeats` or `--print-heartbeat-checks`); a stale invalid value is ignored for a plain render, as the app ignores it while heartbeats are off.
 
 The output is `{"checks": [{"slug", "schedule", "tz", "job"}, ...]}`. Use `--format user` (the default) for stage's `ims-stage-` slugs.
 
@@ -447,6 +448,8 @@ creates. `FILE_SCAN_MODE=disabled` because the image ships no scanner. **`INVOIC
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
 
 **The instance role is mandatory.** `deploy.sh` and `rollback.sh` refuse to start a release unless `ims.env` sets `IMS_INSTANCE_ROLE` to one of `production`, `stage`, `development` or `e2e` (the production host sets `production`; `deploy/host/ims.env.template` carries the line). An undeclared instance fails closed in the application: the production preflight fails and the Xero tenant guard treats it as non-production. Set it in every environment's env file BEFORE deploying a release that includes this check.
+
+**On the systemd (non-container) units the env file wins over the unit.** systemd applies `EnvironmentFile=` after `Environment=`, so the `Environment=IMS_INSTANCE_ROLE=stage` in `ims-stage.service`, `ims-stage-dev.service` and `ims-e2e-dev.service` is only a default: an `IMS_INSTANCE_ROLE=production` line in the `.env` beside them (a copied production `.env`, or one made from an older `.env.example`) takes over and the instance reads as production. Each of those units therefore has an `ExecStartPre` that compares the EFFECTIVE role with the unit's own and refuses to start on a mismatch (the journal line says what it found); fix or delete the role line in that `.env`. `.env.example` no longer ships an active role line for the same reason.
 
 **Connector writers are held by default.** `deploy.sh` and `rollback.sh` refuse to start a release unless `ims.env` sets
 `PRODUCER_HOLD_ENFORCED_DESTINATIONS` to exactly `all` (surrounding whitespace trimmed, case-sensitive). A partial list such as `xero`

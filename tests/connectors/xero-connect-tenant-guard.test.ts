@@ -771,11 +771,20 @@ function setNodeEnv(value: string) {
  * Two spellings, because the two signals are not interchangeable: the full-chain rig serves a PRODUCTION
  * build and so reports NODE_ENV=production, and E2E_TEST_MODE=1 is the only thing that distinguishes it.
  */
-function nonProductionInstance(via: 'node-env' | 'e2e-flag' = 'node-env') {
+function nonProductionInstance(via: 'node-env' | 'e2e-flag' | 'undeclared-production-build' = 'node-env') {
   if (via === 'e2e-flag') {
+    // The rig as it really failed: handed a copy of production's env file, so it DECLARES production; the e2e flag is the only
+    // half that did not come out of the copy, and it has to win.
     setNodeEnv('production')
-    process.env.IMS_INSTANCE_ROLE = 'e2e'
+    process.env.IMS_INSTANCE_ROLE = 'production'
     process.env.E2E_TEST_MODE = '1'
+    return
+  }
+  if (via === 'undeclared-production-build') {
+    // A production build (`next start`) with no role declared and no e2e flag: stage or a production-shaped copy that lost its line.
+    setNodeEnv('production')
+    delete process.env.IMS_INSTANCE_ROLE
+    delete process.env.E2E_TEST_MODE
     return
   }
   setNodeEnv('development')
@@ -2689,6 +2698,20 @@ test('o3d-iaqy: the e2e rig connecting to the LIVE organisation is refused, and 
   assert.equal(settings.xero_expected_tenant_id, undefined, 'no tenant was pinned')
   assert.equal(organisationCalls, 0, 'and not one read was made against the organisation')
   assert.ok(activity.some((entry) => entry.action === 'xero_connect_refused'), 'the refusal is recorded')
+})
+
+test('o3d-iaqy: an UNDECLARED production build (NODE_ENV=production, no IMS_INSTANCE_ROLE, no e2e flag) is refused through the callback', async () => {
+  nonProductionInstance('undeclared-production-build')
+  freshDatabase()
+  connectionsBody = [LIVE]
+  const { exchangeCodeForTokens } = await loadAuth()
+
+  const result = await exchangeCodeForTokens('code-1', 'https://ims.example/api/accounting/callback')
+
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /not marked as production and has no Xero tenant control set/)
+  assert.equal(tokenRow, null, 'no token row was written')
+  assert.equal(organisationCalls, 0)
 })
 
 test('o3d-iaqy: an unguarded dev instance is refused the same way', async () => {

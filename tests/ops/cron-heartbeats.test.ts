@@ -122,7 +122,7 @@ test('a misconfiguration is refused, never ignored: bad flag, and an invalid pre
   assert.equal(badFlag.ok, false)
   const badPrefix = resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '1', IMS_CRON_HEARTBEATS_PREFIX: 'Bad Prefix' })
   assert.equal(badPrefix.ok, false)
-  assert.match(badPrefix.ok ? '' : badPrefix.error, /IMS_CRON_HEARTBEATS_PREFIX "Bad Prefix" is not a valid prefix.*NOT written/)
+  assert.match(badPrefix.ok ? '' : badPrefix.error, /IMS_CRON_HEARTBEATS_PREFIX "Bad Prefix" is not a valid prefix/)
   // Off: the prefix is not consulted.
   assert.deepEqual(resolveHeartbeatConfig({ IMS_CRON_HEARTBEATS: '0', IMS_CRON_HEARTBEATS_PREFIX: 'Bad Prefix' }), { ok: true, heartbeats: null })
   // The generator and the stage writer's block builder refuse instead of emitting plain lines.
@@ -247,5 +247,5 @@ test('the wrapper guard: off needs nothing; on refuses a missing or non-executab
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-  assert.match(readFileSync(new URL('../../lib/crontab-reconcile.ts', import.meta.url), 'utf8'), /heartbeatWrapperProblem\(heartbeats\)[\s\S]*?const read = await readOwnCrontabResult\(\)/, 'the guard runs before the crontab is read or written')
+  assert.match(readFileSync(new URL('../../lib/crontab-reconcile.ts', import.meta.url), 'utf8'), /heartbeatsForCrontabWrite\(\)[\s\S]*?const read = await readOwnCrontabResult\(\)/, 'the guard runs before the crontab is read or written')
 })

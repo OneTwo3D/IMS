@@ -329,8 +329,10 @@ wait_front_maintenance() { # <timeout-s>
 
 # --- the env file ---------------------------------------------------------------------------------------------------------------
 env_value() { # <NAME> -> the value of the LAST NAME=value line (docker --env-file semantics: literal text after the first '=')
+  # Docker trims leading whitespace from every line and drops a UTF-8 BOM at the start of the file, so `  NAME=1` and a BOM before the
+  # first line's NAME are variables to the container; match them here too or the host and the app read different settings.
   local line
-  line="$(grep -E "^$1=" "$IMS_ENV_FILE" | tail -n1 || true)"
+  line="$(LC_ALL=C sed '1s/^\xEF\xBB\xBF//' "$IMS_ENV_FILE" | LC_ALL=C grep -E "^[[:space:]]*$1=" | tail -n1 || true)"
   printf '%s\n' "${line#*=}"
 }
 
@@ -338,7 +340,8 @@ env_value() { # <NAME> -> the value of the LAST NAME=value line (docker --env-fi
 # Mirrors parseHeartbeatFlag in lib/ops/cron-heartbeats.ts.
 heartbeats_flag() {
   local v
-  v="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  # ASCII only (LC_ALL=C): the app trims ASCII whitespace too, so NBSP/BOM padding is refused by both, not accepted by one.
+  v="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   case "$v" in
     1|true|yes) echo on ;;
     0|false|no|'') echo off ;;
@@ -398,7 +401,7 @@ check_env_file() {
   esac
   local name
   for name in "${RELEASE_VARS[@]}"; do
-    if grep -Eq "^${name}=" "$IMS_ENV_FILE"; then
+    if LC_ALL=C grep -Eq "^[[:space:]]*${name}=" "$IMS_ENV_FILE"; then
       die "$IMS_ENV_FILE sets ${name}, which can release a connector to write. Remove it: connectors are released only by the first-load plan's writer switch, not by this deploy."
     fi
   done
@@ -542,10 +545,11 @@ install_host_cron() {
   ( umask 077; printf 'DATABASE_URL=%s\n' "$(env_value DATABASE_URL)" > "${work}/db.env" ) || { rm -rf "$work"; return 1; }
   # Heartbeats: the ONE switch is IMS_CRON_HEARTBEATS(=1) / IMS_CRON_HEARTBEATS_PREFIX in the host env file, which the app containers also
   # read (--env-file), so the renderer and the status reader cannot disagree.
-  local hb=() hb_prefix hb_on
+  local hb=() hb_prefix hb_on hb_raw
   # The accepted values are the ones lib/ops/cron-heartbeats.ts parseHeartbeatFlag accepts (a test compares both); anything else refuses.
-  hb_on="$(heartbeats_flag "$(env_value IMS_CRON_HEARTBEATS)")" || {
-    log "IMS_CRON_HEARTBEATS in ${IMS_ENV_FILE} must be one of 1, true, yes, 0, false, no (or empty); crontab NOT replaced"
+  hb_raw="$(env_value IMS_CRON_HEARTBEATS)"
+  hb_on="$(heartbeats_flag "$hb_raw")" || {
+    log "IMS_CRON_HEARTBEATS in ${IMS_ENV_FILE} must be one of 1, true, yes, 0, false, no (or empty), not '${hb_raw}'; crontab NOT replaced"
     rm -rf "$work"; return 1
   }
   if [ "$hb_on" = on ]; then
@@ -554,7 +558,7 @@ install_host_cron() {
       rm -rf "$work"; return 1
     fi
     hb=(--heartbeats)
-    hb_prefix="$(env_value IMS_CRON_HEARTBEATS_PREFIX | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    hb_prefix="$(env_value IMS_CRON_HEARTBEATS_PREFIX | LC_ALL=C sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     if [ -n "$hb_prefix" ] && ! printf '%s' "$hb_prefix" | grep -Eq '^[a-z0-9][a-z0-9-]{0,19}-$'; then
       log "IMS_CRON_HEARTBEATS_PREFIX '${hb_prefix}' is not a valid prefix (lowercase letters, digits, hyphens, ending in a hyphen, at most 20 characters); crontab NOT replaced"
       rm -rf "$work"; return 1
