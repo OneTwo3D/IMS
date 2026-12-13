@@ -493,7 +493,8 @@ What changes:
 - **How many units a logged return proves.** A logged Fulfillable return proves as many units as it names. One logged unit proves **one** refunded
   unit, not every later refunded unit of that product on the order: refunds that already drew on the logged return use it up, and a later refund is
   held (no backorder allocation) until enough logged units cover it. A refund booked into a quarantine or Restock-type warehouse proves itself and
-  does not use up the log.
+  does not use up the log. The count is in component units: a kit refund uses up its components, and a refund of units that never shipped (so nothing
+  came back) uses up nothing. The same quantity-aware check applies when a refund's accounting is retried.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it. A returns inbox row
   an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.

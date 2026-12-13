@@ -55,6 +55,7 @@ type Fx = Awaited<ReturnType<typeof seed>>
 
 async function cleanup(env: Awaited<ReturnType<typeof load>>, fx: Fx) {
   const { db } = env
+  await db.stockMovement.deleteMany({ where: { referenceType: 'SalesOrderRefund', productId: { in: [fx.pA, fx.pB] } } })
   await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } })
   await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } })
   await db.wmsReturnsInbox.deleteMany({ where: { orderId: fx.orderId } })
@@ -138,6 +139,10 @@ test('[db] QUANTITY-AWARE: one logged return of 1 unit proves ONE refunded unit;
   const mkRefund = (n: string, warehouseId: string, qty: string, createdAt: Date) => db.salesOrderRefund.create({
     data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-${n}-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: warehouseId, createdAt, lines: { create: [{ productId: fx.pA, description: 'line', qty: D(qty), unitPriceBase: D('10'), totalBase: D('10') }] } },
     select: { id: true },
+  }).then(async (refund: { id: string }) => {
+    // The refund's booking (what a restock-at-once refund writes): the units it released from the log are read from these movements.
+    await db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.pA, toWarehouseId: warehouseId, qty: D(qty), referenceType: 'SalesOrderRefund', referenceId: refund.id } })
+    return refund
   })
   await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-q1`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
   const r1 = await mkRefund('1', fx.standard, '1', new Date('2026-12-01T10:00:00Z'))
@@ -160,4 +165,74 @@ test('[db] QUANTITY-AWARE: one logged return of 1 unit proves ONE refunded unit;
   assert.deepEqual((await judge(r2.id, 1)).unproven, [])
   await db.salesOrderRefund.update({ where: { id: r1.id }, data: { returnWarehouseId: fx.quarantine } })
   assert.deepEqual((await judge(r2.id, 2)).unproven, [], 'r1 was proven by its own quarantine booking: both logged units are free for r2')
+})
+
+test('[db] KIT refunds: an earlier kit refund releases its COMPONENT units from the log, so one logged component return does not prove every later kit refund', { skip }, async (t) => {
+  const env = await load()
+  const fx = await seed(env)
+  t.after(async () => { await env.db.product.deleteMany({ where: { sku: { startsWith: `PRF-KIT-${fx.sfx}` } } }); await cleanup(env, fx) })
+  const { db, proof, Prisma } = env
+  const D = (v: string) => new Prisma.Decimal(v)
+  const kit = await db.product.create({ data: { sku: `PRF-KIT-${fx.sfx}`, name: `proof kit ${fx.sfx}`, type: 'KIT' }, select: { id: true } })
+  // Each kit refund names the KIT on its line; what it booked back is the component (pA, 1 per kit).
+  const mkKitRefund = async (n: string, createdAt: Date) => {
+    const refund = await db.salesOrderRefund.create({
+      data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-K${n}-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: fx.standard, createdAt, lines: { create: [{ productId: kit.id, description: 'kit', qty: D('1'), unitPriceBase: D('10'), totalBase: D('10') }] } },
+      select: { id: true },
+    })
+    await db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.pA, toWarehouseId: fx.standard, qty: D('1'), referenceType: 'SalesOrderRefund', referenceId: refund.id } })
+    return refund
+  }
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-k1`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
+  const r1 = await mkKitRefund('1', new Date('2026-12-01T10:00:00Z'))
+  const r2 = await mkKitRefund('2', new Date('2026-12-02T10:00:00Z'))
+  const judge = (refundId: string) => proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId: fx.standard, productIds: [fx.pA], quantities: new Map([[fx.pA, 1]]), refundId })
+  assert.deepEqual((await judge(r1.id)).unproven, [], 'the logged component unit proves the first kit refund')
+  assert.deepEqual((await judge(r2.id)).unproven, [fx.pA], 'the first kit refund already drew on it: the second is not proven by the same single return')
+})
+
+test('[db] released counts only units a refund BOOKED BACK: a refund of unshipped units (no return movement) leaves the log to a later real return', { skip }, async (t) => {
+  const env = await load()
+  const fx = await seed(env)
+  t.after(() => cleanup(env, fx))
+  const { db, proof, Prisma } = env
+  const D = (v: string) => new Prisma.Decimal(v)
+  // R1: 5 unshipped units cancelled by refund (a return warehouse is named, nothing was booked). R2: 2 shipped units come back, 2 are logged.
+  const r1 = await db.salesOrderRefund.create({ data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-U1-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: fx.standard, createdAt: new Date('2026-12-01T10:00:00Z'), lines: { create: [{ productId: fx.pA, description: 'l', qty: D('5'), unitPriceBase: D('2'), totalBase: D('10') }] } }, select: { id: true } })
+  const r2 = await db.salesOrderRefund.create({ data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-U2-${fx.sfx}`, totalForeign: D('4'), totalBase: D('4'), returnWarehouseId: fx.standard, createdAt: new Date('2026-12-02T10:00:00Z'), lines: { create: [{ productId: fx.pA, description: 'l', qty: D('2'), unitPriceBase: D('2'), totalBase: D('4') }] } }, select: { id: true } })
+  await db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.pA, toWarehouseId: fx.standard, qty: D('2'), referenceType: 'SalesOrderRefund', referenceId: r2.id } })
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-u1`, orderId: fx.orderId, productId: fx.pA, qty: 2 } })
+  void r1
+  const split = await proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId: fx.standard, productIds: [fx.pA], quantities: new Map([[fx.pA, 2]]), refundId: r2.id })
+  assert.deepEqual(split.unproven, [], 'the 5 cancelled units drew nothing from the log')
+})
+
+test('[db] the accounting-retry path judges with quantities and the refund id (quantity-aware), not presence-only', { skip }, async (t) => {
+  const env = await load()
+  const fx = await seed(env)
+  t.after(() => cleanup(env, fx))
+  const { db, Prisma } = env
+  const D = (v: string) => new Prisma.Decimal(v)
+  const mk = async (n: string, createdAt: Date) => {
+    const refund = await db.salesOrderRefund.create({ data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-R${n}-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: fx.standard, createdAt, lines: { create: [{ productId: fx.pA, description: 'l', qty: D('1'), unitPriceBase: D('10'), totalBase: D('10') }] } }, select: { id: true } })
+    await db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: fx.pA, toWarehouseId: fx.standard, qty: D('1'), referenceType: 'SalesOrderRefund', referenceId: refund.id } })
+    return refund
+  }
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-rt`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
+  await mk('1', new Date('2026-12-01T10:00:00Z'))
+  const later = await mk('2', new Date('2026-12-02T10:00:00Z'))
+  // The retry of the LATER refund restocks and offers the product to backorders: exactly the call retryRefundAccounting makes.
+  allocatorCalls.length = 0
+  const held = await alloc_run(env, fx, later.id, 1)
+  assert.deepEqual(held, { allocatedFor: [], held: [fx.pA] }, 'one logged unit, already drawn on by the earlier refund')
+  assert.equal(allocatorCalls.length, 0)
+  // The retry caller really passes them (a source guard: the absent-quantities branch is what over-proved).
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync('app/actions/sales.ts', 'utf8')
+  const calls = source.split('allocateBackordersForRefundReturn({').slice(1).map((chunk) => chunk.slice(0, chunk.indexOf('})')))
+  assert.equal(calls.length, 2)
+  for (const call of calls) {
+    assert.match(call, /quantities:/)
+    assert.match(call, /refundId/)
+  }
 })

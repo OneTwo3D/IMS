@@ -4848,6 +4848,8 @@ export async function retryRefundAccounting(
         orderRef: result.refundOrderRef,
         warehouseId: retriedRefund?.returnWarehouseId ?? null,
         productIds: uniqueReturnedIds,
+        quantities: result.returnedRows.reduce((acc, row) => acc.set(row.productId, (acc.get(row.productId) ?? 0) + Number(row.qty)), new Map<string, number>()),
+        refundId,
         referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
       })
       try {

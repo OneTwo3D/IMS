@@ -10,7 +10,7 @@
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { Prisma, type StockMovementType } from '@/app/generated/prisma/client'
 import { accountingPostingVerdictForChart, getAccountingSettings, isDailyBatchPostingEnabledForChart, queueAccountingSyncTx } from '@/lib/accounting'
-import { loadProvenReturnedUnitsByRefund, refundProductKey } from '@/lib/domain/sales/in-transit-returned-units'
+import { loadProvenReturnedUnitsByRefundLine, refundLineProductKey } from '@/lib/domain/sales/in-transit-returned-units'
 import { parseCostLayerSnapshot, serializeCostLayerSnapshot, sumCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
 import { isClientInsideTransaction, openSavepointDepth } from '@/lib/db/savepoint'
 import {
@@ -1265,17 +1265,19 @@ function formatSnapshotWarningValue(value: unknown): string {
  * Sum physically returned quantity for a cost layer by reading refund-line
  * snapshots on refunds that actually returned stock to a warehouse.
  *
- * A refund routed IN TRANSIT (returns-in-transit) has a return warehouse but booked no stock: only its units that are PROVEN physically
- * back count (quarantine / RESTOCK-type booking or a logged Fulfillable return, lib/domain/sales/in-transit-returned-units.ts), drawn across
- * the refund's lines of a product in id order; a line's snapshot is scaled by the share of it that is back.
+ * A refund routed IN TRANSIT (returns-in-transit) has a return warehouse but booked no stock: only its SHIPPED units that are PROVEN physically
+ * back count (quarantine / RESTOCK-type booking or a logged Fulfillable return, lib/domain/sales/in-transit-returned-units.ts). The proof is kept
+ * per refund line and COMPONENT product (a kit line has one document line per component, in component units), and is handed out across that
+ * line's shipment-source snapshot entries of the component in snapshot order, once, so a proven unit is never counted on more than one layer.
+ * Allocation-source entries are units that never left (cancelled before shipping): they count in full, as they always did.
  */
 export async function getReturnedQtyForCostLayer(
   tx: TxClient,
   costLayerId: string,
 ): Promise<Decimal> {
   const containsCostLayer = JSON.stringify([{ costLayerId }])
-  const rows = await tx.$queryRawUnsafe<Array<{ costLayerSnapshot: unknown; lineId?: string; refundId?: string; productId?: string | null; lineQty?: unknown; returnInTransit?: boolean | null }>>(
-    `SELECT srl."costLayerSnapshot", srl.id AS "lineId", srl."refundId" AS "refundId", srl."productId" AS "productId", srl.qty AS "lineQty",
+  const rows = await tx.$queryRawUnsafe<Array<{ costLayerSnapshot: unknown; lineId?: string; refundId?: string; returnInTransit?: boolean | null }>>(
+    `SELECT srl."costLayerSnapshot", srl.id AS "lineId", srl."refundId" AS "refundId",
             sr.return_in_transit AS "returnInTransit"
        FROM "sales_order_refund_lines" srl
        INNER JOIN "sales_order_refunds" sr ON sr.id = srl."refundId"
@@ -1285,29 +1287,44 @@ export async function getReturnedQtyForCostLayer(
     containsCostLayer,
   )
 
-  const inTransitRefundIds = [...new Set(rows.filter((row) => row.returnInTransit && row.refundId).map((row) => row.refundId as string))]
+  const inTransitRows = rows.filter((row) => row.returnInTransit && row.refundId)
+  const inTransitRefundIds = [...new Set(inTransitRows.map((row) => row.refundId as string))]
   const proven = inTransitRefundIds.length > 0
-    ? await loadProvenReturnedUnitsByRefund(tx, inTransitRefundIds)
+    ? await loadProvenReturnedUnitsByRefundLine(tx, inTransitRefundIds)
     : new Map<string, Decimal>()
-  // Units of each (in-transit refund, product) still to hand out to its lines.
-  const provenLeft = new Map(proven)
+  // The component product each snapshot layer belongs to (the proof is keyed by it).
+  const productByLayerId = new Map<string, string>()
+  if (inTransitRows.length > 0) {
+    const layerIds = [...new Set(inTransitRows.flatMap((row) => parseCostLayerSnapshot(row.costLayerSnapshot).map((entry) => entry.costLayerId)))]
+    const layers = await tx.$queryRawUnsafe<Array<{ id: string; productId: string }>>(
+      `SELECT id, "productId" FROM "cost_layers" WHERE id = ANY($1::text[])`,
+      layerIds,
+    )
+    for (const layer of layers) productByLayerId.set(layer.id, layer.productId)
+  }
 
   let returnedQty = toDecimal(0)
   for (const row of rows) {
-    let share: Decimal | null = null
-    if (row.returnInTransit) {
-      const lineQty = toDecimal((row.lineQty ?? 0) as never)
-      const key = refundProductKey(row.refundId ?? '', row.productId ?? '')
-      const left = provenLeft.get(key) ?? toDecimal(0)
-      const taken = left.lt(lineQty) ? left : lineQty
-      provenLeft.set(key, left.sub(taken))
-      if (!lineQty.gt(0) || !taken.gt(0)) continue
-      share = taken.div(lineQty)
-    }
-    for (const entry of parseCostLayerSnapshot(row.costLayerSnapshot)) {
-      if (entry.costLayerId === costLayerId) {
-        returnedQty = addMoney(returnedQty, share ? toDecimal(entry.qty).mul(share) : entry.qty)
+    if (!row.returnInTransit) {
+      for (const entry of parseCostLayerSnapshot(row.costLayerSnapshot)) {
+        if (entry.costLayerId === costLayerId) returnedQty = addMoney(returnedQty, entry.qty)
       }
+      continue
+    }
+    // Units of each component still to hand out to this refund line's shipment-source entries.
+    const left = new Map<string, Decimal>()
+    for (const entry of parseCostLayerSnapshot(row.costLayerSnapshot)) {
+      let counted: DecimalInput = entry.qty
+      if (entry.source === 'shipment') {
+        const productId = productByLayerId.get(entry.costLayerId)
+        const key = refundLineProductKey(row.lineId ?? '', productId ?? '')
+        const available = left.get(key) ?? (productId ? proven.get(key) : undefined) ?? toDecimal(0)
+        const entryQty = toDecimal(entry.qty)
+        const taken = available.lt(entryQty) ? available : entryQty
+        left.set(key, available.sub(taken))
+        counted = taken
+      }
+      if (entry.costLayerId === costLayerId) returnedQty = addMoney(returnedQty, counted)
     }
   }
 
