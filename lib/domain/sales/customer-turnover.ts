@@ -1,3 +1,4 @@
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { isInvoicedOrder } from '@/lib/domain/sales/invoiced-revenue-basis'
 
 /**
@@ -102,7 +103,7 @@ export function orderTurnoverBase(order: {
   status: string
   invoiceNumber?: string | null
   accountingInvoiceId?: string | null
-  shoppingLinks?: ReadonlyArray<{ connector: string }>
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis>
   totalBase: unknown
   refunds?: TurnoverRefund[]
 }): { value: number; complete: boolean; bound: TurnoverBound } | null {

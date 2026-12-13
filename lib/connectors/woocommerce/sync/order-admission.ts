@@ -751,11 +751,16 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
           handLinked: true,
         },
       })
+      // A withdrawal tombstone recorded while the WooCommerce order was refused and unlinked would keep the order out of the warehouse push for good
+      // (the sweeps see a live suppression). The order is now the operator's own, so the tombstone is removed with the link (and the push sweep ignores one for a hand-linked order).
+      const retiredTombstones = await tx.wcWithdrawalSuppression.deleteMany({
+        where: { connector: 'woocommerce', externalOrderId: sides.payload.externalOrderId },
+      })
       await tx.shoppingSyncLog.update({
         where: { id: sides.row.id },
         data: { status: 'SYNCED', entityId: sides.so.id, errorMessage: 'Linked to a sales order created by hand; handled outside import', syncedAt: new Date() },
       })
-      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber }
+      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, retiredWithdrawal: retiredTombstones.count > 0 }
     })
     if (outcome.success) {
       await logActivity({
@@ -764,7 +769,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         entityId: outcome.orderId,
         tag: 'sync',
         action: 'wc_order_linked_by_hand',
-        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.`,
+        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the hold was retired so the order can reach the warehouse, so check the order is still wanted.' : ''}`,
         metadata: { connector: 'woocommerce', externalOrderNumber: outcome.externalOrderNumber },
       }).catch(() => undefined)
     }

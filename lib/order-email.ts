@@ -57,7 +57,7 @@ async function getSalesOrderEmailOrder(orderId: string): Promise<SoForPdf | null
   return db.salesOrder.findUnique({
     where: { id: orderId },
     include: {
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: SALES_ORDER_PDF_LINE_SELECT },
     },
   })

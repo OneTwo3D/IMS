@@ -1138,7 +1138,7 @@ export async function recreateMissingDailyBatchLogs(
       pricesIncludeVat: true,
       taxRatePercent: true,
       fxRateToBase: true,
-      shoppingLinks: { select: { connector: true } },
+      shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
     },
   })
@@ -2275,7 +2275,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
               discountAmount: true,
               pricesIncludeVat: true,
               taxRatePercent: true,
-              shoppingLinks: { select: { connector: true } },
+              shoppingLinks: { select: { connector: true, handLinked: true } },
               refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
               lines: {
                 select: {
@@ -3172,7 +3172,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           select: { revenueRecognizedAmount: true, cogsRelievedFromInventoryAt: true, shipmentJournalDate: true, shippedAt: true, createdAt: true },
         },
         shoppingLinks: {
-          select: { connector: true },
+          select: { connector: true, handLinked: true },
         },
         lines: {
           select: {

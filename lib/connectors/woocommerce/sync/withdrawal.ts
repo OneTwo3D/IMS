@@ -32,7 +32,7 @@
  *   - the sweep's release pass skips the link.
  */
 
-import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
+import { isWcOrderHandLinked, noteHandLinkedSkip, surfaceHandLinkedWooStatusChange } from './hand-link'
 import { isWcOrderAnonymised } from './anonymisation'
 import { withdrawalOutcomeKey, writeWithdrawalOutcomeForEvent } from './withdrawal-outcome'
 import { recordWcErasureObligation } from './erasure-obligation'
@@ -623,6 +623,7 @@ export async function importWcOrderGuarded<R extends { success: boolean }>(
   // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT: nothing below (no import, no withdrawal transition) may touch it. See hand-link.ts.
   if (await isWcOrderHandLinked(wcOrder.id)) {
     noteHandLinkedSkip('import', wcOrder.id)
+    await surfaceHandLinkedWooStatusChange(wcOrder)
     return { outcome: 'hand-linked' }
   }
   // A WOOCOMMERCE-ANONYMISED DELIVERY IS NEVER SKIPPED ON AN UNLOCKED READ (Codex R5). The skip below decides "this order has never been imported"
@@ -881,9 +882,10 @@ export async function sweepWithdrawalSuppressions(limit = 50): Promise<{
 export async function verifyWithdrawalFenceForPush(salesOrderId: string): Promise<boolean> {
   const link = await db.shoppingOrderLink.findFirst({
     where: { orderId: salesOrderId, connector: 'woocommerce' },
-    select: { externalOrderId: true },
+    select: { externalOrderId: true, handLinked: true },
   })
   if (!link) return true // not a WooCommerce order
+  if (link.handLinked) return true // the operator's own order: a tombstone for the refused WooCommerce order does not gate it
   const externalOrderId = link.externalOrderId
 
   const row = await db.wcWithdrawalSuppression.findUnique({
@@ -1484,7 +1486,10 @@ export async function recordWithdrawalSuppressionIfWithdrawn(
   wcOrder: Pick<WcFullOrder, 'id' | 'number' | 'status'>,
 ): Promise<boolean> {
   // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
-  if (await isWcOrderHandLinked(wcOrder.id)) return true
+  if (await isWcOrderHandLinked(wcOrder.id)) {
+    await surfaceHandLinkedWooStatusChange(wcOrder)
+    return true
+  }
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)
   if (status !== submitted && status !== approved) return false
@@ -1560,7 +1565,10 @@ export async function applyWithdrawalToLinkedOrder(
   wcOrder: WcFullOrder,
 ): Promise<boolean> {
   // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
-  if (await isWcOrderHandLinked(wcOrder.id)) return true
+  if (await isWcOrderHandLinked(wcOrder.id)) {
+    await surfaceHandLinkedWooStatusChange(wcOrder)
+    return true
+  }
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)
   if (status !== submitted && status !== approved) return false

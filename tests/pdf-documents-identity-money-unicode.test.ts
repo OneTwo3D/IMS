@@ -64,7 +64,7 @@ test('a net (storefront) order adds the VAT before the Total and reconciles', ()
   const { view, totalsRows } = orderDocumentMoney({
     ...grossOrder,
     pricesIncludeVat: false,
-    shoppingLinks: [{ connector: 'woocommerce' }],
+    shoppingLinks: [{ connector: 'woocommerce', handLinked: false }],
     subtotalForeign: 100,
     discountAmount: 0,
     shippingForeign: 5,

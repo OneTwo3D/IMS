@@ -3,7 +3,7 @@ import test from 'node:test'
 import { orderTurnoverBase, type TurnoverRefund } from '@/lib/domain/sales/customer-turnover'
 
 const order = (refunds: TurnoverRefund[], over: Record<string, unknown> = {}) => ({
-  status: 'SHIPPED', invoiceNumber: 'INV-1', shoppingLinks: [{ connector: 'woocommerce' }], totalBase: 120, refunds, ...over,
+  status: 'SHIPPED', invoiceNumber: 'INV-1', shoppingLinks: [{ connector: 'woocommerce', handLinked: false }], totalBase: 120, refunds, ...over,
 })
 /** A credit line of `totalBase` against a sales line whose STORED net and tax are `lineNet` and `lineTax`. */
 const line = (totalBase: number, lineNet: number | null, lineTax: number | null) => ({

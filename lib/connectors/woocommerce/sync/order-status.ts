@@ -16,7 +16,7 @@ import type { WcStatusPushTarget } from './completion-eligibility'
 import { normaliseWcOrderStatus } from '../order-status-filter'
 import { canTransitionSalesOrder, SALES_ORDER_TRANSITIONS } from '@/lib/domain/workflows/sales-order-state'
 import type { SalesOrderStatus as WorkflowSalesOrderStatus } from '@/lib/domain/workflows/status-types'
-import { noteHandLinkedSkip } from './hand-link'
+import { noteHandLinkedSkip, surfaceHandLinkedWooStatusChange } from './hand-link'
 
 type SalesOrderStatus = string
 
@@ -112,6 +112,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     // A HAND-LINKED ORDER IS HANDLED OUTSIDE IMPORT: a storefront status never moves it (nor starts a withdrawal transition or the fulfilment flow).
     if (link?.handLinked) {
       noteHandLinkedSkip('status', wcOrder.id)
+      await surfaceHandLinkedWooStatusChange(wcOrder)
       return { success: true }
     }
 

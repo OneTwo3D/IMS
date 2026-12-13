@@ -1,3 +1,4 @@
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { Prisma, type AccountingSyncStatus, type AccountingSyncType } from '@/app/generated/prisma/client'
 import { normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { roundToGlPrecisionNumber } from '@/lib/domain/math/precision-policy'
@@ -84,7 +85,7 @@ const DEFERRAL_INPUT_SELECT = {
   discountAmount: true,
   pricesIncludeVat: true,
   taxRatePercent: true,
-  shoppingLinks: { select: { connector: true } },
+  shoppingLinks: { select: { connector: true, handLinked: true } },
   lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
   // o3d-hqvrp.35 (ACC-H13): the refunds already on the order. Group A1 only ever selects an order that
   // has NOT been deferred, so any refund it carries predates the deferral and took no Unearned
@@ -100,7 +101,7 @@ type DeferralInputs = {
   discountAmount: Prisma.Decimal | number | null
   pricesIncludeVat: boolean
   taxRatePercent: Prisma.Decimal | number | null
-  shoppingLinks: Array<{ connector: string }>
+  shoppingLinks: Array<ShoppingLinkBasis>
   lines: Array<{ totalBase: Prisma.Decimal | number | null; taxRate?: { rate: Prisma.Decimal | number | null } | null }>
   /** Optional so fixtures that predate the netting still type-check; absent means "no refunds". */
   refunds?: Array<{ id?: string; totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; refundedAt?: Date | null }>

@@ -47,7 +47,7 @@ const world = {
     shippingBase: 0,
     pricesIncludeVat: false,
     taxRatePercent: 0,
-    shoppingLinks: [{ connector: 'woocommerce' }],
+    shoppingLinks: [{ connector: 'woocommerce', handLinked: false }],
     lines: [{ discountAmount: 10, totalBase: 100, taxRate: { rate: 0 } }],
   },
   syncLogs: [] as Array<{ type: string; referenceId: string; payload: Record<string, unknown> }>,

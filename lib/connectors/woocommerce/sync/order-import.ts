@@ -71,7 +71,7 @@ import {
   releasedSalesInvoiceQueueWhere,
 } from './held-sales-invoice'
 import { syncRefundsForOrder } from './refund-sync'
-import { isWcOrderHandLinked, noteHandLinkedSkip } from './hand-link'
+import { isWcOrderHandLinked, noteHandLinkedSkip, surfaceHandLinkedWooStatusChange } from './hand-link'
 import { refundDispositionForStatus } from '@/lib/domain/sales/refund-disposition'
 import { recomputeSalesOrderInvoicingState, type InvoicingStateClient } from '@/lib/domain/sales/invoicing-state-sites'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
@@ -1493,6 +1493,7 @@ export async function updateExistingWcOrderFromPayload(orderId: string, wcOrder:
   // "edited in WooCommerce" exception, no address or note overwrite, no invoice-number capture.
   if (await isWcOrderHandLinked(wcOrder.id)) {
     noteHandLinkedSkip('update', wcOrder.id)
+    await surfaceHandLinkedWooStatusChange(wcOrder)
     return { blocked: false }
   }
   // WOOCOMMERCE HAS ANONYMISED THIS ORDER (positive marker): mirror it FIRST, so the update below reads the erasure marker under the order lock
@@ -3443,6 +3444,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       // Handled outside import: nothing of the update path runs (not even the post-update checks), and a pending-FX retry row is retired.
       if (await isWcOrderHandLinked(wcOrder.id)) {
         noteHandLinkedSkip('import', wcOrder.id)
+        await surfaceHandLinkedWooStatusChange(wcOrder)
         if (options.pendingFxRetryLogId) await retireHandLinkedFxRetryRow(options.pendingFxRetryLogId)
         return { success: true, orderId: heldOrderId }
       }

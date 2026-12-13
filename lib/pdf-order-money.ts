@@ -4,6 +4,7 @@
  * lines and a Total that did not add up). Every figure follows the order's single basis (lib/domain/sales/sales-order-money-view.ts)
  * and reconciles with the stored total.
  */
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { documentVatRows } from '@/lib/pdf'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { documentTotalsRows, salesOrderMoneyView, type SalesOrderMoneyView, type TotalsRow } from '@/lib/domain/sales/sales-order-money-view'
@@ -13,7 +14,7 @@ const n = (v: NumLike | null | undefined): number => Number(v ?? 0)
 
 export type OrderDocumentMoneyInput = {
   pricesIncludeVat?: boolean | null
-  shoppingLinks?: ReadonlyArray<{ connector: string }> | null
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null
   taxRateName: string | null
   taxRatePercent: NumLike | null
   subtotalForeign: NumLike

@@ -287,7 +287,7 @@ export async function getDashboardData(
       select: {
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true,
         totalBase: true, subtotalBase: true, shippingBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
-        shoppingLinks: { select: { connector: true } },
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, taxRate: { select: { rate: true } } } },
         // o3d-iigc round 5: the refund LINES are what Best Sellers needs — the header total says
         // nothing about which product was credited. `totalsBasis` lives on the header and governs

@@ -23,6 +23,7 @@
  *
  * Pure numbers, no database or Decimal runtime: the order page (a client component), the PDFs and the refund dialog all read this.
  */
+import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { orderDiscountReversal, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { planSplitDiscountReversal, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split-plan'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -52,7 +53,7 @@ export type MoneyViewLine = {
 
 export type MoneyViewOrder = {
   pricesIncludeVat: boolean | null | undefined
-  shoppingLinks?: ReadonlyArray<{ connector: string }> | null
+  shoppingLinks?: ReadonlyArray<ShoppingLinkBasis> | null
   /** The order's default rate as a fraction; null or 0 means "No VAT". */
   taxRatePercent: number | null
   subtotalForeign: number

@@ -42,6 +42,7 @@ import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-co
 import { couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { resolveSchemePostingSnapshot } from '@/lib/domain/sales/refund-scheme-posting'
 import {
@@ -4359,7 +4360,7 @@ export async function createSalesOrderRefund(
         currency: true,
         taxForeign: true,
         discountAmount: true,
-        shoppingLinks: { select: { connector: true } },
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
             id: true,
@@ -5302,7 +5303,7 @@ export async function createSalesOrderRefund(
       )
       // Codex r6 #3: a WooCommerce-imported order's total VAT is the plain sum of its components, so
       // its coupon residual has no VAT netted off it. Read from the order's own provenance.
-      const orderTaxIsSumOfComponents = so.shoppingLinks.some((link) => link.connector === 'woocommerce')
+      const orderTaxIsSumOfComponents = hasImportedWooLink(so.shoppingLinks)
       // The order's shipping leg, from its own money. IMS stores no shipping-VAT column, so the VAT half
       // is the money on the order that is on none of its lines — see ChargedShippingSnapshot.
       const chargedShipping = {
@@ -6319,7 +6320,7 @@ export async function fenceRetryPostedTax(
     taxRateName: string | null
     /** The posted invoice's id: the retry prices and resolves a line with no snapshot on the codes that invoice was posted with. */
     accountingInvoiceId?: string | null
-    shoppingLinks: readonly { connector: string }[]
+    shoppingLinks: readonly ShoppingLinkBasis[]
     lines: readonly {
       id: string
       totalForeign: DecimalInput
@@ -6348,7 +6349,7 @@ export async function fenceRetryPostedTax(
     }),
     postedCodes,
   )
-  const orderTaxIsSumOfComponents = order.shoppingLinks.some((link) => link.connector === 'woocommerce')
+  const orderTaxIsSumOfComponents = hasImportedWooLink(order.shoppingLinks)
   const chargedShipping = {
     currency: order.currency,
     netForeign: order.shippingForeign,
@@ -6659,7 +6660,7 @@ export async function retrySalesOrderRefundAccounting(
               taxForeign: true,
               shippingForeign: true,
               discountAmount: true,
-              shoppingLinks: { select: { connector: true } },
+              shoppingLinks: { select: { connector: true, handLinked: true } },
               // o3d-w00 (Codex r10 #2): the order's default rate name and each line's own TaxRate — the
               // two things the credit-note payload builder falls back to for a line with no snapshot.
               // The fence has to read them or it cannot see the lines the poster will post.

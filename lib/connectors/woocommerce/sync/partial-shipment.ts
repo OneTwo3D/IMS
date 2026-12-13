@@ -121,7 +121,8 @@ export async function pushPartialShipmentToWc(
   input: WcPartialShipmentPush,
 ): Promise<PartialShipmentPushResult> {
   const link = await db.shoppingOrderLink.findFirst({
-    where: { order: { id: orderId }, connector: 'woocommerce' },
+    // A hand-linked order is managed entirely in IMS: nothing is written to the (refused) storefront order.
+    where: { order: { id: orderId }, connector: 'woocommerce', handLinked: false },
     select: { externalOrderId: true },
   })
   if (!link?.externalOrderId) return { supported: true, ok: true, skipped: true }

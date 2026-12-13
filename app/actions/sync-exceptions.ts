@@ -1,5 +1,6 @@
 'use server'
 
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
 import { creditNoteBelongsTo, lookupSalesCreditNoteByNumber, readNotDuplicateAcks, readSalesCreditNoteStatus } from '@/lib/connectors/xero/order-credit-notes'
@@ -377,8 +378,8 @@ type RefundPostingTaxContext = {
  * Fails closed: any other provenance (no link, or a link from a connector whose import arithmetic is
  * not known to be a plain sum) keeps the conservative reading and a discounted order is still refused.
  */
-function orderTaxIsSumOfComponents(shoppingLinks: readonly { connector: string }[]): boolean {
-  return shoppingLinks.some((link) => link.connector === 'woocommerce')
+function orderTaxIsSumOfComponents(shoppingLinks: readonly ShoppingLinkBasis[]): boolean {
+  return hasImportedWooLink(shoppingLinks)
 }
 
 async function loadRefundPostingTaxContext(): Promise<RefundPostingTaxContext> {
@@ -1763,7 +1764,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             // component VAT figures — nothing is netted off it for an order-level discount, the way
             // createSalesOrder does. Without this the shipping derivation refused every WC order
             // carrying an unallocated coupon residual.
-            shoppingLinks: { select: { connector: true } },
+            shoppingLinks: { select: { connector: true, handLinked: true } },
             // o3d-w00 (Codex r5 #1): shipping's CHARGED rate is derived from the order's own money —
             // the VAT it records over and above its lines, on the net shipping charge. taxRatePercent
             // is deliberately NOT read: it is the order's header default, which is shipping's rate only
@@ -3324,7 +3325,7 @@ export async function recordRefundParkManually(
         taxForeign: true,
         discountAmount: true,
         // Codex r6 #3: the writer's own mark — see orderTaxIsSumOfComponents.
-        shoppingLinks: { select: { connector: true } },
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
             id: true,

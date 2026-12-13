@@ -52,7 +52,7 @@ const manualExclusive20: Fixture = {
 /** WooCommerce order: stored NET whatever the storefront displays -- its display flag says "prices include VAT". */
 const wooNetStored20: Fixture = {
   ...manualExclusive20,
-  pricesIncludeVat: true, shoppingLinks: [{ connector: 'woocommerce' }],
+  pricesIncludeVat: true, shoppingLinks: [{ connector: 'woocommerce', handLinked: false }],
 }
 
 const FIXTURES: [string, Fixture, 'GROSS' | 'NET'][] = [
@@ -60,6 +60,7 @@ const FIXTURES: [string, Fixture, 'GROSS' | 'NET'][] = [
   ['manual, prices include VAT, lines resolved at 0% (the audit order)', manualInclusiveZeroRatedLines, 'GROSS'],
   ['manual, prices exclude VAT', manualExclusive20, 'NET'],
   ['WooCommerce, net-stored under a "prices include VAT" display flag', wooNetStored20, 'NET'],
+  ['hand-linked to a refused WooCommerce order: its own gross prices stay gross', { ...manualInclusive20, shoppingLinks: [{ connector: 'woocommerce', handLinked: true }] }, 'GROSS'],
 ]
 
 // [mutation: gross lines/subtotal up by the HEADER rate, or follow the display flag for a WooCommerce order]
@@ -93,6 +94,9 @@ test('shipping and the order discount are in the basis of the figures around the
   assert.equal(net.vatIsAdditional, true)
   assert.equal(net.basisLabel, 'excl. VAT')
   assert.equal(gross.basisLabel, 'incl. VAT')
+  const handLinked = salesOrderMoneyView({ ...manualInclusive20, shoppingLinks: [{ connector: 'woocommerce', handLinked: true }] })
+  assert.equal(handLinked.basisLabel, 'incl. VAT', 'a hand-linked order is not labelled excl. VAT')
+  near(handLinked.orderDiscount, 5.67, 'its discount stays gross')
 })
 
 test('a damaged row is reported, never shown as if it added up', () => {
@@ -163,6 +167,7 @@ test('the refund dialog amount, what is sent, the credit note payload and the cr
     'manual, prices include VAT, lines resolved at 0% (the audit order)': { net: 28.8, vat: 0, gross: 28.8 },
     'manual, prices exclude VAT': { net: 28.8, vat: 5.76, gross: 34.56 },
     'WooCommerce, net-stored under a "prices include VAT" display flag': { net: 28.8, vat: 5.76, gross: 34.56 },
+    'hand-linked to a refused WooCommerce order: its own gross prices stay gross': { net: 24, vat: 4.8, gross: 28.8 },
   }
   for (const [name, order] of FIXTURES) {
     const request = buildRefundRequest(order, [{ lineId: 'a', qty: 1 }, { lineId: 'b', qty: 0 }])

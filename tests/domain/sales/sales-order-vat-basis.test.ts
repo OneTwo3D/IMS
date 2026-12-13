@@ -18,12 +18,12 @@ test('every other combination is fine', () => {
 
 // [mutation: follow the flag for a WooCommerce order, or ignore the flag for a manual one]
 test('the stored-amount basis: a WooCommerce-linked order is net whatever its display flag says; any other order follows its flag', () => {
-  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: [{ connector: 'woocommerce' }] }), false)
-  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: false, shoppingLinks: [{ connector: 'woocommerce' }] }), false)
+  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }), false)
+  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: false, shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }), false)
   assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: [] }), true)
   assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true }), true)
   assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: null }), true)
   assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: false, shoppingLinks: [] }), false)
   assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: null }), false)
-  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: [{ connector: 'other' }] }), true, 'only WooCommerce stores net under a gross flag')
+  assert.equal(storedAmountsIncludeVat({ pricesIncludeVat: true, shoppingLinks: [{ connector: 'other', handLinked: false }] }), true, 'only WooCommerce stores net under a gross flag')
 })

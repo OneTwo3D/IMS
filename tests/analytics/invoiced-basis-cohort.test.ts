@@ -63,7 +63,7 @@ function salesOrder(id: string, over: Row): Row {
     currency: 'GBP', customerId: 'c1', customerName: 'Acme', customerEmail: null, createdAt: DAY, invoicedAt: null,
     expectedDelivery: null, paidAt: null,
     totalForeign: D(100), totalBase: D(100), taxForeign: D(0), taxBase: D(0), shippingForeign: D(0), shippingBase: D(0), discountAmount: D(0),
-    shoppingLinks: over.invoiceNumber ? [{ connector: 'woocommerce' }] : [],
+    shoppingLinks: over.invoiceNumber ? [{ connector: 'woocommerce', handLinked: false }] : [],
     lines: [{
       id: `${id}-l`, productId: 'p1', sku: 'P1', description: 'Widget', qty: D(1), totalForeign: D(100), totalBase: D(100),
       taxForeign: D(0), taxBase: D(0), discountAmount: D(0),
@@ -337,7 +337,7 @@ test('Currency Summary carries the bound of an unplaceable credit in the row, th
 
 test('an IMS-minted invoice number with no posted invoice is not an invoiced order', () => {
   assert.equal(isInvoicedOrder({ status: 'SHIPPED', invoiceNumber: 'INV-1', shoppingLinks: [] }), false)
-  assert.equal(isInvoicedOrder({ status: 'SHIPPED', invoiceNumber: 'INV-1', shoppingLinks: [{ connector: 'woocommerce' }] }), true)
+  assert.equal(isInvoicedOrder({ status: 'SHIPPED', invoiceNumber: 'INV-1', shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }), true)
   assert.equal(isInvoicedOrder({ status: 'SHIPPED', invoiceNumber: 'INV-1', accountingInvoiceId: 'x', shoppingLinks: [] }), true)
 })
 
