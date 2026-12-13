@@ -2113,6 +2113,26 @@ async function regimePolicyChange(payload: Record<string, unknown>): Promise<{ p
   return difference === null ? null : { problem: difference.problem.replace('since it was prepared', 'since it was parked').replace('it was prepared before', 'it was parked before'), accountsChanged: difference.accountsChanged }
 }
 
+/**
+ * THE SWEEP AND THE REVERSE-CHARGE SWAP. The scheduled number-release sweep has no WooCommerce order, so it cannot re-type a treated hold the way a re-import does (`adaptTreatedToSwap`). A treated ordinary-route (route none) hold whose binding has a reverse-charge rate is therefore released by the sweep only if the swap setting is
+ * exactly the one the hold recorded and is not empty (a reverse-charge line parked with no swap sits on its taxable code; one parked on a different swap sits on that code). Otherwise it stays PENDING and says to re-import the order. Null when the sweep may go on.
+ */
+async function sweepSwapProblem(payload: Record<string, unknown>): Promise<string | null> {
+  const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { route?: unknown; taxBinding?: unknown } | null | undefined
+  // The scheme and B2B routes post goods on their own zero-rated type: the swap decides nothing there.
+  if (marker?.route !== 'none') return null
+  const binding = marker?.taxBinding as { rates?: unknown; reverseChargeSalesTaxType?: unknown } | null | undefined
+  if (binding === null || binding === undefined || typeof binding.rates !== 'object' || binding.rates === null) return null
+  const hasReverseChargeRate = Object.values(binding.rates as Record<string, { reverseCharge?: unknown; nowReverseCharge?: unknown }>).some((r) => r?.reverseCharge === true || r?.nowReverseCharge === true)
+  if (!hasReverseChargeRate) return null
+  const recorded = typeof binding.reverseChargeSalesTaxType === 'string' ? binding.reverseChargeSalesTaxType.trim() : ''
+  const now = ((await (await import('@/lib/accounting')).getAccountingSettings()).reverseChargeSalesTaxType ?? '').trim()
+  if (recorded === now && now !== '') return null
+  return recorded === now
+    ? 'it carries a reverse-charge line but was parked with no reverse-charge sales tax type, and none is set now'
+    : `the reverse-charge sales tax type was ${recorded === '' ? 'not set' : `"${recorded}"`} when it was parked and is ${now === '' ? 'not set' : `"${now}"`} now, so its reverse-charge lines are not on the type that would be posted`
+}
+
 class HeldRecheckRefusal extends Error {
   /** `mark`: the order changed (mark the hold order_changed); otherwise the hold is already marked, gone or replaced and is left as it is. */
   constructor(readonly reason: string, readonly mark: boolean) { super(reason) }
@@ -2554,7 +2574,8 @@ async function reconcileHeldWcSalesInvoice(orderId: string, wcOrder: WcFullOrder
       if (!recorded || !current) continue
       newBindingLines[idx] = { ...recorded, type: current.type }
       const line = newPayloadLines?.[idx]
-      if (swapNow !== '' && line !== undefined && norm(line.taxType) === norm(recorded.type)) line.taxType = swapNow
+      // Only on the ordinary route: the scheme and B2B treatments re-type goods lines themselves (to their zero-rated type), so a payload line that happens to equal the recorded type there was set by the treatment, not left on the rate's own code.
+      if (swapNow !== '' && parkedMarker.route === 'none' && line !== undefined && norm(line.taxType) === norm(recorded.type)) line.taxType = swapNow
     }
     return {
       parked: newPayloadLines === null ? parked : { ...parked, accountingPayload: { ...parked.accountingPayload, lines: newPayloadLines } },
@@ -2861,6 +2882,11 @@ async function releaseHeldWcSalesInvoice(
         : `WooCommerce numbered this invoice ${invoiceNumber}, but ${change.problem}, so the sweep did not release it. NOTHING was queued. Re-import the order from WooCommerce: the re-import checks the held invoice against the order under the current settings and releases it if it still holds.`)
       return 'not-queued'
     }
+    const swapProblem = await sweepSwapProblem(held.accountingPayload)
+    if (swapProblem !== null) {
+      await noteHeldReleaseFailure(row.id, `WooCommerce numbered this invoice ${invoiceNumber}, but ${swapProblem}, so the sweep did not release it. NOTHING was queued. Re-import the order from WooCommerce: the re-import moves the hold's reverse-charge lines to the current reverse-charge sales tax type (set it first under ${WC_RC_SWAP_SCREEN} if it is empty) and releases it.`)
+      return 'not-queued'
+    }
   }
   // o3d-j625 r3 (Codex HIGH 1 family): the outcome is CAPTURED, not because the row re-read below is
   // insufficient — it is the stronger check and it stays — but because the re-read cannot say WHY there
@@ -2895,6 +2921,8 @@ async function releaseHeldWcSalesInvoice(
       if (!options?.recheck && nowMarker?.applied === true && heldChartConnector !== null && (await isAccountingSyncTypeEnabledFor(heldChartConnector, 'SALES_INVOICE'))) {
         const change = await regimePolicyChange(heldNow.accountingPayload)
         if (change !== null) throw new HeldRecheckRefusal(change.problem, false)
+        const swapProblem = await sweepSwapProblem(heldNow.accountingPayload)
+        if (swapProblem !== null) throw new HeldRecheckRefusal(swapProblem, false)
       }
       // A re-import's treated hold is verified AGAIN here against the order, on top of the above: the order's facts re-resolved under this same lock, and what is released is the hold as re-read.
       if (options?.recheck) {

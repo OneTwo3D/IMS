@@ -30,7 +30,7 @@ import { syncChartOfAccounts, getXeroTaxRates } from '@/lib/connectors/xero'
 import { syncXeroAccountBalanceSnapshots } from '@/lib/connectors/xero/account-balances'
 import { processPendingXeroSync } from '@/lib/connectors/xero'
 import { getXeroSettings, XERO_SETTING_KEYS, type XeroSettings } from '@/lib/connectors/xero/settings'
-import { storedReverseChargeSalesTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
+import { storedReverseChargeSalesTypeCheck } from '@/lib/connectors/xero/scheme-posting-check'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
 import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
@@ -232,14 +232,21 @@ export async function saveXeroSettings(
     // an unchanged one (every other save sends it back) and a blank (clearing it) are not judged.
     const rcSalesKey = 'accounting_reverse_charge_sales_tax_type'
     const rcSalesNew = typeof data[rcSalesKey] === 'string' ? data[rcSalesKey]!.trim() : ''
+    // Only THIS field is refused: every other setting in the same save is still stored (and the refusal says so).
+    let swapRefusal: string | null = null
     if (rcSalesNew !== '' && rcSalesNew !== ((await getSettingValue(rcSalesKey)) ?? '').trim()) {
-      const problem = await storedReverseChargeSalesTypeProblem(rcSalesNew)
-      if (problem !== null) return { success: false, error: `The reverse-charge sales tax type was not saved: ${problem}. Choose a zero-rated, active Xero tax type (typically ECOUTPUTSERVICES).` }
+      const check = await storedReverseChargeSalesTypeCheck(rcSalesNew)
+      if (check !== null) {
+        swapRefusal = check.listNotCurrent
+          ? `The reverse-charge sales tax type was not saved: ${check.problem}. The stored Xero tax-rate list is not up to date yet; it refreshes hourly, so try again after it has run.`
+          : `The reverse-charge sales tax type was not saved: ${check.problem}. Choose a zero-rated, active Xero tax type (typically ECOUTPUTSERVICES).`
+      }
     }
 
     // Don't overwrite secret with masked value
     const entries = Object.entries(data).filter(([k, v]) => {
       if (!XERO_SETTING_KEYS.includes(k)) return false
+      if (k === rcSalesKey && swapRefusal !== null) return false
       if (k === 'xero_client_secret' && isMaskedSecret(v)) return false
       return true
     })
@@ -259,6 +266,7 @@ export async function saveXeroSettings(
     // and then the rows in one `ORDER BY key` statement — the same order the plugin-selection writers
     // and `queueAccountingSyncTx` already use, because it is the same lock. This transaction holds no
     // other lock before it, so it cannot invert anything.
+    if (swapRefusal !== null && entries.length === 0) return { success: false, error: swapRefusal }
     const writesMapping = entries.some(([k]) => XERO_ACCOUNT_ROLE_KEYS.includes(k) || (REVERSE_CHARGE_TAX_TYPE_KEYS as readonly string[]).includes(k))
     const refusal = await db.$transaction(async (tx) => {
       await lockAccountingMappingSelection(tx, 'xero')
@@ -286,6 +294,7 @@ export async function saveXeroSettings(
       metadata: { keys: entries.map(([k]) => k) },
     })
     revalidatePath('/sync')
+    if (swapRefusal !== null) return { success: false, error: entries.length > 0 ? `${swapRefusal} The other changes in this save were stored.` : swapRefusal }
     return { success: true }
   } catch (e) {
     return { success: false, error: String(e) }

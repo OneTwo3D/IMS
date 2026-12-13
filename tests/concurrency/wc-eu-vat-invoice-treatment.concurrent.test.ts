@@ -873,14 +873,14 @@ function rcPayload(externalId: number, wcRateId: number, country: RcCountry, met
     total: '110.00', total_tax: '0.00', shipping_tax: '0.00',
   }
 }
-async function seedRc(db: Awaited<ReturnType<typeof loadDb>>, wcRateId: number, country: RcCountry) {
-  const rate = await db.taxRate.create({ data: { name: `${country} RC ${randomUUID()}`, rate: 0, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', reverseCharge: true, countryCode: country, taxCategory: 'STANDARD', active: true } })
+async function seedRc(db: Awaited<ReturnType<typeof loadDb>>, wcRateId: number, country: RcCountry, baseType = 'OUTPUT2') {
+  const rate = await db.taxRate.create({ data: { name: `${country} RC ${randomUUID()}`, rate: 0, usedFor: 'SALES', accountingTaxType: baseType, reverseCharge: true, countryCode: country, taxCategory: 'STANDARD', active: true } })
   await db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: String(wcRateId), externalName: 'RC', externalCountry: country, externalRatePct: 0, taxRateId: rate.id } })
   const warehouse = await db.warehouse.create({ data: { code: `RC-${randomUUID().slice(0, 8)}`, name: 'Reverse-charge swap test warehouse', syncToStore: true, availableForSale: true } })
   if (country === 'DE') await seedXeroList(db, {})
   return { rate, warehouse }
 }
-async function rcOrder(t: test.TestContext, country: RcCountry, setting: string, numbered: boolean, mutate?: (p: ReturnType<typeof rcPayload>) => void) {
+async function rcOrder(t: test.TestContext, country: RcCountry, setting: string, numbered: boolean, mutate?: (p: ReturnType<typeof rcPayload>) => void, baseType?: string) {
   const db = await loadDb()
   await mockAccounting()
   switchOn = true
@@ -888,7 +888,7 @@ async function rcOrder(t: test.TestContext, country: RcCountry, setting: string,
   const { heldSalesInvoiceQueueWhere } = await import('@/lib/connectors/woocommerce/sync/held-sales-invoice')
   const wcRateId = 900_000 + Math.floor(Math.random() * 90_000)
   const externalId = Math.floor(Math.random() * 2_000_000_000)
-  const ctx = await seedRc(db, wcRateId, country)
+  const ctx = await seedRc(db, wcRateId, country, baseType)
   t.after(async () => { switchOn = false; rcSetting = ''; await cleanup(db, externalId, ctx) })
   const meta: Meta = [{ id: 2, key: 'is_vat_exempt', value: country === 'DE' ? 'yes' : 'no' }]
   const withNumber: Meta = [{ id: 4, key: '_wcpdf_invoice_number', value: `INV-${externalId}` }, ...meta]
@@ -1147,6 +1147,50 @@ test('[rc swap] a TREATED hold whose reverse-charge FLAG flipped off while it wa
   assert.equal(done.status, 'PENDING')
   assert.match(done.errorMessage ?? '', /changed/)
   assert.equal((await rows()).length, 0)
+})
+
+test('[rc swap] a TREATED B2B (b2b_zero_rate) hold on a reverse-charge rate whose BASE type is ZERORATEDOUTPUT is released on ZERORATEDOUTPUT once the swap is set, not stranded as order_changed', { skip }, async (t) => {
+  const { db, rows, hold, send, withNumber } = await rcOrder(t, 'DE', '', false, undefined, 'ZERORATEDOUTPUT')
+  const held = (await hold())!
+  assert.ok(held, 'the unnumbered B2B order is parked')
+  const marker = WC_RC_HOLD_MARKER(held)
+  assert.deepEqual([marker.applied, marker.route], [true, 'b2b_zero_rate'])
+  rcSetting = 'ECOUTPUTSERVICES'
+  await send(withNumber)
+  const after = await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })
+  assert.equal(after.status, 'SYNCED', `released (${after.errorMessage ?? 'no message'})`)
+  assert.doesNotMatch(after.errorMessage ?? '', /changed/)
+  const queued = await rows()
+  assert.equal(queued.length, 1)
+  assert.deepEqual((queued[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ZERORATEDOUTPUT'], 'the B2B treatment\'s zero-rated type is not moved to the swap')
+})
+
+test('[rc swap] the number-release SWEEP refuses a pre-existing TREATED route-none reverse-charge hold (recorded swap empty): it stays PENDING asking for a re-import, and the re-import then releases it on the swap', { skip }, async (t) => {
+  const { retryHeldWcSalesInvoiceReleases } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { reimport, rows, after, db, orderId, held } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true)
+  rcSetting = 'ECOUTPUTSERVICES'
+  // The order's number arrives before any re-import: the sweep sees it first.
+  await db.salesOrder.update({ where: { id: orderId }, data: { invoiceNumber: `INV-SWEEP-${randomUUID().slice(0, 8)}` } })
+  await retryHeldWcSalesInvoiceReleases()
+  assert.equal((await rows()).length, 0, 'the sweep queued nothing: the hold sits on the taxable code')
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /reverse-charge sales tax type[\s\S]*Re-import the order from WooCommerce/)
+  assert.notEqual(WC_RC_HOLD_MARKER(await db.shoppingSyncLog.findUniqueOrThrow({ where: { id: held.id } })).reason, 'order_changed')
+  await reimport()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
+})
+
+test('[rc swap] the SWEEP releases a treated route-none reverse-charge hold whose recorded swap is the current one', { skip }, async (t) => {
+  const { retryHeldWcSalesInvoiceReleases } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', false)
+  await db.salesOrder.update({ where: { id: orderId }, data: { invoiceNumber: `INV-SWEEP-${randomUUID().slice(0, 8)}` } })
+  await retryHeldWcSalesInvoiceReleases()
+  const done = await after()
+  assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
+  assert.deepEqual(((await rows())[0]!.payload as unknown as Invoice).lines.map((l) => l.taxType), ['ECOUTPUTSERVICES'])
 })
 
 test('[rc swap] an UNTREATED hold parked on swap A, the swap CHANGED to B while it waited, is released on B (a settings change, not an order change)', { skip }, async (t) => {
