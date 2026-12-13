@@ -576,6 +576,23 @@ export async function deleteSalesOrderRefund(
         where: { type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refund.id, scope: ADOPTION_RECLASS_POSTING_SCOPE, resolvedAt: null, handPostClaimedAt: null },
         data: { resolvedAt: now, resolution: 'refund_deleted', resolvedBy: input.actorUserId },
       })
+      // A row an UNMARK reopened is claimed by the unmarker automatically (the claim only stops IMS posting it meanwhile; nobody is in the ledger). It is
+      // still a task for a refund that no longer exists, so it is closed too, but only while that automatic claim is the one standing: a claim taken or
+      // re-taken by a person later has a different time and is left to them. The claim is cleared with the resolution, as the mark clears it.
+      const unmarkClaimed = await tx.accountingPostingRefusal.findMany({
+        where: { type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refund.id, scope: ADOPTION_RECLASS_POSTING_SCOPE, resolvedAt: null, handPostClaimedAt: { not: null }, unmarkedAt: { not: null } },
+        select: { id: true, handPostClaimedAt: true, unmarkedAt: true },
+      })
+      for (const claimed of unmarkClaimed) {
+        if (claimed.handPostClaimedAt == null || claimed.unmarkedAt == null || claimed.handPostClaimedAt.getTime() !== claimed.unmarkedAt.getTime()) continue
+        await tx.accountingPostingRefusal.updateMany({
+          where: { id: claimed.id, resolvedAt: null, handPostClaimedAt: claimed.handPostClaimedAt },
+          data: {
+            resolvedAt: now, resolution: 'refund_deleted', resolvedBy: input.actorUserId,
+            handPostClaimedAt: null, handPostClaimedBy: null, handPostDeferredCount: 0, handPostDeferredAt: null, handPostDeclineUncountedAt: null,
+          },
+        })
+      }
 
       // ---- 5. THE RECORD: SOFT DELETE (owner decision 2026-11-18). The refund row is KEPT for audit and marked deleted (readers skip it); its LINES are hard-deleted below and live on in the tombstone. ----
       // PDF evidence is withdrawn (kept, still attached) and the credit note's fetch state is closed (DONE, nothing scheduled), not removed.

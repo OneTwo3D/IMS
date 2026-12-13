@@ -72,7 +72,9 @@ import {
   type EarlierPosting,
   retiredUnprovenNotes,
   markPostingHandled,
+  unmarkAllowedForKind,
   unmarkPostingHandled,
+  UNMARK_UNAVAILABLE_REASON,
   type UnmarkHandledClient,
   type UnmarkHandledResult,
   MarkHandledRaceError,
@@ -923,6 +925,9 @@ export type ResolvedAccountingPostingRefusalRow = {
   resolution: string | null
   resolvedByName: string | null
   resolutionNote: string | null
+  /** False when the kind can never be unmarked (the server would refuse), so the page disables the button with `unmarkUnavailableReason`. */
+  unmarkable: boolean
+  unmarkUnavailableReason: string | null
 }
 
 export type ExceptionInboxSummary = {
@@ -2391,6 +2396,13 @@ async function classifyQueuedRowsForRefusals(
  * who is settling it by hand). ONE function so the claim's holder is named the same way the resolver is —
  * a raw cuid in an instruction is not something an operator can act on.
  */
+async function namesOfUsers(ids: Array<string | null>): Promise<Map<string, string | null>> {
+  const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))]
+  if (unique.length === 0) return new Map()
+  const users = await db.user.findMany({ where: { id: { in: unique } }, select: { id: true, name: true } })
+  return new Map(users.map((user) => [user.id, user.name]))
+}
+
 /** The same lookup on a transaction client (a failure rolls the whole transaction back, which is the point: nothing commits unaudited). */
 async function namesOfUsersIn(
   tx: { user: { findMany(args: { where: { id: { in: string[] } }; select: { id: true; name: true } }): Promise<Array<{ id: string; name: string | null }>> } },
@@ -2399,13 +2411,6 @@ async function namesOfUsersIn(
   const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))]
   if (unique.length === 0 || !tx.user) return new Map()
   const users = await tx.user.findMany({ where: { id: { in: unique } }, select: { id: true, name: true } })
-  return new Map(users.map((user) => [user.id, user.name]))
-}
-
-async function namesOfUsers(ids: Array<string | null>): Promise<Map<string, string | null>> {
-  const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))]
-  if (unique.length === 0) return new Map()
-  const users = await db.user.findMany({ where: { id: { in: unique } }, select: { id: true, name: true } })
   return new Map(users.map((user) => [user.id, user.name]))
 }
 
@@ -2639,7 +2644,7 @@ async function loadResolvedPostingRefusals(): Promise<ResolvedAccountingPostingR
     take: SECTION_LIMIT,
     select: {
       id: true, type: true, referenceType: true, referenceId: true,
-      resolvedAt: true, resolution: true, resolvedBy: true, resolutionNote: true,
+      resolvedAt: true, resolution: true, resolvedBy: true, resolutionNote: true, kind: true, suppressedAt: true,
     },
   })
   const nameOf = await namesOfUsers(rows.map((row) => row.resolvedBy))
@@ -2652,6 +2657,8 @@ async function loadResolvedPostingRefusals(): Promise<ResolvedAccountingPostingR
     resolution: row.resolution,
     resolvedByName: row.resolvedBy ? (nameOf.get(row.resolvedBy) ?? row.resolvedBy) : null,
     resolutionNote: row.resolutionNote,
+    unmarkable: unmarkAllowedForKind(row),
+    unmarkUnavailableReason: unmarkAllowedForKind(row) ? null : UNMARK_UNAVAILABLE_REASON,
   }))
 }
 
@@ -2881,7 +2888,6 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
           description: `${who} reversed the "marked as handled" on ${done.type} ${done.referenceType}/${done.referenceId}`
             + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
             + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; '
-            + `${done.cancelledSyncRows.length > 0 ? `${done.cancelledSyncRows.length} queued row(s) nothing had picked up were cancelled so the claim holds; ` : ''}`
             + 'nothing was re-queued.',
           metadata: {
             refusalId: id, kind: done.kind, unmarkedBy: session.user.id,
@@ -2889,7 +2895,6 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
             postingKey: { type: done.type, referenceType: done.referenceType, referenceId: done.referenceId, scope: done.scope },
             markedAt: done.markedAt.toISOString(),
             markedBy: done.markedBy, markNote: done.markNote, suppressionCleared: done.wasSuppressed,
-            cancelledSyncRows: done.cancelledSyncRows,
             claimedBy: session.user.id, claimedAt: done.claimedAt.toISOString(),
           },
         })
