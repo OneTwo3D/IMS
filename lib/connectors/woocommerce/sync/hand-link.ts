@@ -129,18 +129,17 @@ async function healUnknownWarehouseIdTasks(tx: HandLinkedRowTx, orderId: string,
   for (const task of waiting) {
     const info = ((task.payload ?? {}) as { handLinked?: { kind?: string; wcOrderId?: string; fingerprint?: string } }).handLinked
     if (!info?.wcOrderId || (info.kind !== 'cancelled' && info.kind !== 'withdrawal')) continue
-    try {
-      await tx.wmsOperatorTask.update({
-        where: { id: task.id },
-        data: {
-          externalOrderId: w.externalOrderId,
-          queryText: taskQueryFor(info.kind, info.wcOrderId, w, orderId),
-          payload: { ...((task.payload ?? {}) as object), externalOrderNumber: w.externalOrderNumber, handLinked: { ...info, warehouseIdUnknown: false } } as Prisma.InputJsonValue,
-        },
-      })
-    } catch {
-      // The same task for the real id already exists (unique key): leave this one as it is.
-    }
+    // The real-id task may already exist (the unique key): leave this one as it is rather than collide (a failed statement would abort the transaction).
+    const target = await tx.wmsOperatorTask.findFirst({ where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', externalOrderId: w.externalOrderId, status: 'OPEN' }, select: { id: true } })
+    if (target) continue
+    await tx.wmsOperatorTask.update({
+      where: { id: task.id },
+      data: {
+        externalOrderId: w.externalOrderId,
+        queryText: taskQueryFor(info.kind, info.wcOrderId, w, orderId),
+        payload: { ...((task.payload ?? {}) as object), externalOrderNumber: w.externalOrderNumber, handLinked: { ...info, warehouseIdUnknown: false } } as Prisma.InputJsonValue,
+      },
+    })
   }
 }
 
