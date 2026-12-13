@@ -209,6 +209,10 @@ for tool in pg_dump psql; do
 done
 docker exec "$APP_NAME" flock --version >/dev/null 2>&1 || fail "flock is missing from the runtime image"
 
+# The readiness gate reads the commit the image was built from out of /app/RELEASE_SHA (Dockerfile build argument IMS_RELEASE_SHA, passed by image.yml).
+# A build-argument typo would otherwise surface only at the production gate.
+docker exec "$APP_NAME" cat /app/RELEASE_SHA | grep -Eq '^[0-9a-f]{40}$' || fail "/app/RELEASE_SHA is not a 40-hex commit sha (is IMS_RELEASE_SHA passed to the runtime build?)"
+
 # Run ONE rendered job line exactly as cron would: the command part of the line (after the five schedule fields and the user) under sh, with the
 # block's BASE_URL in the environment. Prints the exit status; stderr goes to the file named by $2.
 rendered_job_command() { # <slug>

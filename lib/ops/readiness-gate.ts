@@ -42,6 +42,8 @@ import {
   type Requirement,
 } from '@/lib/ops/readiness-gate-constants'
 import { BUILD_IDENTITY_TEXT, compareBuildIdentity, type BuildIdentity } from '@/lib/ops/build-identity'
+import { ARTEFACT_IDENTITY_TEXT, compareRelease, describeArtefact, type ArtefactIdentity } from '@/lib/ops/artefact-identity'
+import { compareConfigIdentity, type ConfigIdentity } from '@/lib/ops/config-identity'
 import { STEP_CATALOGUE, teardownIncomplete, type RehearsalReport } from '@/lib/ops/first-install-rehearsal'
 import { OUTBOUND_CONNECTORS } from '@/lib/security/outbound-write-hold-constants'
 import {
@@ -466,8 +468,13 @@ export function derivePackItemFromInvariant(item: 'R3' | 'R4' | 'R15', evidence:
 /** A rehearsal report as found on disk. `digest` is the outcome of verifyPublishedReport. */
 export type RehearsalEvidence = { digest: { ok: true } | { ok: false; reason: string }; parsed: unknown; location: string }
 
-export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, gateBuild: BuildIdentity | { unreadable: string }): CheckResult {
+/** What the gate read from the SERVING container (release sha, BUILD_ID) and the digest of that container's listed non-secret environment keys. */
+export type GateBinding = { deployment: { artefact: ArtefactIdentity; config: ConfigIdentity } | { unreadable: string } }
+
+export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, gateBuild: BuildIdentity | { unreadable: string }, gateBinding: GateBinding): CheckResult {
   if ('unreadable' in gateBuild) return unreadable(`${BUILD_IDENTITY_TEXT.gateUnreadable}: ${gateBuild.unreadable}`)
+  if ('unreadable' in gateBinding.deployment) return unreadable(`${ARTEFACT_IDENTITY_TEXT.gateUnreadable}: ${gateBinding.deployment.unreadable}`)
+  const deployed = gateBinding.deployment
   if (!evidence.digest.ok) return fail([`the newest rehearsal report ${evidence.location} does not verify: ${evidence.digest.reason}`], { location: evidence.location })
   const failures: string[] = []
   const report = evidence.parsed as Partial<RehearsalReport> | null
@@ -476,12 +483,19 @@ export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, ga
   const buildWarnings: GateWarning[] = []
   const version = report.schemaVersion as unknown
   if (version === 1) failures.push(BUILD_IDENTITY_TEXT.absent)
-  else if (version !== 2) failures.push(`the report's schemaVersion is ${JSON.stringify(version)}, not 2`)
+  else if (version === 2) failures.push('the rehearsal report predates the build artefact and configuration binding (schemaVersion 2: commit and tree only); run `npm run rehearse:first-install` again')
+  else if (version !== 3) failures.push(`the report's schemaVersion is ${JSON.stringify(version)}, not 3`)
   // THE REPORT MUST BE ABOUT THIS BUILD. A GREEN rehearsal of another commit says nothing about this one.
-  if (version === 2) {
+  if (version === 3) {
     const build = compareBuildIdentity((report as { build?: unknown }).build, gateBuild)
     if (!build.ok) failures.push(build.message)
     else buildWarnings.push(...build.warnings)
+    // ... AND ABOUT THE DEPLOYED BUILD: the commit rehearsed must be the release the serving container was built from (a checkout and a
+    // deployed image can drift apart), and the configuration rehearsed with must be the serving container's own environment.
+    const releaseProblem = compareRelease((report.build as { commit?: string } | null | undefined)?.commit, deployed.artefact)
+    if (releaseProblem !== null) failures.push(releaseProblem)
+    const config = compareConfigIdentity((report as { config?: unknown }).config, deployed.config)
+    if (!config.ok) failures.push(config.message)
   }
   if (report.verdict !== 'GREEN') failures.push(`the rehearsal verdict is ${JSON.stringify(report.verdict)}, not GREEN`)
   if (report.exitCode !== 0) failures.push(`the rehearsal exit code is ${JSON.stringify(report.exitCode)}, not 0`)
@@ -514,7 +528,7 @@ export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, ga
     if (ageMs < -REHEARSAL_CLOCK_SKEW_MS) failures.push(`the report claims to have finished in the future (${report.finishedAt})`)
     else if (ageMs > REHEARSAL_MAX_AGE_DAYS * DAY_MS) failures.push(`the newest rehearsal finished ${ageDays} days ago, which is older than the ${REHEARSAL_MAX_AGE_DAYS} days allowed`)
   }
-  const detail = { location: evidence.location, runId: report.runId ?? null, finishedAt: report.finishedAt ?? null, ageDays, steps: steps?.length ?? null }
+  const detail = { location: evidence.location, deployedArtefact: describeArtefact(deployed.artefact), runId: report.runId ?? null, finishedAt: report.finishedAt ?? null, ageDays, steps: steps?.length ?? null }
   return failures.length === 0
     ? pass(`GREEN, all ${STEP_CATALOGUE.length} steps required and passed, finished ${ageDays} days ago. ${BUILD_SCOPE_TEXT}`, detail, buildWarnings)
     : fail(failures, detail, buildWarnings)

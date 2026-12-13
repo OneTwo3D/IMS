@@ -18,6 +18,7 @@
  */
 
 import type { BuildIdentity } from '@/lib/ops/build-identity'
+import type { ConfigIdentity } from '@/lib/ops/config-identity'
 import { INSTANCE_ROLE_ENV_VAR } from '@/lib/ops/instance-identity'
 
 /** The rehearsal's exit codes. docs/installation.md documents this table once; a test compares them. */
@@ -107,8 +108,8 @@ export type TeardownResult = {
 }
 
 export type RehearsalReport = {
-  /** 2 since reports record the build they rehearsed (`build`). A version-1 report carries no build identifier. */
-  schemaVersion: 2
+  /** 3 since reports also record the configuration digest (`config`) of the configuration rehearsed with. A version-2 report has the commit and tree only; a version-1 report no build identifier. */
+  schemaVersion: 3
   tool: 'rehearse-first-install'
   runId: string
   verdict: 'GREEN' | 'RED'
@@ -128,6 +129,8 @@ export type RehearsalReport = {
   }
   /** The commit and source tree rehearsed; null when git could not say (the gate refuses such a report). */
   build: BuildIdentity | null
+  /** Digest of the non-secret configuration keys (lib/ops/config-identity.ts) of the root-written EXPORT of the serving container's environment that the rehearsal was given (`source: 'export'`), or of its own shell (`process-env`, refused by the gate). A freshness binding: the steps themselves run with the rehearsal's fixed throwaway configuration, not this one. */
+  config: ConfigIdentity
   steps: StepResult[]
   teardown: TeardownResult | null
   notes: string[]
@@ -623,7 +626,7 @@ export function buildReport(input: Omit<RehearsalReport, 'schemaVersion' | 'tool
   const exitCode = rehearsalExitCode(input.steps, input.teardown, input.interrupted)
   const red = isRed(input.steps) || input.interrupted !== null || exitCode !== REHEARSAL_EXIT.OK
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     tool: 'rehearse-first-install',
     verdict: red ? 'RED' : 'GREEN',
     exitCode,
@@ -651,6 +654,7 @@ export function renderMarkdown(report: RehearsalReport): string {
   lines.push(`- Run: \`${report.runId}\``)
   lines.push(`- Started: ${report.startedAt}; finished: ${report.finishedAt} (${Math.round(report.durationMs / 1000)}s)`)
   lines.push(`- Exit code: ${report.exitCode} (${REHEARSAL_EXIT_MEANING[report.exitCode]})`)
+  lines.push(`- Configuration digest: ${report.config.digest} over ${Object.keys(report.config.keys).length} non-secret keys (${Object.entries(report.config.keys).filter(([, v]) => v === null).length} unset)`)
   lines.push(`- Build rehearsed: ${report.build ? `commit ${report.build.commit}, source tree ${report.build.tree}, ${report.build.clean ? 'clean checkout' : 'checkout WITH uncommitted changes'}` : 'not identified (git could not say)'}`)
   lines.push(`- Node ${report.host.node}; PostgreSQL ${report.host.postgresServer ?? 'not started'}`)
   lines.push(`- Throwaway cluster: port ${report.cluster.port ?? 'none'}, role \`${report.cluster.role ?? 'none'}\`, scram verified: ${report.cluster.scramVerified}`)
