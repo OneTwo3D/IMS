@@ -217,3 +217,19 @@ test('a retry after a release already queued under its own key reuses that row a
   assert.equal(w.refunds[0].unearnedReversalParkedAmount, null)
   assert.equal(w.refunds[0].unearnedReversedAmount, 40, 'the durable figure is the queued row, not a re-derived one')
 })
+
+for (const reason of ['not-configured', 'shadowed']) {
+  test(`an enqueue answering '${reason}' queues no journal, so the refund stays parked and is not recorded as reversed`, async () => {
+    const w = world()
+    const queued: ReleaseQueueRequest[] = []
+    const res = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, deps(w, queued, { queued: false, reason }))
+    assert.ok(res.ok)
+    assert.deepEqual(res.released, [])
+    assert.equal(res.stillParked.length, 1)
+    assert.equal(w.refunds[0].unearnedReversalParkedAmount, 70, 'still parked: no journal debits unearned revenue')
+    const retry = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, deps(w, queued))
+    assert.ok(retry.ok)
+    assert.deepEqual(retry.released, [{ refundId: 'refund-1', amount: 70 }])
+    assert.equal(w.refunds[0].unearnedReversalParkedAmount, null)
+  })
+}

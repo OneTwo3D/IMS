@@ -73,7 +73,11 @@ export type ConfirmResult =
     }
   | { ok: false; code: 'ROW_MISSING' | 'NOT_ASSERTED_UNEARNED_REVERSAL' | 'AMOUNT_INVALID' | 'AMOUNT_MISMATCH' | 'UNREADABLE'; error: string }
 
-const SHOWN_SUCCESS_REASONS = new Set(['shadowed', 'not-configured', 'handled-by-hand', 'already-queued'])
+// Only outcomes where a journal really stands (queued now, already queued under the release key, or recorded as posted by hand) let
+// the release clear the park. 'not-configured' (sync or the journal type switched off, no connector) and 'shadowed' (producer hold)
+// queue nothing: clearing the park then would record the reversal as taken while no journal debits unearned revenue, so the refund
+// stays parked (loud on the standing invariant) and confirming again once posting is possible releases it.
+const SHOWN_SUCCESS_REASONS = new Set(['handled-by-hand', 'already-queued'])
 
 export async function confirmAssertedUnearnedReversal(
   input: { syncLogId: string; amount: number | string; note?: string | null; userId: string },
@@ -214,8 +218,11 @@ async function releaseParkedRefund(
       data: { unearnedReversalParkedAmount: null, unearnedReversedAmount: amount },
     })
     return { released: true as const, amount }
-  })
+  }, RELEASE_TX_OPTIONS)
 }
+
+// A staging holds the order lock for up to ~20 s; Prisma's defaults (2 s wait, 5 s run) would abort the release mid-loop.
+const RELEASE_TX_OPTIONS = { maxWait: 30_000, timeout: 60_000 } as const
 
 /**
  * The unearned revenue still open on the order NOW, by the formula `stageRefundAccountingReversals` caps its reversal at
