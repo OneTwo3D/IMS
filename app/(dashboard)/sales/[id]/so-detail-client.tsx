@@ -1709,6 +1709,16 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             without this control the order stays held forever once the customer's
             request is rejected. Deliberately an operator decision: releasing
             re-pushes the goods to the warehouse. */}
+        {so.handLinkedStatusHold && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"
+            title={`${so.handLinkedStatusHold.detail} This order is held from the warehouse until the row under Sync > Exceptions is marked handled.`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            Held from the warehouse until handled (cancelled or withdrawn in WooCommerce)
+          </span>
+        )}
+
         {so.withdrawalHoldAt && (
           <span
             className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"

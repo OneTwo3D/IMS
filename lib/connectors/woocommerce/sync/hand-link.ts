@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { WC_HAND_LINKED_STATUS_ENTITY_TYPE, WC_HAND_LINKED_STATUS_RECORD_KIND } from '@/lib/domain/sales/wc-sync-row-families'
+import { WC_HAND_LINKED_STATUS_ENTITY_TYPE, WC_HAND_LINKED_STATUS_RECORD_KIND, wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 
 /**
  * HAND-LINKED ORDERS ARE HANDLED OUTSIDE IMPORT.
@@ -27,6 +27,17 @@ export async function isSalesOrderHandLinked(orderId: string): Promise<boolean> 
   return link?.handLinked === true
 }
 
+/**
+ * THE FENCE: the sales orders (of those given) with an OPEN hand-linked status-change row. The push sweep refuses to send such an order to the warehouse until an
+ * operator marks the row handled ("held from the warehouse until handled"), whether the cancellation or withdrawal came before or after the link.
+ */
+export async function openHandLinkedStatusOrderIds(orderIds: string[]): Promise<Set<string>> {
+  const unique = [...new Set(orderIds.filter(Boolean))]
+  if (unique.length === 0) return new Set()
+  const rows = await db.shoppingSyncLog.findMany({ where: { ...wcHandLinkedStatusWhere(), entityId: { in: unique } }, select: { entityId: true } })
+  return new Set(rows.map((row) => row.entityId).filter((id): id is string => Boolean(id)))
+}
+
 /** The ONE log line a skipped delivery leaves (console only: a busy order must not fill the activity log). */
 export function noteHandLinkedSkip(route: string, externalOrderId: string | number): void {
   console.info(`[wc-hand-link] ${route}: WooCommerce order ${externalOrderId} is linked by hand and handled outside import; delivery skipped`)
@@ -36,8 +47,8 @@ export function noteHandLinkedSkip(route: string, externalOrderId: string | numb
  * A WooCommerce CANCELLATION OR WITHDRAWAL ON A HAND-LINKED ORDER IS NEVER APPLIED, AND NEVER SILENT.
  *
  * The order is the operator's to manage, so the import must not cancel it or put it on a withdrawal hold. But the customer's cancellation or withdrawal is still
- * a fact the operator has to act on (the goods may be about to ship), so it is surfaced as ONE open row per order under Sync > Exceptions (its own section, with a Dismiss
- * action: nothing else ever clears it) plus a WARNING in the order's activity. Idempotent: the same status on a redelivery only refreshes the row. Best effort:
+ * a fact the operator has to act on (the goods may be about to ship), so it is surfaced as ONE open row per order under Sync > Exceptions (its own section, with a Mark handled
+ * action: nothing else ever clears it, and the order is HELD from the warehouse push while the row is open) plus a WARNING in the order's activity. Idempotent: the same status on a redelivery only refreshes the row. Best effort:
  * a failure is logged and never fails the delivery. Returns true when the status is one that needs the operator.
  */
 export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | string; number?: string | null; status?: string | null }): Promise<boolean> {
@@ -59,8 +70,8 @@ export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | s
     const orderId = link.orderId
     const label = wcOrder.number ? `WooCommerce order ${wcOrder.number}` : `WooCommerce order ${wcOrder.id}`
     const summary = kind === 'cancelled'
-      ? `${label} was cancelled in WooCommerce, but this order is linked by hand and IMS did not cancel it. Check with the customer and cancel or hold the order here if it must not ship.`
-      : `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not hold or cancel it. Decide here whether it must not ship.`
+      ? `${label} was cancelled in WooCommerce, but this order is linked by hand and IMS did not cancel it. It is held from the warehouse until handled: check with the customer, cancel the order here if it must not ship, then mark this row handled.`
+      : `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not cancel it. It is held from the warehouse until handled: decide here whether it must not ship, then mark this row handled.`
     const fingerprint = JSON.stringify([kind, status])
     const rowWhere = {
       connector: 'woocommerce', direction: 'FROM_CONNECTOR' as const, entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,
@@ -73,7 +84,10 @@ export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | s
         await tx.shoppingSyncLog.update({ where: { id: existing.id }, data: { createdAt: new Date() } })
         return false
       }
-      await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
+      // The operator already marked THIS status handled: a redelivery with the same status is not a new event. Only a different status raises a new open row.
+      const handled = await tx.shoppingSyncLog.findFirst({ where: { ...rowWhere, status: 'SYNCED' as const }, select: { payload: true } })
+      if (handled && (handled.payload as { fingerprint?: string } | null)?.fingerprint === fingerprint) return false
+      await tx.shoppingSyncLog.deleteMany({ where: { ...rowWhere, status: { in: ['QUARANTINED' as const, 'SYNCED' as const] } } })
       await tx.shoppingSyncLog.create({
         data: {
           connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,

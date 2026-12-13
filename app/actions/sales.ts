@@ -18,6 +18,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
+import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
@@ -369,6 +370,8 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
+  handLinkedStatusHold?: { detail: string } | null
   /** The duty/tax results mirrored from WooCommerce; null when the order carries none of them. */
   wooDutyTax?: WooDutyTaxMirror | null
   /** The linked customer, so the edit form can pre-select it. */
@@ -1179,8 +1182,10 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const closeScopeDespatched = closeRow?.wmsOrderPush ? await wmsSentScopeDespatched(db, closeRow.wmsOrderPush, id) : false
   const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow, closeScopeDespatched)).eligible : false
 
+  const handLinkedStatusHoldRow = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: so.id }, select: { errorMessage: true } })
   return {
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
+    handLinkedStatusHold: handLinkedStatusHoldRow ? { detail: handLinkedStatusHoldRow.errorMessage ?? '' } : null,
     wooDutyTax: hasWooDutyTax ? wooDutyTax : null,
     settlement,
     noRefundClose,

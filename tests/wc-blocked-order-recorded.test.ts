@@ -216,7 +216,7 @@ function txDelegates() {
       return data
     },
   },
-  wcWithdrawalSuppression: { deleteMany: async () => ({ count: 0 }) },
+  wcWithdrawalSuppression: { findUnique: async () => null, deleteMany: async () => ({ count: 0 }) },
   shoppingStatusMapping: {
     findMany: async ({ where }: { where: { OR?: Array<{ externalStatus?: { equals?: string } }> } }) => {
       const wanted = (where.OR ?? [])

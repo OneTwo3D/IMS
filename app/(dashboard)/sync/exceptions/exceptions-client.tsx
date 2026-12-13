@@ -1853,7 +1853,7 @@ export function ExceptionsClient({ data }: Props) {
         <Card className="p-4 space-y-3">
           <SectionHeading
             title={`Hand-linked orders — cancelled or withdrawn in WooCommerce (${data.summary.wcHandLinkedStatusChanges})`}
-            detail="WooCommerce reports a cancellation or a right-of-withdrawal request for the order you linked to a hand-made IMS order. IMS did not cancel, hold or change your order, and it is still sent to the warehouse like any IMS order. Check with the customer and cancel or hold the order here if it must not ship. This row never clears by itself: press Mark handled once you have decided."
+            detail="WooCommerce reports a cancellation or a right-of-withdrawal request for the order you linked to a hand-made IMS order. IMS did not cancel or change your order, but it is HELD FROM THE WAREHOUSE (it is not sent) until this row is marked handled. Check with the customer and cancel the order here if it must not ship, then press Mark handled to release it. The row never clears by itself."
             shown={data.wcHandLinkedStatusChanges.length}
             total={data.summary.wcHandLinkedStatusChanges}
           />

@@ -675,7 +675,9 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
       const chart = await tx.query(`SELECT count(*)::text AS n FROM accounting_accounts WHERE connector = 'xero' AND active = true AND code = $1`, [shippingAccount])
       shippingAccountInChart = chart.length === 1 && count(chart[0]!.n) === 1
     }
-    const fx = (await readCapped(tx, `SELECT l."externalOrderId" AS external_id, so.currency, so."fxRateToBase"::text AS fx FROM shopping_order_links l JOIN sales_orders so ON so.id = l."orderId" WHERE l.connector = 'woocommerce' AND l."handLinked" = false AND so.currency <> 'GBP' ORDER BY l.id`)).map((row): VatOrderFxRow => ({ externalOrderId: text(row.external_id), currency: text(row.currency, 'CURRENCY_UNKNOWN'), fxRateToBase: decimal(row.fx) }))
+    // NOT filtered on handLinked: R12 reads the refused WooCommerce order's tax lines (a real sale) and looks its rate up by that WooCommerce id, and the hand-made order's
+    // fxRateToBase is the right rate for it (the link guard forces the same currency). Dropping the link would leave a non-GBP order without a rate and make R12 inconclusive.
+    const fx = (await readCapped(tx, `SELECT l."externalOrderId" AS external_id, so.currency, so."fxRateToBase"::text AS fx FROM shopping_order_links l JOIN sales_orders so ON so.id = l."orderId" WHERE l.connector = 'woocommerce' AND so.currency <> 'GBP' ORDER BY l.id`)).map((row): VatOrderFxRow => ({ externalOrderId: text(row.external_id), currency: text(row.currency, 'CURRENCY_UNKNOWN'), fxRateToBase: decimal(row.fx) }))
     unique(fx, (row) => row.externalOrderId)
     return { baseCurrency, window, sales, discountSplits, xeroTenantId, xeroReportTypes, shippingAccount, shippingAccountInChart, salesAccount, discountAccount, wooFx: fx }
   },

@@ -15,6 +15,7 @@ const links: Link[] = [
   { orderId: 'so-woo', externalOrderId: '921', handLinked: false },
 ]
 const tombstones: string[] = []
+const openRows: Array<{ entityId: string; recordKind: string; status: string }> = []
 const surfaced: Array<Record<string, unknown>> = []
 const liveStatus: Record<string, string> = { '920': 'pending-wdraw', '921': 'pending-wdraw' }
 
@@ -48,6 +49,10 @@ mock.module('@/lib/db', {
         findUnique: async () => null,
         findMany: async () => [],
       },
+      shoppingSyncLog: {
+        findMany: async ({ where }: { where: { entityId: { in: string[] }; recordKind: string; status: string } }) =>
+          openRows.filter((r) => where.entityId.in.includes(r.entityId) && r.recordKind === where.recordKind && r.status === where.status),
+      },
       salesOrder: { findMany: async () => [] },
       $transaction: async (fn: (t: typeof tx) => unknown) => fn(tx),
     },
@@ -72,7 +77,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
   },
 })
 
-function reset() { tombstones.length = 0; surfaced.length = 0 }
+function reset() { tombstones.length = 0; surfaced.length = 0; openRows.length = 0 }
 
 test('the live screen leaves a hand-linked order pushable, still fences an imported one, and surfaces nothing for the screen alone', async () => {
   reset()
@@ -100,8 +105,7 @@ test('recording a suppression for a hand-linked order surfaces it, writes no tom
   assert.equal(await applyWithdrawalToLinkedOrder(wc as never), 'surfaced')
 })
 
-test('the push sweep pushes a hand-linked order whose WooCommerce order was withdrawn before the link', async () => {
-  reset()
+async function sweep() {
   const { runWmsOrderPushSweepCore } = await import('../lib/domain/wms/order-push-sweep.ts')
   const wd = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
   const claims: string[] = []
@@ -136,6 +140,32 @@ test('the push sweep pushes a hand-linked order whose WooCommerce order was with
     addOrderComment: undefined,
   }
   await runWmsOrderPushSweepCore(connector as never, 'mintsoft', port as never, { now: () => new Date('2026-08-20T00:00:00.000Z') })
+  return { pushed, claims }
+}
+
+test('the push sweep pushes a hand-linked order whose WooCommerce order was withdrawn before the link (no open row)', async () => {
+  reset()
+  const { pushed, claims } = await sweep()
   assert.equal(pushed, 1, 'the order reached the warehouse')
   assert.deepEqual(claims, ['so-hand'])
+})
+
+test('an OPEN hand-linked status row (a withdrawal or a cancel, before or after the link) holds the push; Mark handled releases it', async () => {
+  for (const status of ['pending-wdraw', 'cancelled']) {
+    reset()
+    liveStatus['920'] = status
+    openRows.push({ entityId: 'so-hand', recordKind: 'wc_hand_linked_status_change', status: 'QUARANTINED' })
+    const wd = await import('../lib/connectors/woocommerce/sync/withdrawal.ts')
+    assert.equal(await wd.verifyWithdrawalFenceForPush('so-hand'), false, `the claim fence holds a ${status} order`)
+    assert.ok((await wd.screenLiveWithdrawalsForPush(['so-hand'])).has('so-hand'))
+    const held = await sweep()
+    assert.equal(held.pushed, 0, `${status}: nothing was sent to the warehouse`)
+    assert.deepEqual(held.claims, [])
+
+    openRows.length = 0 // Mark handled: the row is resolved (no longer QUARANTINED)
+    assert.equal(await wd.verifyWithdrawalFenceForPush('so-hand'), true)
+    const released = await sweep()
+    assert.equal(released.pushed, 1, `${status}: released once handled`)
+  }
+  liveStatus['920'] = 'pending-wdraw'
 })

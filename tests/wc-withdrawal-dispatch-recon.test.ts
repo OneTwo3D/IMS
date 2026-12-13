@@ -156,6 +156,7 @@ mock.module('@/lib/db', {
           return orderId ? { orderId } : null
         },
       },
+      shoppingSyncLog: { findMany: async () => [] },
       wcWithdrawalSuppression: {
         upsert: async ({ create }: { create: { externalOrderId: string } }) => {
           state.tombstones.push(create.externalOrderId)

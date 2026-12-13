@@ -32,7 +32,7 @@
  *   - the sweep's release pass skips the link.
  */
 
-import { isWcOrderHandLinked, noteHandLinkedSkip, surfaceHandLinkedWooStatusChange } from './hand-link'
+import { isWcOrderHandLinked, noteHandLinkedSkip, openHandLinkedStatusOrderIds, surfaceHandLinkedWooStatusChange } from './hand-link'
 import { isWcOrderAnonymised } from './anonymisation'
 import { withdrawalOutcomeKey, writeWithdrawalOutcomeForEvent } from './withdrawal-outcome'
 import { recordWcErasureObligation } from './erasure-obligation'
@@ -885,7 +885,8 @@ export async function verifyWithdrawalFenceForPush(salesOrderId: string): Promis
     select: { externalOrderId: true, handLinked: true },
   })
   if (!link) return true // not a WooCommerce order
-  if (link.handLinked) return true // the operator's own order: a tombstone for the refused WooCommerce order does not gate it
+  // The operator's own order: a tombstone for the refused WooCommerce order does not gate it, but an OPEN cancelled/withdrawn row does (held until handled).
+  if (link.handLinked) return !(await openHandLinkedStatusOrderIds([salesOrderId])).has(salesOrderId)
   const externalOrderId = link.externalOrderId
 
   const row = await db.wcWithdrawalSuppression.findUnique({
@@ -975,6 +976,9 @@ export async function screenLiveWithdrawals(
   const withdrawn = new Set<string>()
   let unreadableChunks = 0
   if (salesOrderIds.length === 0) return { withdrawn, unreadableChunks }
+
+  // A hand-linked order with an OPEN cancelled/withdrawn row is held from the push until the operator marks it handled.
+  for (const id of await openHandLinkedStatusOrderIds(salesOrderIds)) withdrawn.add(id)
 
   const links = await db.shoppingOrderLink.findMany({
     // A hand-linked order is the operator's own and is pushed like any IMS-made order: a Woo-side withdrawal of the refused order never fences it.
@@ -1379,7 +1383,7 @@ export async function readStandingWithdrawalTombstone(
 }
 
 /** The live order, or null when it cannot be read. */
-async function readLiveWcOrder(externalOrderId: string): Promise<WcFullOrder | null> {
+export async function readLiveWcOrder(externalOrderId: string): Promise<WcFullOrder | null> {
   try {
     const { wcFetch } = await import('../api')
     const { data, error } = await wcFetch(`/orders/${externalOrderId}`)

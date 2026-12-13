@@ -4657,19 +4657,23 @@ export async function dismissWithdrawnDispatch(orderId: string): Promise<Mutatio
 
 /**
  * Dismiss (mark handled) the "WooCommerce cancelled or withdrew a hand-linked order" row: the operator has decided what to do about the order (cancel or hold it
- * here, or let it ship). Clears ONLY the inbox row; compare-and-set on the row still being open. Nothing else clears it, because IMS never acts on a hand-linked order.
+ * here, or let it ship). Resolves ONLY the inbox row (kept, with who and when, so the same status is not raised again); compare-and-set on the row still being open. It also releases the order's warehouse hold. Nothing else clears it, because IMS never acts on a hand-linked order.
  */
 export async function dismissWcHandLinkedStatusChange(rowId: string): Promise<MutationResult> {
   try {
     const session = await requireFreshPermission('sync')
-    const row = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), id: rowId }, select: { id: true, entityId: true, externalId: true } })
+    const row = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), id: rowId }, select: { id: true, entityId: true, externalId: true, payload: true } })
     if (!row) return { success: false, error: 'This row is already dismissed.' }
-    const cleared = await db.shoppingSyncLog.deleteMany({ where: { ...wcHandLinkedStatusWhere(), id: row.id } })
+    // RESOLVED, not deleted: the row keeps its fingerprint so a redelivery with the same status does not raise it again, and records who handled it and when.
+    const cleared = await db.shoppingSyncLog.updateMany({
+      where: { ...wcHandLinkedStatusWhere(), id: row.id },
+      data: { status: 'SYNCED', syncedAt: new Date(), payload: { ...((row.payload as Record<string, unknown> | null) ?? {}), handledBy: session.user.id, handledAt: new Date().toISOString() } },
+    })
     if (cleared.count === 0) return { success: false, error: 'This row is already dismissed.' }
     if (row.entityId) {
       await logActivity({
         entityType: 'SALES_ORDER', entityId: row.entityId, tag: 'sync', action: 'wc_hand_linked_status_change_dismissed', level: 'INFO',
-        description: `Operator marked the WooCommerce cancellation or withdrawal on hand-linked WooCommerce order ${row.externalId ?? '—'} as handled. This clears only the exception row; IMS did not change the order.`,
+        description: `Operator marked the WooCommerce cancellation or withdrawal on hand-linked WooCommerce order ${row.externalId ?? '—'} as handled. This resolves only the exception row and releases the warehouse hold; IMS did not change the order.`,
         metadata: { orderId: row.entityId, externalOrderId: row.externalId, userId: session.user.id },
         resolveUser: false,
       })

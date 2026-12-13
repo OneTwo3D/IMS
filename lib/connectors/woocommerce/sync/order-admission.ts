@@ -753,6 +753,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       })
       // A withdrawal tombstone recorded while the WooCommerce order was refused and unlinked would keep the order out of the warehouse push for good
       // (the sweeps see a live suppression). The order is now the operator's own, so the tombstone is removed with the link (and the push sweep ignores one for a hand-linked order).
+      const tombstone = await tx.wcWithdrawalSuppression.findUnique({ where: { connector_externalOrderId: { connector: 'woocommerce', externalOrderId: sides.payload.externalOrderId } }, select: { wcStatus: true } })
       const retiredTombstones = await tx.wcWithdrawalSuppression.deleteMany({
         where: { connector: 'woocommerce', externalOrderId: sides.payload.externalOrderId },
       })
@@ -760,16 +761,27 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         where: { id: sides.row.id },
         data: { status: 'SYNCED', entityId: sides.so.id, errorMessage: 'Linked to a sales order created by hand; handled outside import', syncedAt: new Date() },
       })
-      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, retiredWithdrawal: retiredTombstones.count > 0 }
+      return { success: true as const, orderId: sides.so.id, externalOrderNumber: sides.payload.externalOrderNumber, externalOrderId: sides.payload.externalOrderId, recordedStatus: tombstone?.wcStatus ?? sides.payload.status, retiredWithdrawal: retiredTombstones.count > 0 }
     })
     if (outcome.success) {
+      // A cancellation or withdrawal WooCommerce already holds for the order is surfaced NOW (the live status, else what was recorded), so the order is held
+      // from the warehouse until the operator has seen it and marked it handled. Best effort: a failed read falls back to the recorded status.
+      try {
+        const { readLiveWcOrder } = await import('./withdrawal')
+        const { surfaceHandLinkedWooStatusChange } = await import('./hand-link')
+        const live = await readLiveWcOrder(outcome.externalOrderId).catch(() => null)
+        await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live?.status ?? outcome.recordedStatus })
+      } catch (surfaceError) {
+        // The link is committed and stays; a later delivery of the WooCommerce order surfaces the change.
+        console.error('wc_hand_link: could not surface the WooCommerce status at link time', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })
+      }
       await logActivity({
         userId: input.userId,
         entityType: 'SALES_ORDER',
         entityId: outcome.orderId,
         tag: 'sync',
         action: 'wc_order_linked_by_hand',
-        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the hold was retired so the order can reach the warehouse, so check the order is still wanted.' : ''}`,
+        description: `Linked this sales order to WooCommerce order ${outcome.externalOrderNumber}, which the exact store-credit check had refused. It is handled outside import from now on: changes to that WooCommerce order are NOT imported, so refunds and payments are recorded here, on the sales order.${outcome.retiredWithdrawal ? ' WooCommerce had recorded a withdrawal or cancellation for that order before the link: the WooCommerce hold was retired; if WooCommerce still reports a cancellation or withdrawal it is listed under Sync > Exceptions and the order is held from the warehouse until you mark it handled.' : ''}`,
         metadata: { connector: 'woocommerce', externalOrderNumber: outcome.externalOrderNumber },
       }).catch(() => undefined)
     }
