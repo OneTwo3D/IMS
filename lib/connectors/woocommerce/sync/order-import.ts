@@ -4919,8 +4919,8 @@ export async function retryPendingWcOrdersWaitingForFx(
       )
       if (guarded.outcome === 'hand-linked') {
         // The order was linked by hand while it waited: handled outside import, so the retry row is retired.
+        // Retired on purpose: counted in `attempted` only, never as failed (a failure alerts the operator).
         await retireHandLinkedFxRetryRow(row.id)
-        result.failed++
         continue
       }
       if (guarded.outcome === 'skipped-withdrawal') {

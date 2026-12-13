@@ -141,7 +141,8 @@ export async function reconcileWcTrackingPushes(overrides: Partial<WcTrackingRec
   while (result.scanned < WC_TRACKING_RECONCILE_BATCH) {
     const orders: Array<{ id: string; shipments: TrackingShipment[] }> = await deps.db.salesOrder.findMany({
       where: {
-        shoppingLinks: { some: { connector: 'woocommerce' } },
+        // Not a hand-linked order: tracking-sync never writes tracking to its refused WooCommerce order (it sends no external order id), so reconciling would flag it forever.
+        shoppingLinks: { some: { connector: 'woocommerce', handLinked: false } },
         shipments: { some: shipmentFilter },
         ...(cursor ? { id: { gt: cursor } } : {}),
       },

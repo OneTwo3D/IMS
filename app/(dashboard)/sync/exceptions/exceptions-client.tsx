@@ -54,6 +54,7 @@ import {
   dismissWithdrawnDispatch,
   confirmReopenedOrderFulfillableByIms,
   acknowledgeWmsAmendNotice,
+  dismissWcHandLinkedStatusChange,
   claimAccountingPostingRefusalForHandPostingAction,
   listAccountingHandPostClaimsAction,
   markAccountingPostingRefusalHandledAction,
@@ -1841,6 +1842,55 @@ export function ExceptionsClient({ data }: Props) {
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground max-w-[560px]" title={row.detail ?? ''}>{row.detail ?? '—'}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.foundAt)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Card>
+      ) : null}
+
+      {data.wcHandLinkedStatusChanges.length > 0 ? (
+        <Card className="p-4 space-y-3">
+          <SectionHeading
+            title={`Hand-linked orders — cancelled or withdrawn in WooCommerce (${data.summary.wcHandLinkedStatusChanges})`}
+            detail="WooCommerce reports a cancellation or a right-of-withdrawal request for the order you linked to a hand-made IMS order. IMS did not cancel or change your order, but it is HELD FROM THE WAREHOUSE (it is not sent) until this row is marked handled. Check with the customer and cancel the order here if it must not ship, then press Mark handled to release it. The row never clears by itself."
+            shown={data.wcHandLinkedStatusChanges.length}
+            total={data.summary.wcHandLinkedStatusChanges}
+          />
+          <Table containerClassName="rounded-lg border" className="min-w-[860px]">
+            <TableHeader className="bg-muted/40">
+              <TableRow>
+                <TableHead>Order</TableHead>
+                <TableHead>What happened</TableHead>
+                <TableHead>Found</TableHead>
+                <TableHead className="text-right">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data.wcHandLinkedStatusChanges.map((row) => (
+                <TableRow key={row.id}>
+                  <TableCell>
+                    {row.orderId ? (
+                      <Link className="underline underline-offset-2" href={`/sales/${row.orderId}`}>
+                        {row.orderNumber ?? row.externalOrderNumber ?? row.orderId}
+                      </Link>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground max-w-[560px]" title={row.detail ?? ''}>{row.detail ?? '—'}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.foundAt)}</TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isPending}
+                      onClick={() => runAction(() => dismissWcHandLinkedStatusChange(row.id), `Marked the WooCommerce status change on ${row.orderNumber ?? row.externalOrderNumber ?? row.id} as handled.`)}
+                    >
+                      Mark handled
+                    </Button>
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

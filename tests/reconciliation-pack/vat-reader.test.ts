@@ -126,3 +126,11 @@ test('the row cap is a section failure, never a shorter list', async () => {
   assert.ok(result.ok)
   assert.deepEqual(result.sections.vat, { ok: false, reason: 'CAP_EXCEEDED' })
 })
+
+test('R12 foreign rates: the wooFx statement does NOT drop hand-linked links, so a non-GBP hand-linked order keeps its rate and R12 is not made inconclusive', async () => {
+  const { section, client } = await read({ orgs: [{ base: 'GBP' }], fx: [{ external_id: '920', currency: 'EUR', fx: '1.25000000' }] })
+  const fx = client.sent.find((s) => /FROM shopping_order_links/.test(s.sql) && /so\.currency <> 'GBP'/.test(s.sql))!
+  assert.ok(fx, 'the foreign-rate statement was sent')
+  assert.doesNotMatch(fx.sql, /handLinked/)
+  assert.ok(section.ok && section.value.wooFx.some((row) => row.externalOrderId === '920' && row.fxRateToBase === '1.25000000'))
+})

@@ -9,6 +9,7 @@ import { isOutboundWriteHeldError } from '@/lib/security/outbound-write-grant'
 import { STORE_CREDIT_PUSH_WITHHELD_REASON, storeCreditPushMustBeWithheld } from '@/lib/domain/wms/store-credit-push-guard'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import type { MixedScope } from '@/lib/domain/wms/mixed-scope'
 import { isMixedWarehousePushEnabled } from '@/lib/domain/wms/mixed-scope-flag'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -5246,6 +5247,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         // takes this row's lock, so it serialises with this claim. The floor above keeps its own refusal for orders it applies to.
         const stillEligible = await tx.salesOrder.findFirst({ where: { id: orderId, ...WMS_CREATE_ELIGIBLE_ORDER_FENCES }, select: { id: true } })
         if (!stillEligible) return 'SKIPPED'
+        // A hand-linked order with an OPEN cancelled/withdrawn row is held until an operator marks it handled. The row is written under this same order lock, so a
+        // row committed between the sweep's fence read and this claim is seen here: the two are mutually exclusive rather than racing.
+        const handLinkedStatusHold = await tx.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: orderId }, select: { id: true } })
+        if (handLinkedStatusHold) return 'SKIPPED'
 
         // o3d-d82p: a live WooCommerce withdrawal SUPPRESSION is a fulfilment
         // fence in its own right, not just an ingestion guard.
