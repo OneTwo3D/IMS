@@ -1994,6 +1994,16 @@ export async function readStockReceiptAccountsTx(
   }
 }
 
+/** The Cost of goods sold account code of the named connector, read through the caller's transaction (empty when unmapped). Read it after `lockAccountingMappingSelection` (that lock covers the inventory and transit rows, not this one). */
+export async function readCogsAccountTx(
+  tx: SettingValueReadClient,
+  connector: AccountingConnectorInfo['id'],
+): Promise<string> {
+  const key = ACCOUNTING_MAPPING_SETTING_KEYS[connector].cogs
+  const values = await getSettingValues([key], tx)
+  return values.get(key)?.trim() ?? ''
+}
+
 /**
  * THE SAME SETTINGS, FOR A CONNECTOR THE CALLER NAMES (o3d-i0o6).
  *

@@ -55,6 +55,7 @@ const SECTION_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/stock-control/transfers', title: 'Warehouse Transfers' },
   { prefix: '/stock-control/stock-adjustments', title: 'Stock Adjustments' },
   { prefix: '/stock-control/stock-counts', title: 'Stock Counts' },
+  { prefix: '/stock-control/returns-in-transit', title: 'Returns in transit' },
   { prefix: '/stock-control', title: 'Stock Control' },
   { prefix: '/purchase-orders/suppliers', title: 'Suppliers' },
   { prefix: '/purchase-orders', title: 'Purchase Orders' },

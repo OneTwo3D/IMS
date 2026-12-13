@@ -25,7 +25,7 @@ import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-war
 export const RESTOCK_WAREHOUSE_TYPE = 'RESTOCK' as const
 
 export type ProofWarehouse = {
-  code: string
+  code?: string | null
   name?: string | null
   type?: string | null
 }
@@ -66,6 +66,14 @@ export function physicalReturnProof(input: {
 
 type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'>
 
+/** Rule (c), the row filter: a returns-inbox row is a logged return when it is not erased and not dismissed. Every reader uses this. */
+export const LOGGED_WMS_RETURN_ROW_FILTER = { erasedAt: null, status: { not: 'DISMISSED' } } as const
+
+/** Rule (c) for a row already in memory (same test as LOGGED_WMS_RETURN_ROW_FILTER). */
+export function isLoggedWmsReturnRow(row: { status: string; erasedAt?: Date | null }): boolean {
+  return row.status !== 'DISMISSED' && !row.erasedAt
+}
+
 /**
  * Rule (c): which of these products have a Fulfillable (warehouse system) return logged for the order? A row counts when it
  * names the product, is not erased and was not dismissed (a dismissed row is the warehouse saying it was not a
@@ -82,8 +90,7 @@ export async function productsWithLoggedWmsReturn(
     where: {
       orderId: params.orderId,
       productId: { in: ids },
-      erasedAt: null,
-      status: { not: 'DISMISSED' },
+      ...LOGGED_WMS_RETURN_ROW_FILTER,
     },
     select: { productId: true },
   })

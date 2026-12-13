@@ -1860,6 +1860,26 @@ export async function runAccountingInvariantReport(options: {
     }
   }
 
+  // Refund in transit: a return still in transit past the alert age (30 days by default, setting return_in_transit_alert_days). The proof
+  // rule (units booked into quarantine or the restock warehouse, or a logged Fulfillable return) takes returned units out of the figure.
+  // Real database only, like the check above; a failure of this check is its own finding and never takes the report down.
+  if (options.client === undefined) {
+    try {
+      const { findOverdueReturnsInTransit } = await import('@/lib/domain/sales/return-expectation-writeoff')
+      const overdue = await findOverdueReturnsInTransit(db)
+      for (const doc of overdue.slice(0, 200)) {
+        findings.push({
+          severity: 'warning',
+          code: 'return_in_transit_overdue',
+          message: `Return ${doc.reference} (order ${doc.orderReference}) has been in transit for ${doc.ageDays} days (alert after ${doc.thresholdDays}); ${doc.qtyInTransit} unit(s) worth ${doc.valueInTransit} are still counted in Stock in Transit. Write them off from Stock Control > Returns in transit if the parcel is not coming`,
+          details: { expectationId: doc.expectationId, reference: doc.reference, orderId: doc.orderId, ageDays: doc.ageDays, thresholdDays: doc.thresholdDays, qtyInTransit: doc.qtyInTransit, valueInTransit: doc.valueInTransit, lines: doc.lines },
+        })
+      }
+    } catch (error) {
+      findings.push({ severity: 'warning', code: 'return_in_transit_check_failed', message: 'the returns-in-transit ageing check could not run; the rest of the report is unaffected', details: { error: error instanceof Error ? error.message : String(error) } })
+    }
+  }
+
   // scjz.74/.60c: reconcile the GL inventory balance to the 6dp cost-layer
   // subledger. Only a gap beyond the rounding-scale sweep limit is a real
   // discrepancy worth a finding; rounding-scale residue is left for the

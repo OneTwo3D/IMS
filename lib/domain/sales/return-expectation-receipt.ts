@@ -11,12 +11,15 @@ import {
   readStockReceiptAccountsTx,
 } from '@/lib/accounting'
 import { LEDGER_STANDING_SELECT, ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
-import { postingIsOwed, isShadowedOutcome } from '@/lib/domain/accounting/enqueue-outcome'
+import { postingIsOwed, isShadowedOutcome, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
+import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { withSavepoint } from '@/lib/db/savepoint'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { compareDecimal, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { deriveReturnExpectationStatus } from '@/lib/domain/workflows/return-expectation-state'
 import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expectation-plan'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
+import { postReturnWriteOffJournalTx } from '@/lib/domain/sales/return-expectation-writeoff-journal'
 
 /**
  * ARRIVAL: a returned parcel reaches the warehouse and clears the return expectation its refund left behind.
@@ -117,6 +120,29 @@ export function cumulativeSnapshotValue(entries: readonly ReturnExpectationCostE
     total = total.add(toDecimal(entry.qty).mul(toDecimal(entry.unitCostBase)))
   }
   return roundQuantity(total, 6)
+}
+
+/** Cost of the last `units` of the `end` units a snapshot still covers: cum(end) less cum(end - units), each rounded once at 6dp. */
+export function tailValue(entries: readonly ReturnExpectationCostEntry[], end: DecimalInput, units: DecimalInput): Decimal {
+  const hi = toDecimal(end)
+  const lo = hi.sub(toDecimal(units))
+  return subtractMoney(cumulativeSnapshotValue(entries, hi), cumulativeSnapshotValue(entries, lo.lt(0) ? 0 : lo))
+}
+
+/**
+ * What a document's two streams are worth at the refund's own cost, whether or not their journals were posted: the units that ARRIVED
+ * (taken from the front of each line's snapshot) and the units WRITTEN OFF (taken from the back). Each unit's value belongs to the
+ * account of what happened to that unit: arrived to Inventory, written off to Cost of goods sold.
+ */
+export function documentStreamValues(lines: ReadonlyArray<{ qty: DecimalInput; qtyReceived: DecimalInput; qtyWrittenOff: DecimalInput; costSnapshot: unknown }>): { arrived: Decimal; writtenOff: Decimal } {
+  let arrived = toDecimal(0)
+  let writtenOff = toDecimal(0)
+  for (const line of lines) {
+    const entries = parseEntries(line.costSnapshot)
+    arrived = arrived.add(cumulativeSnapshotValue(entries, line.qtyReceived))
+    writtenOff = writtenOff.add(tailValue(entries, line.qty, line.qtyWrittenOff))
+  }
+  return { arrived, writtenOff }
 }
 
 /**
@@ -263,7 +289,7 @@ export async function receiveReturnAgainstExpectationsTx(
     const expectation = await tx.returnExpectation.findUniqueOrThrow({
       where: { id: expectationId },
       select: {
-        id: true, reference: true, refundId: true, transitJournalKey: true, transitDebitBase: true, transitClearedAmount: true,
+        id: true, reference: true, refundId: true, transitJournalKey: true, transitDebitBase: true, transitClearedAmount: true, transitWrittenOffAmount: true,
         lines: { select: { id: true, qty: true, qtyReceived: true, qtyWrittenOff: true, costSnapshot: true } },
       },
     })
@@ -292,20 +318,52 @@ export async function receiveReturnAgainstExpectationsTx(
     if (expectation.transitJournalKey == null || expectation.transitDebitBase == null) continue
 
     // CUMULATIVE, not per arrival: the amount an arrival clears is round(value of everything received after it) minus
-    // round(value of everything received before it), so cents are never lost to per-arrival rounding (3 x 0.333333
-    // clears 1.00, not 0.99) and an arrival too small to move a cent carries its value forward. The arrival that closes
-    // the document clears exactly what the refund posted, whatever the snapshot arithmetic says.
-    let after = toDecimal(0)
-    for (const line of expectation.lines) {
-      const entries = parseEntries(line.costSnapshot)
-      const receivedAfter = toDecimal(line.qtyReceived)
-      after = after.add(cumulativeSnapshotValue(entries, receivedAfter))
-    }
+    // what has actually been journalled, so cents are never lost to per-arrival rounding (3 x 0.333333 clears 1.00, not
+    // 0.99) and an arrival too small to move a cent, or whose journal was held back, is made up by the next one. The
+    // arrival that closes the document clears exactly what is left of the amount the refund posted.
+    //
+    // EACH UNIT'S VALUE GOES TO THE ACCOUNT OF WHAT HAPPENED TO THAT UNIT. Arrived units go to Inventory (this journal), written-off
+    // units to Cost of goods sold. The closing arrival therefore (1) posts the COGS leg of any written-off value whose own journal was
+    // held back (shadowed, or not posted), and (2) clears to Inventory the posted amount less the whole written-off VALUE (journalled
+    // or not) and less what arrivals already cleared. It never books a written-off unit's value to Inventory.
+    const { arrived, writtenOff } = documentStreamValues(expectation.lines)
     const closes = status === 'RECEIVED' || status === 'WRITTEN_OFF'
     const postedCents = roundQuantity(expectation.transitDebitBase, 2)
-    // Target for everything received so far, less what has actually been journalled (not what an earlier arrival
-    // meant to journal), so a skipped or shadowed clearing is made up by the next one.
-    const cents = subtractMoney(closes ? postedCents : roundQuantity(after, 2), expectation.transitClearedAmount)
+    const writtenOffTarget = roundQuantity(writtenOff, 2)
+    // The part of the written-off value the catch-up could not journal. It is LEFT OUT of the sub-ledger residue below, so the document's transit
+    // sub-ledger keeps showing it in transit exactly as the GL still holds it.
+    let unjournalledCogs = toDecimal(0)
+    if (closes) {
+      const owedCogs = subtractMoney(writtenOffTarget, expectation.transitWrittenOffAmount)
+      if (compareDecimal(owedCogs, 0) > 0) {
+        const catchUp = await postReturnWriteOffJournalTx(tx, {
+          expectation: { id: expectation.id, reference: expectation.reference, refundId: expectation.refundId },
+          keyId: `catchup-${params.inboxId}`,
+          cents: owedCogs,
+          subledgerBase: owedCogs,
+          journalDate: businessDateYmd(params.arrivedAt),
+          connector: mode.connector,
+        })
+        // The journal type is switched off: refuse the arrival like the write-off is refused (nothing is written; the operator restocks again once it is on).
+        if (catchUp.kind === 'not_configured') throw new ReturnExpectationError('writeoff_journal_not_configured')
+        if (catchUp.kind === 'shadowed') {
+          unjournalledCogs = owedCogs
+          await reportPostingNotQueued({
+            entityType: 'SALES_ORDER',
+            entityId: expectation.refundId,
+            action: 'return_expectation_writeoff_catchup_not_journalled',
+            kind: 'return_writeoff_journal',
+            posting: `the cost of sales (${owedCogs.toFixed(2)}) for units of ${expectation.reference} that were written off earlier without a journal`,
+            committed: 'the returned parcel is booked in and the document is closed, but the written-off value still sits in Stock in Transit (the document\'s transit sub-ledger keeps showing it open, matching the ledger)',
+            remedy: `${owedCogs.toFixed(2)} stays in Stock in Transit because the inventory adjustment writer is held. Do NOT post a bare DR Cost of goods sold / CR Stock in Transit by hand: IMS records a COGS sub-ledger row with its own journal, and a journal without one makes the COGS reconciliation go critical. Ask IMS support to post this clearing together with its sub-ledger rows once the hold has ended, and mark this handled only after that.`,
+            outcome: catchUp.outcome,
+            metadata: { expectationId: expectation.id, inboxId: params.inboxId, amount: owedCogs.toFixed(2), chartConnector: mode.connector },
+            inTransaction: { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
+          })
+        }
+      }
+    }
+    const cents = subtractMoney(closes ? subtractMoney(postedCents, writtenOffTarget) : roundQuantity(arrived, 2), expectation.transitClearedAmount)
     if (compareDecimal(cents, 0) <= 0 && !closes) continue
     // The sub-ledger equals the journal, except that the closing arrival also clears the sub-penny residue the refund's
     // 6dp row holds, so the document's rows net to exactly zero.
@@ -315,11 +373,14 @@ export async function receiveReturnAgainstExpectationsTx(
         where: {
           sourceType: 'CUSTOMER_RETURN_IN_TRANSIT',
           sourceRef: expectation.refundId,
-          idempotencyKey: { startsWith: `return-expectation-receipt:${expectation.id}:` },
+          OR: [
+            { idempotencyKey: { startsWith: `return-expectation-receipt:${expectation.id}:` } },
+            { idempotencyKey: { startsWith: `return-expectation-writeoff:${expectation.id}:` } },
+          ],
         },
         _sum: { baseDelta: true },
       })
-      subledgerBase = subtractMoney(expectation.transitDebitBase, subtractMoney(0, prior._sum.baseDelta ?? 0))
+      subledgerBase = subtractMoney(subtractMoney(expectation.transitDebitBase, subtractMoney(0, prior._sum.baseDelta ?? 0)), unjournalledCogs)
     }
     if (compareDecimal(cents, 0) <= 0) {
       // The closing arrival has no cent left to journal (earlier arrivals already cleared the posted amount): no
@@ -355,7 +416,7 @@ export async function receiveReturnAgainstExpectationsTx(
   }
 }
 
-type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; connector: NonNullable<ReceiptAccounting['connector']> }
+export type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; connector: NonNullable<ReceiptAccounting['connector']> }
 
 /**
  * May this arrival clear transit in the ledger, and against which ledger? Decided under the order lock, before any write.
@@ -372,7 +433,7 @@ type ClearingMode = { kind: 'none'; record: boolean } | { kind: 'journal'; conne
  *    accounting is off or the active connector is another one, HOLD (`awaiting_accounting`): stock must not be booked
  *    without the journal that moves its value out of transit.
  */
-async function resolveClearingMode(
+export async function resolveClearingMode(
   tx: Prisma.TransactionClient,
   expectationId: string,
   accounting: ReceiptAccounting,
@@ -406,7 +467,7 @@ async function resolveClearingMode(
   return { kind: 'journal', connector: accounting.connector }
 }
 
-async function clearTransitInLedger(
+export async function clearTransitInLedger(
   tx: Prisma.TransactionClient,
   params: {
     expectation: { id: string; reference: string; refundId: string }

@@ -116,6 +116,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   xero_payment_matches: { kind: 'MUST_BE_EMPTY', reason: 'Xero customer-payment matching results: runtime state a first load starts empty' },
   return_expectation_lines: { kind: 'MUST_BE_EMPTY', reason: 'return expectations: goods a refund sent back that have not arrived' },
   return_expectations: { kind: 'MUST_BE_EMPTY', reason: 'return expectations: goods a refund sent back that have not arrived' },
+  return_expectation_write_offs: { kind: 'MUST_BE_EMPTY', reason: 'operator write-offs of returns that never arrived: runtime state a first load starts empty' },
   return_reasons: { kind: 'CONFIG_ALLOWED', reason: 'configured return reasons: business configuration (names and order), not personal data; the runner never writes it' },
   sales_order_invoice_documents: { kind: 'MUST_BE_EMPTY', reason: 'customer invoice documents fetched from the ledger for existing orders' },
   sales_order_lines: { kind: 'MUST_BE_EMPTY', reason: 'sales orders and their refunds' },

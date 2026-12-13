@@ -3094,6 +3094,9 @@ model ReturnExpectation {
   /// clearing is the target for what has been received so far minus this, so a quantity received without a journal
   /// (a shadowed one) is picked up by the next one instead of being lost.
   transitClearedAmount Decimal              @default(0) @map("transit_cleared_amount") @db.Decimal(18, 2)
+  /// What operator write-offs have actually JOURNALLED (DR COGS / CR Stock in Transit) against this document, at 2dp. The closing arrival or
+  /// write-off clears the document's posted amount less this and `transitClearedAmount`, so the document's transit rows net to exactly zero.
+  transitWrittenOffAmount Decimal           @default(0) @map("transit_written_off_amount") @db.Decimal(18, 2)
   /// When the document's cost snapshot and ledger link were settled. NULL while the refund's accounting staging is
   /// still to run: the document is created in the refund's OWN transaction (so a refund never commits without it)
   /// from the refund's quantities, and the staging transaction then values it. Nothing may receive against or
@@ -3106,10 +3109,39 @@ model ReturnExpectation {
   refund            SalesOrderRefund        @relation(fields: [refundId], references: [id])
   expectedWarehouse Warehouse?              @relation(fields: [expectedWarehouseId], references: [id])
   lines             ReturnExpectationLine[]
+  writeOffs         ReturnExpectationWriteOff[]
 
   @@index([orderId])
   @@index([status])
   @@map("return_expectations")
+}
+
+/// An operator's write-off of units a refund sent back that never arrived (DR COGS / CR Stock in Transit at the in-transit cost).
+/// One row per confirmed write-off: the audit record and the idempotency anchor (`requestKey` is the operator's token, so a replay
+/// of the same confirmation finds this row and posts nothing twice).
+model ReturnExpectationWriteOff {
+  id            String   @id @default(cuid())
+  expectationId String   @map("expectation_id")
+  /// The confirmation's own token (one per dialog opening). Unique: a replay returns this row.
+  requestKey    String   @unique @map("request_key")
+  userId        String?  @map("user_id")
+  /// The operator's reason, required.
+  reason        String
+  /// What was written off: [{ lineId, sku, qty, valueBase }].
+  lines         Json
+  /// The cost of the written-off units at the in-transit snapshot, 6dp.
+  valueBase     Decimal  @map("value_base") @db.Decimal(18, 6)
+  /// What was actually journalled (2dp); 0 when the ledger took no entry (see `ledgerOutcome`).
+  journalAmount Decimal  @default(0) @map("journal_amount") @db.Decimal(18, 2)
+  journalKey    String?  @map("journal_key")
+  /// 'journalled' | 'no_ledger_effect' (the refund's transit debit never reached the ledger, so there is nothing to credit back).
+  ledgerOutcome String   @map("ledger_outcome")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  expectation ReturnExpectation @relation(fields: [expectationId], references: [id])
+
+  @@index([expectationId])
+  @@map("return_expectation_write_offs")
 }
 
 model ReturnExpectationLine {
