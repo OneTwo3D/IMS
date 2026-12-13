@@ -94,6 +94,8 @@ const STANDING_ARMS: Array<{ name: string; row: Row; standing: string; zeroes: b
   { name: 'LIVE_WORK', row: row({ status: 'PENDING' }), standing: 'LIVE_WORK', zeroes: false },
   { name: 'CONFIRMED_POSTED', row: row({ status: 'SYNCED', externalTransactionId: 'JNL-1' }), standing: 'CONFIRMED_POSTED', zeroes: false, discharges: true },
   { name: 'ASSERTED_POSTED', row: row({ status: 'SYNCED', externalTransactionId: 'TYPED', settlementBasis: 'OPERATOR_ASSERTION' }), standing: 'ASSERTED_POSTED', zeroes: false },
+  // The audited "verified in ledger" action's own shape: a journal an operator checked in the ledger on the record counts as posted.
+  { name: 'CONFIRMED_POSTED by an operator check (OPERATOR_CONFIRMED)', row: row({ status: 'SYNCED', externalTransactionId: 'DOC-7', settlementBasis: 'OPERATOR_CONFIRMED' }), standing: 'CONFIRMED_POSTED', zeroes: false, discharges: true },
   { name: 'ASSERTED_NOT_POSTED', row: row({ status: 'CANCELLED', settlementBasis: 'OPERATOR_ASSERTION' }), standing: 'ASSERTED_NOT_POSTED', zeroes: false },
   { name: 'UNKNOWN (FAILED, no id)', row: row({ status: 'FAILED' }), standing: 'UNKNOWN', zeroes: false },
   { name: 'PROVEN_NOT_POSTED', row: row({ status: 'CANCELLED', abandonedBeforeRemoteCall: true }), standing: 'PROVEN_NOT_POSTED', zeroes: true },
@@ -147,4 +149,16 @@ test('kiah: when the shortfall row cannot be recorded the discharge is REFUSED: 
   console.log(`kiah refused: ${JSON.stringify(result).slice(0, 120)} updates=${updates.length}`)
   assert.equal(result.discharged, false)
   assert.equal(updates.length, 0, 'nothing is written: the flag stays so the retry runs again')
+})
+
+test('o3d-gq5ip: the refusal for a live or asserted earlier reversal points at the audited "Confirm in ledger" action and no longer promises discharge by settling the row', async () => {
+  for (const unfinished of [row({ status: 'PENDING' }), row({ status: 'SYNCED', externalTransactionId: 'TYPED', settlementBasis: 'OPERATOR_ASSERTION' })]) {
+    const { client } = recorder([unfinished])
+    const result = await dischargeRefundAccountingObligation(client, 'r1', never('r1'))
+    assert.equal(result.discharged, false)
+    const reason = (result as { reason: string }).reason
+    assert.match(reason, /Confirm in ledger/)
+    assert.match(reason, /does NOT make it dischargeable/)
+    assert.doesNotMatch(reason, /settle that row from the sync exceptions list/)
+  }
 })

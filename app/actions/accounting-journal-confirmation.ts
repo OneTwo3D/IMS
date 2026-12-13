@@ -7,6 +7,15 @@ import { logActivity } from '@/lib/activity-log'
 import { getAccountingSettings, queueAccountingSyncTxWithOutcome } from '@/lib/accounting'
 import { confirmAssertedUnearnedReversal } from '@/lib/domain/sales/refund-unearned-hold'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
+import { isAccountingConnectorRetired } from '@/lib/domain/accounting/connector-retired'
+import {
+  confirmJournalVerifiedInLedger,
+  type ObservedSyncRow,
+  type VerifyRefusalCode,
+  type VerifyShape,
+} from '@/lib/domain/accounting/journal-verified-in-ledger'
+import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
+import { orderIdOfSyncRow, releaseParkedRefundsForOrder } from '@/lib/domain/sales/refund-unearned-hold'
 
 type ConfirmAssertedJournalResult =
   | FreshAuthFailureResult
@@ -80,6 +89,156 @@ export async function confirmAssertedUnearnedReversalAction(input: {
     }
     revalidatePath('/sync')
     return { success: true, alreadyConfirmed: result.alreadyConfirmed, released: result.released, stillParked: result.stillParked }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return failure
+    return { success: false, code: 'ERROR', error: String(error instanceof Error ? error.message : error) }
+  }
+}
+
+type VerifyInLedgerResult =
+  | FreshAuthFailureResult
+  | { success: false; error: string; code: VerifyRefusalCode | 'ERROR' | string }
+  | {
+      success: true
+      shape: VerifyShape
+      alreadyConfirmed: boolean
+      /** Parked unearned revenue reversals this released (UNEARNED_REV_REVERSAL only). */
+      releasedUnearned: Array<{ refundId: string; amount: number }>
+      /** Full refunds whose withheld Allocated Inventory reversal this released (credit queued once, or nothing open). */
+      releasedAllocation: Array<{ refundId: string; orderId: string; outcome: 'reversed' | 'nothing_open' }>
+      /** Withheld full refunds that stay withheld, and why. */
+      stillWithheld: Array<{ refundId: string; orderId: string; reason: string }>
+    }
+
+/**
+ * THE AUDITED "VERIFIED IN LEDGER" ACTION (see lib/domain/accounting/journal-verified-in-ledger.ts for the rules and the shapes it accepts).
+ *
+ * The operator opened the journal in the ledger and states the amount it carries (and, for an entry that never posted from IMS on a retired
+ * connector, its document number). Same guard as the unearned-revenue confirmation and per-row settlement: `requireFreshPermission('sync')`,
+ * a session re-verified in the last 15 minutes. Idempotent; bound to the row as shown (`observed`); every refused mismatch is logged.
+ *
+ * Every validation (stale, shape, document, amount) runs before anything is written. After the row is confirmed it (1) releases the unearned revenue
+ * reversal a refund parked on it (an UNEARNED_REV_REVERSAL; idempotent), and (2) - only for a journal confirmed by THIS call, and only for the orders that
+ * journal belongs to - retries the FULL refunds of those orders whose Allocated Inventory reversal was withheld on an operator assertion: released when
+ * every journal of the order reads confirmed, otherwise it stays withheld and the page names what is still open.
+ * The amount is the journal's TOTAL debit in the ledger (an unearned revenue reversal may also carry allocation lines).
+ */
+export async function confirmJournalVerifiedInLedgerAction(input: {
+  syncLogId: string
+  /** The row as the page showed it: the confirmation is refused if the row differs. */
+  observed: ObservedSyncRow
+  /** The amount the journal carries in the ledger. */
+  amount: number | string
+  /** The ledger document number: required when the entry has no document id yet (a retired connector's unfinished entry). */
+  documentNumber?: string | null
+  note?: string | null
+}): Promise<VerifyInLedgerResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    const userLabel = session.user.name ?? session.user.email ?? session.user.id
+    const syncLogId = String(input?.syncLogId ?? '')
+    const observed = input?.observed
+    let releasedUnearned: Array<{ refundId: string; amount: number }> = []
+
+    const result = await confirmJournalVerifiedInLedger(
+      {
+        syncLogId,
+        observed,
+        amount: input?.amount,
+        documentNumber: typeof input?.documentNumber === 'string' ? input.documentNumber : null,
+        note: typeof input?.note === 'string' ? input.note : null,
+        userId: session.user.id,
+        userLabel,
+      },
+      { client: db, connectorRetired: (connector) => isAccountingConnectorRetired(db, connector) },
+    )
+    if (!result.ok) {
+      if (result.code === 'AMOUNT_MISMATCH' || result.code === 'DOCUMENT_MISMATCH') {
+        await logActivity({
+          entityType: 'SYSTEM',
+          action: 'accounting_journal_verified_in_ledger_mismatch',
+          tag: 'accounting',
+          level: 'WARNING',
+          description: `${userLabel} tried to record sync entry ${syncLogId} as checked in the ledger, but the ${result.code === 'AMOUNT_MISMATCH' ? 'amount' : 'document number'} they stated did not match what IMS holds, so nothing was confirmed.`,
+          metadata: { syncLogId, code: result.code },
+          userId: session.user.id,
+        })
+      }
+      return { success: false, error: result.error, code: result.code }
+    }
+
+    // EVERY check ran (and the row moved) inside confirmJournalVerifiedInLedger before anything below. The releases follow, each in its own order-locked transaction.
+    const confirmed = { id: syncLogId, referenceType: result.referenceType, referenceId: result.referenceId }
+    // A parked unearned revenue reversal waits only on this order's journals; releasing is idempotent, so a repeat also retries a release that could not queue earlier.
+    if (result.type === 'UNEARNED_REV_REVERSAL') {
+      const settings = await getAccountingSettings()
+      const orderId = await orderIdOfSyncRow(db, confirmed)
+      if (orderId) {
+        const parked = await releaseParkedRefundsForOrder(orderId, {
+          client: db,
+          settings: { connector: settings.connector, unearnedRevenueAccount: settings.unearnedRevenueAccount, salesAccount: settings.salesAccount },
+          queueJournal: (tx, request) => queueAccountingSyncTxWithOutcome(tx, { ...request, chartConnector: settings.connector, connector: settings.connector ?? undefined }),
+        })
+        releasedUnearned = parked.released
+      }
+    }
+    // The Allocated Inventory release runs ONLY for a journal confirmed by THIS call (a repeat on an already-confirmed journal releases nothing), only for the
+    // orders that journal belongs to, and only when every other journal of the order is confirmed too.
+    const release = result.alreadyConfirmed
+      ? { released: [], stillWithheld: [] }
+      : await releaseWithheldFullRefundAllocationReversals(db, {
+          orderIds: await orderIdsOfConfirmedJournal(db, confirmed),
+          userId: session.user.id,
+          userLabel,
+          reason: `sync entry ${syncLogId} checked in the ledger`,
+        })
+    revalidatePath('/sync')
+    return {
+      success: true,
+      shape: result.shape,
+      alreadyConfirmed: result.alreadyConfirmed,
+      releasedUnearned,
+      releasedAllocation: release.released,
+      stillWithheld: release.stillWithheld,
+    }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return failure
+    return { success: false, code: 'ERROR', error: String(error instanceof Error ? error.message : error) }
+  }
+}
+
+/**
+ * "RETRY RELEASE" for the full refunds of ONE order that are withheld on an operator assertion. The release is the same gated, idempotent check the
+ * confirmation and the accounting cron run (`releaseWithheldFullRefundAllocationReversals`): it queues the order's whole open Allocated Inventory credit
+ * only when every journal of the order reads confirmed, and otherwise says exactly which one is still blocking. Same permission as the confirmation, with a
+ * freshly verified session; every attempt writes an ActivityLog row.
+ */
+export async function retryWithheldRefundReleaseAction(input: { orderId: string }): Promise<
+  | FreshAuthFailureResult
+  | { success: false; error: string; code: string }
+  | ({ success: true } & WithheldRefundReleaseResult)
+> {
+  try {
+    const session = await requireFreshPermission('sync')
+    const userLabel = session.user.name ?? session.user.email ?? session.user.id
+    const orderId = String(input?.orderId ?? '')
+    if (!orderId) return { success: false, code: 'ORDER_REQUIRED', error: 'No order was named, so nothing was retried.' }
+    const result = await releaseWithheldFullRefundAllocationReversals(db, { orderIds: [orderId], userId: session.user.id, userLabel, reason: 'retry release requested' })
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action: 'refund_allocation_release_retried',
+      tag: 'accounting',
+      level: 'INFO',
+      description: `${userLabel} retried the release of the withheld Allocated Inventory reversal on this order: `
+        + (result.released.length > 0 ? `released (${result.released.map((r) => `${r.refundId}: ${r.outcome}`).join(', ')}).` : result.stillWithheld.length > 0 ? `still withheld (${result.stillWithheld.map((r) => r.reason).join('; ')}).` : 'no withheld full refund was found.'),
+      metadata: { orderId, released: result.released, stillWithheld: result.stillWithheld },
+      userId: session.user.id,
+    })
+    revalidatePath('/sync')
+    return { success: true, ...result }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
     if (failure) return failure

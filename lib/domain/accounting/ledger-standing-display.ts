@@ -4,7 +4,7 @@ import {
   type LedgerStandingOptions,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
-import { VERIFIED_ABSENT_SETTLEMENT_BASIS, VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
+import { OPERATOR_CONFIRMED_SETTLEMENT_BASIS, VERIFIED_ABSENT_SETTLEMENT_BASIS, VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 
 // ---------------------------------------------------------------------------
 // o3d-1e7sl (slice 1c of o3d-f709) - WHAT THE OPERATOR IS TOLD ABOUT A SYNC ROW'S STANDING.
@@ -104,6 +104,17 @@ const DETAILS: Record<Exclude<LedgerStanding, 'PROVEN_NOT_POSTED'>, StandingDisp
   },
 }
 
+/** A journal an operator checked in the ledger on the record: counts as verified, but says whose word it is. */
+const OPERATOR_CONFIRMED_DISPLAY: StandingDisplay = {
+  standing: 'CONFIRMED_POSTED',
+  cause: null,
+  tone: 'confirmed',
+  label: 'checked in ledger',
+  detail:
+    'Checked in the ledger by an OPERATOR, on the record: they opened the journal in the accounting system and entered the amount it carries, which equals what IMS queued. '
+    + 'IMS did not read the document itself. Who confirmed it, when and the document number are in the activity log.',
+}
+
 /** The three PROVEN_NOT_POSTED wordings. Only RECORDED_PRE_CALL may say "never sent". */
 const PROVEN_DISPLAYS: Record<ProvenCause, StandingDisplay> = {
   RECORDED_PRE_CALL: {
@@ -156,6 +167,7 @@ export function provenCauseOf(row: LedgerStandingRow): ProvenCause {
 /** The standing of one row, in words. Pass every column `LEDGER_STANDING_SELECT` names. */
 export function describeLedgerStanding(row: LedgerStandingRow, options: LedgerStandingOptions = {}): StandingDisplay {
   const standing = ledgerStanding(row, options)
+  if (standing === 'CONFIRMED_POSTED' && row.settlementBasis === OPERATOR_CONFIRMED_SETTLEMENT_BASIS) return OPERATOR_CONFIRMED_DISPLAY
   return standing === 'PROVEN_NOT_POSTED' ? PROVEN_DISPLAYS[provenCauseOf(row)] : DETAILS[standing]
 }
 
@@ -173,7 +185,9 @@ export function describeDocumentIdClaim(row: LedgerStandingRow, options: LedgerS
   if (id.length === 0) return null
   switch (ledgerStanding(row, options)) {
     case 'CONFIRMED_POSTED':
-      return `posted as ${id}`
+      return row.settlementBasis === OPERATOR_CONFIRMED_SETTLEMENT_BASIS
+        ? `document ${id} (checked in the ledger by an operator, on the record)`
+        : `posted as ${id}`
     case 'ASSERTED_POSTED':
       return `document ${id} typed in by an operator (asserted, not confirmed)`
     case 'PROVEN_NOT_POSTED':

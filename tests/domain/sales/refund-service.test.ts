@@ -10458,18 +10458,18 @@ for (const testCase of STANDING_REVERSALS) {
     assert.equal(result.success, true)
 
     const note = String(state.refunds[0].allocationBasisUnresolved ?? '')
-    assert.equal(note.includes('WHAT TO DO TODAY'), asserted, `remedy text iff asserted (${testCase.standing})`)
+    assert.equal(note.includes('WHAT TO DO:'), asserted, `remedy text iff asserted (${testCase.standing})`)
     assert.equal(assertedWithheldLogs(state).length, asserted ? 1 : 0, `loud row iff asserted (${testCase.standing})`)
     if (asserted) {
       assert.match(note, /DR Inventory \/ CR Allocated Inventory/)
-      assert.match(note, /does not resolve it/)
+      assert.match(note, /Confirm in ledger/)
       assert.doesNotMatch(note, /next refund resolves/i)
       const [row] = assertedWithheldLogs(state)
       assert.equal(row.level, 'WARNING')
       assert.equal(row.entityId, 'order-1')
       assert.notEqual(state.orders[0].inventoryAllocatedDate, null, 'the A2 stamp survives, so the standing finding keeps listing it')
     }
-    console.log(`HIGH ALLOCATION_REVERSAL ${testCase.standing}: remedy=${note.includes('WHAT TO DO TODAY')} loudRows=${assertedWithheldLogs(state).length}`)
+    console.log(`HIGH ALLOCATION_REVERSAL ${testCase.standing}: remedy=${note.includes('WHAT TO DO:')} loudRows=${assertedWithheldLogs(state).length}`)
   })
 }
 
@@ -10493,9 +10493,19 @@ test('[o3d-3la07 HIGH] an OPERATOR-ASSERTED A2 BATCH JOURNAL on a FULL refund is
   assert.notEqual(asserted.state.orders[0].inventoryAllocatedDate, null)
   const note = String(asserted.state.refunds[0].allocationBasisUnresolved)
   assert.match(note, /OPERATOR typing in a document id/)
-  assert.match(note, /WHAT TO DO TODAY: confirm the journal in Xero, then raise the Allocated Inventory credit/)
-  assert.match(note, /Recorded A2 debit £20\.00/, 'and it names the figure to raise by hand')
+  assert.match(note, /WHAT TO DO: open the journal in Xero, then on the Sync page use "Confirm in ledger"/)
+  assert.doesNotMatch(note, /no screen yet|does not resolve it/, 'the remedy is a real action now, and says so')
+  assert.match(note, /Do NOT credit it by hand as well/, 'a full refund is released by IMS itself once confirmed')
+  assert.match(note, /Recorded A2 debit £20\.00/, 'and it names the recorded figure')
   assert.equal(assertedWithheldLogs(asserted.state).length, 1)
+
+  // After the audited "verified in ledger" action the same journal reads as a ledger fact (OPERATOR_CONFIRMED + id, SYNCED): the refund is no longer withheld.
+  const confirmedByOperator = await run({ settlementBasis: 'OPERATOR_CONFIRMED', externalTransactionId: 'TYPED-A2' })
+  assert.equal(findAllocatedInventoryCredit(confirmedByOperator.result), 20, 'a journal checked in the ledger on the record is proved: the whole £20 is credited')
+  assert.equal(assertedWithheldLogs(confirmedByOperator.state).length, 0, 'and nothing is withheld')
+  // ...but only the exact shape the one writer produces: the same basis on a row that is not SYNCED proves nothing.
+  const unconfirmedShape = await run({ settlementBasis: 'OPERATOR_CONFIRMED', externalTransactionId: null })
+  assert.equal(findAllocatedInventoryCredit(unconfirmedShape.result), null, 'OPERATOR_CONFIRMED with no document is not a shape IMS writes: nothing is credited')
   console.log('HIGH A2 journal: confirmed credit 20, no row; asserted FULL refund -> note with steps + 1 WARNING row')
 })
 
@@ -10577,8 +10587,7 @@ test('[Codex r3 HIGH] FULL refund states the open balance with its figures (reco
   assert.equal(result.success, true)
   assert.equal(state.orders[0].refundStatus, 'FULL')
   const note = String(state.refunds[0].allocationBasisUnresolved)
-  assert.match(note, /CR Allocated Inventory £10\.00: the open A2 balance £10\.00 \(recorded debit £20\.00 less relief already credited £10\.00\); do not credit more than the open balance/)
-  assert.match(note, /deduct it/)
+  assert.match(note, /CR Allocated Inventory, the open A2 balance £10\.00 \(recorded debit £20\.00 less relief already credited £10\.00\); capped at the open balance and raised once/)
   console.log('r3 full: open 10.00 = debit 20.00 less relief 10.00')
 })
 

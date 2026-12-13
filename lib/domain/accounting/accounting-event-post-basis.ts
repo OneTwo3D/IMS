@@ -40,5 +40,8 @@ export function postBasisForSyncLogSettlementBasis(settlementBasis: string | nul
   if (settlementBasis === null) return CONNECTOR_POST_BASIS
   if (settlementBasis === 'OPERATOR_RELEASE') return CONNECTOR_POST_BASIS
   if (settlementBasis === 'OPERATOR_ASSERTION') return OPERATOR_ASSERTION_POST_BASIS
+  // An operator-checked journal: the sync row reads CONFIRMED_POSTED ("an operator checked this amount"), but a mirror's CONFIRMED is reserved for
+  // lines the connector itself returned, so the mirror keeps the assertion basis (the same one the guarded write gives it).
+  if (settlementBasis === 'OPERATOR_CONFIRMED') return OPERATOR_ASSERTION_POST_BASIS
   return null
 }

@@ -14,13 +14,22 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
-import { confirmAssertedUnearnedReversalAction } from '@/app/actions/accounting-journal-confirmation'
+import { confirmJournalVerifiedInLedgerAction, retryWithheldRefundReleaseAction } from '@/app/actions/accounting-journal-confirmation'
+import type { ObservedSyncRow } from '@/lib/domain/accounting/journal-verified-in-ledger'
 
 /**
- * Owner decision C - "Confirm in Xero" for an UNEARNED_REV_REVERSAL an operator settled as posted. Mounted only on those rows. The dialog
- * is a separate component mounted while open (useStepUpReauth needs a session provider; see SettleSyncRowControl).
+ * The audited "verified in ledger" action ("Confirm in Xero" / "Confirm in ledger"). Mounted on a journal row an operator settled as posted (an
+ * UNEARNED_REV_REVERSAL, an A2 / Group B batch journal, an Allocated Inventory or COGS reversal) and on an unfinished journal of a retired
+ * connector (`needsDocumentNumber`: it has no document yet, so the operator enters the one the ledger shows). `observed` is the row as this
+ * page shows it: the server refuses if it has moved. The dialog is a separate component mounted while open (useStepUpReauth needs a session
+ * provider; see SettleSyncRowControl).
  */
-export function ConfirmAssertedJournalControl({ syncLogId, onConfirmed }: { syncLogId: string; onConfirmed: () => void }) {
+export function ConfirmAssertedJournalControl({ syncLogId, observed, needsDocumentNumber = false, onConfirmed }: {
+  syncLogId: string
+  observed: ObservedSyncRow
+  needsDocumentNumber?: boolean
+  onConfirmed: () => void
+}) {
   const [open, setOpen] = useState(false)
   return (
     <>
@@ -28,28 +37,49 @@ export function ConfirmAssertedJournalControl({ syncLogId, onConfirmed }: { sync
         variant="ghost"
         size="sm"
         className="h-7 w-7 p-0"
-        title="Confirm in Xero: you opened this journal in Xero and it carries the unearned revenue amount. Releases a parked refund reversal and the daily-batch hold-out."
+        title="Confirm in Xero: you opened this journal in Xero and it carries the amount IMS queued. Counts the journal as checked in the ledger, and releases a refund's withheld reversal and the daily-batch hold-out."
         onClick={() => setOpen(true)}
       >
         <CheckCheck className="h-3 w-3" />
       </Button>
-      {open && <ConfirmDialog syncLogId={syncLogId} onClose={() => setOpen(false)} onConfirmed={onConfirmed} />}
+      {open && <ConfirmDialog syncLogId={syncLogId} observed={observed} needsDocumentNumber={needsDocumentNumber} onClose={() => setOpen(false)} onConfirmed={onConfirmed} />}
     </>
   )
 }
 
-function ConfirmDialog({ syncLogId, onClose, onConfirmed }: { syncLogId: string; onClose: () => void; onConfirmed: () => void }) {
+function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onConfirmed }: { syncLogId: string; observed: ObservedSyncRow; needsDocumentNumber: boolean; onClose: () => void; onConfirmed: () => void }) {
   const { promptReauth, stepUpDialog } = useStepUpReauth()
   const [amount, setAmount] = useState('')
   const [note, setNote] = useState('')
+  const [documentNumber, setDocumentNumber] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [withheld, setWithheld] = useState<Array<{ orderId: string; reason: string }>>([])
+  const [retryNote, setRetryNote] = useState<string | null>(null)
+
+  async function retryRelease(orderId: string) {
+    setBusy(true)
+    setRetryNote(null)
+    const run = () => retryWithheldRefundReleaseAction({ orderId })
+    try {
+      let result = await run()
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await run()
+      if (isFreshAuthFailure(result)) setRetryNote('Your session needs re-verifying to retry.')
+      else if (!result.success) setRetryNote(result.error)
+      else if (result.released.length > 0) { setRetryNote('Released: the Allocated Inventory credit was queued.'); setWithheld((current) => current.filter((entry) => entry.orderId !== orderId)); onConfirmed() }
+      else setRetryNote(result.stillWithheld.length > 0 ? `Still withheld: ${result.stillWithheld.map((entry) => entry.reason).join('; ')}` : 'Nothing withheld was found for this order.')
+    } catch {
+      setRetryNote('The server did not return a result. Reload and check the order before trying again.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function submit() {
     setBusy(true)
     setError(null)
-    const run = () => confirmAssertedUnearnedReversalAction({ syncLogId, amount: amount.trim(), note: note.trim() || null })
+    const run = () => confirmJournalVerifiedInLedgerAction({ syncLogId, observed, amount: amount.trim(), documentNumber: documentNumber.trim() || null, note: note.trim() || null })
     try {
       let result = await run()
       if (isFreshAuthFailure(result) && (await promptReauth())) result = await run()
@@ -57,8 +87,12 @@ function ConfirmDialog({ syncLogId, onClose, onConfirmed }: { syncLogId: string;
         setError('Your session needs re-verifying to record this.')
       } else if (result.success) {
         const parts = [result.alreadyConfirmed ? 'Already confirmed.' : 'Confirmed.']
-        if (result.released.length > 0) parts.push(`Released ${result.released.length} parked refund reversal(s): ${result.released.map((entry) => `£${entry.amount.toFixed(2)}`).join(', ')}.`)
-        if (result.stillParked.length > 0) parts.push(`Still parked: ${result.stillParked.map((entry) => entry.reason).join('; ')}.`)
+        if (result.releasedUnearned.length > 0) parts.push(`Released ${result.releasedUnearned.length} parked unearned revenue reversal(s): ${result.releasedUnearned.map((entry) => `£${entry.amount.toFixed(2)}`).join(', ')}.`)
+        if (result.releasedAllocation.length > 0) parts.push(`Raised the Allocated Inventory credit for ${result.releasedAllocation.length} fully refunded order(s).`)
+        if (result.stillWithheld.length > 0) {
+          parts.push('A fully refunded order is still withheld (listed below). It is released automatically once every journal it waits on is confirmed or has posted; the Retry release button below checks it again now.')
+          setWithheld(result.stillWithheld.map((entry) => ({ orderId: entry.orderId, reason: entry.reason })))
+        }
         setDone(parts.join(' '))
         onConfirmed()
       } else {
@@ -79,18 +113,26 @@ function ConfirmDialog({ syncLogId, onClose, onConfirmed }: { syncLogId: string;
           <DialogHeader>
             <DialogTitle>Confirm journal in Xero</DialogTitle>
             <DialogDescription>
-              An operator settled this unearned revenue reversal as posted by typing in a document id. IMS did not read the journal.
+              {needsDocumentNumber
+                ? 'This journal never posted from IMS: its connector is retired. IMS did not read the journal in the ledger.'
+                : 'An operator settled this journal as posted by typing in a document id. IMS did not read the journal.'}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-sm">
             <p className="text-xs text-muted-foreground">
-              Open the journal in Xero and enter the amount it debits to the unearned revenue account. It must equal the figure IMS queued
-              (otherwise it is refused: reconcile the journal first). This is your assertion and is logged against your account. It
-              releases the unearned revenue reversal a refund parked on this journal (re-checked against the open balance now) and lets the
-              daily batch resume the order.
+              Open the journal in Xero and enter the total it debits. It must equal the figure IMS queued
+              (otherwise it is refused: reconcile the journal first). This is your confirmation and is logged against your account. IMS then
+              counts the journal as checked in the ledger: it releases the unearned revenue reversal a refund parked on it, raises the Allocated
+              Inventory credit a fully refunded order withheld, lets the accounting of a refund finish, and lets the daily batch resume the order.
             </p>
+            {needsDocumentNumber && (
+              <div className="space-y-1">
+                <Label htmlFor="confirm-journal-document" className="text-xs">Document number in Xero</Label>
+                <Input id="confirm-journal-document" value={documentNumber} onChange={(e) => setDocumentNumber(e.target.value)} placeholder="e.g. the manual journal number" />
+              </div>
+            )}
             <div className="space-y-1">
-              <Label htmlFor="confirm-journal-amount" className="text-xs">Unearned revenue debit in Xero</Label>
+              <Label htmlFor="confirm-journal-amount" className="text-xs">Total debit in Xero</Label>
               <Input id="confirm-journal-amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" />
             </div>
             <div className="space-y-1">
@@ -99,10 +141,17 @@ function ConfirmDialog({ syncLogId, onClose, onConfirmed }: { syncLogId: string;
             </div>
             {error && <p className="text-xs text-destructive">{error}</p>}
             {done && <p className="text-xs font-medium">{done}</p>}
+            {withheld.map((entry) => (
+              <div key={entry.orderId} className="space-y-1 rounded border p-2 text-xs">
+                <p>{entry.reason}</p>
+                <Button variant="outline" size="sm" onClick={() => retryRelease(entry.orderId)} disabled={busy}>Retry release</Button>
+              </div>
+            ))}
+            {retryNote && <p className="text-xs">{retryNote}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>{done ? 'Close' : 'Cancel'}</Button>
-            <Button size="sm" onClick={submit} disabled={busy || !!done || amount.trim().length === 0}>
+            <Button size="sm" onClick={submit} disabled={busy || !!done || amount.trim().length === 0 || (needsDocumentNumber && documentNumber.trim().length === 0)}>
               {busy ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
               Confirm
             </Button>

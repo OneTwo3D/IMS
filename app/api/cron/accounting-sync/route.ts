@@ -35,15 +35,18 @@ export async function GET(request: Request) {
   const provisional = await reconcileProvisionalRefusals()
   if (provisional.error) sweepErrors.push(provisional.error)
   const provisionalPostingRefusals = provisional.refusals
+  // Withheld full refunds (an Allocated Inventory reversal waiting on journals an operator asserted): re-checked on every tick through the same gated, idempotent
+  // release, so one that was blocked by a still-queued journal, or whose release failed after the confirmation, is released once everything is confirmed. No connector call.
+  const withheldRefundRelease = await recheckWithheldRefunds(sweepErrors)
 
   // Dispatch to the active accounting connector
   if (await isIntegrationPluginEnabled('xero')) {
     const enabled = await db.setting.findUnique({ where: { key: 'xero_sync_enabled' } })
     if (enabled?.value !== 'true') {
-      return answer({ skipped: true, reason: 'Xero sync disabled', provisionalPostingRefusals })
+      return answer({ skipped: true, reason: 'Xero sync disabled', provisionalPostingRefusals, withheldRefundRelease })
     }
     if (!(await isAccountingConnectorConnected('xero'))) {
-      return answer({ skipped: true, reason: 'Xero not connected', provisionalPostingRefusals })
+      return answer({ skipped: true, reason: 'Xero not connected', provisionalPostingRefusals, withheldRefundRelease })
     }
     // audit-grob: drain the landed-cost adjustment-journal backstop FIRST so any
     // journals lost to a crash are re-queued (into AccountingSyncLog) in time for
@@ -78,7 +81,7 @@ export async function GET(request: Request) {
       console.error('accounting-sync cron: credit-note allocation re-enqueue sweep failed', reenqueueError)
       sweepErrors.push(`Credit-note allocation re-enqueue sweep failed: ${failureText(reenqueueError)}`)
     }
-    const body = { ...result, backReferenceRepair, creditNoteAllocationReenqueue, landedCostJournalOutbox, provisionalPostingRefusals }
+    const body = { ...result, backReferenceRepair, creditNoteAllocationReenqueue, landedCostJournalOutbox, provisionalPostingRefusals, withheldRefundRelease }
     return answer(body)
   }
 
@@ -88,7 +91,7 @@ export async function GET(request: Request) {
   // live document. The prerequisites for sweeping another connector's rows are POST-TIME
   // AUTHORIZATION (o3d-8prh) and ORIGIN PROPAGATION.
 
-  return answer({ skipped: true, reason: 'No accounting plugin enabled', provisionalPostingRefusals })
+  return answer({ skipped: true, reason: 'No accounting plugin enabled', provisionalPostingRefusals, withheldRefundRelease })
 }
 
 // audit-grob: drain the landed-cost adjustment-journal backstop. Called only from
@@ -109,6 +112,17 @@ async function drainLandedCostJournalOutbox(sweepErrors: string[]): Promise<Awai
 // o3d-j625 r10: replay the refusals that could not take their posting key inside a caller's
 // transaction. Never allowed to fail the tick — a drain outage must not stop the sync queue — and a
 // failure leaves the claims PENDING, which the exception inbox surfaces past its grace.
+async function recheckWithheldRefunds(sweepErrors: string[]): Promise<{ orders: number; released: number; stillWithheld: number } | undefined> {
+  try {
+    const { sweepWithheldFullRefunds } = await import('@/lib/domain/sales/refund-allocation-release')
+    return await sweepWithheldFullRefunds(db)
+  } catch (recheckError) {
+    console.error('accounting-sync cron: withheld refund release re-check failed', recheckError)
+    sweepErrors.push(`Withheld refund release re-check failed: ${failureText(recheckError)}`)
+    return undefined
+  }
+}
+
 async function reconcileProvisionalRefusals(): Promise<{ refusals?: Awaited<ReturnType<typeof import('@/lib/domain/accounting/posting-refusal-reconcile')['reconcileProvisionalPostingRefusals']>>; error?: string }> {
   try {
     const { reconcileProvisionalPostingRefusals } = await import('@/lib/domain/accounting/posting-refusal-reconcile')

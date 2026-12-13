@@ -4248,6 +4248,15 @@ model AccountingJournalConfirmation {
   confirmedByUserId String   @map("confirmed_by_user_id")
   confirmedAt       DateTime @default(now()) @map("confirmed_at")
   note              String?
+  /// What was confirmed. ASSERTED_JOURNAL (the default, and every row written before this column): an operator-asserted journal confirmed in the ledger, which
+  /// releases what was parked on it and leaves the sync row's standing alone. LEDGER_VERIFIED: the audited "verified in ledger" action, which ALSO moved the sync row
+  /// to settlementBasis OPERATOR_CONFIRMED in the same statement-set, so ledgerStanding reads it as a ledger fact (lib/domain/accounting/journal-verified-in-ledger.ts).
+  kind              String   @default("ASSERTED_JOURNAL")
+  /// The ledger document number the operator read the journal under (LEDGER_VERIFIED only; required when the sync row had no document id yet).
+  documentNumber    String?  @map("document_number")
+  /// The sync row as the operator saw it (LEDGER_VERIFIED only): the status and basis it was in before the action moved it.
+  priorStatus       String?  @map("prior_status")
+  priorSettlementBasis String? @map("prior_settlement_basis")
 
   @@map("accounting_journal_confirmations")
 }

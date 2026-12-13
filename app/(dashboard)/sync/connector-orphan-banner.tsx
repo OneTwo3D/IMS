@@ -12,6 +12,7 @@ import { describeDocumentIdClaim, describeLedgerStanding } from '@/lib/domain/ac
 import { resolveConnectorOrphanBannerState } from '@/lib/domain/accounting/stranded-sync-visibility'
 import { observeServerRender } from '@/lib/domain/accounting/server-render-marker'
 import { SettleSyncRowControl } from './settle-sync-row-control'
+import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-control'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 
@@ -348,6 +349,14 @@ export function ConnectorOrphanBanner({
                             caveat={row.settlementCaveat}
                             onSettled={() => router.refresh()}
                           />
+                          {row.confirmInLedger && (
+                            <ConfirmAssertedJournalControl
+                              syncLogId={row.id}
+                              observed={{ status: row.status, attemptRevision: row.attemptRevision, externalTransactionId: row.externalTransactionId, settlementBasis: row.settlementBasis }}
+                              needsDocumentNumber
+                              onConfirmed={() => router.refresh()}
+                            />
+                          )}
                         </td>
                       </tr>
                     ))}

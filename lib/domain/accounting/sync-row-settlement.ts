@@ -319,8 +319,21 @@ export const VERIFIED_ABSENT_SETTLEMENT_BASIS = 'VERIFIED_ABSENT'
  */
 export const HELD_SHADOW_SETTLEMENT_BASIS = 'HELD_SHADOW'
 
+/**
+ * THE BASIS OF A JOURNAL ROW AN OPERATOR CHECKED IN THE LEDGER, ON THE RECORD (the audited "verified in ledger" action).
+ *
+ * Written by exactly one writer (`confirmJournalVerifiedInLedger`, lib/domain/accounting/journal-verified-in-ledger.ts), only over a
+ * journal-type row (JOURNAL_PAYLOAD_SYNC_TYPES) and only together with an AccountingJournalConfirmation row that names who, when, the
+ * amount the operator read off the journal and the Xero document number. It is NOT OPERATOR_ASSERTION: that is a typed id nobody has
+ * checked; this is a typed id plus a stated amount that equals the journal IMS queued, recorded against a person. It is not a connector
+ * confirmation either (IMS still never read the journal), which is why it has its own word. Valid only on a SYNCED row that names a
+ * document (ledger-standing.ts row 3b); on any other shape it reads UNKNOWN.
+ */
+export const OPERATOR_CONFIRMED_SETTLEMENT_BASIS = 'OPERATOR_CONFIRMED'
+
 export type SettlementBasis =
   | 'CONNECTOR_CONFIRMED'
+  | 'OPERATOR_CONFIRMED'
   | 'OPERATOR_ASSERTION'
   | 'OPERATOR_RELEASE'
   | 'VERIFIED_REVERSAL'
@@ -347,7 +360,13 @@ export function settlementBasisOf(settlementBasis: string | null | undefined): S
   if (settlementBasis === VERIFIED_REVERSAL_SETTLEMENT_BASIS) return 'VERIFIED_REVERSAL'
   if (settlementBasis === VERIFIED_ABSENT_SETTLEMENT_BASIS) return 'VERIFIED_ABSENT'
   if (settlementBasis === HELD_SHADOW_SETTLEMENT_BASIS) return 'HELD_SHADOW'
+  if (settlementBasis === OPERATOR_CONFIRMED_SETTLEMENT_BASIS) return 'OPERATOR_CONFIRMED'
   return 'UNKNOWN'
+}
+
+/** Whether an operator checked this journal row in the ledger on the record (see OPERATOR_CONFIRMED_SETTLEMENT_BASIS). */
+export function isOperatorConfirmedSettlement(settlementBasis: string | null | undefined): boolean {
+  return settlementBasisOf(settlementBasis) === 'OPERATOR_CONFIRMED'
 }
 
 export function isOperatorAssertedSettlement(settlementBasis: string | null | undefined): boolean {

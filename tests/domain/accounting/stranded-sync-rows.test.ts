@@ -182,7 +182,7 @@ test('the described row now carries its settlement affordance — o3d-osl8 item 
   // explanation, reads as "there is nothing to do here".
   const row = stranded() as Record<string, unknown>
   assert.deepEqual(Object.keys(row).sort(), [
-    'abandonedBeforeRemoteCall', 'ageDays', 'attemptRevision', 'connector', 'createdAt', 'errorMessage', 'externalTransactionId',
+    'abandonedBeforeRemoteCall', 'ageDays', 'attemptRevision', 'confirmInLedger', 'connector', 'createdAt', 'errorMessage', 'externalTransactionId',
     'id', 'notSettleableReason', 'referenceId', 'referenceType', 'requiresAttemptAdoption', 'settleable',
     'settleableOutcomes', 'settlementBasis', 'settlementCaveat', 'status', 'type',
   ])

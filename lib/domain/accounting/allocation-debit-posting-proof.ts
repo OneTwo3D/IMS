@@ -126,13 +126,14 @@ export function isAssertedJournalRefusal(reason: string): boolean {
 }
 
 /**
- * o3d-3la07 - WHAT AN OPERATOR CAN DO TODAY about a refund withheld on an operator-asserted journal.
+ * o3d-3la07 - WHAT AN OPERATOR CAN DO about a refund withheld on an operator-asserted journal.
  *
- * There is no supported action that records confirmed amount evidence for an asserted journal or clears the
- * withheld reversal (filed as a bead with the options). Until one exists the finding is LOUD (a critical
- * accounting invariant, `sales_order_refund_allocation_basis_unresolved`, plus a WARNING ActivityLog row at the
- * moment of the refusal) and the reversal is raised by hand. Said exactly, because on a FULL refund there is no
- * "next refund" that could resolve it.
+ * The action is "Confirm in ledger" on the Sync page (`confirmJournalVerifiedInLedgerAction`): the operator opens the journal in the ledger and
+ * enters the amount it carries; IMS then reads the journal as checked on the record. For a FULL refund (no later refund could resolve it) IMS
+ * raises the order's whole open Allocated Inventory credit itself, capped at the open balance and once (`releaseWithheldFullRefundAllocationReversals`),
+ * and clears the finding. For a PARTIAL refund IMS does not raise this refund's credit: the order's own later close, cancel, full refund or unwind
+ * reverses the whole open debit, which now proves. The finding is also LOUD (a critical accounting invariant,
+ * `sales_order_refund_allocation_basis_unresolved`, plus a WARNING ActivityLog row at the moment of the refusal).
  */
 /**
  * THE OPEN ALLOCATED-INVENTORY BALANCE: the A2 debit that is PROVED (or, for the remedy text, RECORDED) less the
@@ -177,35 +178,36 @@ export function assertedJournalRemedy(params: {
   /** The recorded A2 debit, the relief already credited, and their difference; null when it cannot be established. */
   openBalance: OpenBalanceFigures | null
 }): string {
-  const tail =
-    'The IMS has no screen yet that records that credit or clears this finding, and checking the journal does not change what the IMS stored, ' +
-    'so a later refund does not resolve it: the finding stays listed under the critical accounting finding sales_order_refund_allocation_basis_unresolved'
   const ob = params.openBalance
   const balanceText = ob
     ? `open A2 balance £${ob.open.toFixed(2)} (recorded debit £${ob.recordedDebit.toFixed(2)} less relief already credited £${ob.relieved.toFixed(2)})`
     : null
+  const confirmStep = 'open the journal in Xero, then on the Sync page use "Confirm in ledger" on that journal (its document id shows as "asserted") and enter the amount it carries'
   if (params.full) {
-    // A FULL refund closes both batch windows for ever: the whole open balance is what is stranded.
-    return ob
-      ? withLedgerCheck('WHAT TO DO TODAY: confirm the journal in Xero, then raise the Allocated Inventory credit for this order by hand in Xero ' +
-        `(DR Inventory / CR Allocated Inventory £${ob.open.toFixed(2)}: the ${balanceText}; do not credit more than the open balance).${DEDUCT} ` + tail)
-      : withLedgerCheck('WHAT TO DO TODAY: confirm the journal in Xero, then raise the Allocated Inventory credit for this order by hand ' +
-        'in Xero (DR Inventory / CR Allocated Inventory for the amount still open: the recorded A2 debit less relief already credited; the open balance could not be established here, so none is given).' + DEDUCT + ' ' + tail)
+    // A FULL refund closes both batch windows for ever: no later refund resolves it. Confirming raises the whole open credit, once.
+    return 'WHAT TO DO: ' + confirmStep + '. IMS then credits Allocated Inventory for this order itself (DR Inventory / CR Allocated Inventory'
+      + (ob ? `, the ${balanceText}` : ', for the amount still open')
+      + '; capped at the open balance and raised once) and clears this finding. Do NOT credit it by hand as well: it would be credited twice. '
+      + 'If the journal that withheld this refund is not the only one resting on an operator\'s assertion, confirm each of them; the credit is raised when the last one is. '
+      + 'The finding stays listed under the critical accounting finding sales_order_refund_allocation_basis_unresolved until then'
   }
-  // A PARTIAL refund: the rest of the order's A2 debit belongs to units the customer still holds.
+  // A PARTIAL refund: the rest of the order's A2 debit belongs to units the customer still holds, so IMS does not raise this refund's credit itself.
+  const partialTail = 'Confirming the journal ("Confirm in ledger" on the Sync page: open it in Xero and enter the amount it carries) is what lets IMS count it; IMS does not raise this partial refund\'s credit itself. '
+    + 'The order\'s own later close, cancel, full refund or revenue unwind reverses the whole open debit, which then proves, and that later reversal does not know about a credit raised by hand. '
+    + 'The finding stays listed under the critical accounting finding sales_order_refund_allocation_basis_unresolved until the order is resolved'
   if (ob && params.withheldAmount !== null && params.withheldAmount > 0.005) {
     const credit = Math.min(params.withheldAmount, ob.open)
     return (
-      withLedgerCheck('WHAT TO DO TODAY: confirm the journal in Xero, then raise the Allocated Inventory credit for the REFUNDED UNITS ONLY. ' +
+      withLedgerCheck('WHAT TO DO: ' + confirmStep + '. Only if you must credit this refund\'s units before the order is resolved, raise the Allocated Inventory credit for the REFUNDED UNITS ONLY. ' +
       `Refunded units value £${params.withheldAmount.toFixed(2)}; ${balanceText}; credit the LESSER: DR Inventory / CR Allocated Inventory £${credit.toFixed(2)}. ` +
       "Do NOT credit more than the open balance and do NOT credit anything else: the rest of this order's A2 debit covers units the customer still holds and comes out when they are dispatched or refunded." +
-      DEDUCT + ' ' + tail)
+      DEDUCT + ' ' + partialTail)
     )
   }
   return (
-    withLedgerCheck('WHAT TO DO TODAY: confirm the journal in Xero and reconcile the Allocated Inventory for the REFUNDED UNITS ONLY in Xero. ' +
+    withLedgerCheck('WHAT TO DO: ' + confirmStep + '. Only if you must credit this refund\'s units before the order is resolved, reconcile the Allocated Inventory for the REFUNDED UNITS ONLY in Xero. ' +
     'The IMS could not establish the figure for this refund, so none is given: work it out from the refunded lines and the order\'s open A2 balance (recorded debit less relief already credited), credit the lesser, and do NOT credit the order\'s whole A2 debit ' +
-    '(the rest covers units the customer still holds).' + DEDUCT + ' ' + tail)
+    '(the rest covers units the customer still holds).' + DEDUCT + ' ' + partialTail)
   )
 }
 
