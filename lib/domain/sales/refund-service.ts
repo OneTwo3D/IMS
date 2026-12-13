@@ -3364,13 +3364,15 @@ async function stageRefundAccountingReversals(
     // So an unprovable basis is reported as one, in the proof's own words, which name the recorded
     // figure for the human who has to go and post it by hand. `none` (a recorded £0.00) stays a
     // non-refusal: that is POSITIVE evidence there is nothing to reverse, not an absence of evidence.
-    if (basis.kind === 'refused' || basis.kind === 'unattributed') allocationBasisUnresolved = basis.reason
-    if (!allocationBasisUnresolved) {
-      // o3d-0i5y r12: the reversal relief refuses on the same terms as the other two. It is last
-      // only because it is the newest source; the order of the three carries no meaning beyond
-      // which reason an operator is shown first.
-      allocationBasisUnresolved = groupBReliefUnresolved ?? priorRefundReliefUnresolved ?? allocationReversalReliefUnresolved
-    }
+    // EVERY blocking reason is recorded, not only the first: a note that kept just the A2 reason hid a Group B / prior-refund / reversal relief that
+    // also refused, so the release (which re-reads this note) could pass on the A2 confirmation alone and net the unproved relief.
+    const blockingReasons = [
+      basis.kind === 'refused' || basis.kind === 'unattributed' ? basis.reason : null,
+      groupBReliefUnresolved,
+      priorRefundReliefUnresolved,
+      allocationReversalReliefUnresolved,
+    ].filter((reason): reason is string => !!reason)
+    allocationBasisUnresolved = blockingReasons.length > 0 ? [...new Set(blockingReasons)].join(' | ALSO: ') : null
     // o3d-3la07: a reversal withheld because a journal rests on an operator's assertion has no supported
     // resolving action yet; the note below carries the exact manual steps (assertedJournalRemedy), worded
     // for a FULL refund (the whole open balance) or a PARTIAL one (only what this refund withheld).
