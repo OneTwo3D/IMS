@@ -180,7 +180,7 @@ test('[db] a partial write-off takes the units from the END of the cost snapshot
     assert.equal(one.journalAmount, '20.00')
 
     // 2 left: the first unit (10) and one at 20. An arrival of both closes the document and clears what is left of the 50: 30.
-    const arrival = await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 2, arrivedAt: NOW, accounting: LIVE })
+    const arrival = await arriveParcel(tx, fx, 2, LIVE)
     assert.equal(arrival.matchedQty.toFixed(0), '2')
     const doc = await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })
     assert.equal(doc.status, 'RECEIVED')
@@ -285,6 +285,13 @@ async function restockRow(tx: Tx, fx: Fx, row: { id: string; qty: Prisma.Decimal
   const rows = receipt.expectationIds.length > 0 ? receipt.rows : [{ productId: fx.product.id, qty }]
   await applyReturnInboundStockTx(tx, { referenceType: 'WmsReturnsInbox', referenceId: row.id, warehouseId, rows, note: 'Mintsoft return restock' })
   await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', warehouseId, resolvedAt: NOW } })
+  return receipt
+}
+/** A logged parcel of `qty` arrives and is restocked, the way the returns-inbox restock does it: the arrival clears only what the shared ledger assigns to THIS row. */
+async function arriveParcel(tx: Tx, fx: Fx, qty: number, accounting: typeof LIVE | typeof OFF = LIVE) {
+  const row = await logRow(tx, fx, qty)
+  const receipt = await receiveReturnAgainstExpectationsTx(tx, { inboxId: row.id, orderId: fx.orderId, productId: fx.product.id, qty, arrivedAt: NOW, accounting })
+  await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { status: 'RESTOCKED', resolvedAt: NOW } })
   return receipt
 }
 const panelRow = async (tx: Tx, expectationId: string) => (await listReturnsInTransit(tx, { now: NOW, includeProven: true })).rows.find((row) => row.expectationId === expectationId)
@@ -484,7 +491,7 @@ test('[db] MIXED: an arrival whose own journal was not posted (stock receipt jou
     const fx = await seed(tx)
     // The arrival's journal type is switched off: the arrival is accepted, nothing is journalled, nothing is cleared.
     await withCommittedSetting('xero_sync_stock_receipt', 'off', async () => {
-      await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: LIVE })
+      await arriveParcel(tx, fx, 1, LIVE)
     })
     assert.equal((await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })).transitClearedAmount.toFixed(2), '0.00')
     assert.equal((await receiptJournals(tx)).length, 0)
@@ -507,7 +514,7 @@ test('[db] MIXED: a write-off whose journal was held back, then an arrival that 
     // The state a held-back (shadowed) write-off journal leaves: the unit is written off, nothing journalled.
     await tx.returnExpectationLine.update({ where: { id: fx.lineId }, data: { qtyWrittenOff: new Prisma.Decimal('1') } })
     await tx.returnExpectation.update({ where: { id: fx.expectationId }, data: { status: 'PARTIALLY_WRITTEN_OFF' } })
-    await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 2, arrivedAt: NOW, accounting: LIVE })
+    await arriveParcel(tx, fx, 2, LIVE)
     const doc = await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })
     assert.equal(doc.status, 'RECEIVED')
     assert.equal(doc.transitClearedAmount.toFixed(2), '20.00', 'Inventory gets the two arrived units, not the written-off one')
@@ -555,10 +562,10 @@ test('[db] an arrival that closes the document but cannot journal the written-of
     // One unit was written off earlier without a journal (a held-back write-off); one unit arrives and is journalled; the last unit arrives while the writer is held.
     await tx.returnExpectationLine.update({ where: { id: fx.lineId }, data: { qtyWrittenOff: new Prisma.Decimal('1') } })
     await tx.returnExpectation.update({ where: { id: fx.expectationId }, data: { status: 'PARTIALLY_WRITTEN_OFF' } })
-    await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: LIVE })
+    await arriveParcel(tx, fx, 1, LIVE)
     assert.equal(await transitNet(tx, fx), 20, 'the first arrival cleared 10 to Inventory')
     await withProducerHold(async () => {
-      await receiveReturnAgainstExpectationsTx(tx, { inboxId: randomUUID(), orderId: fx.orderId, productId: fx.product.id, qty: 1, arrivedAt: NOW, accounting: LIVE })
+      await arriveParcel(tx, fx, 1, LIVE)
     })
     assert.equal((await tx.returnExpectation.findUniqueOrThrow({ where: { id: fx.expectationId } })).status, 'RECEIVED')
     assert.equal(await transitNet(tx, fx), 20, 'nothing was journalled for the last arrival or the written-off unit, so the sub-ledger still shows both open, as the GL does')
@@ -735,20 +742,20 @@ test('[db] M2: a row the operator resolved WITHOUT a restock (replaced / refunde
   })
 })
 
-test('[db] rules (a)/(b) through the booking path: an ERASED restocked row booked into quarantine proves units the document line has not taken; the same row booked into an ordinary warehouse proves nothing', { skip }, async () => {
+test('[db] an ERASED restocked row is no parcel for an open line, whatever warehouse it was booked into: erasure leaves the unit unproven (hold, never release)', { skip }, async () => {
   await withRollback(async (tx) => {
     const quarantine = await mkWarehouse(tx, { type: 'QUARANTINE', name: 'Quarantine' })
     const ordinary = await mkWarehouse(tx, { name: 'Main' })
-    for (const [warehouseId, expected] of [[quarantine, '1'], [ordinary, '0']] as const) {
+    for (const warehouseId of [quarantine, ordinary]) {
       const fx = await seed(tx, { qty: 2 })
       await ageDoc(tx, fx.expectationId, 10)
       const row = await logRow(tx, fx, 1)
       await restockRow(tx, fx, row, warehouseId)
-      // Isolate the booking path: the document line forgets it took the unit, and the log line is erased.
+      // Isolate the open line: the document line forgets it took the unit, and the log line is erased.
       await tx.returnExpectationLine.update({ where: { id: fx.lineId }, data: { qtyReceived: new Prisma.Decimal('0') } })
       await tx.returnExpectation.update({ where: { id: fx.expectationId }, data: { status: 'IN_TRANSIT' } })
       await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { erasedAt: new Date() } })
-      assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), expected)
+      assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '0')
     }
   })
 })

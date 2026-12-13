@@ -89,9 +89,12 @@ async function seed(tx: Tx, options: { refunds?: number } = {}) {
 const OFF = { connector: null, syncEnabled: false } as const
 
 async function arrive(tx: Tx, fx: { orderId: string; product: { id: string }; warehouseId: string }, qty: number) {
-  const inboxId = randomUUID()
+  // The parcel is a real logged returns-inbox row: the arrival clears only the units the shared parcel ledger assigns to it.
+  const inboxId = (await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `RXA-${randomUUID()}`, orderId: fx.orderId, productId: fx.product.id, qty: new Prisma.Decimal(String(qty)), receivedAt: new Date('2026-11-03T10:00:00Z') }, select: { id: true } })).id as string
   const result = await receiveReturnAgainstExpectationsTx(tx, { inboxId, orderId: fx.orderId, productId: fx.product.id, qty, arrivedAt: new Date('2026-11-03T10:00:00Z'), accounting: OFF })
   await applyReturnInboundStockTx(tx, { referenceType: 'WmsReturnsInbox', referenceId: inboxId, warehouseId: fx.warehouseId, rows: result.rows, note: 'test' })
+  // What the returns-inbox restock does once the booking is made: the row is RESTOCKED.
+  await tx.wmsReturnsInbox.update({ where: { id: inboxId }, data: { status: 'RESTOCKED', resolvedAt: new Date() } })
   return result
 }
 

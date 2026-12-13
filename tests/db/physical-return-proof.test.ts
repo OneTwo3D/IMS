@@ -53,6 +53,18 @@ async function seed(env: Awaited<ReturnType<typeof load>>) {
 
 type Fx = Awaited<ReturnType<typeof seed>>
 
+/** A restock-at-once refund of `qty` units of `productId` booked into `warehouseId` (what refund-service writes with the returns-in-transit switch OFF). */
+async function restockAtOnce(env: Awaited<ReturnType<typeof load>>, fx: Fx, n: string, warehouseId: string, qty = 1, createdAt = new Date(Date.now() - 86_400_000), productId = fx.pA) {
+  const { db, Prisma } = env
+  const D = (v: string) => new Prisma.Decimal(v)
+  const refund = await db.salesOrderRefund.create({
+    data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-${n}-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: warehouseId, createdAt, lines: { create: [{ productId, description: 'line', qty: D(String(qty)), unitPriceBase: D('10'), totalBase: D('10') }] } },
+    select: { id: true },
+  })
+  await db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId, toWarehouseId: warehouseId, qty: D(String(qty)), referenceType: 'SalesOrderRefund', referenceId: refund.id } })
+  return refund.id as string
+}
+
 async function cleanup(env: Awaited<ReturnType<typeof load>>, fx: Fx) {
   const { db } = env
   await db.stockMovement.deleteMany({ where: { referenceType: 'SalesOrderRefund', productId: { in: [fx.pA, fx.pB] } } })
@@ -69,7 +81,8 @@ test('[db] refund alone proves nothing: no booking and no logged return leaves t
   const env = await load()
   const fx = await seed(env)
   t.after(() => cleanup(env, fx))
-  const split = await env.proof.splitReturnedProductsByProof(env.db, { orderId: fx.orderId, warehouseId: null, productIds: [fx.pA] })
+  const refundId = await restockAtOnce(env, fx, 'alone', fx.standard)
+  const split = await env.proof.splitReturnedProductsByProof(env.db, { orderId: fx.orderId, warehouseId: null, productIds: [fx.pA], quantities: new Map([[fx.pA, 1]]), refundId })
   assert.deepEqual(split.unproven, [fx.pA])
   assert.equal(split.proven.size, 0)
 })
@@ -79,7 +92,8 @@ test('[db] quarantine booking proves, a Restock-TYPE warehouse proves, a warehou
   const fx = await seed(env)
   t.after(() => cleanup(env, fx))
   const { proof } = env
-  const split = (warehouseId: string) => proof.splitReturnedProductsByProof(env.db, { orderId: fx.orderId, warehouseId, productIds: [fx.pA] })
+  const refundId = await restockAtOnce(env, fx, 'wh', fx.standard)
+  const split = (warehouseId: string) => proof.splitReturnedProductsByProof(env.db, { orderId: fx.orderId, warehouseId, productIds: [fx.pA], quantities: new Map([[fx.pA, 1]]), refundId })
 
   assert.equal((await split(fx.quarantine)).proven.get(fx.pA), 'quarantine_booking')
   assert.equal((await split(fx.restockTyped)).proven.get(fx.pA), 'restock_warehouse_booking')
@@ -97,11 +111,13 @@ test('[db] a logged Mintsoft return proves the product it names, only for that o
   await row('dismissed', { status: 'DISMISSED' })
   await row('erased', { erasedAt: new Date() })
   await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-other-order`, orderId: null, productId: fx.pA, qty: 1 } })
-  let split = await proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId: fx.standard, productIds: [fx.pA, fx.pB] })
+  const refundId = await restockAtOnce(env, fx, 'log', fx.standard, 1, undefined, fx.pA)
+  const judgeBoth = () => proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId: fx.standard, productIds: [fx.pA, fx.pB], quantities: new Map([[fx.pA, 1], [fx.pB, 1]]), refundId })
+  let split = await judgeBoth()
   assert.deepEqual(split.unproven.sort(), [fx.pA, fx.pB].sort(), 'dismissed, erased and other-order rows are not a Fulfillable return for this order')
 
   await row('live', { status: 'RESTOCKED' })
-  split = await proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId: fx.standard, productIds: [fx.pA, fx.pB] })
+  split = await judgeBoth()
   assert.equal(split.proven.get(fx.pA), 'wms_return_logged')
   assert.deepEqual(split.unproven, [fx.pB], 'the other product has no return logged')
 })
@@ -111,7 +127,8 @@ test('[db] backorder allocation after a refund return ignores unproven products 
   const fx = await seed(env)
   t.after(() => cleanup(env, fx))
   const { db, alloc } = env
-  const run = (warehouseId: string | null, productIds: string[]) => alloc.allocateBackordersForRefundReturn({ orderId: fx.orderId, orderRef: 'PRF', warehouseId, productIds, referenceLabel: 'test' })
+  const refundId = await restockAtOnce(env, fx, 'alloc', fx.standard)
+  const run = (warehouseId: string | null, productIds: string[]) => alloc.allocateBackordersForRefundReturn({ orderId: fx.orderId, orderRef: 'PRF', warehouseId, productIds, quantities: new Map(productIds.map((id) => [id, 1])), refundId, referenceLabel: 'test' })
 
   allocatorCalls.length = 0
   const held = await run(fx.standard, [fx.pA])
@@ -160,11 +177,15 @@ test('[db] QUANTITY-AWARE: one logged return of 1 unit proves ONE refunded unit;
   assert.deepEqual(held, { allocatedFor: [], held: [fx.pA] })
   assert.equal(allocatorCalls.length, 0)
 
-  // A second logged unit covers the later refund; a refund booked into quarantine leaves the log alone.
+  // A second logged unit covers the later refund.
   await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-q2`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
   assert.deepEqual((await judge(r2.id, 1)).unproven, [])
+  // #1441 M2: a refund booked into QUARANTINE is proven by its booking, but it still USES UP the earliest parcel: it never frees it for another refund.
   await db.salesOrderRefund.update({ where: { id: r1.id }, data: { returnWarehouseId: fx.quarantine } })
-  assert.deepEqual((await judge(r2.id, 2)).unproven, [], 'r1 was proven by its own quarantine booking: both logged units are free for r2')
+  await db.stockMovement.updateMany({ where: { referenceId: r1.id }, data: { toWarehouseId: fx.quarantine } })
+  assert.equal((await judge(r1.id, 1, fx.quarantine)).proven.get(fx.pA), 'quarantine_booking')
+  assert.deepEqual((await judge(r2.id, 1)).unproven, [], 'one parcel is the quarantine refund\'s, the other is r2\'s')
+  assert.deepEqual((await judge(r2.id, 2)).unproven, [fx.pA], 'both parcels cannot be r2\'s: the quarantine refund took one')
 })
 
 test('[db] KIT refunds: an earlier kit refund releases its COMPONENT units from the log, so one logged component return does not prove every later kit refund', { skip }, async (t) => {

@@ -317,10 +317,13 @@ for (const mixed of [false, true]) {
       // The arrival: the refund's journal is a queued row on the recorded key, so the arrival clears the WHOLE transit debit into Inventory.
       await rig.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'SYNCED', referenceType: 'SalesOrderRefund', referenceId: refund.createdRefund.id, payload: { _idempotencyKey: expectation.transitJournalKey, ...sync.payload } as never } })
       const receipt = await import('@/lib/domain/sales/return-expectation-receipt')
-      const inboxId = randomUUID()
       await rig.db.$transaction(async (tx) => {
+        // The parcels are logged returns-inbox rows: the arrival clears only the document units the shared parcel ledger assigned to the arriving row.
+        const logParcel = async (productId: string) => (await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `WRC-${randomUUID()}`, orderId: fx!.orderId, productId, qty: 1 }, select: { id: true } })).id
+        const inboxId = await logParcel(fx!.warranty.productId)
+        const paidInboxId = mixed ? await logParcel(fx!.paid!.productId) : null
         const result = await receipt.receiveReturnAgainstExpectationsTx(tx, { inboxId, orderId: fx!.orderId, productId: fx!.warranty.productId, qty: 1, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } })
-        const arrivedPaid = mixed ? await receipt.receiveReturnAgainstExpectationsTx(tx, { inboxId: `${inboxId}-b`, orderId: fx!.orderId, productId: fx!.paid!.productId, qty: 1, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } }) : null
+        const arrivedPaid = mixed ? await receipt.receiveReturnAgainstExpectationsTx(tx, { inboxId: paidInboxId!, orderId: fx!.orderId, productId: fx!.paid!.productId, qty: 1, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } }) : null
         assert.ok(result.matchedQty.gt(0) || arrivedPaid?.matchedQty.gt(0))
       }, { timeout: 60000 })
       const after = await rig.db.transitSubledgerMovement.findMany({ where: { sourceRef: refund.createdRefund.id } })
