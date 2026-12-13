@@ -13,6 +13,7 @@
  *   Per-shipment, with FIFO cost layer consumption.
  */
 
+import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { completedOrderStillHoldsUndispatched } from '@/lib/domain/sales/completed-order-leftovers'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
@@ -115,6 +116,8 @@ import {
   UNEARNED_REVERSAL_NETTING_WHERE,
   countedUnearnedReversalRows,
   describeUnearnedReversalReport,
+  describeHeldOutAssertedUnearned,
+  heldOutAssertedUnearnedRows,
   sumPostedUnearnedReversal,
   durableUnearnedReversalTopUp,
   unreadableUnearnedReversalRows,
@@ -2598,6 +2601,31 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         // recorded further down), so shipmentJournalDate stays null and a later run picks them up once the reversal is readable, exactly
         // once. Recognising 0 and stamping the shipment journaled would strand the deferral for good.
         if (unreadableUnearnedReversals.length > 0) continue
+        // Owner decision C (replaces the M5 report-only behaviour for these rows): an order whose netting COUNTS an operator-asserted
+        // reversal that nobody has confirmed in the ledger is HELD OUT, the same way as an unreadable one. Resumes on the first run
+        // after an operator confirms the journal (app/actions/accounting-journal-confirmation.ts).
+        const orderStandingRows = reversalStandingRowsByOrder.get(orderId) ?? []
+        const heldOutAsserted = heldOutAssertedUnearnedRows(
+          orderStandingRows,
+          await loadConfirmedJournalIds(tx, unearnedStanding.assertedCounted),
+          settings.xero_unearned_revenue_account,
+        )
+        if (heldOutAsserted.length > 0) {
+          await logActivity({
+            entityType: 'SALES_ORDER',
+            entityId: orderId,
+            action: 'daily_batch_trueup_held_out_asserted_unearned_reversal',
+            tag: 'sync',
+            level: 'WARNING',
+            description: describeHeldOutAssertedUnearned(
+              firstShipment.order.orderNumber ?? firstShipment.order.externalOrderNumber ?? orderId.slice(0, 8),
+              heldOutAsserted,
+            ),
+            metadata: { orderId, heldOutSyncLogIds: heldOutAsserted.map((row) => row.id) },
+            resolveUser: false,
+          }).catch(() => { /* a report that cannot be written must not change what the batch posts */ })
+          continue
+        }
         const remainingDeferred = round2(Math.max(0, deferredBase - recognizedPreviously - postedUnearnedReversal - Number(firstShipment.order.revenueDeferralUnwoundAmount ?? 0)))
         let runningRevenue = 0
 

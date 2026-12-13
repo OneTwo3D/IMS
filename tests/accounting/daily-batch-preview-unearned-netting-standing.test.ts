@@ -23,6 +23,7 @@ import { createSyncLogStore, matchesWhere, syncLogRow, type SyncLogRow } from '@
 const BATCH_DAY = '2026-07-20'
 
 let store = createSyncLogStore([])
+let confirmedIds: string[] = []
 const nettingWheres: Array<Record<string, unknown>> = []
 
 const SHIPMENT = {
@@ -65,6 +66,9 @@ mock.module('@/lib/db', {
       shipment: { findMany: async () => [SHIPMENT] },
       salesOrderRefund: { findMany: async () => [] },
       costLayer: { findMany: async () => [] },
+      accountingJournalConfirmation: {
+        findMany: async ({ where }: { where: { syncLogId: { in: string[] } } }) => confirmedIds.filter((id) => where.syncLogId.in.includes(id)).map((syncLogId) => ({ syncLogId })),
+      },
       accountingSyncLog: {
         findMany: async ({ where }: { where?: Record<string, unknown> } = {}) => {
           nettingWheres.push(where as Record<string, unknown>)
@@ -105,10 +109,10 @@ function reversalRow(id: string, over: RowOverrides): SyncLogRow {
   })
 }
 
-const CASES: Array<{ name: string; standing: string; row: SyncLogRow; counted: boolean; reported: boolean }> = [
+const CASES: Array<{ name: string; standing: string; row: SyncLogRow; counted: boolean; reported: boolean; heldOut?: boolean }> = [
   { name: 'CONFIRMED_POSTED', standing: 'CONFIRMED_POSTED', counted: true, reported: false,
     row: reversalRow('rev-confirmed', { status: 'SYNCED', externalTransactionId: 'JNL-1', settlementBasis: null }) },
-  { name: 'ASSERTED_POSTED', standing: 'ASSERTED_POSTED', counted: true, reported: true,
+  { name: 'ASSERTED_POSTED', standing: 'ASSERTED_POSTED', counted: true, reported: true, heldOut: true,
     row: reversalRow('rev-asserted-posted', { status: 'SYNCED', externalTransactionId: 'TYPED-1', settlementBasis: 'OPERATOR_ASSERTION' }) },
   { name: 'ASSERTED_NOT_POSTED', standing: 'ASSERTED_NOT_POSTED', counted: false, reported: true,
     row: reversalRow('rev-asserted-not-posted', { status: 'CANCELLED', externalTransactionId: null, settlementBasis: 'OPERATOR_ASSERTION' }) },
@@ -120,12 +124,14 @@ const CASES: Array<{ name: string; standing: string; row: SyncLogRow; counted: b
     row: reversalRow('rev-live', { status: 'PENDING', externalTransactionId: null, settlementBasis: null }) },
 ]
 
-async function previewWith(rows: SyncLogRow[]) {
+async function previewWith(rows: SyncLogRow[], options: { confirmed?: string[]; expectHeldOut?: boolean } = {}) {
   store = createSyncLogStore(rows)
+  confirmedIds = options.confirmed ?? []
   nettingWheres.length = 0
   const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
   const preview = await getXeroDailyBatchPreview({ force: true })
   assert.equal(preview.groupB.shipmentCount, 1, 'PRECONDITION: the preview reached its Group B shipment')
+  if (options.expectHeldOut) assert.equal(preview.groupB.totalRevenue, 0, 'the order is held out: no revenue previewed')
   assert.ok(nettingWheres.length >= 1, 'PRECONDITION: the UNEARNED_REV_REVERSAL netting read was issued')
   return preview
 }
@@ -139,27 +145,30 @@ test('PRECONDITION: with no reversal row the preview recognises the whole £100 
 
 for (const testCase of CASES) {
   test(`[golden arithmetic] ${testCase.name}: the preview ${testCase.counted ? 'COUNTS' : 'does NOT count'} the £30 reversal, exactly as before`, async () => {
-    const preview = await previewWith([testCase.row])
+    if (testCase.heldOut) await previewWith([testCase.row], { expectHeldOut: true })
+    const preview = await previewWith([testCase.row], { confirmed: [testCase.row.id] })
     assert.equal(preview.groupB.totalRevenue, testCase.counted ? 70 : 100, `standing ${testCase.standing}`)
     console.log(`case ${testCase.name}: counted=${testCase.counted} revenue=${preview.groupB.totalRevenue}`)
   })
 
   test(`[report] ${testCase.name}: ${testCase.reported ? 'ONE warning names the row' : 'NO warning'}`, async () => {
-    const preview = await previewWith([testCase.row])
+    const preview = await previewWith([testCase.row], { expectHeldOut: testCase.heldOut })
     const warnings = preview.warnings ?? []
     if (!testCase.reported) {
       assert.equal(warnings.length, 0, `standing ${testCase.standing}: nothing to report`)
     } else {
-      assert.equal(warnings.length, 1, 'exactly one warning for the one order')
+      // An asserted-counted row is also HELD OUT: the netting report plus the hold-out sentence.
+      assert.equal(warnings.length, testCase.heldOut ? 2 : 1, 'one warning for the one order (plus the hold-out sentence when held out)')
       assert.match(warnings[0], new RegExp(testCase.row.id))
       assert.match(warnings[0], /arithmetic is unchanged \(report only\)/)
+      if (testCase.heldOut) assert.match(warnings[1], /HELD OUT of the deferred-revenue true-up/)
     }
     console.log(`case ${testCase.name}: warnings=${warnings.length} (expected ${testCase.reported ? 1 : 0})`)
   })
 }
 
 test('[the preview and the cron agree] the same read width: counted set plus the unproven cancelled rows', async () => {
-  const preview = await previewWith([CASES[1].row, CASES[2].row, CASES[0].row])
+  const preview = await previewWith([CASES[1].row, CASES[2].row, CASES[0].row], { confirmed: [CASES[1].row.id] })
   const [warning] = preview.warnings ?? []
   assert.ok(warning, 'one warning')
   assert.match(warning, /rev-asserted-posted[^;]*COUNTED/)

@@ -1,5 +1,6 @@
 'use server'
 
+import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { db } from '@/lib/db'
 import { readInvoiceBasisDeferralSwitch, readUnpaidInvoiceBasisPreviewOrders } from '@/lib/domain/accounting/invoice-basis-deferral'
@@ -14,6 +15,8 @@ import {
   UNEARNED_REVERSAL_NETTING_WHERE,
   countedUnearnedReversalRows,
   describeUnearnedReversalReport,
+  describeHeldOutAssertedUnearned,
+  heldOutAssertedUnearnedRows,
   sumPostedUnearnedReversal,
   durableUnearnedReversalTopUp,
   unreadableUnearnedReversalRows,
@@ -498,6 +501,17 @@ async function computePreview(): Promise<DailyBatchPreview> {
     const unreadableUnearnedReversals = unreadableUnearnedReversalRows(bReversalSyncsByOrder.get(orderId) ?? [])
     if (unreadableUnearnedReversals.length > 0) {
       unearnedReversalWarnings.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: ${unreadableUnearnedReversals.length} UNEARNED_REV_REVERSAL row(s) have no readable lines and no preserved account summary, so the run will not journal this order's shipments (they are retried once the reversal is readable).`)
+      continue
+    }
+    // Owner decision C: mirrors the cron - an order whose netting counts an operator-asserted reversal nobody has confirmed is held out.
+    const bStandingRows = bReversalStandingRowsByOrder.get(orderId) ?? []
+    const bHeldOutAsserted = heldOutAssertedUnearnedRows(
+      bStandingRows,
+      await loadConfirmedJournalIds(db, unearnedReversalStandingReport(bStandingRows, bShadowedRefundIds).assertedCounted),
+      bSettings.xero_unearned_revenue_account,
+    )
+    if (bHeldOutAsserted.length > 0) {
+      unearnedReversalWarnings.push(describeHeldOutAssertedUnearned(getSalesOrderReference({ id: orderId, ...order }), bHeldOutAsserted))
       continue
     }
     const remainingDeferred = round2(Math.max(0, deferredBase - recognizedPreviously - postedUnearnedReversal - Number(order.revenueDeferralUnwoundAmount ?? 0)))

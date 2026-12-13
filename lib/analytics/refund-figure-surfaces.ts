@@ -505,6 +505,20 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Revenue deferral/recognition journal amounts. Ledger postings (per event date).',
   },
   {
+    file: 'lib/domain/sales/refund-unearned-hold.ts',
+    figures: ['revenueDeferralUnwoundAmount', 'revenueRecognizedAmount', 'unearnedRevenueAccount', 'unearnedRevenueAmount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Releases an unearned revenue reversal a refund parked: the open deferral (deferral less recognition less reversals taken) is the cap on one ledger journal, computed by the formula refund staging uses. A ledger posting, not a report figure; nothing here is summed, netted or rendered.',
+  },
+  {
+    file: 'app/actions/accounting-journal-confirmation.ts',
+    figures: ['unearnedRevenueAccount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Hands the configured unearned revenue account code to the release of a parked refund reversal. An account setting on a ledger posting, not a figure.',
+  },
+  {
     file: 'lib/domain/sales/allocation-service.ts',
     figures: ['revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueDeferredDate', 'revenueDeferralUnwindInvoiceId'],
     treatment: 'not-refund-sensitive',

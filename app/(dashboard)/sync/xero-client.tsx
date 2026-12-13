@@ -58,6 +58,7 @@ import { describeSyncRowSettleability, isOperatorAssertedSettlement } from '@/li
 import { describeDocumentIdClaim, describeLedgerStanding, documentIdText } from '@/lib/domain/accounting/ledger-standing-display'
 import { SettleSyncRowControl } from './settle-sync-row-control'
 import { LedgerCheckControl } from './ledger-check-control'
+import { ConfirmAssertedJournalControl } from './confirm-asserted-journal-control'
 import { offersOperatorLedgerCheck } from '@/lib/domain/accounting/operator-ledger-check-offer'
 
 type AccountingAccount = { id: string; externalAccountId: string; code: string | null; name: string; type: string }
@@ -1406,6 +1407,10 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                               */}
                               {offersOperatorLedgerCheck(log) && (
                                 <LedgerCheckControl syncLogId={log.id} onRecorded={() => router.refresh()} />
+                              )}
+                              {/* Owner decision C: an operator-asserted unearned revenue reversal is confirmed in the ledger here, which releases what was parked on it. */}
+                              {log.type === 'UNEARNED_REV_REVERSAL' && standing.standing === 'ASSERTED_POSTED' && (
+                                <ConfirmAssertedJournalControl syncLogId={log.id} onConfirmed={() => router.refresh()} />
                               )}
                               {settlementApplies && (
                                 <SettleSyncRowControl

@@ -189,6 +189,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Hands queueAccountingSyncTx to the purchase-invoice update flow as a dependency.'),
   d('app/actions/purchase-orders.ts::markBillPaid::queueAccountingSyncTx#1', 'xero', 'purchase.bill-payment', 'queue-producer', 'required',
     'Queues BILL_PAYMENT when a bill is marked paid.'),
+  d('app/actions/accounting-journal-confirmation.ts::confirmAssertedUnearnedReversalAction::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
+    'Queues the UNEARNED_REV_REVERSAL a refund parked on an operator-asserted journal, once the operator confirms that journal in the ledger; inside the release transaction that holds the order lock and clears the park.'),
   d('app/actions/purchase-orders.ts::markBillPaid::queueAccountingSync#1', 'xero', 'fx-journal', 'queue-producer', 'not-applicable',
     'Queues REALISED_FX_JOURNAL, which is suppressed for Xero and never produced there.'),
   d('app/actions/purchase-orders.ts::postSupplierCreditNote::queueAccountingSyncTx#1', 'xero', 'purchase.supplier-credit', 'queue-producer', 'required',

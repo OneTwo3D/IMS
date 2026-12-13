@@ -144,6 +144,7 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   'AccountingAccount.externalAccountId': 'not-customer',
   'AccountingAccountBalanceSnapshot.externalAccountId': 'not-customer',
   'AccountingEventLog.accountingEventId': 'not-customer',
+  'AccountingJournalConfirmation.confirmedByUserId': 'not-customer',
   'AccountingOperatorLedgerCheck.checkedByUserId': 'not-customer',
   'AllocatedHandPosting.recordedByUserId': 'not-customer',
   'AllocatedLevelItem.acknowledgedByUserId': 'not-customer',

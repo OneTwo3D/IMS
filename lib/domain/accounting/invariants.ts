@@ -153,6 +153,8 @@ type UnresolvedAllocationBasisRefundRow = {
   orderId: string
   creditNoteNumber: string | null
   allocationBasisUnresolved: string | null
+  /** Owner decision C: the unearned revenue reversal this refund PARKED on an unconfirmed operator-asserted journal (null: nothing parked). */
+  unearnedReversalParkedAmount?: DecimalLike
   allocatedReliefAmount?: DecimalLike
   order?: {
     orderNumber?: string | null
@@ -1087,9 +1089,22 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // the details is what tells an operator which of the two they are looking at.
   for (const refund of rows.unresolvedAllocationBasisRefunds) {
     const note = refund.allocationBasisUnresolved?.trim()
-    if (!note) continue
     const order = refund.order ?? null
     const label = order?.orderNumber ?? order?.externalOrderNumber ?? refund.orderId
+    // Owner decision C: an unearned revenue reversal parked until an operator confirms the journal it rests on. Critical and standing:
+    // the refund's unearned revenue is still in the liability account until "Confirm in Xero" is recorded on the sync page.
+    if (refund.unearnedReversalParkedAmount != null) {
+      const parked = decimalToNumber(refund.unearnedReversalParkedAmount)
+      findings.push({
+        severity: 'critical',
+        code: 'sales_order_refund_unearned_reversal_parked',
+        orderId: refund.orderId,
+        refundId: refund.id,
+        message: `Refund ${refund.creditNoteNumber ?? refund.id} on order ${label} has £${parked.toFixed(2)} of unearned revenue reversal PARKED: it rests on an earlier UNEARNED_REV_REVERSAL journal an operator marked as posted by typing in a document id, which nobody has confirmed in the ledger. Open the journal in Xero and use "Confirm in Xero" on the sync page to release it (the amount is re-checked against the open balance then).`,
+        details: { orderNumber: label, orderStatus: order?.status ?? null, refundStatus: order?.refundStatus ?? null, unearnedReversalParkedAmount: parked },
+      })
+    }
+    if (!note) continue
     findings.push({
       severity: 'critical',
       code: 'sales_order_refund_allocation_basis_unresolved',
@@ -1580,12 +1595,14 @@ export async function collectAccountingInvariantRows(
     //
     // Bounded instead by the predicate itself: the column is NULL on every refund that could
     // account for the debit, and `sales_order_refunds_allocation_basis_unresolved_idx` (migration
-    // 20260821090100) is the matching partial index, so this reads the outstanding refusals and
-    // nothing else. A row leaves the set when a retry resolves the basis and clears the note.
+    // 20260821090100) is the matching partial index; `sales_order_refunds_unearned_reversal_parked_idx`
+    // (migration 20261212130000) is the partial index for the parked-reversal arm of the OR, so this
+    // reads the outstanding refusals and parked reversals and nothing else. A row leaves the set when a retry resolves the basis and clears the note.
     client.salesOrderRefund.findMany({
-      where: { allocationBasisUnresolved: { not: null }, deletedAt: null },
+      where: { OR: [{ allocationBasisUnresolved: { not: null } }, { unearnedReversalParkedAmount: { not: null } }], deletedAt: null },
       select: {
         id: true,
+        unearnedReversalParkedAmount: true,
         orderId: true,
         creditNoteNumber: true,
         allocationBasisUnresolved: true,

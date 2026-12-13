@@ -2756,6 +2756,10 @@ model SalesOrderRefund {
   // remainder sweep nets earlier refunds' reversals from this column because their sync rows are hard-deleted by `retention_sync_logs_months`
   // once terminal; refund rows are never deleted by retention. NULL: written before the column existed (the figure is then unknown, never zero).
   unearnedReversedAmount Decimal? @db.Decimal(18, 4) @map("accounting_unearned_reversed_amount")
+  // The unearned revenue this refund WOULD have reversed, held back because the figure rests on an UNEARNED_REV_REVERSAL journal an operator typed a document id for and nobody has
+  // confirmed in the ledger. NULL: nothing is parked. Set at staging, cleared (and the reversal queued) by confirmAssertedUnearnedReversal; surfaced by the critical
+  // invariant sales_order_refund_unearned_reversal_parked. A later refund or the daily batch holds out the same order until the journal is confirmed.
+  unearnedReversalParkedAmount Decimal? @db.Decimal(18, 4) @map("unearned_reversal_parked_amount")
   // o3d-o97 r3: why this refund could NOT account for the order's A2 debit, or null when it could.
   // A refusal has to leave a remedy an operator can actually perform: the un-stage below is
   // SUPPRESSED whenever this is set, so the A2 stamp survives and the standing A2 invariants keep
@@ -4214,6 +4218,22 @@ model AccountingPostingRefusal {
   @@unique([type, referenceType, referenceId, scope], map: "accounting_posting_refusals_posting_key")
   @@index([resolvedAt, firstRefusedAt])
   @@map("accounting_posting_refusals")
+}
+
+/// An operator's CONFIRMATION that the journal behind an operator-asserted AccountingSyncLog row exists in the ledger, for the amount stated.
+/// One per sync row (unique). It is still a person's word (it never changes the row's ledger standing), but it is the explicit step that releases what was held out
+/// on that assertion: a refund's parked unearned-revenue reversal and the daily batch's deferred-revenue true-up. No foreign key: retention deletes sync rows.
+model AccountingJournalConfirmation {
+  id                String   @id @default(cuid())
+  /// The operator-asserted AccountingSyncLog row confirmed.
+  syncLogId         String   @unique @map("sync_log_id")
+  /// The journal amount the operator confirmed in the ledger (the unearned revenue debit); equals the queued payload's figure when recorded.
+  confirmedAmount   Decimal  @db.Decimal(18, 4) @map("confirmed_amount")
+  confirmedByUserId String   @map("confirmed_by_user_id")
+  confirmedAt       DateTime @default(now()) @map("confirmed_at")
+  note              String?
+
+  @@map("accounting_journal_confirmations")
 }
 
 /// An operator's LEDGER CHECK (owner decision C4): "I opened these payment records in the ledger and
