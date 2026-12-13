@@ -1,0 +1,5 @@
+### Go-live gate: the rehearsal report is bound to the deployed build artefact and the configuration (operations)
+- The first-install rehearsal report (format 3) now records the `.next/BUILD_ID` of the deployed build (read from the serving blue/green slot named by `deploy/current`, else the checkout's `.next` on hosts with no deploy directory) and a digest of a fixed list of non-secret environment keys (instance role, producer hold, Xero outbox and tenant switches, Woo inbox limits, file scan mode). Secret values are never read.
+- `npm run readiness:gate` refuses a report whose build id or configuration digest differs from the deployment, naming the differing keys (never values). Old format-2 reports must be re-run.
+- The gate only trusts rehearsal reports written by root or the `ims` account (`IMS_REHEARSAL_TRUSTED_ACCOUNTS`) and refuses hard-linked report files. Signing reports is documented as the next step.
+- Docs: docs/installation.md (How it feeds the go/no-go gate), deploy/README.md.

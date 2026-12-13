@@ -62,6 +62,8 @@ import { pathToFileURL } from 'node:url'
 import pg from 'pg'
 
 import { readBuildIdentity, type BuildIdentity } from '../lib/ops/build-identity.ts'
+import { readArtefactIdentity, type ArtefactIdentity } from '../lib/ops/artefact-identity.ts'
+import { readConfigIdentity, type ConfigIdentity } from '../lib/ops/config-identity.ts'
 
 import {
   ancestorProblem,
@@ -139,6 +141,10 @@ export type RehearsalHooks = {
   afterRestore?: (client: pg.Client) => Promise<void>
   /** Replaces reading the checkout's build identity from git. */
   buildIdentity?: () => BuildIdentity | null
+  /** Replaces reading the deployed build artefact identity (.next/BUILD_ID). */
+  artefactIdentity?: () => ArtefactIdentity | null
+  /** Replaces reading the non-secret configuration digest from process.env. */
+  configIdentity?: () => ConfigIdentity
   tamperStepEnv?: (id: StepId, env: Record<string, string>) => void
 }
 
@@ -1237,9 +1243,18 @@ export async function runRehearsal(options: RehearsalOptions = {}): Promise<Rehe
   } catch (error) {
     notes.push(`The build identity of ${repoRoot} could not be read (${error instanceof Error ? error.message : String(error)}); the readiness gate will refuse this report.`)
   }
+  let artefact: ArtefactIdentity | null = null
+  try {
+    artefact = hooks.artefactIdentity ? hooks.artefactIdentity() : readArtefactIdentity({ repoRoot })
+  } catch (error) {
+    notes.push(`The build artefact identity (.next/BUILD_ID) of the deployment could not be read (${error instanceof Error ? error.message : String(error)}); the readiness gate will refuse this report.`)
+  }
+  const config = hooks.configIdentity ? hooks.configIdentity() : readConfigIdentity(process.env)
   const report = buildReport({
     runId,
     build,
+    artefact,
+    config,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
     host: { node: process.version, postgresServer },

@@ -23,7 +23,7 @@ import { FORBIDDEN_ENV_PATTERNS } from '../../lib/ops/first-install-rehearsal.ts
 import { normaliseConstraintDefinition, READ_SYNC_STATUS_SCRIPT, REQUIRED_CHECK_CONSTRAINTS, REQUIRED_READ_SYNC_STREAMS, SCHEMA_STATE_SCRIPTS } from '../../lib/ops/readiness-gate-constants.ts'
 import { decideVerdict } from '../../lib/ops/readiness-gate.ts'
 import type { AccountingReconciliationReadiness } from '../../lib/ops/rollout-readiness.ts'
-import { ALL_CONSTRAINTS, DAY, PG_RENDERED, constraintRows, GATE_BUILD, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenRehearsal, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
+import { ALL_CONSTRAINTS, DAY, PG_RENDERED, constraintRows, GATE_BUILD, GATE_BINDING, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenRehearsal, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
 
 /**
@@ -64,6 +64,8 @@ function deps(overrides: Partial<GateDeps> = {}, scripts: Record<string, string>
     runScript: async (spec) => { spawned.push(spec); return { exitCode: 0, stdout: 'SKIPPED: npm run test:concurrency', stderr: '', timedOut: false } },
     readPackageScripts: () => scripts,
     readBuildIdentity: () => GATE_BUILD,
+    readArtefactIdentity: () => GATE_BINDING.artefact as never,
+    readConfigIdentity: () => GATE_BINDING.config,
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),

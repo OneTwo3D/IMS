@@ -34,6 +34,7 @@ import {
 import {
   DAY,
   GATE_BUILD,
+  GATE_BINDING,
   NOW,
   NO_ACCEPTANCES,
   PASS,
@@ -164,27 +165,27 @@ test('there is no way to GO with a RED rehearsal: every red shape of the report,
     ['no teardown', greenRehearsal({ teardown: null }), { ok: true }],
     ['interrupted', greenRehearsal({ interrupted: 'SIGTERM' }), { ok: true }],
     ['wrong tool', greenRehearsal({ tool: 'something-else' as never }), { ok: true }],
-    ['wrong schema', greenRehearsal({ schemaVersion: 3 as never }), { ok: true }],
+    ['wrong schema', greenRehearsal({ schemaVersion: 4 as never }), { ok: true }],
     ['stale by one day', greenRehearsal({ finishedAt: new Date(NOW.getTime() - (REHEARSAL_MAX_AGE_DAYS + 1) * DAY).toISOString() }), { ok: true }],
     ['finished in the future', greenRehearsal({ finishedAt: new Date(NOW.getTime() + 3600_000).toISOString() }), { ok: true }],
     ['no finishedAt', greenRehearsal({ finishedAt: undefined as never }), { ok: true }],
     ['digest does not verify', greenRehearsal(), { ok: false, reason: 'the Markdown does not match' }],
   ]
   for (const [label, report, digest] of redShapes) {
-    const result = assessRehearsalReport({ digest, parsed: report, location: '/x/readiness-report.json' }, NOW, GATE_BUILD)
+    const result = assessRehearsalReport({ digest, parsed: report, location: '/x/readiness-report.json' }, NOW, GATE_BUILD, GATE_BINDING)
     assert.notEqual(result.kind, 'pass', `${label}: the assessor must not pass it`)
     const verdict = verdictOf('P0', { ...allPassing(), 'first-install-rehearsal': result })
     assert.equal(verdict.verdict, 'NO-GO', label)
   }
-  const green = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD)
+  const green = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.equal(green.kind, 'pass', 'control: the same assessor passes a GREEN, fresh, complete report')
-  const edge = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ finishedAt: new Date(NOW.getTime() - REHEARSAL_MAX_AGE_DAYS * DAY + 1000).toISOString() }), location: '/x' }, NOW, GATE_BUILD)
+  const edge = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ finishedAt: new Date(NOW.getTime() - REHEARSAL_MAX_AGE_DAYS * DAY + 1000).toISOString() }), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.equal(edge.kind, 'pass', 'control: just inside the age limit passes')
   console.log(`precondition: ${redShapes.length} red shapes examined, plus two controls`)
 })
 
 test('a rehearsal report that is not an object is unreadable', () => {
-  assert.equal(assessRehearsalReport({ digest: { ok: true }, parsed: null, location: '/x' }, NOW, GATE_BUILD).kind, 'unreadable')
+  assert.equal(assessRehearsalReport({ digest: { ok: true }, parsed: null, location: '/x' }, NOW, GATE_BUILD, GATE_BINDING).kind, 'unreadable')
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -472,7 +473,7 @@ test('the rehearsal must be about THIS build: match / mismatch / absent / malfor
     ['gate build unreadable', { ...GATE_BUILD }, { unreadable: 'not a git repository' }, 'unreadable', /could not be read/],
   ]
   for (const [label, build, gate, want, message] of cases) {
-    const result = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ build: build as never }), location: '/x' }, NOW, gate)
+    const result = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ build: build as never }), location: '/x' }, NOW, gate, GATE_BINDING)
     assert.equal(result.kind, want, label)
     if (message) assert.match(JSON.stringify(result), message, label)
     if (want !== 'pass') assert.equal(verdictOf('P0', { ...allPassing(), 'first-install-rehearsal': result }).verdict, 'NO-GO', label)
@@ -480,7 +481,7 @@ test('the rehearsal must be about THIS build: match / mismatch / absent / malfor
   // An older-schema report (no build identifier at all) is refused with the 'no build identifier' text, even if everything else is GREEN and fresh.
   const v1 = { ...greenRehearsal(), schemaVersion: 1 } as Record<string, unknown>
   delete v1.build
-  const old = assessRehearsalReport({ digest: { ok: true }, parsed: v1, location: '/x' }, NOW, GATE_BUILD)
+  const old = assessRehearsalReport({ digest: { ok: true }, parsed: v1, location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.equal(old.kind, 'fail')
   assert.match(JSON.stringify(old), /carries no build identifier/)
   console.log(`precondition: ${cases.length + 1} build-identity cases examined`)
@@ -496,13 +497,13 @@ test('build identity: reading git, and the pure comparison', () => {
   assert.equal(compareBuildIdentity(GATE_BUILD, GATE_BUILD).ok, true)
 })
 
-test('the rehearsal report format records the build it rehearsed (schema 2) and renders it', async () => {
+test('the rehearsal report format records the build it rehearsed (schema 3) and renders it', async () => {
   const { buildReport, renderMarkdown } = await import('../../lib/ops/first-install-rehearsal.ts')
   const base = greenRehearsal()
   const { schemaVersion, tool, verdict, exitCode, durationMs, ...input } = base
   void schemaVersion; void tool; void verdict; void exitCode; void durationMs
   const report = buildReport({ ...input, build: GATE_BUILD })
-  assert.equal(report.schemaVersion, 2)
+  assert.equal(report.schemaVersion, 3)
   assert.deepEqual(report.build, GATE_BUILD)
   assert.match(renderMarkdown(report), new RegExp(`commit ${'a'.repeat(40)}, source tree ${'b'.repeat(40)}, clean checkout`))
   assert.match(renderMarkdown({ ...report, build: null }), /not identified/)
@@ -510,7 +511,7 @@ test('the rehearsal report format records the build it rehearsed (schema 2) and 
 
 test('the same commit and tree in a DIFFERENT checkout is a WARNING needing a written acceptance, not a silent pass [mutation: path comparison removed]', () => {
   const elsewhere = { ...GATE_BUILD, path: '/var/tmp/rehearsal-copy' }
-  const result = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ build: elsewhere }), location: '/x' }, NOW, GATE_BUILD)
+  const result = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal({ build: elsewhere }), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.equal(result.kind, 'pass')
   const warningId = 'rehearsal-different-checkout-path:/var/tmp/rehearsal-copy->/opt/ims/app'
   assert.deepEqual(result.kind === 'pass' ? result.warnings?.map((w) => w.id) : null, [warningId])
@@ -519,7 +520,7 @@ test('the same commit and tree in a DIFFERENT checkout is a WARNING needing a wr
   assert.equal(unaccepted.verdict, 'NO-GO')
   const accepted = verdictOf('P0', { ...allPassing(), 'first-install-rehearsal': result }, parseAcceptanceFile(acceptanceText([validAcceptance(warningId)])))
   assert.equal(accepted.verdict, 'GO-WITH-ACCEPTED-WARNINGS')
-  const same = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD)
+  const same = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.deepEqual(same.kind === 'pass' ? same.warnings ?? [] : null, [], 'control: the same path raises no warning')
 })
 
@@ -529,8 +530,9 @@ test('every GO says what the build identity does NOT cover', () => {
     const md = renderGateMarkdown(buildGateReport({ runId: 'r', now: NOW, phase: 'P0', expectGranted: null, verdict, acceptances: NO_ACCEPTANCES, acceptancePath: null }))
     if (verdict.verdict !== 'NO-GO') assert.ok(md.includes(BUILD_SCOPE_TEXT), verdict.verdict)
   }
-  assert.match(BUILD_SCOPE_TEXT, /NOT tied to the build artefact \(\.next\/BUILD_ID\) and NOT to the \.env configuration/)
-  const pass = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD)
+  assert.match(BUILD_SCOPE_TEXT, /deployed build artefact \(\.next\/BUILD_ID of the serving slot\)/)
+  assert.match(BUILD_SCOPE_TEXT, /not signed yet/)
+  const pass = assessRehearsalReport({ digest: { ok: true }, parsed: greenRehearsal(), location: '/x' }, NOW, GATE_BUILD, GATE_BINDING)
   assert.ok(pass.kind === 'pass' && pass.summary.includes(BUILD_SCOPE_TEXT))
 })
 

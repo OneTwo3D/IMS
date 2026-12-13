@@ -285,6 +285,7 @@ Every `child_process` call in `app/` and `lib/` was checked:
 | `crontab` | in-app Scheduler reconciliation (`lib/crontab-reconcile*.ts`) | No: there is no cron daemon in the container. Schedule the cron endpoints externally with `CRON_SECRET` |
 | file scanner (for example `clamscan`) | `lib/security/file-scan.ts`, only when `FILE_SCAN_COMMAND` / `FILE_SCAN_COMMAND_ARGV` is configured | No: none is configured by default. Deployments that enable upload scanning must supply the scanner (a derived image or a sidecar) |
 | `git` | `lib/ops/build-identity.ts`, used only by the operator readiness-gate commands | No: those commands are not run from the container |
+| `docker` | `lib/ops/artefact-identity.ts`: the operator readiness-gate and rehearsal commands run `docker exec ims-<slot> cat /app/.next/BUILD_ID` for the slot `deploy/current` names, to bind the rehearsal report to the deployed build | No: run on the host (see docs/installation.md, "How it feeds the go/no-go gate") |
 | `npm` / `tsx` | the readiness-gate commands, and the reconciliation pack child (below) | No: replaced by pre-bundled scripts where the server needs them |
 
 ### Scripts the server starts as children

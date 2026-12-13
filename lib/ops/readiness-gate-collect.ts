@@ -29,7 +29,7 @@ import path from 'node:path'
 
 import { createHash } from 'node:crypto'
 
-import { UntrustedPathError, checkAncestors, readTrustedRegularFile, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
+import { UntrustedPathError, checkAncestors, readTrustedRegularFile, readTrustedRegularFileBytes, rehearsalWriterUids, type TrustPolicy } from '@/lib/ops/published-report'
 import {
   CHECK_CATALOGUE,
   PACK_ITEMS,
@@ -59,6 +59,8 @@ import {
   type RehearsalEvidence,
 } from '@/lib/ops/readiness-gate'
 import type { BuildIdentity } from '@/lib/ops/build-identity'
+import type { ArtefactIdentity } from '@/lib/ops/artefact-identity'
+import type { ConfigIdentity } from '@/lib/ops/config-identity'
 import { assessPackItems, combineDerivations, type PackReportRead } from '@/lib/ops/readiness-gate-pack'
 import type { AccountingReconciliationReadiness } from '@/lib/ops/rollout-readiness'
 
@@ -84,6 +86,10 @@ export type GateDeps = {
   readPackageScripts: () => Record<string, string>
   /** The commit and tree of the checkout the gate runs from. Throws when git cannot say. */
   readBuildIdentity: () => BuildIdentity
+  /** The `.next/BUILD_ID` of the deployed build (serving slot, else the checkout); throws when it cannot be read. */
+  readArtefactIdentity: () => ArtefactIdentity
+  /** Digest of the non-secret configuration keys of the gate's environment. */
+  readConfigIdentity: () => ConfigIdentity
   /** Every CHECK constraint carrying one of the required NAMES, with its table and schema (a read of pg_constraint). */
   readInstalledConstraints: () => Promise<ConstraintRow[]>
   /** The newest rehearsal report in `dir`, or a reason there is none. Throws when the directory cannot be read. */
@@ -237,20 +243,27 @@ const MAX_REPORT_BYTES = 5 * 1024 * 1024
  * TRUST, BEFORE ANYTHING IS READ. The digest only binds the Markdown to the JSON that names it; both sit in the
  * same directory, so whoever can write one can write the other. What makes a report worth reading is therefore
  * WHO COULD HAVE WRITTEN IT: the report directory and its ancestors, EVERY run directory, and both report files
- * of each must be real (never symlinks), owned by root or the running account, and not writable by group or
- * others (the ancestor policy of lib/ops/published-report.ts). Any violation anywhere refuses the whole
+ * of each must be real (never symlinks), not writable by group or others (the ancestor policy of lib/ops/published-report.ts),
+ * and owned by root or the running account; the gate command passes `rehearsalTrustPolicy()`, which narrows that to root and
+ * the `ims` service account (the running account counts only if it is one of those) and refuses hard-linked files. Any violation anywhere refuses the whole
  * location, even in a run directory that is not the newest: a directory somebody else can populate is not
  * evidence. A process running as the same account or as root is out of scope; this proves nothing about
  * authenticity beyond ownership and mode.
  */
+/** The policy the gate command applies to rehearsal reports: only root and the `ims` service account may have written them, and no hard links. */
+export function rehearsalTrustPolicy(env: Record<string, string | undefined> = process.env): TrustPolicy {
+  return { allowedUids: rehearsalWriterUids(env), refuseHardlinks: true }
+}
+
 export function readNewestRehearsal(
   dir: string,
   verify: (jsonFile: string) => { ok: true } | { ok: false; reason: string },
+  policy: TrustPolicy = {},
 ): RehearsalEvidence | { none: string } | { untrusted: string } {
   const refuse = (reason: string) => ({ untrusted: REHEARSAL_TRUST_TEXT(reason) })
   let names: string[]
   try {
-    const rootProblem = checkAncestors(dir, 'rehearsal report directory')
+    const rootProblem = checkAncestors(dir, 'rehearsal report directory', policy)
     if (rootProblem) {
       try { lstatSync(dir) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { none: `the rehearsal report directory ${dir} does not exist` } }
       return refuse(rootProblem)
@@ -266,7 +279,7 @@ export function readNewestRehearsal(
     const info = lstatSync(sub)
     if (info.isSymbolicLink()) return refuse(`${sub} is a symlink`)
     if (!info.isDirectory()) continue // a stray file in the directory is not a run and is never read
-    const subProblem = checkAncestors(sub, 'run directory')
+    const subProblem = checkAncestors(sub, 'run directory', policy)
     if (subProblem) return refuse(subProblem)
     const json = path.join(sub, REHEARSAL_JSON)
     const markdown = path.join(sub, REHEARSAL_MARKDOWN)
@@ -280,14 +293,14 @@ export function readNewestRehearsal(
     let text: string
     let parsed: unknown = null
     try {
-      text = readTrustedRegularFile(json, MAX_REPORT_BYTES)
+      text = readTrustedRegularFile(json, MAX_REPORT_BYTES, policy)
     } catch (error) {
       if (error instanceof UntrustedPathError) return refuse(error.message)
       if ((error as NodeJS.ErrnoException).code === 'ELOOP') return refuse(`${json} is a symlink`)
       throw error
     }
     try {
-      readTrustedRegularFile(markdown, MAX_REPORT_BYTES)
+      readTrustedRegularFile(markdown, MAX_REPORT_BYTES, policy)
     } catch (error) {
       if (error instanceof UntrustedPathError) return refuse(error.message)
       if ((error as NodeJS.ErrnoException).code === 'ELOOP') return refuse(`${markdown} is a symlink`)
@@ -489,10 +502,16 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     } catch (error) {
       gateBuild = { unreadable: describe(error) }
     }
+    let gateArtefact: ArtefactIdentity | { unreadable: string }
+    try {
+      gateArtefact = deps.readArtefactIdentity()
+    } catch (error) {
+      gateArtefact = { unreadable: describe(error) }
+    }
     const found = deps.readNewestRehearsal(options.rehearsalDir, now)
     if ('none' in found) return { kind: 'fail', reasons: [found.none] } as CheckResult
     if ('untrusted' in found) return { kind: 'fail', reasons: [found.untrusted] } as CheckResult
-    return assessRehearsalReport(found, now, gateBuild)
+    return assessRehearsalReport(found, now, gateBuild, { artefact: gateArtefact, config: deps.readConfigIdentity() })
   })
 
   // 4b. The first load: the database's run record (identity and status) and the published report that names it.

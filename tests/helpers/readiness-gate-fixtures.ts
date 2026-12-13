@@ -9,11 +9,14 @@ import {
 } from '../../lib/ops/readiness-gate-constants.ts'
 import type { ConstraintRow } from '../../lib/ops/readiness-gate-collect.ts'
 import type { BuildIdentity } from '../../lib/ops/build-identity.ts'
+import type { ArtefactIdentity } from '../../lib/ops/artefact-identity.ts'
+import { readConfigIdentity, type ConfigIdentity } from '../../lib/ops/config-identity.ts'
 import { APPLY_REPORT_FORMAT_VERSION, PRECONDITION_IDS } from '../../lib/first-load/apply/constants.ts'
 import { VERIFICATION_IDS } from '../../lib/first-load/apply/verify-core.ts'
 import {
   type AcceptanceFile,
   type CheckResult,
+  type GateBinding,
   type InvariantEvidence,
   type OutboundEvidence,
 } from '../../lib/ops/readiness-gate.ts'
@@ -23,6 +26,9 @@ export const DAY = 24 * 60 * 60 * 1000
 export const NO_ACCEPTANCES: AcceptanceFile = { status: 'absent', problems: [], entries: [] }
 
 export const GATE_BUILD: BuildIdentity = { commit: 'a'.repeat(40), tree: 'b'.repeat(40), clean: true, path: '/opt/ims/app' }
+export const GATE_ARTEFACT: ArtefactIdentity = { source: 'slot', slot: 'blue', release: 'a'.repeat(40), buildId: 'Xk3pQ9aLmN2vB7' }
+export const GATE_CONFIG: ConfigIdentity = readConfigIdentity({ IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' })
+export const GATE_BINDING: GateBinding = { artefact: GATE_ARTEFACT, config: GATE_CONFIG }
 
 export const PASS: CheckResult = { kind: 'pass', summary: 'ok' }
 
@@ -101,9 +107,11 @@ export function cleanTeardown(): TeardownResult {
 export function greenRehearsal(overrides: Partial<RehearsalReport> = {}): RehearsalReport {
   const finished = new Date(NOW.getTime() - 2 * DAY)
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     tool: 'rehearse-first-install',
     build: { ...GATE_BUILD },
+    artefact: { ...GATE_ARTEFACT },
+    config: { digest: GATE_CONFIG.digest, keys: { ...GATE_CONFIG.keys } },
     runId: 'run-1',
     verdict: 'GREEN',
     exitCode: 0,

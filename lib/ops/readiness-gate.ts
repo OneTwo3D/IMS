@@ -42,6 +42,8 @@ import {
   type Requirement,
 } from '@/lib/ops/readiness-gate-constants'
 import { BUILD_IDENTITY_TEXT, compareBuildIdentity, type BuildIdentity } from '@/lib/ops/build-identity'
+import { ARTEFACT_IDENTITY_TEXT, compareArtefactIdentity, type ArtefactIdentity } from '@/lib/ops/artefact-identity'
+import { compareConfigIdentity, type ConfigIdentity } from '@/lib/ops/config-identity'
 import { STEP_CATALOGUE, teardownIncomplete, type RehearsalReport } from '@/lib/ops/first-install-rehearsal'
 import { OUTBOUND_CONNECTORS } from '@/lib/security/outbound-write-hold-constants'
 import {
@@ -466,8 +468,12 @@ export function derivePackItemFromInvariant(item: 'R3' | 'R4' | 'R15', evidence:
 /** A rehearsal report as found on disk. `digest` is the outcome of verifyPublishedReport. */
 export type RehearsalEvidence = { digest: { ok: true } | { ok: false; reason: string }; parsed: unknown; location: string }
 
-export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, gateBuild: BuildIdentity | { unreadable: string }): CheckResult {
+/** What the gate computed about the deployment it is judging, to compare the report against: the deployed artefact (.next/BUILD_ID of the serving slot) and the non-secret configuration digest. */
+export type GateBinding = { artefact: ArtefactIdentity | { unreadable: string }; config: ConfigIdentity }
+
+export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, gateBuild: BuildIdentity | { unreadable: string }, gateBinding: GateBinding): CheckResult {
   if ('unreadable' in gateBuild) return unreadable(`${BUILD_IDENTITY_TEXT.gateUnreadable}: ${gateBuild.unreadable}`)
+  if ('unreadable' in gateBinding.artefact) return unreadable(`${ARTEFACT_IDENTITY_TEXT.gateUnreadable}: ${gateBinding.artefact.unreadable}`)
   if (!evidence.digest.ok) return fail([`the newest rehearsal report ${evidence.location} does not verify: ${evidence.digest.reason}`], { location: evidence.location })
   const failures: string[] = []
   const report = evidence.parsed as Partial<RehearsalReport> | null
@@ -476,12 +482,18 @@ export function assessRehearsalReport(evidence: RehearsalEvidence, now: Date, ga
   const buildWarnings: GateWarning[] = []
   const version = report.schemaVersion as unknown
   if (version === 1) failures.push(BUILD_IDENTITY_TEXT.absent)
-  else if (version !== 2) failures.push(`the report's schemaVersion is ${JSON.stringify(version)}, not 2`)
+  else if (version === 2) failures.push('the rehearsal report predates the build artefact and configuration binding (schemaVersion 2: commit and tree only); run `npm run rehearse:first-install` again')
+  else if (version !== 3) failures.push(`the report's schemaVersion is ${JSON.stringify(version)}, not 3`)
   // THE REPORT MUST BE ABOUT THIS BUILD. A GREEN rehearsal of another commit says nothing about this one.
-  if (version === 2) {
+  if (version === 3) {
     const build = compareBuildIdentity((report as { build?: unknown }).build, gateBuild)
     if (!build.ok) failures.push(build.message)
     else buildWarnings.push(...build.warnings)
+    // ... AND ABOUT THIS ARTEFACT AND THIS CONFIGURATION: the commit does not say which image was built from it, nor which environment ran.
+    const artefact = compareArtefactIdentity((report as { artefact?: unknown }).artefact, gateBinding.artefact)
+    if (!artefact.ok) failures.push(artefact.message)
+    const config = compareConfigIdentity((report as { config?: unknown }).config, gateBinding.config)
+    if (!config.ok) failures.push(config.message)
   }
   if (report.verdict !== 'GREEN') failures.push(`the rehearsal verdict is ${JSON.stringify(report.verdict)}, not GREEN`)
   if (report.exitCode !== 0) failures.push(`the rehearsal exit code is ${JSON.stringify(report.exitCode)}, not 0`)
