@@ -12,6 +12,13 @@ export const sharedBudgetStub = {
   outcome: null as null | { ok: false; used: number; limit: number; waitMs: number } | Error,
   reserved: [] as string[],
   released: [] as string[],
+  /** The bucket each reservation reported, and the bucket each release named (a release must name the one it was granted). */
+  grantedSlots: [] as string[],
+  releasedSlots: [] as Array<string | undefined>,
+  /** When set, the reservation throws on the Nth call (1-based) and grants the others. */
+  /** When set, reservations from the Nth call (1-based) on answer with this outcome. */
+  refuseFromCall: null as null | { n: number; outcome: { ok: false; used: number; limit: number; waitMs: number } },
+  throwOnCall: null as null | { n: number; error: Error },
 }
 
 mock.module('@/lib/connectors/xero/shared-call-budget', {
@@ -20,9 +27,17 @@ mock.module('@/lib/connectors/xero/shared-call-budget', {
     reserveSharedXeroCall: async (tenantId: string) => {
       sharedBudgetStub.reserved.push(tenantId)
       const outcome = sharedBudgetStub.outcome
+      if (sharedBudgetStub.throwOnCall && sharedBudgetStub.reserved.length === sharedBudgetStub.throwOnCall.n) throw sharedBudgetStub.throwOnCall.error
+      if (sharedBudgetStub.refuseFromCall && sharedBudgetStub.reserved.length >= sharedBudgetStub.refuseFromCall.n) return sharedBudgetStub.refuseFromCall.outcome
       if (outcome instanceof Error) throw outcome
-      return outcome ?? { ok: true as const, used: 1, limit: 950 }
+      if (outcome) return outcome
+      const bucketStart = `2026-12-13T10:00:00.${String(sharedBudgetStub.reserved.length).padStart(6, '0')}`
+      sharedBudgetStub.grantedSlots.push(bucketStart)
+      return { ok: true as const, used: 1, limit: 950, slot: { bucketStart } }
     },
-    releaseSharedXeroCall: async (tenantId: string) => { sharedBudgetStub.released.push(tenantId) },
+    releaseSharedXeroCall: async (tenantId: string, slot?: { bucketStart: string }) => {
+      sharedBudgetStub.released.push(tenantId)
+      sharedBudgetStub.releasedSlots.push(slot?.bucketStart)
+    },
   },
 })
