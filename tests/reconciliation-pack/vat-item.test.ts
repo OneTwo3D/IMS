@@ -811,3 +811,16 @@ test('the module is total: an IMS read that fails, a section that fails, a throw
   const thrown = { ...portThrows.ctx, vendor: { woo: portThrows.woo, xero: { port: { get: async () => { throw new Error('boom') } }, binding: binding() } } }
   assert.deepEqual(reasons(await run(thrown)), ['inconclusive', 'XERO_CONNECTION_UNUSABLE'])
 })
+
+test('FX: a non-GBP order linked BY HAND still has its IMS rate (the hand-made order carries it), so R12 compares it and passes rather than going CURRENCY_UNKNOWN', async () => {
+  const s = standard({
+    xero: [
+      invoice(1, '2026-09-05', [{ type: 'OUTPUT2', tax: 60 }]),
+      invoice(2, '2026-09-20', [{ type: 'OUTPUT2', tax: 50 }], { CurrencyCode: 'EUR', CurrencyRate: 1.25 }),
+      invoice(3, '2026-08-11', [{ type: 'OUTPUT2', tax: 50 }]),
+    ],
+    woo: { processing: [wooOrder(101, '2026-09-10T09:30:00', [[11, '60.00']]), wooOrder(102, '2026-09-21T10:00:00', [[11, '50.00']], { currency: 'EUR' }), wooOrder(103, '2026-08-12T10:00:00', [[11, '50.00']])] },
+    ims: { wooFx: [{ externalOrderId: '102', currency: 'EUR', fxRateToBase: '1.25' }] }, // order 102 is the refused WooCommerce order of a hand-linked IMS order
+  })
+  assert.deepEqual(reasons(await run(s.ctx)), ['pass'])
+})

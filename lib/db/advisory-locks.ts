@@ -439,6 +439,15 @@ export const WC_AMENDMENT_LOCK_NAMESPACE = 411_220_883
 export const WC_DIVERGENCE_DRAIN_LOCK_NAMESPACE = 411_220_892
 
 /**
+ * THE XERO SHARED CALL BUDGET LOCK (two-int, key = hashtext(tenantId)).
+ *
+ * Taken (transaction scope) FIRST by every reservation or release of a slot of the organisation's shared rolling-day Xero budget (lib/connectors/xero/shared-call-budget.ts), so the
+ * sum of the hour buckets and the increment are one decision across every IMS process. Held for three short statements, never across the Xero call. A hashtext collision only
+ * serialises two organisations' reservations.
+ */
+export const XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE = 411_220_896
+
+/**
  * The warehouse supplier-list read sync's single-flight lease (pg_try_advisory_lock(namespace, 0)): two operators clicking Refresh must not double the
  * request rate on the shared live warehouse tenant. Taken on a SESSION-lock connection, never the Prisma pool; a second caller is refused, not queued.
  */
@@ -500,6 +509,7 @@ export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
   PURCHASE_ORDER_EMAIL_SEND_LOCK_NAMESPACE,
   WC_PRODUCT_PUSH_RECORD_LOCK_NAMESPACE,
   WMS_SUPPLIER_LIST_SYNC_LOCK_NAMESPACE,
+  XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE,
   CRM_AUTO_MERGE_AUDIT_LOCK_NAMESPACE,
   CRM_IDENTITY_LOCK_NAMESPACE,
   WC_DIVERGENCE_DRAIN_LOCK_NAMESPACE,

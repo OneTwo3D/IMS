@@ -168,6 +168,13 @@ COPY --from=build --chown=1001:1001 /app/dist-scripts ./dist-scripts
 # Next writes its image/fetch cache under .next/cache.
 RUN install -d -o ims -g ims /app/.next/cache
 
+# Which commit this image was built from, for the readiness gate (lib/ops/artefact-identity.ts reads /app/RELEASE_SHA from the serving
+# container and compares it with the commit the rehearsal ran on). image.yml passes the commit; a build without it writes an empty file,
+# which the gate refuses. Not a secret; last, so it invalidates only this layer.
+ARG IMS_RELEASE_SHA=""
+LABEL org.opencontainers.image.revision="${IMS_RELEASE_SHA}"
+RUN printf '%s\n' "${IMS_RELEASE_SHA}" > /app/RELEASE_SHA && chmod 0644 /app/RELEASE_SHA
+
 USER 1001:1001
 EXPOSE 3000
 VOLUME ["/var/lib/onetwoinventory"]

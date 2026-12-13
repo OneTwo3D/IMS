@@ -485,8 +485,18 @@ Anything else, such as a booking into any other warehouse, is **not proven**. Th
 
 What changes:
 
-- **Returns in transit ON:** nothing changes. A refund books no stock, so unproven units stay in transit and cannot be allocated; they come
-  back when the parcel is restocked from the returns inbox (a logged Fulfillable return).
+- **Returns in transit ON:** a refund books no stock, so unproven units stay in transit and cannot be allocated; they come
+  back when the parcel is restocked from the returns inbox (a logged Fulfillable return). Everything that reads "did the refunded goods come back?"
+  (what is still owed to the customer on the order, the units counted as shipped, and the cost layer's returned quantity) now counts **only the
+  units proven back**, up to the refunded quantity. The refund's quantity or its return warehouse alone no longer counts. Units not yet proven are
+  treated as before: they are not returned goods.
+- **How many units a logged return proves.** A logged Fulfillable return proves as many units as it names. One logged unit proves **one** refunded
+  unit, not every later refunded unit of that product on the order: refunds that already drew on the logged return use it up, and a later refund is
+  held (no backorder allocation) until enough logged units cover it. A refund booked into a quarantine or Restock-type warehouse proves itself and
+  does not use up the log.
+- **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
+  warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it. A returns inbox row
+  an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.
 - **Returns in transit OFF:** the refund still books the units into the return warehouse exactly as before, but the **immediate backorder
   allocation** that used to follow every refund booking now happens only for proven products. For an unproven product the order's activity
   shows *refund_return_allocation_held* and no backorder is offered those units at that moment. This does not hide the stock itself: units

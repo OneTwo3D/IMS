@@ -4212,6 +4212,15 @@ model AccountingPostingRefusal {
   /// claim, and both exits of the mark.
   handPostDeclineUncountedAt DateTime?
 
+  /// TRACE OF THE LAST "MARKED HANDLED", kept when an operator unmarks it. The unmark clears resolvedBy / resolutionNote
+  /// (the hand-posted ledger reference) so the reopened row is outstanding; these four keep who marked it, when, the
+  /// reference they typed and when it was reversed, so the reopened row can say "previously marked handled by X" and the
+  /// reference is not lost with the mistake. NULL = never unmarked. Written only by the unmark; read only for display.
+  lastMarkedBy   String?
+  lastMarkedAt   DateTime?
+  lastMarkNote   String?
+  unmarkedAt     DateTime?
+
   /// o3d-j625 r6 (review H1): named explicitly. The default name is 68 characters; Postgres truncates it to
   /// 63 and Prisma truncates it DIFFERENTLY, so the migration's index and the schema's never matched and the
   /// drift check failed every deploy.
@@ -6866,6 +6875,19 @@ model XeroDayLimitObservation {
   observedAt   DateTime @map("observed_at")
 
   @@map("xero_day_limit_observations")
+}
+
+/// The Xero HTTP attempts every IMS process has spent against one organisation, per UTC hour (lib/connectors/xero/shared-call-budget.ts). Read as a
+/// ROLLING 24 hours (Xero's own window) by summing the hours still inside it, and incremented in the same transaction, under a per-tenant advisory
+/// lock, BEFORE each attempt, so two processes (blue/green, a CLI, a cron) cannot together exceed the day cap. Old hours are purged by the data-retention job.
+model XeroApiCallBudget {
+  tenantId    String   @map("tenant_id")
+  /// UTC hour start, stored without a zone (like every IMS timestamp).
+  bucketStart DateTime @map("bucket_start")
+  used        Int      @default(0)
+
+  @@id([tenantId, bucketStart])
+  @@map("xero_api_call_budget")
 }
 
 /// Per-event FX rates for purchasing (switch `purchase_event_fx_rates_enabled`, off by default): the rate a FOREIGN purchase order's goods lock at,

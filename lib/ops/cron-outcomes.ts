@@ -108,6 +108,7 @@ type ActivityCleanupCronResult = {
   cronRuns: Ret<typeof purgeExpiredCronRuns>
   dataRetention: Ret<typeof purgeExpiredData>
   wmsMutationEvents: number
+  xeroApiCallBudgetPurged: number
   attachmentFiles: { removed: number; failed: string[] }
 }
 type ReallocationSweepCronResult = Partial<Ret<typeof sweepUnallocatedProcessingOrders>> & {

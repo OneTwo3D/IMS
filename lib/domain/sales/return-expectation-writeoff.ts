@@ -57,7 +57,7 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
 
-type Client = Pick<Prisma.TransactionClient, 'returnExpectationLine' | 'wmsReturnsInbox' | 'stockMovement' | 'salesOrderRefund' | 'setting'>
+export type Client = Pick<Prisma.TransactionClient, 'returnExpectationLine' | 'wmsReturnsInbox' | 'stockMovement' | 'salesOrderRefund' | 'setting'>
 
 /** Days after which an open return raises the alert. A missing, non-numeric or non-positive setting reads as the default. */
 export async function readReturnInTransitAlertDays(client: Pick<Prisma.TransactionClient, 'setting'>): Promise<number> {
@@ -113,7 +113,7 @@ export type InTransitLine = {
   valueInTransit: Decimal
 }
 
-type LineRow = {
+export type LineRow = {
   id: string
   expectationId: string
   productId: string
@@ -136,7 +136,7 @@ type LineRow = {
   }
 }
 
-const LINE_SELECT = {
+export const LINE_SELECT = {
   id: true,
   expectationId: true,
   productId: true,
@@ -166,8 +166,11 @@ export type ProofWarehouseRef = { type?: string | null; name?: string | null; co
 /** A returns-inbox row, as the allocation reads it. `at` is when the parcel reached the warehouse (receivedAt, else when it was logged); `restockedAt` is when an operator booked it in (RESTOCKED rows). */
 export type ProofInboxRow = { id: string; orderId: string | null; productId: string | null; qty: DecimalInput | null; status: string; erasedAt?: Date | null; at: Date; restockedAt?: Date | null }
 
+/** Statuses an operator resolves a row to WITHOUT booking it back in: the parcel was dealt with some other way, so a row resolved before a document existed is not that document's return. */
+const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY', 'INSPECT'] as const
+
 /** A RETURN_INBOUND booking by a restock-at-once refund (referenceType SalesOrderRefund): the units that refund booked back itself. */
-export type ProofBooking = { orderId: string; refundId: string; productId: string; qty: DecimalInput }
+export type ProofBooking = { orderId: string; refundId: string; productId: string; qty: DecimalInput; /** When the refund was made: a booking never takes a row logged once a LATER document of the order and product existed (that parcel is the document's). Absent: no fence. */ refundCreatedAt?: Date | null }
 
 export type ProofInput = {
   inboxRows: ProofInboxRow[]
@@ -184,7 +187,7 @@ export const proofKey = (orderId: string, productId: string) => `${orderId}\u000
  * header for the rules.
  */
 export function allocateProofToLines(lines: readonly LineRow[], input: ProofInput): Map<string, Decimal> {
-  type Pooled = { at: Date; restockedAt: Date; restocked: boolean; id: string; left: Decimal }
+  type Pooled = { at: Date; resolvedAt: Date | null; restocked: boolean; fenceable: boolean; id: string; left: Decimal }
   const pools = new Map<string, Pooled[]>()
   for (const row of input.inboxRows) {
     if (!row.orderId || !row.productId || row.qty == null) continue
@@ -194,22 +197,37 @@ export function allocateProofToLines(lines: readonly LineRow[], input: ProofInpu
     if (!counts) continue
     const key = proofKey(row.orderId, row.productId)
     const pool = pools.get(key) ?? []
-    pool.push({ at: row.at, restockedAt: row.restockedAt ?? row.at, restocked, id: row.id, left: toDecimal(row.qty) })
+    // A RESTOCKED row with no resolve time is dated by its arrival; a row resolved WITHOUT a restock is fenced only when it says when.
+    const fenceable = restocked || ((RESOLVED_WITHOUT_RESTOCK as readonly string[]).includes(row.status) && row.restockedAt != null)
+    pool.push({ at: row.at, resolvedAt: row.restockedAt ?? (restocked ? row.at : null), restocked, fenceable, id: row.id, left: toDecimal(row.qty) })
     pools.set(key, pool)
   }
   for (const pool of pools.values()) pool.sort((a, b) => a.at.getTime() - b.at.getTime() || a.id.localeCompare(b.id))
-  // A restock-at-once refund booked its units back itself: they used up the earliest rows and prove nothing for a document.
+  // A restock-at-once refund booked its units back itself: they used up the earliest rows and prove nothing for a document. It takes only rows
+  // logged before the NEXT document of the order and product existed: a parcel logged after that is the document's, which is also what the arrival
+  // does (open documents clear before a booking nets the remainder), so the panel, the write-off and the arrival agree.
   for (const booking of input.bookings) {
     let toTake = toDecimal(booking.qty)
-    for (const pooled of pools.get(proofKey(booking.orderId, booking.productId)) ?? []) {
+    const bookingKey = proofKey(booking.orderId, booking.productId)
+    let fenceAt: number | null = null
+    if (booking.refundCreatedAt) {
+      for (const line of lines) {
+        if (proofKey(line.expectation.orderId, line.productId) !== bookingKey) continue
+        const created = line.expectation.createdAt.getTime()
+        if (created > booking.refundCreatedAt.getTime() && (fenceAt === null || created < fenceAt)) fenceAt = created
+      }
+    }
+    for (const pooled of pools.get(bookingKey) ?? []) {
       if (toTake.lte(0)) break
+      if (fenceAt !== null && pooled.at.getTime() >= fenceAt) continue
       const take = pooled.left.lt(toTake) ? pooled.left : toTake
       pooled.left = pooled.left.sub(take)
       toTake = toTake.sub(take)
     }
   }
-  // A row already RESTOCKED before the document existed was an earlier return's (or was adopted by the refund): not this document's.
-  const eligible = (pooled: Pooled, line: LineRow) => pooled.left.gt(0) && !(pooled.restocked && pooled.restockedAt.getTime() < line.expectation.createdAt.getTime())
+  // A row already RESTOCKED (or resolved without a restock: replaced, refunded only, inspected) before the document existed was an earlier return's
+  // (or was adopted by the refund): not this document's. NEW, UNDER_REVIEW and QUARANTINED rows are never fenced.
+  const eligible = (pooled: Pooled, line: LineRow) => pooled.left.gt(0) && !(pooled.fenceable && pooled.resolvedAt != null && pooled.resolvedAt.getTime() < line.expectation.createdAt.getTime())
   // Pass 1: the units each document RECEIVED were taken from the rows that were restocked, oldest document first.
   for (const line of lines) {
     let used = toDecimal(line.qtyReceived)
@@ -242,7 +260,7 @@ export function allocateProofToLines(lines: readonly LineRow[], input: ProofInpu
   return out
 }
 
-async function loadProof(client: Client, lines: readonly LineRow[]): Promise<Map<string, Decimal>> {
+export async function loadProof(client: Client, lines: readonly LineRow[]): Promise<Map<string, Decimal>> {
   if (lines.length === 0) return new Map()
   const orderIds = [...new Set(lines.map((line) => line.expectation.orderId))]
   const productIds = [...new Set(lines.map((line) => line.productId))]
@@ -250,7 +268,7 @@ async function loadProof(client: Client, lines: readonly LineRow[]): Promise<Map
   // Only refunds that restocked AT ONCE book a RETURN_INBOUND against themselves; a refund with a return document books nothing until the parcel arrives.
   const refunds = await client.salesOrderRefund.findMany({
     where: { orderId: { in: orderIds }, returnExpectation: { is: null } },
-    select: { id: true, orderId: true },
+    select: { id: true, orderId: true, createdAt: true },
   })
   const refundById = new Map(refunds.map((refund) => [refund.id, refund]))
   const [inboxRows, movements] = await Promise.all([
@@ -279,7 +297,7 @@ async function loadProof(client: Client, lines: readonly LineRow[]): Promise<Map
   const bookings: ProofBooking[] = movements.flatMap((movement) => {
     const refund = movement.referenceId ? refundById.get(movement.referenceId) : undefined
     if (!refund) return []
-    return [{ orderId: refund.orderId, refundId: refund.id, productId: movement.productId, qty: movement.qty }]
+    return [{ orderId: refund.orderId, refundId: refund.id, productId: movement.productId, qty: movement.qty, refundCreatedAt: refund.createdAt }]
   })
   return allocateProofToLines(lines, {
     inboxRows: inboxRows.map((row) => ({ id: row.id, orderId: row.orderId, productId: row.productId, qty: row.qty, status: row.status, erasedAt: row.erasedAt, at: row.receivedAt ?? row.createdAt, restockedAt: row.resolvedAt })),
@@ -329,7 +347,7 @@ export function positionLines(lines: readonly LineRow[], provenByLine: ReadonlyM
   return out
 }
 
-const LINE_ORDER = [
+export const LINE_ORDER = [
   { expectation: { createdAt: 'asc' as const } },
   { expectation: { id: 'asc' as const } },
   { createdAt: 'asc' as const },

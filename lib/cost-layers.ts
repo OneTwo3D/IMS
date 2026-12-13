@@ -10,6 +10,7 @@
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { Prisma, type StockMovementType } from '@/app/generated/prisma/client'
 import { accountingPostingVerdictForChart, getAccountingSettings, isDailyBatchPostingEnabledForChart, queueAccountingSyncTx } from '@/lib/accounting'
+import { loadProvenReturnedUnitsByRefund, refundProductKey } from '@/lib/domain/sales/in-transit-returned-units'
 import { parseCostLayerSnapshot, serializeCostLayerSnapshot, sumCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
 import { isClientInsideTransaction, openSavepointDepth } from '@/lib/db/savepoint'
 import {
@@ -1263,26 +1264,49 @@ function formatSnapshotWarningValue(value: unknown): string {
 /**
  * Sum physically returned quantity for a cost layer by reading refund-line
  * snapshots on refunds that actually returned stock to a warehouse.
+ *
+ * A refund routed IN TRANSIT (returns-in-transit) has a return warehouse but booked no stock: only its units that are PROVEN physically
+ * back count (quarantine / RESTOCK-type booking or a logged Fulfillable return, lib/domain/sales/in-transit-returned-units.ts), drawn across
+ * the refund's lines of a product in id order; a line's snapshot is scaled by the share of it that is back.
  */
 export async function getReturnedQtyForCostLayer(
   tx: TxClient,
   costLayerId: string,
 ): Promise<Decimal> {
   const containsCostLayer = JSON.stringify([{ costLayerId }])
-  const rows = await tx.$queryRawUnsafe<Array<{ costLayerSnapshot: unknown }>>(
-    `SELECT srl."costLayerSnapshot"
+  const rows = await tx.$queryRawUnsafe<Array<{ costLayerSnapshot: unknown; lineId?: string; refundId?: string; productId?: string | null; lineQty?: unknown; returnInTransit?: boolean | null }>>(
+    `SELECT srl."costLayerSnapshot", srl.id AS "lineId", srl."refundId" AS "refundId", srl."productId" AS "productId", srl.qty AS "lineQty",
+            sr.return_in_transit AS "returnInTransit"
        FROM "sales_order_refund_lines" srl
        INNER JOIN "sales_order_refunds" sr ON sr.id = srl."refundId"
       WHERE sr."returnWarehouseId" IS NOT NULL
-        AND srl."costLayerSnapshot" @> $1::jsonb`,
+        AND srl."costLayerSnapshot" @> $1::jsonb
+      ORDER BY srl."refundId", srl.id`,
     containsCostLayer,
   )
 
+  const inTransitRefundIds = [...new Set(rows.filter((row) => row.returnInTransit && row.refundId).map((row) => row.refundId as string))]
+  const proven = inTransitRefundIds.length > 0
+    ? await loadProvenReturnedUnitsByRefund(tx, inTransitRefundIds)
+    : new Map<string, Decimal>()
+  // Units of each (in-transit refund, product) still to hand out to its lines.
+  const provenLeft = new Map(proven)
+
   let returnedQty = toDecimal(0)
   for (const row of rows) {
+    let share: Decimal | null = null
+    if (row.returnInTransit) {
+      const lineQty = toDecimal((row.lineQty ?? 0) as never)
+      const key = refundProductKey(row.refundId ?? '', row.productId ?? '')
+      const left = provenLeft.get(key) ?? toDecimal(0)
+      const taken = left.lt(lineQty) ? left : lineQty
+      provenLeft.set(key, left.sub(taken))
+      if (!lineQty.gt(0) || !taken.gt(0)) continue
+      share = taken.div(lineQty)
+    }
     for (const entry of parseCostLayerSnapshot(row.costLayerSnapshot)) {
       if (entry.costLayerId === costLayerId) {
-        returnedQty = addMoney(returnedQty, entry.qty)
+        returnedQty = addMoney(returnedQty, share ? toDecimal(entry.qty).mul(share) : entry.qty)
       }
     }
   }

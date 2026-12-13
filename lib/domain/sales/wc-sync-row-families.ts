@@ -548,6 +548,33 @@ export const UNRESOLVED_WC_ORDER_ROW_DESCRIPTIONS: Record<UnresolvedWcOrderRowFa
 export const WC_ORDER_EDIT_DRIFT_RECORD_KIND = 'wc_order_edit_drift'
 export const WC_ORDER_EDIT_DRIFT_ENTITY_TYPE = 'SalesOrderEdit'
 
+/**
+ * THE ROW OF A WOOCOMMERCE CANCELLATION OR WITHDRAWAL ON A HAND-LINKED ORDER. Its own family: the order is the operator's, IMS never cancelled or held it, and
+ * NOTHING clears the row when WooCommerce changes again, so (unlike an edit-drift row) it carries a dismiss action. Open ones are never aged out by retention.
+ */
+export const WC_HAND_LINKED_STATUS_RECORD_KIND = 'wc_hand_linked_status_change'
+export const WC_HAND_LINKED_STATUS_ENTITY_TYPE = 'SalesOrderHandLinkedStatus'
+
+/** Selects the open hand-linked status-change rows. The ONLY place this family is selected. */
+export function wcHandLinkedStatusWhere() {
+  return {
+    connector: 'woocommerce',
+    direction: 'FROM_CONNECTOR' as const,
+    entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,
+    recordKind: WC_HAND_LINKED_STATUS_RECORD_KIND,
+    status: 'QUARANTINED' as const,
+  }
+}
+
+/** TRUE for an open hand-linked status-change row. Total (COALESCE), so `NOT (...)` in the retention DELETE is its exact complement. */
+export function openWcHandLinkedStatusRowSql(): Prisma.Sql {
+  return Prisma.sql`COALESCE((
+        "shopping_sync_logs"."entityType" = ${WC_HAND_LINKED_STATUS_ENTITY_TYPE}
+    AND "shopping_sync_logs"."recordKind" = ${WC_HAND_LINKED_STATUS_RECORD_KIND}
+    AND "shopping_sync_logs".status = 'QUARANTINED'::"ShoppingSyncStatus"
+  ), FALSE)`
+}
+
 /** TRUE for an open edit-drift row. Total (COALESCE), so `NOT (...)` in the retention DELETE is its exact complement. */
 export function openWcOrderEditDriftRowSql(): Prisma.Sql {
   return Prisma.sql`COALESCE((

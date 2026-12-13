@@ -11,6 +11,7 @@ import { outboundWriteRefusal, OutboundWriteHeldError } from '@/lib/security/out
 import { recordOutboundWriteRefusal } from '@/lib/security/outbound-write-refusal-log'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
 import { persistDayLimitObservation } from './day-limit-observation'
+import { releaseSharedXeroCall, reserveSharedXeroCall, xeroDayCallBudget } from './shared-call-budget'
 import { describeLocalBudgetRefusal, neutraliseLocalBudgetToken } from './deferral'
 import { describeUpstreamBody } from '@/lib/observability/upstream-body'
 
@@ -186,7 +187,16 @@ const XERO_MINUTE_LIMIT = 55 // Xero's is 60/min, rolling
  * Rolling, so this cannot be reasoned about as "today's" spend: calls fall out of the window 24h
  * after they were made, individually.
  */
-const XERO_DAY_LIMIT = 950
+/**
+ * The day budget in force: `XERO_DAY_CALL_BUDGET` (default 950). The SAME number bounds this process's own counter and the budget every process
+ * shares in Postgres (shared-call-budget.ts), so the two guards cannot disagree about what the limit is.
+ *
+ * TWO GUARDS, ON PURPOSE. The shared one is the authority across processes (blue/green slots, CLI, cron). The local one is kept as a second guard
+ * rather than replaced: it costs no database round trip, it is what `xeroDayCallsRemaining` reports to the invoice-document sweep, and it still
+ * refuses if the shared table is ever mis-reset. Its count is a subset of the shared one's (it counts this process's attempts only), so it can
+ * only ever refuse LATER than the shared guard, never wrongly.
+ */
+const xeroDayLimit = () => xeroDayCallBudget()
 
 /**
  * Longest we will ever sleep on a Retry-After.
@@ -346,7 +356,7 @@ export async function waitForBudget(
     dayBuckets.set(tenantId, day)
 
     // Day first: no amount of waiting inside this request will fix it.
-    if (day.length >= XERO_DAY_LIMIT) {
+    if (day.length >= xeroDayLimit()) {
       return { ok: false, reason: 'day', waitMs: 86_400_000 - (now - day[0]) }
     }
 
@@ -439,14 +449,14 @@ function noteLimitHeaders(tenantId: string, res: { headers?: { get(name: string)
 }
 
 /**
- * The fewest calls left in the rolling day across the tenants this process knows about: the lower of Xero's own last answer and the local bucket (`XERO_DAY_LIMIT` minus calls in the last 24h). `null` when
+ * The fewest calls left in the rolling day across the tenants this process knows about: the lower of Xero's own last answer and the local bucket (the day budget minus calls in the last 24h). `null` when
  * this process has made no Xero call yet (nothing is known). In-process, like the buckets themselves: a worker that has not talked to Xero cannot see another worker's spend.
  */
 export function xeroDayCallsRemaining(): number | null {
   const now = Date.now()
   let lowest: number | null = null
   const note = (value: number) => { lowest = lowest === null ? value : Math.min(lowest, value) }
-  for (const [, stamps] of dayBuckets) note(XERO_DAY_LIMIT - stamps.filter((ts) => ts >= now - 86_400_000).length)
+  for (const [, stamps] of dayBuckets) note(xeroDayLimit() - stamps.filter((ts) => ts >= now - 86_400_000).length)
   for (const [, snapshot] of limitSnapshots) if (snapshot.dayRemaining != null && now - snapshot.at < 86_400_000) note(snapshot.dayRemaining)
   return lowest
 }
@@ -520,6 +530,19 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
    */
   const markNotSent = <T extends object>(reason: XeroNotSentReason, res: T): T =>
     firstCallAt === null ? Object.assign(res, { [XERO_NOT_SENT_REASON]: reason }) : res
+  /**
+   * THE RATE BUDGET COULD NOT BE EVALUATED, by either of its two checks (the in-process one and the shared Postgres one): a statement that left by
+   * throwing above the socket. One builder, so the tag is written at ONE site. NOT a 429: nothing rate-limited this request. Zero, like every other
+   * refusal that reports no reply because there was no request.
+   */
+  const budgetUnavailableResponse = (error: unknown) => markNotSent('rate-budget-unavailable', {
+    ok: false,
+    status: XERO_NOT_SENT_STATUS,
+    text: async () =>
+      `Xero's rate budget for organisation ${auth.tenantId} could not be evaluated - `
+      + `${String(error)}. NOTHING WAS SENT: this runs before \`noteRequest\`, so no attempt was `
+      + 'made and none was counted.',
+  }) as Response
   const outOfBudgetResponse = (waitMs: number, elapsedMs: number) => markNotSent('rate-budget-refused', {
     ok: false,
     status: 429,
@@ -619,17 +642,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     try {
       budget = await waitForBudget(auth.tenantId, remainingBeforeCall)
     } catch (error) {
-      return markNotSent('rate-budget-unavailable', {
-        ok: false,
-        // NOT a 429: nothing rate-limited this request. Zero, like every other refusal that reports
-        // no reply because there was no request — and it keeps "a 429 above the socket is a budget
-        // refusal" exactly as true as it was.
-        status: XERO_NOT_SENT_STATUS,
-        text: async () =>
-          `Xero's rate budget for organisation ${auth.tenantId} could not be evaluated — `
-          + `${String(error)}. NOTHING WAS SENT: this runs before \`noteRequest\`, so no attempt was `
-          + 'made and none was counted.',
-      }) as Response
+      return budgetUnavailableResponse(error)
     }
     if (!budget.ok) {
       // #1132 R2-LOW-8: a bounded call never waits for minute budget, so its refusal says that, not that a six-minute window was spent.
@@ -645,11 +658,31 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
         ok: false,
         status: 429,
         text: async () =>
-          `Rate limited; Xero day budget exhausted for this tenant: ${XERO_DAY_LIMIT} calls used within the rolling ` +
+          `Rate limited; Xero day budget exhausted for this tenant: ${xeroDayLimit()} calls used within the rolling ` +
           `24h window, oldest falls out in ${Math.round(budget.waitMs / 60_000)} min. Not waiting — ` +
           `the work must be deferred. (Xero's real cap is 1,000/org/rolling-24h since 2026-03-02.) ` +
           (firstCallAt === null ? describeLocalBudgetRefusal('day', budget.waitMs) : ''),
       } as Response)
+    }
+
+    // THE SHARED DAY BUDGET (shared-call-budget.ts): one slot spent in Postgres for THIS attempt, a retry included, so every IMS process (both
+    // blue/green slots, CLI, cron) draws on one 24-hour allowance. Placed AFTER the local checks (a refusal there spends nothing) and BEFORE the
+    // egress authorisation, whose "nothing awaits between it and the send" rule it must not break. A refusal further down gives the slot back.
+    // Above `noteRequest`, so a refusal here is provably pre-egress. A database failure is a refusal too (never permission to send).
+    try {
+      const shared = await reserveSharedXeroCall(auth.tenantId)
+      if (!shared.ok) {
+        return markNotSent('rate-budget-refused', {
+          ok: false,
+          status: 429,
+          text: async () =>
+            `Rate limited; Xero day budget exhausted for this tenant across all IMS processes: ${shared.used} of ${shared.limit} calls used within the rolling ` +
+            `24h window. Not waiting - the work must be deferred. (Xero's real cap is 1,000/org/rolling-24h since 2026-03-02.) ` +
+            (firstCallAt === null ? describeLocalBudgetRefusal('day', shared.waitMs) : ''),
+        } as Response)
+      }
+    } catch (error) {
+      return budgetUnavailableResponse(error)
     }
 
     // THE LAST STATEMENT BEFORE THE SOCKET, AND THE ONE PLACE ANY PRE-EGRESS PERMISSION IS SPENT
@@ -682,6 +715,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
     try {
       egressRefusal = await accountingEgressRefusal(XERO_CONNECTOR, { tenantId: auth.tenantId })
     } catch (error) {
+      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-authorisation-unavailable', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,
@@ -692,6 +726,7 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
       }) as Response
     }
     if (egressRefusal) {
+      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('egress-unauthorised', {
         ok: false, status: XERO_NOT_SENT_STATUS, text: async () => egressRefusal,
       }) as Response
@@ -714,12 +749,14 @@ async function performRequest(auth: { accessToken: string; tenantId: string }, i
      */
     const remainingAtSend = budgetRemainingMs()
     if (remainingAtSend <= 0) {
+      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return budgetSpentResponse(XERO_IN_REQUEST_RETRY_BUDGET_MS - remainingAtSend)
     }
     // #1132 R2-MED-1: A BOUNDED CALL'S OWN DEADLINE, RE-READ HERE, after the last await above and synchronously before the attempt is counted.
     // What the caller spent before this call (a claim fence, the egress authorisation) is measured by the clock, not estimated.
     if (bounded?.deadlineAt !== undefined && Date.now() + XERO_BOUNDED_MIN_SEND_WINDOW_MS > bounded.deadlineAt) {
       const leftMs = Math.max(0, bounded.deadlineAt - Date.now())
+      void releaseSharedXeroCall(auth.tenantId) // refused before the send: the slot taken above is given back (best effort; over-counting is the safe side)
       return markNotSent('bounded-deadline', {
         ok: false,
         status: XERO_NOT_SENT_STATUS,

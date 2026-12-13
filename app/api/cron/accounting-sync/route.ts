@@ -53,6 +53,15 @@ export async function GET(request: Request) {
     // this run's sync. Idempotent — a no-op when the direct call already queued them.
     const landedCostJournalOutbox = await drainLandedCostJournalOutbox(sweepErrors)
     const { processPendingXeroSync, repairXeroBackReferences, reenqueueMissingCreditNoteAllocations } = await import('@/lib/connectors/xero/sync-processor')
+    // Parallel-phase drafts still PENDING while the draft switch is OFF are retired (the delivery gate holds them, so no drain would ever claim them). Throttled, read-mostly, and
+    // never stops the run: see lib/connectors/xero/parallel-draft-retirement.ts.
+    try {
+      const { retireStrandedParallelDrafts } = await import('@/lib/connectors/xero/parallel-draft-retirement')
+      await retireStrandedParallelDrafts()
+    } catch (retireError) {
+      console.error('accounting-sync cron: stranded parallel-draft retirement failed', retireError)
+      sweepErrors.push(`Stranded parallel-draft retirement failed: ${failureText(retireError)}`)
+    }
     const result = await processPendingXeroSync()
     // audit-H3: repair any documents whose back-reference was never written
     // (process died after the connector post, or retries exhausted to FAILED).

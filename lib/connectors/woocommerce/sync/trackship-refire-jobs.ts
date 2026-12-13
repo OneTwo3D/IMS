@@ -100,7 +100,8 @@ async function registerCandidates(now: Date, limit: number, orderIds?: string[])
       ...(orderIds ? { id: { in: orderIds } } : {}),
       status: { in: [...SHIPPED_STATUSES] },
       erasedAt: null,
-      shoppingLinks: { some: { connector: CONNECTOR } },
+      // Not a hand-linked order: no tracking is ever sent to its (refused) WooCommerce order, so there is nothing for TrackShip to refire.
+      shoppingLinks: { some: { connector: CONNECTOR, handLinked: false } },
       trackshipRefireState: { is: null },
       AND: [
         { OR: [{ trackingNumber: { not: null } }, { shipments: { some: { status: 'SHIPPED', trackingNumber: { not: null } } } }] },
@@ -322,7 +323,7 @@ async function attemptWcTrackshipRefire(orderId: string): Promise<AttemptVerdict
   if (!(await isTrackshipRefireEnabled())) return { kind: 'done' }
   const state = await db.trackshipRefireState.findUnique({ where: { orderId }, select: { status: true, attempts: true } })
   if (!state || state.status !== 'ACTIVE') return { kind: 'done' }
-  const link = await db.shoppingOrderLink.findFirst({ where: { orderId, connector: CONNECTOR }, select: { externalOrderId: true } })
+  const link = await db.shoppingOrderLink.findFirst({ where: { orderId, connector: CONNECTOR, handLinked: false }, select: { externalOrderId: true } })
   if (!link?.externalOrderId) {
     await db.trackshipRefireState.updateMany({ where: { orderId, status: 'ACTIVE' }, data: { status: 'EXPIRED', lastResult: RESULT.orderGone } })
     return { kind: 'done' }

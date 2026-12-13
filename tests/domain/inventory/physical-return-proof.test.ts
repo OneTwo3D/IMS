@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  loggedWmsReturnUnitsAvailable,
+  splitReturnedProductsByProof,
   isRestockWarehouse,
   physicalReturnProof,
   warehouseBookingProofBasis,
@@ -36,4 +38,71 @@ test('physicalReturnProof: refund alone, other warehouse, quarantine, restock, M
   assert.deepEqual(physicalReturnProof({ bookedInto: restockTyped, wmsReturnLogged: false }), { proven: true, basis: 'restock_warehouse_booking' })
   assert.deepEqual(physicalReturnProof({ bookedInto: null, wmsReturnLogged: true }), { proven: true, basis: 'wms_return_logged' })
   assert.deepEqual(physicalReturnProof({ bookedInto: standard, wmsReturnLogged: true }), { proven: true, basis: 'wms_return_logged' })
+})
+
+/** An in-memory client whose finders HONOUR the where clauses the proof reader sends (a double that ignored them would pass vacuously). */
+function proofClient(data: {
+  inbox: Array<{ orderId: string; productId: string; qty: number | null; status?: string; erasedAt?: Date | null }>
+  refunds: Array<{ id: string; orderId: string; createdAt: Date; returnWarehouseId: string | null; chargeback?: boolean; deletedAt?: Date | null; lines: Array<{ productId: string; qty: number }> }>
+  warehouses: Array<{ id: string; code: string; name: string; type: string }>
+}) {
+  return {
+    wmsReturnsInbox: {
+      findMany: async ({ where }: { where: { orderId: string; productId: { in: string[] }; erasedAt: null; status: { not: string } } }) =>
+        data.inbox
+          .filter((row) => row.orderId === where.orderId && where.productId.in.includes(row.productId) && (row.erasedAt ?? null) === where.erasedAt && (row.status ?? 'NEW') !== where.status.not)
+          .map((row) => ({ productId: row.productId, qty: row.qty })),
+    },
+    warehouse: {
+      findUnique: async ({ where }: { where: { id: string } }) => data.warehouses.find((warehouse) => warehouse.id === where.id) ?? null,
+      findMany: async ({ where }: { where: { id: { in: string[] } } }) => data.warehouses.filter((warehouse) => where.id.in.includes(warehouse.id)),
+    },
+    salesOrderRefund: {
+      findUnique: async ({ where }: { where: { id: string } }) => data.refunds.find((refund) => refund.id === where.id) ?? null,
+      findMany: async ({ where }: { where: { orderId: string; deletedAt: null; returnWarehouseId: { not: null }; chargeback: boolean; id?: { not: string }; createdAt?: { lt: Date }; lines: { some: { productId: { in: string[] } } } } }) =>
+        data.refunds
+          .filter((refund) => refund.orderId === where.orderId && (refund.deletedAt ?? null) === where.deletedAt && refund.returnWarehouseId !== null
+            && (refund.chargeback ?? false) === where.chargeback && (!where.id || refund.id !== where.id.not) && (!where.createdAt || refund.createdAt < where.createdAt.lt)
+            && refund.lines.some((line) => where.lines.some.productId.in.includes(line.productId)))
+          .map((refund) => ({ returnWarehouseId: refund.returnWarehouseId, lines: refund.lines })),
+    },
+  }
+}
+const std = { id: 'W-STD', code: 'STD', name: 'Main', type: 'STANDARD' }
+const qua = { id: 'W-QUA', code: 'QUA', name: 'Quarantine', type: 'QUARANTINE' }
+const d = (n: number) => new Date(Date.UTC(2026, 11, n))
+
+test('quantity-aware rule (c): one logged unit proves ONE refunded unit, not every later refunded unit of the product on the order', async () => {
+  const client = proofClient({
+    inbox: [{ orderId: 'o', productId: 'p', qty: 1 }],
+    refunds: [
+      { id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
+      { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
+    ],
+    warehouses: [std, qua],
+  })
+  const judge = (refundId: string, qty: number) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId: std.id, productIds: ['p'], quantities: new Map([['p', qty]]), refundId })
+  assert.deepEqual((await judge('r1', 1)).unproven, [], 'the first refunded unit is covered by the logged return')
+  assert.deepEqual((await judge('r2', 1)).unproven, ['p'], 'the logged unit was already drawn on by the earlier refund')
+  assert.deepEqual((await judge('r1', 2)).unproven, ['p'], 'two units refunded, one logged')
+  assert.equal((await loggedWmsReturnUnitsAvailable(client as never, { orderId: 'o', productIds: ['p'], excludeRefundId: 'r2' })).get('p')?.toFixed(0), '0')
+  // Without quantities the old presence-only reading holds.
+  assert.deepEqual((await splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId: std.id, productIds: ['p'] })).unproven, [])
+})
+
+test('quantity-aware rule (c): a refund booked into a proof warehouse leaves the log alone; dismissed and erased rows never count; a booking proves the whole product', async () => {
+  const client = proofClient({
+    inbox: [{ orderId: 'o', productId: 'p', qty: 2 }, { orderId: 'o', productId: 'p', qty: 5, status: 'DISMISSED' }, { orderId: 'o', productId: 'p', qty: 5, erasedAt: new Date() }],
+    refunds: [
+      { id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: qua.id, lines: [{ productId: 'p', qty: 1 }] },
+      { id: 'r2', orderId: 'o', createdAt: d(2), returnWarehouseId: std.id, chargeback: true, lines: [{ productId: 'p', qty: 1 }] },
+      { id: 'r3', orderId: 'o', createdAt: d(3), returnWarehouseId: std.id, lines: [{ productId: 'p', qty: 1 }] },
+    ],
+    warehouses: [std, qua],
+  })
+  const judge = (refundId: string, qty: number, warehouseId = std.id) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId, productIds: ['p'], quantities: new Map([['p', qty]]), refundId })
+  // pool 2 (dismissed/erased ignored); the quarantine refund and the chargeback draw nothing: r3 sees 2 available.
+  assert.deepEqual((await judge('r3', 2)).unproven, [])
+  assert.deepEqual((await judge('r3', 3)).unproven, ['p'])
+  assert.equal((await judge('r3', 99, qua.id)).proven.get('p'), 'quarantine_booking', 'a quarantine booking proves the whole product whatever the log holds')
 })

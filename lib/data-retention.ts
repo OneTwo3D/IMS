@@ -11,7 +11,7 @@ import { isJournalPayloadSyncType, summariseAccountNets } from '@/lib/domain/acc
 import { followUpObligationsOwedBy } from '@/lib/domain/accounting/compacted-followup-loss'
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
 import { WC_REFUND_PARK_RECOVERED_ACTION, WC_REFUND_PARK_VERIFICATION_MIGRATION } from '@/lib/domain/sales/refund-park-recovery'
-import { openWcCompletionRefusalRowSql, openWcOrderEditDriftRowSql, pendingAdmissionRefusalRowSql, recoveryAccusedRowSql, unresolvedWcOrderRowSql } from '@/lib/domain/sales/wc-sync-row-families'
+import { openWcCompletionRefusalRowSql, openWcHandLinkedStatusRowSql, openWcOrderEditDriftRowSql, pendingAdmissionRefusalRowSql, recoveryAccusedRowSql, unresolvedWcOrderRowSql } from '@/lib/domain/sales/wc-sync-row-families'
 import { EXTERNAL_DOCUMENT_EVIDENCE_WHERE } from '@/lib/domain/accounting/external-document-evidence'
 import { ledgerStanding, namesADocument } from '@/lib/domain/accounting/ledger-standing'
 import { invoiceRowTombstonePayload, POSTED_INVOICE_RECORD_WHERE, postedInvoicePayloadProjection } from '@/lib/domain/sales/posted-invoice-tax-codes'
@@ -280,6 +280,8 @@ export async function purgeExpiredData(): Promise<{
              -- An open "order edited in WooCommerce after import" row is an operator's exception that nothing re-reads
              -- until the order changes again, so it is kept until it is resolved (the row is then deleted, not aged).
              AND NOT (${openWcOrderEditDriftRowSql()})
+             -- An open cancellation/withdrawal on a hand-linked order stays until the operator dismisses it.
+             AND NOT (${openWcHandLinkedStatusRowSql()})
              AND NOT ${recoveryWitnessRetainsRowSql()}
           RETURNING 1
         )

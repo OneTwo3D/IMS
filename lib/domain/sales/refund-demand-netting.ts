@@ -1,5 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { loadProvenReturnedUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirementQuantities, refundLineResolvableLine } from '@/lib/products/fulfillment-requirement-snapshot'
 
@@ -20,6 +21,10 @@ import { lineFulfillmentRequirementQuantities, refundLineResolvableLine } from '
  * return nothing, so their whole quantity is a cancellation. Everything above the shipped quantity is
  * a cancellation too, so a refund of unshipped or backordered units still nets demand.
  *
+ * A refund routed IN TRANSIT (`returnInTransit`, returns-in-transit switch) books no movement of its own, so its returned units are
+ * measured by the physical-return proof instead (in-transit-returned-units.ts): only units proven back (booked into quarantine or a RESTOCK-type
+ * warehouse, or a logged non-dismissed Fulfillable return) are goods that came back. The refund's quantity or return warehouse proves nothing.
+ *
  * ONE computation: every reader goes through `loadNettedRefundLines`, so allocation, coverage, the
  * shipment build and the dispatch cap cannot disagree.
  */
@@ -27,6 +32,8 @@ type RefundNettingMarks = {
   returnWarehouseId?: string | null
   chargeback?: boolean | null
   accountingRetryRequired?: boolean | null
+  /** Routed in transit: no RETURN_INBOUND of its own; its returned units are the ones the physical-return proof shows back. */
+  returnInTransit?: boolean | null
 }
 
 export type RefundLineForNetting = {
@@ -84,6 +91,16 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
       ? budgetKey(`line:${refundLineId}`, movement.productId)
       : budgetKey(`refund:${movement.referenceId ?? ''}`, movement.productId)
     budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(movement.qty as never)))
+  }
+  // In-transit refunds: the units proven physically back are this refund's budget (the unattributed per-refund pool).
+  const inTransitRefundIds = [...new Set(marked.filter((line) => line.refund?.returnInTransit && line.refundId).map((line) => line.refundId as string))]
+  if (inTransitRefundIds.length > 0) {
+    const proven = await loadProvenReturnedUnitsByRefund(client, inTransitRefundIds)
+    for (const [key, units] of proven) {
+      const [refundId, productId] = key.split('\u0000')
+      const k = budgetKey(`refund:${refundId}`, productId)
+      budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(units))
+    }
   }
 
   const orderLineIds = [...new Set(marked.map((line) => line.salesOrderLineId as string))]
@@ -164,7 +181,7 @@ export type NettedRefundLine = {
   productId: string | null
   qty: Prisma.Decimal | number | string
   refundId: string
-  refund: { orderId: string; returnWarehouseId: string | null; chargeback: boolean | null; accountingRetryRequired: boolean | null }
+  refund: { orderId: string; returnWarehouseId: string | null; chargeback: boolean | null; accountingRetryRequired: boolean | null; returnInTransit?: boolean | null }
 }
 
 type RefundLineReader = {
@@ -185,7 +202,7 @@ export async function loadNettedRefundLines(client: unknown, where: unknown): Pr
       productId: true,
       qty: true,
       refundId: true,
-      refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true } },
+      refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true, returnInTransit: true } },
     },
   } as never)
   return netRefundLinesForDemand(client, rows)

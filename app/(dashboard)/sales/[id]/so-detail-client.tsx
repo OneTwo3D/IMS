@@ -1709,6 +1709,20 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
             without this control the order stays held forever once the customer's
             request is rejected. Deliberately an operator decision: releasing
             re-pushes the goods to the warehouse. */}
+        {so.handLinkedStatusHold && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"
+            title={`${so.handLinkedStatusHold.detail} ${so.handLinkedStatusHold.inWarehouse ? 'IMS does not cancel the warehouse order; the Exceptions page lists the task for it.' : 'This order is held from the warehouse until the row under Sync > Exceptions is marked handled.'}`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {so.handLinkedStatusHold.inWarehouse
+              ? `${so.handLinkedStatusHold.kind === 'withdrawal' ? 'Withdrawal requested in WooCommerce' : 'Cancelled in WooCommerce'} — already sent to the warehouse: stop it in the warehouse system`
+              : so.handLinkedStatusHold.kind === 'unverified'
+                ? 'Held from the warehouse: WooCommerce status not verified — check it, then mark handled'
+                : `Held from the warehouse until handled (${so.handLinkedStatusHold.kind === 'withdrawal' ? 'withdrawal requested' : 'cancelled'} in WooCommerce)`}
+          </span>
+        )}
+
         {so.withdrawalHoldAt && (
           <span
             className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"

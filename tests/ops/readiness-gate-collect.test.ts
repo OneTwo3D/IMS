@@ -23,7 +23,7 @@ import { FORBIDDEN_ENV_PATTERNS } from '../../lib/ops/first-install-rehearsal.ts
 import { normaliseConstraintDefinition, READ_SYNC_STATUS_SCRIPT, REQUIRED_CHECK_CONSTRAINTS, REQUIRED_READ_SYNC_STREAMS, SCHEMA_STATE_SCRIPTS } from '../../lib/ops/readiness-gate-constants.ts'
 import { decideVerdict } from '../../lib/ops/readiness-gate.ts'
 import type { AccountingReconciliationReadiness } from '../../lib/ops/rollout-readiness.ts'
-import { ALL_CONSTRAINTS, DAY, PG_RENDERED, constraintRows, GATE_BUILD, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenRehearsal, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
+import { ALL_CONSTRAINTS, DAY, PG_RENDERED, constraintRows, GATE_BUILD, GATE_ARTEFACT, NOW, NO_ACCEPTANCES, cleanInvariant, cleanOutbound, greenRehearsal, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
 
 /**
@@ -64,6 +64,7 @@ function deps(overrides: Partial<GateDeps> = {}, scripts: Record<string, string>
     runScript: async (spec) => { spawned.push(spec); return { exitCode: 0, stdout: 'SKIPPED: npm run test:concurrency', stderr: '', timedOut: false } },
     readPackageScripts: () => scripts,
     readBuildIdentity: () => GATE_BUILD,
+    readServedDeployment: () => ({ artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }),
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
@@ -447,4 +448,19 @@ test('first-load-apply: a published pair on disk, the VERIFIED record and the sa
   const verdict = decideVerdict({ phase: 'P0', results: elsewhere.results, acceptances: NO_ACCEPTANCES, now: NOW })
   assert.equal(verdict.verdict, 'NO-GO')
   assert.ok(verdict.blockingReasons.some((reason) => reason.startsWith('first-load-apply:')))
+})
+
+test('the rehearsal check is bound to the serving container end to end: a reader that cannot say is unreadable, a differing container is refused, the control passes', async () => {
+  const containerEnv = { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
+  const run = async (readServedDeployment: GateDeps['readServedDeployment']) => (await collectGateResults(OPTIONS, deps({ readServedDeployment }))).results['first-install-rehearsal']!
+  assert.equal((await run(() => ({ artefact: GATE_ARTEFACT, env: containerEnv }))).kind, 'pass', 'control')
+  const unreadable = await run(() => { throw new Error('nginx serves the blue slot but /srv/ims/deploy/current names green') })
+  assert.equal(unreadable.kind, 'unreadable')
+  assert.match(JSON.stringify(unreadable), /nginx serves the blue slot/)
+  const otherRelease = await run(() => ({ artefact: { ...GATE_ARTEFACT, release: 'b'.repeat(40) }, env: containerEnv }))
+  assert.equal(otherRelease.kind, 'fail')
+  assert.match(JSON.stringify(otherRelease), /built from release b+/)
+  const otherEnv = await run(() => ({ artefact: GATE_ARTEFACT, env: { ...containerEnv, XERO_ACCOUNTING_OUTBOX_ENABLED: 'true' } }))
+  assert.equal(otherEnv.kind, 'fail')
+  assert.match(JSON.stringify(otherEnv), /XERO_ACCOUNTING_OUTBOX_ENABLED/)
 })

@@ -216,7 +216,10 @@ function txDelegates() {
       return data
     },
   },
-  wcWithdrawalSuppression: { deleteMany: async () => ({ count: 0 }) },
+  wcWithdrawalSuppression: { findUnique: async () => null, deleteMany: async () => ({ count: 0 }) },
+  wmsOrderPushLink: { findUnique: async () => null },
+  wmsOperatorTask: { createMany: async () => ({ count: 0 }) },
+  $queryRaw: async () => [],
   shoppingStatusMapping: {
     findMany: async ({ where }: { where: { OR?: Array<{ externalStatus?: { equals?: string } }> } }) => {
       const wanted = (where.OR ?? [])
@@ -248,6 +251,7 @@ function txDelegates() {
       return { count: row ? 1 : 0 }
     },
     findMany: async ({ where }: { where: Row }) => matchLogs(where),
+    deleteMany: async () => ({ count: 0 }),
     count: async () => 0,
   },
   // The existing-order branch asks whether an invoice enqueue failure is on record with nothing behind it: none here.

@@ -118,7 +118,7 @@ import {
   mayHaveReachedLedger,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
-import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { isParallelDraftSyncRow, PARALLEL_DRAFT_PAYLOAD_KEY } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { xeroCutoffFloor, xeroNotNeverDeliverablePendingWhere } from '@/lib/domain/accounting/xero-producer-seam'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
@@ -1740,12 +1740,18 @@ export async function applyWcCouponCorrection(
     type: { in: [...SALES_INVOICE_SYNC_TYPES] },
     status: { in: [...LIVE_SALES_INVOICE_STATUSES] },
   } satisfies Prisma.AccountingSyncLogWhereInput
-  const liveInvoiceJobs = await tx.accountingSyncLog.count({
-    where: { ...liveInvoiceWhere, ...(deliverable as Prisma.AccountingSyncLogWhereInput) },
-  })
+  // A parallel-phase DRAFT is a comparison document beside Xeroom's real invoice, not the order's invoice job: the rows carrying its stamp are counted separately and taken off
+  // (a positive JSON-path match, asked only when something matched), so a queued draft neither declines the correction nor is named as the order's invoice.
+  const countInvoiceRows = async (where: Prisma.AccountingSyncLogWhereInput): Promise<number> => {
+    const total = await tx.accountingSyncLog.count({ where })
+    if (total === 0) return 0
+    const drafts = await tx.accountingSyncLog.count({ where: { ...where, payload: { path: [PARALLEL_DRAFT_PAYLOAD_KEY, 'version'], equals: 1 } } })
+    return total - drafts
+  }
+  const liveInvoiceJobs = await countInvoiceRows({ ...liveInvoiceWhere, ...(deliverable as Prisma.AccountingSyncLogWhereInput) })
   // With no cut-off in force the two counts are the same query, so it is not asked twice.
   const neverSentInvoiceRows = deliverable.NOT
-    ? (await tx.accountingSyncLog.count({ where: liveInvoiceWhere })) - liveInvoiceJobs
+    ? (await countInvoiceRows(liveInvoiceWhere)) - liveInvoiceJobs
     : 0
   if (liveInvoiceJobs > 0) {
     return {

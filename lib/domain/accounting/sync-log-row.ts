@@ -9,7 +9,7 @@ import { RETIRED_TAX_CODE_REASON, RetiredTaxCodeInPayloadError, retiredTaxCodesI
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { SHADOWED_OBLIGATION_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { ownershipRowFor } from '@/lib/security/writer-ownership-map'
-import { isParallelDraftPayload, readParallelDraftStamp, PARALLEL_DRAFT_PAYLOAD_KEY } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { isParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { destinationAndOperationForSyncType, payloadDateIsUnknown, xeroProducerSeamVerdict, xeroResolveObligationAt, type ObligationParentReader, type XeroSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { attachShadowSyncLog, findShadowOfWork, recordOutboundShadow } from '@/lib/domain/outbound-shadow/record'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
@@ -141,6 +141,13 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
      * seam let a well-formed draft through although Xeroom owns the operation; a stamped payload without this is judged as an ordinary posting (a shadow).
      */
     parallelDraftSwitchOn?: boolean
+    /**
+     * REQUIRED with `parallelDraftSwitchOn` for a draft: the payload the REAL sales invoice would have carried (exactly what the switch-OFF path writes as its shadow, bookkeeping stamps
+     * included), built by the enqueue before the draft was derived from it. The durable shadow record is written from THIS payload, so its digest is the digest the switch-OFF
+     * shadow of the same work has (one record, not two, in the shadow counts). A draft enqueued without it, or whose record cannot be written, is NOT queued as a draft: it
+     * falls back to the plain shadow path (the HELD_SHADOW row, which the subject-occupied check also reads) and the failure is reported.
+     */
+    draftShadowPayload?: Record<string, unknown>
   },
 ): Promise<CreateAccountingSyncLogRowResult<T>> {
   // THE ERASURE GATE ON THE CONTACT BLOCK, at the one place a sync row is written (see lib/domain/erasure/contact-gate.ts): an erased
@@ -274,10 +281,30 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
       }
     }
   }
+  // A parallel-phase DRAFT is ADDITIVE to the shadow evidence: Xeroom may have invoiced this order, and that fact must outlive the draft row (retention removes/compacts it).
+  // The record is written BEFORE the draft row and must succeed: without it the draft row is the only trace, and nothing reads a draft row as occupying the order. When it cannot
+  // be written the posting degrades to the plain shadow path (what the switch OFF writes), so the evidence is never silently absent.
+  // `shadowSource` is what a shadow (if one is written) is made from: the row as enqueued, or, after the fallback below, the real invoice payload.
+  let shadowSource = data
+  if (isParallelDraftRow) {
+    // The real invoice payload goes through the SAME erasure gate as the row (same client, same order): the switch-OFF shadow of this work digests the gated payload, so this
+    // digest must too (one record, not two), and the fallback HELD_SHADOW row below must never carry an erased contact's name or email.
+    const realPayload = options?.draftShadowPayload
+      ? ((await gateAccountingPayloadContact(client, { referenceType: String(data.referenceType), referenceId: String(data.referenceId), payload: options.draftShadowPayload })).payload as Record<string, unknown>)
+      : undefined
+    const recorded = realPayload ? await recordDraftShadowEvidence(client, data, realPayload) : false
+    if (!recorded) {
+      if (!realPayload) throw new Error('createAccountingSyncLogRow: a parallel-phase draft needs draftShadowPayload (the payload of the real invoice) to record its shadow evidence')
+      const real = xeroProducerSeamVerdict({ connector: String(data.connector), type: String(data.type), payload: realPayload })
+      if (real.kind !== 'shadow') throw new Error('createAccountingSyncLogRow: the real invoice payload of a parallel-phase draft is not a shadow; nothing was queued')
+      shadowSource = { ...data, payload: realPayload as Prisma.InputJsonValue }
+      verdict = real
+    }
+  }
   let rowData = data
   let shadow: PreparedShadow | null = null
   if (verdict.kind === 'shadow') {
-    const prepared = await prepareShadow(client, data, verdict)
+    const prepared = await prepareShadow(client, shadowSource, verdict)
     // The same work was shadowed before and its row still stands: count the repeat, write nothing.
     if (prepared.existingSyncLogId) return { row: null, suppressed: null, shadowed: { id: prepared.existingSyncLogId } as T }
     shadow = prepared
@@ -289,9 +316,6 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   await lockOrderForRow(client, { type: String(data.type), referenceType: String(data.referenceType), referenceId: String(data.referenceId) })
   const create = () => client.accountingSyncLog.create({ data: rowData }) as Promise<T>
   const row = options?.createInSavepoint ? await withSavepoint(client, create) : await create()
-  // A parallel-phase DRAFT is ADDITIVE to the shadow evidence: Xeroom may have invoiced this order, and that fact must outlive the draft row (retention removes/compacts it).
-  // The durable record of the REAL work (the draft's payload with its number and stamp restored) is written beside the draft, exactly as without the switch. Best effort, like every shadow record.
-  if (isParallelDraftRow) await recordDraftShadowEvidence(client, data)
   if (shadow) {
     await linkShadow(client, shadow.recordId, row.id)
     // A shadow discharges no refusal: it is not a posting, and an outstanding refusal still describes a debt IMS has not paid.
@@ -308,32 +332,31 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
 }
 
 /**
- * The durable shadow record (outbound_shadow_writes) of the REAL sales invoice a parallel-phase draft stands beside. Rebuilt from the draft payload: the source number is
- * restored and the stamp dropped (the digest ignores underscore keys, so only the number matters). Nothing is linked to a sync row: the record is subject-keyed
- * evidence read by the order-delete guard, the number-correction count and the subject-occupied check, and must not depend on the draft row surviving.
+ * The durable shadow record (outbound_shadow_writes) of the REAL sales invoice a parallel-phase draft stands beside. Written from `realPayload`, the payload the switch-OFF path would
+ * have shadowed (bookkeeping stamps included: the digest keeps the nested underscore keys), so the digest, the decision and the summary are those of the switch-OFF shadow and the
+ * same work counts once. Nothing is linked to a sync row: the record is subject-keyed evidence read by the order-delete guard, the number-correction count and the subject-occupied
+ * check, and must not depend on the draft row surviving.
+ *
+ * Returns whether the evidence now stands: true when it was written (or the real payload would not be a shadow, so there is nothing to record), false when the write failed (reported;
+ * the caller then degrades to the plain shadow path instead of queuing a draft with no evidence).
  */
-export async function recordDraftShadowEvidence(client: SyncLogRowClient, data: Prisma.AccountingSyncLogUncheckedCreateInput): Promise<void> {
+export async function recordDraftShadowEvidence(client: SyncLogRowClient, data: Prisma.AccountingSyncLogUncheckedCreateInput, realPayload: Record<string, unknown>): Promise<boolean> {
   try {
-    const draftPayload = data.payload as Record<string, unknown>
-    const stamp = readParallelDraftStamp(draftPayload)
-    if (!stamp) return
-    const { [PARALLEL_DRAFT_PAYLOAD_KEY]: _stamp, ...rest } = draftPayload
-    void _stamp
-    const real = { ...rest, invoiceNumber: stamp.sourceInvoiceNumber }
-    delete (real as Record<string, unknown>)._postingMode
-    const verdict = xeroProducerSeamVerdict({ connector: String(data.connector), type: String(data.type), payload: real })
-    if (verdict.kind !== 'shadow') return
+    const verdict = xeroProducerSeamVerdict({ connector: String(data.connector), type: String(data.type), payload: realPayload })
+    if (verdict.kind !== 'shadow') return true
     await withSavepoint(client, () => recordOutboundShadow(client, {
       destination: verdict.destination,
       operation: verdict.operation,
       subjectType: String(data.referenceType),
       subjectId: String(data.referenceId),
-      payload: { type: String(data.type), payload: real },
-      summary: shadowSummary(data),
+      payload: { type: String(data.type), payload: realPayload },
+      summary: shadowSummary({ ...data, payload: realPayload as Prisma.InputJsonValue }),
       decision: verdict.decision,
     }))
+    return true
   } catch (error) {
     reportUnrecordedShadow({ destination: 'xero', operation: 'sales-invoice-draft-shadow', subject: `${String(data.type)} ${String(data.referenceType)} ${String(data.referenceId)}`, error })
+    return false
   }
 }
 

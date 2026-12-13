@@ -53,7 +53,7 @@ export async function createLiveShadowPorts(now: Date = new Date()): Promise<Sha
     async listOrders(selection: ShadowSelection, limit: number) {
       if (selection.kind === 'orders') {
         const links = await db.shoppingOrderLink.findMany({
-          where: { connector: 'woocommerce', OR: [{ orderId: { in: selection.refs } }, { externalOrderNumber: { in: selection.refs } }, { order: { externalOrderNumber: { in: selection.refs } } }] },
+          where: { connector: 'woocommerce', handLinked: false, OR: [{ orderId: { in: selection.refs } }, { externalOrderNumber: { in: selection.refs } }, { order: { externalOrderNumber: { in: selection.refs } } }] },
           select: { orderId: true, externalOrderId: true, externalOrderNumber: true, order: { select: { externalOrderNumber: true } } },
           orderBy: { createdAt: 'asc' },
           take: limit,
@@ -63,7 +63,7 @@ export async function createLiveShadowPorts(now: Date = new Date()): Promise<Sha
         return { refs, unresolved: selection.refs.filter((ref) => !found.has(ref)) }
       }
       const links = await db.shoppingOrderLink.findMany({
-        where: { connector: 'woocommerce', order: { createdAt: londonDayRange(selection.from, selection.to) } },
+        where: { connector: 'woocommerce', handLinked: false, order: { createdAt: londonDayRange(selection.from, selection.to) } },
         select: { orderId: true, externalOrderId: true, externalOrderNumber: true, order: { select: { externalOrderNumber: true } } },
         orderBy: { createdAt: 'asc' },
         take: limit,

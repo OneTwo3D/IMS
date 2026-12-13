@@ -1,3 +1,4 @@
+import '../helpers/xero-shared-budget-stub'
 import { grantXeroWrites, setOutboundGrant } from '../helpers/outbound-grants'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -199,17 +200,18 @@ test('o3d-gvzu: every rate-budget refusal is tagged, and each returns BEFORE `no
   // per-call guard — none of them may hand back a bare object.
   const tagged = perform.match(/markNotSent\('rate-budget-refused'/g) ?? []
   // #1132 R2-LOW-8: a FOURTH site, the bounded call's own minute-budget refusal (worded for a call that never waits), tagged like the rest.
-  assert.equal(tagged.length, 4,
-    'the two budget-response builders, the bounded minute refusal and the day-cap return are all tagged; the two builders cover '
-    + 'both bounds, so four sites cover all five refusals')
+  // A FIFTH site: the SHARED (Postgres) day budget's refusal, tagged like the local day cap's.
+  assert.equal(tagged.length, 5,
+    'the two budget-response builders, the bounded minute refusal, the local day-cap return and the shared day-cap return are all tagged; the two builders cover '
+    + 'both bounds, so five sites cover all six refusals')
   // ...and every 429 that can be produced ABOVE the socket is one of them. Counted rather than
   // pattern-matched: a new untagged pre-egress 429 raises the first number without the second, and a
   // tag applied to one of the POST-egress 429s (which is the widening this must not permit) raises
   // the second without the first.
   const aboveSocket = perform.slice(0, perform.indexOf('noteRequest(auth.tenantId)'))
-  assert.equal((aboveSocket.match(/status: 429/g) ?? []).length, 4,
-    'exactly four 429-producing sites sit above the socket')
-  assert.equal((aboveSocket.match(/markNotSent\('rate-budget-refused'/g) ?? []).length, 4,
+  assert.equal((aboveSocket.match(/status: 429/g) ?? []).length, 5,
+    'exactly five 429-producing sites sit above the socket')
+  assert.equal((aboveSocket.match(/markNotSent\('rate-budget-refused'/g) ?? []).length, 5,
     'and every one of them is tagged')
 
   // AND THEY ARE ALL ABOVE `noteRequest`, which is what makes them provable. Every budget refusal is

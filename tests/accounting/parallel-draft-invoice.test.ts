@@ -201,7 +201,7 @@ test('the processor raises no follow-up and writes no back-reference for a draft
   const backRef = src.slice(src.indexOf('async function updateBackReference('))
   assert.match(backRef.slice(0, backRef.indexOf('completeAccountingDocumentDeletion')), /type === 'SALES_INVOICE' && isParallelDraftSyncRow\(\{ payload: postedPayload \}\)\) return/)
   // the claim boundary asks the switch NOW, before the seam and the delivery gate
-  assert.match(src, /isParallelDraftPayload\(payload\) \? await parallelDraftSwitchNow\(\) : false/)
+  assert.match(src, /isParallelDraftPayload\(payload\) \? await parallelDraftSwitchReading\(\) : false/)
   const sweep = readFileSync('lib/domain/accounting/back-reference-sweep.ts', 'utf8')
   assert.match(sweep, /row\.type === 'SALES_INVOICE' && isParallelDraftSyncRow\(row\)/)
 })
@@ -278,9 +278,9 @@ test('source guards: number to record, edit gates, regime supersede retires a dr
 
 // ---- review round 2 -----------------------------------------------------------------------------------------------------------------------------------
 
-test('a draft number held in the ledger is adopted only when this row set out under it and the holder is a DRAFT; the refusal never advises linking', () => {
+test('a draft number held in the ledger is adopted only when the holder is a DRAFT this order own draft rows recorded; the refusal never advises linking', () => {
   const held = (status: string) => lookup([{ ...claim('IMS-12345'), status }])
-  const adopt = decideInvoiceNumberPost({ invoiceNumber: 'IMS-12345', lookup: held('DRAFT'), attemptedInvoiceNumber: 'IMS-12345', orderLabel: 'WC 12345', draft: true })
+  const adopt = decideInvoiceNumberPost({ invoiceNumber: 'IMS-12345', lookup: held('DRAFT'), attemptedInvoiceNumber: 'IMS-12345', orderLabel: 'WC 12345', draft: true, draftOwnership: { ownDocumentIds: ['inv-1'] } })
   assert.equal(adopt.post, true)
   for (const [status, attempted] of [['DRAFT', null], ['AUTHORISED', 'IMS-12345'], ['DRAFT', 'IMS-999']] as const) {
     const refused = decideInvoiceNumberPost({ invoiceNumber: 'IMS-12345', lookup: held(status), attemptedInvoiceNumber: attempted, orderLabel: 'WC 12345', draft: true, ownedInvoiceId: 'xeroom-real' })
@@ -316,12 +316,9 @@ test('a draft is written WITH the durable shadow record of the real invoice (evi
       $executeRawUnsafe: async () => 0,
       $queryRaw: async (sql: { values: unknown[] }) => { queries.push(sql); return [{ id: 'shadow-1', inserted: true, occurrences: 1, accounting_sync_log_id: null, sync_row_exists: false }] },
     }
-    await recordDraftShadowEvidence(client as never, { connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', referenceType: 'SalesOrder', referenceId: 'order-1', payload: draft() as never })
+    assert.equal(await recordDraftShadowEvidence(client as never, { connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', referenceType: 'SalesOrder', referenceId: 'order-1', payload: draft() as never }, realPayload()), true)
     assert.equal(queries.length, 1, 'one outbound_shadow_writes upsert')
     assert.ok(queries[0].values.includes('SalesOrder') && queries[0].values.includes('order-1'), 'keyed on the order subject')
-    // a payload with no stamp records nothing
-    await recordDraftShadowEvidence(client as never, { connector: 'xero', type: 'SALES_INVOICE', status: 'PENDING', referenceType: 'SalesOrder', referenceId: 'order-1', payload: realPayload() as never })
-    assert.equal(queries.length, 1)
   } finally {
     for (const key of Object.keys(P2_ENV)) { if (key in saved) process.env[key] = saved[key]; else delete process.env[key] }
   }

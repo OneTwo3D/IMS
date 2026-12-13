@@ -1,0 +1,8 @@
+### Xero parallel-phase draft invoices: follow-ups before the switch is turned on
+- Every refusal of a draft at the invoice-number check now carries draft wording (a comparison draft only: nothing to link to the order, nothing to create by hand, cancel the row). This includes the number Xero cannot be asked about (a comma in the WooCommerce number), which used to say "post it by hand and link the document", the voided and several-holder cases, and the unreachable-Xero case.
+- A draft is updated in place only with proof that the document is this order's own draft (one an earlier or retired draft row of the order created, or, for a lost response, one this row attempted that carries the order's reference). A hand-made `IMS-` draft or another order's draft is refused. A second draft row of the same order (after a regime-change retirement) now updates the first draft instead of being refused for ever.
+- The draft's durable shadow record now has the same digest as the shadow written with the switch off, so an order is not counted twice; if it cannot be written the draft is not queued and the plain shadow is recorded instead.
+- The coupon-discount correction no longer counts a queued draft as the order's invoice job.
+- Queued drafts are retired (Cancelled, nothing sent, one warning) when the switch is turned off, instead of being left stranded; the accounting sync cron does this.
+- With the switch off an invoice enqueue no longer reads the setting every time (short memo); delivery boundaries still read it fresh.
+- Tests: wording on every refusal, ownership proof, second draft row, digest equality, evidence-failure fallback, coupon count, retirement sweep, memo.

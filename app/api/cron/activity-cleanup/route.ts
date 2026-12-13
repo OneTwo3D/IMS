@@ -3,6 +3,7 @@ import { enforceCronRateLimit } from '@/lib/cron-rate-limit'
 import { purgeExpiredActivityLogs, purgeExpiredCronRuns } from '@/lib/activity-log-cleanup'
 import { purgeExpiredDemandHistory } from '@/lib/connectors/woocommerce/sync/initial-import'
 import { purgeExpiredData } from '@/lib/data-retention'
+import { purgeSharedXeroCallBudget } from '@/lib/connectors/xero/shared-call-budget'
 import { purgeExpiredWmsMutationEvents, WMS_MUTATION_EVENT_RETENTION_DAYS } from '@/lib/domain/wms/mutation-audit'
 import { drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { logActivity } from '@/lib/activity-log'
@@ -48,6 +49,10 @@ export async function GET(request: Request) {
     })
   }
 
+  // The shared Xero call-budget hour buckets (xero_api_call_budget): nothing reads one past 25 hours, so those older than 72 hours go. A rate counter,
+  // not governed by a retention setting. A failure throws, and the cron reports it.
+  const xeroApiCallBudgetPurged = await purgeSharedXeroCallBudget()
+
   // Attachment files owed a deletion (an erasure or a draft-order delete whose unlink failed or was interrupted): retried here until gone.
   const attachmentFiles = await drainOrderAttachmentFileDeletions()
   if (attachmentFiles.failed.length > 0) {
@@ -61,6 +66,6 @@ export async function GET(request: Request) {
     })
   }
 
-  const body = { totalDeleted, retention, demandDeleted, cronRuns, dataRetention, wmsMutationEvents, attachmentFiles }
+  const body = { totalDeleted, retention, demandDeleted, cronRuns, dataRetention, wmsMutationEvents, xeroApiCallBudgetPurged, attachmentFiles }
   return cronResultResponse(body, { outcomeClass: cronOutcome('activity-cleanup', body) })
 }

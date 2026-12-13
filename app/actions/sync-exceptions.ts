@@ -44,6 +44,7 @@ import {
   readFollowUpObligationDatabaseNow,
 } from '@/lib/domain/accounting/follow-up-obligation-registry'
 import { wcOrderEditDriftWhere } from '@/lib/connectors/woocommerce/sync/order-edit-drift'
+import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import { giftCardUnsettledHoldWhere } from '@/lib/connectors/woocommerce/sync/gift-card-line-resolution'
 import { withDispatchSweepLockOrSkip } from '@/lib/domain/wms/dispatch-sweep-lock'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
@@ -855,6 +856,8 @@ export type AccountingPostingRefusalRow = {
    * operator is settling this" — the server decides both again from the stored row, never from this.
    */
   handPostClaim: { at: string; by: string | null; byName: string | null; mine: boolean } | null
+  /** Set on a row that was marked handled and then unmarked: who marked it, when, the reference they typed, and when it was reversed. */
+  previouslyMarked: { byName: string | null; at: string | null; note: string | null; unmarkedAt: string } | null
   /**
    * o3d-j625 r16 — THE ORDER OF OPERATIONS, when this refusal is one a person can close by hand.
    *
@@ -945,6 +948,8 @@ export type ExceptionInboxSummary = {
   productStructureConflicts: number
   /** WooCommerce orders whose lines or total were edited after import (IMS keeps the original content). */
   wcOrderEdits: number
+  /** Hand-linked orders whose WooCommerce order was cancelled or withdrawn (counted in the total; the operator dismisses each). */
+  wcHandLinkedStatusChanges: number
   /** WooCommerce orders a guard refused to import, recorded in the by-id queue. */
   blockedWcOrders: number
   /** Permanently refused WooCommerce completions still open (counted in the total). */
@@ -1011,6 +1016,7 @@ export type ExceptionInboxData = {
   orderReconcileDrift: OrderReconcileDriftRow[]
   productStructureConflicts: ProductStructureConflictRow[]
   wcOrderEdits: WcOrderEditDriftRow[]
+  wcHandLinkedStatusChanges: WcOrderEditDriftRow[]
   blockedWcOrders: BlockedWcOrderRow[]
   wcCompletionRefusals: WcCompletionRefusalRow[]
   doublePostageFlags: DoublePostageRow[]
@@ -1265,9 +1271,21 @@ function countWcOrderEdits(): Promise<number> {
   return db.shoppingSyncLog.count({ where: wcOrderEditDriftWhere() })
 }
 
+function countWcHandLinkedStatusChanges(): Promise<number> {
+  return db.shoppingSyncLog.count({ where: wcHandLinkedStatusWhere() })
+}
+
 async function loadWcOrderEdits(): Promise<WcOrderEditDriftRow[]> {
+  return loadWcOrderRows(wcOrderEditDriftWhere())
+}
+
+async function loadWcHandLinkedStatusChanges(): Promise<WcOrderEditDriftRow[]> {
+  return loadWcOrderRows(wcHandLinkedStatusWhere())
+}
+
+async function loadWcOrderRows(where: ReturnType<typeof wcOrderEditDriftWhere> | ReturnType<typeof wcHandLinkedStatusWhere>): Promise<WcOrderEditDriftRow[]> {
   const rows = await db.shoppingSyncLog.findMany({
-    where: wcOrderEditDriftWhere(),
+    where,
     orderBy: { createdAt: 'desc' },
     take: SECTION_LIMIT,
     select: { id: true, entityId: true, externalId: true, errorMessage: true, createdAt: true },
@@ -1394,6 +1412,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
   // host's. Read before the batch because the predicate is built from it; `null` (unreadable clock)
   // means no grace at all, which lists every marked row — noise in the safe direction.
   const followUpDatabaseNow = await readFollowUpObligationDatabaseNow(db)
+  const wcHandLinkedStatusChanges = await countWcHandLinkedStatusChanges()
   const [wmsPushDeadLetters, outboxFailures, deadReceipts, heldUnknownAsnEvents, deadWebhooks, deadShoppingWebhooks, refundSyncParks, pennyMismatches, stuckDispatches, orderReconcileDrift, productStructureConflicts, wcOrderEdits, blockedWcOrders, wcCompletionRefusals, doublePostageFlags, driftIncidents, accountingFollowUpObligations, outstandingPostingRefusals, unconfirmedPostingRefusals, handPostClaims] = await Promise.all([
     // o3d-92fu / o3d-2k5r: the count is over EVERY blocked push state, not DEAD_LETTER alone — a
     // VALIDATION_FAILED or AMBIGUOUS_CREATE order reaches the warehouse only via a human, so it
@@ -1463,6 +1482,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     orderReconcileDrift,
     productStructureConflicts,
     wcOrderEdits,
+    wcHandLinkedStatusChanges,
     blockedWcOrders,
     wcCompletionRefusals,
     doublePostageFlags,
@@ -1479,7 +1499,7 @@ async function loadExceptionCounts(): Promise<ExceptionInboxSummary> {
     // Not in `total` — see the field's own comment: an operator settling a refusal is not a second debt.
     accountingHandPostClaims: handPostClaims,
     total: maintenanceRecovery + wmsPushDeadLetters + outboxFailures + deadReceiptEvents + heldUnknownAsnEvents + refundSyncParks + openFeeRepayments + creditNoteDuplicateHolds
-      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + wcDeletedOrderHoldsOpen + driftIncidents.length + systemicFailures
+      + stuckDispatches + pennyMismatches + orderReconcileDrift + productStructureConflicts + wcOrderEdits + wcHandLinkedStatusChanges + blockedWcOrders + wcCompletionRefusals + doublePostageFlags + giftCardLinesToResolve + wmsOperatorTasksOpen + refusedActionsOpen + wcOrderDivergencesOpen + wcDeletedOrderHoldsOpen + driftIncidents.length + systemicFailures
       + accountingFollowUpObligations + outstandingPostingRefusals + unconfirmedPostingRefusals,
   }
 }
@@ -1555,6 +1575,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
   // threaded through, because the two loads are independent reads and a cutoff a few milliseconds
   // apart cannot change which side of a five-minute grace a row falls on.
   const followUpDatabaseNow = await readFollowUpObligationDatabaseNow(db)
+  const wcHandLinkedStatusRows = await loadWcHandLinkedStatusChanges()
   const [pushLinks, outbox, heldUnknownAsnRows, deadReceiptRows, deadWebhookRows, deadShoppingWebhookRows, refundLogs, stuckDispatches, mismatchLinks, orderReconcileDrift, productStructureConflicts, wcOrderEditRows, blockedWcOrderRows, wcCompletionRefusalRows, doublePostageRows, driftIncidents, followUpObligationRows, postingRefusalRows] = await Promise.all([
     db.wmsOrderPushLink.findMany({
       where: WMS_PUSH_INBOX_WHERE,
@@ -1737,6 +1758,11 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         // o3d-j625 r18: how many postings IMS has declined to queue behind this claim.
         handPostDeferredCount: true,
         handPostDeclineUncountedAt: true,
+        // The trace an unmark leaves of the mark it reversed, so the reopened row can say who marked it and with what reference.
+        lastMarkedBy: true,
+        lastMarkedAt: true,
+        lastMarkNote: true,
+        unmarkedAt: true,
       },
     }),
   ])
@@ -2076,6 +2102,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
     orderReconcileDrift,
     productStructureConflicts,
     wcOrderEdits: wcOrderEditRows,
+    wcHandLinkedStatusChanges: wcHandLinkedStatusRows,
     blockedWcOrders: blockedWcOrderRows,
     wcCompletionRefusals: wcCompletionRefusalRows,
     doublePostageFlags: doublePostageRows,
@@ -2114,7 +2141,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         const queuedRows = await classifyQueuedRowsForRefusals(postingRefusalRows)
         // o3d-j625 r16: and ONE lookup for the operators holding hand-post claims, same shape as the
         // resolved list's — a user id in an instruction is not something an operator can act on.
-        const claimHolders = await namesOfUsers(postingRefusalRows.map((row) => row.handPostClaimedBy))
+        const claimHolders = await namesOfUsers(postingRefusalRows.flatMap((row) => [row.handPostClaimedBy, row.lastMarkedBy]))
         return postingRefusalRows.map((row) => {
           const clearing = postingRefusalClearing(row.kind)
           const classified = queuedRows.get(
@@ -2132,8 +2159,18 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
                 mine: row.handPostClaimedBy === viewerId,
               }
             : null
+          const { lastMarkedBy, lastMarkedAt, lastMarkNote, unmarkedAt, ...rowFields } = row
+          const previouslyMarked = unmarkedAt
+            ? {
+                byName: lastMarkedBy ? (claimHolders.get(lastMarkedBy) ?? lastMarkedBy) : null,
+                at: lastMarkedAt ? lastMarkedAt.toISOString() : null,
+                note: lastMarkNote,
+                unmarkedAt: unmarkedAt.toISOString(),
+              }
+            : null
           return {
-            ...row,
+            ...rowFields,
+            previouslyMarked,
             firstRefusedAt: row.firstRefusedAt.toISOString(),
             lastRefusedAt: row.lastRefusedAt.toISOString(),
             clearing,
@@ -2249,6 +2286,7 @@ async function loadUnconfirmedPostingRefusals(): Promise<AccountingPostingRefusa
     // Codex round 9: NOT loaded - a provisional row has no established posting key, so these empty arrays are not a statement.
     handPostState: 'not-loaded' as const,
     handPostClaim: null,
+    previouslyMarked: null,
     handPostOrder: null,
     // o3d-j625 r18: an unconfirmed claim has no established posting key and cannot be taken for hand posting
     // at all, so nothing can have been postponed behind it.
@@ -2353,6 +2391,17 @@ async function classifyQueuedRowsForRefusals(
  * who is settling it by hand). ONE function so the claim's holder is named the same way the resolver is —
  * a raw cuid in an instruction is not something an operator can act on.
  */
+/** The same lookup on a transaction client (a failure rolls the whole transaction back, which is the point: nothing commits unaudited). */
+async function namesOfUsersIn(
+  tx: { user: { findMany(args: { where: { id: { in: string[] } }; select: { id: true; name: true } }): Promise<Array<{ id: string; name: string | null }>> } },
+  ids: Array<string | null>,
+): Promise<Map<string, string | null>> {
+  const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))]
+  if (unique.length === 0 || !tx.user) return new Map()
+  const users = await tx.user.findMany({ where: { id: { in: unique } }, select: { id: true, name: true } })
+  return new Map(users.map((user) => [user.id, user.name]))
+}
+
 async function namesOfUsers(ids: Array<string | null>): Promise<Map<string, string | null>> {
   const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))]
   if (unique.length === 0) return new Map()
@@ -2814,33 +2863,43 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
     if (typeof id !== 'string' || id === '') return { success: false, error: 'No refused posting was named.' }
     let result: UnmarkHandledResult
     try {
-      result = await db.$transaction(
-        (tx) => unmarkPostingHandled(tx as unknown as UnmarkHandledClient, { id, userId: session.user.id }),
-        { maxWait: 5000, timeout: 20000 },
-      )
+      // The reversal and its audit row commit or roll back TOGETHER: a reopened posting with no record of who reopened
+      // it (and whose mark it reversed) is the gap an audit trail exists to prevent, so the write is not best-effort.
+      result = await db.$transaction(async (tx) => {
+        const done = await unmarkPostingHandled(tx as unknown as UnmarkHandledClient, { id, userId: session.user.id })
+        if (!done.ok) return done
+        const names = await namesOfUsersIn(tx, [session.user.id, done.markedBy])
+        const who = names.get(session.user.id) ?? session.user.id
+        const markedByName = done.markedBy ? (names.get(done.markedBy) ?? done.markedBy) : null
+        await logActivityInTransaction(tx, {
+          userId: session.user.id,
+          entityType: 'SYSTEM',
+          entityId: id,
+          tag: 'accounting',
+          action: 'accounting_posting_refusal_unmarked_handled',
+          level: 'WARNING',
+          description: `${who} reversed the "marked as handled" on ${done.type} ${done.referenceType}/${done.referenceId}`
+            + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
+            + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; '
+            + `${done.cancelledSyncRows.length > 0 ? `${done.cancelledSyncRows.length} queued row(s) nothing had picked up were cancelled so the claim holds; ` : ''}`
+            + 'nothing was re-queued.',
+          metadata: {
+            refusalId: id, kind: done.kind, unmarkedBy: session.user.id,
+            // The posting key and when it was marked, so the entry stands alone after the refusal row is reused or deleted.
+            postingKey: { type: done.type, referenceType: done.referenceType, referenceId: done.referenceId, scope: done.scope },
+            markedAt: done.markedAt.toISOString(),
+            markedBy: done.markedBy, markNote: done.markNote, suppressionCleared: done.wasSuppressed,
+            cancelledSyncRows: done.cancelledSyncRows,
+            claimedBy: session.user.id, claimedAt: done.claimedAt.toISOString(),
+          },
+        })
+        return done
+      }, { maxWait: 5000, timeout: 20000 })
     } catch (error) {
       if (error instanceof MarkHandledRaceError) return { success: false, error: error.message }
       throw error
     }
     if (!result.ok) return { success: false, error: result.message }
-    const names = await namesOfUsers([session.user.id, result.markedBy])
-    const who = names.get(session.user.id) ?? session.user.id
-    const markedByName = result.markedBy ? (names.get(result.markedBy) ?? result.markedBy) : null
-    await logActivity({
-      entityType: 'SYSTEM',
-      tag: 'accounting',
-      action: 'accounting_posting_refusal_unmarked_handled',
-      level: 'WARNING',
-      description: `${who} reversed the "marked as handled" on ${result.type} ${result.referenceType}/${result.referenceId}`
-        + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
-        + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; nothing was re-queued.',
-      metadata: {
-        refusalId: id, kind: result.kind, unmarkedBy: session.user.id,
-        markedBy: result.markedBy, markNote: result.markNote, suppressionCleared: result.wasSuppressed,
-        claimedBy: session.user.id, claimedAt: result.claimedAt.toISOString(),
-      },
-      resolveUser: false,
-    })
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {
@@ -4626,6 +4685,40 @@ export async function dismissWithdrawnDispatch(orderId: string): Promise<Mutatio
       metadata: { orderId, userId: session.user.id },
       resolveUser: false,
     })
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+/**
+ * Dismiss (mark handled) the "WooCommerce cancelled or withdrew a hand-linked order" row: the operator has decided what to do about the order (cancel or hold it
+ * here, or let it ship). Resolves ONLY the inbox row (kept, with who and when, so the same status is not raised again); compare-and-set on the row still being open. It also releases the order's warehouse hold. Nothing else clears it, because IMS never acts on a hand-linked order.
+ */
+export async function dismissWcHandLinkedStatusChange(rowId: string): Promise<MutationResult> {
+  try {
+    // Releasing a cancelled or withdrawn order to the warehouse is the same decision as releasing an ordinary withdrawal hold: it also needs sales.process.
+    const session = await requireFreshPermission('sync')
+    await requirePermission('sales.process')
+    const row = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), id: rowId }, select: { id: true, entityId: true, externalId: true, payload: true } })
+    if (!row) return { success: false, error: 'This row is already dismissed.' }
+    // RESOLVED, not deleted: the row keeps its fingerprint so a redelivery with the same status does not raise it again, and records who handled it and when.
+    const cleared = await db.shoppingSyncLog.updateMany({
+      where: { ...wcHandLinkedStatusWhere(), id: row.id },
+      data: { status: 'SYNCED', syncedAt: new Date(), payload: { ...((row.payload as Record<string, unknown> | null) ?? {}), handledBy: session.user.id, handledAt: new Date().toISOString() } },
+    })
+    if (cleared.count === 0) return { success: false, error: 'This row is already dismissed.' }
+    if (row.entityId) {
+      await logActivity({
+        entityType: 'SALES_ORDER', entityId: row.entityId, tag: 'sync', action: 'wc_hand_linked_status_change_dismissed', level: 'INFO',
+        description: `Operator marked the WooCommerce cancellation or withdrawal on hand-linked WooCommerce order ${row.externalId ?? '—'} as handled. This resolves only the exception row and releases the warehouse hold; IMS did not change the order.`,
+        metadata: { orderId: row.entityId, externalOrderId: row.externalId, userId: session.user.id },
+        resolveUser: false,
+      })
+    }
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {

@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { requirePermission } from '@/lib/auth/server'
+import { requireAuth, requirePermission } from '@/lib/auth/server'
 import { readReceiptAccounting } from '@/lib/domain/sales/return-expectation-receipt'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -18,8 +18,9 @@ import {
 /**
  * STOCK CONTROL > RETURNS IN TRANSIT: refunded goods whose parcel has not arrived, and the operator's write-off of those that never will.
  *
- * Reading is `stock_control`. The write-off moves money (DR Cost of goods sold / CR Stock in Transit), so it needs BOTH `stock_control.adjust` (it
- * closes stock the warehouse is owed) and `sales.refund` (it is the end of a refund's money trail): ADMIN and MANAGER hold both.
+ * Reading is `stock_control` OR `returns.write_off`. The write-off moves money (DR Cost of goods sold / CR Stock in Transit) and needs the dedicated
+ * `returns.write_off` permission (ADMIN, MANAGER, FINANCE). FINANCE holds neither `stock_control` nor `stock_control.adjust`, so it can write off a
+ * return that never arrived without being able to make any other stock adjustment.
  */
 
 export type ReturnsInTransitRow = {
@@ -58,10 +59,12 @@ const FilterSchema = z.object({
 }).strict()
 
 export async function getReturnsInTransit(rawFilter: unknown = {}): Promise<ReturnsInTransitOverview> {
-  const session = await requirePermission('stock_control')
+  // stock_control OR returns.write_off: a role that may write returns off (FINANCE) reads the list it writes off from.
+  const { hasPermission } = await import('@/lib/permissions')
+  const { user } = await requireAuth()
+  const session = await requirePermission(hasPermission(user.role, 'stock_control') ? 'stock_control' : 'returns.write_off')
   const filter = FilterSchema.parse(rawFilter ?? {})
   const result = await listReturnsInTransit(db, filter)
-  const { hasPermission } = await import('@/lib/permissions')
   return {
     rows: result.rows.map((row) => ({
       lineId: row.lineId,
@@ -90,7 +93,7 @@ export async function getReturnsInTransit(rawFilter: unknown = {}): Promise<Retu
       overdueLines: result.totals.overdueLines,
     },
     truncated: result.truncated,
-    canWriteOff: hasPermission(session.user.role, 'stock_control.adjust') && hasPermission(session.user.role, 'sales.refund'),
+    canWriteOff: hasPermission(session.user.role, 'returns.write_off'),
   }
 }
 
@@ -107,9 +110,8 @@ const WriteOffSchema = z.object({
 export async function writeOffReturnInTransit(
   input: unknown,
 ): Promise<{ success: boolean; error?: string; message?: string; replayed?: boolean }> {
-  // Both permissions are checked before anything is read; a denial throws like every other gated action.
-  const session = await requirePermission('stock_control.adjust')
-  await requirePermission('sales.refund')
+  // The permission is checked before anything is read; a denial throws like every other gated action.
+  const session = await requirePermission('returns.write_off')
 
   const parsed = WriteOffSchema.safeParse(input)
   if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid write-off request.' }

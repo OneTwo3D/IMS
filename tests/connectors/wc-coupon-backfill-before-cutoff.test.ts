@@ -49,7 +49,9 @@ const tx = {
   salesOrderRefund: { findMany: async () => [] },
   accountingEvent: { findMany: async () => [], count: async () => 0 },
   accountingSyncLog: {
-    count: async ({ where }: { where: { referenceType: string; referenceId: string | { in: string[] }; type: string | { in: string[] }; status: { in: string[] }; NOT?: { status: string; createdAt: { lt: Date } } } }) => {
+    count: async ({ where }: { where: { referenceType: string; referenceId: string | { in: string[] }; type: string | { in: string[] }; status: { in: string[] }; NOT?: { status: string; createdAt: { lt: Date } }; payload?: unknown } }) => {
+      // The parallel-phase draft stamp filter: no row here carries the stamp.
+      if (where.payload !== undefined) return 0
       const refs = typeof where.referenceId === 'string' ? [where.referenceId] : where.referenceId.in
       const types = typeof where.type === 'string' ? [where.type] : where.type.in
       return rows.filter(
