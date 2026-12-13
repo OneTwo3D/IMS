@@ -168,6 +168,13 @@ mock.module('@/lib/db', {
         },
       },
       warehouse: { findFirst: async () => ({ id: 'wh-1' }) },
+      // upsertRefundPark: the park is written under the order lock; this double runs the callback against the same writes list.
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+        $executeRaw: async () => 0,
+        $queryRaw: async () => [{ id: IMS_ORDER_ID }],
+        salesOrderRefund: { findFirst: async () => null },
+        shoppingSyncLog: { findFirst: async () => null, update: async () => ({}), create: async ({ data }: { data: Record<string, unknown> }) => { shoppingSyncLogWrites.push(data); return data } },
+      }),
     },
   },
 })
@@ -445,7 +452,7 @@ test('o3d-xnwu r6: an ALREADY-CREATED refund on another order is still terminal'
   )
 })
 
-test('o3d-hqvrp.395: a WooCommerce refund on an order with a partial payment REMOVAL credit note is suppressed with an operator activity and the delivery settles', async () => {
+test('o3d-hqvrp.395: a WooCommerce refund on an order with a partial payment REMOVAL credit note is PARKED (actionable, never settled SYNCED) with an operator activity', async () => {
   reset()
   refundVerdict = 'removal'
 
@@ -454,10 +461,13 @@ test('o3d-hqvrp.395: a WooCommerce refund on an order with a partial payment REM
 
   assert.equal(createRefundCalls, 1)
   assert.equal(refundLandedInIms, false, 'no second credit note')
-  const suppressed = activityLog.find((entry) => entry.action === 'refund_sync_suppressed_by_removal_credit_note')
+  const suppressed = activityLog.find((entry) => entry.action === 'refund_sync_parked_by_removal_credit_note')
   assert.ok(suppressed, 'the operator is told to reconcile the Woo refund against the removal credit note')
   assert.match(String(suppressed.description), /partial payment removal/)
-  assert.equal(response.status, 200)
-  assert.equal(body.failures, undefined, 'not a retryable failure: the condition can never clear by retrying')
-  assert.ok(settingUpserts.includes('wc_order_webhook_last_processed_at'), 'the cursor advances')
+  // PARKED, not settled: an actionable QUARANTINED row an operator can record (confirming it is not the removed money); the delivery is held like any quarantined refund.
+  const park = shoppingSyncLogWrites.find((w) => w.status === 'QUARANTINED')
+  assert.ok(park, 'an actionable park is written')
+  assert.match(String(park.errorMessage), /partial payment removal/)
+  assert.equal(shoppingSyncLogWrites.some((w) => w.status === 'SYNCED' && w.externalId === String(WC_REFUND_ID)), false, 'never settled SYNCED')
+  assert.equal(body.ok, false)
 })

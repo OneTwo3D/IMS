@@ -22,14 +22,23 @@ export type RemovalCreditPlan =
   | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal }
   | { ok: false; reason: string }
 
-/** The order's discount is inferred from its own figures (lines plus shipping less the net total); below this it is rounding and not a discount. */
-const DISCOUNT_TOLERANCE = toDecimal('0.0005')
+/**
+ * How far the order's own figures may disagree (lines plus shipping, less the stored discount, against the net total) before the plan refuses to guess: a minor unit.
+ * Beyond it the order carries something the invoice's lines do not (a fee, a surcharge, a discount stored gross, a restated figure), and crediting the gap to the largest
+ * line would put the wrong VAT on the credit note.
+ */
+const FIGURES_TOLERANCE = toDecimal('0.01')
 
 export function planRemovalCreditNoteLines(input: {
   lines: ReadonlyArray<RemovalCreditOrderLine>
   shippingBase: DecimalInput
   /** The order's net total in base currency: total less tax, so already net of any order discount. */
   orderNetTotalBase: DecimalInput
+  /**
+   * The order-level discount the INVOICE carries (net of VAT, base currency), taken from the order's stored discount: the very figure the invoice's discount line is built from and
+   * the refund path reverses (`SalesOrder.discountAmount`). Never inferred from the other figures. 0 when the order has none.
+   */
+  orderDiscountBase: DecimalInput
   /** The order's gross total and the removed part of it, both in the order currency. */
   totalForeign: DecimalInput
   removedForeign: DecimalInput
@@ -52,8 +61,12 @@ export function planRemovalCreditNoteLines(input: {
   const netTotal = toDecimal(input.orderNetTotalBase)
   if (compareDecimal(netTotal, 0) <= 0) return { ok: false, reason: 'the order has no net total to apportion the removed amount against' }
   const targetNet = roundQuantity(multiplyMoney(netTotal, ratio), 4)
-  const discountRaw = subtractMoney(gross, netTotal)
-  const discountBase = compareDecimal(discountRaw, DISCOUNT_TOLERANCE) > 0 ? roundQuantity(discountRaw, 4) : toDecimal(0)
+  const discountBase = compareDecimal(input.orderDiscountBase, 0) > 0 ? roundQuantity(toDecimal(input.orderDiscountBase), 4) : toDecimal(0)
+  // The three figures must agree: lines + shipping - discount = net total. If they do not, something else moved the total and the credit would not mirror the invoice.
+  const gap = subtractMoney(subtractMoney(gross, discountBase), netTotal).abs()
+  if (compareDecimal(gap, FIGURES_TOLERANCE) > 0) {
+    return { ok: false, reason: `the order's lines, shipping and discount do not add up to its net total (they differ by ${gap.toFixed(2)}), so the invoice's own lines cannot be mirrored` }
+  }
 
   const lines: RefundRequestLine[] = targets.map((t) => ({
     lineId: t.line.lineId,
@@ -94,3 +107,7 @@ export const PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY = 'xero_partial_payment_
 export const REMOVAL_LEDGER_ACTION_MANUAL = 'MANUAL_CREDIT_NOTE'
 /** A removal recorded before the flag was enabled: never credited automatically, listed in the operator report. */
 export const REMOVAL_LEDGER_ACTION_BACKLOG = 'BACKLOG_NOT_CREDITED'
+/** A removal whose amount the order's shortfall no longer covers (a partial restoration took it below): never credited automatically, warned once, out of the retry set. */
+export const REMOVAL_LEDGER_ACTION_SUPERSEDED = 'SUPERSEDED'
+/** Transient failures of one removal's credit note after which it is handed to a person (MANUAL_CREDIT_NOTE). */
+export const REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS = 5

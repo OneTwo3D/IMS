@@ -3702,6 +3702,8 @@ export async function recordRefundParkManually(
         // concurrent recordings against this order cannot both pass their own pre-flight and jointly
         // over-refund one line.
         enforcePerTargetBalances: true,
+        // An operator recording a parked storefront refund has looked at it: a live removal credit note on the order does not block it (the ceilings still apply).
+        acknowledgeRemovalCreditNote: true,
         // Codex r4 #2: and fence the POSTING identity to the one the gross was converted at. The
         // ledger re-resolves and re-prices each target under the same lock and refuses the whole
         // credit note if either has moved, so the two reads can never disagree in a committed refund.

@@ -14,7 +14,7 @@ test('the removed amount is spread pro rata: the credit is the same fraction of 
   // order: goods 80 + 20 net, shipping 10 net, 20% VAT: net 110, gross 132. 33 of the 132 was removed: a quarter.
   const plan = planRemovalCreditNoteLines({
     lines: [{ lineId: 'a', productId: 'p1', description: 'A', totalBase: 80 }, { lineId: 'b', productId: 'p2', description: 'B', totalBase: 20 }],
-    shippingBase: 10, orderNetTotalBase: 110, totalForeign: 132, removedForeign: 33,
+    shippingBase: 10, orderNetTotalBase: 110, orderDiscountBase: 0, totalForeign: 132, removedForeign: 33,
   })
   assert.equal(plan.ok, true)
   if (!plan.ok) return
@@ -30,7 +30,7 @@ const gross = (lines: Array<{ totalBase: number; lineId?: string | null; lineKin
 
 test('an order-level discount is mirrored as its own negative line, so the credit is the removed fraction of every part', () => {
   // goods 100 + shipping 0, discount 20 (net total 80), VAT 16: gross 96; 48 removed = half.
-  const plan = planRemovalCreditNoteLines({ lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100 }], shippingBase: 0, orderNetTotalBase: 80, totalForeign: 96, removedForeign: 48 })
+  const plan = planRemovalCreditNoteLines({ lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100 }], shippingBase: 0, orderNetTotalBase: 80, orderDiscountBase: 20, totalForeign: 96, removedForeign: 48 })
   assert.equal(plan.ok && net(plan.lines), 40)
   assert.deepEqual(plan.ok && plan.lines.map((l) => [l.lineKind, l.totalBase]), [['sale', 50], ['discount', -10]])
 })
@@ -40,7 +40,7 @@ test('mixed-rate order with a discount: removing 80 credits EXACTLY 80 (the disc
   // (the old plan) gave 37.5 + 37.5 and a credit note of 82.5 against 80 removed.
   const plan = planRemovalCreditNoteLines({
     lines: [{ lineId: 'a', productId: 'p1', description: 'A', totalBase: 100 }, { lineId: 'b', productId: 'p2', description: 'B', totalBase: 100 }],
-    shippingBase: 0, orderNetTotalBase: 150, totalForeign: 160, removedForeign: 80,
+    shippingBase: 0, orderNetTotalBase: 150, orderDiscountBase: 50, totalForeign: 160, removedForeign: 80,
   })
   assert.equal(plan.ok, true)
   if (!plan.ok) return
@@ -53,7 +53,7 @@ test('mixed-rate order with a discount: removing 80 credits EXACTLY 80 (the disc
 test('single-rate order with shipping: the credit note gross equals the removed amount', () => {
   const plan = planRemovalCreditNoteLines({
     lines: [{ lineId: 'a', productId: 'p1', description: 'A', totalBase: 80 }, { lineId: 'b', productId: 'p2', description: 'B', totalBase: 20 }],
-    shippingBase: 10, orderNetTotalBase: 110, totalForeign: 132, removedForeign: 33,
+    shippingBase: 10, orderNetTotalBase: 110, orderDiscountBase: 0, totalForeign: 132, removedForeign: 33,
   })
   assert.equal(plan.ok, true)
   if (plan.ok) assert.equal(Math.round(gross(plan.lines, () => 0.2) * 100) / 100, 33)
@@ -62,14 +62,24 @@ test('single-rate order with shipping: the credit note gross equals the removed 
 test('rounding residue lands on the largest part so the credit net is exact', () => {
   const plan = planRemovalCreditNoteLines({
     lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 33.3333 }, { lineId: 'b', productId: 'q', description: 'B', totalBase: 33.3333 }, { lineId: 'c', productId: 'r', description: 'C', totalBase: 33.3334 }],
-    shippingBase: 0, orderNetTotalBase: 100, totalForeign: 120, removedForeign: 40,
+    shippingBase: 0, orderNetTotalBase: 100, orderDiscountBase: 0, totalForeign: 120, removedForeign: 40,
   })
   assert.equal(plan.ok, true)
   if (plan.ok) assert.equal(Math.round(net(plan.lines) * 10000) / 10000, 33.3333)
 })
 
+test('the discount is the order\'s stored figure, not inferred: figures that do not add up are refused, never credited to the largest line', () => {
+  const base = { lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100 }], shippingBase: 0, totalForeign: 120, removedForeign: 60 }
+  // a fee or surcharge makes the net total larger than the lines: the old plan credited the gap to the largest line
+  assert.equal(planRemovalCreditNoteLines({ ...base, orderNetTotalBase: 110, orderDiscountBase: 0 }).ok, false)
+  // a discount the order does not state, but the totals imply
+  assert.equal(planRemovalCreditNoteLines({ ...base, orderNetTotalBase: 80, orderDiscountBase: 0 }).ok, false)
+  // within a minor unit (4dp drift) it is accepted
+  assert.equal(planRemovalCreditNoteLines({ ...base, orderNetTotalBase: 99.995, orderDiscountBase: 0 }).ok, true)
+})
+
 test('refuses what cannot be apportioned', () => {
-  const base = { lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 10 }], shippingBase: 0, orderNetTotalBase: 10, totalForeign: 12 }
+  const base = { lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 10 }], shippingBase: 0, orderNetTotalBase: 10, orderDiscountBase: 0, totalForeign: 12 }
   assert.equal(planRemovalCreditNoteLines({ ...base, removedForeign: 0 }).ok, false)
   assert.equal(planRemovalCreditNoteLines({ ...base, removedForeign: 13 }).ok, false, 'more than the order total')
   assert.equal(planRemovalCreditNoteLines({ ...base, totalForeign: 0, removedForeign: 1 }).ok, false)
@@ -77,7 +87,7 @@ test('refuses what cannot be apportioned', () => {
 })
 
 test('a removal equal to the whole order credits every part in full', () => {
-  const plan = planRemovalCreditNoteLines({ lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 10 }], shippingBase: 5, orderNetTotalBase: 15, totalForeign: 18, removedForeign: 18 })
+  const plan = planRemovalCreditNoteLines({ lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 10 }], shippingBase: 5, orderNetTotalBase: 15, orderDiscountBase: 0, totalForeign: 18, removedForeign: 18 })
   assert.equal(plan.ok && net(plan.lines), 15)
 })
 

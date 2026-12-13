@@ -15,6 +15,8 @@
 // slice-1c conversion entry remains); o3d-2by1 owns the re-settleability authority question.
 
 export const DECLARATIONS = [
+  { key: "lib/domain/accounting/removal-credit-note-lifecycle.ts::liveRemovalCreditNotes::cmp-cancelled#1", class: "GUARD",
+    reason: "Is a partial payment removal credit note still LIVE (does it block a later refund)? A refund whose every CREDIT_NOTE sync row is CANCELLED is withdrawn work that never posted, so it must not block the operator. The reading is conservative in the safe direction: a row that is not CANCELLED (pending, sending, sent, failed) keeps the credit note live; and a CANCELLED row is only ever written by the withdrawal / delete paths, which stamp the never-sent proof (retireSyncRow). No amount or posting claim is made from it." },
   { key: "lib/domain/accounting/journal-verified-in-ledger.ts::confirmJournalVerifiedInLedger::where-admits-synced#1", class: "GUARD",
     reason: "The audited verified-in-ledger action's compare-and-swap: the write lands only while the row is STILL in the exact status, attempt, document id and basis the operator was shown (the status is the row's own value read a moment earlier, so the clause is not a literal). It narrows the write to the shown row; the row's shape was already judged by ledgerStanding and workSlotStanding." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",

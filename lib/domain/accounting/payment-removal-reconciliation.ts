@@ -1,6 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { compareDecimal, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/accounting/partial-payment-removal'
 
 // ---------------------------------------------------------------------------
@@ -12,10 +13,12 @@ import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/acc
 // shortfall the measurement started from: a concurrent writer that moved it first makes this one a no-op, so a
 // measurement is applied at most once and a recheck that meets the already-recorded figure measures zero.
 //
-// Nothing here posts to an accounting ledger, raises a credit note or touches revenue.
+// Nothing here posts to an accounting ledger or raises a credit note. A RESTORATION of any kind (the payment came back, whether the invoice reads part paid or PAID
+// again, from either poller path) withdraws the staged removal credit notes it covers IN THIS SAME TRANSACTION, so no restoration path can be recorded without it and a
+// credit note is never left to post for money that was received.
 
 export type RecordRemovalOutcome =
-  | { outcome: 'recorded'; recordId: string; shortfall: Decimal }
+  | { outcome: 'recorded'; recordId: string; shortfall: Decimal; /** A restoration only: what happened to the removal credit notes it covers (withdrawn in this same transaction). */ withdrawals?: RestorationWithdrawals }
   | { outcome: 'raced' }
   | { outcome: 'not-applicable'; reason: 'order-not-paid' | 'document-moved' | 'order-missing' }
 
@@ -81,7 +84,8 @@ export async function recordPaymentRemoval(params: {
       },
       select: { id: true },
     })
-    return { outcome: 'recorded', recordId: row.id, shortfall: after } as const
+    const withdrawals = m.kind === 'RESTORED' ? await withdrawRemovalCreditNotesForRestoration(tx, params.orderId, amount, now) : undefined
+    return { outcome: 'recorded', recordId: row.id, shortfall: after, ...(withdrawals ? { withdrawals } : {}) } as const
   })
 }
 

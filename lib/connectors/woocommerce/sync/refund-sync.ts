@@ -1727,9 +1727,34 @@ export async function syncWcRefund(
     // dead-letter into the exceptions inbox and be retried forever against a condition that can
     // never clear. The reversal itself is not lost — the poller already raised the credit note
     // and alerted admins; this WARNING records that the Woo-side refund needs reconciling.
-    if (result.conflict === 'prior-chargeback' || result.conflict === 'prior-removal-credit-note') {
-      const byRemoval = result.conflict === 'prior-removal-credit-note'
-      const suppressedMessage = byRemoval ? WC_REFUND_SUPPRESSED_BY_REMOVAL_CREDIT_NOTE : WC_REFUND_SUPPRESSED_BY_CHARGEBACK
+    // A live REMOVAL credit note on the order is NOT a terminal condition (unlike a chargeback, which already reversed the whole order): the Woo refund may be a different
+    // sum of money (goods returned later), and the credit note can be withdrawn or deleted. It is PARKED as an actionable quarantine, so an operator can record it in IMS
+    // ("Record manually", which confirms it is not the removed money) and the sweep neither settles it SYNCED nor loses its stock return.
+    if (result.conflict === 'prior-removal-credit-note') {
+      const refundedUnitsParked = refundLines.filter((line) => line.lineKind === 'sale' && line.qty > 0).reduce((sum, line) => sum + line.qty, 0)
+      const unitsNote = refundedUnitsParked > 0
+        ? ` This refund also returned ${refundedUnitsParked} unit(s), which are NOT back on hand in IMS: recording it manually restocks them.`
+        : ''
+      const error = `${WC_REFUND_SUPPRESSED_BY_REMOVAL_CREDIT_NOTE}. ${result.error ?? ''}${unitsNote}`.trim()
+      const alreadyParked = await client.shoppingSyncLog.findFirst({ where: { entityType: 'SalesOrder', externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: { startsWith: WC_REFUND_SUPPRESSED_BY_REMOVAL_CREDIT_NOTE } }, select: { id: true } })
+      await upsertRefundPark(client, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: error, payload: wcRefund })
+      if (!alreadyParked) {
+        await writeActivity({
+          entityType: 'SALES_ORDER',
+          entityId: so.id,
+          action: 'refund_sync_parked_by_removal_credit_note',
+          tag: 'sync',
+          level: refundedUnitsParked > 0 ? 'ERROR' : 'WARNING',
+          description: withLedgerCheck(`WooCommerce refund ${wcRefund.id} on order #${so.externalOrderNumber} was parked, not recorded: IMS already raised a credit note for a partial payment removal on this order, and this refund may be the same money. If it is not (for example goods returned later), record it from the sync exceptions page and confirm that; if it is, leave it. ${result.error ?? ''}${unitsNote}`).trim(),
+          metadata: { externalRefundId: wcRefund.id, parentOrderId: externalOrderId, refundedUnits: refundedUnitsParked },
+          resolveUser: false,
+        })
+      }
+      return { outcome: 'quarantined-refusal', error }
+    }
+
+    if (result.conflict === 'prior-chargeback') {
+      const suppressedMessage = WC_REFUND_SUPPRESSED_BY_CHARGEBACK
       const alreadyRecorded = await client.shoppingSyncLog.findFirst({
         where: {
           entityType: 'SalesOrder',
@@ -1775,14 +1800,12 @@ export async function syncWcRefund(
         await writeActivity({
           entityType: 'SALES_ORDER',
           entityId: so.id,
-          action: byRemoval ? 'refund_sync_suppressed_by_removal_credit_note' : 'refund_sync_suppressed_by_chargeback',
+          action: 'refund_sync_suppressed_by_chargeback',
           tag: 'sync',
           // A quantity-bearing refund may owe an inventory movement nothing else will make,
           // so it needs action rather than a note. A monetary-only suppression owes nothing.
           level: refundedUnits > 0 ? 'ERROR' : 'WARNING',
-          description: withLedgerCheck(byRemoval
-            ? `WooCommerce refund ${wcRefund.id} on order #${so.externalOrderNumber} was not recorded — IMS already raised a credit note for a partial payment removal on this order, and this refund may be the same money, so a second credit note could credit it twice. Reconcile the Woo refund against that credit note manually.${returnedNote} ${result.error ?? ''}`
-            : `WooCommerce refund ${wcRefund.id} on order #${so.externalOrderNumber} was not recorded — the order was already charged back by the payment poller, and a second credit note would double-reverse it. Reconcile the Woo refund manually.${returnedNote} ${result.error ?? ''}`).trim(),
+          description: withLedgerCheck(`WooCommerce refund ${wcRefund.id} on order #${so.externalOrderNumber} was not recorded — the order was already charged back by the payment poller, and a second credit note would double-reverse it. Reconcile the Woo refund manually.${returnedNote} ${result.error ?? ''}`).trim(),
           metadata: {
             externalRefundId: wcRefund.id,
             parentOrderId: externalOrderId,

@@ -195,6 +195,7 @@ function recordActivity(entry: LoggedActivity): void {
     entityId: entry.entityId ?? null,
     action: entry.action ?? '',
     tag: entry.tag ?? '',
+    metadata: (entry as { metadata?: unknown }).metadata ?? null,
     createdAt: databaseNow(),
   })
 }
@@ -330,6 +331,8 @@ const dbDouble: Record<string, unknown> = {
       }))
   },
   activityLog: {
+    // o3d-hqvrp.395: the per-removal count of transient failures (metadata.recordId), which caps retries.
+    count: async ({ where }: { where: Row }) => state.activityRows.filter((r) => r.entityId === where.entityId && r.action === where.action && (r.metadata as { recordId?: string } | null)?.recordId === (where.metadata as { equals?: string } | undefined)?.equals).length,
     // The pre-round-5 scan: marker ROWS, ordered and bounded as rows. Production does not call
     // this any more — it is kept because it is the harness the starvation test's revert evidence
     // needs, and a double that cannot run the old query cannot show what the old query did.
@@ -417,9 +420,10 @@ const dbDouble: Record<string, unknown> = {
       const { createdAt: _createdAt, ...rest } = where as Row
       return rowMatches(r, rest)
     }),
-    updateMany: async ({ where, data }: { where: { id: { in: string[] } }; data: { ledgerAction: string } }) => {
+    updateMany: async ({ where, data }: { where: { id: string | { in: string[] } }; data: { ledgerAction: string } }) => {
       let count = 0
-      for (const r of state.removalRecords) if (where.id.in.includes(r.id as string) && r.ledgerAction === 'OPERATOR_DECISION') { r.ledgerAction = data.ledgerAction; count += 1 }
+      const ids = typeof where.id === 'string' ? [where.id] : where.id.in
+      for (const r of state.removalRecords) if (ids.includes(r.id as string) && r.ledgerAction === 'OPERATOR_DECISION') { r.ledgerAction = data.ledgerAction; count += 1 }
       return { count }
     },
   },
@@ -1793,6 +1797,36 @@ test('o3d-hqvrp.395: a cancelled order with a removal (a refusal that never clea
   assert.deepEqual(state.removalEvents, ['checkpoint', 'raise'], 'the credit note is attempted ONCE, after the checkpoint')
 })
 
+test('o3d-hqvrp.395 (medium): a removal the shortfall no longer covers is SUPERSEDED once, terminal, and never fills the window', async () => {
+  reset()
+  state.settingsMap[ENABLED_KEY] = 'true'
+  state.settingsMap[ENABLED_AT_KEY] = new Date(Date.now() - 3_600_000).toISOString()
+  state.removalRecords = [removalRecord({ order: { id: 'so_cancelled', orderNumber: 'SO-0099', externalOrderNumber: null, paymentRemovedForeign: '10' } })]
+  state.invoices = []
+
+  await poll()
+  await poll()
+
+  assert.equal(state.removalRecords[0]!.ledgerAction, 'SUPERSEDED', 'leaves the retry set')
+  assert.equal(state.activity.filter((a) => a.action === 'payment_removal_credit_note_superseded').length, 1, 'warned once')
+  assert.deepEqual(state.removalEvents.filter((e) => e === 'raise'), [], 'never raised')
+})
+
+test('o3d-hqvrp.395 (medium): a removal that keeps failing transiently is handed to a person after a bounded number of polls', async () => {
+  reset()
+  state.settingsMap[ENABLED_KEY] = 'true'
+  state.settingsMap[ENABLED_AT_KEY] = new Date(Date.now() - 3_600_000).toISOString()
+  state.removalRecords = [removalRecord()]
+  state.raiseResult = { raised: false, error: 'lock timeout', transient: true }
+  state.invoices = []
+
+  for (let i = 0; i < 8; i += 1) await poll()
+
+  assert.equal(state.removalRecords[0]!.ledgerAction, 'MANUAL_CREDIT_NOTE')
+  assert.equal(state.removalEvents.filter((e) => e === 'raise').length, 5, 'attempted a bounded number of times')
+  assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_requires_manual_handling'), true)
+})
+
 test('o3d-hqvrp.395: an action that THROWS is reported and cannot reach the poll result either', async () => {
   reset()
   state.settingsMap[ENABLED_KEY] = 'true'
@@ -1846,14 +1880,12 @@ test('o3d-hqvrp.395: with the setting off nothing is raised', async () => {
   assert.deepEqual(state.raiseCalls, [])
 })
 
-test('o3d-hqvrp.395: a payment restored BEFORE the held credit note is released withdraws it and says so', async () => {
+test('o3d-hqvrp.395: the report of a restoration says what was withdrawn, and raises an ERROR for a credit note that could not be', async () => {
   reset()
-  state.removalRecords = [removalRecord({ ledgerAction: 'CREDIT_NOTE', refundId: 'refund-1', orderId: 'so_1' })]
-  state.syncLogs = [{ id: 'cn-sync', type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: 'refund-1', status: 'PENDING', externalTransactionId: null }]
-  const { withdrawRestoredRemovalCreditNotes } = await import('@/lib/connectors/xero/payment-poller')
-
-  await withdrawRestoredRemovalCreditNotes('so_1', 'SO-0001', '30', 'GBP')
-
-  assert.equal(state.syncLogs[0]?.status, 'CANCELLED', 'the unsent credit note will never go out')
+  const { reportRemovalWithdrawals } = await import('@/lib/connectors/xero/payment-poller')
+  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [{ recordId: 'r1', refundId: 'refund-1' }], partlyRestored: [], blocked: [], leftover: 0 as never })
   assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_withdrawn' && a.level === 'WARNING'), true)
+  assert.equal(state.activity.some((a) => a.level === 'ERROR'), false)
+  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [], partlyRestored: [], blocked: [{ recordId: 'r2', refundId: 'refund-2', reasons: ['already sent'] }], leftover: 0 as never })
+  assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_withdraw_blocked' && a.level === 'ERROR'), true)
 })

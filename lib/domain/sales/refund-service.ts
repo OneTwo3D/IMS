@@ -2,6 +2,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { liveRemovalCreditNotes } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { Prisma, type AccountingSyncType } from '@/app/generated/prisma/client'
@@ -4213,6 +4214,11 @@ export async function createSalesOrderRefund(
      * same transaction. Every OTHER refund on an order that carries a removal credit note is refused as `prior-removal-credit-note`.
      */
     paymentRemovalRecordId?: string
+    /**
+     * The operator (or the operator's "record this refund" completion of a parked WooCommerce refund) confirms that THIS refund is not the money removed from the payment, so
+     * the live removal credit note on the order does not block it. The ceilings are unchanged: the order total less every refund, the removal credit note included, still caps it.
+     */
+    acknowledgeRemovalCreditNote?: boolean
     /** Active accounting connector (scopes the prior-reversal guard); resolved by the caller. */
     activeAccountingConnector?: AccountingConnectorId
     /**
@@ -5008,27 +5014,25 @@ export async function createSalesOrderRefund(
     //    (a WooCommerce refund may already cover this money, and what remains to credit is ambiguous);
     //  - any other (ordinary or WooCommerce) refund is refused once the order carries a removal credit note, because it can be the same money again.
     // Not a unique index: the invariant is a cross-row conditional one, as above.
-    const removalLinks = await tx.paymentRemovalReconciliation.findMany({
-      where: { orderId: input.orderId, kind: 'REMOVED', refundId: { not: null } },
-      select: { id: true, refundId: true },
-    })
-    const removalRefundIds = new Set(removalLinks.map((link) => link.refundId as string))
+    // LIVE STATE ONLY: a removal credit note counts while its refund still exists (not soft-deleted) and its credit note was not cancelled. A withdrawn, deleted or
+    // cancelled one never blocks anything, so the operator is never stuck behind a pointer to a credit note that is gone.
+    const liveRemovalNotes = await liveRemovalCreditNotes(tx, input.orderId)
+    const removalRefundIds = new Set(liveRemovalNotes.map((link) => link.refundId))
     if (input.paymentRemovalRecordId) {
-      const record = await tx.paymentRemovalReconciliation.findUnique({ where: { id: input.paymentRemovalRecordId }, select: { id: true, orderId: true, kind: true, refundId: true } })
+      const record = await tx.paymentRemovalReconciliation.findUnique({ where: { id: input.paymentRemovalRecordId }, select: { id: true, orderId: true, kind: true, refundId: true, ledgerAction: true } })
       if (!record || record.orderId !== input.orderId || record.kind !== 'REMOVED') {
         return removalConflict('removal-already-credited', 'There is no such payment removal record on this order, so no credit note was raised.')
       }
-      if (record.refundId) {
-        return removalConflict('removal-already-credited', 'A credit note was already raised for this payment removal.')
+      if (record.refundId || record.ledgerAction !== 'OPERATOR_DECISION') {
+        return removalConflict('removal-already-credited', 'A credit note was already raised for this payment removal, or it is no longer awaiting one.')
       }
-      const others = (await tx.salesOrderRefund.findMany({ where: { orderId: input.orderId }, select: { id: true, creditNoteNumber: true } })).filter((row) => !removalRefundIds.has(row.id))
+      const others = (await tx.salesOrderRefund.findMany({ where: { orderId: input.orderId, deletedAt: null }, select: { id: true, creditNoteNumber: true } })).filter((row) => !removalRefundIds.has(row.id))
       if (others.length > 0) {
         return removalConflict('prior-refund', withLedgerCheck(`Order already carries refund ${others[0]!.creditNoteNumber ?? others[0]!.id} — the removed payment may already be credited by it, so no credit note was raised for the removal; raise it manually if it is still owed.`))
       }
-    } else if (removalRefundIds.size > 0 && !input.chargeback) {
-      const firstId = [...removalRefundIds][0]!
-      const removalRefund = await tx.salesOrderRefund.findUnique({ where: { id: firstId }, select: { creditNoteNumber: true } })
-      return removalConflict('prior-removal-credit-note', withLedgerCheck(`Order already carries a credit note for a partial payment removal (${removalRefund?.creditNoteNumber ?? firstId}) — a second credit note could credit the same money twice; reconcile this refund manually against that credit note.`))
+    } else if (removalRefundIds.size > 0 && !input.chargeback && !input.acknowledgeRemovalCreditNote) {
+      const first = liveRemovalNotes[0]!
+      return removalConflict('prior-removal-credit-note', withLedgerCheck(`Order already carries a credit note for a partial payment removal (${first.creditNoteNumber ?? first.refundId}) — this refund could credit the same money twice. If it is NOT the money that was removed from the payment (for example goods returned later), confirm that and record it again; the order's total less every refund is still the ceiling.`))
     }
 
     if (conflictingRefund) {
