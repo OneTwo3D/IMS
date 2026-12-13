@@ -1,3 +1,4 @@
+import '../helpers/xero-shared-budget-stub'
 import { grantXeroWrites, restoreOutboundGrants } from '../helpers/outbound-grants'
 import assert from 'node:assert/strict'
 import test, { after, mock } from 'node:test'
