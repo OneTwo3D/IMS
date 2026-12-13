@@ -114,7 +114,8 @@ async function selectNewFetchCandidates(floor: Date, now: Date, take: number, in
     where: {
       invoiceNumber: { not: null },
       createdAt: { gte: floor },
-      shoppingLinks: { some: { connector: 'woocommerce' } },
+      // Not a hand-linked order: its number is minted by IMS, so there is no ledger PDF under it to fetch.
+      shoppingLinks: { some: { connector: 'woocommerce', handLinked: false } },
       invoiceDocuments: { none: { kind: 'INVOICE', supersededAt: null } },
       ...dueState('INVOICE'),
     },
@@ -130,7 +131,7 @@ async function selectNewFetchCandidates(floor: Date, now: Date, take: number, in
         creditNoteNumber: { not: null },
         deletedAt: null,
         createdAt: { gte: floor },
-        order: { shoppingLinks: { some: { connector: 'woocommerce' } } },
+        order: { shoppingLinks: { some: { connector: 'woocommerce', handLinked: false } } },
         invoiceDocuments: { none: { kind: 'CREDIT_NOTE', supersededAt: null } },
         OR: [
           { invoiceDocumentFetches: { none: { kind: 'CREDIT_NOTE' } } },

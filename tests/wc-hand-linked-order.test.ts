@@ -109,10 +109,10 @@ test('a refund is not replayed: the sweep reads nothing from the store, and a si
   assert.equal(createdRefund, false)
 })
 
-test('a withdrawal delivery for the order is answered as handled and records no tombstone', async () => {
+test('a withdrawal delivery for the order is answered as surfaced (not applied) and records no tombstone', async () => {
   reset()
   const { applyWithdrawalToLinkedOrder } = await import('@/lib/connectors/woocommerce/sync/withdrawal')
-  assert.equal(await applyWithdrawalToLinkedOrder(creditPayload({ status: 'pending-wdraw' }) as never), true)
+  assert.equal(await applyWithdrawalToLinkedOrder(creditPayload({ status: 'pending-wdraw' }) as never), 'surfaced')
   assert.deepEqual([...new Set(calls)], ['shoppingOrderLink.findUnique'], 'no hold, no tombstone, nothing else read')
 })
 

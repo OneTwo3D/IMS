@@ -977,7 +977,8 @@ export async function screenLiveWithdrawals(
   if (salesOrderIds.length === 0) return { withdrawn, unreadableChunks }
 
   const links = await db.shoppingOrderLink.findMany({
-    where: { orderId: { in: salesOrderIds }, connector: 'woocommerce' },
+    // A hand-linked order is the operator's own and is pushed like any IMS-made order: a Woo-side withdrawal of the refused order never fences it.
+    where: { orderId: { in: salesOrderIds }, connector: 'woocommerce', handLinked: false },
     select: { orderId: true, externalOrderId: true },
   })
   // No WooCommerce orders in this batch — spend no API call at all. The push sweep is
@@ -1065,7 +1066,7 @@ export async function screenLocalWithdrawalEvidence(
     // The tombstone side. Joined through the storefront link because the suppression row is keyed
     // by the WooCommerce order id, not by ours.
     const links = await db.shoppingOrderLink.findMany({
-      where: { orderId: { in: chunk }, connector: 'woocommerce' },
+      where: { orderId: { in: chunk }, connector: 'woocommerce', handLinked: false },
       select: { orderId: true, externalOrderId: true },
     })
     if (links.length === 0) continue
@@ -1167,12 +1168,13 @@ export async function sweepDispatchEligibleWithdrawals(limit = WDRAW_DISPATCH_RE
   scanned: number
   withdrawn: number
   applied: number
+  surfaced: number
   retracted: number
   unresolved: number
   wrapped: boolean
   skipped?: string
 }> {
-  const result = { scanned: 0, withdrawn: 0, applied: 0, retracted: 0, unresolved: 0, wrapped: false }
+  const result = { scanned: 0, withdrawn: 0, applied: 0, surfaced: 0, retracted: 0, unresolved: 0, wrapped: false }
   // One API call per run: the screen chunks at WC_WITHDRAWAL_SCREEN_CHUNK, so a slice larger than
   // that buys nothing but a second round trip inside a job that is already rotating.
   const take = Math.min(Math.max(limit, 1), WC_WITHDRAWAL_SCREEN_CHUNK)
@@ -1264,7 +1266,7 @@ export async function sweepDispatchEligibleWithdrawals(limit = WDRAW_DISPATCH_RE
   if (withdrawn.size > 0) {
     const { submitted, approved } = await getWithdrawalStatuses()
     const wcLinks = await db.shoppingOrderLink.findMany({
-      where: { orderId: { in: [...withdrawn] }, connector: 'woocommerce' },
+      where: { orderId: { in: [...withdrawn] }, connector: 'woocommerce', handLinked: false },
       select: { orderId: true, externalOrderId: true },
     })
     for (const wcLink of wcLinks) {
@@ -1283,7 +1285,9 @@ export async function sweepDispatchEligibleWithdrawals(limit = WDRAW_DISPATCH_RE
         result.retracted += 1
         continue
       }
-      if (await applyWithdrawalToLinkedOrder(live)) result.applied += 1
+      const outcome = await applyWithdrawalToLinkedOrder(live)
+      if (outcome === 'surfaced') result.surfaced += 1 // a hand-linked order: shown to the operator, nothing applied
+      else if (outcome) result.applied += 1
       else result.unresolved += 1
     }
   }
@@ -1323,7 +1327,7 @@ export async function readLiveWithdrawalForOrder(
   salesOrderId: string,
 ): Promise<{ withdrawn: boolean; approved: boolean } | null> {
   const link = await db.shoppingOrderLink.findFirst({
-    where: { orderId: salesOrderId, connector: 'woocommerce' },
+    where: { orderId: salesOrderId, connector: 'woocommerce', handLinked: false }, // a hand-linked order is never fenced by the refused Woo order
     select: { externalOrderId: true },
   })
   if (!link) return { withdrawn: false, approved: false }
@@ -1362,7 +1366,7 @@ export async function readStandingWithdrawalTombstone(
   salesOrderId: string,
 ): Promise<{ standing: boolean }> {
   const link = await db.shoppingOrderLink.findFirst({
-    where: { orderId: salesOrderId, connector: 'woocommerce' },
+    where: { orderId: salesOrderId, connector: 'woocommerce', handLinked: false }, // a hand-linked order is never fenced by the refused Woo order
     select: { externalOrderId: true },
   })
   if (!link) return { standing: false } // not a WooCommerce order: no withdrawal can exist
@@ -1485,10 +1489,10 @@ async function retireSuppression(externalOrderId: string, claim: SuppressionClai
 export async function recordWithdrawalSuppressionIfWithdrawn(
   wcOrder: Pick<WcFullOrder, 'id' | 'number' | 'status'>,
 ): Promise<boolean> {
-  // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
+  // Handled outside import: surfaced to the operator, and answered NOT withdrawn so no tombstone is written and nothing fences the order's push.
   if (await isWcOrderHandLinked(wcOrder.id)) {
     await surfaceHandLinkedWooStatusChange(wcOrder)
-    return true
+    return false
   }
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)
@@ -1563,11 +1567,11 @@ async function applyConfirmedWithdrawalApproval(
 
 export async function applyWithdrawalToLinkedOrder(
   wcOrder: WcFullOrder,
-): Promise<boolean> {
-  // Handled outside import: answered as handled so the caller records no tombstone for an order it must not touch.
+): Promise<boolean | 'surfaced'> {
+  // Handled outside import: surfaced to the operator (truthy, so the caller records no tombstone), but never counted as applied.
   if (await isWcOrderHandLinked(wcOrder.id)) {
     await surfaceHandLinkedWooStatusChange(wcOrder)
-    return true
+    return 'surfaced'
   }
   const { submitted, approved } = await getWithdrawalStatuses()
   const status = normaliseStatus(wcOrder.status)

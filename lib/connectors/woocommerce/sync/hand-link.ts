@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { WC_ORDER_EDIT_DRIFT_ENTITY_TYPE, WC_ORDER_EDIT_DRIFT_RECORD_KIND } from '@/lib/domain/sales/wc-sync-row-families'
+import { WC_HAND_LINKED_STATUS_ENTITY_TYPE, WC_HAND_LINKED_STATUS_RECORD_KIND } from '@/lib/domain/sales/wc-sync-row-families'
 
 /**
  * HAND-LINKED ORDERS ARE HANDLED OUTSIDE IMPORT.
@@ -36,8 +36,8 @@ export function noteHandLinkedSkip(route: string, externalOrderId: string | numb
  * A WooCommerce CANCELLATION OR WITHDRAWAL ON A HAND-LINKED ORDER IS NEVER APPLIED, AND NEVER SILENT.
  *
  * The order is the operator's to manage, so the import must not cancel it or put it on a withdrawal hold. But the customer's cancellation or withdrawal is still
- * a fact the operator has to act on (the goods may be about to ship), so it is surfaced as ONE open row per order under Sync > Exceptions (the same inbox family as
- * "edited in WooCommerce after import") plus a WARNING in the order's activity. Idempotent: the same status on a redelivery only refreshes the row. Best effort:
+ * a fact the operator has to act on (the goods may be about to ship), so it is surfaced as ONE open row per order under Sync > Exceptions (its own section, with a Dismiss
+ * action: nothing else ever clears it) plus a WARNING in the order's activity. Idempotent: the same status on a redelivery only refreshes the row. Best effort:
  * a failure is logged and never fails the delivery. Returns true when the status is one that needs the operator.
  */
 export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | string; number?: string | null; status?: string | null }): Promise<boolean> {
@@ -63,8 +63,8 @@ export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | s
       : `${label} reports a right-of-withdrawal request ("${status}"), but this order is linked by hand and IMS did not hold or cancel it. Decide here whether it must not ship.`
     const fingerprint = JSON.stringify([kind, status])
     const rowWhere = {
-      connector: 'woocommerce', direction: 'FROM_CONNECTOR' as const, entityType: WC_ORDER_EDIT_DRIFT_ENTITY_TYPE,
-      recordKind: WC_ORDER_EDIT_DRIFT_RECORD_KIND, status: 'QUARANTINED' as const, entityId: orderId,
+      connector: 'woocommerce', direction: 'FROM_CONNECTOR' as const, entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,
+      recordKind: WC_HAND_LINKED_STATUS_RECORD_KIND, status: 'QUARANTINED' as const, entityId: orderId,
     }
     const created = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
@@ -76,8 +76,8 @@ export async function surfaceHandLinkedWooStatusChange(wcOrder: { id: number | s
       await tx.shoppingSyncLog.deleteMany({ where: rowWhere })
       await tx.shoppingSyncLog.create({
         data: {
-          connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: WC_ORDER_EDIT_DRIFT_ENTITY_TYPE,
-          recordKind: WC_ORDER_EDIT_DRIFT_RECORD_KIND, entityId: orderId, externalId: String(wcOrder.id), errorMessage: summary,
+          connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: WC_HAND_LINKED_STATUS_ENTITY_TYPE,
+          recordKind: WC_HAND_LINKED_STATUS_RECORD_KIND, entityId: orderId, externalId: String(wcOrder.id), errorMessage: summary,
           payload: { fingerprint, differences: [summary], handLinkedStatus: status },
         },
       })
