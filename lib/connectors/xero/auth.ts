@@ -17,6 +17,7 @@ import { connectorFetch } from '@/lib/security/connector-fetch'
 import { orderedAccountingBindingWrites, runOrderedAccountingBindingWrites } from '@/lib/connectors/accounting-binding-lock-order'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
 import { clearXeroReferenceCache } from './api'
+import { reserveSharedXeroCallForDirectRead } from './shared-call-budget'
 import {
   readPreviousMappingOrganisation,
   resetAccountMappingForOrganisationChange,
@@ -748,6 +749,10 @@ export function xeroBaseCurrencyConnectRefusal(remote: string | null, imsBase: s
 
 async function fetchOrganisationFacts(accessToken: string, tenantId: string): Promise<XeroOrganisationFacts> {
   const unknown: XeroOrganisationFacts = { baseCurrency: null, isDemoCompany: null }
+  // Xero counts this read against the organisation's 1,000 per rolling 24 hours like every other call, so it spends a slot of the shared budget first.
+  // A spent or unreadable budget yields "unknown", which the connect decision already refuses ("Xero did not return the organisation base currency ... try again").
+  const reservation = await reserveSharedXeroCallForDirectRead(tenantId)
+  if (!reservation.ok) return unknown
   const res = await connectorFetch(XERO_ORGANISATION_URL, {
     headers: {
       'Authorization': `Bearer ${accessToken}`,

@@ -21,6 +21,8 @@
  * `INSERT ... ON CONFLICT` cannot do this, because the cap is over a sum of several rows. The lock is per organisation, so organisations do not
  * wait for each other.
  *
+ * THE LIMIT is read from the environment by each process; every process (both slots, CLI, cron) must carry the SAME `XERO_DAY_CALL_BUDGET`, because each compares the one shared sum with its own value. A process with a larger value keeps spending after the others stop. docs/installation.md says so next to the variable.
+ *
  * TIME comes from the database (`now()`), not from the calling process, so processes with skewed clocks still agree on the window.
  */
 
@@ -54,8 +56,14 @@ export type SharedBudgetClient = {
   $transaction: <T>(fn: (tx: TxClient) => Promise<T>, options?: { maxWait?: number; timeout?: number }) => Promise<T>
 }
 
+/** The exact hour bucket a reservation was written to, as ISO text (UTC, microsecond precision), so a release gives back THAT row. */
+export type SharedBudgetSlot = { bucketStart: string }
+
+/** A statement waiting longer than this for the per-organisation lock fails (quickly and visibly) instead of hanging on a stuck holder. */
+export const XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS = 5_000
+
 export type SharedBudgetResult =
-  | { ok: true; used: number; limit: number }
+  | { ok: true; used: number; limit: number; slot: SharedBudgetSlot }
   | { ok: false; used: number; limit: number; waitMs: number }
 
 /** The typed refusal for a caller that prefers an exception to the result of `reserveSharedXeroCall`; carries the same facts. */
@@ -84,7 +92,10 @@ export async function reserveSharedXeroCall(
   const limit = options.limit ?? xeroDayCallBudget()
   const client = options.client ?? await defaultClient()
   return client.$transaction(async (tx) => {
-    // First statement, so every later one in this transaction sees what the previous holder committed (READ COMMITTED takes a new snapshot per statement).
+    // `set_config(..., true)` is `SET LOCAL` (this transaction only). A waiter behind a stuck holder fails after this long (error 55P03)
+    // rather than hanging up to the transaction timeout; the caller treats that as "budget unavailable", never as permission.
+    await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS}ms`}, true)`
+    // First lock statement, so every later one in this transaction sees what the previous holder committed (READ COMMITTED takes a new snapshot per statement).
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE}::int4, hashtext(${tenantId}))`
     const rows = await tx.$queryRaw<Array<{ used: number; wait_ms: number | null }>>`
       SELECT COALESCE(SUM("used"), 0)::int AS used,
@@ -97,31 +108,57 @@ export async function reserveSharedXeroCall(
       const waitMs = Math.min(Math.max(Number(rows[0]?.wait_ms ?? XERO_SHARED_BUDGET_MAX_WAIT_MS), 0), XERO_SHARED_BUDGET_MAX_WAIT_MS)
       return { ok: false as const, used, limit, waitMs }
     }
-    await tx.$executeRaw`
+    const written = await tx.$queryRaw<Array<{ bucket_start: string }>>`
       INSERT INTO "xero_api_call_budget" ("tenant_id", "bucket_start", "used")
       VALUES (${tenantId}, date_trunc('hour', now() AT TIME ZONE 'UTC'), 1)
-      ON CONFLICT ("tenant_id", "bucket_start") DO UPDATE SET "used" = "xero_api_call_budget"."used" + 1`
-    return { ok: true as const, used: used + 1, limit }
+      ON CONFLICT ("tenant_id", "bucket_start") DO UPDATE SET "used" = "xero_api_call_budget"."used" + 1
+      RETURNING to_char("xero_api_call_budget"."bucket_start", 'YYYY-MM-DD"T"HH24:MI:SS.US') AS bucket_start`
+    const bucketStart = written[0]?.bucket_start
+    if (typeof bucketStart !== 'string') throw new Error('the Xero call budget reservation did not report its bucket')
+    return { ok: true as const, used: used + 1, limit, slot: { bucketStart } }
   }, { maxWait: 10_000, timeout: 15_000 })
 }
 
 /**
  * Give back a slot taken by `reserveSharedXeroCall` for an attempt that was then refused BEFORE it was sent (an egress refusal, a spent
- * idempotency window, a missed deadline), so a refusal costs no budget. Best effort and never throws: failing to give it back only over-counts,
- * which is the safe direction.
+ * idempotency window, a missed deadline), so a refusal costs no budget. It releases EXACTLY the bucket the slot was taken from (`slot`), not
+ * whichever hour is newest when the release lands: a reservation made just before the hour turns and released just after must not take a slot
+ * from the new hour and leave the old one inflated. If that bucket is already empty or gone nothing is given back. Best effort and never throws:
+ * failing to give it back only over-counts, which is the safe direction.
  */
-export async function releaseSharedXeroCall(tenantId: string, client?: SharedBudgetClient): Promise<void> {
+export async function releaseSharedXeroCall(tenantId: string, slot: SharedBudgetSlot | undefined, client?: SharedBudgetClient): Promise<void> {
+  if (slot === undefined) return
   try {
     const c = client ?? await defaultClient()
     await c.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${XERO_SHARED_BUDGET_LOCK_TIMEOUT_MS}ms`}, true)`
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${XERO_SHARED_CALL_BUDGET_LOCK_NAMESPACE}::int4, hashtext(${tenantId}))`
       await tx.$executeRaw`
         UPDATE "xero_api_call_budget" SET "used" = "used" - 1
-         WHERE "tenant_id" = ${tenantId} AND "used" > 0
-           AND "bucket_start" = (SELECT MAX("bucket_start") FROM "xero_api_call_budget" WHERE "tenant_id" = ${tenantId})`
+         WHERE "tenant_id" = ${tenantId} AND "used" > 0 AND "bucket_start" = ${slot.bucketStart}::timestamp`
     }, { maxWait: 5_000, timeout: 10_000 })
   } catch {
     // over-counted, which is safe
+  }
+}
+
+export type DirectCallReservation =
+  | { ok: true; release: () => Promise<void> }
+  | { ok: false; reason: 'budget-exhausted' | 'budget-unavailable'; waitMs: number }
+
+/**
+ * THE SHARED BUDGET FOR A CALL MADE OUTSIDE THE XERO TRANSPORT (the EU VAT shadow report, the connect-time organisation read). Those send one GET
+ * straight to api.xero.com, which Xero counts against the same 1,000 per organisation per rolling 24 hours, so they spend a slot first like every
+ * other attempt. `ok: false` means DO NOT SEND (a spent budget and an unreadable one both refuse). `release` gives the slot back when the caller
+ * then refuses before sending.
+ */
+export async function reserveSharedXeroCallForDirectRead(tenantId: string, options: { client?: SharedBudgetClient; limit?: number } = {}): Promise<DirectCallReservation> {
+  try {
+    const shared = await reserveSharedXeroCall(tenantId, options)
+    if (!shared.ok) return { ok: false, reason: 'budget-exhausted', waitMs: shared.waitMs }
+    return { ok: true, release: () => releaseSharedXeroCall(tenantId, shared.slot, options.client) }
+  } catch {
+    return { ok: false, reason: 'budget-unavailable', waitMs: 0 }
   }
 }
 

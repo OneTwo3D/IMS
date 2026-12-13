@@ -12,27 +12,43 @@ import { parseLocalBudgetRefusal } from '@/lib/connectors/xero/deferral'
  */
 
 let sent = 0
-let egressRefusal: string | null = null
+/** Replies for successive sends; absent = 200. */
+let replies: Response[] = []
+let egressCalls = 0
+let egressSeq: Array<string | null> = [null]
+const egressRefusal: () => string | null = () => egressSeq[Math.min(egressCalls - 1, egressSeq.length - 1)] ?? null
+let holdRefusal: string | null = null
+let tenant = 'tenant-shared-budget'
+let tenantCounter = 0
 mock.module('@/lib/connectors/xero/auth', {
   namedExports: {
-    getAccessToken: async () => ({ accessToken: 'test-token', tenantId: 'tenant-shared-budget' }),
+    getAccessToken: async () => ({ accessToken: 'test-token', tenantId: tenant }),
     getStoredTenantBlockReason: async () => null,
     getGrantedScopes: async () => [],
   },
 })
 mock.module('@/lib/security/connector-fetch', {
-  namedExports: { connectorFetch: async () => { sent += 1; return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }) } },
+  namedExports: { connectorFetch: async () => { sent += 1; return replies.shift() ?? new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }) } },
 })
 mock.module('@/lib/connectors/accounting-posting-intent', { namedExports: { accountingPostingIntentRefusal: () => null } })
-mock.module('@/lib/connectors/accounting-egress-authorization', { namedExports: { accountingEgressRefusal: async () => egressRefusal } })
+mock.module('@/lib/connectors/accounting-egress-authorization', { namedExports: { accountingEgressRefusal: async () => { egressCalls += 1; return egressRefusal() } } })
 mock.module('@/lib/security/outbound-write-grant', {
-  namedExports: { outboundWriteRefusal: () => null, OutboundWriteHeldError: class extends Error {} },
+  namedExports: { outboundWriteRefusal: () => holdRefusal, OutboundWriteHeldError: class extends Error {} },
 })
+mock.module('@/lib/security/outbound-write-refusal-log', { namedExports: { recordOutboundWriteRefusal: async () => undefined } })
 mock.module('@/lib/connectors/xero/day-limit-observation', { namedExports: { persistDayLimitObservation: async () => undefined } })
 
 function reset() {
   sent = 0
-  egressRefusal = null
+  replies = []
+  egressCalls = 0
+  egressSeq = [null]
+  tenant = `tenant-shared-budget-${++tenantCounter}`
+  sharedBudgetStub.refuseFromCall = null
+  holdRefusal = null
+  sharedBudgetStub.grantedSlots.length = 0
+  sharedBudgetStub.releasedSlots.length = 0
+  sharedBudgetStub.throwOnCall = null
   sharedBudgetStub.outcome = null
   sharedBudgetStub.reserved.length = 0
   sharedBudgetStub.released.length = 0
@@ -44,7 +60,7 @@ test('every attempt spends one shared slot BEFORE it is sent, for the organisati
   const res = await xeroGet('Organisation')
   assert.equal(res.ok, true)
   assert.equal(sent, 1)
-  assert.deepEqual(sharedBudgetStub.reserved, ['tenant-shared-budget'])
+  assert.deepEqual(sharedBudgetStub.reserved, [tenant])
   assert.deepEqual(sharedBudgetStub.released, [], 'a sent attempt keeps its slot')
 })
 
@@ -75,13 +91,111 @@ test('a shared budget that cannot be read is a refusal (NOT SENT, status 0), nev
 
 test('an attempt refused AFTER its slot was taken (egress authorisation) gives the slot back', async () => {
   reset()
-  egressRefusal = 'egress is not authorised for this organisation'
+  egressSeq = ['egress is not authorised for this organisation']
   const { xeroGet } = await import('@/lib/connectors/xero/api')
   const res = await xeroGet('Organisation')
   assert.equal(res.ok, false)
   assert.equal(sent, 0)
-  assert.deepEqual(sharedBudgetStub.reserved, ['tenant-shared-budget'])
-  assert.deepEqual(sharedBudgetStub.released, ['tenant-shared-budget'])
+  assert.deepEqual(sharedBudgetStub.reserved, [tenant])
+  assert.deepEqual(sharedBudgetStub.released, [tenant])
+})
+
+const rateLimited = () => new Response('slow down', { status: 429, headers: { 'Retry-After': '0' } })
+
+test('(a) a retry after a real Xero 429 spends a SECOND slot of its own, each for the same organisation', async () => {
+  reset()
+  replies = [rateLimited()]
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation')
+  assert.equal(res.ok, true)
+  assert.equal(sent, 2)
+  assert.deepEqual(sharedBudgetStub.reserved, [tenant, tenant])
+  assert.deepEqual(sharedBudgetStub.released, [], 'both attempts were sent, so both keep their slot')
+})
+
+test('(b) a shared refusal on a RETRY is not tagged not-sent and carries no local-budget token (an earlier attempt really went out)', async () => {
+  reset()
+  replies = [rateLimited()]
+  // the first reservation is granted, the second (the retry's) is refused
+  sharedBudgetStub.refuseFromCall = { n: 2, outcome: { ok: false, used: 950, limit: 950, waitMs: 3_600_000 } }
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation')
+  assert.equal(sent, 1, 'only the first attempt was sent')
+  assert.equal(res.ok, false)
+  assert.equal(res.status, 429)
+  assert.equal(res.notSent, undefined, 'a request already went out, so the refusal must not claim pre-egress')
+  assert.match(res.error ?? '', /across all IMS processes/)
+  assert.equal(parseLocalBudgetRefusal(res.error ?? ''), null, 'no local-budget token: it cannot be read as a deferral of an unsent call')
+})
+
+test('a reservation that FAILS on a retry hands back the real 429 Xero gave, not an untagged status 0', async () => {
+  reset()
+  replies = [rateLimited()]
+  sharedBudgetStub.throwOnCall = { n: 2, error: new Error('pool timeout') }
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation')
+  assert.equal(sent, 1)
+  assert.equal(res.ok, false)
+  assert.equal(res.status, 429, 'the last real reply, so the caller sees "answered 429", not "may have been sent"')
+  assert.equal(res.notSent, undefined)
+})
+
+test('a reservation that fails on the FIRST attempt is tagged not-sent', async () => {
+  reset()
+  sharedBudgetStub.throwOnCall = { n: 1, error: new Error('pool timeout') }
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation')
+  assert.equal(sent, 0)
+  assert.equal(res.status, 0)
+  assert.equal(res.notSent, 'rate-budget-unavailable')
+})
+
+test('(c) a release names the exact bucket its reservation was granted, on the egress arm', async () => {
+  reset()
+  egressSeq = ['egress refused at the send']
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation')
+  assert.equal(res.notSent, 'egress-unauthorised')
+  assert.equal(sent, 0)
+  assert.equal(sharedBudgetStub.grantedSlots.length, 1)
+  assert.deepEqual(sharedBudgetStub.releasedSlots, sharedBudgetStub.grantedSlots, 'the released bucket is the granted one, not "the newest"')
+})
+
+test('(c2) the bounded-deadline arm gives its slot back too', async () => {
+  reset()
+  const { xeroGet } = await import('@/lib/connectors/xero/api')
+  const res = await xeroGet('Organisation', { bounded: { timeoutMs: 1000, deadlineAt: Date.now() + 1 } })
+  assert.equal(res.notSent, 'bounded-deadline')
+  assert.equal(sent, 0)
+  assert.equal(sharedBudgetStub.reserved.length, 1)
+  assert.deepEqual(sharedBudgetStub.releasedSlots, sharedBudgetStub.grantedSlots)
+})
+
+test('(e) no reservation when the local DAY check refuses first', async () => {
+  reset()
+  process.env.XERO_DAY_CALL_BUDGET = '1'
+  try {
+    const { xeroGet } = await import('@/lib/connectors/xero/api')
+    assert.equal((await xeroGet('Organisation')).ok, true)
+    assert.equal(sharedBudgetStub.reserved.length, 1)
+    const res = await xeroGet('Organisation')
+    assert.equal(res.status, 429)
+    assert.equal(res.notSent, 'rate-budget-refused')
+    assert.equal(sent, 1)
+    assert.equal(sharedBudgetStub.reserved.length, 1, 'the local refusal spent nothing from the shared budget')
+  } finally { delete process.env.XERO_DAY_CALL_BUDGET }
+})
+
+test('(d) no slot is reserved when the outbound-write hold (the kill switch) refuses first', async () => {
+  reset()
+  holdRefusal = 'outbound writes are held'
+  const { xeroPost } = await import('@/lib/connectors/xero/api')
+  const res = await xeroPost('Invoices', { Invoices: [] })
+  assert.equal(res.ok, false)
+  assert.equal(res.notSent, 'outbound-write-held')
+  assert.equal(sent, 0)
+  assert.deepEqual(sharedBudgetStub.reserved, [], 'a held call burns no budget')
+  assert.equal(egressCalls, 0)
 })
 
 test('the day budget is configurable by XERO_DAY_CALL_BUDGET, defaults to 950, and ignores a value that is not a whole number in range', async () => {

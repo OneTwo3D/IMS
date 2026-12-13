@@ -8,6 +8,8 @@
  *   Xero         the stored access token is used ONLY if it has not expired. An expired, missing or blocked token fails closed with a message; it is never refreshed. Open IMS Sync once to refresh, then rerun.
  *   WooCommerce  the stored credentials are read and decrypted without the settings store's migrate-on-read.
  *
+ * THE ONE WRITE: before each Xero GET it spends one call from the shared Xero day budget (table `xero_api_call_budget`, lib/connectors/xero/shared-call-budget.ts). Xero counts this GET against the same 1,000 per organisation per rolling 24 hours as every other call, so it must be on the shared count; a spent or unreadable budget refuses the GET (`budget_refused`, nothing sent).
+ *
  * What a vendor says is reduced to a closed code. A response body, header or error text is never returned.
  */
 import { db } from '@/lib/db'
@@ -15,6 +17,7 @@ import { decryptSecret } from '@/lib/secrets'
 import { connectorFetch } from '@/lib/security/connector-fetch'
 import { deserializeSettingValue } from '@/lib/settings-store'
 import { getStoredTenantBlockReason } from '@/lib/connectors/xero/auth'
+import { reserveSharedXeroCallForDirectRead } from '@/lib/connectors/xero/shared-call-budget'
 import { WC_CREDENTIAL_SETTING_KEYS, resolveWcCredentials } from '@/lib/connectors/woocommerce/credentials'
 
 const XERO_BASE_URL = 'https://api.xero.com/api.xro/2.0'
@@ -50,6 +53,8 @@ async function readJson(res: Response): Promise<ReadResult> {
 
 /** ONE Xero GET with a grant already in hand. No retry (a 429 is `http_429`), no redirect, no body. `path` is relative to the accounting API. */
 export async function xeroReadOnlyGet(grant: Extract<ShadowXeroGrant, { ok: true }>, path: string): Promise<ReadResult> {
+  const slot = await reserveSharedXeroCallForDirectRead(grant.tenantId)
+  if (!slot.ok) return { ok: false, code: slot.reason === 'budget-exhausted' ? 'budget_refused' : 'budget_unavailable' }
   try {
     const res = await connectorFetch(`${XERO_BASE_URL}/${path}`, {
       method: 'GET',
