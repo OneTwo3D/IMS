@@ -1,4 +1,4 @@
-import { isParallelDraftInvoiceEnabled, readParallelDraftPrefix } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
+import { isParallelDraftInvoiceEnabledForEnqueue, readParallelDraftPrefix } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { buildParallelDraftPayload, parallelDraftIdempotencyKey } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { parallelDraftSalesInvoiceExempt, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 
@@ -12,8 +12,8 @@ import { parallelDraftSalesInvoiceExempt, xeroProducerSeamVerdict } from '@/lib/
  * never through the caller's transaction.
  */
 export async function buildParallelDraftEnqueue(params: { payload: Record<string, unknown>; idempotencyKey?: string }): Promise<{ payload: Record<string, unknown>; idempotencyKey: string | undefined } | null> {
-  // A switch that cannot be read is OFF: nothing is changed about the posting.
-  try { if (!(await isParallelDraftInvoiceEnabled())) return null } catch { return null }
+  // A switch that cannot be read is OFF: nothing is changed about the posting. Asked through the short-lived memo, so the OFF state costs no settings read per enqueue.
+  try { if (!(await isParallelDraftInvoiceEnabledForEnqueue())) return null } catch { return null }
   if (xeroProducerSeamVerdict({ connector: 'xero', type: 'SALES_INVOICE', payload: params.payload }).kind !== 'shadow') return null
   const payload = buildParallelDraftPayload(params.payload, await readParallelDraftPrefix().catch(() => 'IMS-'))
   if (!payload) return null

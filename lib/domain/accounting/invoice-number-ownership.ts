@@ -272,6 +272,67 @@ function describeAlsoHeldBy(dead: LedgerInvoiceClaim[]): string {
 }
 
 /**
+ * The refusal of a parallel-phase DRAFT. EVERY refusal reachable for a draft is worded here and nowhere else, so none of them can borrow the real-invoice remedies ("post it by hand and
+ * link the document to the order", "void ... and re-queue"): in draft mode those would create a second REAL invoice beside Xeroom's, or lead to a re-queue that meets the same refusal.
+ * The tail is the same for all of them: the draft is optional, nothing is owed, and the row may simply be cancelled.
+ */
+const DRAFT_REFUSAL_TAIL =
+  'It is a parallel-phase comparison draft only (the other system\'s invoice is the real one): do NOT link any document to the order and do NOT create any invoice for it manually. '
+  + 'Nothing is owed: cancel this sync row if the draft is not wanted.'
+
+function draftRefusal(code: InvoiceNumberRefusalCode, retryable: boolean, lead: string): InvoiceNumberPostDecision {
+  return { post: false, code, retryable, reason: withLedgerCheck(`${lead} ${DRAFT_REFUSAL_TAIL}`) }
+}
+
+function decideDraftNumberPost(params: {
+  invoiceNumber: string | undefined
+  lookup: InvoiceNumberLookup
+  attemptedInvoiceNumber?: string | null
+  orderLabel: string
+  draftOwnership?: { ownDocumentIds?: readonly string[]; reference?: string | null }
+}): InvoiceNumberPostDecision {
+  const invoiceNumber = params.invoiceNumber
+  const label = params.orderLabel
+  if (!invoiceNumber) return draftRefusal('NO_INVOICE_NUMBER', false, `Refusing to send the comparison draft for ${label} with no invoice number.`)
+  if (!params.lookup.ok && params.lookup.unaskable) {
+    return draftRefusal(
+      'NUMBER_NOT_ASKABLE',
+      false,
+      `Refusing to send the comparison draft ${invoiceNumber} for ${label}: the ledger cannot be asked who holds that number (${params.lookup.error}). NOTHING WAS SENT. `
+      + 'The number is the WooCommerce invoice number taken verbatim, so only renumbering the invoice in WooCommerce makes a draft possible for this order.',
+    )
+  }
+  if (!params.lookup.ok) {
+    return draftRefusal('LEDGER_LOOKUP_UNAVAILABLE', true, `Could not ask the ledger who holds ${invoiceNumber} before sending the comparison draft for ${label}: ${params.lookup.error}. NOTHING WAS SENT; this retries on its own once the accounting connection is reachable again.`)
+  }
+  const answeredByTenantId = params.lookup.tenantId
+  const claims = params.lookup.claims
+  if (claims.length === 0) return { post: true, basis: 'unclaimed', answeredByTenantId }
+  const live = claims.filter((claim) => !UNMODIFIABLE_STATUSES.has(claim.status.toUpperCase()))
+  const dead = claims.filter((claim) => UNMODIFIABLE_STATUSES.has(claim.status.toUpperCase()))
+  if (live.length > 1) {
+    return draftRefusal('NUMBER_HELD_BY_MULTIPLE_DOCUMENTS', false, `Refusing to send the comparison draft ${invoiceNumber} for ${label}: ${live.length} live documents hold that number (${live.map(describeClaim).join('; ')}), so which one an update would replace cannot be established.${describeAlsoHeldBy(dead)}`)
+  }
+  if (live.length === 0) {
+    return draftRefusal('NUMBER_HELD_BY_VOIDED_DOCUMENT', false, `Refusing to send the comparison draft ${invoiceNumber} for ${label}: that number is held by a ${dead[0].status} document (${describeClaim(dead[0])}), which the ledger will not modify and which keeps the number for ever.${describeAlsoHeldBy(dead.slice(1))}`)
+  }
+  const holder = live[0]
+  const ownIds = params.draftOwnership?.ownDocumentIds ?? []
+  const byRecordedId = ownIds.includes(holder.invoiceId)
+  const orderReference = params.draftOwnership?.reference?.trim() || null
+  const byLostResponse = (params.attemptedInvoiceNumber?.trim() || null) === invoiceNumber && orderReference !== null && (holder.reference?.trim() || null) === orderReference
+  if (holder.status.toUpperCase() === 'DRAFT' && (byRecordedId || byLostResponse)) {
+    return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
+  }
+  return draftRefusal(
+    'NUMBER_HELD_BY_FOREIGN_DOCUMENT',
+    false,
+    `Refusing to send the comparison draft ${invoiceNumber} for ${label}: the ledger already holds that number on a document that cannot be shown to be this order's own draft (${describeClaim(holder)}). `
+    + 'Only a DRAFT that a draft row of this order recorded, or that this row set out to create and that carries this order\'s reference, is updated in place.',
+  )
+}
+
+/**
  * Decide whether a sales-invoice CREATE may be sent.
  *
  * `ownedInvoiceId` is the external id the local order already carries (SalesOrder
@@ -304,8 +365,19 @@ export function decideInvoiceNumberPost(params: {
    * refused with wording that never suggests linking it to the order or posting anything by hand.
    */
   draft?: boolean
+  /**
+   * PROOF THAT A DRAFT HOLDER IS OURS (draft rows only). `attemptedInvoiceNumber` is message material and proves nothing about who holds the number now, so a DRAFT holder is adopted
+   * (updated in place) only on one of two pieces of evidence that tie the document to THIS ORDER:
+   *   - `ownDocumentIds`: the ledger ids that draft rows of this same order recorded when their post succeeded (a retired or earlier draft row's document: the route for a second
+   *     draft row of the order, which would otherwise be refused for ever);
+   *   - or the row's own earlier attempt under this number (`attemptedInvoiceNumber`) AND the holder's Reference equal to this order's reference (`reference`): the lost-response case,
+   *     where the document was created but its id never recorded.
+   * A DRAFT someone made manually, or another order's draft, carries neither and is refused.
+   */
+  draftOwnership?: { ownDocumentIds?: readonly string[]; reference?: string | null }
 }): InvoiceNumberPostDecision {
   const invoiceNumber = params.invoiceNumber?.trim()
+  if (params.draft) return decideDraftNumberPost({ ...params, invoiceNumber })
   if (!invoiceNumber) {
     return {
       post: false,
@@ -390,21 +462,6 @@ export function decideInvoiceNumberPost(params: {
   }
 
   const holder = live[0]
-  if (params.draft) {
-    const attemptedDraft = params.attemptedInvoiceNumber?.trim() || null
-    if (holder.status.toUpperCase() === 'DRAFT' && attemptedDraft === invoiceNumber) {
-      return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
-    }
-    return {
-      post: false,
-      code: 'NUMBER_HELD_BY_FOREIGN_DOCUMENT',
-      retryable: false,
-      reason:
-        withLedgerCheck(`Refusing to send the comparison draft ${invoiceNumber} for ${params.orderLabel}: the ledger already holds that number on a document IMS did not create for this attempt `
-        + `(${describeClaim(holder)}). It is a parallel-phase draft only (the other system's invoice is the real one): do NOT link that document to the order and do NOT post anything by hand. `
-        + 'Cancel this sync row, or void the document in the accounting system and re-queue.'),
-    }
-  }
   if (owned && owned === holder.invoiceId) {
     return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
   }

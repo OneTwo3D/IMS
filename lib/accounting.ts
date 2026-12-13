@@ -1586,9 +1586,12 @@ export async function queueAccountingSyncTx(
   // PARALLEL PHASE: while Xeroom owns the sales invoice, IMS may queue it, but only as a DRAFT under an IMS-prefixed number (admin switch, default OFF).
   // Asked AFTER the not-configured verdict, so a switched-off type or sync still queues nothing, and only when the hold would otherwise shadow it.
   let parallelDraft = false
+  // What the REAL invoice would have carried (the draft's shadow evidence is written from it, see createAccountingSyncLogRow).
+  let realInvoiceInputs: { payload: Record<string, unknown>; idempotencyKey: string | undefined; postingMode: typeof context.postingMode } | null = null
   if (params.type === 'SALES_INVOICE' && context.connector === 'xero' && params.referenceType === 'SalesOrder') {
     const draft = await (await import('@/lib/domain/accounting/parallel-draft-enqueue')).buildParallelDraftEnqueue(params)
     if (draft) {
+      realInvoiceInputs = { payload: params.payload, idempotencyKey: params.idempotencyKey, postingMode: context.postingMode }
       params = { ...params, payload: draft.payload, ...(draft.idempotencyKey !== undefined ? { idempotencyKey: draft.idempotencyKey } : {}) }
       context = { ...context, postingMode: 'draft' }
       parallelDraft = true
@@ -1642,11 +1645,19 @@ export async function queueAccountingSyncTx(
   // starting from zero on the day the other half lands.
   const { activeAccountingIdProvenance } = await import('@/lib/connectors/accounting-id-provenance')
   const { stampAccountingPayloadConnection, mintAccountingConnectionProvenanceColumn } = await import('@/lib/connectors/accounting-connection-provenance')
+  const idProvenance = await activeAccountingIdProvenance(context.connector)
   const payload = stampAccountingPayloadConnection({
     ...params.payload,
     _postingMode: context.postingMode,
     ...(params.idempotencyKey ? { _idempotencyKey: params.idempotencyKey } : {}),
-  }, await activeAccountingIdProvenance(context.connector))
+  }, idProvenance)
+  const draftShadowPayload = realInvoiceInputs
+    ? stampAccountingPayloadConnection({
+        ...realInvoiceInputs.payload,
+        _postingMode: realInvoiceInputs.postingMode,
+        ...(realInvoiceInputs.idempotencyKey ? { _idempotencyKey: realInvoiceInputs.idempotencyKey } : {}),
+      }, idProvenance)
+    : null
 
   // o3d-0m56: serialize this enqueue against the manual retry's read-then-reset for the same
   // document. Without it, a receipt registered here can appear (and fail) between the retry's
@@ -1800,7 +1811,7 @@ export async function queueAccountingSyncTx(
         // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
         // money-attempt-provenance.ts. A row created without it is never recycled again.
         ...stampingCustodyOnCreate(),
-      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true } : {}) })
+      }, { createInSavepoint: true, ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true, ...(draftShadowPayload ? { draftShadowPayload } : {}) } : {}) })
     // o3d-j625 r7: marked handled — posted by hand. Nothing written; not owed.
     //
     // o3d-j625 r18 (Codex round 17, HIGH 1): and a LIVE CLAIM is the other answer, which is NOT that. The

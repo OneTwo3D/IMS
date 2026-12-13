@@ -113,10 +113,13 @@ export async function queueXeroSync(params: {
   // PARALLEL PHASE (see lib/domain/accounting/parallel-draft-invoice.ts): while Xeroom owns the sales invoice, IMS may queue it only as an IMS-prefixed DRAFT, behind an
   // admin switch that is OFF by default. After the gate above, so a switched-off type or sync queues nothing; null (and so no change at all) in every other case.
   let parallelDraft = false
+  // What the REAL invoice would have carried (the draft's shadow evidence is written from it, see createAccountingSyncLogRow).
+  let realInvoiceInputs: { payload: Record<string, unknown>; idempotencyKey: string | undefined; postingMode: typeof postingMode } | null = null
   if (params.type === 'SALES_INVOICE' && params.referenceType === 'SalesOrder') {
     const { buildParallelDraftEnqueue } = await import('@/lib/domain/accounting/parallel-draft-enqueue')
     const draft = await buildParallelDraftEnqueue(params)
     if (draft) {
+      realInvoiceInputs = { payload: params.payload, idempotencyKey: params.idempotencyKey, postingMode }
       params = { ...params, payload: draft.payload, ...(draft.idempotencyKey !== undefined ? { idempotencyKey: draft.idempotencyKey } : {}) }
       postingMode = 'draft'
       parallelDraft = true
@@ -127,11 +130,19 @@ export async function queueXeroSync(params: {
   // it is the same kind of fact — something about the queueing, not about the document. Read here, at
   // enqueue, from the connection that resolved every id in the payload; the processor compares it
   // against the connection it is about to post to and refuses a mismatch before anything is sent.
+  const idProvenance = await activeAccountingIdProvenance('xero')
   const payload = stampAccountingPayloadConnection({
     ...params.payload,
     _postingMode: postingMode,
     ...(params.idempotencyKey ? { _idempotencyKey: params.idempotencyKey } : {}),
-  }, await activeAccountingIdProvenance('xero'))
+  }, idProvenance)
+  const draftShadowPayload = realInvoiceInputs
+    ? stampAccountingPayloadConnection({
+        ...realInvoiceInputs.payload,
+        _postingMode: realInvoiceInputs.postingMode,
+        ...(realInvoiceInputs.idempotencyKey ? { _idempotencyKey: realInvoiceInputs.idempotencyKey } : {}),
+      }, idProvenance)
+    : null
 
   try {
     let mirrorErrorMessage: string | null = null
@@ -269,7 +280,7 @@ export async function queueXeroSync(params: {
           // read this row's unset `remoteAttemptedAt` as proof no remote call ever left it — see
           // money-attempt-provenance.ts. A row created without it is never recycled again.
           ...stampingCustodyOnCreate(),
-        }, priorShadowSyncLogId || parallelDraft ? { ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true } : {}) } : undefined)
+        }, priorShadowSyncLogId || parallelDraft ? { ...(priorShadowSyncLogId ? { priorShadowSyncLogId } : {}), ...(parallelDraft ? { parallelDraftSwitchOn: true, ...(draftShadowPayload ? { draftShadowPayload } : {}) } : {}) } : undefined)
       } catch (error) {
         // Thrown before anything is written: the transaction is intact and commits as a no-op.
         if (!(error instanceof HeldShadowOccupiedError)) throw error

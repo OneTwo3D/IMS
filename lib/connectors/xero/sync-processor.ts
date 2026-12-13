@@ -40,6 +40,7 @@ import {
   namesADocument,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
+import { DRAFT_SWITCH_OFF_REASON } from '@/lib/connectors/xero/parallel-draft-retirement'
 import { logActivity, logActivityInTransaction, logActivityPersisted, redactActivityLogText, sanitizeActivityLogMetadata } from '@/lib/activity-log'
 import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 import { pushSalesInvoice, updateSalesInvoice, type BeforeRemoteWrite } from './invoices'
@@ -6420,8 +6421,29 @@ async function guardSalesInvoiceNumberOwnership(
     }
   }
 
+  // A parallel-phase DRAFT is adopted (updated in place) only with proof that the holder is this order's own draft: the ledger ids that draft rows of THIS order recorded (a retired or
+  // earlier draft row's document), and the order's reference for the lost-response case. An unreadable record refuses (fails closed), like every read above.
+  const isDraftRow = isParallelDraftSyncRow({ payload })
+  let draftOwnership: { ownDocumentIds: string[]; reference: string | null } | undefined
+  if (isDraftRow) {
+    try {
+      const siblings = referenceType === 'SalesOrder'
+        ? await db.accountingSyncLog.findMany({
+            where: { connector: XERO_CONNECTOR, type: 'SALES_INVOICE', referenceType, referenceId, externalTransactionId: { not: null } },
+            select: { externalTransactionId: true, payload: true },
+          })
+        : []
+      draftOwnership = {
+        ownDocumentIds: siblings.filter((row) => isParallelDraftSyncRow(row)).map((row) => row.externalTransactionId).filter((id): id is string => typeof id === 'string' && id !== ''),
+        reference: typeof payload.reference === 'string' ? payload.reference : null,
+      }
+    } catch (error) {
+      return { post: false, result: { success: false, error: `Could not read the draft rows of ${orderLabel} before the comparison-draft ownership check: ${String(error)}` } }
+    }
+  }
+
   const lookup = await lookupXeroInvoiceNumberClaim(invoiceNumber ?? '')
-  const decision = decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel, ...(isParallelDraftSyncRow({ payload }) ? { draft: true } : {}) })
+  const decision = decideInvoiceNumberPost({ invoiceNumber, lookup, ownedInvoiceId, attemptedInvoiceNumber, orderLabel, ...(isDraftRow ? { draft: true, ...(draftOwnership ? { draftOwnership } : {}) } : {}) })
 
   if (!decision.post) {
     await logActivity({
@@ -7724,6 +7746,21 @@ export async function processClaimedEntry(
   // to come before the first of them.
   // A parallel-phase DRAFT sales invoice is let through the hold only while the admin switch is ON NOW (the stamp on the row is only what it was queued under).
   const parallelDraftSwitchOn = type === 'SALES_INVOICE' && isParallelDraftPayload(payload) ? await parallelDraftSwitchNow() : false
+  // A stamped draft reaching the claim with the switch OFF is RETIRED (claim-fenced, CANCELLED, nothing sent), not shadowed into a dead letter: it is a comparison draft and nothing is owed
+  // (lib/connectors/xero/parallel-draft-retirement.ts holds the decision; its sweep retires the ones no drain ever claims).
+  if (type === 'SALES_INVOICE' && isParallelDraftSyncRow({ payload }) && !parallelDraftSwitchOn) {
+    const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId, claim: lease, reason: DRAFT_SWITCH_OFF_REASON }))
+    await logActivity({
+      entityType: 'SYSTEM',
+      action: 'xero_parallel_draft_retired_switch_off',
+      tag: 'accounting',
+      level: 'WARNING',
+      description: `${DRAFT_SWITCH_OFF_REASON} (sync row ${entryId}, ${referenceType} ${referenceId}${retired ? '' : '; not retired by this attempt: the row is no longer held by it'}).`,
+      metadata: { syncLogId: entryId, referenceType, referenceId, retired },
+      resolveUser: false,
+    }).catch(() => { /* logging must never turn a safe retirement into a failure */ })
+    return { success: true, skipped: true }
+  }
   const held = xeroProducerSeamVerdict({ connector: XERO_CONNECTOR, type, payload, parallelDraftSwitchOn, obligationAt: await xeroResolveObligationAt(db, { type, payload, connector: XERO_CONNECTOR, referenceType, referenceId }) })
   if (held.kind === 'shadow') {
     const message = producerHeldNotice({ connector: held.destination, reason: held.decision.reason, owner: held.decision.owner })

@@ -39,6 +39,8 @@ type SyncLogRow = {
   referenceId: string
   type: string
   status: string
+  /** Carries the parallel-phase draft stamp (_parallelDraft) in its payload. */
+  stamped?: boolean
   externalTransactionId?: string | null
   /** o3d-djemh: the ledger-standing columns. Absent = the connector's own writeback (CONFIRMED). */
   settlementBasis?: string | null
@@ -253,6 +255,8 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
           referenceId: string | { in: string[] }
           type: { in: string[] } | string
           status: { in: string[] }
+          /** The parallel-phase draft stamp filter: when present only rows carrying the stamp match. */
+          payload?: { path: string[]; equals: unknown }
         }
       }) => {
         const refs = typeof where.referenceId === 'string' ? [where.referenceId] : where.referenceId.in
@@ -263,7 +267,8 @@ function makeTx(store: Store, hooks: { afterRead?: () => void } = {}) {
             log.referenceType === where.referenceType &&
             refs.includes(log.referenceId) &&
             types.includes(log.type) &&
-            where.status.in.includes(log.status),
+            where.status.in.includes(log.status) &&
+            (where.payload === undefined || (log as { stamped?: boolean }).stamped === true),
         ).length
       },
       // The POSTED-invoice evidence read (o3d-y14 r2 finding 2). Filters on status AND on
@@ -665,6 +670,26 @@ test('a TERMINAL job does not block, and another order\'s job is not confused fo
   const result = await applyWcCouponCorrection(makeTx(store), entry)
 
   assert.deepEqual(result, { outcome: 'CORRECTED', posted: NO_LEDGER_DOCUMENTS, handoff: null, activityLogId: 'log-1' })
+})
+
+test('a queued parallel-phase DRAFT does not decline the correction, and a real queued invoice beside it still does', async () => {
+  const { applyWcCouponCorrection } = await load()
+  reset()
+  const draftOnly = makeStore({
+    syncLogs: [{ id: 'draft-1', referenceType: 'SalesOrder', referenceId: 'order-1', type: 'SALES_INVOICE', status: 'PENDING', stamped: true }],
+  })
+  const corrected = await applyWcCouponCorrection(makeTx(draftOnly), entry)
+  assert.equal(corrected.outcome, 'CORRECTED', 'a pending draft is a comparison document, not the order\'s invoice job')
+  reset()
+  const withReal = makeStore({
+    syncLogs: [
+      { id: 'draft-1', referenceType: 'SalesOrder', referenceId: 'order-1', type: 'SALES_INVOICE', status: 'PENDING', stamped: true },
+      { id: 'real-1', referenceType: 'SalesOrder', referenceId: 'order-1', type: 'SALES_INVOICE', status: 'PENDING' },
+    ],
+  })
+  const declined = await applyWcCouponCorrection(makeTx(withReal), entry)
+  assert.equal(declined.outcome === 'DECLINED' && declined.reason, 'LIVE_INVOICE_QUEUED')
+  assert.match(declined.outcome === 'DECLINED' ? declined.detail : '', /^1 unposted SALES_INVOICE job/, 'the draft is not counted')
 })
 
 test('the queue is never written to, only counted (o3d-5ct)', async () => {
