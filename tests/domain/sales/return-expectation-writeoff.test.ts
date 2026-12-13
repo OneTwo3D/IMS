@@ -82,3 +82,30 @@ test('tailValue prices the LAST units of a snapshot', () => {
   assert.equal(tailValue(entries, 2, 1).toFixed(2), '20.00', 'with one unit already written off the tail ends at unit 2 (the first unit of the 20 entry)')
   assert.equal(tailValue(entries, 1, 1).toFixed(2), '10.00')
 })
+
+test('M1: a restock-at-once booking takes only rows logged before the NEXT document of the order and product existed; a parcel logged after it is the document\'s (allocation follows the arrival)', () => {
+  const doc = [line('l1', 'r1', 20, 1)] // document created 20 days ago
+  const booking = { orderId: 'o1', refundId: 'r0', productId: 'p1', qty: '1', refundCreatedAt: day(40) }
+  // The parcel was logged 5 days ago, after the document existed: it proves the document, the booking takes nothing of it.
+  assert.equal(proven(doc, { inboxRows: [row('x', '1', 5)], bookings: [booking] }, 'l1'), '1')
+  // A row logged 30 days ago (after the refund, before the document) belongs to the booking: the document gets nothing.
+  assert.equal(proven(doc, { inboxRows: [row('x', '1', 30)], bookings: [booking] }, 'l1'), '0')
+  // Both rows: the booking takes the earlier one only; the later one proves the document.
+  assert.equal(proven(doc, { inboxRows: [row('a', '1', 30), row('b', '1', 5)], bookings: [booking] }, 'l1'), '1')
+  // A booking whose refund date is unknown keeps the old behaviour (no fence).
+  assert.equal(proven(doc, { inboxRows: [row('x', '1', 5)], bookings: [{ ...booking, refundCreatedAt: undefined }] }, 'l1'), '0')
+  // A document older than the booking's refund is not "the next document": it does not fence the booking.
+  assert.equal(proven([line('l1', 'r1', 50, 1)], { inboxRows: [row('x', '1', 5)], bookings: [booking] }, 'l1'), '0')
+})
+
+test('M2: a row resolved WITHOUT a restock (replaced, refunded only, inspected) before the document existed is not its proof; NEW, UNDER_REVIEW and QUARANTINED rows are never fenced', () => {
+  const doc = [line('l1', 'r1', 8, 1)]
+  for (const status of ['REPLACED', 'REFUNDED_ONLY', 'INSPECT']) {
+    assert.equal(proven(doc, { inboxRows: [row('a', '1', 20, { status, restockedAgeDays: 15 })], bookings: [] }, 'l1'), '0', `${status} resolved before the document existed`)
+    assert.equal(proven(doc, { inboxRows: [row('a', '1', 20, { status, restockedAgeDays: 3 })], bookings: [] }, 'l1'), '1', `${status} resolved after the document existed`)
+    assert.equal(proven(doc, { inboxRows: [row('a', '1', 20, { status })], bookings: [] }, 'l1'), '1', `${status} with no resolve time is not fenced`)
+  }
+  for (const status of ['NEW', 'UNDER_REVIEW', 'QUARANTINED']) {
+    assert.equal(proven(doc, { inboxRows: [row('a', '1', 20, { status, restockedAgeDays: 15 })], bookings: [] }, 'l1'), '1', `${status} is never fenced`)
+  }
+})

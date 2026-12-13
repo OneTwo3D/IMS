@@ -20,6 +20,7 @@
  * Pure parts first (no database), then the readers that gather the facts for them.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse'
 
 export const RESTOCK_WAREHOUSE_TYPE = 'RESTOCK' as const
@@ -64,7 +65,7 @@ export function physicalReturnProof(input: {
   return { proven: false, basis: null }
 }
 
-type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'>
+type ProofReader = Pick<Prisma.TransactionClient, 'warehouse' | 'wmsReturnsInbox'> & Partial<Pick<Prisma.TransactionClient, 'salesOrderRefund'>>
 
 /** Rule (c), the row filter: a returns-inbox row is a logged return when it is not erased and not dismissed. Every reader uses this. */
 export const LOGGED_WMS_RETURN_ROW_FILTER = { erasedAt: null, status: { not: 'DISMISSED' } } as const
@@ -97,6 +98,68 @@ export async function productsWithLoggedWmsReturn(
   return new Set(rows.flatMap((row) => (row.productId ? [row.productId] : [])))
 }
 
+/**
+ * Rule (c), QUANTITY-AWARE: how many units of each product does the Fulfillable return log still prove for the order, after the refunds that
+ * already drew on it? A logged return of 1 unit proves ONE refunded unit, not every later refunded unit of the product on the order.
+ *
+ * pool     = the quantity of the logged (non-erased, non-dismissed) returns-inbox rows for the order and product (a row with no quantity counts 1).
+ * released = the units of the order's OTHER earlier refunds of that product that claimed a return into a warehouse that does not prove by itself
+ *            (a refund booked into quarantine or a RESTOCK-type warehouse proves on its own booking and leaves the log alone). A refund draws on
+ *            the log whether or not it was offered to backorders, so the count is conservative: erring towards "not proven" only holds
+ *            backorders back, never releases goods that are not here.
+ * Returns max(0, pool - released) per product.
+ */
+export async function loggedWmsReturnUnitsAvailable(
+  client: ProofReader,
+  params: { orderId: string; productIds: readonly string[]; excludeRefundId?: string },
+): Promise<Map<string, Decimal>> {
+  const ids = [...new Set(params.productIds.filter(Boolean))]
+  const out = new Map<string, Decimal>()
+  if (ids.length === 0) return out
+  const rows = await client.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId: { in: ids }, ...LOGGED_WMS_RETURN_ROW_FILTER },
+    select: { productId: true, qty: true },
+  })
+  const pool = new Map<string, Decimal>()
+  for (const row of rows) {
+    if (!row.productId) continue
+    pool.set(row.productId, (pool.get(row.productId) ?? toDecimal(0)).add(row.qty == null ? toDecimal(1) : toDecimal(row.qty as DecimalInput)))
+  }
+  const released = new Map<string, Decimal>()
+  if (client.salesOrderRefund && pool.size > 0) {
+    const self = params.excludeRefundId
+      ? await client.salesOrderRefund.findUnique({ where: { id: params.excludeRefundId }, select: { createdAt: true } })
+      : null
+    const refunds = await client.salesOrderRefund.findMany({
+      where: {
+        orderId: params.orderId,
+        deletedAt: null,
+        returnWarehouseId: { not: null },
+        chargeback: false,
+        ...(params.excludeRefundId ? { id: { not: params.excludeRefundId } } : {}),
+        ...(self ? { createdAt: { lt: self.createdAt } } : {}),
+        lines: { some: { productId: { in: ids } } },
+      },
+      select: { returnWarehouseId: true, lines: { where: { productId: { in: ids } }, select: { productId: true, qty: true } } },
+    })
+    const warehouseIds = [...new Set(refunds.flatMap((refund) => (refund.returnWarehouseId ? [refund.returnWarehouseId] : [])))]
+    const warehouses = warehouseIds.length === 0 ? [] : await client.warehouse.findMany({ where: { id: { in: warehouseIds } }, select: { id: true, code: true, name: true, type: true } })
+    const provesItself = new Set(warehouses.filter((warehouse) => warehouseBookingProofBasis(warehouse) != null).map((warehouse) => warehouse.id))
+    for (const refund of refunds) {
+      if (!refund.returnWarehouseId || provesItself.has(refund.returnWarehouseId)) continue
+      for (const line of refund.lines) {
+        if (!line.productId) continue
+        released.set(line.productId, (released.get(line.productId) ?? toDecimal(0)).add(toDecimal(line.qty as DecimalInput)))
+      }
+    }
+  }
+  for (const [productId, total] of pool) {
+    const left = total.sub(released.get(productId) ?? toDecimal(0))
+    out.set(productId, left.gt(0) ? left : toDecimal(0))
+  }
+  return out
+}
+
 export type ReturnedProductsByProof = {
   /** Products whose return is proven, with why. */
   proven: Map<string, PhysicalReturnProofBasis>
@@ -110,7 +173,19 @@ export type ReturnedProductsByProof = {
  */
 export async function splitReturnedProductsByProof(
   client: ProofReader,
-  params: { orderId: string; warehouseId: string | null; productIds: readonly string[] },
+  params: {
+    orderId: string
+    warehouseId: string | null
+    productIds: readonly string[]
+    /**
+     * The units this refund returns, per product. When given, rule (c) is quantity-aware: a product is proven by the log only when the logged
+     * units not already drawn on by earlier refunds cover them (loggedWmsReturnUnitsAvailable). A booking into a proof warehouse proves
+     * the whole product on its own. Absent: any logged row proves the product (the old, presence-only reading).
+     */
+    quantities?: ReadonlyMap<string, DecimalInput>
+    /** The refund being judged, so it does not count its own units against the log. */
+    refundId?: string
+  },
 ): Promise<ReturnedProductsByProof> {
   const productIds = [...new Set(params.productIds.filter(Boolean))]
   const proven = new Map<string, PhysicalReturnProofBasis>()
@@ -120,7 +195,19 @@ export async function splitReturnedProductsByProof(
     ? await client.warehouse.findUnique({ where: { id: params.warehouseId }, select: { code: true, name: true, type: true } })
     : null
   const bookingBasis = warehouse ? warehouseBookingProofBasis(warehouse) : null
-  const wmsLogged = bookingBasis ? new Set<string>() : await productsWithLoggedWmsReturn(client, { orderId: params.orderId, productIds })
+  let wmsLogged = new Set<string>()
+  if (!bookingBasis) {
+    if (params.quantities) {
+      const available = await loggedWmsReturnUnitsAvailable(client, { orderId: params.orderId, productIds, excludeRefundId: params.refundId })
+      wmsLogged = new Set(productIds.filter((productId) => {
+        const units = available.get(productId) ?? toDecimal(0)
+        const wanted = toDecimal(params.quantities?.get(productId) ?? 0)
+        return units.gt(0) && units.gte(wanted)
+      }))
+    } else {
+      wmsLogged = await productsWithLoggedWmsReturn(client, { orderId: params.orderId, productIds })
+    }
+  }
 
   const unproven: string[] = []
   for (const productId of productIds) {

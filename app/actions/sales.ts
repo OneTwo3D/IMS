@@ -4325,6 +4325,8 @@ export async function createRefund(
         orderRef: refundResult.refundOrderRef,
         warehouseId: returnWarehouseId,
         productIds: uniqueReturnedIds,
+        quantities: refundResult.returnedRows.reduce((acc, row) => acc.set(row.productId, (acc.get(row.productId) ?? 0) + Number(row.qty)), new Map<string, number>()),
+        refundId: refundResult.createdRefund.id,
         referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
       })
       try {

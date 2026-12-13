@@ -19,11 +19,14 @@ export async function allocateBackordersForRefundReturn(params: {
   orderRef: string
   warehouseId: string | null
   productIds: readonly string[]
+  /** The units the refund returns per product, and the refund itself: with them the logged-return proof is quantity-aware (see physical-return-proof.ts). */
+  quantities?: ReadonlyMap<string, number | string>
+  refundId?: string
   referenceLabel: string
 }): Promise<{ allocatedFor: string[]; held: string[] }> {
   const outcome = { allocatedFor: [] as string[], held: [] as string[] }
   try {
-    const split = await splitReturnedProductsByProof(db, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds })
+    const split = await splitReturnedProductsByProof(db, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds, quantities: params.quantities, refundId: params.refundId })
     outcome.held = split.unproven
     outcome.allocatedFor = [...split.proven.keys()]
     if (split.unproven.length > 0) {

@@ -30,6 +30,9 @@ async function load() {
   return { db: db as Any, Prisma, proof, alloc }
 }
 
+const alloc_run = (env: Awaited<ReturnType<typeof load>>, fx: { orderId: string; standard: string; pA: string }, refundId: string, qty: number) =>
+  env.alloc.allocateBackordersForRefundReturn({ orderId: fx.orderId, orderRef: 'PRF', warehouseId: fx.standard, productIds: [fx.pA], quantities: new Map([[fx.pA, qty]]), refundId, referenceLabel: 'test' })
+
 async function seed(env: Awaited<ReturnType<typeof load>>) {
   const { db, Prisma } = env
   const D = (v: string) => new Prisma.Decimal(v)
@@ -52,6 +55,8 @@ type Fx = Awaited<ReturnType<typeof seed>>
 
 async function cleanup(env: Awaited<ReturnType<typeof load>>, fx: Fx) {
   const { db } = env
+  await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } })
+  await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } })
   await db.wmsReturnsInbox.deleteMany({ where: { orderId: fx.orderId } })
   await db.activityLog.deleteMany({ where: { entityId: fx.orderId } })
   await db.salesOrder.deleteMany({ where: { id: fx.orderId } })
@@ -122,4 +127,37 @@ test('[db] backorder allocation after a refund return ignores unproven products 
   const mixed = await run(fx.standard, [fx.pA, fx.pB])
   assert.deepEqual(mixed, { allocatedFor: [fx.pB], held: [fx.pA] })
   assert.deepEqual(allocatorCalls, [[fx.pB]])
+})
+
+test('[db] QUANTITY-AWARE: one logged return of 1 unit proves ONE refunded unit; the next refund of the same product on the order is not proven by it', { skip }, async (t) => {
+  const env = await load()
+  const fx = await seed(env)
+  t.after(() => cleanup(env, fx))
+  const { db, proof, Prisma } = env
+  const D = (v: string) => new Prisma.Decimal(v)
+  const mkRefund = (n: string, warehouseId: string, qty: string, createdAt: Date) => db.salesOrderRefund.create({
+    data: { orderId: fx.orderId, creditNoteNumber: `CN-PRF-${n}-${fx.sfx}`, totalForeign: D('10'), totalBase: D('10'), returnWarehouseId: warehouseId, createdAt, lines: { create: [{ productId: fx.pA, description: 'line', qty: D(qty), unitPriceBase: D('10'), totalBase: D('10') }] } },
+    select: { id: true },
+  })
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-q1`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
+  const r1 = await mkRefund('1', fx.standard, '1', new Date('2026-12-01T10:00:00Z'))
+  const r2 = await mkRefund('2', fx.standard, '1', new Date('2026-12-02T10:00:00Z'))
+  const judge = (refundId: string, qty: number, warehouseId = fx.standard) => proof.splitReturnedProductsByProof(db, { orderId: fx.orderId, warehouseId, productIds: [fx.pA], quantities: new Map([[fx.pA, qty]]), refundId })
+
+  assert.deepEqual((await judge(r1.id, 1)).unproven, [], 'the logged unit covers the first refunded unit')
+  assert.deepEqual((await judge(r2.id, 1)).unproven, [fx.pA], 'the same logged unit is not proof again for the later refund')
+  assert.deepEqual((await judge(r1.id, 2)).unproven, [fx.pA], 'two refunded units, one logged')
+  assert.equal((await judge(r2.id, 1, fx.quarantine)).proven.get(fx.pA), 'quarantine_booking', 'a quarantine booking proves on its own')
+
+  // End to end through the backorder allocation: the later refund is held while only one unit is logged.
+  allocatorCalls.length = 0
+  const held = await alloc_run(env, fx, r2.id, 1)
+  assert.deepEqual(held, { allocatedFor: [], held: [fx.pA] })
+  assert.equal(allocatorCalls.length, 0)
+
+  // A second logged unit covers the later refund; a refund booked into quarantine leaves the log alone.
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `prf-${fx.sfx}-q2`, orderId: fx.orderId, productId: fx.pA, qty: 1 } })
+  assert.deepEqual((await judge(r2.id, 1)).unproven, [])
+  await db.salesOrderRefund.update({ where: { id: r1.id }, data: { returnWarehouseId: fx.quarantine } })
+  assert.deepEqual((await judge(r2.id, 2)).unproven, [], 'r1 was proven by its own quarantine booking: both logged units are free for r2')
 })
