@@ -492,17 +492,20 @@ What changes:
   (what is still owed to the customer on the order, the units counted as shipped, and the cost layer's returned quantity) now counts **only the
   units proven back**, up to the refunded quantity. The refund's quantity or its return warehouse alone no longer counts. Units not yet proven are
   treated as before: they are not returned goods.
-- **How many units a logged return proves.** A logged Fulfillable return proves as many units as it names. One logged unit proves **one** refunded
-  unit, not every later refunded unit of that product on the order: refunds that already drew on the logged return use it up, and a later refund is
-  held (no backorder allocation) until enough logged units cover it. A refund booked into a quarantine or Restock-type warehouse proves itself and
-  does not use up the log. The count is in component units: a kit refund uses up its components, and a refund of units that never shipped (so nothing
-  came back) uses up nothing. An earlier refund that went **in transit** books nothing itself, but its return document claims the logged parcels first (its
-  units, less any written off), so after the returns-in-transit switch is turned off a later restock-at-once refund is not proven by a parcel that
-  belongs to the earlier return. This holds even where the earlier return was aimed at a quarantine or Restock warehouse: nothing is booked until the parcel
-  arrives, and the arrival can be restocked into any warehouse, so only a refund that restocked **at once** into such a warehouse proves itself. A return
-  document that has been fully received keeps holding only while the restocked returns inbox row it came from still exists; if that row is erased or
-  dismissed, the document stops holding later refunds. A returns inbox row that a refund **adopted** is that refund's parcel and is never available to
-  another refund. The same quantity-aware check applies when a refund's accounting is retried.
+- **How many units a logged return proves, and whose parcel it is.** A logged Fulfillable return proves as many units as it names, and **one parcel
+  never proves two refunds**. For each order and product IMS shares the logged parcels out to the refunds that could claim them, in one fixed order
+  (oldest first), and the backorder release, the Returns in transit panel and write-off, and the restock of a returned parcel from the returns inbox all
+  read that same sharing, so they cannot disagree about who owns a parcel. A refund is proven only by the parcels shared to it, or by its **own booking
+  into a quarantine or Restock-type warehouse**. Such a booking still **uses up a parcel** if one is logged for it, so that parcel cannot also prove
+  another refund (and the other refund is held until its own parcel is logged). The claimants are: every refund that restocked **at once** (whatever
+  warehouse it booked into), and every return document's open and received units (its units less any written off, whatever warehouse the refund
+  was aimed at: an in-transit refund books nothing itself, and its arrival can be restocked into any warehouse). The count is in component units: a
+  kit refund uses up its components, and a refund of units that never shipped uses up nothing. A received return document keeps claiming only the
+  restocked returns inbox rows that still exist: if they are **erased** (a personal-data erasure removes every row of the order), the document stops
+  holding later refunds. A restocked row cannot be dismissed. A returns inbox row that a refund **adopted** is that refund's parcel and is never
+  available to another refund. When a parcel is restocked from the returns inbox it clears only the return document units that parcel was shared to;
+  a parcel shared to an earlier refund that restocked at once clears no document. The same check applies when a refund's accounting is retried. When
+  in doubt IMS holds: an unclaimed parcel proves nothing, and a claim with no parcel stays unproven.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it, and a retry of that earlier refund's accounting cannot use it either. A returns inbox row
   an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.

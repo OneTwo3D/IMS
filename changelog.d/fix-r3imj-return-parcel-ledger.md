@@ -1,0 +1,8 @@
+### One claim model for logged return parcels: a parcel proves one refund, whichever reader asks (sales)
+- The backorder release, the Returns in transit panel and write-off, and the arrival of a parcel (restock from the returns inbox) now read ONE shared sharing-out of the logged parcels per order and product. Parcels are shared to claimants oldest first: every refund that restocked at once (whatever warehouse) and every return document's open and received units. A refund is proven only by the parcels shared to it, or by its own booking into a quarantine or Restock-type warehouse.
+- A restock-at-once refund booked into quarantine or a Restock warehouse still uses up its own logged parcel, so that parcel no longer proves a second refund booked into an ordinary warehouse (possible with the returns-in-transit switch off).
+- Restocking a parcel no longer clears a return document that the parcel proves another refund for: the arrival clears only the document units the parcel was shared to.
+- The backorder release for a refund is judged under the order lock, the same lock the restock holds.
+- A logged return row with no quantity proves nothing (the backorder release used to count it as one unit).
+- Help: a restocked returns inbox row cannot be dismissed; only erasure (which removes every row of the order) releases a received document's claim.
+- Tests: real-database cases for every sequence the reviews found (both switch states and switched over mid-order, kits, partial receipts, write-offs, erasure, adopted rows), a property test over random orderings asserting no parcel unit is counted twice and the three readers agree, a pure ledger test, and an in-memory double that honours every where clause.

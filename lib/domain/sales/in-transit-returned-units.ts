@@ -10,7 +10,7 @@ import { LINE_ORDER, LINE_SELECT, loadProof, type Client, type LineRow } from '@
  * (2026-12-12): a unit is back only when it is booked into a quarantine or RESTOCK-type warehouse, or a non-dismissed Fulfillable return is logged for it.
  *
  * For a document line that is: the units the arrival already restocked (qtyReceived) plus the outstanding units the shared proof allocation
- * (return-expectation-writeoff.ts allocateProofToLines, the one the panel, the write-off and the arrival use) has proven back. Written-off
+ * (return-expectation-writeoff.ts loadProof, which reads the shared parcel ledger the backorder gate and the arrival read too) has proven back. Written-off
  * units never came back and so count for nothing.
  *
  * Returns units per `refundId|productId` (the key `refundProductKey` builds), for the given refunds only.

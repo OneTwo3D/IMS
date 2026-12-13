@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { splitReturnedProductsByProof } from '@/lib/domain/inventory/physical-return-proof'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 
 /**
@@ -20,13 +21,18 @@ export async function allocateBackordersForRefundReturn(params: {
   warehouseId: string | null
   productIds: readonly string[]
   /** The units the refund returns per product, and the refund itself: with them the logged-return proof is quantity-aware (see physical-return-proof.ts). */
-  quantities?: ReadonlyMap<string, number | string>
-  refundId?: string
+  quantities: ReadonlyMap<string, number | string>
+  refundId: string
   referenceLabel: string
 }): Promise<{ allocatedFor: string[]; held: string[] }> {
   const outcome = { allocatedFor: [] as string[], held: [] as string[] }
   try {
-    const split = await splitReturnedProductsByProof(db, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds, quantities: params.quantities, refundId: params.refundId })
+    // The verdict is read UNDER THE ORDER LOCK, the same lock the arrival (a returns-inbox restock) holds while it clears documents, so the two never
+    // read the parcel ledger half-way through each other's write.
+    const split = await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, params.orderId)
+      return splitReturnedProductsByProof(tx, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds, quantities: params.quantities, refundId: params.refundId })
+    })
     outcome.held = split.unproven
     outcome.allocatedFor = [...split.proven.keys()]
     if (split.unproven.length > 0) {

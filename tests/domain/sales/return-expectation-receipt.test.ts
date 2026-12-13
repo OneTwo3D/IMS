@@ -9,6 +9,24 @@ import { Prisma } from '../../../app/generated/prisma/client'
  */
 
 const queued: Array<Record<string, unknown>> = []
+// This file covers the journal and hold logic of the arrival, not WHICH parcel proves WHICH refund (tests/domain/inventory/return-parcel-ledger.test.ts and
+// tests/db/return-parcel-ledger.test.ts do): the ledger double says the arriving parcel, whatever its id, was assigned every open unit.
+const ledgerLines: { current: Array<{ id: string; qty: Prisma.Decimal; qty_received: Prisma.Decimal; qty_written_off: Prisma.Decimal }> } = { current: [] }
+class AnyParcel extends Map<string, Prisma.Decimal> {
+  constructor(private readonly units: Prisma.Decimal) { super() }
+  override get() { return this.units }
+}
+mock.module('@/lib/domain/inventory/return-parcel-ledger', {
+  namedExports: {
+    loadReturnParcelLedger: async () => {
+      const documents = new Map(ledgerLines.current.map((l) => {
+        const open = l.qty.sub(l.qty_received).sub(l.qty_written_off)
+        return [l.id, { open, byParcel: new AnyParcel(open) }]
+      }))
+      return { documents, documentOrder: ledgerLines.current.map((l) => l.id) }
+    },
+  },
+})
 const subledger: Array<Record<string, unknown>> = []
 let enqueueAnswer: { queued: boolean; reason?: string } = { queued: true }
 let accounts = { inventoryAccount: '630', transitAccount: '840' }
@@ -94,6 +112,7 @@ function fakeTx(
   const updates: Array<Record<string, unknown>> = []
   const logs: Array<Record<string, unknown>> = []
   const open = () => lines.filter((l) => l.qty.gt(l.qty_received.add(l.qty_written_off)))
+  ledgerLines.current = lines
   const tx = {
     $queryRaw: async () => open().map((l) => ({ line_id: l.id, expectation_id: l.expectation_id, qty: l.qty, qty_received: l.qty_received, qty_written_off: l.qty_written_off, cost_snapshot: l.cost_snapshot, valued: l.valued ?? true })),
     returnExpectationLine: {

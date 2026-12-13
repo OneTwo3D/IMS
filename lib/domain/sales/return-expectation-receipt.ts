@@ -19,6 +19,7 @@ import { compareDecimal, roundQuantity, subtractMoney, toDecimal, type Decimal, 
 import { deriveReturnExpectationStatus } from '@/lib/domain/workflows/return-expectation-state'
 import type { ReturnExpectationCostEntry } from '@/lib/domain/sales/return-expectation-plan'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
+import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
 import { postReturnWriteOffJournalTx } from '@/lib/domain/sales/return-expectation-writeoff-journal'
 
 /**
@@ -29,7 +30,9 @@ import { postReturnWriteOffJournalTx } from '@/lib/domain/sales/return-expectati
  * lines the arrival clears, how much, at what cost) and the in-transaction writer; the stock movement itself is
  * booked by the caller through the existing return-inbound writer so it is one code path.
  *
- * MATCHING. By order and product, oldest refund first, line by line. An arrival that exceeds what is outstanding
+ * MATCHING. By order and product, oldest refund first, line by line, but only the units the SHARED PARCEL LEDGER (lib/domain/inventory/return-parcel-ledger.ts)
+ * assigned to THIS parcel: the panel, the write-off and the backorder gate read the same ledger, so one parcel never clears a document that it
+ * already proves another refund for. An arrival that exceeds what is outstanding
  * leaves a remainder that the caller books as a plain restock (the operator's decision, as before); an arrival with
  * nothing outstanding matches nothing. Only a VALUED document is usable: an unvalued one is still waiting for its
  * accounting staging, and receiving against it would book stock at a cost nobody has fixed yet.
@@ -52,6 +55,11 @@ export type ReceiptLineCandidate = {
   costSnapshot: unknown
   /** False while the refund's accounting staging has not valued the document yet. */
   valued: boolean
+  /**
+   * The units of this line the shared parcel ledger assigned to THE ARRIVING PARCEL (return-parcel-ledger.ts). The arrival clears no more than this:
+   * a parcel the ledger gave to another claimant (an earlier restock-at-once refund, or an older document) clears nothing here. Absent: no cap.
+   */
+  allowed?: DecimalInput
 }
 
 export type ReceiptChunk = {
@@ -153,7 +161,8 @@ export function planReturnReceipt(qty: DecimalInput, candidates: readonly Receip
   const chunks: ReceiptChunk[] = []
   for (const candidate of candidates) {
     if (compareDecimal(remaining, 0) <= 0) break
-    const outstanding = subtractMoney(subtractMoney(candidate.qty, candidate.qtyReceived), candidate.qtyWrittenOff)
+    const outstandingUncapped = subtractMoney(subtractMoney(candidate.qty, candidate.qtyReceived), candidate.qtyWrittenOff)
+    const outstanding = candidate.allowed == null || outstandingUncapped.lt(toDecimal(candidate.allowed)) ? outstandingUncapped : toDecimal(candidate.allowed)
     if (compareDecimal(outstanding, 0) <= 0) continue
     // Oldest first, valued or not: an unvalued document that would take units holds the whole arrival.
     if (!candidate.valued) return { chunks: [], remainder: roundQuantity(qty, 6), awaitingValuation: true }
@@ -235,7 +244,7 @@ export async function receiveReturnAgainstExpectationsTx(
     accounting: ReceiptAccounting
   },
 ): Promise<ReceiveAgainstExpectationsResult> {
-  const candidates = await tx.$queryRaw<Candidate[]>(Prisma.sql`
+  const openLines = await tx.$queryRaw<Candidate[]>(Prisma.sql`
     SELECT l.id AS line_id, l.expectation_id, l.qty, l.qty_received, l.qty_written_off, l.cost_snapshot, (e.valued_at IS NOT NULL) AS valued
       FROM return_expectation_lines l
       JOIN return_expectations e ON e.id = l.expectation_id
@@ -245,7 +254,14 @@ export async function receiveReturnAgainstExpectationsTx(
        AND l.qty > l.qty_received + l.qty_written_off
      ORDER BY e.created_at ASC, e.id ASC, l.created_at ASC, l.id ASC
        FOR UPDATE OF l`)
+  // THE SHARED LEDGER decides which of these lines THIS parcel clears (return-parcel-ledger.ts): a parcel that stands behind an earlier restock-at-once
+  // refund's booking, or behind an older document, clears nothing here, so the arrival, the panel and the backorder gate can never give one parcel to two
+  // refunds. A parcel the ledger does not know (erased, dismissed, adopted, not on this order) clears nothing: the units are booked as a plain restock.
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId] })
+  const ledgerRank = new Map(ledger.documentOrder.map((lineId, index) => [lineId, index]))
+  const candidates = [...openLines].sort((a, b) => (ledgerRank.get(a.line_id) ?? Number.MAX_SAFE_INTEGER) - (ledgerRank.get(b.line_id) ?? Number.MAX_SAFE_INTEGER))
   const plan = planReturnReceipt(params.qty, candidates.map((row) => ({
+    allowed: ledger.documents.get(row.line_id)?.byParcel.get(params.inboxId) ?? toDecimal(0),
     lineId: row.line_id,
     expectationId: row.expectation_id,
     qty: row.qty,
