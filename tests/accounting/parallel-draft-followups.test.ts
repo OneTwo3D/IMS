@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 
-import { buildParallelDraftPayload } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { buildParallelDraftPayload, collectOwnDraftDocumentIds } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { decideInvoiceNumberPost } from '@/lib/domain/accounting/invoice-number-ownership'
 import { PRODUCER_HOLD_ENFORCED_ENV } from '@/lib/security/producer-disposition-constants'
 import { OUTBOUND_GRANT_ENV } from '@/lib/security/outbound-write-hold-constants'
@@ -99,10 +99,25 @@ test('a voided draft document is a refusal that says to cancel the row, never "v
   }
 })
 
+test('the ownership set holds ONLY stamped draft rows\' document ids: a real invoice sibling\'s id is never in it', () => {
+  const real = realPayload()
+  const ids = collectOwnDraftDocumentIds([
+    { externalTransactionId: 'draft-doc-1', payload: draftOf(real) },
+    { externalTransactionId: 'real-doc', payload: real },
+    { externalTransactionId: 'compacted-real-doc', payload: {} },
+    { externalTransactionId: null, payload: draftOf(real) },
+    { externalTransactionId: '', payload: draftOf(real) },
+    { externalTransactionId: 'draft-doc-2', payload: draftOf(real) },
+  ])
+  assert.deepEqual(ids, ['draft-doc-1', 'draft-doc-2'], 'same order as the rows, drafts only')
+  // and fed to the decision, the real invoice\'s document is refused even though it carries the order's reference
+  assert.equal(decide({ lookup: lookup([claim({ invoiceId: 'real-doc', reference: undefined })]), draftOwnership: { ownDocumentIds: ids, reference: 'WC-12345' } }).post, false)
+})
+
 test('the processor reads the order\'s own draft documents and the order reference, and passes them to the decision (source guard)', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   assert.match(src, /type: 'SALES_INVOICE', referenceType, referenceId, externalTransactionId: \{ not: null \}/)
-  assert.match(src, /draftOwnership = \{\n\s+ownDocumentIds:/)
+  assert.match(src, /draftOwnership = \{\n\s+ownDocumentIds: collectOwnDraftDocumentIds\(siblings\)/)
 })
 
 // ---- 4/5. the draft shadow digest is the switch-OFF digest, and its failure is not silent ----------------------------------------------------------
@@ -121,7 +136,7 @@ const rowFor = (payload: Record<string, unknown>) => ({ connector: 'xero', type:
 const draftOf = (real: Record<string, unknown>) => ({ ...buildParallelDraftPayload(real, 'IMS-')!, _idempotencyKey: 'k-12345:parallel-draft' })
 
 type Upsert = { values: unknown[] }
-function recordingClient(shadowTable: 'ok' | 'fails' = 'ok') {
+function recordingClient(shadowTable: 'ok' | 'fails' = 'ok', erased = false) {
   const upserts: Upsert[] = []
   const creates: Array<Record<string, unknown>> = []
   const client = {
@@ -131,7 +146,7 @@ function recordingClient(shadowTable: 'ok' | 'fails' = 'ok') {
       findMany: async () => [],
     },
     accountingPostingRefusal: { findUnique: async () => null },
-    salesOrder: { findUnique: async () => null, findFirst: async () => null },
+    salesOrder: { findUnique: async () => (erased ? { erasedAt: new Date('2026-12-01T00:00:00Z'), customer: null } : null), findFirst: async () => null },
     $queryRaw: async (query: { strings?: readonly string[]; values: unknown[] }) => {
       const text = (query.strings ?? []).join('?')
       if (!text.includes('outbound_shadow_writes')) return []
@@ -189,6 +204,56 @@ test('a draft whose evidence record cannot be written is NOT queued as a draft: 
   })
 })
 
+// ---- the erasure gate on the draft's shadow payload ----------------------------------------------------------------------------------------------------
+
+const CONTACT = { contactName: 'Erin Erased', contactEmail: 'erin.erased@example.com' }
+const mentionsContact = (value: unknown) => /Erin Erased|erin\.erased@example\.com/.test(JSON.stringify(value))
+
+test('ERASED order: the draft\'s shadow digest equals the switch-OFF digest (both scrubbed), and neither carries the contact', async () => {
+  await withGrant(async () => {
+    const { createAccountingSyncLogRow } = await primitive()
+    const real = { ...realPayload(), ...CONTACT }
+    const off = recordingClient('ok', true)
+    const baseline = await createAccountingSyncLogRow(off.client as never, rowFor(real) as never)
+    assert.ok(baseline.shadowed)
+    assert.equal(mentionsContact(off.upserts[0].values), false, 'control: the switch-OFF shadow of an erased order carries no contact')
+
+    const on = recordingClient('ok', true)
+    const result = await createAccountingSyncLogRow(on.client as never, rowFor({ ...draftOf(real), ...CONTACT }) as never, { parallelDraftSwitchOn: true, draftShadowPayload: real })
+    assert.ok(result.row)
+    assert.equal(on.upserts.length, 1)
+    assert.equal(mentionsContact(on.upserts[0].values), false, 'the draft\'s evidence record carries no contact either')
+    assert.equal(mentionsContact(on.creates[0].payload), false, 'nor does the draft row')
+    assert.deepEqual(on.upserts[0].values, off.upserts[0].values, 'erased order: one digest, not two')
+  })
+})
+
+test('ERASED order, evidence write fails: the fallback HELD_SHADOW row never stores the erased contact\'s name or email', async () => {
+  await withGrant(async () => {
+    const { createAccountingSyncLogRow } = await primitive()
+    const real = { ...realPayload(), ...CONTACT }
+    const failing = recordingClient('fails', true)
+    const result = await createAccountingSyncLogRow(failing.client as never, rowFor({ ...draftOf(real), ...CONTACT }) as never, { parallelDraftSwitchOn: true, draftShadowPayload: real })
+    assert.equal(result.row, null)
+    assert.equal(failing.creates.length, 1)
+    assert.equal(failing.creates[0].settlementBasis, 'HELD_SHADOW')
+    assert.equal(mentionsContact(failing.creates[0]), false, JSON.stringify(failing.creates[0].payload))
+    assert.equal((failing.creates[0].payload as Record<string, unknown>).contactEmail, undefined)
+  })
+})
+
+test('control: a NOT-erased order digests differently from the erased one (the gate is what makes them equal)', async () => {
+  await withGrant(async () => {
+    const { createAccountingSyncLogRow } = await primitive()
+    const real = { ...realPayload(), ...CONTACT }
+    const erased = recordingClient('ok', true)
+    const open = recordingClient('ok', false)
+    await createAccountingSyncLogRow(erased.client as never, rowFor({ ...draftOf(real), ...CONTACT }) as never, { parallelDraftSwitchOn: true, draftShadowPayload: real })
+    await createAccountingSyncLogRow(open.client as never, rowFor({ ...draftOf(real), ...CONTACT }) as never, { parallelDraftSwitchOn: true, draftShadowPayload: real })
+    assert.notDeepEqual(open.upserts[0].values, erased.upserts[0].values)
+  })
+})
+
 test('a draft enqueued without the real payload is refused rather than queued without evidence', async () => {
   await withGrant(async () => {
     const { createAccountingSyncLogRow } = await primitive()
@@ -241,51 +306,167 @@ test('the senders and the sweep read the switch fresh, never the memo (source gu
 
 // ---- 7. pending drafts when the switch is turned OFF ---------------------------------------------------------------------------------------------------
 
-test('with the switch OFF a PENDING draft is retired (CANCELLED, job closed, one warning); a real invoice row and a switch-ON run are left alone', async () => {
+type SweepRow = {
+  id: string; referenceId: string; payload: Record<string, unknown>; status: string; processingStartedAt: Date | null
+  remoteAttemptedAt: Date | null; retryCount: number; attemptRevision: number; externalTransactionId: string | null; abandonedBeforeRemoteCall?: boolean; errorMessage?: string
+}
+/** A where evaluator for the keys the sweep uses, so a where that is wrong or missing changes what the double returns / updates. */
+function matches(row: Record<string, unknown>, where: Record<string, unknown>): boolean {
+  return Object.entries(where).every(([key, want]) => {
+    if (key === 'OR') return (want as Array<Record<string, unknown>>).some((branch) => matches(row, branch))
+    if (key === 'payload') return true // the JSON-path stamp filter is applied in memory by the sweep as well (isParallelDraftSyncRow)
+    const have = row[key]
+    if (want === null) return have == null
+    if (want instanceof Date) return have instanceof Date && have.getTime() === want.getTime()
+    if (typeof want === 'object') {
+      const w = want as { lt?: Date; in?: unknown[] }
+      if (w.lt) return have instanceof Date && have.getTime() < w.lt.getTime()
+      if (w.in) return w.in.includes(have)
+      throw new Error(`unsupported where operator on ${key}`)
+    }
+    return have === want
+  })
+}
+
+test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING drafts, fences on the attempt state it read, and leaves everything else', async () => {
   const { db } = await import('@/lib/db')
   const sweep = await import('@/lib/connectors/xero/parallel-draft-retirement')
   const real = realPayload()
-  const rows = [
-    { id: 'draft-fresh', referenceId: 'order-1', payload: draftOf(real), remoteAttemptedAt: null, retryCount: 0 },
-    { id: 'draft-tried', referenceId: 'order-2', payload: draftOf(real), remoteAttemptedAt: new Date(), retryCount: 1 },
-    { id: 'real-row', referenceId: 'order-3', payload: real, remoteAttemptedAt: null, retryCount: 0 },
+  const base = { connector: 'xero', type: 'SALES_INVOICE', remoteAttemptedAt: null, retryCount: 0, attemptRevision: 0, externalTransactionId: null, processingStartedAt: null }
+  const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000)
+  const rows: SweepRow[] = [
+    { ...base, id: 'draft-fresh', referenceId: 'order-1', payload: draftOf(real), status: 'PENDING' },
+    { ...base, id: 'draft-tried', referenceId: 'order-2', payload: draftOf(real), status: 'PENDING', remoteAttemptedAt: new Date(), retryCount: 1 },
+    { ...base, id: 'real-row', referenceId: 'order-3', payload: real, status: 'PENDING' },
+    { ...base, id: 'draft-claimed', referenceId: 'order-4', payload: draftOf(real), status: 'PROCESSING', processingStartedAt: new Date() },
+    { ...base, id: 'draft-stale', referenceId: 'order-5', payload: draftOf(real), status: 'PROCESSING', processingStartedAt: hoursAgo(2) },
+    { ...base, id: 'draft-posted', referenceId: 'order-6', payload: draftOf(real), status: 'PENDING', externalTransactionId: 'doc-9' },
+    { ...base, id: 'draft-moved', referenceId: 'order-7', payload: draftOf(real), status: 'PENDING' },
   ]
-  const updates: Array<{ id: string; data: Record<string, unknown> }> = []
+  const wheres: Array<Record<string, unknown>> = []
   const jobs: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }> = []
   const target = db as unknown as { accountingSyncLog: Record<string, unknown>; integrationOutbox: Record<string, unknown>; $transaction: unknown }
   const saved = { log: target.accountingSyncLog, outbox: target.integrationOutbox, tx: target.$transaction }
   const tx = {
-    accountingSyncLog: { updateMany: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => { updates.push({ id: where.id, data }); return { count: where.id === 'draft-moved' ? 0 : 1 } } },
+    accountingSyncLog: {
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        const hit = rows.filter((row) => matches(row as never, where))
+        for (const row of hit) Object.assign(row, data)
+        return { count: hit.length }
+      },
+    },
     integrationOutbox: { updateMany: async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => { jobs.push(args); return { count: 1 } } },
   }
-  target.accountingSyncLog = { findMany: async () => rows }
+  target.accountingSyncLog = {
+    findMany: async ({ where }: { where: Record<string, unknown> }) => {
+      wheres.push(where)
+      const snapshot = rows.filter((row) => matches(row as never, where)).map((row) => ({ ...row }))
+      // between the snapshot and the compare-and-set a worker attempts the row that was read as never attempted
+      Object.assign(rows.find((row) => row.id === 'draft-moved')!, { remoteAttemptedAt: new Date(), retryCount: 1, attemptRevision: 1 })
+      return snapshot
+    },
+  }
   target.$transaction = async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)
+  const rowOf = (id: string) => rows.find((row) => row.id === id)!
   try {
     sweep.resetStrandedDraftSweepThrottle()
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => true }), { skipped: 'switch-on', retired: 0 })
-    assert.equal(updates.length, 0, 'switch ON: nothing is touched')
+    assert.equal(wheres.length, 0, 'switch ON: nothing is even read')
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => { throw new Error('settings unreadable') } }), { skipped: 'switch-on', retired: 0 }, 'an unreadable switch retires nothing')
 
     const result = await sweep.retireStrandedParallelDrafts({ switchOn: async () => false })
-    assert.deepEqual(result, { skipped: 'none', retired: 2 })
-    assert.deepEqual(updates.map((u) => u.id), ['draft-fresh', 'draft-tried'], 'the real invoice row is never touched')
-    assert.equal(updates[0].data.status, 'CANCELLED')
-    assert.equal(updates[0].data.abandonedBeforeRemoteCall, true)
-    assert.match(String(updates[0].data.errorMessage), /comparison draft only/)
-    assert.equal('abandonedBeforeRemoteCall' in updates[1].data, false, 'an attempted row is not claimed as never sent')
-    assert.match(String(updates[1].data.errorMessage), /stray DRAFT/)
-    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED'])
+    assert.deepEqual(result, { skipped: 'none', retired: 3 }, 'fresh, tried and the STALE processing draft; the moved row is skipped')
+    for (const id of ['draft-fresh', 'draft-tried', 'draft-stale']) assert.equal(rowOf(id).status, 'CANCELLED', id)
+    assert.equal(rowOf('draft-fresh').abandonedBeforeRemoteCall, true)
+    assert.match(String(rowOf('draft-fresh').errorMessage), /comparison draft only/)
+    assert.doesNotMatch(String(rowOf('draft-fresh').errorMessage), /stray DRAFT/)
+    for (const id of ['draft-tried', 'draft-stale']) {
+      assert.equal(rowOf(id).abandonedBeforeRemoteCall, undefined, `${id}: an attempted / claimed row is not stamped as never sent`)
+      assert.match(String(rowOf(id).errorMessage), /stray DRAFT/, id)
+    }
+    // untouched: a real invoice row, a live (fresh) claim, a row that already has a document id
+    for (const id of ['real-row', 'draft-claimed', 'draft-posted']) assert.notEqual(rowOf(id).status, 'CANCELLED', id)
+    assert.equal(rowOf('draft-claimed').status, 'PROCESSING')
+    // the row attempted in between is NOT stamped never-sent and stays queued (its outbox job is not touched)
+    assert.equal(rowOf('draft-moved').status, 'PENDING')
+    assert.equal(rowOf('draft-moved').abandonedBeforeRemoteCall, undefined)
+    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED'])
+    assert.ok((jobs[2].where.status as { in: string[] }).in.includes('PROCESSING'), 'the stale row\'s job may still read PROCESSING')
+    assert.ok(!(jobs[0].where.status as { in: string[] }).in.includes('PROCESSING'))
 
     // throttled: a second tick inside the window does no work at all
-    updates.length = 0
+    wheres.length = 0
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => false }), { skipped: 'throttled', retired: 0 })
-    assert.equal(updates.length, 0)
+    assert.equal(wheres.length, 0)
   } finally {
     target.accountingSyncLog = saved.log
     target.integrationOutbox = saved.outbox
     target.$transaction = saved.tx
     sweep.resetStrandedDraftSweepThrottle()
   }
+})
+
+// ---- the claim boundary, driven (not read as source) -------------------------------------------------------------------------------------------------
+
+async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; remoteAttemptedAt?: Date | null; retryCount?: number }) {
+  const { db } = await import('@/lib/db')
+  const { processClaimedEntry } = await import('@/lib/connectors/xero/sync-processor')
+  const target = db as unknown as { setting: Record<string, unknown>; accountingSyncLog: Record<string, unknown>; $transaction: unknown }
+  const saved = { setting: target.setting, log: target.accountingSyncLog, tx: target.$transaction }
+  const claimWheres: Array<Record<string, unknown>> = []
+  const claimData: Array<Record<string, unknown>> = []
+  target.setting = {
+    findUnique: async () => {
+      if (opts.switchValue === 'unreadable') throw new Error('settings database unavailable')
+      return { value: opts.switchValue === 'on' ? 'true' : 'false' }
+    },
+  }
+  target.accountingSyncLog = { findUnique: async () => ({ remoteAttemptedAt: opts.remoteAttemptedAt ?? null, retryCount: opts.retryCount ?? 0 }) }
+  target.$transaction = async (fn: (client: unknown) => Promise<unknown>) => fn({
+    accountingSyncLog: { updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => { claimWheres.push(where); claimData.push(data); return { count: 1 } } },
+  })
+  const heldLease = { heldFrom: () => new Date('2026-12-13T10:00:00Z'), fenceBeforeRemoteWrite: async () => { throw new Error('the processor reached its pre-write fence') } }
+  try {
+    const result = await processClaimedEntry('entry-1', 'SALES_INVOICE', 'SalesOrder', 'order-1', draftOf(realPayload()), heldLease as never, { attemptRevision: 1 } as never)
+    return { result, claimWheres, claimData }
+  } finally {
+    target.setting = saved.setting
+    target.accountingSyncLog = saved.log
+    target.$transaction = saved.tx
+  }
+}
+
+test('CLAIM BOUNDARY, switch OFF, never attempted: the claimed draft is retired under its claim with the "before it was sent" sentence', async () => {
+  const { result, claimWheres, claimData } = await claimBoundary({ switchValue: 'off' })
+  assert.deepEqual(result, { success: true, skipped: true })
+  assert.equal(claimData.length, 1)
+  assert.equal(claimWheres[0].status, 'PROCESSING', 'claim-fenced')
+  assert.equal(claimWheres[0].externalTransactionId, null)
+  assert.equal(claimData[0].status, 'CANCELLED')
+  assert.match(String(claimData[0].errorMessage), /comparison draft only/)
+  assert.doesNotMatch(String(claimData[0].errorMessage), /stray DRAFT/)
+})
+
+test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the sentence warns of a stray Xero DRAFT', async () => {
+  for (const attempt of [{ remoteAttemptedAt: new Date() }, { retryCount: 2 }]) {
+    const { result, claimData } = await claimBoundary({ switchValue: 'off', ...attempt })
+    assert.deepEqual(result, { success: true, skipped: true })
+    assert.match(String(claimData[0].errorMessage), /stray DRAFT/, JSON.stringify(attempt))
+  }
+})
+
+test('CLAIM BOUNDARY, switch UNREADABLE: the draft is handed back (producer-held, nothing retired), never cancelled as "switched off"', async () => {
+  const { result, claimData } = await claimBoundary({ switchValue: 'unreadable' })
+  assert.equal(result.success, false)
+  assert.equal(result.notPosted?.reason, 'producer-held')
+  assert.deepEqual(claimData, [], 'no retirement write')
+})
+
+test('CLAIM BOUNDARY, switch ON: not retired, the processor goes on to its pre-write fence (control for the OFF arms)', async () => {
+  // with the switch ON the processor runs on into its own machinery (here it stops on the unconfigured database); the one thing it must not do is retire the draft
+  const outcome = await claimBoundary({ switchValue: 'on' }).then((r) => ({ ...r, threw: false }), () => ({ result: null, claimData: [] as Array<Record<string, unknown>>, claimWheres: [], threw: true }))
+  assert.deepEqual(outcome.claimData, [])
+  assert.ok(outcome.threw || outcome.result?.skipped !== true)
 })
 
 test('the cron runs the sweep before the drain, and a stamped draft claimed with the switch OFF is retired rather than shadowed (source guard)', () => {

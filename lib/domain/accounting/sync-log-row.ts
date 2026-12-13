@@ -287,7 +287,11 @@ export async function createAccountingSyncLogRow<T extends { id: string }>(
   // `shadowSource` is what a shadow (if one is written) is made from: the row as enqueued, or, after the fallback below, the real invoice payload.
   let shadowSource = data
   if (isParallelDraftRow) {
+    // The real invoice payload goes through the SAME erasure gate as the row (same client, same order): the switch-OFF shadow of this work digests the gated payload, so this
+    // digest must too (one record, not two), and the fallback HELD_SHADOW row below must never carry an erased contact's name or email.
     const realPayload = options?.draftShadowPayload
+      ? ((await gateAccountingPayloadContact(client, { referenceType: String(data.referenceType), referenceId: String(data.referenceId), payload: options.draftShadowPayload })).payload as Record<string, unknown>)
+      : undefined
     const recorded = realPayload ? await recordDraftShadowEvidence(client, data, realPayload) : false
     if (!recorded) {
       if (!realPayload) throw new Error('createAccountingSyncLogRow: a parallel-phase draft needs draftShadowPayload (the payload of the real invoice) to record its shadow evidence')

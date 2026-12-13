@@ -63,6 +63,14 @@ export function isParallelDraftSyncRow(row: { payload?: unknown } | null | undef
 }
 
 /**
+ * The ledger documents an order's own DRAFT rows recorded: the ids a later draft row of the same order may update in place. ONLY stamped draft rows count: a real invoice row's
+ * document id (or any other non-draft sibling's) is never in the set, whatever its status.
+ */
+export function collectOwnDraftDocumentIds(siblings: ReadonlyArray<{ externalTransactionId: string | null; payload?: unknown }>): string[] {
+  return siblings.filter((row) => isParallelDraftSyncRow(row)).map((row) => row.externalTransactionId).filter((id): id is string => typeof id === 'string' && id !== '')
+}
+
+/**
  * Is this payload an IMS parallel-phase DRAFT sales invoice that may be SENT? All three must hold: the stamp, the draft posting mode, and a number that is the stamped
  * prefix followed by the stamped source number. A payload that says one thing and carries another is not one, and so is never exempted from the hold.
  */
