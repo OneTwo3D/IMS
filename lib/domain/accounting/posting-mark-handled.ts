@@ -11,7 +11,7 @@ import { describeEarlierPostings, describeRetiredUnproven, handPostStepFor, OTHE
 import { ledgerStanding, type LedgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { SOURCE_CANCELLED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
 import { updateMirroredAccountingEventStatus } from '@/lib/domain/accounting/accounting-event-mirror'
-import { POSTING_REFUSAL_KINDS, postingRefusalMarkable, type PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
+import { ADOPTION_RECLASS_POSTING_SCOPE, POSTING_REFUSAL_KINDS, postingRefusalMarkable, type PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
 import { lockPostingKey, type PostingSuppressionClient } from '@/lib/domain/accounting/posting-suppression'
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { ATTEMPT_PROVEN_NEVER_MADE_WHERE, attemptProvenNeverMade, type MoneyAttemptProvenance } from '@/lib/domain/accounting/money-attempt-provenance'
@@ -868,6 +868,10 @@ export async function markPostingHandled(
  */
 export type UnmarkHandledClient = PostingSuppressionClient & {
   accountingSyncLog: MarkHandledClient['accountingSyncLog']
+  /** Read only for the adoption-reclass scope, to learn whether the refund it names was deleted (a test double may omit it). */
+  salesOrderRefund?: {
+    findUnique(args: { where: { id: string }; select: { deletedAt: true } }): Promise<{ deletedAt: Date | null } | null>
+  }
   accountingPostingRefusal: {
     findUnique(args: { where: { id: string }; select: Record<string, true> }): Promise<{
       id: string; type: string; referenceType: string; referenceId: string; scope: string
@@ -894,8 +898,13 @@ export type UnmarkHandledResult =
       markedBy: string | null
       markedAt: Date
       markNote: string | null
+      /**
+       * Rows the mark itself saw that were retired WITHOUT proof they never reached the ledger (cancelled with no pre-call proof, or
+       * asserted NOT_POSTED by an operator). They do not refuse the unmark, but one may be in the ledger, so the operator is told.
+       */
+      retiredUnproven: string[]
     }
-  | { ok: false; code: 'not_found' | 'not_marked' | 'not_safe_to_unmark' | 'posted_since_mark' | 'may_be_posted'; message: string }
+  | { ok: false; code: 'not_found' | 'not_marked' | 'not_safe_to_unmark' | 'refund_deleted' | 'posted_since_mark' | 'may_be_posted'; message: string }
 
 /**
  * ── WHICH MARKS MAY BE UNDONE ──
@@ -981,6 +990,20 @@ export async function unmarkPostingHandled(
     return { ok: false, code: 'not_safe_to_unmark', message: UNMARK_NOT_SAFE_MESSAGE }
   }
 
+  // The refund-delete takes this same key lock before it closes a reclass task, so the two are serialised: a delete that committed
+  // first is seen here (the re-read is a new statement), and one that comes after sees this reopen and closes it. Either way a deleted
+  // refund's reclass task is never left open.
+  if (row.scope === ADOPTION_RECLASS_POSTING_SCOPE && row.referenceType === 'SalesOrderRefund' && tx.salesOrderRefund) {
+    const refund = await tx.salesOrderRefund.findUnique({ where: { id: row.referenceId }, select: { deletedAt: true } })
+    if (refund?.deletedAt) {
+      return {
+        ok: false,
+        code: 'refund_deleted',
+        message: 'This cannot be unmarked: the refund it names has been deleted, so nothing is owed for it any more. Leave it marked.',
+      }
+    }
+  }
+
   /**
    * Judge the sync rows of this posting key, under the lock. NO CLOCK DECIDES ANYTHING HERE. A sync row's createdAt is the
    * inserting transaction's START time and the mark's time is the application's, so a payment enqueue that began before the
@@ -1057,5 +1080,7 @@ export async function unmarkPostingHandled(
     markedBy: row.resolvedBy,
     markedAt,
     markNote: row.resolutionNote,
+    // The rows the mark saw and the unmark skipped: any of them may still be in the ledger.
+    retiredUnproven: retiredUnprovenNotes(rows.retiredUnproven.filter((sync) => sawAtMark?.has(sync.id) === true)),
   }
 }

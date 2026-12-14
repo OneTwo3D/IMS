@@ -174,16 +174,38 @@ test('[db] unmark vs a processor claiming a queued payment: the unmark refuses e
     data: { connector: 'xero', type: TYPE, status: 'PENDING', referenceType: REF_TYPE, referenceId, payload: payload(referenceId), attemptStampingCustodyAt: new Date() } as never,
     select: { id: true },
   })
+  // A live row is "cannot happen" for a row the mark saw (the mark cancels or refuses it), so the state is forced: the row is put INTO the recorded
+  // set. The unmark then skips the since-mark branch and reaches the live-row refusal, the only place a reintroduced cancel of a queued row would run.
+  await db.accountingPostingRefusal.update({ where: { id }, data: { markedSyncRowIds: [queued.id] } })
   const [unmarked, claimed] = await Promise.all([
     unmark(db, mark, id),
     db.accountingSyncLog.updateMany({ where: { id: queued.id, status: 'PENDING', attemptRevision: 0 }, data: { status: 'PROCESSING', attemptRevision: 1, processingStartedAt: new Date() } }),
   ])
   assert.equal(unmarked.ok, false)
+  assert.equal((unmarked as { code?: string }).code, 'may_be_posted', 'refused by the live-row check, not by the since-mark check')
   assert.ok(claimed.count <= 1)
   const row = await db.accountingSyncLog.findUniqueOrThrow({ where: { id: queued.id }, select: { status: true } })
   assert.notEqual(row.status, 'CANCELLED', 'the unmark never cancels the row')
   assert.equal(row.status, claimed.count === 1 ? 'PROCESSING' : 'PENDING')
   assert.ok((await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })).resolvedAt, 'still marked, nothing reopened')
+})
+
+test('[db] unmark with a queued payment the mark saw (the "cannot happen" case, forced): refuses as may_be_posted and cancels nothing', { skip }, async (t) => {
+  const { db, mark } = await load()
+  const referenceId = probeId('live-seen')
+  t.after(cleanup(db, referenceId))
+  const id = await seed(db, referenceId)
+  await claimAndMark(db, mark, id)
+  const queued = await db.accountingSyncLog.create({
+    data: { connector: 'xero', type: TYPE, status: 'PENDING', referenceType: REF_TYPE, referenceId, payload: payload(referenceId), attemptStampingCustodyAt: new Date() } as never,
+    select: { id: true },
+  })
+  await db.accountingPostingRefusal.update({ where: { id }, data: { markedSyncRowIds: [queued.id] } })
+  const result = await unmark(db, mark, id)
+  assert.equal(result.ok, false)
+  assert.equal((result as { code?: string }).code, 'may_be_posted')
+  assert.equal((await db.accountingSyncLog.findUniqueOrThrow({ where: { id: queued.id } })).status, 'PENDING', 'the queued row is not cancelled')
+  assert.ok((await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })).resolvedAt, 'still marked')
 })
 
 test('[db] reused key lock order: concurrent enqueue, unmark and mark on one BILL_PAYMENT key never deadlock and never both win', { skip }, async (t) => {
@@ -205,4 +227,19 @@ test('[db] reused key lock order: concurrent enqueue, unmark and mark on one BIL
     // Whichever side the lock admitted first: an unmark that won holds the claim, so the enqueue was declined; an enqueue that won is a row since the mark, so no unmark won.
     assert.equal(wins === 1, enqueued === null, `round ${round}: exactly one of "unmark reopened it" and "the payment was queued"`)
   }
+})
+
+test('[db] unmark: a row the mark saw that was retired without proof does not refuse, and is named in the result', { skip }, async (t) => {
+  const { db, mark } = await load()
+  const referenceId = probeId('retired-seen')
+  t.after(cleanup(db, referenceId))
+  const id = await seed(db, referenceId)
+  const base = { connector: 'xero', type: TYPE, referenceType: REF_TYPE, referenceId, payload: payload(referenceId) }
+  const unproven = await db.accountingSyncLog.create({ data: { ...base, status: 'CANCELLED', attemptRevision: 1 } as never, select: { id: true } })
+  await claimAndMark(db, mark, id)
+  assert.ok(((await db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })).markedSyncRowIds as string[]).includes(unproven.id), 'PRECONDITION: the mark saw the retired row')
+  const done = await unmark(db, mark, id)
+  assert.equal(done.ok, true, 'a retired row the mark itself saw does not refuse')
+  assert.equal((done as { retiredUnproven: string[] }).retiredUnproven.length, 1)
+  assert.match((done as { retiredUnproven: string[] }).retiredUnproven[0], new RegExp(unproven.id))
 })

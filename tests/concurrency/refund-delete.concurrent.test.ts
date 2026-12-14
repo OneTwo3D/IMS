@@ -284,21 +284,44 @@ test('an unsent credit note is retired instead of voided, and no void is queued'
   }
 })
 
+const RECLASS_KEY = (refundId: string) => ({ type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refundId, scope: 'adoption-reclass' })
+
+/** An adoption-reclass refusal for the refund, claimed and marked handled by op-A (through the real functions). Returns its id. */
+async function reclassMarkedHandled(rig: Rig, refundId: string): Promise<string> {
+  const mark = await import('@/lib/domain/accounting/posting-mark-handled')
+  const row = await rig.db.accountingPostingRefusal.create({
+    data: { ...RECLASS_KEY(refundId), kind: 'refund_adoption_reclass_journal', reason: 'refused', committed: 'c', remedy: 'r' },
+    select: { id: true },
+  })
+  const claimed = await rig.db.$transaction((tx) => mark.claimPostingForHandPosting(tx as never, { id: row.id, userId: 'op-A' }))
+  assert.equal(claimed.ok, true, 'PRECONDITION: claimed')
+  const marked = await rig.db.$transaction((tx) => mark.markPostingHandled(tx as never, { id: row.id, userId: 'op-A', note: 'JNL-1' }))
+  assert.equal(marked.ok, true, 'PRECONDITION: marked')
+  return row.id
+}
+
+/** The same, then unmarked by op-B through the real unmark: reopened and auto-claimed by the unmarker. */
+async function reclassReopenedByUnmark(rig: Rig, refundId: string): Promise<{ id: string }> {
+  const mark = await import('@/lib/domain/accounting/posting-mark-handled')
+  const id = await reclassMarkedHandled(rig, refundId)
+  const unmarked = await rig.db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' }))
+  assert.equal(unmarked.ok, true, 'PRECONDITION: unmarked')
+  const row = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
+  assert.equal(row.resolvedAt, null, 'PRECONDITION: reopened')
+  assert.equal(row.handPostClaimedBy, 'op-B', 'PRECONDITION: auto-claimed by the unmarker')
+  return { id }
+}
+
 test('an adoption reclass an UNMARK reopened (claimed automatically by the unmarker) is closed with the refund; a claim a person took later is left to them', { skip }, async () => {
   const rig = await openRig()
   const w = await buildWorld(rig)
   try {
     await enable(rig)
     const refundId = await recordRefund(rig, w)
+    // The state the unmark leaves is produced BY the unmark (claim, mark, unmark on the real DB), not written by hand: the close depends on the unmark
+    // stamping the claim and `unmarkedAt` from one clock read at the same precision, which only the real write can keep true.
     const at = new Date('2026-12-01T10:00:00Z')
-    const owed = await rig.db.accountingPostingRefusal.create({
-      data: {
-        type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', referenceId: refundId, scope: 'adoption-reclass', kind: 'refund_adoption_reclass_journal', reason: 'refused', committed: 'c', remedy: 'r',
-        // What the unmark leaves: reopened, claimed by the unmarker at the very instant it was unmarked.
-        unmarkedAt: at, handPostClaimedAt: at, handPostClaimedBy: 'op-B', lastMarkedBy: 'op-A', lastMarkedAt: new Date('2026-11-30T10:00:00Z'),
-      },
-      select: { id: true },
-    })
+    const owed = await reclassReopenedByUnmark(rig, refundId)
     const first = await rig.deleteSalesOrderRefund(rig.db, { refundId, actorUserId: null, reason: 'entered twice' })
     assert.equal(first.success, true, first.success ? '' : first.error)
     const closed = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id: owed.id } })
@@ -326,6 +349,104 @@ test('an adoption reclass an UNMARK reopened (claimed automatically by the unmar
     } finally {
       await w2.cleanup()
     }
+  } finally {
+    await w.cleanup()
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+})
+
+test('an unmark AFTER the refund was deleted refuses and leaves the reclass task closed (never reopened for a deleted refund)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    await enable(rig)
+    const refundId = await recordRefund(rig, w)
+    const id = await reclassMarkedHandled(rig, refundId)
+    const deleted = await rig.deleteSalesOrderRefund(rig.db, { refundId, actorUserId: null, reason: 'entered twice' })
+    assert.equal(deleted.success, true, deleted.success ? '' : deleted.error)
+    const mark = await import('@/lib/domain/accounting/posting-mark-handled')
+    const result = await rig.db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' }))
+    assert.equal(result.ok, false)
+    assert.equal((result as { code?: string }).code, 'refund_deleted')
+    const row = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
+    assert.ok(row.resolvedAt, 'still resolved: no stray task')
+    assert.equal(row.handPostClaimedBy, null)
+  } finally {
+    await w.cleanup()
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+})
+
+test('an unmark RACING the refund delete never leaves an open reclass task, whichever commits first', { skip }, async () => {
+  const rig = await openRig()
+  const mark = await import('@/lib/domain/accounting/posting-mark-handled')
+  try {
+    for (let round = 0; round < 6; round += 1) {
+      const w = await buildWorld(rig)
+      try {
+        await enable(rig)
+        const refundId = await recordRefund(rig, w)
+        const id = await reclassMarkedHandled(rig, refundId)
+        const [deleted, unmarked] = await Promise.all([
+          rig.deleteSalesOrderRefund(rig.db, { refundId, actorUserId: null, reason: 'entered twice' }),
+          // A staggered start across rounds, so both orders of the two commits are exercised.
+          (async () => {
+            await new Promise((resolve) => setTimeout(resolve, round * 15))
+            return rig.db.$transaction((tx) => mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' }))
+          })(),
+        ])
+        assert.equal(deleted.success, true, deleted.success ? '' : deleted.error)
+        const how = unmarked.ok ? 'unmark won' : (unmarked as { code: string }).code
+        const row = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
+        assert.ok(row.resolvedAt, `round ${round}: no open "post the reclass by hand" task for a deleted refund (${how})`)
+        assert.equal(row.handPostClaimedBy, null, `round ${round}: and no claim left on it (${how})`)
+      } finally {
+        await w.cleanup()
+      }
+    }
+  } finally {
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+})
+
+test('an unmark that has reopened the reclass task but not yet committed holds the refund delete back, which then closes it (deterministic interleaving)', { skip }, async () => {
+  const rig = await openRig()
+  const mark = await import('@/lib/domain/accounting/posting-mark-handled')
+  const w = await buildWorld(rig)
+  try {
+    await enable(rig)
+    const refundId = await recordRefund(rig, w)
+    const id = await reclassMarkedHandled(rig, refundId)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let reopened!: () => void
+    const reopenedGate = new Promise<void>((resolve) => { reopened = resolve })
+    const unmarking = rig.db.$transaction(async (tx) => {
+      const done = await mark.unmarkPostingHandled(tx as never, { id, userId: 'op-B' })
+      assert.equal(done.ok, true, 'PRECONDITION: the unmark reopened the row')
+      reopened()
+      await gate // holds the posting-key lock and the reopened (uncommitted) row
+    }, { timeout: 30_000, maxWait: 20_000 })
+    await reopenedGate
+    let deleteSettled = false
+    const deleting = rig.deleteSalesOrderRefund(rig.db, { refundId, actorUserId: null, reason: 'entered twice' }).finally(() => { deleteSettled = true })
+    // Either the delete queues behind the unmark's key lock (the fix), or it runs on past it and commits having seen the OLD, marked row (the defect).
+    for (let i = 0; i < 80 && !deleteSettled; i += 1) {
+      const waiting = await rig.db.$queryRaw<Array<{ n: bigint }>>`SELECT count(*)::bigint AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`
+      if (Number(waiting[0]?.n ?? 0) > 0) break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    release()
+    await unmarking
+    const deleted = await deleting
+    assert.equal(deleted.success, true, deleted.success ? '' : deleted.error)
+    const row = await rig.db.accountingPostingRefusal.findUniqueOrThrow({ where: { id } })
+    assert.ok(row.resolvedAt, 'the delete saw the reopened row and closed it: no stray task for a deleted refund')
+    assert.equal(row.resolution, 'refund_deleted')
+    assert.equal(row.handPostClaimedBy, null)
   } finally {
     await w.cleanup()
     await rig.db.$disconnect()
