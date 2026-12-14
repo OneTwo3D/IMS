@@ -138,6 +138,11 @@ export type RestorationOptions = {
    * that report is persisted, so a failed report is made again on the next restoration instead of being lost. Leave unset when the report is written in this same transaction.
    */
   deferRemainderMark?: boolean
+  /**
+   * Whether a removal that never got a credit note and is only PARTLY covered stays tracked as a hand credit (MANUAL_CREDIT_NOTE with what is still missing). Default true. Callers pass false while the partial payment
+   * removal credit note setting is OFF: then the operator was only ever told to handle the removal by hand and nothing is tracked beyond the partial-restoration alert (the removal is superseded, as before the setting existed).
+   */
+  trackUncreditedRemainder?: boolean
 }
 
 /**
@@ -187,7 +192,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
       // restoration of the remainder warns that a hand credit may now be wrong. A fully covered one is superseded (nothing is left to credit).
       const resolved = await tx.paymentRemovalReconciliation.updateMany({
         where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
-        data: partial ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION },
+        data: partial && options.trackUncreditedRemainder !== false ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION },
       })
       if (resolved.count !== 1) {
         out.blocked.push({ recordId, refundId: null, reasons: ['the removal record changed while its restoration was being recorded (a credit note was raised for it, or it was resolved elsewhere), so it was not resolved'] })

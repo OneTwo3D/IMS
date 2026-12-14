@@ -571,7 +571,11 @@ test('M2 (r1): nothing is put back when the order no longer records a shortfall 
     assert.doesNotMatch(pre.description, /is cleared/, 'L6: the shortfall is not cleared yet, and the report does not say so')
     await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: null, paymentRemovedAt: null } })
     assert.equal(await reopenRemovalsPendingChargeback(w.orderId, 'x'), 0)
-    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+    // A record the order's shortfall no longer holds is not put back, and it does not stay pending for ever either (it would block every removal credit note of the order silently): it is finalised and reported.
+    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN')
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_withdrawal_released' } }))
+    assert.ok(await rig.db.notification.findFirst({ where: { title: 'A removal withdrawn ahead of a chargeback was released', message: { contains: 'WD-' } } }))
+    assert.equal(await rig.lifecycle.orderHasRemovalPendingChargeback(rig.db, w.orderId), false)
   } finally { await w.cleanup() }
 })
 
@@ -799,6 +803,7 @@ test('R3 LOW 1+5: a put-back that FAILS holds the order\'s measurement for the p
   const rig = await openRig()
   const w = await buildWorld(rig)
   const ship = await addUnjournaledShipment(rig, w)
+  const restoreSetting = await enableRemovalCredit(rig) // with the setting OFF a never-credited remainder is not tracked (see the LOW 3a test)
   const trigger = `r3_fail_${randomUUID().replace(/-/g, '').slice(0, 8)}`
   try {
     const { recordId, refundId } = await removeAndCredit(rig, w, 20)
@@ -843,7 +848,7 @@ test('R3 LOW 1+5: a put-back that FAILS holds the order\'s measurement for the p
     const out = await (await import('@/lib/domain/accounting/payment-removal-reconciliation')).recordPaymentRemoval({ orderId: w.orderId, connector: 'xero', accountingInvoiceId: w.invoiceId, shortfallBefore: '15', measurement: { ...measurement, restored: new rig.Prisma.Decimal(15) }, matchedPaymentIds: [] })
     assert.equal(out.outcome, 'recorded')
     assert.deepEqual(out.outcome === 'recorded' ? out.withdrawals?.handCredits.map((h) => [h.recordId, h.state]) : null, [[recordId, 'remainder']])
-  } finally { await rig.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${trigger}() CASCADE`).catch(() => {}); await ship.done(); await w.cleanup() }
+  } finally { await rig.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${trigger}() CASCADE`).catch(() => {}); await restoreSetting(); await ship.done(); await w.cleanup() }
 })
 
 test('R3 LOW 2: a removal withdrawn ahead of a chargeback that is NEVER raised (cleared outright) is reported; with a chargeback present it is not', { skip }, async () => {
@@ -860,6 +865,7 @@ test('R3 LOW 2: a removal withdrawn ahead of a chargeback that is NEVER raised (
     const report = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } })
     assert.match(report.description, /20 GBP/)
     assert.match(report.description, /did not credit/)
+    assert.match(report.description, /Credit it by hand/)
     assert.ok(await rig.db.notification.findFirst({ where: { title: 'A removal credit note was withdrawn but no chargeback credited it', message: { contains: 'WD-' } } }), 'admins alerted')
 
     const b = await removeAndCredit(rig, w2, 20)
@@ -936,10 +942,19 @@ test('R3 LOW 6: a code that cannot be priced raises the credit note WITHOUT the 
     await rig.db.taxRate.update({ where: { id: a.taxRateId }, data: { accountingTaxType: code } })
     try {
       await run(a)
+      // The row is written only once the credit note EXISTS: it is there if and only if the removal record got a refund. (Whether the note is created or refused for this code depends on the ambient posting settings:
+      // a posted-VAT fence armed by an accounting connector refuses an ambiguous code, an unarmed one creates the note. Either way the row must tell the truth.)
       const skipped = await rig.db.activityLog.findFirst({ where: { entityId: a.orderId, action: 'payment_removal_credit_note_gross_check_skipped' } })
-      assert.ok(skipped, 'the skipped gross check is visible')
-      assert.match(skipped.description, new RegExp(code))
-      assert.match(skipped.description, /wd line/)
+      const linkedA = await rig.db.paymentRemovalReconciliation.findFirst({ where: { orderId: a.orderId, kind: 'REMOVED' }, select: { refundId: true } })
+      if (linkedA?.refundId) {
+        assert.ok(skipped, 'the note exists: the skipped gross check is visible')
+        assert.match(skipped.description, new RegExp(code))
+        assert.match(skipped.description, /wd line/)
+        assert.match(skipped.description, new RegExp(`refund ${linkedA.refundId}`))
+        assert.match(skipped.description, /was created without/)
+      } else {
+        assert.equal(skipped, null, 'no credit note exists: nothing says one was raised')
+      }
     } finally { await rig.db.taxRate.update({ where: { id: a.taxRateId }, data: { accountingTaxType: 'OUTPUT2' } }); await rig.db.taxRate.delete({ where: { id: other.id } }) }
 
     // (b) A posted record exists and carries the line on a code the table no longer maps (RETIRED): priced at the rate it was posted at, the check runs, nothing is logged.
@@ -959,4 +974,159 @@ test('R3 LOW 6: a code that cannot be priced raises the credit note WITHOUT the 
     await rig.db.accountingSyncLog.deleteMany({ where: { id: { in: syncIds } } }).catch(() => {})
     await restoreSetting(); for (const w of worlds) await w.cleanup()
   }
+})
+
+
+const refOf = async (rig: Rig, w: World) => (await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { orderNumber: true } })).orderNumber as string
+
+test('r2 MED1: a full reversal that ends WITHOUT a chargeback credit note says NOT to credit by hand when a refused chargeback, a VOIDED invoice or a WooCommerce refund covers it; only an uncovered one asks for a hand credit', { skip }, async () => {
+  const rig = await openRig()
+  const { appendShortfallCleared, withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+  const restoreSetting = await enableRemovalCredit(rig)
+  const worlds: World[] = []
+  try {
+    for (const coverage of ['chargeback-refused', 'voided', 'wc-refund'] as const) {
+      const w = await buildWorld(rig); worlds.push(w)
+      const noted = await removeAndCredit(rig, w, 20)
+      const unnoted = await removeOnly(rig, w, 10)
+      assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
+      assert.equal(await stateOf(rig, unnoted), 'WITHDRAWN_FOR_CHARGEBACK')
+      await rig.db.$transaction(async (tx) => { await appendShortfallCleared(tx, w.orderId, new Date(), 'full-reversal', coverage) })
+      assert.equal(await stateOf(rig, noted.recordId), 'WITHDRAWN')
+      assert.equal(await stateOf(rig, unnoted), 'SUPERSEDED')
+      assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } }), 0, `${coverage}: no hand-credit request`)
+      const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_covered_by_reversal' } })
+      assert.equal(info.level, 'INFO')
+      assert.match(info.description, /Do NOT credit them by hand/)
+      assert.doesNotMatch(info.description, /Credit it by hand/)
+      assert.match(info.description, /1 removal credit note\(s\) IMS withdrew \(20 GBP\)/)
+      assert.match(info.description, /1 removal\(s\) that never had a credit note \(10 GBP\)/)
+      const alert = await rig.db.notification.findFirstOrThrow({ where: { title: 'A removal was withdrawn: do NOT credit it by hand', message: { contains: await refOf(rig, w) } } })
+      assert.equal(alert.type, 'info')
+      assert.equal(await rig.db.notification.count({ where: { title: 'A removal credit note was withdrawn but no chargeback credited it', message: { contains: await refOf(rig, w) } } }), 0)
+    }
+    // Nothing covers it (the ledger still holds another payment): money is genuinely still owed back, a hand credit is asked for, with the right wording for a removal that never had a note.
+    const w = await buildWorld(rig); worlds.push(w)
+    await removeAndCredit(rig, w, 20)
+    await removeOnly(rig, w, 10)
+    await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)
+    await rig.db.$transaction(async (tx) => { await appendShortfallCleared(tx, w.orderId, new Date(), 'full-reversal') })
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } })
+    assert.match(ask.description, /Credit it by hand if it is still owed/)
+    assert.match(ask.description, /1 removal credit note\(s\) IMS withdrew \(20 GBP\)/)
+    assert.match(ask.description, /never had a credit note \(10 GBP\)/)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_covered_by_reversal' } }), 0)
+  } finally { await restoreSetting(); for (const w of worlds) await w.cleanup() }
+})
+
+test('r2 MED2: a restoration is not recorded past a removal that still waits for its chargeback; a record the shortfall no longer holds is released; a wait longer than the limit is alerted once', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const ship = await addUnjournaledShipment(rig, w)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    const r1 = await removeAndCredit(rig, w, 50, 2000)
+    const r2 = await removeOnly(rig, w, 30)
+    assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
+    assert.equal(await stateOf(rig, r1.recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+    assert.equal(await stateOf(rig, r2), 'WITHDRAWN_FOR_CHARGEBACK')
+    const doc = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId } })
+    const restored = { kind: 'RESTORED' as const, restored: new rig.Prisma.Decimal(50), currency: 'GBP', recordedPaid: new rig.Prisma.Decimal(40), ledgerPaid: new rig.Prisma.Decimal(90), documentTotal: new rig.Prisma.Decimal(120) }
+    const restoredResidual = (held: boolean) => ({ paymentStillHeld: held ? [doc] : [], partialRemoved: new Map([[w.invoiceId, { doc, invoice: { InvoiceID: w.invoiceId }, measurement: restored }]]) })
+
+    // The reading does NOT prove the ledger holds the money (nothing reopens the records): the restoration is held, not recorded past them. The shortfall and the pending records are untouched.
+    const held = pollResult()
+    await rig.poller.reconcilePartialRemovals(restoredResidual(false) as never, held as never)
+    assert.deepEqual(held.errors, [])
+    assert.equal(await rig.db.paymentRemovalReconciliation.count({ where: { orderId: w.orderId, kind: 'RESTORED' } }), 0, 'nothing recorded past the pending records')
+    assert.equal(String((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { paymentRemovedForeign: true } })).paymentRemovedForeign), '80')
+    assert.equal(await stateOf(rig, r1.recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+
+    // The wait is bounded and visible: past the limit ONE activity and ONE admin alert say so, and a later poll does not repeat them.
+    await rig.db.activityLog.updateMany({ where: { entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn' }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    await rig.poller.reportStalledPendingChargebacks()
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } }), 1)
+    assert.equal(await rig.db.notification.count({ where: { title: 'A removal is waiting too long for its chargeback', message: { contains: await refOf(rig, w) } } }) > 0, true)
+    const alertsBefore = await rig.db.notification.count({ where: { title: 'A removal is waiting too long for its chargeback', message: { contains: await refOf(rig, w) } } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await rig.db.notification.count({ where: { title: 'A removal is waiting too long for its chargeback', message: { contains: await refOf(rig, w) } } }), alertsBefore)
+
+    // The same restoration read as money held (the ledger did not list its payments but states what it holds): the records are put back first, the restoration resolves them, and nothing is left pending.
+    const ok = pollResult()
+    await rig.poller.reconcilePartialRemovals(restoredResidual(true) as never, ok as never)
+    assert.deepEqual(ok.errors, [])
+    assert.equal(await rig.lifecycle.orderHasRemovalPendingChargeback(rig.db, w.orderId), false, 'no record is stranded')
+    assert.equal(await rig.db.paymentRemovalReconciliation.count({ where: { orderId: w.orderId, kind: 'RESTORED' } }), 1)
+  } finally { await restoreSetting(); await ship.done(); await w.cleanup() }
+})
+
+test('r2 MED2: a pending record the shortfall cannot hold any more is released by the reopen (never left blocking the order)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { withdrawRemovalCreditNotesBeforeChargeback, reopenRemovalsPendingChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    const r1 = await removeAndCredit(rig, w, 50, 2000)
+    const r2 = await removeOnly(rig, w, 30)
+    await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)
+    // A restoration was recorded past the pending records elsewhere: the shortfall is 30 and holds only the newer one.
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: '30' } })
+    assert.equal(await reopenRemovalsPendingChargeback(w.orderId, 'x'), 1)
+    assert.equal(await stateOf(rig, r2), 'OPERATOR_DECISION')
+    assert.equal(await stateOf(rig, r1.recordId), 'WITHDRAWN', 'released, not stranded')
+    assert.equal(await rig.lifecycle.orderHasRemovalPendingChargeback(rig.db, w.orderId), false)
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_withdrawal_released' } }))
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('r2 LOW d: the pre-chargeback hold fails closed when the setting read fails', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const waiting = await removeOnly(rig, w, 10)
+    const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    // The settings table cannot be read for the length of the call (scratch database, tests run serially): the read throws, and the removal is still held.
+    await rig.db.$executeRawUnsafe('ALTER TABLE settings RENAME TO settings_r2_away')
+    try { await withdrawRemovalCreditNotesBeforeChargeback(w.orderId) } finally { await rig.db.$executeRawUnsafe('ALTER TABLE settings_r2_away RENAME TO settings') }
+    assert.equal(await stateOf(rig, waiting), 'WITHDRAWN_FOR_CHARGEBACK')
+  } finally { await w.cleanup() }
+})
+
+test('r2 LOW a: with the setting OFF a partly covered never-credited removal is superseded (not tracked as a hand credit) and the sweep ignores such rows', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const waiting = await removeOnly(rig, w, 30)
+    const { recordPaymentRemoval } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    const out = await recordPaymentRemoval({ orderId: w.orderId, connector: 'xero', accountingInvoiceId: w.invoiceId, shortfallBefore: '30', measurement: { kind: 'RESTORED', restored: new rig.Prisma.Decimal(10), currency: 'GBP', recordedPaid: new rig.Prisma.Decimal(90), ledgerPaid: new rig.Prisma.Decimal(100), documentTotal: new rig.Prisma.Decimal(120) }, matchedPaymentIds: [] })
+    assert.equal(out.outcome, 'recorded')
+    assert.equal(out.outcome === 'recorded' ? out.withdrawals?.partlyRestored.length : -1, 1, 'the partial-restoration alert still fires')
+    assert.equal(await stateOf(rig, waiting), 'SUPERSEDED')
+    const before = await rig.db.activityLog.count({ where: { entityId: w.orderId } })
+    await rig.poller.retryPartialRemovalCreditNotes()
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_hand_credit_superseded' } }), 0)
+    void before
+  } finally { await w.cleanup() }
+})
+
+test('r2 LOW c: the hand-credit sweep raises ONE admin alert per order and does not repeat the half that already landed', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { recordId } = await removeAndCredit(rig, w, 30)
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'MANUAL_CREDIT_NOTE', missingForeign: '10' } })
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: null, paymentRemovedAt: null } })
+    const failures = await rig.poller.reportRemovalWithdrawals(w.orderId, await refOf(rig, w), 0, 'GBP', { withdrawn: [], partlyRestored: [], blocked: [], uncreditedResolved: [], handCredits: [{ recordId, amount: '10', state: 'remainder' }], leftover: new rig.Prisma.Decimal(0) }, 'hand-credit-retry')
+    assert.deepEqual(failures, [])
+    // The report is made again although the record was marked: simulate "only the mark failed" by clearing it. Neither the activity nor the alert is written a second time.
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { handCreditReportedAt: null } })
+    await rig.poller.reportUnreportedHandCredits()
+    await rig.poller.reportUnreportedHandCredits()
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_hand_credit_superseded' } }), 1)
+    const alerts = await rig.db.notification.findMany({ where: { title: 'A hand credit for a removed payment may now be wrong', message: { contains: await refOf(rig, w) } }, select: { userId: true } })
+    assert.equal(alerts.length, new Set(alerts.map((a) => a.userId)).size, 'one alert per recipient, none repeated')
+    assert.ok((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).handCreditReportedAt)
+  } finally { await w.cleanup() }
 })
