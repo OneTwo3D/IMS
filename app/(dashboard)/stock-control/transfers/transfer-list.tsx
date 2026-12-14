@@ -35,20 +35,9 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_LABEL: Record<TransferRow['status'], string> = {
-  DRAFT: 'Draft',
-  IN_TRANSIT: 'In Transit',
-  RECEIVED: 'Received',
-  CANCELLED: 'Cancelled',
-}
 
-const STATUS_CLASS: Record<TransferRow['status'], string> = {
-  DRAFT: 'bg-muted text-muted-foreground',
-  IN_TRANSIT: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300',
-  RECEIVED: 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400',
-}
 
 const DATE_TIME_OPTS: Intl.DateTimeFormatOptions = {
   day: '2-digit', month: 'short', year: 'numeric',
@@ -700,9 +689,7 @@ function TransferCard({
           <span className="ml-2 text-xs">({transfer.lines.length} line{transfer.lines.length !== 1 ? 's' : ''})</span>
         </TableCell>
         <TableCell>
-          <span className={`text-xs px-2 py-0.5 rounded-full font-medium whitespace-nowrap ${STATUS_CLASS[transfer.status]}`}>
-            {STATUS_LABEL[transfer.status]}
-          </span>
+          <StatusBadge domain="transfer" status={transfer.status} size="sm" />
         </TableCell>
         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{formatDate(transfer.createdAt)}</TableCell>
         <TableCell onClick={(e) => e.stopPropagation()}>
@@ -1018,9 +1005,7 @@ function MobileTransferCard({
             {transfer.fromWarehouseCode} → {transfer.toWarehouseCode}
           </p>
         </div>
-        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[transfer.status]}`}>
-          {STATUS_LABEL[transfer.status]}
-        </span>
+        <StatusBadge domain="transfer" status={transfer.status} size="sm" />
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2">

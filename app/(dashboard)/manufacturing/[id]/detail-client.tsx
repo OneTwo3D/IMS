@@ -22,13 +22,8 @@ import { ProductThumb } from '@/components/inventory/product-thumb'
 import { ManufacturingCostLinesEditor } from '@/components/manufacturing/cost-lines-editor'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_BADGE: Record<string, string> = {
-  DRAFT: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-  IN_PROGRESS: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
-  COMPLETED: 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-}
 
 const NEXT_STATUS: Record<string, { label: string; status: 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'; icon: typeof Play; variant: 'default' | 'destructive' }[]> = {
   DRAFT: [
@@ -126,9 +121,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-2xl font-semibold">{order.reference}</h1>
-              <Badge variant="secondary" className={`text-xs ${STATUS_BADGE[order.status] ?? ''}`}>
-                {order.status.replace('_', ' ')}
-              </Badge>
+              <StatusBadge domain="manufacturing" status={order.status} size="sm" />
               <Badge variant="secondary" className="text-xs">
                 {isDisassembly ? 'Disassembly' : 'Assembly'}
               </Badge>
