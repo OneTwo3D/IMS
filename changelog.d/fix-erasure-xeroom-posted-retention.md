@@ -1,0 +1,4 @@
+### Erasure record counts orders posted to Xero by Xeroom (accounting retention)
+- The GDPR erasure record now says accounting is *Kept by law* (six years) whenever the person has an order with an IMS invoice id, or any order linked to a WooCommerce order (whatever its status or payment state, since the Xeroom plugin may have invoiced it before the switchover), or a refund of such an order.
+- The delete-by date runs from the latest date on those orders (invoice, paid, shipped, cancelled, creation) and refunds, taken as the UK calendar day, to the financial-year end plus six years. Nothing is read from or written to Xero. Known limit: storefront orders never imported into IMS are not seen.
+- Tests: link/status matrix, refund filter, latest-date and Europe/London dating, and a database test of the verdict through the erasure.

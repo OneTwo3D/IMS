@@ -8,7 +8,7 @@ import { scrubContactBlock } from './contact-gate'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
 import { scrubReturnInboxEvents } from './return-events'
 import { loadRawPayloadSubject, scrubRawPayloadsInTx, type RawPayloadCounts } from './raw-payloads'
-import { accountingRetentionInTx } from './accounting-retention'
+import { accountingRetentionInTx, postedLedgerDocumentsInTx } from './accounting-retention'
 import { summariseWarehouseOrdersInTx, decideSystemVerdicts, recordOpenWarehouseOrdersNoticeInTx } from './warehouse-obligations'
 import { scrubAccountingDerivedCopiesInTx, type DerivedCopyCounts } from './derived-copies'
 import { SYSTEM_PAYMENT_NOTES, orderIsErasedInTx } from './order-state'
@@ -521,10 +521,9 @@ async function eraseUnderLocksInTx(
   const contactHolder = before ?? (customerId ? await tx.customer.findUnique({ where: { id: customerId }, select: { accountingContactId: true } }) : null)
   const accountingTraces = Boolean(contactHolder?.accountingContactId)
     || (await tx.accountingSyncLog.count({ where: { OR: [{ referenceType: 'SalesOrder', referenceId: { in: orderIds } }, { referenceType: 'SalesOrderRefund', referenceId: { in: refundRows.map((r) => r.id) } }] } })) > 0
-    || (await tx.salesOrder.count({ where: { id: { in: orderIds }, accountingInvoiceId: { not: null } } })) > 0
-    // A credit note id is retained by decision and outlives the sync-log purge: a retained id alone means the ledger still holds the document and its contact.
-    // soft-delete exception (erasure): includes soft-deleted refunds on purpose, they still carry the customer's personal data.
-    || (await tx.salesOrderRefund.count({ where: { orderId: { in: orderIds }, accountingCreditNoteId: { not: null } } })) > 0
+    // A document posted by ANYONE counts: an IMS invoice id or credit note id, or an order the Xeroom plugin posted to Xero (see postedLedgerDocumentsInTx). A retained credit note id
+    // outlives the sync-log purge: a retained id alone means the ledger still holds the document and its contact.
+    || await (async () => { const d = await postedLedgerDocumentsInTx(tx, orderIds, refundRows.map((r) => r.id)); return d.orders.length > 0 || d.refunds.length > 0 })()
   const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces })
   // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
   const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt) : undefined
