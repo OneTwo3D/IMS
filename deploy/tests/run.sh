@@ -879,23 +879,40 @@ t_env_value_reads_the_env_file_the_way_docker_does() {
   eq "$(env_value IMS_EMPTY)" "" "an empty value"
 }
 
-t_env_value_and_the_release_gate_read_crlf_nbsp_and_bom_the_way_docker_does() {
+t_env_value_and_the_release_gate_read_crlf_and_bom_the_way_docker_does_and_refuse_non_ascii_leads() {
   # shellcheck source=../bin/lib.sh
   . "$BIN/lib.sh"
   chmod 600 "$IMS_ENV_FILE" 2>/dev/null || true
-  printf 'IMS_A=one\r\nDATABASE_URL=postgresql://u:p@h/d\r\n\xc2\xa0IMS_NB=nbsp\r\n' > "$IMS_ENV_FILE"
+  printf 'IMS_A=one\r\nDATABASE_URL=postgresql://u:p@h/d\r\n' > "$IMS_ENV_FILE"
   eq "$(env_value IMS_A)" one "CRLF: the \\r is not part of the value"
   eq "$(env_value DATABASE_URL)" "postgresql://u:p@h/d" "CRLF: DATABASE_URL carries no \\r"
-  eq "$(env_value IMS_NB)" nbsp "an NBSP-indented line is a setting (docker trims unicode.IsSpace)"
   printf '\xef\xbb\xbfWC_WRITES_LIVE_FROM=2026-01-01T00:00:00Z\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n' > "$IMS_ENV_FILE"
   rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
   grep -q 'WC_WRITES_LIVE_FROM, which can release' "$T/out" || fail "a release variable on a BOM-prefixed first line must be refused (rc=$rc): $(cat "$T/out")"
   printf 'PRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n\xc2\xa0MINTSOFT_WRITE_ALLOWED=1\n' > "$IMS_ENV_FILE"
   rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
-  grep -q 'MINTSOFT_WRITE_ALLOWED, which can release' "$T/out" || fail "an NBSP-indented release variable must be refused: $(cat "$T/out")"
+  grep -q 'non-ASCII or control character' "$T/out" || fail "a line led by NBSP must be refused (docker would read it as a variable): $(cat "$T/out")"
+  [ "$rc" != 0 ] || fail "NBSP-led line accepted"
   printf 'PRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\nXERO_WRITE_ALLOWED_TENANT=t\r\n' > "$IMS_ENV_FILE"
   rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
   grep -q 'XERO_WRITE_ALLOWED_TENANT, which can release' "$T/out" || fail "a CRLF release variable must be refused: $(cat "$T/out")"
+}
+
+t_the_release_gate_does_not_fail_open_on_a_large_env_file_under_pipefail() {
+  # grep -q exits at the first hit; a pipeline feeding it dies of SIGPIPE once the file exceeds the pipe/stdio buffers, and under
+  # `set -o pipefail` that read as "not found". Release variable on line 1, file well over 64 KiB.
+  # shellcheck source=../bin/lib.sh
+  . "$BIN/lib.sh"
+  set -o pipefail
+  { printf 'XERO_WRITE_ALLOWED_TENANT=t\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n'
+    local i; for i in $(seq 1 3000); do printf 'IMS_FILLER_%s=%0100d\n' "$i" 0; done; } > "$IMS_ENV_FILE"
+  chmod 600 "$IMS_ENV_FILE"
+  [ "$(wc -c < "$IMS_ENV_FILE")" -gt 65536 ] || fail "the fixture is too small to prove anything"
+  local n
+  for n in 1 2 3 4 5; do
+    rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
+    grep -q 'XERO_WRITE_ALLOWED_TENANT, which can release' "$T/out" || fail "release variable on line 1 of a large file was not refused (run $n, rc=$rc): $(tail -c 300 "$T/out")"
+  done
 }
 
 t_an_indented_heartbeat_flag_in_the_env_file_turns_heartbeats_on_for_the_host_too() {

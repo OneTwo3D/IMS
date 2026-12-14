@@ -331,11 +331,20 @@ wait_front_maintenance() { # <timeout-s>
 # env_stream: the env file as docker --env-file sees it. Go's bufio.ScanLines drops a trailing \r (CRLF files), and a UTF-8 BOM at the
 # start of the file is dropped, so both are removed here; every reader of the file below goes through this one stream.
 env_stream() { LC_ALL=C sed '1s/^\xEF\xBB\xBF//;s/\r$//' "$IMS_ENV_FILE"; }
-# Docker trims LEADING whitespace per unicode.IsSpace, which includes NBSP (U+00A0); the C-locale [[:space:]] does not, so NBSP is added.
-ENV_LEAD_WS=$'^([[:space:]]|\xc2\xa0)*'
+# Docker trims LEADING whitespace per unicode.IsSpace, which covers more than ASCII (NBSP, em space, NEL, ...). This reader does NOT try to
+# mirror that: it matches ASCII whitespace only, and check_env_file REFUSES any line whose leading run holds a non-ASCII byte (see
+# env_nonascii_lead_line), so the host and docker can never read such a line differently.
+ENV_LEAD_WS='^[[:space:]]*'
+# env_nonascii_lead_line: prints "<lineno>" of the first line that has a non-ASCII (or control) byte right after its ASCII whitespace
+# prefix, rc 0; rc 1 when there is none. Reads the whole stream (no early exit), so it is safe under pipefail.
+env_nonascii_lead_line() {
+  local n
+  n="$(env_stream | LC_ALL=C grep -nE '^[[:space:]]*[^ -~[:space:]]' | head -n1 | cut -d: -f1 || true)"
+  [ -n "$n" ] && printf '%s\n' "$n"
+}
 env_value() { # <NAME> -> the value of the LAST NAME=value line (docker --env-file semantics: literal text after the first '=')
-  # `  NAME=1`, an NBSP-indented line, a BOM before the first line's NAME and a CRLF line ending are all handled by docker, so by env_stream
-  # and ENV_LEAD_WS here too, or the host and the app read different settings.
+  # `  NAME=1`, a BOM before the first line's NAME and a CRLF line ending are all handled by docker, so by env_stream
+  # here too, or the host and the app read different settings.
   local line
   line="$(env_stream | LC_ALL=C grep -E "${ENV_LEAD_WS}$1=" | tail -n1 || true)"
   printf '%s\n' "${line#*=}"
@@ -404,9 +413,14 @@ check_env_file() {
     '') die "$IMS_ENV_FILE does not set IMS_INSTANCE_ROLE. An instance that does not declare what it is fails closed. Set IMS_INSTANCE_ROLE=production (or stage | development | e2e on those instances) and retry." ;;
     *) die "$IMS_ENV_FILE sets IMS_INSTANCE_ROLE='$role', which is not a role this build knows. Set one of: production | stage | development | e2e." ;;
   esac
-  local name
+  local name bad stream
+  bad="$(env_nonascii_lead_line)" || true
+  [ -z "$bad" ] || die "$IMS_ENV_FILE line ${bad} starts with a non-ASCII or control character (for example a non-breaking space). docker --env-file trims such characters from the start of a line but this deploy cannot read them reliably; remove them."
+  # Capture the stream ONCE and grep a here-string: `env_stream | grep -q` would let grep exit early, sed die of SIGPIPE on a large file,
+  # and under pipefail the pipeline would read as "not found" (the gate failing open).
+  stream="$(env_stream)"
   for name in "${RELEASE_VARS[@]}"; do
-    if env_stream | LC_ALL=C grep -Eq "${ENV_LEAD_WS}${name}="; then
+    if LC_ALL=C grep -Eq "${ENV_LEAD_WS}${name}=" <<<"$stream"; then
       die "$IMS_ENV_FILE sets ${name}, which can release a connector to write. Remove it: connectors are released only by the first-load plan's writer switch, not by this deploy."
     fi
   done
