@@ -71,7 +71,7 @@ export type ReversalEffects = {
    * `paidAt: { not: null }`, so this is the write that retires the order from every future poll. Until
    * it succeeds the whole decision is re-runnable; after it, nothing is.
    */
-  clearPaidAt: (orderId: string) => Promise<void>
+  clearPaidAt: (orderId: string, ctx: ClearContext) => Promise<void>
   // Alert + audit ALWAYS fire on a completed reversal (status is never auto-reverted).
   // `wcHandled` carries whether a recent WC refund may already cover the revenue side,
   // so the message can add context — but the alert is never suppressed, since a WC
@@ -81,6 +81,9 @@ export type ReversalEffects = {
   notifyNeedsAttention: (order: DetectedReversalOrder, ctx: ReversalContext) => Promise<void>
   logReversalDetected: (order: DetectedReversalOrder, ctx: ReversalContext) => Promise<void>
 }
+
+/** What the clear knows about how the whole order's credit is (or is not) covered, so a removal's report can say whether a hand credit is owed. */
+export type ClearContext = ReversalContext & { invoiceVoided: boolean }
 
 export type ReversalContext = {
   wcHandled: boolean
@@ -223,7 +226,7 @@ export async function handleDetectedReversal(
     try {
       // Payment is genuinely gone in Xero → reconcile paidAt regardless of channel. Last, because
       // this is what makes the order invisible to the next poll.
-      await effects.clearPaidAt(order.id)
+      await effects.clearPaidAt(order.id, { ...ctx, invoiceVoided: opts.invoiceVoided })
     } catch (clearError) {
       failures.push(`clearing paidAt failed: ${String(clearError)}`)
     }
