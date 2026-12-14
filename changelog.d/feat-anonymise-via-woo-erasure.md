@@ -1,0 +1,5 @@
+### Anonymise asks the storefront to erase through WooCommerce's own erasure request (erasure)
+
+- New setting (Sync > WooCommerce, default off): **Anonymise** on a contact that has a storefront account or orders first asks the shop, through the o3d-privacy plugin's `erasure-api` endpoint, to run a WordPress erasure request (confirmed on the operator's say-so, no email to the customer). One erasure path: WooCommerce's erasers, the plugin's cross-system erasure and IMS's existing storefront-anonymisation detection do the rest.
+- IMS erases locally only after every storefront request completed; a held, timed-out or failed call erases nothing, shows a clear status and can be retried safely (the endpoint is idempotent). Request id and outcome are kept on a retained audit row; contacts with no storefront account or orders are erased locally only, and that is recorded.
+- Write to the shop goes through the producer seam (new ownership-map operation `woocommerce.erasure-request`) and the egress barrier: stage never writes to live.

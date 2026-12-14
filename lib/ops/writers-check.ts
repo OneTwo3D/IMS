@@ -150,6 +150,8 @@ export const IMS_WRITER_SWITCHES: readonly Switch[] = [
   { key: 'woocommerce.order.trackship-refire', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }, { settingTrue: 'trackship_refire_enabled', defaultValue: 'false' }] },
   { key: 'woocommerce.fx-rates', trigger: 'automatic', requires: [{ plugin: 'woocommerce' }, { settingTrue: 'wc_fx_push_enabled', defaultValue: 'false' }] },
   { key: 'woocommerce.webhooks', trigger: 'operator', requires: [{ plugin: 'woocommerce' }] },
+  // An operator's Anonymise asks the storefront to run an erasure request; off by default (wc_erasure_request_enabled).
+  { key: 'woocommerce.erasure-request', trigger: 'operator', requires: [{ plugin: 'woocommerce' }, { settingTrue: 'wc_erasure_request_enabled', defaultValue: 'false' }] },
 ]
 
 /** Mapped operations with no IMS-side writer to switch, each with the reason. Every other mapped row must have a switch above. */
