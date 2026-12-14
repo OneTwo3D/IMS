@@ -251,7 +251,37 @@ test('a release that throws (lock wait timeout) leaves that refund parked, the r
   assert.equal(w.confirmations.length, 1, 'the confirmation committed')
   assert.deepEqual(result.stillParked.map((entry) => entry.refundId), ['refund-1'])
   assert.match(result.stillParked[0].reason, /confirm again/)
+  assert.deepEqual(result.failed.map((f) => [f.refundId, f.retryable]), [['refund-1', true]])
   assert.deepEqual(result.released, [{ refundId: 'refund-2', amount: 30 }])
   assert.equal(w.refunds[0].unearnedReversalParkedAmount, 40)
   assert.equal(w.refunds[1].unearnedReversalParkedAmount, null)
 })
+
+test('a non-transient error in a release is reported as a non-retryable failure with the raw error, never as a lock timeout; the rest are still tried', async () => {
+  const w = world({ refunds: [parkedRefund('refund-1', 40), parkedRefund('refund-2', 30, { createdAt: new Date('2026-12-02T00:00:00Z') })] })
+  const d = deps(w, [])
+  const realClient = d.client as unknown as { $transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
+  const original = realClient.$transaction
+  let calls = 0
+  realClient.$transaction = async (fn) => {
+    calls += 1
+    if (calls === 1) throw new TypeError('x is not a function')
+    return original(fn)
+  }
+  const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, d)
+  assert.ok(result.ok)
+  assert.deepEqual(result.failed, [{ refundId: 'refund-1', orderId: 'order-1', error: 'x is not a function', retryable: false }])
+  assert.doesNotMatch(result.stillParked[0].reason, /lock/)
+  assert.deepEqual(result.released, [{ refundId: 'refund-2', amount: 30 }])
+})
+
+for (const code of ['P2028', 'P2034', 'P1001', 'P1017', '40001', '40P01']) {
+  test(`error code ${code} is classified as transient`, async () => {
+    const w = world()
+    const d = deps(w, [])
+    ;(d.client as unknown as { $transaction: unknown }).$transaction = async () => { throw Object.assign(new Error('e'), { code }) }
+    const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, d)
+    assert.ok(result.ok)
+    assert.equal(result.failed[0].retryable, true)
+  })
+}
