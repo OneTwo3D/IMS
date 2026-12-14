@@ -4876,7 +4876,8 @@ export async function raisePartialPaymentRemovalCreditNote(
     }
   }
   const plan = planRemovalCreditNoteLines({
-    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase, taxRate: l.taxRate?.rate == null ? undefined : decimalToNumber(l.taxRate.rate) })),
+    // A line with no tax rate record posts at the order default's code (the credit note's chain: posted code, line code, order default), so the gross check prices it at the order default rate, never at 0%.
+    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase, taxRate: l.taxRate?.rate == null ? decimalToNumber(order.taxRatePercent) : decimalToNumber(l.taxRate.rate) })),
     shippingBase: order.shippingBase ?? 0,
     orderNetTotalBase: subtractMoney(order.totalBase, order.taxBase ?? 0),
     orderDiscountBase,

@@ -6667,6 +6667,10 @@ model PaymentRemovalReconciliation {
   ledgerAction       String   @default("OPERATOR_DECISION") @map("ledger_action")
   /// The credit note (SalesOrderRefund) IMS raised for this removal, when the setting xero_partial_payment_removal_credit_note_enabled was on. NULL = none raised. A plain pointer, no foreign key.
   refundId           String?  @map("refund_id")
+  /// Set when a PARTIAL restoration withdrew this removal's credit note (ledgerAction MANUAL_CREDIT_NOTE with a refund): the part of the removal that is still missing and left to a person to credit by hand. NULL otherwise.
+  missingForeign     Decimal? @map("missing_foreign") @db.Decimal(18, 4)
+  /// When a later restoration or clear was reported against that hand-credited remainder (once: the report is not repeated on later restorations). NULL until reported.
+  handCreditReportedAt DateTime? @map("hand_credit_reported_at")
   createdAt          DateTime @default(now()) @map("created_at")
 
   order SalesOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)

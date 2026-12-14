@@ -1,0 +1,6 @@
+### Partial payment removal credit note: review follow-ups (Xero)
+- The gross check prices a line with no tax rate at the order default rate (the code its credit note line posts at) instead of 0%, so rounding is no longer moved onto the wrong line. The feature is still off by default (`xero_partial_payment_removal_credit_note_enabled`).
+- A removal withdrawn ahead of a full reversal's chargeback is put back (waiting for a credit note, with an admin alert) if the chargeback fails, so a payment restored in the meantime cannot leave it uncredited and unreported.
+- The retry sweep for stranded withdrawals selects only stranded orders in SQL, oldest first, in bounded batches; a note that stays blocked is reported once, not every day.
+- The hand-credit warning for a partly restored removal names the part really still missing (new nullable columns on `payment_removal_reconciliations`) and is not repeated. Wording fixes: the pre-chargeback report no longer says the shortfall is cleared, a full-reversal clear no longer says money came back, and a retried withdrawal says it is a retry.
+- Tests: new unit tests for the wording and the unknown-rate check, and concurrency tests for the put-back, the stranded selection, report-once and the remainder.

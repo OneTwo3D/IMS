@@ -16,7 +16,7 @@ import type { RefundRequestLine } from '@/lib/domain/sales/refund-service'
 // invoice carries it): the lines are credited at their PRE-discount nets and the discount line at the same fraction of the discount, so every line, and the discount
 // at the order default tax code, carries VAT at its own rate and the credit note's gross equals the removed amount, on a mixed-rate order too.
 
-export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; omit when the line has no tax rate record (it is then taken as zero-rated, as it posts). */ taxRate?: number }
+export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; the caller passes the rate of the code the line will POST at (its own rate, else the order default's: the credit note's tax code chain). Omit it only when that rate cannot be named: the gross check is then NOT run (a guess at 0% would move the wrong drift onto the largest line). */ taxRate?: number }
 
 export type RemovalCreditPlan =
   | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal }
@@ -99,11 +99,12 @@ export function planRemovalCreditNoteLines(input: {
     kept.push({ lineId: null, productId: null, description: 'Order discount', qty: 0, totalBase: discountCredit.neg().toNumber(), lineKind: 'discount' })
   }
   // THE GROSS CHECK: Xero works VAT out per line, so on a multi-line mixed-rate order the credit note's gross can drift from the removed amount by pennies. It is computed here as
-  // the credit note will post (each line at its own rate, rounded once per line). Any drift is put on the LARGEST positive line (its net moved by the drift grossed down at that
-  // line's own rate), so the invoice is not left with a residual; a drift that cannot be closed to within one minor unit refuses the plan. A line with no tax rate record posts with
-  // no VAT, so it is taken as ZERO-RATED here (the check is never skipped for it).
-  if (input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null) {
-    const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate ?? 0]))
+  // the credit note will post (each line at the rate of the code it posts at, rounded once per line). Any drift is put on the LARGEST positive line (its net moved by the drift grossed down at that
+  // line's own rate), so the invoice is not left with a residual; a drift that cannot be closed to within one minor unit refuses the plan. A line whose posting rate the caller could not name is
+  // never assumed to be zero-rated (the credit note posts it at its code or the order default, with VAT): the check is not run at all for such an order, and nothing is moved.
+  const everyRateKnown = kept.every((l) => l.lineKind === 'shipping' || l.lineKind === 'discount' || (l.lineId != null && input.lines.find((x) => x.lineId === l.lineId)?.taxRate != null))
+  if (everyRateKnown && input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null) {
+    const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate as number]))
     const rateOf = (l: RefundRequestLine): number => (l.lineKind === 'shipping' ? input.shippingTaxRate! : l.lineKind === 'discount' ? input.discountTaxRate! : (rateOfLine.get(l.lineId ?? '') ?? 0))
     const grossOf = (): Decimal => kept.reduce((sum, l) => addMoney(sum, roundQuantity(multiplyMoney(l.totalBase, 1 + rateOf(l)), 2)), toDecimal(0))
     const expectedBase = roundQuantity(multiplyMoney(removed, input.baseOverForeign), 2)

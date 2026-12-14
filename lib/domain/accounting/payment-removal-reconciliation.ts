@@ -97,14 +97,24 @@ type ClearedReport = { level: 'WARNING' | 'ERROR'; action: string; description: 
  * THE ONE REPORT OF A SHORTFALL CLEARED OUTRIGHT (a full reversal, a payment deleted, Mark Paid toggled off), written ONCE, inside the transaction that did it, by whichever path it
  * was: an activity row on the order and, for everything that needs a person, admin notifications. `ref` is the order NUMBER the operator knows the order by.
  */
-export function describeShortfallCleared(ref: string, currency: string, shortfall: DecimalInput, w: RestorationWithdrawals): ClearedReport | null {
+export type ShortfallClearContext =
+  /** Mark Paid toggled off, a payment deleted: the shortfall is cleared, nothing came back and no chargeback is involved. */
+  | 'cleared'
+  /** A full reversal's clear after its chargeback (raised, or refused for a person to raise): the WHOLE order is credited once. */
+  | 'full-reversal'
+  /** The withdrawal made AHEAD of a full reversal's chargeback: the shortfall is not cleared yet (the chargeback and the clear follow, and the chargeback may still fail). */
+  | 'pre-chargeback'
+
+export function describeShortfallCleared(ref: string, currency: string, shortfall: DecimalInput, w: RestorationWithdrawals, context: ShortfallClearContext = 'cleared'): ClearedReport | null {
   if (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0) return null
   const shadowed = w.withdrawn.filter((x) => x.shadow).length
   const blockedText = w.blocked.length === 0 ? '' : blockedWithdrawalText(w, currency)
   const partlyText = w.partlyRestored.length === 0 ? '' : `${w.partlyRestored.length} removal(s) were only partly covered: ${w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')} is still missing and must be credited by hand if it is owed.`
-  const handText = w.handCredits.length === 0 ? '' : handCreditWarning(ref, currency, w.handCredits)
+  const handText = w.handCredits.length === 0 ? '' : handCreditWarning(ref, currency, w.handCredits, context === 'full-reversal' ? 'full-reversal' : 'cleared')
   const description = withLedgerCheck(
-    `The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`
+    (context === 'pre-chargeback'
+      ? `The payment of order ${ref} was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (${toDecimal(shortfall).toString()} ${currency}) were withdrawn AHEAD of the chargeback that credits the whole order once: ${w.withdrawn.length} withdrawn. The recorded shortfall stays until the reversal completes; if the chargeback fails, the removal is put back and reported again.`
+      : `The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`)
     + (shadowed > 0 ? ` ${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.` : '')
     + (w.uncreditedResolved.length > 0 ? ` ${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.` : '')
     + (partlyText ? ` ${partlyText}` : '')
@@ -130,10 +140,26 @@ function blockedWithdrawalText(w: RestorationWithdrawals, currency: string): str
   )
 }
 
-/** Hand credits are unprotected when money comes back: say which removals were left to a person and that their credit may now be for money that was received. */
-export function handCreditWarning(ref: string, currency: string, handCredits: RestorationWithdrawals['handCredits']): string {
+/**
+ * Hand credits are unprotected when the shortfall they were raised for moves. `context`: 'restored' (a payment came back), 'cleared' (the shortfall was cleared outright: Mark Paid off, a payment deleted;
+ * no money came back) or 'full-reversal' (the payment was reversed in full: the chargeback credits the WHOLE order once, so a hand credit for the removal would be a second credit).
+ */
+export function handCreditWarning(ref: string, currency: string, handCredits: RestorationWithdrawals['handCredits'], context: 'restored' | 'cleared' | 'full-reversal' = 'restored'): string {
+  const list = handCredits.map((h) => `${h.amount} ${currency}${h.state === 'remainder' ? ', the part still missing after an earlier partial restoration' : ''}`).join('; ')
+  if (context === 'full-reversal') {
+    return withLedgerCheck(
+      `The payment on order ${ref} was reversed in full, and the whole order is credited ONCE by the chargeback (or must be, by hand, if the chargeback was refused). IMS had left removal(s) of it to a person to credit by hand (${list}). `
+      + 'Any credit note or write-off raised for them in the accounting system is now a SECOND credit on top of the whole-order credit: reverse it.',
+    )
+  }
+  if (context === 'cleared') {
+    return withLedgerCheck(
+      `The recorded payment shortfall of order ${ref} was cleared (the payment was deleted or the order marked unpaid), for removal(s) that IMS left to a person to credit by hand (${list}). `
+      + 'If a credit note or write-off was raised in the accounting system for them, check whether it is still owed and reverse or reduce it if not.',
+    )
+  }
   return withLedgerCheck(
-    `Money came back on order ${ref} for removal(s) that IMS left to a person to credit by hand (${handCredits.map((h) => `${h.amount} ${currency}${h.state === 'remainder' ? ', the part still missing after an earlier partial restoration' : ''}`).join('; ')}). `
+    `Money came back on order ${ref} for removal(s) that IMS left to a person to credit by hand (${list}). `
     + 'If a credit note or write-off was raised in the accounting system for them, it may now be for money that was received: check it and reverse or reduce it.',
   )
 }
@@ -162,6 +188,7 @@ export async function appendShortfallCleared(
   tx: Prisma.TransactionClient,
   orderId: string,
   now: Date = new Date(),
+  context: Exclude<ShortfallClearContext, 'pre-chargeback'> = 'cleared',
 ): Promise<RestorationWithdrawals | null> {
   await lockSalesOrder(tx, orderId)
   const order = await tx.salesOrder.findUnique({
@@ -182,7 +209,7 @@ export async function appendShortfallCleared(
     },
   })
   const withdrawals = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now)
-  const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, withdrawals)
+  const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, withdrawals, context)
   if (report) await persistClearedReport(tx, orderId, report)
   return withdrawals
 }
@@ -214,7 +241,7 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
       const shortfall = toDecimal(order.paymentRemovedForeign)
       const w = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now, { liveOnly: true })
       if (w.blocked.length > 0) throw new RemovalWithdrawalRolledBack(w)
-      const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w)
+      const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w, 'pre-chargeback')
       if (report) await persistClearedReport(tx, orderId, report)
       return w
     })
@@ -223,4 +250,43 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
     if (error instanceof RemovalWithdrawalRolledBack) return { withdrawals: error.withdrawals, blocked: true }
     throw error
   }
+}
+
+/**
+ * THE WITHDRAWAL IS UNDONE WHEN THE CHARGEBACK IT WAS MADE FOR DID NOT HAPPEN. `withdrawRemovalCreditNotesBeforeChargeback` commits on its own, ahead of the chargeback. If the chargeback then
+ * fails transiently, paidAt is held and the reversal is re-attempted next poll; but if the ledger's payment is restored to a partial state before that poll, no reversal is seen any more and the
+ * partial-removal path finds the shortfall already recorded, so nothing would ever credit the removal: the note stays withdrawn, with no alert. So the removal records the withdrawal retired are put BACK
+ * (waiting for a credit note again: the retry sweep raises a new one while the setting is on, and the operator is told either way), under the order lock, only while the order still records a shortfall
+ * that holds them. Returns how many were put back.
+ */
+export async function reopenRemovalsWithdrawnBeforeChargeback(orderId: string, withdrawals: RestorationWithdrawals, reason: string): Promise<number> {
+  if (withdrawals.withdrawn.length === 0) return 0
+  return await db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, orderId)
+    const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true, orderNumber: true, externalOrderNumber: true, currency: true } })
+    if (!order || order.paymentRemovedForeign == null) return 0
+    let free = toDecimal(order.paymentRemovedForeign)
+    let reopened = 0
+    let total = toDecimal(0)
+    for (const w of withdrawals.withdrawn) {
+      const rec = await tx.paymentRemovalReconciliation.findUnique({ where: { id: w.recordId }, select: { amountForeign: true, ledgerAction: true, refundId: true } })
+      if (!rec || rec.ledgerAction !== 'WITHDRAWN' || rec.refundId !== w.refundId) continue
+      if (compareDecimal(free, rec.amountForeign) < 0) continue
+      const put = await tx.paymentRemovalReconciliation.updateMany({ where: { id: w.recordId, ledgerAction: 'WITHDRAWN', refundId: w.refundId }, data: { ledgerAction: 'OPERATOR_DECISION', refundId: null } })
+      if (put.count !== 1) continue
+      free = free.minus(rec.amountForeign)
+      total = total.plus(rec.amountForeign)
+      reopened++
+    }
+    if (reopened === 0) return 0
+    const ref = order.orderNumber ?? order.externalOrderNumber ?? orderId
+    const message = withLedgerCheck(
+      `The removal credit note(s) of order ${ref} were withdrawn ahead of a full reversal's chargeback, but the chargeback did not go through (${reason}). ${reopened} removal(s) (${total.toString()} ${order.currency}) were put back as waiting for a credit note: IMS raises a new one while the partial removal credit note setting is on, otherwise they are an operator decision again. If the payment has come back meanwhile, nothing is credited.`,
+    )
+    await persistClearedReport(tx, orderId, {
+      level: 'WARNING', action: 'payment_removal_withdrawal_reopened', description: message,
+      alerts: [{ title: 'A removal withdrawn ahead of a chargeback was put back', message }],
+    })
+    return reopened
+  })
 }
