@@ -4,8 +4,11 @@ import test from 'node:test'
 import {
   SHADOW_PRUNE_BATCH_SIZE,
   SHADOW_PRUNE_MAX_BATCHES,
+  SHADOW_SUMMARY_KEPT_KEYS,
+  newShadowRetentionReport,
   compactOutboundShadowWrites,
   destinationEgressOpen,
+  destinationEgressState,
   liveSinceSettingKey,
   monthsBeforeClamped,
   shadowCompactCutoff,
@@ -142,4 +145,106 @@ test('source scan: retention.ts contains no DELETE and no deleteMany on the shad
   const text = readFileSync('lib/domain/outbound-shadow/retention.ts', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
   assert.doesNotMatch(text, /DELETE\s+FROM|outboundShadowWrite\s*\.\s*delete|TRUNCATE/i)
   assert.equal((text.match(/\bUPDATE\s+"outbound_shadow_writes"/g) ?? []).length, 1)
+})
+
+const MINTSOFT_ENV = {
+  PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'mintsoft',
+  MINTSOFT_WRITE_ALLOWED: 'https://api.mintsoft.co.uk|89',
+  MINTSOFT_WRITES_LIVE_FROM: '2026-12-12T00:00:00Z',
+}
+// WooCommerce's IMS-owned operations span steps M (meta, completions, tracking), W (stock, webhooks) and X (invoice note and document).
+const WOO_ENV = {
+  PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'woocommerce',
+  WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example.com',
+  MINTSOFT_WRITES_LIVE_FROM: '2026-12-12T00:00:00Z',
+  WC_WRITES_LIVE_FROM: '2026-12-12T00:00:00Z',
+  XERO_WRITES_LIVE_FROM: '2026-12-12T00:00:00Z',
+}
+const ctx = (env: Record<string, string | undefined>, attestations: ReadonlySet<string> = ALL_ATTESTED) => ({ env, now: NOW, attestations })
+
+test('Mintsoft opens with its grant, its own live-from and the confirmation, and not without any of them', () => {
+  assert.equal(destinationEgressState('mintsoft', ctx(MINTSOFT_ENV)), 'open')
+  assert.equal(destinationEgressState('mintsoft', ctx({ ...MINTSOFT_ENV, MINTSOFT_WRITES_LIVE_FROM: '2027-08-01T00:00:00Z' })), 'held')
+  assert.equal(destinationEgressState('mintsoft', ctx({ ...MINTSOFT_ENV, MINTSOFT_WRITE_ALLOWED: undefined })), 'held')
+  assert.equal(destinationEgressState('mintsoft', ctx({ ...MINTSOFT_ENV, PRODUCER_HOLD_ENFORCED_DESTINATIONS: undefined })), 'legacy')
+})
+
+test('WooCommerce opens only when every step it spans is live: one step live and another held keeps it closed', () => {
+  assert.equal(destinationEgressState('woocommerce', ctx(WOO_ENV)), 'open')
+  // Only step M live.
+  assert.equal(destinationEgressState('woocommerce', ctx({ ...WOO_ENV, WC_WRITES_LIVE_FROM: undefined, XERO_WRITES_LIVE_FROM: undefined })), 'held')
+  // Steps M and W live, step X not yet reached.
+  assert.equal(destinationEgressState('woocommerce', ctx({ ...WOO_ENV, XERO_WRITES_LIVE_FROM: '2027-08-01T00:00:00Z' })), 'held')
+  // Step W not yet reached.
+  assert.equal(destinationEgressState('woocommerce', ctx({ ...WOO_ENV, WC_WRITES_LIVE_FROM: '2027-08-01T00:00:00Z' })), 'held')
+  assert.equal(destinationEgressOpen('woocommerce', ctx({ ...WOO_ENV, MINTSOFT_WRITES_LIVE_FROM: undefined })), false)
+})
+
+test('a destination with one step live and another held is never stamped or compacted, and loses a stamp it had', async () => {
+  const partial = { ...WOO_ENV, XERO_WRITES_LIVE_FROM: undefined }
+  const fresh = fakeClient({ batches: [5] })
+  assert.equal(await compactOutboundShadowWrites(fresh, partial, NOW), 0)
+  assert.equal(fresh.settings.has(liveSinceSettingKey('woocommerce')), false, 'no stamp while one step is held')
+  assert.equal(fresh.statements.length, 0)
+  const stamped = fakeClient({ settings: { [liveSinceSettingKey('woocommerce')]: '2026-01-01T00:00:00.000Z' }, batches: [5] })
+  const report = newShadowRetentionReport()
+  assert.equal(await compactOutboundShadowWrites(stamped, partial, NOW, report), 0)
+  assert.equal(stamped.settings.has(liveSinceSettingKey('woocommerce')), false)
+  assert.deepEqual(report.stampsRemoved, [{ destination: 'woocommerce', state: 'held' }])
+})
+
+test('Woo and Mintsoft each stamp on their first open night and compact after 6 months, bound to their own destination', async () => {
+  for (const [destination, env] of [['woocommerce', WOO_ENV], ['mintsoft', MINTSOFT_ENV]] as const) {
+    const first = fakeClient({ batches: [3] })
+    assert.equal(await compactOutboundShadowWrites(first, env, NOW), 0)
+    assert.equal(first.settings.get(liveSinceSettingKey(destination)), NOW.toISOString())
+    const later = fakeClient({ settings: { [liveSinceSettingKey(destination)]: '2026-12-12T00:00:00.000Z' }, batches: [3] })
+    assert.equal(await compactOutboundShadowWrites(later, env, NOW), 3)
+    assert.ok(later.statements[0]!.values.includes(destination))
+  }
+})
+
+test('a stamp removed because enforcement was switched off is reported once, as legacy', async () => {
+  const client = fakeClient({ settings: { [liveSinceSettingKey('xero')]: '2026-12-12T00:00:00.000Z' } })
+  const report = newShadowRetentionReport()
+  await compactOutboundShadowWrites(client, {}, NOW, report)
+  assert.deepEqual(report.stampsRemoved, [{ destination: 'xero', state: 'legacy' }])
+  const again = newShadowRetentionReport()
+  await compactOutboundShadowWrites(client, {}, NOW, again)
+  assert.deepEqual(again.stampsRemoved, [], 'nothing left to remove, so nothing to report the next night')
+})
+
+test('the compaction SQL keeps exactly SHADOW_SUMMARY_KEPT_KEYS, as bound parameters', async () => {
+  const client = fakeClient({ settings: { [liveSinceSettingKey('xero')]: '2026-12-12T00:00:00.000Z' }, batches: [1] })
+  await compactOutboundShadowWrites(client, XERO_ENV, NOW)
+  const { sql, values } = client.statements[0]!
+  for (const key of SHADOW_SUMMARY_KEPT_KEYS) {
+    assert.ok(values.includes(key), `${key} is bound`)
+    assert.ok(!sql.includes(`'${key}'`), `${key} is not spliced into the SQL text`)
+  }
+  assert.match(sql, /e\.key IN \(\?,\?,\?\)/)
+})
+
+test('a failure while compacting is recorded, compacts nothing further for that destination, and does not stop the others', async () => {
+  const client = fakeClient({ settings: { [liveSinceSettingKey('xero')]: '2026-12-12T00:00:00.000Z', [liveSinceSettingKey('mintsoft')]: '2026-12-12T00:00:00.000Z' }, batches: [2] })
+  const real = client.$queryRaw
+  let calls = 0
+  client.$queryRaw = async (query: { sql: string; values: unknown[] }) => {
+    calls++
+    if (query.values.includes('mintsoft')) throw new Error('lock timeout')
+    return real(query)
+  }
+  const report = newShadowRetentionReport()
+  const compacted = await compactOutboundShadowWrites(client, { ...XERO_ENV, ...MINTSOFT_ENV, PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero,mintsoft' }, NOW, report)
+  assert.equal(compacted, 2, 'xero still compacted')
+  assert.equal(calls, 2)
+  assert.equal(report.failures.length, 1)
+  assert.match(report.failures[0]!, /^mintsoft: lock timeout/)
+})
+
+test('an unreadable confirmation table is recorded in the report', async () => {
+  const report = newShadowRetentionReport()
+  await compactOutboundShadowWrites(fakeClient({ attestationThrows: true }), XERO_ENV, NOW, report)
+  assert.equal(report.failures.length, 1)
+  assert.match(report.failures[0]!, /confirmations unreadable/)
 })
