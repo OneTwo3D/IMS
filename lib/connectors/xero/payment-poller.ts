@@ -34,7 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, markHandCreditsReported, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsWithdrawnBeforeChargeback, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -431,6 +431,11 @@ type ResidualReading<T> = {
   partialRemoved: Map<string, PartialRemovalDoc<T>>
   /** Still withheld, with the reason the readings give between them. */
   withheld: ResidualDoc<T>[]
+  /**
+   * Sales only: documents whose invoice still holds money in the ledger (it is NOT a full reversal, and our payment is not proved gone). A removal that was withdrawn ahead of a chargeback for a
+   * reversal that is not happening any more is reopened for these (reopenRemovalsPendingChargeback). Always empty on the bill side.
+   */
+  paymentStillHeld: T[]
 }
 
 type PartialRemovalDoc<T> = {
@@ -441,7 +446,7 @@ type PartialRemovalDoc<T> = {
 }
 
 function emptyResidual<T>(): ResidualReading<T> {
-  return { provenGone: new Map(), zeroPaidReversed: new Set(), partialRemoved: new Map(), withheld: [] }
+  return { provenGone: new Map(), zeroPaidReversed: new Set(), partialRemoved: new Map(), withheld: [], paymentStillHeld: [] }
 }
 
 /**
@@ -544,6 +549,7 @@ async function readResidualVerdicts<T extends {
       out.provenGone.set(invoice.InvoiceID, { doc, invoice, paymentIds: verdict.paymentIds })
       continue
     }
+    if (referenceType === 'SalesOrder') out.paymentStillHeld.push(doc)
     const measured = reason === 'part-payment' && measurePartial ? measurePartial(doc, invoice, verdict) : null
     if (measured && measured !== 'ALREADY_RECORDED' && (measured.kind === 'REMOVED' || measured.kind === 'RESTORED')) {
       out.partialRemoved.set(invoice.InvoiceID, { doc, invoice, verdict, measurement: measured })
@@ -829,6 +835,15 @@ export async function reconcilePartialRemovals(
   residual: ResidualReading<WithheldOrderDoc>,
   result: PollResult,
 ): Promise<void> {
+  // A removal withdrawn ahead of a chargeback whose reversal did not happen (the ledger holds money again) goes back to waiting for a credit note BEFORE the measurements below, so a restoration
+  // recorded in this same pass resolves it like any other waiting removal. A failure holds the pass (reported, measured again next poll).
+  for (const order of residual.paymentStillHeld) {
+    try {
+      await reopenRemovalsPendingChargeback(order.id, 'the ledger holds money against the invoice again')
+    } catch (e) {
+      result.errors.push(`Putting back the removal credit note(s) withdrawn ahead of a chargeback for order ${order.orderNumber ?? order.externalOrderNumber ?? order.id} failed: ${String(e)}`)
+    }
+  }
   for (const { doc: order, invoice, measurement } of residual.partialRemoved.values()) {
     const ref = order.orderNumber ?? order.externalOrderNumber ?? order.id
     try {
@@ -946,14 +961,19 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     if (w.partlyRestored.length > 0) {
       // The credit note was withdrawn and only part of the money came back: what is still missing is NOT credited by IMS, and the removal alert said nothing would be needed.
       const missing = w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')
-      const message = withLedgerCheck(`The payment removed from order ${ref} came back only in part (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew its credit note for the removal so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`)
+      // A retry's excess is not new money: it only covers part of a note that stood after the money came back (or the shortfall was cleared), so it must not claim that money "came back in part" again.
+      const message = withLedgerCheck(context === 'retry'
+        ? `The withdrawal of a removal credit note of order ${ref} was retried and succeeded, but the money that had come back (or the cleared shortfall) covered only part of that note (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew the whole note so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`
+        : `The payment removed from order ${ref} came back only in part (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew its credit note for the removal so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`)
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_partly_restored_manual_credit', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
       await alertAdmins({ title: 'A removed payment came back only in part', message, actionUrl: `/sales/${orderId}` })
     }
     if (w.handCredits.length > 0) {
       const message = handCreditWarning(ref, currency, w.handCredits)
-      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_hand_credit_superseded', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
-      await alertAdmins({ title: 'A hand credit for a removed payment may now be wrong', message, actionUrl: `/sales/${orderId}` })
+      const logged = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_hand_credit_superseded', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
+      const alerted = await alertAdmins({ title: 'A hand credit for a removed payment may now be wrong', message, actionUrl: `/sales/${orderId}` })
+      // The remainders are marked as reported only NOW, once the report is persisted (a failed report is made again on the next restoration, not lost).
+      if (logged && alerted) await markHandCreditsReported(db, w.handCredits.filter((h) => h.state === 'remainder').map((h) => h.recordId))
     }
     if (w.blocked.length > 0) {
       const message = withLedgerCheck(
@@ -1003,6 +1023,24 @@ export async function retryStrandedRemovalWithdrawals(): Promise<void> {
   } catch (e) {
     console.warn(`[xero] retrying blocked removal credit note withdrawals failed: ${String(e)}`)
   }
+}
+
+/**
+ * The chargeback of a full reversal (the poller's `raiseChargeback` effect). A removal credit note still live for the order is withdrawn FIRST: the chargeback credits the WHOLE order and refuses an
+ * order that carries a refund, so with the note standing it would be skipped and the clear that follows would withdraw the note, crediting nothing. With it gone exactly one credit (the chargeback) results.
+ *
+ * The withdrawal commits on its own and leaves the removal(s) in WITHDRAWN_FOR_CHARGEBACK. Nothing is put back here whatever the chargeback answers (deferred, still pending accounting, created with a warning,
+ * failed): the raise step skips that state, the reversal's completion finalises it, and it is reopened only where the original gap shows up (the payment is no longer fully reversed, see
+ * reopenRemovalsPendingChargeback, called from the poll's partial-payment pass).
+ */
+export async function raiseChargebackWithRemovalWithdrawal(orderId: string, reversalRef: string): Promise<{ raised?: boolean; error?: string; manualResolutionRequired?: boolean }> {
+  const prior = await withdrawRemovalCreditNotesBeforeChargeback(orderId)
+  if (prior.blocked) {
+    const reasons = (prior.withdrawals?.blocked ?? []).map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')
+    return { raised: false, manualResolutionRequired: true, error: withLedgerCheck(`the removal credit note raised for order ${reversalRef} could not be withdrawn (${reasons}), so no chargeback was raised: it may already be in the ledger. Cancel or void it by hand, then credit the whole order once (the order total, no prior refunds counted).`) }
+  }
+  const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
+  return await raiseChargebackForReversedOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
 }
 
 /**
@@ -1214,6 +1252,8 @@ export async function restorePaidAgainOrders(
       const target = compareDecimal(total.minus(ledgerPaid), epsilon) > 0 ? total.minus(ledgerPaid) : toDecimalSafe(0)
       if (compareDecimal(target, shortfall) >= 0) continue
       const restored = shortfall.minus(target)
+      // A removal withdrawn ahead of a chargeback that did not happen (the payment is back) is put back first, so this restoration resolves it like any waiting removal.
+      await reopenRemovalsPendingChargeback(order.id, 'the invoice reads paid again')
       const recorded = await recordPaymentRemoval({
         orderId: order.id, connector: XERO_CONNECTOR, accountingInvoiceId: order.accountingInvoiceId,
         shortfallBefore: order.paymentRemovedForeign,
@@ -1728,31 +1768,7 @@ async function processDeltaChunk(
           // idempotent (one chargeback per order) and refuses orders with any prior
           // refund — the authoritative guard against a double credit note even if the
           // window check races a WC refund. Dynamic import breaks the lib→action cycle.
-          raiseChargeback: async (orderId) => {
-            // A removal credit note still live for this order is withdrawn FIRST: the chargeback credits the WHOLE order and refuses an order that carries a refund, so with the note
-            // standing it would be skipped and the clear that follows would withdraw the note, crediting nothing. With it gone exactly one credit (the chargeback) results.
-            const reversalRef = order.orderNumber ?? order.externalOrderNumber ?? orderId
-            const prior = await withdrawRemovalCreditNotesBeforeChargeback(orderId)
-            if (prior.blocked) {
-              const reasons = (prior.withdrawals?.blocked ?? []).map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')
-              return { raised: false, manualResolutionRequired: true, error: withLedgerCheck(`the removal credit note raised for order ${reversalRef} could not be withdrawn (${reasons}), so no chargeback was raised: it may already be in the ledger. Cancel or void it by hand, then credit the whole order once (the order total, no prior refunds counted).`) }
-            }
-            const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
-            // The withdrawal above committed on its own: when the chargeback it was made for FAILS (transiently: the reversal is retried next poll, or the payment comes back first), the removal
-            // is put back so a restored payment cannot leave the partial removal with neither its credit note nor an alert (reopenRemovalsWithdrawnBeforeChargeback).
-            const putBack = async (why: string) => {
-              if (!prior.withdrawals || prior.withdrawals.withdrawn.length === 0) return
-              await reopenRemovalsWithdrawnBeforeChargeback(orderId, prior.withdrawals, why) // a failure here propagates: the reversal then reads as a failed chargeback and paidAt is held, so the next poll runs it again
-            }
-            try {
-              const chargeback = await raiseChargebackForReversedOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-              if (chargeback.error && chargeback.manualResolutionRequired !== true) await putBack(chargeback.error)
-              return chargeback
-            } catch (e) {
-              await putBack(String(e))
-              throw e
-            }
-          },
+          raiseChargeback: (orderId) => raiseChargebackWithRemovalWithdrawal(orderId, order.orderNumber ?? order.externalOrderNumber ?? orderId),
           // paidAt is reconciled unconditionally on a genuine regression (payment is
           // gone in Xero; the WC refund path does NOT clear paidAt), but ONLY after any
           // required chargeback succeeded — a failed chargeback holds paidAt so the

@@ -2,7 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { compareDecimal, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
-import { withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { REMOVAL_LEDGER_ACTION_WITHDRAWN, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/accounting/partial-payment-removal'
 
@@ -86,7 +86,7 @@ export async function recordPaymentRemoval(params: {
       },
       select: { id: true },
     })
-    const withdrawals = m.kind === 'RESTORED' ? await withdrawRemovalCreditNotesForRestoration(tx, params.orderId, amount, now) : undefined
+    const withdrawals = m.kind === 'RESTORED' ? await withdrawRemovalCreditNotesForRestoration(tx, params.orderId, amount, now, { deferRemainderMark: true }) : undefined
     return { outcome: 'recorded', recordId: row.id, shortfall: after, ...(withdrawals ? { withdrawals } : {}) } as const
   })
 }
@@ -113,7 +113,7 @@ export function describeShortfallCleared(ref: string, currency: string, shortfal
   const handText = w.handCredits.length === 0 ? '' : handCreditWarning(ref, currency, w.handCredits, context === 'full-reversal' ? 'full-reversal' : 'cleared')
   const description = withLedgerCheck(
     (context === 'pre-chargeback'
-      ? `The payment of order ${ref} was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (${toDecimal(shortfall).toString()} ${currency}) were withdrawn AHEAD of the chargeback that credits the whole order once: ${w.withdrawn.length} withdrawn. The recorded shortfall stays until the reversal completes; if the chargeback fails, the removal is put back and reported again.`
+      ? `The payment of order ${ref} was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (${toDecimal(shortfall).toString()} ${currency}) were withdrawn AHEAD of the chargeback that credits the whole order once: ${w.withdrawn.length} withdrawn. The recorded shortfall stays until the reversal completes. The removal(s) wait in a state of their own (nothing raises a new credit note for them while the reversal is pending); if the payment comes back in part instead of being reversed, they are put back and reported again.`
       : `The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`)
     + (shadowed > 0 ? ` ${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.` : '')
     + (w.uncreditedResolved.length > 0 ? ` ${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.` : '')
@@ -191,6 +191,8 @@ export async function appendShortfallCleared(
   context: Exclude<ShortfallClearContext, 'pre-chargeback'> = 'cleared',
 ): Promise<RestorationWithdrawals | null> {
   await lockSalesOrder(tx, orderId)
+  // The shortfall is going away: a removal withdrawn ahead of a chargeback is final now (nothing is left to credit it for).
+  await finalizeRemovalsWithdrawnForChargeback(tx, orderId)
   const order = await tx.salesOrder.findUnique({
     where: { id: orderId },
     select: { paymentRemovedForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, currency: true, totalForeign: true, orderNumber: true, externalOrderNumber: true },
@@ -239,7 +241,7 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
       const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true, currency: true, orderNumber: true, externalOrderNumber: true } })
       if (!order || order.paymentRemovedForeign == null) return null
       const shortfall = toDecimal(order.paymentRemovedForeign)
-      const w = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now, { liveOnly: true })
+      const w = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now, { liveOnly: true, forChargeback: true })
       if (w.blocked.length > 0) throw new RemovalWithdrawalRolledBack(w)
       const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w, 'pre-chargeback')
       if (report) await persistClearedReport(tx, orderId, report)
@@ -252,27 +254,44 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
   }
 }
 
+/** A removal withdrawn ahead of a chargeback becomes final (WITHDRAWN) once the reversal is complete or the shortfall is gone. Under the order lock, inside the caller's transaction. */
+export async function finalizeRemovalsWithdrawnForChargeback(tx: Prisma.TransactionClient, orderId: string): Promise<number> {
+  const done = await tx.paymentRemovalReconciliation.updateMany({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN } })
+  return done.count
+}
+
 /**
- * THE WITHDRAWAL IS UNDONE WHEN THE CHARGEBACK IT WAS MADE FOR DID NOT HAPPEN. `withdrawRemovalCreditNotesBeforeChargeback` commits on its own, ahead of the chargeback. If the chargeback then
- * fails transiently, paidAt is held and the reversal is re-attempted next poll; but if the ledger's payment is restored to a partial state before that poll, no reversal is seen any more and the
- * partial-removal path finds the shortfall already recorded, so nothing would ever credit the removal: the note stays withdrawn, with no alert. So the removal records the withdrawal retired are put BACK
- * (waiting for a credit note again: the retry sweep raises a new one while the setting is on, and the operator is told either way), under the order lock, only while the order still records a shortfall
- * that holds them. Returns how many were put back.
+ * A REMOVAL WITHDRAWN AHEAD OF A CHARGEBACK WAITS FOR THAT CHARGEBACK, IN A STATE OF ITS OWN (WITHDRAWN_FOR_CHARGEBACK). `withdrawRemovalCreditNotesBeforeChargeback` commits on its own, ahead of the chargeback,
+ * and the chargeback may be deferred (a shipment not journaled yet), still pending accounting, or failed: none of those may raise a new removal credit note (the raise step only takes OPERATOR_DECISION), and
+ * none may hand the removal to a person on an order already credited in full. The reversal's completion finalises the record (appendShortfallCleared).
+ *
+ * The ONE case that needs the removal back is the original gap: the payment is no longer fully reversed (the ledger holds it in part again, or in full) while the order still records the shortfall, so the
+ * reversal never completes and nothing would ever credit the removal. The poller calls this then, and only then. It puts the records back as waiting for a credit note (the same poll's restoration, if any,
+ * resolves them against what came back), under the order lock, only where the order still records a shortfall that holds them and NO chargeback refund exists (one that does has credited the whole order: the
+ * records are finalised instead). Returns how many were put back.
  */
-export async function reopenRemovalsWithdrawnBeforeChargeback(orderId: string, withdrawals: RestorationWithdrawals, reason: string): Promise<number> {
-  if (withdrawals.withdrawn.length === 0) return 0
+export async function reopenRemovalsPendingChargeback(orderId: string, reason: string): Promise<number> {
+  const pending = await db.paymentRemovalReconciliation.count({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK } })
+  if (pending === 0) return 0
   return await db.$transaction(async (tx) => {
     await lockSalesOrder(tx, orderId)
     const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true, orderNumber: true, externalOrderNumber: true, currency: true } })
-    if (!order || order.paymentRemovedForeign == null) return 0
+    if (!order) return 0
+    if (await tx.salesOrderRefund.findFirst({ where: { orderId, chargeback: true, deletedAt: null }, select: { id: true } })) {
+      await finalizeRemovalsWithdrawnForChargeback(tx, orderId)
+      return 0
+    }
+    if (order.paymentRemovedForeign == null) return 0
     let free = toDecimal(order.paymentRemovedForeign)
+    const records = await tx.paymentRemovalReconciliation.findMany({
+      where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK },
+      select: { id: true, amountForeign: true, refundId: true }, orderBy: { createdAt: 'desc' },
+    })
     let reopened = 0
     let total = toDecimal(0)
-    for (const w of withdrawals.withdrawn) {
-      const rec = await tx.paymentRemovalReconciliation.findUnique({ where: { id: w.recordId }, select: { amountForeign: true, ledgerAction: true, refundId: true } })
-      if (!rec || rec.ledgerAction !== 'WITHDRAWN' || rec.refundId !== w.refundId) continue
+    for (const rec of records) {
       if (compareDecimal(free, rec.amountForeign) < 0) continue
-      const put = await tx.paymentRemovalReconciliation.updateMany({ where: { id: w.recordId, ledgerAction: 'WITHDRAWN', refundId: w.refundId }, data: { ledgerAction: 'OPERATOR_DECISION', refundId: null } })
+      const put = await tx.paymentRemovalReconciliation.updateMany({ where: { id: rec.id, ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, data: { ledgerAction: 'OPERATOR_DECISION', refundId: null } })
       if (put.count !== 1) continue
       free = free.minus(rec.amountForeign)
       total = total.plus(rec.amountForeign)
@@ -281,7 +300,7 @@ export async function reopenRemovalsWithdrawnBeforeChargeback(orderId: string, w
     if (reopened === 0) return 0
     const ref = order.orderNumber ?? order.externalOrderNumber ?? orderId
     const message = withLedgerCheck(
-      `The removal credit note(s) of order ${ref} were withdrawn ahead of a full reversal's chargeback, but the chargeback did not go through (${reason}). ${reopened} removal(s) (${total.toString()} ${order.currency}) were put back as waiting for a credit note: IMS raises a new one while the partial removal credit note setting is on, otherwise they are an operator decision again. If the payment has come back meanwhile, nothing is credited.`,
+      `The removal credit note(s) of order ${ref} were withdrawn ahead of a full reversal's chargeback, but the payment is no longer fully reversed (${reason}) and no chargeback was raised. ${reopened} removal(s) (${total.toString()} ${order.currency}) were put back as waiting for a credit note: IMS raises a new one while the partial removal credit note setting is on, otherwise they are an operator decision again. If the payment has come back meanwhile, nothing is credited.`,
     )
     await persistClearedReport(tx, orderId, {
       level: 'WARNING', action: 'payment_removal_withdrawal_reopened', description: message,

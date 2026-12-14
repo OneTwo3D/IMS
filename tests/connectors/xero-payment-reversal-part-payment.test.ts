@@ -279,6 +279,8 @@ const dbDouble: Record<string, unknown> = {
   //    the starvation tests vacuous exactly as a row-returning double did in round 5.
   $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const sql = Array.isArray(strings) ? [...strings].join('?') : String(strings)
+    // The stranded-removal retry sweep (it reads the activity log only to sort reported notes last): no stranded order in these scenarios.
+    if (sql.includes('payment_removal_reconciliations')) return []
     state.rawStatements.push(sql)
     if (sql.includes('clock_timestamp()')) {
       if (state.dbClockFails) throw new Error('database clock unavailable')
@@ -420,8 +422,10 @@ const dbDouble: Record<string, unknown> = {
       const { createdAt: _createdAt, ...rest } = where as Row
       return rowMatches(r, rest)
     }),
-    updateMany: async ({ where, data }: { where: { id: string | { in: string[] } }; data: { ledgerAction: string } }) => {
+    updateMany: async ({ where, data }: { where: { id?: string | { in: string[] } }; data: { ledgerAction: string } }) => {
       let count = 0
+      // A clear's finalisation of removals withdrawn ahead of a chargeback is keyed by order and state, not by id: no such record exists in these fixtures.
+      if (where.id === undefined) return { count }
       const ids = typeof where.id === 'string' ? [where.id] : where.id.in
       for (const r of state.removalRecords) if (ids.includes(r.id as string) && r.ledgerAction === 'OPERATOR_DECISION') { r.ledgerAction = data.ledgerAction; count += 1 }
       return { count }
