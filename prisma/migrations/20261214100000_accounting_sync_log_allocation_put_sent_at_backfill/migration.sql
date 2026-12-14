@@ -1,3 +1,4 @@
+-- prisma-schema-scope-ok: data-only backfill | reason: updates existing rows of an existing column; no schema change for Prisma to model
 -- BOUNDED ONE-TIME BACKFILL (rows mid-retry at deploy). A purchase credit-note allocation row that already failed with the "Allocation not confirmed" mark was
 -- retried before "allocationPutSentAt" existed, so it carries no record that its PUT was sent, and the retry's completion proof (gated on that record) would stay
 -- off for it, leaving the row to the duplicate check that refuses it. The mark is only ever written after a PUT was sent and answered, so for exactly those rows
