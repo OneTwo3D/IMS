@@ -117,7 +117,7 @@ test('the ownership set holds ONLY stamped draft rows\' document ids: a real inv
 test('the processor reads the order\'s own draft documents and the order reference, and passes them to the decision (source guard)', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   // ALL of the order's sales-invoice rows are read (not only those with a recorded document id): a cancelled / retired row's attemptedInvoiceNumber is evidence too
-  assert.match(src, /type: 'SALES_INVOICE', referenceType, referenceId \},\n\s+select: \{ externalTransactionId: true, attemptedInvoiceNumber: true, payload: true \}/)
+  assert.match(src, /type: 'SALES_INVOICE', referenceType, referenceId \},\n\s+select: \{ externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true \}/)
   assert.match(src, /draftOwnership = \{\n\s+ownDocumentIds: collectOwnDraftDocumentIds\(siblings\),\n\s+ownAttemptedNumbers: collectOwnDraftAttemptedNumbers\(siblings\)/)
 })
 
@@ -138,17 +138,36 @@ test('a stray DRAFT left by a cancelled / retired draft row of the same order (a
   assert.equal(decide({ ...next, draftOwnership: { ownDocumentIds: [], ownAttemptedNumbers: ['IMS-12345'], reference: null } }).post, false)
 })
 
-test('the attempted-number set holds ONLY stamped draft rows\' numbers (a real invoice sibling\'s attempt is never in it), recorded id or not', () => {
+test('the attempted-number set holds ONLY stamped draft rows\' numbers (a real invoice sibling\'s attempt is never in it), and only rows whose post MAY HAVE LANDED', () => {
   const real = realPayload()
+  const now = Date.UTC(2026, 11, 14, 12, 0, 0)
+  const sent = new Date(now - 60_000)
   const numbers = collectOwnDraftAttemptedNumbers([
-    { attemptedInvoiceNumber: 'IMS-1', payload: draftOf(real) },
-    { attemptedInvoiceNumber: ' IMS-1 ', payload: draftOf(real) },
-    { attemptedInvoiceNumber: 'INV-1', payload: real },
-    { attemptedInvoiceNumber: null, payload: draftOf(real) },
-    { attemptedInvoiceNumber: '  ', payload: draftOf(real) },
-    { attemptedInvoiceNumber: 'IMS-2', payload: draftOf(real) },
-  ])
+    { attemptedInvoiceNumber: 'IMS-1', payload: draftOf(real), remoteAttemptedAt: sent },
+    { attemptedInvoiceNumber: ' IMS-1 ', payload: draftOf(real), remoteAttemptedAt: sent },
+    { attemptedInvoiceNumber: 'INV-1', payload: real, remoteAttemptedAt: sent },
+    { attemptedInvoiceNumber: null, payload: draftOf(real), remoteAttemptedAt: sent },
+    { attemptedInvoiceNumber: '  ', payload: draftOf(real), remoteAttemptedAt: sent },
+    { attemptedInvoiceNumber: 'IMS-2', payload: draftOf(real), remoteAttemptedAt: sent },
+  ], { now })
   assert.deepEqual(numbers, ['IMS-1', 'IMS-2'])
+})
+
+test('a sibling that was only STAMPED by the slot fence (no remote attempt, no stale claim) proves nothing; a recorded attempt or a stale PROCESSING claim does', () => {
+  const real = realPayload()
+  const now = Date.UTC(2026, 11, 14, 12, 0, 0)
+  const staleMs = 900_000
+  const base = { attemptedInvoiceNumber: 'IMS-12345', payload: draftOf(real) }
+  const count = (row: Record<string, unknown>) => collectOwnDraftAttemptedNumbers([{ ...base, ...row }], { now, staleClaimMs: staleMs })
+  assert.deepEqual(count({ status: 'PENDING', remoteAttemptedAt: null }), [], 'stamped only (pending)')
+  assert.deepEqual(count({ status: 'CANCELLED', remoteAttemptedAt: null }), [], 'stamped only (cancelled before any send)')
+  assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: new Date(now - 1_000) }), [], 'a LIVE claim is not a lost post')
+  assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: null }), [], 'no claim instant, no stale proof')
+  assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: new Date(now - staleMs - 1) }), ['IMS-12345'], 'a stale claim may have posted')
+  assert.deepEqual(count({ status: 'FAILED', remoteAttemptedAt: new Date(now - 5_000) }), ['IMS-12345'], 'a recorded remote attempt may have landed')
+  // end to end: a hand-made DRAFT under the IMS number with the order's Reference is refused when the siblings only carry the stamp
+  const hand = decide({ lookup: lookup([claim()]), attemptedInvoiceNumber: null, draftOwnership: { ownDocumentIds: [], ownAttemptedNumbers: count({ status: 'PENDING', remoteAttemptedAt: null }), reference: 'WC-12345' } })
+  assert.equal(hand.post, false)
 })
 
 // ---- 4/5. the draft shadow digest is the switch-OFF digest, and its failure is not silent ----------------------------------------------------------
@@ -406,7 +425,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.equal(wheres.length, 0, 'switch ON: nothing is even read')
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => { throw new Error('settings unreadable') } }), { skipped: 'switch-on', retired: 0 }, 'an unreadable switch retires nothing')
 
-    const result = await sweep.retireStrandedParallelDrafts({ switchOn: async () => false })
+    const result = await sweep.retireStrandedParallelDrafts({ switchOn: async () => false, switchOnInTx: async () => false })
     assert.deepEqual(result, { skipped: 'none', retired: 3 }, 'fresh, tried and the STALE processing draft; the moved row is skipped')
     for (const id of ['draft-fresh', 'draft-tried', 'draft-stale']) assert.equal(rowOf(id).status, 'CANCELLED', id)
     assert.equal(rowOf('draft-fresh').abandonedBeforeRemoteCall, true)
@@ -428,7 +447,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
 
     // throttled: a second tick inside the window does no work at all
     wheres.length = 0
-    assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => false }), { skipped: 'throttled', retired: 0 })
+    assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => false, switchOnInTx: async () => false }), { skipped: 'throttled', retired: 0 })
     assert.equal(wheres.length, 0)
   } finally {
     target.accountingSyncLog = saved.log
@@ -518,7 +537,7 @@ test('the cron runs the sweep before the drain, and a stamped draft claimed with
 
 // ---- sweep: the switch is read per row; each fence key is pinned on its own ---------------------------------------------------------------------------
 
-type SweepFixture = { rows: SweepRow[]; jobs: Array<Record<string, unknown>>; run: (opts: { switchOn: () => Promise<boolean>; afterSnapshot?: (rows: SweepRow[]) => void }) => Promise<{ skipped: string; retired: number }> }
+type SweepFixture = { rows: SweepRow[]; jobs: Array<Record<string, unknown>>; run: (opts: { switchOn: () => Promise<boolean>; switchOnInTx?: () => Promise<boolean>; afterSnapshot?: (rows: SweepRow[]) => void }) => Promise<{ skipped: string; retired: number }> }
 
 async function withSweepDouble<T>(rows: SweepRow[], body: (f: SweepFixture) => Promise<T>): Promise<T> {
   const { db } = await import('@/lib/db')
@@ -550,7 +569,7 @@ async function withSweepDouble<T>(rows: SweepRow[], body: (f: SweepFixture) => P
     return await body({
       rows,
       jobs,
-      run: (opts) => { after = opts.afterSnapshot; return sweep.retireStrandedParallelDrafts({ switchOn: opts.switchOn }) },
+      run: (opts) => { after = opts.afterSnapshot; return sweep.retireStrandedParallelDrafts({ switchOn: opts.switchOn, switchOnInTx: opts.switchOnInTx ?? (async () => false) }) },
     })
   } finally {
     target.accountingSyncLog = saved.log
@@ -602,4 +621,45 @@ test('SWEEP: each attempt-state key of the compare-and-set fences on its own (a 
       assert.equal(f.jobs.length, 0, `${c.name}: the outbox job is untouched`)
     })
   }
+})
+
+test('SWEEP: the switch is read AGAIN inside the cancel transaction; an ON there (or an unreadable switch) cancels no row and stops the sweep', async () => {
+  const real = realPayload()
+  const mk = () => ['a', 'b'].map((id, i): SweepRow => ({ ...sweepBase, id: `row-${id}`, referenceId: `order-${i}`, payload: draftOf(real), status: 'PENDING' }))
+  // the pre-read says OFF for every row; the in-transaction read says ON (the flip landed in the gap)
+  const flipped = mk()
+  await withSweepDouble(flipped, async (f) => {
+    let inTx = 0
+    const result = await f.run({ switchOn: async () => false, switchOnInTx: async () => { inTx += 1; return true } })
+    assert.deepEqual(result, { skipped: 'none', retired: 0 })
+    assert.equal(inTx, 1, 'stops at the first ON')
+    assert.deepEqual(flipped.map((r) => r.status), ['PENDING', 'PENDING'])
+    assert.equal(f.jobs.length, 0)
+  })
+  const unreadable = mk()
+  await withSweepDouble(unreadable, async (f) => {
+    const result = await f.run({ switchOn: async () => false, switchOnInTx: async () => { throw new Error('settings unreadable') } })
+    assert.deepEqual(result, { skipped: 'none', retired: 0 })
+    assert.deepEqual(unreadable.map((r) => r.status), ['PENDING', 'PENDING'])
+  })
+})
+
+test('the in-transaction switch read share-locks the setting row BEFORE it reads it, through the transaction client (source guard + double)', async () => {
+  const { isParallelDraftInvoiceEnabledLocked } = await import('@/lib/domain/accounting/parallel-draft-invoice-settings')
+  const calls: string[] = []
+  const tx = {
+    $queryRaw: async (strings: TemplateStringsArray) => { calls.push(`raw:${strings.join('?')}`); return [] },
+    setting: { findMany: async () => { calls.push('findMany'); return [{ key: 'xero_parallel_draft_sales_invoices_enabled', value: 'true' }] } },
+  }
+  assert.equal(await isParallelDraftInvoiceEnabledLocked(tx as never), true)
+  assert.equal(calls.length, 2)
+  assert.match(calls[0], /FOR SHARE/)
+  assert.equal(calls[1], 'findMany')
+  const src = readFileSync('lib/domain/accounting/parallel-draft-invoice-settings.ts', 'utf8')
+  const fn = src.slice(src.indexOf('export async function isParallelDraftInvoiceEnabledLocked'), src.indexOf('export async function readParallelDraftPrefix'))
+  assert.ok(fn.indexOf('FOR SHARE') > 0 && fn.indexOf('FOR SHARE') < fn.indexOf('getSettingValues('), 'lock first, then read')
+  assert.match(fn, /getSettingValues\(\[PARALLEL_DRAFT_SWITCH_KEY\], tx\)/)
+  const retire = readFileSync('lib/connectors/xero/parallel-draft-retirement.ts', 'utf8')
+  const txStart = retire.indexOf('db.$transaction(async (tx) => {')
+  assert.ok(txStart > 0 && retire.indexOf('isParallelDraftInvoiceEnabledLocked)(tx)') > txStart && retire.indexOf('isParallelDraftInvoiceEnabledLocked)(tx)') < retire.indexOf('tx.accountingSyncLog.updateMany'), 'the locked read precedes the cancel write inside the transaction')
 })

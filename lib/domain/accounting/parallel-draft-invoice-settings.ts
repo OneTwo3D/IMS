@@ -1,4 +1,5 @@
-import { getSettingValue } from '@/lib/settings-store'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { getSettingValue, getSettingValues } from '@/lib/settings-store'
 import {
   PARALLEL_DRAFT_PREFIX_KEY,
   PARALLEL_DRAFT_SWITCH_KEY,
@@ -9,6 +10,17 @@ import {
 /** The admin switch for IMS draft sales invoices beside Xeroom. OFF by default; unset, empty or anything but `true` is off. */
 export async function isParallelDraftInvoiceEnabled(): Promise<boolean> {
   return parallelDraftSwitchIsOn(await getSettingValue(PARALLEL_DRAFT_SWITCH_KEY))
+}
+
+/**
+ * The switch read INSIDE a transaction, with the setting row share-locked (`FOR SHARE`): a writer of the switch waits for this transaction's commit, so the answer cannot change between
+ * this read and the writes the caller makes after it in the same transaction. (A switch that has never been stored has no row to lock; its first write is an INSERT that is not held back.
+ * That reads as OFF here, and the only cost of an ON that lands in that instant is the one-comparison-draft cosmetic case the lock exists to narrow.)
+ */
+export async function isParallelDraftInvoiceEnabledLocked(tx: Prisma.TransactionClient): Promise<boolean> {
+  await tx.$queryRaw`SELECT key FROM settings WHERE key = ${PARALLEL_DRAFT_SWITCH_KEY} FOR SHARE`
+  const values = await getSettingValues([PARALLEL_DRAFT_SWITCH_KEY], tx)
+  return parallelDraftSwitchIsOn(values.get(PARALLEL_DRAFT_SWITCH_KEY) ?? null)
 }
 
 /** The configured number prefix (default `IMS-`); a stored value that is not an allowed prefix reads as the default. */

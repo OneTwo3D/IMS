@@ -1,3 +1,4 @@
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 /**
  * PARALLEL-PHASE DRAFT SALES INVOICES: what IMS may put in Xero for a sales order while Xeroom still owns `sales.invoice`.
  *
@@ -71,13 +72,24 @@ export function collectOwnDraftDocumentIds(siblings: ReadonlyArray<{ externalTra
 }
 
 /**
- * The numbers an order's own DRAFT rows set out to post under (`attemptedInvoiceNumber`), whether or not a document id was ever recorded and whatever the row's status (a
- * cancelled or retired row whose post may have landed leaves exactly this trace). ONLY stamped draft rows count. With the holder's Reference equal to the order's, such a number
- * proves a DRAFT holder is this order's own stray draft; it is never proof on its own.
+ * The numbers an order's own DRAFT rows set out to post under (`attemptedInvoiceNumber`), counted ONLY for a row whose post MAY HAVE LANDED: a remote attempt is recorded
+ * (`remoteAttemptedAt`), or the row is PROCESSING under a claim older than the drain lease (a worker that died mid-post). The draft number is fixed per order, so any sibling that was
+ * merely stamped by the slot fence would otherwise always name the current number and prove nothing: a DRAFT that someone made by hand under the IMS number with the order's Reference
+ * would then be overwritten by the order's next draft row. ONLY stamped draft rows count. With the holder's Reference equal to the order's, such a number proves a DRAFT holder is
+ * this order's own stray draft; it is never proof on its own.
  */
-export function collectOwnDraftAttemptedNumbers(siblings: ReadonlyArray<{ attemptedInvoiceNumber?: string | null; payload?: unknown }>): string[] {
+export function collectOwnDraftAttemptedNumbers(
+  siblings: ReadonlyArray<{ attemptedInvoiceNumber?: string | null; payload?: unknown; remoteAttemptedAt?: Date | null; status?: string | null; processingStartedAt?: Date | null }>,
+  options: { now?: number; staleClaimMs?: number } = {},
+): string[] {
+  const now = options.now ?? Date.now()
+  const staleClaimMs = options.staleClaimMs ?? INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry
+  const mayHaveLanded = (row: { remoteAttemptedAt?: Date | null; status?: string | null; processingStartedAt?: Date | null }): boolean => {
+    if (row.remoteAttemptedAt != null) return true
+    return row.status === 'PROCESSING' && row.processingStartedAt != null && row.processingStartedAt.getTime() < now - staleClaimMs
+  }
   const numbers = siblings
-    .filter((row) => isParallelDraftSyncRow(row))
+    .filter((row) => isParallelDraftSyncRow(row) && mayHaveLanded(row))
     .map((row) => row.attemptedInvoiceNumber?.trim() ?? '')
     .filter((n) => n !== '')
   return [...new Set(numbers)]

@@ -385,4 +385,7 @@ test('LOW3: the PURCHASE_CREDIT_NOTE_ALLOCATION branch hands the helper the bill
   assert.match(branch, /purchaseCreditNoteAllocationProofForEntry\(\{\s*db, entryId, referenceType, referenceId, payload, creditNoteId, accountingInvoiceId, amount, allocationDate, lease,?\s*\}\)/)
   assert.ok(branch.indexOf('allocatePurchaseCreditNote(') > 0 && branch.indexOf('allocatePurchaseCreditNote(') < branch.indexOf('beforePut:'), 'the record is an option of the allocation call, which sends it right before the PUT')
   assert.match(branch, /beforePut: async \(\) => \{\s*if \(await recordAllocationPutSent\(db, entryId, lease\)\) return undefined/)
+  // a refusal because the lease ran out is handed back as lease-expired (nothing sent), not reported as a lost claim
+  assert.match(branch, /Date\.now\(\) >= lease\.deadlineAt\) \{\s*leaseExpiredBeforePut = true/)
+  assert.match(branch, /if \(leaseExpiredBeforePut\) \{[\s\S]*?reason: 'lease-expired'/)
 })

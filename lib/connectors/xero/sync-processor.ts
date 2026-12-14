@@ -6441,7 +6441,7 @@ async function guardSalesInvoiceNumberOwnership(
       const siblings = referenceType === 'SalesOrder'
         ? await db.accountingSyncLog.findMany({
             where: { connector: XERO_CONNECTOR, type: 'SALES_INVOICE', referenceType, referenceId },
-            select: { externalTransactionId: true, attemptedInvoiceNumber: true, payload: true },
+            select: { externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true },
           })
         : []
       draftOwnership = {
@@ -6884,13 +6884,17 @@ export async function refundDeleteVoidFailure(args: {
 
 /**
  * The durable record that a PURCHASE_CREDIT_NOTE_ALLOCATION row's PUT is about to be sent, written ONLY while the caller still holds the row's claim
- * (one conditional statement, `heldClaimWhere`). Returns false, writing nothing, when the claim has moved: the caller then sends nothing.
+ * (one conditional statement, `heldClaimWhere`) AND, when the caller is a lease (it carries `deadlineAt`), while that lease is still unexpired: the fence that runs before the two
+ * reads of `allocatePurchaseCreditNote` refuses an expired lease, and the reads take time, so the same deadline is judged again here, the last statement before the request.
+ * Returns false, writing nothing, when the claim has moved or the lease has run out: the caller then sends nothing.
  */
 export async function recordAllocationPutSent(
   client: Pick<typeof db, 'accountingSyncLog'>,
   entryId: string,
-  claim: HeldClaim,
+  claim: HeldClaim & { deadlineAt?: number },
+  now: () => number = () => Date.now(),
 ): Promise<boolean> {
+  if (claim.deadlineAt !== undefined && now() >= claim.deadlineAt) return false
   const written = await client.accountingSyncLog.updateMany({ where: heldClaimWhere(entryId, claim), data: { allocationPutSentAt: new Date() } })
   return written.count === 1
 }
@@ -8693,6 +8697,7 @@ export async function processClaimedEntry(
         // callback rather than outside it. Two reads and a write happen inside
         // `allocatePurchaseCreditNote` (the shape the review named), so the claim proof must be the
         // statement immediately before the call.
+        let leaseExpiredBeforePut = false
         const fence = await lease.fenceBeforeRemoteWrite('purchase-credit-note-allocation')
         if (!fence.ok) return fence.result
         let claimLostBeforePut = false
@@ -8706,11 +8711,19 @@ export async function processClaimedEntry(
             // re-proves the claim itself (the same predicate as every release). A claim that moved means no record and no PUT.
             beforePut: async () => {
               if (await recordAllocationPutSent(db, entryId, lease)) return undefined
+              if (Date.now() >= lease.deadlineAt) {
+                leaseExpiredBeforePut = true
+                return { refused: 'lease expired before the request' }
+              }
               claimLostBeforePut = true
               return { refused: lostClaimMessage(entryId, 'purchase-credit-note-allocation') }
             },
           },
         )
+        if (leaseExpiredBeforePut) {
+          const message = `Xero sync log ${entryId} was not posted: this entry's lease ran out while the allocation was being prepared (reads of the credit note and bill), before the request was sent. Nothing was sent, so the row is handed back intact and the next run gets a fresh lease.`
+          return { success: false, error: message, notPosted: { reason: 'lease-expired', operation: 'purchase-credit-note-allocation', message } }
+        }
         if (claimLostBeforePut) {
           const message = lostClaimMessage(entryId, 'purchase-credit-note-allocation')
           return { success: false, error: message, notPosted: { reason: 'claim-lost', operation: 'purchase-credit-note-allocation', message } }
