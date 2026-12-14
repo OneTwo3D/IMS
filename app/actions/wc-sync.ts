@@ -96,6 +96,12 @@ export type WcSyncSettings = {
   wc_initial_import_completed: string
   wc_fx_push_enabled: string
   last_wc_fx_push_at: string
+  /** Anonymise asks the storefront to run its own erasure request first (lib/domain/erasure/storefront-erasure.ts). Default 'false'. */
+  wc_erasure_request_enabled: string
+  /** WordPress user (role with erase_others_personal_data) and its application password. The password is never sent to the client (masked to ''). */
+  wc_erasure_api_user: string
+  wc_erasure_api_password: string
+  wc_erasure_api_password_set: string
   envOverrides: Record<string, string>
 }
 
@@ -125,6 +131,7 @@ const SYNC_SETTING_KEYS = [
   'last_wc_order_sync_at', 'last_wc_order_reconcile_at', 'last_wc_product_sync_at', 'last_wc_product_reconcile_at', 'last_wc_stock_sync_at',
   'wc_initial_import_completed',
   'wc_fx_push_enabled', 'last_wc_fx_push_at',
+  'wc_erasure_request_enabled', 'wc_erasure_api_user', 'wc_erasure_api_password',
 ]
 
 // Machine-managed sync state — written by the import / sync / webhook jobs, never
@@ -174,6 +181,10 @@ const SYNC_DEFAULTS: WcSyncSettings = {
   wc_initial_import_completed: '',
   wc_fx_push_enabled: 'false',
   last_wc_fx_push_at: '',
+  wc_erasure_request_enabled: 'false',
+  wc_erasure_api_user: '',
+  wc_erasure_api_password: '',
+  wc_erasure_api_password_set: 'false',
   envOverrides: {},
 }
 
@@ -198,6 +209,8 @@ export async function getWcSyncSettings(): Promise<WcSyncSettings> {
   result.wc_webhook_secret_set = result.wc_webhook_secret || secretFromEnv ? 'true' : 'false'
   result.wc_webhook_secret = ''
   if (secretFromEnv) result.envOverrides.wc_webhook_secret = '(set via environment)'
+  result.wc_erasure_api_password_set = result.wc_erasure_api_password ? 'true' : 'false'
+  result.wc_erasure_api_password = ''
 
   return result
 }
@@ -324,7 +337,7 @@ async function getCurrentWcConnectionFingerprint(): Promise<string> {
 
 export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
   await requireSyncPermission()
-  if (shouldFreshGateSecretWrite(data, 'wc_webhook_secret')) {
+  if (shouldFreshGateSecretWrite(data, 'wc_webhook_secret') || shouldFreshGateSecretWrite(data, 'wc_erasure_api_password')) {
     // audit-ohou: return the structured fresh-auth failure so the client can
     // prompt step-up re-auth and retry, instead of throwing an opaque 500 that
     // surfaces as "An unexpected response was received from the server".

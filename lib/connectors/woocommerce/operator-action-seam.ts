@@ -40,3 +40,14 @@ export async function wooFxHelperProbeShadow(): Promise<WooActionShadow | null> 
   })
   return seam.proceed ? null : { notice: seam.notice }
 }
+
+/** The storefront erasure request (Anonymise on a contact with a storefront account or orders). The subject is the IMS customer id, never an email. */
+export async function wooErasureRequestShadow(customerId: string): Promise<WooActionShadow | null> {
+  const seam = await wooProducerSeam({
+    operation: 'erasure-request',
+    subjectType: 'Customer',
+    subjectId: customerId,
+    payload: { kind: 'storefront-erasure-request' },
+  })
+  return seam.proceed ? null : { notice: seam.notice }
+}

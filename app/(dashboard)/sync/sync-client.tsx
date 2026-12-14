@@ -196,6 +196,63 @@ function EnvOverrideNotice({ overrides }: { overrides: Record<string, string> })
 // onetwoInventory Helper plugin — install + FX push controls
 // ---------------------------------------------------------------------------
 
+function ErasureRequestCard({
+  enabled,
+  user,
+  passwordSet,
+  onSave,
+}: {
+  enabled: boolean
+  user: string
+  passwordSet: boolean
+  onSave: (values: { enabled: boolean; user: string; password: string }) => Promise<{ success: boolean; error?: string }>
+}) {
+  const [on, setOn] = useState(enabled)
+  const [userName, setUserName] = useState(user)
+  const [password, setPassword] = useState('')
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+  async function save() {
+    setSaving(true)
+    setMessage(null)
+    try {
+      const r = await onSave({ enabled: on, user: userName.trim(), password })
+      setMessage(r.success ? { ok: true, text: 'Saved.' } : { ok: false, text: r.error ?? 'Could not save.' })
+      if (r.success) setPassword('')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Card className="p-6 space-y-3">
+      <h2 className="text-base font-semibold">Storefront erasure request (Anonymise)</h2>
+      <p className="text-xs text-muted-foreground">
+        When on, <strong>Anonymise</strong> on a contact that has a storefront account or orders first asks WooCommerce to run its own personal-data erasure request (the o3d-privacy plugin&apos;s
+        <code className="mx-1 rounded bg-muted px-1 py-0.5">erasure-api</code> module, which must be enabled on the store). The operator&apos;s click confirms the request; the customer is not emailed.
+        IMS erases locally only after the storefront request completed. Off by default. Use a dedicated WordPress user whose role has only the capability <em>erase_others_personal_data</em>, with an application password.
+      </p>
+      <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} className="rounded border-input" />
+        <span>Ask the storefront to erase on Anonymise</span>
+      </label>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <Label className="text-xs">WordPress user name</Label>
+          <Input value={userName} onChange={(e) => setUserName(e.target.value)} className="h-9" autoComplete="off" />
+        </div>
+        <div className="space-y-1.5">
+          <Label className="text-xs">Application password {passwordSet ? '(set; leave blank to keep)' : ''}</Label>
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="h-9" autoComplete="new-password" />
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Save</Button>
+        {message && <span className={`text-sm ${message.ok ? 'text-green-600' : 'text-destructive'}`}>{message.text}</span>}
+      </div>
+    </Card>
+  )
+}
+
 function HelperPluginCard({
   webhookSecret,
   fxPushEnabled,
@@ -1046,6 +1103,23 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             )}
           </div>
         </Card>
+
+        {wcConfigured && (
+          <ErasureRequestCard
+            enabled={s.wc_erasure_request_enabled === 'true'}
+            user={s.wc_erasure_api_user}
+            passwordSet={s.wc_erasure_api_password_set === 'true'}
+            onSave={async ({ enabled, user, password }) => {
+              const r = await withStepUp(() => saveShoppingSyncSettings({
+                wc_erasure_request_enabled: enabled ? 'true' : 'false',
+                wc_erasure_api_user: user,
+                ...(password ? { wc_erasure_api_password: password } : {}),
+              }))
+              if (r.success) setS({ ...s, wc_erasure_request_enabled: enabled ? 'true' : 'false', wc_erasure_api_user: user, wc_erasure_api_password_set: password || s.wc_erasure_api_password_set === 'true' ? 'true' : 'false' })
+              return { success: r.success, error: 'error' in r ? (r as { error?: string }).error : undefined }
+            }}
+          />
+        )}
 
         {wcConfigured && (
           <HelperPluginCard

@@ -340,6 +340,11 @@ export const WRITER_OWNERSHIP_MAP = [
     obligationTime: 'not-applicable',
     note: 'Owner answer Q5 (2026-11-18): stays with the operator in P2 until its writer is built; the map will give it to IMS then. Owner ruling 2026-10-25: WooCommerce, IMS and Xero use the SAME set of VAT rates and Xero is the master. In P1 and P2 the owner maintains WooCommerce tax rates by hand, guided by the read-only VAT difference report (`npm run vat:diff`); the IMS writer (`npm run woo:tax-plan`, lib/connectors/woocommerce/tax-rate-writer.ts) is built but held: it records shadows and sends nothing. It only ever touches rates mapped in ShoppingTaxRateMapping or recorded as created by it; rates IMS does not own are never touched.',
   }),
+  row('woocommerce', 'erasure-request', { P1: 'operator-manual', P2: 'IMS' }, {
+    step: 'woocommerce',
+    obligationTime: 'not-applicable',
+    note: 'Anonymise on a contact with a storefront account or orders asks the shop to run a WordPress erasure request (o3d-privacy erasure-api), so erasure has one path. In P1 the operator erases in WooCommerce by hand; at step W IMS does it. Off unless wc_erasure_request_enabled.',
+  }),
   // ---- Customer e-mail: mapped only (decision D7); enforcement stays the existing settings ---------------------
   row('customer-email', 'despatch', { P1: 'woocommerce-native', P2: 'IMS' }, {
     step: 'woocommerce',

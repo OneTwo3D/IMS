@@ -9,6 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
+import { runStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
   createCsvImportExecutionResult,
@@ -546,6 +547,10 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
 /** `expectedMemberIds` is REQUIRED: the ids of the person's records the operator was shown. The server computes the cluster and refuses unless it is exactly that list. */
 export async function anonymiseCustomer(customerId: string, expectedMemberIds: string[]): Promise<{ success: boolean; error?: string; warning?: string; openWarehouseOrders?: number; ambiguousWarehouseOrders?: number; erasedRecords?: number }> {
   const session = await requirePermission('sync')
+  // ONE erasure path: when enabled, the storefront (WooCommerce) is asked FIRST to run its own erasure request for each record that has a storefront account or orders, and IMS
+  // erases locally only if every request completed (lib/domain/erasure/storefront-erasure.ts). A failure erases nothing here and is safe to retry.
+  const storefront = await runStorefrontErasureStep(customerId, expectedMemberIds, session.user.id ?? null)
+  if (!storefront.ok) return { success: false, error: storefront.error }
   // The erasure itself, and its name-free proof, live in one place: see lib/domain/erasure. A customer merged with others is one person (owner decision
   // 2026-11-18): the erasure covers EVERY live record of the cluster, each by the same core, each with its own name-free record.
   const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds })
@@ -555,7 +560,11 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
   const ambiguous = result.warehouse.ambiguous
-  return open + ambiguous > 0
-    ? { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: openWarehouseOrdersWarning(open, ambiguous) }
-    : { success: true, erasedRecords: result.erasedCustomerIds.length }
+  const storefrontNote = storefront.mode === 'storefront'
+    ? `Storefront erasure request${storefront.requestIds.length === 1 ? '' : 's'} ${storefront.requestIds.map((id) => `#${id}`).join(', ')} completed${storefront.replayed > 0 ? ' (already done earlier)' : ''}.`
+    : null
+  if (open + ambiguous > 0) {
+    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
+  }
+  return storefrontNote ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: storefrontNote } : { success: true, erasedRecords: result.erasedCustomerIds.length }
 }
