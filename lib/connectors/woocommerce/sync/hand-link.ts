@@ -188,7 +188,11 @@ export async function writeHandLinkedStatusRowOutcome(tx: HandLinkedRowTx, input
     // the migration with no warehouse state, an order the legacy bridge adopted), the warehouse task is raised now, once, and the row records it.
     const openPayload = (open.payload ?? {}) as Record<string, unknown>
     if (inWarehouse) await healUnknownWarehouseIdTasks(tx, orderId, inWarehouse)
-    if (inWarehouse && wantsTask && openPayload.inWarehouse !== true) {
+    // A link-time "not verified" hold of an order that was ALREADY in the warehouse is written as in-the-warehouse with no task (link-time writes never raise
+    // it); the bridge adoption and the post-link live read re-surface it here, so the check-it task is raised once (an open task for the order stops a second).
+    const unverifiedWithoutTask = kind === 'unverified' && openPayload.inWarehouse === true
+      && !(await tx.wmsOperatorTask.findFirst({ where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', status: 'OPEN' }, select: { id: true } }))
+    if (inWarehouse && wantsTask && (openPayload.inWarehouse !== true || unverifiedWithoutTask)) {
       const raised = await raiseHandLinkedTask(tx, { orderId, wcOrderId: input.externalOrderId, kind, fingerprint }, inWarehouse)
       await tx.shoppingSyncLog.update({ where: { id: open.id }, data: { ...touch, errorMessage: summary, payload: { ...openPayload, differences: [summary], inWarehouse: true, label } as Prisma.InputJsonValue } })
       return { created: false, raised }
@@ -246,7 +250,7 @@ export async function resurfaceHandLinkedHoldAfterLinkWrite(tx: HandLinkedRowTx,
   const handled = await tx.shoppingSyncLog.findFirst({ where: { ...rowWhere, status: 'SYNCED' as const }, select: { id: true, externalId: true, payload: true } })
   if (!handled?.externalId) return false
   const handledPayload = (handled.payload ?? {}) as OpenRowPayload
-  if ((handledPayload.kind !== 'cancelled' && handledPayload.kind !== 'withdrawal') || handledPayload.inWarehouse !== false || !handledPayload.fingerprint) return false
+  if ((handledPayload.kind !== 'cancelled' && handledPayload.kind !== 'withdrawal') || handledPayload.inWarehouse === true || !handledPayload.fingerprint) return false
   await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
   const inWarehouse = await readInWarehouse(orderId, tx)
   if (!inWarehouse) return false
@@ -261,10 +265,30 @@ export async function resurfaceHandLinkedHoldAfterLinkWrite(tx: HandLinkedRowTx,
  * real id. A no-op for an order with no such task.
  */
 export async function healHandLinkedWarehouseIdTasks(orderId: string): Promise<void> {
+  // Cheap unlocked pre-check: nearly every order has no placeholder task, and those must not queue on the order lock (a stall of up to the transaction timeout).
+  const waiting = await db.wmsOperatorTask.findFirst({
+    where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', status: 'OPEN', externalOrderId: orderId, payload: { path: ['handLinked', 'warehouseIdUnknown'], equals: true } },
+    select: { id: true },
+  })
+  if (!waiting) return
   await db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
     const inWarehouse = await readInWarehouse(orderId, tx)
     if (inWarehouse) await healUnknownWarehouseIdTasks(tx, orderId, inWarehouse)
+  }, { maxWait: 15_000, timeout: 20_000 })
+}
+
+/**
+ * After a hand-link commits and the live status read has run: a "not verified" hold that is still standing on an order that is ALREADY in the warehouse gets its
+ * check-it task now (the link transaction itself never raises it). No-op when the hold is gone, the order is not in the warehouse, or a task is already open.
+ * Best effort, in its own transaction; the caller ignores an error (the hold row is already in place).
+ */
+export async function raiseTaskForStandingUnverifiedHold(orderId: string): Promise<boolean> {
+  const standing = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: orderId, payload: { path: ['kind'], equals: 'unverified' } }, select: { id: true } })
+  if (!standing) return false
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
+    return resurfaceHandLinkedHoldAfterLinkWrite(tx, orderId)
   }, { maxWait: 15_000, timeout: 20_000 })
 }
 

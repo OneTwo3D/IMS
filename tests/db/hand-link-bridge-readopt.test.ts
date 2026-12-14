@@ -297,3 +297,76 @@ test('L5: the backfill counts only tasks really raised, lists a not-verified in-
   const again = await w.backfill.backfillHandLinkedWarehouseState({ apply: true })
   assert.equal(again.raised, 0, 'a second run raises nothing and reports nothing raised')
 })
+
+test('L1 (low fixes): adopting a parked AMBIGUOUS_CREATE link points the placeholder task at the adopted warehouse id', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `la1-${randomUUID().slice(0, 8)}`, { state: 'AMBIGUOUS_CREATE', lastAttemptAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  await surface(w, s.externalOrderId)
+  const placeholder = await tasks(w, s.orderId)
+  assert.equal(placeholder.length, 1)
+  assert.equal(placeholder[0]!.externalOrderId, s.orderId)
+  const link = await w.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+  const port = w.sweep.createPrismaWmsOrderPushPort()
+  const bind = await port.bindAdoptedCreate!({ linkId: link.id, connector: 'mintsoft', externalOrderId: 'M-ADOPT', externalOrderNumber: 'M-ADOPT-N', items: null, at: new Date() })
+  assert.equal(bind.bound, true)
+  const healed = await tasks(w, s.orderId)
+  assert.equal(healed.length, 1)
+  assert.equal(healed[0]!.externalOrderId, 'M-ADOPT')
+  assert.match(healed[0]!.queryText, /M-ADOPT-N/)
+})
+
+test('L2 (low fixes): recording a created id for an order with no placeholder task never queues on the order lock', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `la2-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-NOTASK', pushedAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const lockTaken = new Promise<void>((resolve) => { locked = resolve })
+  const holder = w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${s.orderId} FOR UPDATE`
+    locked()
+    await held
+  }, { timeout: 30_000 })
+  await lockTaken
+  try {
+    const started = Date.now()
+    await w.hand.healHandLinkedWarehouseIdTasks(s.orderId)
+    assert.ok(Date.now() - started < 2_000, 'returned without waiting for the lock')
+  } finally {
+    release()
+    await holder
+  }
+})
+
+test('L3 (low fixes): a handled hold whose payload has no inWarehouse field raises the task when the bridge adopts the order', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `la3-${randomUUID().slice(0, 8)}`, null)
+  t.after(() => cleanup(w, s.orderId))
+  await surface(w, s.externalOrderId)
+  const row = (await openRows(w, s.orderId))[0]!
+  const rest = { ...(row.payload as Record<string, unknown>) }
+  delete rest.inWarehouse
+  await w.db.shoppingSyncLog.update({ where: { id: row.id }, data: { status: 'SYNCED', payload: rest as never } })
+  await bridgeLink(w, s.orderId, synced)
+  const raised = await tasks(w, s.orderId)
+  assert.equal(raised.length, 1)
+  assert.match(raised[0]!.queryText, /marked handled while the order was not in the warehouse/)
+})
+
+test('L4 (low fixes): a link-time "not verified" hold of an order already in the warehouse gets its check-it task, once', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `la4-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-INWH', externalOrderNumber: 'M-INWH-N', pushedAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  await w.db.$transaction((tx) => w.hand.writeHandLinkedStatusRow(tx, { orderId: s.orderId, externalOrderId: s.externalOrderId, label: 'WooCommerce order X', kind: 'unverified', status: 'unverified' }))
+  assert.equal((await tasks(w, s.orderId)).length, 0, 'the link transaction itself raises nothing')
+  assert.equal((await openRows(w, s.orderId)).length, 1)
+  assert.equal(await w.hand.raiseTaskForStandingUnverifiedHold(s.orderId), true)
+  const raised = await tasks(w, s.orderId)
+  assert.equal(raised.length, 1)
+  assert.equal(raised[0]!.externalOrderId, 'M-INWH')
+  assert.match(raised[0]!.queryText, /Check the order in WooCommerce first/)
+  assert.equal(await w.hand.raiseTaskForStandingUnverifiedHold(s.orderId), false, 'a second call raises nothing')
+  assert.equal((await tasks(w, s.orderId)).length, 1)
+})

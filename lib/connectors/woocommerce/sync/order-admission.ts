@@ -781,11 +781,17 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       // "not verified" row; an unreadable order leaves the hold standing for an operator. Best effort by design: the hold is already in place.
       try {
         const { readLiveWcOrder } = await import('./withdrawal')
-        const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow } = await import('./hand-link')
-        const live = await readLiveWcOrder(outcome.externalOrderId)
-        if (live) {
-          const surfaced = await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live.status })
-          if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId, { status: live.status ?? '', live: true })
+        const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow, raiseTaskForStandingUnverifiedHold } = await import('./hand-link')
+        try {
+          const live = await readLiveWcOrder(outcome.externalOrderId)
+          if (live) {
+            const surfaced = await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live.status })
+            if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId, { status: live.status ?? '', live: true })
+          }
+        } finally {
+          // A "not verified" hold still standing on an order that is ALREADY in the warehouse (a live read that failed or proved nothing) needs its check-it task:
+          // the link transaction never raises it. Runs whether or not the live read succeeded.
+          await raiseTaskForStandingUnverifiedHold(outcome.orderId)
         }
       } catch (surfaceError) {
         console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })

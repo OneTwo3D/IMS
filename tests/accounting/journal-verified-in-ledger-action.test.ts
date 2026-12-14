@@ -184,17 +184,17 @@ test('Resolve relief: a failure after the release ran is NOT reported as "nothin
   assert.match(String(result.error), /credit may already have been queued/)
 })
 
-test('an unearned reversal release that failed is logged (ERROR when not transient), listed as still parked and the operator is told to confirm again', async () => {
+test('an unearned reversal release that failed is logged (ERROR when not transient), listed as still parked, and the notice gives each refund its own reason', async () => {
   confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: true, type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrder', referenceId: 'order-1', connector: 'xero', mirror: 'not_applicable' }
   parkedAnswer = {
     released: [],
-    stillParked: [{ refundId: 'r1', reason: 'x' }, { refundId: 'r2', reason: 'y' }],
+    stillParked: [{ refundId: 'r1', reason: 'it stays parked, confirm again to retry', kind: 'retry' }, { refundId: 'r2', reason: 'ask support', kind: 'support' }],
     failed: [{ refundId: 'r1', orderId: 'order-1', error: 'lock timeout', retryable: true }, { refundId: 'r2', orderId: 'order-1', error: 'TypeError: boom', retryable: false }],
   }
   const result = await actions!.confirmJournalVerifiedInLedgerAction({ syncLogId: 'a2-1', observed, amount: 20 }) as { success: boolean; notice?: string; stillParkedUnearned: unknown[] }
   assert.equal(result.success, true)
   assert.equal(result.stillParkedUnearned.length, 2)
-  assert.match(String(result.notice), /2 refund\(s\) still parked - confirm again/)
+  assert.match(String(result.notice), /2 refund\(s\) still parked: r1 \(it stays parked, confirm again to retry\); r2 \(ask support\)/)
   const failures = calls.activity.filter((a) => a.action === 'refund_unearned_reversal_release_failed')
   assert.deepEqual(failures.map((a) => a.level), ['WARNING', 'ERROR'])
   assert.match(String(failures[1].description), /TypeError: boom/)
@@ -203,12 +203,31 @@ test('an unearned reversal release that failed is logged (ERROR when not transie
 test('a REPEAT asserted-journal confirmation whose release fails again still writes an activity entry and tells the operator to confirm again', async () => {
   assertedAnswer = {
     ok: true, alreadyConfirmed: true, released: [],
-    stillParked: [{ refundId: 'r1', reason: 'confirm again' }],
+    stillParked: [{ refundId: 'r1', reason: 'confirm again', kind: 'retry' }],
     failed: [{ refundId: 'r1', orderId: 'order-1', error: 'lock timeout', retryable: true }],
   }
   const result = await actions!.confirmAssertedUnearnedReversalAction({ syncLogId: 'a2-1', amount: 20 }) as { success: boolean; notice?: string }
   assert.equal(result.success, true)
-  assert.match(String(result.notice), /1 refund\(s\) still parked - confirm again/)
+  assert.match(String(result.notice), /1 refund\(s\) still parked: r1 \(confirm again\)/)
   assert.ok(calls.activity.some((a) => a.action === 'refund_unearned_reversal_release_failed' && a.level === 'WARNING'))
-  assert.ok(calls.activity.some((a) => a.action === 'asserted_unearned_reversal_confirmed'), 'the repeat attempt is on record')
+  const confirmed = calls.activity.find((a) => a.action === 'asserted_unearned_reversal_confirmed')
+  assert.ok(confirmed, 'the repeat attempt is on record')
+  assert.doesNotMatch(String(confirmed.description), /No parked refund reversal was waiting/)
+  assert.match(String(confirmed.description), /1 parked refund reversal\(s\) are still parked and none was released: r1 \(confirm again\)/)
+  assert.match(String(confirmed.description), /release_failed entries/)
+})
+
+test('a refund held by another unconfirmed journal is named with its reason and never told to "confirm again"; an already-released refund raises no notice', async () => {
+  confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: true, type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrder', referenceId: 'order-1', connector: 'xero', mirror: 'not_applicable' }
+  parkedAnswer = {
+    released: [],
+    stillParked: [{ refundId: 'r1', reason: 'another operator-asserted journal on this order is still unconfirmed (sync log j9)', kind: 'held' }, { refundId: 'r2', reason: 'already released', kind: 'released' }],
+    failed: [],
+  }
+  const held = await actions!.confirmJournalVerifiedInLedgerAction({ syncLogId: 'a2-1', observed, amount: 20 }) as { notice?: string }
+  assert.match(String(held.notice), /^1 refund\(s\) still parked: r1 \(another operator-asserted journal on this order is still unconfirmed \(sync log j9\)\)$/)
+  assert.doesNotMatch(String(held.notice), /confirm again|r2/)
+  parkedAnswer = { released: [], stillParked: [{ refundId: 'r2', reason: 'already released', kind: 'released' }], failed: [] }
+  const none = await actions!.confirmJournalVerifiedInLedgerAction({ syncLogId: 'a2-1', observed, amount: 20 }) as { notice?: string }
+  assert.equal(none.notice, undefined)
 })

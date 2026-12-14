@@ -39,6 +39,7 @@ mock.module('@/lib/connectors/woocommerce/sync/hand-link', {
       return { status, kind: status === 'cancelled' ? 'cancelled' : status === 'pending-wdraw' ? 'withdrawal' : null }
     },
     readInWarehouse: async () => null,
+    raiseTaskForStandingUnverifiedHold: async () => false,
     writeHandLinkedStatusRow: async (_tx: unknown, input: Record<string, unknown>) => { if (failHold) throw new Error('write failed'); calls.push('hold.write'); held.push(input); return true },
     surfaceHandLinkedWooStatusChange: async (o: Record<string, unknown>) => { surfaced.push(o); return o.status === 'cancelled' || o.status === 'pending-wdraw' },
     clearUnverifiedHandLinkedStatusRow: async (orderId: string) => { cleared.push(orderId) },
