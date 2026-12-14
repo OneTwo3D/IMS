@@ -49,14 +49,14 @@ import {
   type LedgerClassifierProof,
 } from '@/lib/domain/accounting/payment-reversal'
 import { markInvoiceBasisDeferralUnwindOwed } from '@/lib/domain/accounting/invoice-basis-deferral'
-import { handleDetectedReversal, type DetectedReversalOrder } from '@/lib/domain/accounting/reversal-handling'
+import { handleDetectedReversal, type ClearContext, type DetectedReversalOrder } from '@/lib/domain/accounting/reversal-handling'
 import {
   matchRemovedRegisteredPayments,
   measurePartialPaymentRemoval,
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -95,6 +95,37 @@ const XERO_CONNECTOR = 'xero'
 // o3d-psrx r3: `readDatabaseLedgerFence` moved to lib/domain/accounting/payment-reversal.ts beside the
 // classifier it fences, so every poller mints the SAME database-clock fence rather than a
 // `new Date()` that only looks like one. Its reasoning travelled with it.
+
+/**
+ * The closing effect of a detected payment reversal: clears paidAt (and its provenance) and reports the shortfall that clears, in ONE transaction. Exported so the wiring of the coverage
+ * (voided invoice, WooCommerce refund amount, refused chargeback) is exercised through the real handler rather than by calling `appendShortfallCleared` with a literal.
+ */
+export async function clearPaidAtForDetectedReversal(
+  orderId: string,
+  clearCtx: ClearContext,
+  windowStart: Date,
+): Promise<void> {
+    // o3d-psrx r2: the provenance goes with the flag. Leaving it set on an order that is no
+    // longer paid would withhold the NEXT reversal on a marker describing a flag that has
+    // already been cleared once.
+    // A removal credit note still standing for the cleared shortfall is withdrawn inside this transaction, and the outcome is reported ONCE there (activity and admin alerts,
+    // appendShortfallCleared), so nothing is written again afterwards.
+    await db.$transaction(async (tx) => {
+      // What else covers a reversal that ended with no chargeback credit note of its own: a VOIDED invoice, a WooCommerce refund in the window (only as far as its amount reaches the removal), a chargeback refused for a person (credited by hand).
+      // Then the removal needs no credit of its own and the report says NOT to credit it by hand; a partial WooCommerce refund leaves the remainder to a hand credit. Without any of these (the ledger still holds another payment) a hand credit may be owed.
+      const coverage = clearCtx.invoiceVoided ? 'voided' as const : clearCtx.wcHandled ? 'wc-refund' as const : clearCtx.chargebackManualReason ? 'chargeback-refused' as const : undefined
+      // A WooCommerce refund covers the removal only as far as its refunded gross reaches it: the amount is read here, in the same transaction, and a smaller refund leaves the remainder to a hand credit.
+      const wcRefunded = coverage === 'wc-refund' ? await sumWcRefundsGrossSince(tx, orderId, windowStart) : undefined
+      await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal', coverage, wcRefunded)
+      await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
+      const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
+      await tx.salesOrder.update({
+        where: { id: orderId },
+        data: { paidAt: null, unregisteredPaidAt: null, paymentRemovedForeign: null, paymentRemovedAt: null },
+      })
+      await recordPaidStateChange(tx, { orderId, previousPaidAt: before?.paidAt ?? null, paidAt: null, source: 'payment-poller-reversal' })
+    })
+}
 
 // A detected payment reversal / chargeback needs a human to reconcile (dispute the
 // chargeback, revert fulfilment, chase re-payment). Broadcast a warning to active
@@ -1873,26 +1904,7 @@ async function processDeltaChunk(
           // selects on `paidAt: { not: null }`, so this write is the one that takes the order out of
           // every future poll — the alert and the audit entry are landed first, while re-detection is
           // still possible.
-          clearPaidAt: async (orderId, clearCtx) => {
-            // o3d-psrx r2: the provenance goes with the flag. Leaving it set on an order that is no
-            // longer paid would withhold the NEXT reversal on a marker describing a flag that has
-            // already been cleared once.
-            // A removal credit note still standing for the cleared shortfall is withdrawn inside this transaction, and the outcome is reported ONCE there (activity and admin alerts,
-            // appendShortfallCleared), so nothing is written again afterwards.
-            await db.$transaction(async (tx) => {
-              // What else covers a reversal that ended with no chargeback credit note of its own: a VOIDED invoice, a WooCommerce refund in the window, a chargeback refused for a person (credited by hand).
-              // Then the removal needs no credit of its own and the report says NOT to credit it by hand. Without any of these (the ledger still holds another payment) a hand credit may be owed.
-              const coverage = clearCtx.invoiceVoided ? 'voided' as const : clearCtx.wcHandled ? 'wc-refund' as const : clearCtx.chargebackManualReason ? 'chargeback-refused' as const : undefined
-              await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal', coverage)
-              await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
-              const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
-              await tx.salesOrder.update({
-                where: { id: orderId },
-                data: { paidAt: null, unregisteredPaidAt: null, paymentRemovedForeign: null, paymentRemovedAt: null },
-              })
-              await recordPaidStateChange(tx, { orderId, previousPaidAt: before?.paidAt ?? null, paidAt: null, source: 'payment-poller-reversal' })
-            })
-          },
+          clearPaidAt: (orderId, clearCtx) => clearPaidAtForDetectedReversal(orderId, clearCtx, windowStart),
           notifyNeedsAttention: (o, { wcHandled, chargebackManualReason }) =>
             notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason),
           logReversalDetected: (o, { wcHandled, chargebackManualReason }) => logActivity({

@@ -1,6 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
-import { compareDecimal, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { compareDecimal, currencyMinorUnit, roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION, REMOVAL_LEDGER_ACTION_WITHDRAWN, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
@@ -101,14 +101,44 @@ type ClearedReport = { level: 'INFO' | 'WARNING' | 'ERROR'; action: string; desc
  * for it would be a SECOND credit.
  *  - 'chargeback-refused': the chargeback was refused for a person; the whole-order credit note is raised by hand (the reversal alert says so).
  *  - 'voided': the invoice is VOIDED in the ledger, which has already reversed the whole receivable.
- *  - 'wc-refund': a WooCommerce refund in the window already reversed revenue.
+ *  - 'wc-refund': WooCommerce refund(s) in the window already reversed revenue. This covers the removal ONLY as far as the refunded GROSS reaches the withdrawn removal amount (see `wcRefundedForeign`);
+ *    a smaller refund covers its own part and the REMAINDER is asked for by hand, never "do NOT credit".
  */
 export type RemovalClearCoverage = 'chargeback-refused' | 'voided' | 'wc-refund'
 
 const COVERAGE_TEXT: Record<RemovalClearCoverage, string> = {
   'chargeback-refused': 'the chargeback credit note was refused for a person, and the reversal alert covers crediting the WHOLE order',
   voided: 'the invoice is VOIDED in the accounting system, which has already reversed the whole receivable',
-  'wc-refund': 'a WooCommerce refund already reversed the order',
+  'wc-refund': 'WooCommerce refund(s) already reversed the order by at least the removed amount',
+}
+
+/**
+ * The GROSS amount (tax included, in the order's currency) that the live WooCommerce refunds of an order created since `since` returned. A refund states its gross when the source gave it
+ * (`statedGrossForeign`); a legacy refund (no totals basis) is stored gross; any other is stored NET and is grossed up at the order's own tax ratio. Soft-deleted refunds do not count.
+ */
+export async function sumWcRefundsGrossSince(tx: Prisma.TransactionClient, orderId: string, since: Date): Promise<Decimal> {
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { currency: true, totalForeign: true, taxForeign: true } })
+  if (!order) return toDecimal(0)
+  const refunds = await tx.salesOrderRefund.findMany({
+    where: { orderId, externalRefundId: { not: null }, createdAt: { gte: since }, deletedAt: null },
+    select: { totalForeign: true, totalsBasis: true, statedGrossForeign: true },
+  })
+  const orderGross = toDecimal(order.totalForeign)
+  const orderNet = orderGross.minus(toDecimal(order.taxForeign))
+  let sum = toDecimal(0)
+  for (const r of refunds) {
+    let gross: Decimal
+    if (r.statedGrossForeign != null) gross = toDecimal(r.statedGrossForeign)
+    else if (r.totalsBasis == null || compareDecimal(orderNet, 0) <= 0) gross = toDecimal(r.totalForeign)
+    else gross = toDecimal(r.totalForeign).mul(orderGross).div(orderNet)
+    sum = sum.plus(roundMoney(gross, order.currency))
+  }
+  return sum
+}
+
+/** Whole minor units of `amount` in `currency`. */
+function minorUnitsOf(amount: DecimalInput, currency: string): Decimal {
+  return roundMoney(amount, currency).div(currencyMinorUnit(currency))
 }
 
 /**
@@ -214,6 +244,8 @@ export async function appendShortfallCleared(
   context: Exclude<ShortfallClearContext, 'pre-chargeback'> = 'cleared',
   /** Only for a 'full-reversal' that ended with no chargeback credit note: what else covers the money (then no hand credit is asked for). */
   coverage?: RemovalClearCoverage,
+  /** With coverage 'wc-refund': the GROSS the window's WooCommerce refunds returned (`sumWcRefundsGrossSince`), same currency as the order. Missing counts as nothing covered. */
+  wcRefundedForeign?: DecimalInput,
 ): Promise<RestorationWithdrawals | null> {
   await lockSalesOrder(tx, orderId)
   const order = await tx.salesOrder.findUnique({
@@ -236,7 +268,19 @@ export async function appendShortfallCleared(
       noted.length > 0 ? `${noted.length} removal credit note(s) IMS withdrew (${sum(noted)})` : '',
       unnoted.length > 0 ? `${unnoted.length} removal(s) that never had a credit note (${sum(unnoted)})` : '',
     ].filter(Boolean).join(' and ')
-    if (coverage) {
+    // 'wc-refund' covers only as much as the refunded gross reaches (compared in minor units, one unit of tolerance for the grossing-up of a net refund). The rest is credited by nothing.
+    let uncovered: string | null = null
+    let wcPartText = ''
+    if (coverage === 'wc-refund') {
+      const owed = finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0))
+      const refunded = toDecimal(wcRefundedForeign ?? 0)
+      const gap = minorUnitsOf(owed, order.currency).minus(minorUnitsOf(refunded, order.currency))
+      if (compareDecimal(gap, 1) > 0) {
+        uncovered = roundMoney(owed.minus(refunded), order.currency).toString()
+        wcPartText = compareDecimal(refunded, 0) > 0 ? `WooCommerce refund(s) of ${roundMoney(refunded, order.currency).toString()} ${order.currency} in the window reversed only part of it. ` : 'No WooCommerce refund amount could be established for it. '
+      }
+    }
+    if (coverage && uncovered === null) {
       const message = withLedgerCheck(
         `The recorded payment shortfall of order ${ref} is cleared by a full reversal that raised no chargeback credit note of its own: ${COVERAGE_TEXT[coverage]}. The removal(s) of it (${parts}) are part of that and need NO credit of their own. `
         + 'Do NOT credit them by hand: that would be a second credit.',
@@ -247,8 +291,11 @@ export async function appendShortfallCleared(
       })
     } else {
       const message = withLedgerCheck(
-        `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of, and no other credit covers them. ${parts} ${finalised.length === 1 ? 'is' : 'are'} therefore NOT credited by anything: `
-        + 'IMS did not credit that money. Credit it by hand if it is still owed.',
+        uncovered !== null
+          ? `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of. ${wcPartText}${parts}: ${uncovered} ${order.currency} of it is NOT credited by anything. `
+            + `IMS did not credit that money: credit ${uncovered} ${order.currency} by hand if it is still owed.`
+          : `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of, and no other credit covers them. ${parts} ${finalised.length === 1 ? 'is' : 'are'} therefore NOT credited by anything: `
+            + 'IMS did not credit that money. Credit it by hand if it is still owed.',
       )
       await persistClearedReport(tx, orderId, {
         level: 'WARNING', action: 'payment_removal_withdrawn_without_chargeback', description: message,

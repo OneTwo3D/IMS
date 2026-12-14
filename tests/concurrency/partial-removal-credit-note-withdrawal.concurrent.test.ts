@@ -991,7 +991,7 @@ test('r2 MED1: a full reversal that ends WITHOUT a chargeback credit note says N
       const unnoted = await removeOnly(rig, w, 10)
       assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
       assert.equal(await stateOf(rig, unnoted), 'WITHDRAWN_FOR_CHARGEBACK')
-      await rig.db.$transaction(async (tx) => { await appendShortfallCleared(tx, w.orderId, new Date(), 'full-reversal', coverage) })
+      await rig.db.$transaction(async (tx) => { await appendShortfallCleared(tx, w.orderId, new Date(), 'full-reversal', coverage, coverage === 'wc-refund' ? 30 : undefined) })
       assert.equal(await stateOf(rig, noted.recordId), 'WITHDRAWN')
       assert.equal(await stateOf(rig, unnoted), 'SUPERSEDED')
       assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } }), 0, `${coverage}: no hand-credit request`)
@@ -1129,4 +1129,79 @@ test('r2 LOW c: the hand-credit sweep raises ONE admin alert per order and does 
     assert.equal(alerts.length, new Set(alerts.map((a) => a.userId)).size, 'one alert per recipient, none repeated')
     assert.ok((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).handCreditReportedAt)
   } finally { await w.cleanup() }
+})
+
+/** The poller's own wiring of a full reversal's clear: the REAL handler, the real chargeback step, the window query the poller uses, and the poller's own clearPaidAt (not appendShortfallCleared called with a literal). */
+function wiredReversalEffects(rig: Rig, w: World, windowStart: Date) {
+  return {
+    wasHandledByRecentWcRefund: async (orderId: string) => (await rig.db.salesOrderRefund.findFirst({ where: { orderId, externalRefundId: { not: null }, createdAt: { gte: windowStart }, deletedAt: null }, select: { id: true } })) != null,
+    raiseChargeback: (orderId: string) => rig.poller.raiseChargebackWithRemovalWithdrawal(orderId, w.prefix),
+    clearPaidAt: (orderId: string, ctx: { wcHandled: boolean; invoiceVoided: boolean; chargebackManualReason?: string }) => rig.poller.clearPaidAtForDetectedReversal(orderId, ctx, windowStart),
+    notifyNeedsAttention: async () => undefined,
+    logReversalDetected: async () => undefined,
+  }
+}
+
+/** A removal of 30 withdrawn ahead of a DEFERRED chargeback (shipment not journaled); then, in the next window, the given WooCommerce refund (gross, 0 for none) lands and the reversal completes. */
+async function reversalAfterDeferredChargeback(rig: Rig, w: World, opts: { wcRefundGross?: number; invoiceVoided?: boolean }) {
+  const { handleDetectedReversal } = await import('@/lib/domain/accounting/reversal-handling')
+  const ship = await addUnjournaledShipment(rig, w)
+  try {
+    const { recordId } = await removeAndCredit(rig, w, 30)
+    const windowStart = new Date()
+    const first = await handleDetectedReversal(reversedOrder(w), {} as never, wiredReversalEffects(rig, w, new Date(Date.now() - 3600_000)))
+    assert.equal(first.outcome, 'chargeback-failed')
+    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+    if (opts.wcRefundGross) {
+      await rig.db.salesOrderRefund.create({ data: { orderId: w.orderId, externalRefundId: 9_000_000 + Math.floor(Math.random() * 1_000_000), totalForeign: String(opts.wcRefundGross), totalBase: String(opts.wcRefundGross), reason: 'WooCommerce refund' } })
+    }
+    const done = await handleDetectedReversal(reversedOrder(w), { invoiceVoided: opts.invoiceVoided } as never, wiredReversalEffects(rig, w, windowStart))
+    return { recordId, done }
+  } finally { await ship.done() }
+}
+
+test('9at0r: a WooCommerce refund that covers the withdrawn removal in full says NOT to credit it by hand (through the real handler and clearPaidAt)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { recordId, done } = await reversalAfterDeferredChargeback(rig, w, { wcRefundGross: 30 })
+    assert.equal(done.outcome, 'reversed')
+    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } }), 0)
+    const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_covered_by_reversal' } })
+    assert.match(info.description, /Do NOT credit them by hand/)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('9at0r: a PARTIAL WooCommerce refund covers only its part: the uncovered remainder is alerted for a hand credit and the operator is never told not to credit', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { recordId, done } = await reversalAfterDeferredChargeback(rig, w, { wcRefundGross: 10 })
+    assert.equal(done.outcome, 'reversed')
+    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_covered_by_reversal' } }), 0, 'no "do NOT credit" report')
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } })
+    assert.match(ask.description, /refund\(s\) of 10 GBP/)
+    assert.match(ask.description, /credit 20 GBP by hand if it is still owed/)
+    assert.doesNotMatch(ask.description, /Do NOT credit/)
+    const ref = await refOf(rig, w)
+    assert.equal(await rig.db.notification.count({ where: { title: 'A removal was withdrawn: do NOT credit it by hand', message: { contains: ref } } }), 0)
+    assert.equal(await rig.db.notification.count({ where: { title: 'A removal credit note was withdrawn but no chargeback credited it', message: { contains: ref } } }) > 0, true)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('9at0r: a voided invoice still covers the removal whole (the voided coverage outranks a partial refund)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { done } = await reversalAfterDeferredChargeback(rig, w, { invoiceVoided: true })
+    assert.equal(done.outcome, 'reversed')
+    const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_covered_by_reversal' } })
+    assert.match(info.description, /VOIDED/)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } }), 0)
+  } finally { await restoreSetting(); await w.cleanup() }
 })
