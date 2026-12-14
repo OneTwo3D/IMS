@@ -244,6 +244,9 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
   const [exchangeSearch, setExchangeSearch] = useState('')
   const [exchangePreview, setExchangePreview] = useState<ReturnExchangePreview | null>(null)
   const [exchangeAcknowledged, setExchangeAcknowledged] = useState(false)
+  // Set when the server refused because the order carries a live credit note for a removed payment: the operator may confirm this refund is not that money.
+  const [removalNoteConflict, setRemovalNoteConflict] = useState(false)
+  const [removalNoteAcknowledged, setRemovalNoteAcknowledged] = useState(false)
   const exchangePayload = exchangeLines.map((l) => ({ productId: l.productId, qty: l.qty, unitPriceForeign: l.unitPrice }))
   const exchangePayloadKey = JSON.stringify(exchangePayload)
   const exchangePricable = exchangeOn && exchangePayload.length > 0 && !exchangePayload.some((l) => !(l.qty > 0))
@@ -277,6 +280,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
       const result = await createRefund(order.id, request.lines, reason, returnWhId || undefined, {
         ...(returnReasonId ? { returnReasonId } : {}),
         ...(conditionCheck && returnWhId && returnCondition ? { returnCondition } : {}),
+        ...(removalNoteAcknowledged ? { acknowledgeRemovalCreditNote: true } : {}),
         ...(exchangeOn ? { exchange: { lines: exchangePayload, ...(exchangeOffer?.needsShopAcknowledgement ? { acknowledgeShopDesync: exchangeAcknowledged } : {}) } } : {}),
       })
       if (result.success) {
@@ -293,7 +297,10 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
         } else {
           onClose()
         }
-      } else setError(result.error ?? 'Failed')
+      } else {
+        setRemovalNoteConflict(result.conflict === 'prior-removal-credit-note')
+        setError(result.error ?? 'Failed')
+      }
     })
   }
   return (
@@ -422,6 +429,12 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
           </Alert>
         )}
         {error && <p className="text-sm text-destructive">{error}</p>}
+        {removalNoteConflict && (
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={removalNoteAcknowledged} onChange={(e) => setRemovalNoteAcknowledged(e.target.checked)} />
+            <span>This refund is not the money removed from the payment. Record it as a separate refund (the order total less every refund, including that credit note, is still the limit), then press Confirm Refund again.</span>
+          </label>
+        )}
       </div>
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={isPending}>{warning ? 'Close' : 'Cancel'}</Button>

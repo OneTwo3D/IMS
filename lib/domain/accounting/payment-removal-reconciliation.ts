@@ -1,6 +1,8 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { compareDecimal, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/accounting/partial-payment-removal'
 
 // ---------------------------------------------------------------------------
@@ -12,10 +14,12 @@ import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/acc
 // shortfall the measurement started from: a concurrent writer that moved it first makes this one a no-op, so a
 // measurement is applied at most once and a recheck that meets the already-recorded figure measures zero.
 //
-// Nothing here posts to an accounting ledger, raises a credit note or touches revenue.
+// Nothing here posts to an accounting ledger or raises a credit note. A RESTORATION of any kind (the payment came back, whether the invoice reads part paid or PAID
+// again, from either poller path) withdraws the staged removal credit notes it covers IN THIS SAME TRANSACTION, so no restoration path can be recorded without it and a
+// credit note is never left to post for money that was received.
 
 export type RecordRemovalOutcome =
-  | { outcome: 'recorded'; recordId: string; shortfall: Decimal }
+  | { outcome: 'recorded'; recordId: string; shortfall: Decimal; /** A restoration only: what happened to the removal credit notes it covers (withdrawn in this same transaction). */ withdrawals?: RestorationWithdrawals }
   | { outcome: 'raced' }
   | { outcome: 'not-applicable'; reason: 'order-not-paid' | 'document-moved' | 'order-missing' }
 
@@ -81,7 +85,8 @@ export async function recordPaymentRemoval(params: {
       },
       select: { id: true },
     })
-    return { outcome: 'recorded', recordId: row.id, shortfall: after } as const
+    const withdrawals = m.kind === 'RESTORED' ? await withdrawRemovalCreditNotesForRestoration(tx, params.orderId, amount, now) : undefined
+    return { outcome: 'recorded', recordId: row.id, shortfall: after, ...(withdrawals ? { withdrawals } : {}) } as const
   })
 }
 
@@ -91,17 +96,17 @@ export async function recordPaymentRemoval(params: {
  * complete, so the shortfall at any past date is the sum of the signed changes up to it (REMOVED +, RESTORED and CLEARED -).
  */
 export async function appendShortfallCleared(
-  tx: Pick<Prisma.TransactionClient, 'salesOrder' | 'paymentRemovalReconciliation'>,
+  tx: Prisma.TransactionClient,
   orderId: string,
   now: Date = new Date(),
-): Promise<void> {
+): Promise<RestorationWithdrawals | null> {
   const order = await tx.salesOrder.findUnique({
     where: { id: orderId },
     select: { paymentRemovedForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, currency: true, totalForeign: true },
   })
-  if (!order || order.paymentRemovedForeign == null) return
+  if (!order || order.paymentRemovedForeign == null) return null
   const shortfall = toDecimal(order.paymentRemovedForeign)
-  if (compareDecimal(shortfall, 0) <= 0) return
+  if (compareDecimal(shortfall, 0) <= 0) return null
   const total = toDecimal(order.totalForeign)
   await tx.paymentRemovalReconciliation.create({
     data: {
@@ -112,4 +117,20 @@ export async function appendShortfallCleared(
       matchedPaymentIds: [], ledgerAction: 'NONE', createdAt: now,
     },
   })
+  // The shortfall is gone without the money being proved back (the order was reversed, un-paid or marked unpaid): a removal credit note still standing for it must not post on top.
+  // Withdrawn here exactly as for a restoration (all or nothing per refund), and reported in the order's own activity log in the same transaction.
+  const withdrawals = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now)
+  if (withdrawals.withdrawn.length > 0 || withdrawals.partlyRestored.length > 0 || withdrawals.blocked.length > 0) {
+    await tx.activityLog.create({
+      data: {
+        entityType: 'SALES_ORDER', entityId: orderId, action: withdrawals.blocked.length > 0 ? 'payment_removal_credit_note_withdraw_blocked' : 'payment_removal_credit_note_withdrawn', tag: 'accounting',
+        level: withdrawals.blocked.length > 0 ? 'ERROR' : 'WARNING',
+        description: withLedgerCheck(`The recorded payment shortfall of this order (${shortfall.toString()} ${order.currency}) was cleared, so the removal credit note raised for it was handled: ${withdrawals.withdrawn.length} withdrawn`
+          + (withdrawals.partlyRestored.length > 0 ? `, ${withdrawals.partlyRestored.length} withdrawn with an amount still to credit by hand` : '')
+          + (withdrawals.blocked.length > 0 ? `, ${withdrawals.blocked.length} COULD NOT be withdrawn (already sent or in doubt: cancel or void it in the accounting system by hand before the outbound write hold is released)` : '')
+          + '.'),
+      },
+    })
+  }
+  return withdrawals
 }

@@ -144,6 +144,8 @@ export type RefundDeletePlan = {
   voidRow: { id: string; status: string } | null
   creditNote: { row: SyncRow | null; disposition: SyncDisposition['kind']; ledgerId: string | null; connector: string | null; number: string | null }
   cogs: { row: SyncRow | null; disposition: SyncDisposition['kind'] }
+  /** A removal withdrawal only: the refund's never-sent UNEARNED_REV_REVERSAL / ALLOCATION_REVERSAL journals, retired with it. */
+  journals: SyncRow[]
   movements: MovementPlan[]
   layers: LayerPlan[]
 }
@@ -159,7 +161,7 @@ async function readLockDate(tx: Tx): Promise<string | null> {
  * EVERY REASON A REFUND CANNOT BE DELETED, from what is stored. Read only and race-free only under the order lock: the writer calls it
  * under that lock, the order page calls it without one just to say why a button is missing (the writer re-checks).
  */
-export async function evaluateRefundDeletion(client: RefundDeleteClient, refundId: string, opts: { voidConfirmed?: boolean } = {}): Promise<RefundDeleteEvaluationResult> {
+export async function evaluateRefundDeletion(client: RefundDeleteClient, refundId: string, opts: { voidConfirmed?: boolean; removalWithdrawal?: boolean } = {}): Promise<RefundDeleteEvaluationResult> {
   const tx = client as Tx
   const refund = await tx.salesOrderRefund.findUnique({
     where: { id: refundId },
@@ -205,13 +207,16 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
 
   const refusals: RefundDeleteRefusal[] = []
   const setting = await tx.setting.findUnique({ where: { key: REFUND_DELETE_SETTING }, select: { value: true } })
-  if (!refundDeleteEnabledFromSetting(setting?.value)) refusals.push(refundDeleteRefusals.settingOff())
+  // A REMOVAL WITHDRAWAL (the payment came back, so the credit note IMS raised for it must not go out) is IMS's own act and never an operator's delete: it does not depend on the
+  // delete setting and is allowed for an automatically raised refund. It still refuses everything else below, and it never queues a void (see `removalWithdrawal` in deleteSalesOrderRefund).
+  if (!opts.removalWithdrawal && !refundDeleteEnabledFromSetting(setting?.value)) refusals.push(refundDeleteRefusals.settingOff())
 
   const order = refund.order
   if (order.erasedAt !== null || order.customer?.gdprAnonymisedAt != null) refusals.push(refundDeleteRefusals.orderErased())
 
   if (refund.externalRefundId !== null || refund.source === 'WOO_SYNC') refusals.push(refundDeleteRefusals.woocommerceOrigin())
-  else if (refund.source !== IMS_RECORDED_REFUND_SOURCE || refund.chargeback) refusals.push(refundDeleteRefusals.automaticOrigin())
+  else if (!opts.removalWithdrawal && (refund.source !== IMS_RECORDED_REFUND_SOURCE || refund.chargeback)) refusals.push(refundDeleteRefusals.automaticOrigin())
+  else if (opts.removalWithdrawal && refund.chargeback) refusals.push(refundDeleteRefusals.automaticOrigin())
 
   if (toDecimal(order.storeCreditForeign).gt(0) || order.storeCreditAssessment === 'REVIEW_REQUIRED') refusals.push(refundDeleteRefusals.storeCreditOrder())
 
@@ -244,7 +249,11 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
   let voidRow: { id: string; status: string } | null = null
   let creditDisposition: SyncDisposition['kind'] = 'ignore'
   let cogsDisposition: SyncDisposition['kind'] = 'ignore'
+  const journals: SyncRow[] = []
   for (const row of syncs) {
+    // A removal withdrawal under the producer hold: the credit note (and its journals) are SHADOWS (IMS recorded them instead of queuing, another system owns the posting), so IMS
+    // never sent anything and there is nothing to retire; the refund is simply soft-deleted. Any OTHER row is judged as usual.
+    if (opts.removalWithdrawal && ledgerStanding(row) === 'SHADOW_NOT_SENT_BY_IMS') continue
     if (row.type === 'CREDIT_NOTE_VOID') {
       // The void of a two-phase delete: not an obstacle (the delete is waiting on it). A cancelled one never ran and is ignored.
       if (mayHaveReachedLedger(row)) voidRow = { id: row.id, status: row.status }
@@ -256,12 +265,20 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
       const verdict = classifyRefundSyncRow(row, 'COGS reversal')
       if (verdict.kind === 'refuse') refusals.push(verdict.refusal)
       else if (verdict.kind !== 'ignore') { cogsRow = row; cogsDisposition = verdict.kind }
+    } else if (opts.removalWithdrawal && (row.type === 'UNEARNED_REV_REVERSAL' || row.type === 'ALLOCATION_REVERSAL')) {
+      // The journals staged beside a removal credit note: retired with it when never sent, so Unearned Revenue and Sales are not moved for a credit that is not owed.
+      const verdict = classifyRefundSyncRow(row, row.type === 'UNEARNED_REV_REVERSAL' ? 'unearned revenue reversal journal' : 'allocation reversal journal')
+      if (verdict.kind === 'refuse') refusals.push(verdict.refusal)
+      else if (verdict.kind === 'posted') refusals.push(refundDeleteRefusals.journalUnsupported('unearned revenue or allocated inventory that is already posted'))
+      else if (verdict.kind === 'retire') journals.push(row)
     } else if (mayHaveReachedLedger(row)) {
       refusals.push(refundDeleteRefusals.journalUnsupported(row.type === 'UNEARNED_REV_REVERSAL' || row.type === 'ALLOCATION_REVERSAL' ? 'unearned revenue or allocated inventory' : 'an accounting entry of a kind a delete does not unwind'))
     }
   }
   const ledgerId = creditNoteRow?.externalTransactionId ?? refund.accountingCreditNoteId ?? null
   if (creditDisposition === 'retire' && refund.accountingCreditNoteId) creditDisposition = 'posted'
+  // A withdrawal never voids: a credit note that has already been sent is the operator's to deal with in the ledger.
+  if (opts.removalWithdrawal && creditDisposition === 'posted') refusals.push(refundDeleteRefusals.journalUnsupported('a credit note that has already been sent to the accounting system'))
   if (creditDisposition === 'posted') {
     if (!ledgerId) refusals.push(refundDeleteRefusals.accountingUncertain('credit note'))
     const connector = refund.accountingCreditNoteConnector ?? creditNoteRow?.connector ?? null
@@ -356,6 +373,7 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
       orderId: refund.orderId,
       creditNote: { row: creditNoteRow, disposition: creditDisposition, ledgerId, connector: refund.accountingCreditNoteConnector ?? creditNoteRow?.connector ?? null, number: refund.creditNoteNumber },
       cogs: { row: cogsRow, disposition: cogsDisposition },
+      journals,
       movements,
       layers,
     },
@@ -413,7 +431,7 @@ const COGS_REVERSAL_KEY = (refundId: string): string => `sales-order-refund:${re
 
 export async function deleteSalesOrderRefund(
   client: RefundDeleteClient,
-  input: { refundId: string; actorUserId: string | null; reason: string | null; now?: Date; /** Set by the void worker once the ledger has confirmed the void: the second phase of deleting a refund whose credit note was posted. */ voidConfirmed?: { syncLogId: string } },
+  input: { refundId: string; actorUserId: string | null; reason: string | null; now?: Date; /** IMS's own withdrawal of the credit note it raised for a payment removal that has come back (lib/domain/accounting/removal-credit-note-lifecycle.ts): see evaluateRefundDeletion. */ removalWithdrawal?: boolean; /** Set by the void worker once the ledger has confirmed the void: the second phase of deleting a refund whose credit note was posted. */ voidConfirmed?: { syncLogId: string } },
 ): Promise<RefundDeleteResult> {
   const now = input.now ?? new Date()
   // The BUSINESS (London) day: the refund's credit note and COGS reversal are dated on it (businessDateYmd(now) at refund time), so a counter dated on the UTC day could land before what it counters.
@@ -432,7 +450,7 @@ export async function deleteSalesOrderRefund(
         return { success: false, error: 'This refund no longer exists.', refusals: [] }
       }
       await lockSalesOrder(tx, located.orderId)
-      const pre = await evaluateRefundDeletion(tx, input.refundId, { voidConfirmed: input.voidConfirmed !== undefined })
+      const pre = await evaluateRefundDeletion(tx, input.refundId, { voidConfirmed: input.voidConfirmed !== undefined, removalWithdrawal: input.removalWithdrawal })
       if (pre.alreadyDeleted) return { success: true, alreadyDeleted: true, orderId: located.orderId, creditNoteNumber: null, productIds: [], voidQueued: false, counterJournalQueued: false }
       if (!pre.plan) return { success: false, error: 'This refund no longer exists.', refusals: [] }
       // Stock rows are locked in the order every writer takes them (order, then stock levels), then the verdict is read again: what the
@@ -440,7 +458,7 @@ export async function deleteSalesOrderRefund(
       const productIds = [...new Set(pre.plan.movements.map((movement) => movement.productId))]
       const warehouseIds = [...new Set(pre.plan.movements.map((movement) => movement.warehouseId))]
       await lockStockLevels(tx, productIds, warehouseIds)
-      const verdict = productIds.length > 0 ? await evaluateRefundDeletion(tx, input.refundId, { voidConfirmed: input.voidConfirmed !== undefined }) : pre
+      const verdict = productIds.length > 0 ? await evaluateRefundDeletion(tx, input.refundId, { voidConfirmed: input.voidConfirmed !== undefined, removalWithdrawal: input.removalWithdrawal }) : pre
       if (!verdict.eligible || !verdict.plan) return { success: false, error: verdict.refusals.map((refusal) => refusal.message).join(' '), refusals: verdict.refusals }
       const plan = verdict.plan
 
@@ -530,6 +548,13 @@ export async function deleteSalesOrderRefund(
         }
         ;(reversal.subledger as unknown[]).push({ key: `${COGS_REVERSAL_KEY(refund.id)}:refund-delete`, baseDelta: base })
         ;(reversal.retired as unknown[]).push({ syncLogId: row.id, type: 'COGS_REVERSAL', how: plan.cogs.disposition })
+      }
+
+      // ---- 2b. A REMOVAL WITHDRAWAL: the never-sent unearned revenue / allocation journals go with the credit note ----
+      for (const journal of plan.journals) {
+        await retireSyncRow(tx, journal, 'Cancelled: the refund this journal belonged to was withdrawn before it posted.')
+        await voidMirroredAccountingEventsForOrder(tx, { types: [journal.type], referenceType: 'SalesOrderRefund', referenceId: refund.id, reason: 'refund withdrawn' })
+        ;(reversal.retired as unknown[]).push({ syncLogId: journal.id, type: journal.type, how: 'retire' })
       }
 
       // ---- 3. THE CREDIT NOTE: retire an unsent one; a posted one was voided by phase 1's worker and is confirmed here ----

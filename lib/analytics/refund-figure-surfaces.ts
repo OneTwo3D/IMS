@@ -359,10 +359,17 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/sales.ts',
-    figures: ['profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate'],
+    figures: ['orderNetTotalBase', 'profitMarginPercent', 'revenueDeferredBatchRef', 'revenueDeferredDate'],
     treatment: 'refund-blind',
     reason:
       'Per-order profitMarginPercent plus revenue-deferral ledger fields. Same reading as the order detail page.',
+  },
+  {
+    file: 'lib/domain/accounting/partial-payment-removal-credit-note.ts',
+    figures: ['netTotal', 'netTotalBase', 'orderNetTotalBase'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Plans the lines of the credit note IMS raises for a partly removed payment: it apportions the order\'s own net total over the invoice lines, and the credit note then goes through the ordinary refund path. It reads no refund total and reports no figure.',
   },
   {
     file: 'app/actions/xero-daily-batch.ts',

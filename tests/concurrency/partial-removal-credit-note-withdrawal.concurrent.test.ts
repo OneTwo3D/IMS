@@ -1,0 +1,305 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test from 'node:test'
+import { config } from 'dotenv'
+
+/**
+ * THE PARTIAL PAYMENT REMOVAL CREDIT NOTE'S LIFE, against a real PostgreSQL (nothing is sent anywhere).
+ *
+ *  1. A payment restored IN FULL (the invoice reads PAID again, restorePaidAgainOrders) withdraws the staged credit note, as the part-restored path does.
+ *  2. The withdrawal is a UNIT: credit note, UNEARNED_REV_REVERSAL journal and the IMS refund go together; if the credit note is past PENDING nothing at all changes.
+ *  3. A withdrawn (or deleted) removal credit note no longer blocks later refunds; a live one does, until the operator confirms the refund is not that money.
+ *  4. Two removals, two restorations: the second restoration reaches the OLDER removal, never the already-withdrawn newer one.
+ * Gated: `npm run test:concurrency`.
+ */
+const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
+
+async function openRig() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const [{ Prisma }, { db }, refundService, poller, lifecycle, custody] = await Promise.all([
+    import('@/app/generated/prisma/client'),
+    import('@/lib/db'),
+    import('@/lib/domain/sales/refund-service'),
+    import('@/lib/connectors/xero/payment-poller'),
+    import('@/lib/domain/accounting/removal-credit-note-lifecycle'),
+    import('@/lib/domain/accounting/money-attempt-provenance'),
+  ])
+  return { Prisma, db, refundService, poller, lifecycle, custody: custody.stampingCustodyOnCreate }
+}
+type Rig = Awaited<ReturnType<typeof openRig>>
+
+type World = { orderId: string; invoiceId: string; prefix: string; taxRateId: string; cleanup: () => Promise<void> }
+
+/** A VAT-inclusive paid order of 120 (net 100 + 20 VAT) whose payment is 60 short in Xero's eyes after the removals below. */
+async function buildWorld(rig: Rig): Promise<World> {
+  const { Prisma, db } = rig
+  const D = (v: string) => new Prisma.Decimal(v)
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 10)
+  const taxRate = await db.taxRate.create({ data: { name: `WD-VAT-${suffix}`, rate: D('0.2'), accountingTaxType: 'OUTPUT2', reverseCharge: false }, select: { id: true } })
+  const invoiceId = `INV-WD-${suffix}`
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `WD-${suffix}`, status: 'SHIPPED', currency: 'GBP', fxRateToBase: D('1'),
+      subtotalForeign: D('100'), totalForeign: D('120'), subtotalBase: D('100'), taxBase: D('20'), totalBase: D('120'),
+      pricesIncludeVat: true, taxRatePercent: D('0.2'), paidAt: new Date('2026-12-01T09:00:00Z'), accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero',
+      lines: { create: [{ description: 'wd line', qty: D('1'), unitPriceForeign: D('100'), unitPriceBase: D('100'), taxForeign: D('20'), taxBase: D('20'), totalForeign: D('120'), totalBase: D('120'), taxRateId: taxRate.id }] },
+    },
+    select: { id: true },
+  })
+  return {
+    orderId: order.id, invoiceId, prefix: `WD${suffix.slice(0, 6)}-`, taxRateId: taxRate.id,
+    cleanup: async () => {
+      const oid = order.id
+      const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: oid }, select: { id: true } })).map((r) => r.id)
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refundIds } } }).catch(() => {})
+      await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: refundIds } } }).catch(() => {})
+      await db.activityLog.deleteMany({ where: { entityId: oid } }).catch(() => {})
+      await db.salesOrderRefundDeletion.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.paymentRemovalReconciliation.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: oid } } }).catch(() => {})
+      await db.salesOrderRefund.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrderLine.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrder.delete({ where: { id: oid } }).catch(() => {})
+      await db.taxRate.delete({ where: { id: taxRate.id } }).catch(() => {})
+    },
+  }
+}
+
+/** The shortfall on the order and its REMOVED record, then the removal credit note itself through the real refund writer, staged as the action stages it (held, never sent). */
+async function removeAndCredit(rig: Rig, w: World, amount: number, olderBy = 0, shadow = false) {
+  const { db, Prisma } = rig
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { paymentRemovedForeign: true } })
+  const before = Number(order.paymentRemovedForeign ?? 0)
+  const after = before + amount
+  await db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: String(after), paymentRemovedAt: new Date() } })
+  const record = await db.paymentRemovalReconciliation.create({
+    data: {
+      orderId: w.orderId, connector: 'xero', accountingInvoiceId: w.invoiceId, kind: 'REMOVED', amountForeign: String(amount),
+      recordedPaidForeign: '120', ledgerPaidForeign: String(120 - after), documentTotalForeign: '120', shortfallBeforeForeign: String(before), shortfallAfterForeign: String(after),
+      currency: 'GBP', createdAt: new Date(Date.now() - olderBy),
+    },
+    select: { id: true },
+  })
+  const net = Math.round((amount / 1.2) * 10000) / 10000
+  const refund = await rig.refundService.createSalesOrderRefund(db, {
+    orderId: w.orderId, lines: [{ lineId: null, productId: null, description: 'removal', qty: 0, totalBase: net, lineKind: 'sale' }],
+    reason: `Payment partly removed from the ledger (removal ${record.id})`, creditNotePrefix: w.prefix, paymentRemovalRecordId: record.id,
+  })
+  assert.equal(refund.success, true, refund.success ? '' : `${'conflict' in refund ? refund.conflict : ''} ${refund.error}`)
+  const refundId = refund.success ? refund.createdRefund.id : ''
+  // Under the Xero producer hold both rows are born CANCELLED shadows (HELD_SHADOW): IMS recorded them instead of queuing them (lib/domain/accounting/sync-log-row.ts prepareShadow).
+  const born = shadow ? { status: 'CANCELLED' as const, settlementBasis: 'HELD_SHADOW', abandonedBeforeRemoteCall: true, errorMessage: 'held by the producer enforcement' } : { status: 'PENDING' as const }
+  await db.accountingSyncLog.create({ data: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId, payload: { date: '2026-12-13' }, ...born, ...rig.custody() } })
+  await db.accountingSyncLog.create({ data: { type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: refundId, payload: { date: '2026-12-13', lines: [] }, ...born, ...rig.custody() } })
+  void Prisma
+  return { recordId: record.id, refundId }
+}
+
+const rows = (rig: Rig, refundId: string) => rig.db.accountingSyncLog.findMany({ where: { referenceId: refundId }, select: { type: true, status: true }, orderBy: { type: 'asc' } })
+const paidAgain = (w: World, paid: number) => new Map([[w.invoiceId, { InvoiceID: w.invoiceId, Type: 'ACCREC', Status: paid >= 120 ? 'PAID' : 'AUTHORISED', CurrencyCode: 'GBP', AmountPaid: paid, AmountDue: 120 - paid, AmountCredited: 0 }]])
+const pollResult = () => ({ salesPaid: 0, billsPaid: 0, salesReversed: 0, billsReversed: 0, salesReversalsWithheld: 0, billReversalsWithheld: 0, withheldRechecked: 0, withheldResolved: 0, errors: [] as string[] })
+
+test('HIGH 1+2: a payment restored IN FULL (PAID again) withdraws the removal credit note as a unit: credit note, journal and refund', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId, recordId } = await removeAndCredit(rig, w, 30)
+    const result = pollResult()
+    await rig.poller.restorePaidAgainOrders(paidAgain(w, 120) as never, result as never)
+    assert.deepEqual(result.errors, [])
+
+    assert.deepEqual((await rows(rig, refundId)).map((r) => `${r.type}:${r.status}`), ['CREDIT_NOTE:CANCELLED', 'UNEARNED_REV_REVERSAL:CANCELLED'], 'nothing is left to post')
+    const refund = await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deletedAt: true } })
+    assert.ok(refund.deletedAt, 'the IMS refund leaves the order with the credit note')
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { refundStatus: true, paymentRemovedForeign: true } })).refundStatus, 'NONE')
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).ledgerAction, 'WITHDRAWN')
+    assert.equal(await rig.db.salesOrderRefundDeletion.count({ where: { refundId } }), 1, 'the withdrawal is on record')
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn' } }), 'and said so')
+  } finally { await w.cleanup() }
+})
+
+test('HIGH 2: a credit note already past PENDING blocks the whole withdrawal: nothing changes, the restoration is still recorded and an ERROR is raised', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId, recordId } = await removeAndCredit(rig, w, 30)
+    await rig.db.accountingSyncLog.updateMany({ where: { referenceId: refundId, type: 'CREDIT_NOTE' }, data: { status: 'PROCESSING', processingStartedAt: new Date() } })
+    const result = pollResult()
+    await rig.poller.restorePaidAgainOrders(paidAgain(w, 120) as never, result as never)
+    assert.deepEqual(result.errors, [])
+
+    assert.deepEqual((await rows(rig, refundId)).map((r) => `${r.type}:${r.status}`), ['CREDIT_NOTE:PROCESSING', 'UNEARNED_REV_REVERSAL:PENDING'], 'the journal is NOT cancelled on its own: all or nothing')
+    assert.equal((await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deletedAt: true } })).deletedAt, null)
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).ledgerAction, 'CREDIT_NOTE')
+    assert.equal(await rig.db.paymentRemovalReconciliation.count({ where: { orderId: w.orderId, kind: 'RESTORED' } }), 1, 'the restoration itself is recorded')
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_credit_note_withdraw_blocked', level: 'ERROR' } }), 'the operator is told, loudly')
+  } finally { await w.cleanup() }
+})
+
+test('HIGH 3: a live removal credit note blocks another refund until the operator confirms it is not that money; once withdrawn it blocks nothing', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId } = await removeAndCredit(rig, w, 30)
+    const lines = [{ lineId: null, productId: null, description: 'goods returned', qty: 0, totalBase: 10, lineKind: 'sale' as const }]
+    const blocked = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines, reason: 'later return', creditNotePrefix: w.prefix })
+    assert.equal(blocked.success, false)
+    assert.equal(!blocked.success && blocked.conflict, 'prior-removal-credit-note')
+
+    // The way forward: the operator's confirmation records it; the ceiling still holds (order total less every refund).
+    const confirmed = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines, reason: 'later return', creditNotePrefix: w.prefix, acknowledgeRemovalCreditNote: true })
+    assert.equal(confirmed.success, true, confirmed.success ? '' : confirmed.error)
+
+    // Withdraw the removal credit note (the payment came back): the pointer is stale, and must not block anything.
+    await rig.db.$transaction(async (tx) => { await rig.lifecycle.withdrawRemovalRefund(tx, w.orderId, refundId) })
+    assert.deepEqual(await rig.lifecycle.liveRemovalCreditNotes(rig.db, w.orderId), [])
+    const later = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines, reason: 'another return', creditNotePrefix: w.prefix })
+    assert.equal(later.success, true, later.success ? '' : `${later.conflict} ${later.error}`)
+  } finally { await w.cleanup() }
+})
+
+test('HIGH 3: a removal credit note whose refund is deleted is not live', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const a = await removeAndCredit(rig, w, 20, 60_000)
+    assert.equal((await rig.lifecycle.liveRemovalCreditNotes(rig.db, w.orderId)).length, 1)
+    await rig.db.salesOrderRefund.update({ where: { id: a.refundId }, data: { deletedAt: new Date() } })
+    assert.equal((await rig.lifecycle.liveRemovalCreditNotes(rig.db, w.orderId)).length, 0, 'soft-deleted refund')
+  } finally { await w.cleanup() }
+})
+
+test('HIGH r2-1: UNDER THE PRODUCER HOLD (credit note and journal born CANCELLED HELD_SHADOW) the removal is still live: it blocks a refund, and a restoration withdraws the IMS refund', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId, recordId } = await removeAndCredit(rig, w, 30, 0, true)
+    assert.equal((await rig.lifecycle.liveRemovalCreditNotes(rig.db, w.orderId)).length, 1, 'live although its rows are shadows')
+    const lines = [{ lineId: null, productId: null, description: 'woo refund of the same money', qty: 0, totalBase: 25, lineKind: 'sale' as const }]
+    const blocked = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines, reason: 'woo', creditNotePrefix: w.prefix })
+    assert.equal(!blocked.success && blocked.conflict, 'prior-removal-credit-note')
+
+    const result = pollResult()
+    await rig.poller.restorePaidAgainOrders(paidAgain(w, 120) as never, result as never)
+    assert.deepEqual(result.errors, [])
+    assert.ok((await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deletedAt: true } })).deletedAt, 'the IMS refund is withdrawn')
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).ledgerAction, 'WITHDRAWN')
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn' } }))
+    assert.equal((await rig.db.accountingSyncLog.findMany({ where: { referenceId: refundId }, select: { status: true } })).every((r) => r.status === 'CANCELLED'), true)
+  } finally { await w.cleanup() }
+})
+
+test('HIGH r2-2: a withdrawal that LOSES a compare-and-swap on the credit note (after the journal was retired) rolls the WHOLE unit back', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId, recordId } = await removeAndCredit(rig, w, 30)
+    const cn = await rig.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: refundId, type: 'CREDIT_NOTE' }, select: { id: true } })
+    const out = await rig.db.$transaction(async (tx) => {
+      // As if the Xero worker claimed the credit note after the evaluation read: its retirement matches nothing.
+      const loseCas = new Proxy(tx, {
+        get(target, prop, receiver) {
+          if (prop === '$transaction') return undefined // a transaction client, as the delete service expects (isTx)
+          if (prop === 'accountingSyncLog') {
+            return new Proxy(target.accountingSyncLog, {
+              get(t, p) {
+                if (p === 'updateMany') return async (args: { where: { id?: string } }) => (args.where.id === cn.id ? { count: 0 } : t.updateMany(args as never))
+                const v = Reflect.get(t, p)
+                return typeof v === 'function' ? v.bind(t) : v
+              },
+            })
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      })
+      return rig.lifecycle.withdrawRemovalCreditNotesForRestoration(loseCas as never, w.orderId, 30)
+    })
+    assert.equal(out.blocked.length, 1, `reported as blocked: ${JSON.stringify(out)}`)
+    assert.equal(out.withdrawn.length, 0)
+    assert.deepEqual((await rows(rig, refundId)).map((r) => `${r.type}:${r.status}`), ['CREDIT_NOTE:PENDING', 'UNEARNED_REV_REVERSAL:PENDING'], 'the journal was NOT left retired beside a live credit note')
+    assert.equal((await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deletedAt: true } })).deletedAt, null)
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).ledgerAction, 'CREDIT_NOTE')
+  } finally { await w.cleanup() }
+})
+
+test('HIGH r2-3: a removal that never got its credit note is resolved when its money comes back, and the same missing money can never be credited twice', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const mk = async (amount: number, before: number) => (await rig.db.paymentRemovalReconciliation.create({
+      data: { orderId: w.orderId, connector: 'xero', accountingInvoiceId: w.invoiceId, kind: 'REMOVED', amountForeign: String(amount), recordedPaidForeign: '120', ledgerPaidForeign: String(120 - before - amount), documentTotalForeign: '120', shortfallBeforeForeign: String(before), shortfallAfterForeign: String(before + amount), currency: 'GBP' },
+      select: { id: true },
+    })).id
+    // A (30) was recorded, its credit note never raised; the money comes back (PAID again): A is resolved, never to be credited.
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: '30', paymentRemovedAt: new Date() } })
+    const a = await mk(30, 0)
+    const result = pollResult()
+    await rig.poller.restorePaidAgainOrders(paidAgain(w, 120) as never, result as never)
+    assert.deepEqual(result.errors, [])
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: a } })).ledgerAction, 'SUPERSEDED')
+
+    // The backstop: two uncredited removals of 30 against a shortfall of only 30 (the second one's money is not missing): exactly one credit note.
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: '30', paymentRemovedAt: new Date() } })
+    const b = await mk(30, 0)
+    const c = await mk(30, 0)
+    const net = 25
+    const line = [{ lineId: null, productId: null, description: 'removal', qty: 0, totalBase: net, lineKind: 'sale' as const }]
+    const first = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines: line, reason: 'removal', creditNotePrefix: w.prefix, paymentRemovalRecordId: b })
+    assert.equal(first.success, true, first.success ? '' : first.error)
+    const second = await rig.refundService.createSalesOrderRefund(rig.db, { orderId: w.orderId, lines: line, reason: 'removal', creditNotePrefix: w.prefix, paymentRemovalRecordId: c })
+    assert.equal(second.success, false)
+    assert.equal(!second.success && second.conflict, 'removal-already-credited')
+    assert.equal(await rig.db.salesOrderRefund.count({ where: { orderId: w.orderId, deletedAt: null } }), 1, 'one credit note for one missing amount')
+  } finally { await w.cleanup() }
+})
+
+test('MEDIUM r2: an allocated credit that is NOT IMS\'s posted note keeps the PAID-with-credit warning (and IMS\'s unsent note is not taken as the answer)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    await removeAndCredit(rig, w, 30)
+    const inv = new Map([[w.invoiceId, { InvoiceID: w.invoiceId, Type: 'ACCREC', Status: 'PAID', CurrencyCode: 'GBP', AmountPaid: 90, AmountDue: 0, AmountCredited: 30 }]])
+    await rig.poller.restorePaidAgainOrders(inv as never, pollResult() as never)
+    assert.ok(await rig.db.activityLog.findFirst({ where: { entityId: w.orderId, action: 'payment_removal_credit_settled' } }), 'the warning is raised')
+  } finally { await w.cleanup() }
+})
+
+test('LOW r2: a cleared shortfall (appendShortfallCleared) withdraws the live removal credit note', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { refundId, recordId } = await removeAndCredit(rig, w, 30)
+    const { appendShortfallCleared } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    await rig.db.$transaction(async (tx) => { await appendShortfallCleared(tx, w.orderId) })
+    assert.ok((await rig.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deletedAt: true } })).deletedAt)
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).ledgerAction, 'WITHDRAWN')
+  } finally { await w.cleanup() }
+})
+
+test('MEDIUM: two removals, two restorations: the second restoration reaches the OLDER removal, not the already-withdrawn newer one; a partial restoration withdraws and hands over', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const older = await removeAndCredit(rig, w, 30, 120_000)
+    const newer = await removeAndCredit(rig, w, 30)
+    // 60 removed; 30 comes back (invoice reads AUTHORISED, 90 paid): the NEWER removal is covered.
+    const first = pollResult()
+    await rig.poller.reconcilePartialRemovals({ partialRemoved: new Map([[w.invoiceId, {
+      doc: await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId } }),
+      invoice: { InvoiceID: w.invoiceId }, measurement: { kind: 'RESTORED', restored: new rig.Prisma.Decimal(30), currency: 'GBP', recordedPaid: new rig.Prisma.Decimal(60), ledgerPaid: new rig.Prisma.Decimal(90), documentTotal: new rig.Prisma.Decimal(120) },
+    }]]) } as never, first as never)
+    assert.deepEqual(first.errors, [])
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: newer.recordId } })).ledgerAction, 'WITHDRAWN')
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: older.recordId } })).ledgerAction, 'CREDIT_NOTE')
+
+    // The rest comes back (PAID): the older one is withdrawn, the withdrawn one is not counted again.
+    const second = pollResult()
+    await rig.poller.restorePaidAgainOrders(paidAgain(w, 120) as never, second as never)
+    assert.deepEqual(second.errors, [])
+    assert.equal((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: older.recordId } })).ledgerAction, 'WITHDRAWN')
+    assert.deepEqual((await rows(rig, older.refundId)).map((r) => r.status), ['CANCELLED', 'CANCELLED'])
+  } finally { await w.cleanup() }
+})
