@@ -4820,7 +4820,8 @@ export async function raisePartialPaymentRemovalCreditNote(
       orderNumber: true, externalOrderNumber: true, totalForeign: true, totalBase: true, taxBase: true, shippingBase: true, discountRestatement: true,
       discountAmount: true, discountTaxSplit: true, accountingInvoiceId: true, currency: true, fxRateToBase: true, taxRatePercent: true, pricesIncludeVat: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, description: true, totalBase: true, taxRate: { select: { rate: true } } } },
+      taxRateName: true,
+      lines: { select: { id: true, productId: true, description: true, totalBase: true, taxRateId: true, taxRate: { select: { rate: true, accountingTaxType: true, reverseCharge: true } } } },
     },
   })
   if (!order) return { raised: false, error: 'Order not found' }
@@ -4875,14 +4876,31 @@ export async function raisePartialPaymentRemovalCreditNote(
       return manual('the order carries a discount but no usable stored exchange rate to convert it')
     }
   }
+  // THE RATE EACH LINE WILL POST AT, from the code it will post under (the credit note's own chain: the code the posted invoice carried the line on, else the line's own code, else the order default's),
+  // priced from the rate table with the posted codes' rates unioned in (the same pricing the credit note's PDF uses). A line whose code cannot be priced to ONE rate gets none, and then the gross check is
+  // NOT run (a guess at the current rate, or at 0%, would move the wrong drift onto the largest line).
+  const { reverseChargeSalesTaxType } = await getAccountingSettings()
+  const postedCodes = await readPostedInvoiceTaxCodes(db, orderId, order.accountingInvoiceId)
+  const salesRates = await db.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } })
+  const rateByTaxType = postedAwareRateIndex(salesRates, postedCodes)
+  const orderDefaultTaxType = order.taxRateName ? (await db.taxRate.findFirst({ where: { name: order.taxRateName, active: true }, select: { accountingTaxType: true } }))?.accountingTaxType ?? null : null
+  const lineCodeOf = creditNoteLineTaxTypeResolver({
+    orderLines: order.lines, reverseChargeSalesTaxType, orderDefaultTaxType,
+    shippingTaxType: postedShippingTaxType(postedCodes), headerDiscountTaxType: postedHeaderDiscountTaxType(postedCodes),
+    postedTaxTypeByLineId: postedTaxTypeByLineId(order.lines, postedCodes),
+  })
+  const rateOfCode = (code: string | null): number | undefined => {
+    if (!code) return undefined
+    const priced = priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType, label: 'removal credit note line' })
+    return priced.ok ? priced.rate.toNumber() : undefined
+  }
   const plan = planRemovalCreditNoteLines({
-    // A line with no tax rate record posts at the order default's code (the credit note's chain: posted code, line code, order default), so the gross check prices it at the order default rate, never at 0%.
-    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase, taxRate: l.taxRate?.rate == null ? decimalToNumber(order.taxRatePercent) : decimalToNumber(l.taxRate.rate) })),
+    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase, taxRate: rateOfCode(lineCodeOf({ lineId: l.id, lineKind: 'sale' })) })),
     shippingBase: order.shippingBase ?? 0,
     orderNetTotalBase: subtractMoney(order.totalBase, order.taxBase ?? 0),
     orderDiscountBase,
-    shippingTaxRate: decimalToNumber(order.taxRatePercent),
-    discountTaxRate: decimalToNumber(order.taxRatePercent),
+    shippingTaxRate: rateOfCode(lineCodeOf({ lineId: null, lineKind: 'shipping' })),
+    discountTaxRate: rateOfCode(lineCodeOf({ lineId: null, lineKind: 'discount' })),
     baseOverForeign: compareDecimal(order.totalForeign, 0) > 0 ? toDecimal(order.totalBase).div(order.totalForeign) : undefined,
     totalForeign: order.totalForeign,
     removedForeign: record.amountForeign,

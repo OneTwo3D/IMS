@@ -25,6 +25,12 @@ import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-s
 export const REMOVAL_LEDGER_ACTION_CREDIT_NOTE = 'CREDIT_NOTE'
 export const REMOVAL_LEDGER_ACTION_WITHDRAWN = 'WITHDRAWN'
 export const REMOVAL_LEDGER_ACTION_PARTLY_RESTORED = 'MANUAL_CREDIT_NOTE'
+/**
+ * A removal whose credit note was withdrawn AHEAD of a full reversal's chargeback, while that reversal is still pending (the chargeback was deferred, failed, or is still being raised). It is a state of its own:
+ * the raise step only picks up OPERATOR_DECISION, so nothing raises a second removal credit note on an order that is being (or already was) credited in full. The reversal's completion finalises it
+ * (WITHDRAWN); it is reopened (OPERATOR_DECISION) only where the original gap shows up, see reopenRemovalsPendingChargeback.
+ */
+export const REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK = 'WITHDRAWN_FOR_CHARGEBACK'
 export const REMOVAL_CREDIT_NOTE_WITHDRAWN_REASON = 'Withdrawn before it was sent: the payment it credited was restored in the ledger.'
 export const REMOVAL_WITHDRAWAL_ACTOR_REASON = 'Payment restored in the ledger: the removal credit note was withdrawn before it was sent'
 
@@ -116,6 +122,13 @@ export type RestorationWithdrawals = {
 export type RestorationOptions = {
   /** Withdraw only the LIVE removal credit notes: removals that never got one, and hand-handled removals, are left alone (the retry of a blocked withdrawal, and the pre-chargeback withdrawal). */
   liveOnly?: boolean
+  /** The withdrawal is made ahead of a full reversal's chargeback: a fully withdrawn record is stamped WITHDRAWN_FOR_CHARGEBACK (pending the reversal), not WITHDRAWN. */
+  forChargeback?: boolean
+  /**
+   * Do NOT mark the remainders of an earlier partial restoration as reported here: the caller reports them AFTER this transaction commits and marks them (`markHandCreditsReported`) only once
+   * that report is persisted, so a failed report is made again on the next restoration instead of being lost. Leave unset when the report is written in this same transaction.
+   */
+  deferRemainderMark?: boolean
 }
 
 /**
@@ -145,6 +158,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
         select: { id: true, amountForeign: true, missingForeign: true },
       })
   for (const r of remainders) {
+    if (options.deferRemainderMark) { out.handCredits.push({ recordId: r.id, amount: (r.missingForeign ?? r.amountForeign).toString(), state: 'remainder' }); continue }
     const marked = await tx.paymentRemovalReconciliation.updateMany({ where: { id: r.id, handCreditReportedAt: null }, data: { handCreditReportedAt: now } })
     if (marked.count === 1) out.handCredits.push({ recordId: r.id, amount: (r.missingForeign ?? r.amountForeign).toString(), state: 'remainder' })
   }
@@ -181,7 +195,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
         // The record is stamped INSIDE the savepoint and its count checked: a record that no longer says CREDIT_NOTE for this refund rolls the whole unit back.
         const stamp = await tx.paymentRemovalReconciliation.updateMany({
           where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE },
-          data: partial ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN },
+          data: partial ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: options.forChargeback ? REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK : REMOVAL_LEDGER_ACTION_WITHDRAWN },
         })
         if (stamp.count !== 1) outcome = { refundId: rec.refundId, outcome: 'blocked', reasons: ['the removal record changed while its credit note was being withdrawn, so the withdrawal was rolled back'] }
         else stamped = true
@@ -202,6 +216,12 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
   for (const id of covered) await resolve(id, null)
   for (const p of partlyCovered) await resolve(p.id, { missing: p.missing.toString() })
   return out
+}
+
+/** Marks hand-credit remainders as reported, after the report was persisted (see RestorationOptions.deferRemainderMark). Idempotent. */
+export async function markHandCreditsReported(client: Pick<TxLike, 'paymentRemovalReconciliation'>, recordIds: string[], now: Date = new Date()): Promise<void> {
+  if (recordIds.length === 0) return
+  await client.paymentRemovalReconciliation.updateMany({ where: { id: { in: recordIds }, handCreditReportedAt: null }, data: { handCreditReportedAt: now } })
 }
 
 /**
@@ -248,19 +268,31 @@ export function removalsCoveredByRestoration(
  * The orders whose removal credit notes are STRANDED, for the poller's retry sweep: selected in SQL, OLDEST FIRST (the oldest live removal record, then the order id), at most `limit`, so
  * the locking transactions that follow are bounded and a stranded order is never skipped for good behind an arbitrary slice. Stranded means: the live removal credit notes (record says
  * CREDIT_NOTE, refund not deleted) together exceed what the order still records as missing, and at least one of those notes is not yet sent (a sent credit note can never be withdrawn, so it
- * would only occupy a slot for ever; it was reported when its withdrawal was first blocked). The exact excess is still decided per order, under the order lock (strandedRemovalCreditNoteExcess).
+ * would only occupy a slot for ever; it was reported when its withdrawal was first blocked). Orders whose notes were all REPORTED blocked (a withdrawal refused once and said so) sort after every order not yet reported, so a note blocked for good never starves a fresh one. The exact excess is still decided per order, under the order lock (strandedRemovalCreditNoteExcess).
  */
 export async function strandedRemovalOrderIds(client: Pick<TxLike, '$queryRaw'>, limit: number): Promise<string[]> {
+  // A note whose withdrawal was refused is REPORTED once (an ERROR activity naming its refund). One that is blocked for good (stuck PROCESSING / in doubt, an unwindable shadow, a refund that cannot
+  // be deleted) would otherwise hold a batch slot for ever, oldest first, and starve newer stranded orders; so an order whose notes ALL carry that report is sorted AFTER every order that has not
+  // been reported yet. It is still retried (the block may clear), just never ahead of a fresh one.
   const rows = await client.$queryRaw<Array<{ orderId: string }>>`
-    SELECT p.order_id AS "orderId"
-    FROM payment_removal_reconciliations p
-    JOIN sales_order_refunds r ON r.id = p.refund_id AND r.deleted_at IS NULL
-    JOIN sales_orders o ON o.id = p.order_id
-    WHERE p.kind = 'REMOVED' AND p.ledger_action = 'CREDIT_NOTE'
-    GROUP BY p.order_id, o.payment_removed_foreign
-    HAVING SUM(p.amount_foreign) > COALESCE(o.payment_removed_foreign, 0)
-       AND BOOL_OR(r.accounting_credit_note_id IS NULL)
-    ORDER BY MIN(p.created_at) ASC, p.order_id ASC
+    SELECT x."orderId"
+    FROM (
+      SELECT p.order_id AS "orderId", p.created_at AS "createdAt", p.amount_foreign AS amount, o.payment_removed_foreign AS removed,
+             (r.accounting_credit_note_id IS NULL) AS "unsent",
+             EXISTS (
+               SELECT 1 FROM activity_logs a
+               WHERE a."entityId" = p.order_id AND a.action = 'payment_removal_credit_note_withdraw_blocked'
+                 AND position(('refund ' || p.refund_id) in a.description) > 0
+             ) AS "reported"
+      FROM payment_removal_reconciliations p
+      JOIN sales_order_refunds r ON r.id = p.refund_id AND r.deleted_at IS NULL
+      JOIN sales_orders o ON o.id = p.order_id
+      WHERE p.kind = 'REMOVED' AND p.ledger_action = 'CREDIT_NOTE'
+    ) x
+    GROUP BY x."orderId", x.removed
+    HAVING SUM(x.amount) > COALESCE(x.removed, 0)
+       AND BOOL_OR(x."unsent")
+    ORDER BY BOOL_AND(x."reported") ASC, MIN(x."createdAt") ASC, x."orderId" ASC
     LIMIT ${limit}`
   return rows.map((r) => r.orderId)
 }
