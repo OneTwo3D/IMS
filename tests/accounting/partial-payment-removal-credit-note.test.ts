@@ -141,3 +141,19 @@ test('M1: a line with NO tax rate is never priced at 0%: the gross check is not 
   const priced = planRemovalCreditNoteLines({ ...base, lines: [{ lineId: 'big', productId: 'p1', description: 'Big', totalBase: 100, taxRate: 0.2 }, { lineId: 'small', productId: 'p2', description: 'Small', totalBase: 0.5, taxRate: 0.2 }] })
   assert.equal(priced.ok, true)
 })
+
+test('R3 LOW 6: the plan says whether the gross check RAN: skipped for an unpriced line, run when every rate that the credit carries is known (an order with no shipping or discount needs neither rate)', () => {
+  const lines = (rate?: number) => [{ lineId: 'a', productId: 'p1', description: 'A', totalBase: 100, ...(rate === undefined ? {} : { taxRate: rate }) }]
+  const input = { shippingBase: 0, orderNetTotalBase: 100, orderDiscountBase: 0, totalForeign: 120, removedForeign: 30, baseOverForeign: 1 }
+  const unpriced = planRemovalCreditNoteLines({ ...input, lines: lines() })
+  assert.equal(unpriced.ok && unpriced.grossCheckRan, false, 'an unpriceable code skips the check, and the plan says so')
+  const priced = planRemovalCreditNoteLines({ ...input, lines: lines(0.2) })
+  assert.equal(priced.ok && priced.grossCheckRan, true, 'no shipping and no discount: their rates are not needed')
+  assert.deepEqual(priced.ok && priced.lines.map((l) => l.totalBase), [25])
+  const withShipping = planRemovalCreditNoteLines({ ...input, lines: lines(0.2), shippingBase: 10, orderNetTotalBase: 110, totalForeign: 132, removedForeign: 33 })
+  assert.equal(withShipping.ok && withShipping.grossCheckRan, false, 'shipping on the credit with no shipping rate: skipped')
+  const withShippingRate = planRemovalCreditNoteLines({ ...input, lines: lines(0.2), shippingBase: 10, orderNetTotalBase: 110, totalForeign: 132, removedForeign: 33, shippingTaxRate: 0.2 })
+  assert.equal(withShippingRate.ok && withShippingRate.grossCheckRan, true)
+  const noFx = planRemovalCreditNoteLines({ ...input, baseOverForeign: undefined, lines: lines(0.2) })
+  assert.equal(noFx.ok && noFx.grossCheckRan, false, 'no usable exchange rate: skipped')
+})

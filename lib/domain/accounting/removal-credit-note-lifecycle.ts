@@ -36,6 +36,15 @@ export const REMOVAL_WITHDRAWAL_ACTOR_REASON = 'Payment restored in the ledger: 
 
 type TxLike = Prisma.TransactionClient
 
+/**
+ * True while an order's FULL reversal is pending: at least one of its removals waits in WITHDRAWN_FOR_CHARGEBACK (the withdrawal ahead of the chargeback marks every removal the raise step could still credit, see
+ * withdrawRemovalCreditNotesBeforeChargeback). Nothing may raise a removal credit note for ANY removal of such an order: the chargeback credits the whole order once.
+ */
+export async function orderHasRemovalPendingChargeback(client: Pick<TxLike, 'paymentRemovalReconciliation'>, orderId: string): Promise<boolean> {
+  const row = await client.paymentRemovalReconciliation.findFirst({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, select: { id: true } })
+  return row !== null
+}
+
 /** A removal that never got its credit note and is still waiting for one (or was handed to a person): a restoration resolves it, and nothing may credit its money afterwards. */
 export const UNCREDITED_REMOVAL_ACTIONS = ['OPERATOR_DECISION', 'MANUAL_CREDIT_NOTE'] as const
 export const REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION = 'SUPERSEDED'
@@ -146,7 +155,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
   const uncredited = options.liveOnly
     ? []
     : await tx.paymentRemovalReconciliation.findMany({
-        where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
+        where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] }, missingForeign: null },
         select: { id: true, amountForeign: true, createdAt: true, ledgerAction: true },
       })
   // Remainders of an earlier PARTIAL restoration: the credit note was withdrawn and what is still missing (`missingForeign`) was handed to a person. They take no part of the money that
@@ -154,7 +163,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
   const remainders = options.liveOnly || compareDecimal(restored, 0) <= 0
     ? []
     : await tx.paymentRemovalReconciliation.findMany({
-        where: { orderId, kind: 'REMOVED', refundId: { not: null }, ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, handCreditReportedAt: null },
+        where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, handCreditReportedAt: null, OR: [{ refundId: { not: null } }, { missingForeign: { not: null } }] },
         select: { id: true, amountForeign: true, missingForeign: true },
       })
   for (const r of remainders) {
@@ -174,7 +183,12 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
   const resolve = async (recordId: string, partial: { missing: string } | null): Promise<void> => {
     const rec = byId.get(recordId)!
     if (rec.refundId === null) {
-      const resolved = await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION } })
+      // A removal only PARTLY covered stays tracked: it becomes MANUAL_CREDIT_NOTE carrying what is still missing (the operator was told to credit that by hand), exactly like a partly covered live note, so a later
+      // restoration of the remainder warns that a hand credit may now be wrong. A fully covered one is superseded (nothing is left to credit).
+      const resolved = await tx.paymentRemovalReconciliation.updateMany({
+        where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
+        data: partial ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION },
+      })
       if (resolved.count !== 1) {
         out.blocked.push({ recordId, refundId: null, reasons: ['the removal record changed while its restoration was being recorded (a credit note was raised for it, or it was resolved elsewhere), so it was not resolved'] })
         return
