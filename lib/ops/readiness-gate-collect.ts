@@ -89,6 +89,8 @@ export type GateDeps = {
   readBuildIdentity: () => BuildIdentity
   /** The serving container's release sha, BUILD_ID and listed environment keys (lib/ops/artefact-identity.ts); throws when it cannot be read. Read from the root-written snapshot (the gate runs as ims) and re-confirmed against deploy/current and nginx. */
   readServedDeployment: () => ServedDeployment
+  /** Re-confirms the SAME snapshot (the one readServedDeployment returned) against the live deployment, without re-reading or re-ageing the file. Called again just before the verdict; throws when the deployment changed or cannot be read. */
+  confirmServedDeployment: (served: ServedDeployment) => void
   /** Every CHECK constraint carrying one of the required NAMES, with its table and schema (a read of pg_constraint). */
   readInstalledConstraints: () => Promise<ConstraintRow[]>
   /** The newest rehearsal report in `dir`, or a reason there is none. Throws when the directory cannot be read. */
@@ -255,9 +257,10 @@ export function rehearsalTrustPolicy(env: Record<string, string | undefined> = p
 }
 
 /** The serving deployment as the gate binding wants it: identity and the digest of its environment, or the reason it could not be read. */
-export function readDeployment(deps: Pick<GateDeps, 'readServedDeployment'>): GateBinding['deployment'] {
+export function readDeployment(deps: Pick<GateDeps, 'readServedDeployment'>, capture?: (served: ServedDeployment) => void): GateBinding['deployment'] {
   try {
     const served = deps.readServedDeployment()
+    capture?.(served)
     return { artefact: served.artefact, config: readConfigIdentity(served.env) }
   } catch (error) {
     return { unreadable: describe(error) }
@@ -504,6 +507,7 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
   results['outbound-status'] = await guarded('the outbound status', async () => assessOutboundStatus(await deps.readOutbound(), options.phase, options.expectGranted))
 
   // 4. Rehearsal.
+  let servedSnapshot: ServedDeployment | null = null
   results['first-install-rehearsal'] = await guarded('the rehearsal report', () => {
     let gateBuild: BuildIdentity | { unreadable: string }
     try {
@@ -511,7 +515,7 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     } catch (error) {
       gateBuild = { unreadable: describe(error) }
     }
-    const deployment = readDeployment(deps)
+    const deployment = readDeployment(deps, (served) => { servedSnapshot = served })
     const found = deps.readNewestRehearsal(options.rehearsalDir, now)
     if ('none' in found) return { kind: 'fail', reasons: [found.none] } as CheckResult
     if ('untrusted' in found) return { kind: 'fail', reasons: [found.untrusted] } as CheckResult
@@ -567,6 +571,22 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     results[id] = item.derivedFrom === 'invariant-report'
       ? combineDerivations(item.id, derivePackItemFromInvariant(item.id as 'R3' | 'R4' | 'R15', invariantEvidence, results['invariant-preflight']!), fromPack)
       : fromPack
+  }
+  // The live re-check inside readDeployment ran part-way through this run; later checks can take minutes. Confirm the SAME snapshot again now,
+  // just before the verdict is decided: a deployment that changed in between, or that cannot be read, makes the rehearsal check a failure (NO-GO).
+  if (servedSnapshot !== null) {
+    try {
+      deps.confirmServedDeployment(servedSnapshot)
+    } catch (error) {
+      const reason = `the deployment changed or could not be re-confirmed at the end of the gate run: ${describe(error)}`
+      const earlier = results['first-install-rehearsal']
+      // Keep whatever the earlier result already said (reasons, detail, warnings) so the operator sees the original cause too.
+      const earlierReasons = earlier === undefined || earlier.kind === 'pass' ? [] : earlier.kind === 'fail' ? earlier.reasons : [earlier.reason]
+      const carried = earlier !== undefined && (earlier.kind === 'pass' || earlier.kind === 'fail')
+        ? { ...(earlier.detail ? { detail: earlier.detail } : {}), ...(earlier.warnings ? { warnings: earlier.warnings } : {}) }
+        : {}
+      results['first-install-rehearsal'] = { kind: 'fail', reasons: [...earlierReasons, reason], ...carried } as CheckResult
+    }
   }
   const slotIds = new Set(CHECK_CATALOGUE.map((definition) => definition.id as string))
   for (const id of Object.keys(results)) if (!slotIds.has(id)) notes.push(`internal: collected a result for ${id}, which the catalogue does not define`)

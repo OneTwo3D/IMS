@@ -65,6 +65,7 @@ function deps(overrides: Partial<GateDeps> = {}, scripts: Record<string, string>
     readPackageScripts: () => scripts,
     readBuildIdentity: () => GATE_BUILD,
     readServedDeployment: () => ({ artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }),
+    confirmServedDeployment: () => {},
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
@@ -448,6 +449,41 @@ test('first-load-apply: a published pair on disk, the VERIFIED record and the sa
   const verdict = decideVerdict({ phase: 'P0', results: elsewhere.results, acceptances: NO_ACCEPTANCES, now: NOW })
   assert.equal(verdict.verdict, 'NO-GO')
   assert.ok(verdict.blockingReasons.some((reason) => reason.startsWith('first-load-apply:')))
+})
+
+test('the deployment is re-confirmed against the same snapshot just before the verdict: a change or a failure there is NO-GO', async () => {
+  const served = { artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }
+  const confirmed: unknown[] = []
+  const control = await collectGateResults(OPTIONS, deps({ readServedDeployment: () => served, confirmServedDeployment: (s) => { confirmed.push(s) } }))
+  assert.equal(control.results['first-install-rehearsal']!.kind, 'pass', 'control')
+  assert.deepEqual(confirmed, [served], 'the same snapshot object is re-confirmed, once')
+  const order: string[] = []
+  await collectGateResults(OPTIONS, deps({
+    runInvariant: async () => { order.push('invariant'); return cleanInvariant() },
+    confirmServedDeployment: () => { order.push('confirm') },
+  }))
+  assert.equal(order[order.length - 1], 'confirm', 'the re-confirmation runs after the other checks')
+  const changed = await collectGateResults(OPTIONS, deps({ confirmServedDeployment: () => { throw new Error('the deployment changed since the snapshot was taken (slot blue to green)') } }))
+  assert.equal(changed.results['first-install-rehearsal']!.kind, 'fail')
+  assert.match(JSON.stringify(changed.results['first-install-rehearsal']), /re-confirmed at the end.*slot blue to green/)
+  const verdict = decideVerdict({ phase: 'P0', results: changed.results, acceptances: NO_ACCEPTANCES, now: NOW })
+  assert.equal(verdict.verdict, 'NO-GO')
+  assert.ok(verdict.blockingReasons.some((reason) => reason.startsWith('first-install-rehearsal:')))
+})
+
+test('a failed end-of-run re-confirmation keeps the earlier reasons and detail of a rehearsal result that was not a pass', async () => {
+  const throwing = () => { throw new Error('the deployment changed since the snapshot was taken (slot blue to green)') }
+  const earlierUnreadable = await collectGateResults(OPTIONS, deps({ readServedDeployment: () => { throw new Error('nginx serves the blue slot but deploy/current names green') } }))
+  assert.equal(earlierUnreadable.results['first-install-rehearsal']!.kind, 'unreadable', 'no snapshot, so nothing to re-confirm: unchanged')
+  const served = { artefact: { ...GATE_ARTEFACT, release: 'b'.repeat(40) }, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }
+  const earlierFail = (await collectGateResults(OPTIONS, deps({ readServedDeployment: () => served, confirmServedDeployment: throwing }))).results['first-install-rehearsal']!
+  assert.equal(earlierFail.kind, 'fail')
+  const text = JSON.stringify(earlierFail)
+  assert.match(text, /built from release b+/, 'the earlier reason is kept')
+  assert.match(text, /re-confirmed at the end.*slot blue to green/, 'the new reason is added')
+  assert.ok(earlierFail.kind === 'fail' && earlierFail.reasons.length >= 2)
+  const earlierPass = (await collectGateResults(OPTIONS, deps({ confirmServedDeployment: throwing }))).results['first-install-rehearsal']!
+  assert.equal(earlierPass.kind, 'fail')
 })
 
 test('the rehearsal check is bound to the serving container end to end: a reader that cannot say is unreadable, a differing container is refused, the control passes', async () => {

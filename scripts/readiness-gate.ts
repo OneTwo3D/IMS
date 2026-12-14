@@ -58,7 +58,7 @@ import {
 } from '../lib/ops/readiness-gate-collect.ts'
 import { readDatabaseUrlFile } from '../lib/ops/database-url-file.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
-import { DEFAULT_SNAPSHOT_FILE, readCurrentDeployment } from '../lib/ops/artefact-identity.ts'
+import { DEFAULT_SNAPSHOT_FILE, confirmStillServing, defaultLiveProbe, readCurrentDeployment } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
 import { DEFAULT_PACK_REPORT_DIR } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
@@ -166,6 +166,7 @@ function defaultDeps(env: Record<string, string | undefined>, snapshotFile: stri
     readPackageScripts: () => readPackageScriptsFrom(REPO_ROOT),
     readBuildIdentity: () => readBuildIdentity(REPO_ROOT),
     readServedDeployment: () => readCurrentDeployment(snapshotFile, now(), env),
+    confirmServedDeployment: (served) => confirmStillServing(served, defaultLiveProbe(env)),
     readInstalledConstraints: defaultReadInstalledConstraints,
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,

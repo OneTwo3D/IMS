@@ -4,7 +4,7 @@
 #   host-bootstrap.sh            run as root, from a checkout of this repository
 #
 # Does, in order, skipping whatever is already in place:
-#   1. installs Docker from Debian's own packages (docker.io, plus docker-cli where it is a separate package), nginx, cron, curl, util-linux; enables docker, cron and nginx
+#   1. installs Docker from Debian's own packages (docker.io, plus docker-cli where it is a separate package), nginx, cron, curl, util-linux; best-effort nodejs (a root-owned /usr/bin/node for readiness-snapshot.mjs; a failure only warns); enables docker, cron and nginx
 #   2. creates /srv/ims/state (1001:1001, 0750: the bind mount shared by both app slots), /srv/ims/deploy, /etc/ims (root, 0700),
 #      /srv/ims/holding with a holding page, and /etc/ims/ims.env.template (a template; ims.env and cron.env are NEVER created or
 #      changed here: they hold secrets and are rendered from the password manager by a separate task)
@@ -60,23 +60,41 @@ if [ -z "$R" ] || [ -n "${IMS_BOOTSTRAP_PACKAGES:-}" ]; then
     log "installing: ${missing[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
   fi
+  # nodejs is only for readiness-snapshot.mjs, so it is BEST-EFFORT and apart from the required packages: on a long-running host the package lists can be
+  # stale (the install then fails with a 404) and the bootstrap must still install the deploy scripts, nginx and cron. Try an update, then the install;
+  # any failure is a warning, and the node check below reports the outcome.
+  if ! dpkg -s nodejs >/dev/null 2>&1; then
+    log "installing: nodejs (best effort)"
+    if ! { DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs; }; then
+      log "WARNING: could not install nodejs (apt-get update or install failed); readiness-snapshot.mjs stays unusable until 'apt-get update && apt-get install nodejs' succeeds as root. The rest of the bootstrap continues."
+    fi
+  fi
   systemctl enable --now docker cron nginx
   command -v docker >/dev/null 2>&1 || die "no 'docker' command after installing ${want[*]}: the Docker CLI package is missing (Debian 13: docker-cli)"
   docker info >/dev/null 2>&1 || die "docker is installed but 'docker info' fails; see deploy/README.md \"Docker in the LXC container\""
   # readiness-snapshot.mjs runs as ROOT, so the node that runs it must be root's: a root-owned binary with root-only ancestors. A node that exists only
-  # under an ims-owned directory (nvm in ~ims) would run ims's binary as root. The helper checks its own interpreter again at run time.
-  if [ -z "$R" ]; then # a real host only: the tests run with a fake root and an unrelated node
-    node_bin="$(command -v node 2>/dev/null || true)"
-    [ -n "$node_bin" ] || die "no 'node' on root's PATH: install nodejs (apt-get install nodejs) as root; readiness-snapshot.mjs needs a root-owned node"
-    node_real="$(readlink -f "$node_bin")"
-    node_walk="$node_real"
-    while :; do
-      [ "$(stat -c %u "$node_walk")" = 0 ] || die "$node_walk is not owned by root, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
-      node_mode="$(stat -c %a "$node_walk")"
-      [ $(( 8#$node_mode & 8#022 )) = 0 ] || die "$node_walk is writable by group or others, so $node_bin cannot run readiness-snapshot.mjs as root: install nodejs as root"
-      [ "$node_walk" != / ] || break
-      node_walk="$(dirname "$node_walk")"
-    done
+  # under an ims-owned directory (nvm in ~ims) would run ims's binary as root. The nodejs package above normally provides /usr/bin/node. A failure
+  # here is a WARNING, never an abort: bootstrap must always finish installing the deploy scripts, nginx and cron. It only means the readiness
+  # snapshot helper has no safe interpreter on this host. The helper also checks its own interpreter at run time (an honest-misconfiguration guard only).
+  # IMS_BOOTSTRAP_NODE is a test hook naming the node to check instead of /usr/bin/node (the tests run with a fake root and an unrelated node).
+  if [ -z "$R" ] || [ -n "${IMS_BOOTSTRAP_NODE:-}" ]; then
+    node_problem=""
+    node_bin="${IMS_BOOTSTRAP_NODE:-/usr/bin/node}" # the interpreter the shebang and the docs name, not whatever is first on root's PATH
+    if [ ! -e "$node_bin" ]; then
+      node_problem="$node_bin does not exist"
+    else
+      node_walk="$(readlink -f "$node_bin")"
+      while :; do
+        if [ "$(stat -c %u "$node_walk")" != 0 ]; then node_problem="$node_walk is not owned by root"; break; fi
+        node_mode="$(stat -c %a "$node_walk")"
+        if [ $(( 8#$node_mode & 8#022 )) != 0 ]; then node_problem="$node_walk is writable by group or others"; break; fi
+        [ "$node_walk" != / ] || break
+        node_walk="$(dirname "$node_walk")"
+      done
+    fi
+    if [ -n "$node_problem" ]; then
+      log "WARNING: $node_problem, so readiness-snapshot.mjs must not be run as root on this host (install nodejs as root: apt-get install nodejs). The rest of the bootstrap continues."
+    fi
   fi
 fi
 

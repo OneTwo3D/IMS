@@ -1359,6 +1359,40 @@ t_bootstrap_fails_loudly_when_docker_info_fails() {
   [ ! -e "$R/srv/ims/state" ] || fail "bootstrap carried on past the docker check"
 }
 
+t_bootstrap_carries_on_when_the_nodejs_install_fails() {
+  touch "$STUB/apt_nodejs_fail"
+  bootstrap_packages
+  eq "$rc" 0 "bootstrap: $(tail -n 3 "$T/out")"
+  log_has '^apt-get update'
+  log_has '^apt-get install .*nodejs'
+  grep -q 'WARNING: could not install nodejs' "$T/out" || fail "no warning: $(tail -n 3 "$T/out")"
+  for f in deploy.sh rollback.sh cron-render.sh lib.sh readiness-snapshot.mjs; do [ -x "$R/usr/local/lib/ims-deploy/$f" ] || fail "$f not installed after the nodejs failure"; done
+  [ -f "$R/etc/nginx/sites-available/ims" ] || fail "the nginx site was not installed after the nodejs failure"
+  [ -n "$(ls "$R/etc/cron.d" 2>/dev/null)" ] || [ -f "$R/etc/systemd/system/ims-cron-render.timer" ] || fail "cron was not installed after the nodejs failure"
+}
+
+t_bootstrap_stale_package_lists_do_not_stop_the_bootstrap() {
+  touch "$STUB/apt_update_fail"
+  bootstrap_packages
+  eq "$rc" 0 "bootstrap: $(tail -n 3 "$T/out")"
+  grep -q 'WARNING: could not install nodejs' "$T/out" || fail "no warning"
+  [ -x "$R/usr/local/lib/ims-deploy/deploy.sh" ] || fail "deploy scripts not installed"
+}
+
+t_bootstrap_warns_when_the_node_is_missing_or_not_root_s_and_carries_on() {
+  mkdir -p "$T/nodes"
+  export IMS_BOOTSTRAP_NODE="$T/nodes/missing"
+  bootstrap_packages
+  eq "$rc" 0 "bootstrap: $(tail -n 3 "$T/out")"
+  grep -q "WARNING: $T/nodes/missing does not exist" "$T/out" || fail "no missing-node warning: $(tail -n 3 "$T/out")"
+  [ -x "$R/usr/local/lib/ims-deploy/readiness-snapshot.mjs" ] || fail "deploy scripts not installed"
+  printf '#!/bin/sh\n' > "$T/nodes/gw"; chmod 0775 "$T/nodes/gw"; export IMS_BOOTSTRAP_NODE="$T/nodes/gw"
+  bootstrap
+  eq "$rc" 0 "second run: $(tail -n 3 "$T/out")"
+  grep -Eq "WARNING: .*(not owned by root|writable by group or others)" "$T/out" || fail "no warning for a node that is not root's: $(tail -n 3 "$T/out")"
+  unset IMS_BOOTSTRAP_NODE
+}
+
 # --- deploy.sh: first install vs a serving release ---------------------------------------------------------------------------------
 
 t_first_install_with_part_of_the_history_applied_and_no_release_needs_no_flags() {

@@ -279,6 +279,7 @@ function gateDeps(over: Partial<GateDeps> = {}): GateDeps {
     readPackageScripts: () => ({}),
     readBuildIdentity: () => GATE_BUILD,
     readServedDeployment: () => ({ artefact: GATE_ARTEFACT, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }),
+    confirmServedDeployment: () => {},
     readInstalledConstraints: ALL_CONSTRAINTS,
     readApplyRun: async () => ({ systemId: APPLY_SYSTEM_ID, runs: [{ ...APPLY_RUN }] }),
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),

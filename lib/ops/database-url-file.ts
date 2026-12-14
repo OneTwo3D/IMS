@@ -1,6 +1,8 @@
 /**
  * HOW THE GATE (run as `ims`) GETS ITS DATABASE_URL WITHOUT A SECRET ON A COMMAND LINE. `ims` cannot read /etc/ims/ims.env (root only) and the file
- * must never be shell-sourced. Root writes ONE line, `DATABASE_URL=<value>`, to a file `ims` owns with mode 0600 (docker `--env-file` semantics: the
+ * must never be shell-sourced. Root READS the source and `ims` WRITES ONE line, `DATABASE_URL=<value>`, to a file it owns with mode 0600, so root never
+ * opens a path in an ims-writable directory (a symlink swap there would redirect root's write):
+ * `grep -m1 '^DATABASE_URL=' /etc/ims/ims.env | runuser -u ims -- sh -c 'umask 077; cat > ~/readiness-db.env'` (docker `--env-file` semantics: the
  * value is everything after the first `=`, literal: no quotes, no expansion), and `npm run readiness:gate -- --database-url-file <file>` reads it.
  * The file is only believed if the running account or root owns it and group and others cannot write it (and no one else can read it: a
  * credential), through the same trusted read as every other input of the gate. Errors name the file and the problem, never the value.
