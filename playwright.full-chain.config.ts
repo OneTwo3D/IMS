@@ -25,6 +25,15 @@ const fullChainConfig = {
   // gone. Kept above the default only because this tier crosses two external systems.
   // The full-chain specs override it with their own much larger budgets.
   timeout: 60_000,
+  // Playwright must NOT transform the plain-ESM `.mjs` modules that lib/db shares with the
+  // production server. With `NODE_OPTIONS=--import tsx` (the npm script) tsx already turns a
+  // CJS-required `.mjs` into a CJS IIFE; Playwright's hook then caches THAT output, keyed by file
+  // only, and its compile cache is shared between the main process and the workers. A worker that
+  // loads the same `.mjs` through Node's ESM loader (e.g. lib/db/index.ts as a native ESM import)
+  // is served the cached CJS text, and the named import fails with "does not provide an export
+  // named 'pgConnectionConfig'" at import time. Leaving them external means only Node/tsx ever
+  // load them, in whichever mode the importer needs.
+  build: { external: ['**/lib/**/*.mjs'] },
   globalSetup: './e2e/full-chain/harness/global-setup.ts',
   globalTeardown: './e2e/full-chain/harness/global-teardown.ts',
   // Spreading baseConfig inherits ALL its projects, which would drag the entire local
