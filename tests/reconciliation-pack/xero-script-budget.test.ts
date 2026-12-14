@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -74,7 +74,8 @@ test('the start-up line names the database host and name and the day budget, nev
 
 const child = path.resolve('tests/reconciliation-pack/fixtures/xero-script-budget-child.ts')
 async function interrupt(mode: 'wait' | 'throw', signal: NodeJS.Signals | null) {
-  const log = path.join(mkdtempSync(path.join(tmpdir(), 'xsb-')), 'statements.log')
+  const dir = mkdtempSync(path.join(tmpdir(), 'xsb-'))
+  const log = path.join(dir, 'statements.log')
   const proc = spawn(process.execPath, ['--import', 'tsx', child], { env: { ...process.env, BUDGET_LOG: log, CHILD_MODE: mode }, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''
   proc.stderr.on('data', (d) => { out += String(d) })
@@ -86,7 +87,7 @@ async function interrupt(mode: 'wait' | 'throw', signal: NodeJS.Signals | null) 
   const exited = new Promise<number | null>((resolve) => proc.on('exit', (code) => resolve(code)))
   if (signal) proc.kill(signal)
   const code = await exited
-  return { code, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+  try { return { code, log: existsSync(log) ? readFileSync(log, 'utf8') : '' } } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
 test('an interrupted script gives its unused reservation back and exits non-zero (SIGTERM, SIGINT, SIGHUP, uncaught exception)', async () => {
