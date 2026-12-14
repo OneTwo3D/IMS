@@ -98,6 +98,8 @@ export type AccountingSyncReadiness = {
   /** o3d-n2ci4: unmapped accounts that are only reported (never part of `ready`). Absent = the connector reports none. */
   reportOnlyMissingAccounts?: Array<{ key: string; label: string }>
   missingTaxTypes: Array<{ id: string; name: string }>
+  /** Plain-language warnings that never stop sync (never part of `ready`). Absent = none. */
+  warnings?: string[]
   /**
    * Scopes the connector asked for at consent but was NOT granted (o3d-g2i). Empty when the grant is
    * complete, and also when the connector does not record grants — never report unknown as missing.

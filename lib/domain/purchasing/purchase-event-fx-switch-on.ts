@@ -38,7 +38,8 @@ export function purchaseFxJournalShadowed(ymd: string, env: Record<string, strin
  * service takes its environment from: a variable the service gets from anywhere else (a unit drop-in, a second file) is not seen here. Null = no refusal.
  *
  * The check runs when the switch is turned on, and also when `true` is re-asserted over a stored `true` (the interlock release checked the stored value: it
- * was absent on stage; a `true` written around the command reads as on once the interlock is released, so re-run `settings:set --value true` to meet this check).
+ * was absent on stage; a `true` written around the command reads as on once the interlock is released, so re-run `settings:set --value true` to meet this check
+ * and record it in the audit trail; if that is refused the switch is STILL ON, and `settings:set --value false` turns it off).
  */
 export function purchaseFxSwitchOnRefusal(options: {
   /** The installation env file's values; null = no --env-file was given. */

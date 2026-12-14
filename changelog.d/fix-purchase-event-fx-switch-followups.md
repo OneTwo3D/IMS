@@ -1,0 +1,3 @@
+### Per-event purchase FX switch: follow-ups (settings, readiness)
+- `settings:set --value true` over a stored `true` that is refused now says the switch is currently ON and that `--value false` turns it off; a re-assertion whose checks pass writes an audit entry. One recovery rule across the command, code comments and the help page.
+- `settings:get` and the Xero sync readiness panel warn when the switch is ON with no `settings:set` entry that turned it on (a value stored before the release or written around the command). The help page gains a pre-deploy `settings:get` step and states that the demo-tenant probe was a hand-built post, pinned to IMS's builder by a new EUR 1.17 tie-case test.
