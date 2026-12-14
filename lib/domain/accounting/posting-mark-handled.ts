@@ -999,7 +999,7 @@ export async function unmarkPostingHandled(
       return {
         ok: false,
         code: 'refund_deleted',
-        message: 'This cannot be unmarked: the refund it names has been deleted, so there is no reclass left to post by hand. Leave it marked.',
+        message: 'This cannot be unmarked: the refund it names has been deleted, so nothing is owed for it any more. Leave it marked.',
       }
     }
   }
