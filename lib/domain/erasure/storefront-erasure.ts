@@ -17,6 +17,7 @@ import { logActivity } from '@/lib/activity-log'
 import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
+import { normaliseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome } from '@/lib/connectors/woocommerce/erasure-request'
 
 const CONNECTOR = 'woocommerce'
@@ -36,6 +37,20 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
     resolveUser: false,
   })
 }
+
+/**
+ * The storefront looks an email up case-insensitively, so asking it to erase a member's email also erases the account and orders of a SPARED (excluded) record that has the same
+ * address. Returns the ids of the spared records whose current email equals `email` ignoring case and white space (empty when none).
+ */
+async function sparedWithSameEmail(memberId: string, email: string, excludedIds: string[]): Promise<string[]> {
+  const key = normaliseIdentityEmail(email)
+  // a member that is itself spared is skipped by the loops below, never sent
+  if (!key || excludedIds.length === 0 || excludedIds.includes(memberId)) return []
+  const spared = await db.customer.findMany({ where: { id: { in: excludedIds }, gdprAnonymisedAt: null }, select: { id: true, email: true } })
+  return spared.filter((c) => normaliseIdentityEmail(c.email) === key).map((c) => c.id)
+}
+
+const sharedMailboxRefusal = (midRun: boolean) => `A record of this person has the same email address (ignoring capitals) as a record that was spared (excluded) from this erasure. The storefront finds people by email, so asking it to erase this person would also erase the spared record's storefront account and orders. Nothing was sent to the storefront for it${midRun ? '; records already erased stay erased' : ' and nothing was erased'}. Give one of the two records a different email address, or cancel the erasure request, and click Anonymise again.`
 
 function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }>): string {
   switch (outcome.status) {
@@ -75,6 +90,15 @@ export function createStorefrontErasureStep(userId: string | null) {
       }
     }
 
+    // The spared records' addresses: refuse before the first request leaves when a member's email is the same address as a spared record's.
+    const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true } })
+    for (const m of members) {
+      if ((await sparedWithSameEmail(m.id, (m.email ?? '').trim(), request?.excludedMemberIds ?? [])).length > 0) {
+        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
+        return sharedMailboxRefusal(midRun)
+      }
+    }
+
     let asked = 0
     for (const m of members) {
       const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
@@ -91,6 +115,10 @@ export function createStorefrontErasureStep(userId: string | null) {
       if (live.excludedMemberIds.includes(m.id) || !live.memberIds.includes(m.id)) {
         await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
         continue
+      }
+      if ((await sparedWithSameEmail(m.id, (m.email ?? '').trim(), live.excludedMemberIds)).length > 0) {
+        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
+        return sharedMailboxRefusal(summary.requestIds.length > 0 || midRun)
       }
       asked += 1
       // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.

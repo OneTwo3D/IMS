@@ -250,3 +250,29 @@ test('step: a send failure on a mid-run call says earlier records were already e
   assert.match(r.error!, /resumes it/)
   assert.ok(!/Nothing was erased/.test(r.error!))
 })
+
+test('step: a member whose email equals (ignoring capitals) a SPARED record\'s is refused before anything is sent, so the spared person is never erased at the storefront', async () => {
+  reset()
+  state.customers = [
+    { id: 'c1', email: 'Shared@Example.com', _count: { shoppingLinks: 1 } },
+    { id: 'c2', email: 'other@example.com', _count: { shoppingLinks: 1 } },
+    { id: 'spared', email: ' shared@example.COM ', _count: { shoppingLinks: 1 } },
+  ]
+  state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: ['spared'] }
+  const r = await runStep(['c2', 'c1'])
+  assert.match(r.error ?? '', /same email address \(ignoring capitals\) as a record that was spared/)
+  assert.equal(state.fetchCalls.length, 0, 'not even the unrelated member was sent first')
+  assert.ok(!JSON.stringify(state.logged).includes('hared@example'), 'no email on the audit rows')
+})
+
+test('step: a +tag variant of a spared address is not the same storefront address, so it is sent as usual', async () => {
+  reset()
+  state.customers = [
+    { id: 'c1', email: 'shared+tag@example.com', _count: { shoppingLinks: 1 } },
+    { id: 'spared', email: 'shared@example.com', _count: { shoppingLinks: 1 } },
+  ]
+  state.request = { status: 'PENDING', memberIds: ['c1'], excludedMemberIds: ['spared'] }
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.equal(state.fetchCalls.length, 1)
+})

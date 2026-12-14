@@ -554,7 +554,11 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
   // 2026-11-18): the erasure covers EVERY live record of the cluster, each by the same core, each with its own name-free record.
   const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids, requestId, erasedSoFar) => storefront.run(ids, requestId, erasedSoFar) })
   if (result.success) revalidatePath('/sales/contacts')
-  if (!result.success) return { success: false, error: result.error }
+  // Records that share a mailbox with a record the operator SPARED were held back (neither erased nor sent to the storefront): say so, in the success AND the failure result.
+  const heldNote = result.heldBackCustomerIds && result.heldBackCustomerIds.length > 0
+    ? `${result.heldBackCustomerIds.length} other record${result.heldBackCustomerIds.length === 1 ? ' was' : 's were'} NOT erased and not sent to the storefront: ${result.heldBackCustomerIds.length === 1 ? 'it has' : 'they have'} the same mailbox as a record spared (excluded) from this erasure. Check ${result.heldBackCustomerIds.length === 1 ? 'it' : 'them'} by hand.`
+    : null
+  if (!result.success) return { success: false, error: [result.error, heldNote].filter(Boolean).join(' ') }
   // The operator is told AT THE TIME OF ERASURE what the erasure did not reach: warehouse orders still open hold the person's name and address, and IMS
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
@@ -566,7 +570,8 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
       : `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed${sf.replayed > 0 ? ' (already done earlier)' : ''}.`
     : null
   if (open + ambiguous > 0) {
-    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
+    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
   }
-  return storefrontNote ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: storefrontNote } : { success: true, erasedRecords: result.erasedCustomerIds.length }
+  const note = [storefrontNote, heldNote].filter(Boolean).join(' ')
+  return note ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: note } : { success: true, erasedRecords: result.erasedCustomerIds.length }
 }
