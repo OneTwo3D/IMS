@@ -372,3 +372,32 @@ test('[erasure record] an upstream order number that carries a name or an email 
   assert.doesNotMatch(JSON.stringify(legacy), /Zebediah|Quillfeather|example\.test/)
   assert.equal(legacy!.warehouse!.openOrders[0]!.numberWithheld, true)
 })
+
+test('[erasure record] a Xeroom-only customer (linked storefront orders, no IMS accounting id or contact) is retained-legal-obligation, dated from the order, not the erasure date', { skip }, async (t) => {
+  const db = await loadDb()
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const mkCustomer = (email: string) => db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email } })
+  const mkOrder = (customerId: string, status: string, extra: Record<string, unknown> = {}) => db.salesOrder.create({ data: { orderNumber: `XRM-${randomUUID().slice(0, 8)}`, status, currency: 'GBP', customerId, customerName: NAME, subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, ...extra } as never })
+  const linked = await mkCustomer(`x1.${randomUUID().slice(0, 8)}@example.test`)
+  const control = await mkCustomer(`x2.${randomUUID().slice(0, 8)}@example.test`)
+  // An ON_HOLD, unpaid, unfulfilled order linked to the storefront: Xeroom may have invoiced it.
+  const onHold = await mkOrder(linked.id, 'ON_HOLD', { createdAt: new Date('2025-02-01T10:00:00Z') })
+  await db.shoppingOrderLink.create({ data: { orderId: onHold.id, connector: 'woocommerce', externalOrderId: `wc-${randomUUID().slice(0, 8)}` } })
+  // The control: an order with no storefront link and no IMS accounting id.
+  const plain = await mkOrder(control.id, 'PROCESSING')
+  const ids = [onHold.id, plain.id]
+  t.after(async () => {
+    await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: ids } } })
+    await db.activityLog.deleteMany({ where: { entityId: { in: [...ids, linked.id, control.id] } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: ids } } })
+    await db.customer.deleteMany({ where: { id: { in: [linked.id, control.id] } } })
+  })
+  assert.equal((await eraseCustomerPersonalData(linked.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  assert.equal((await eraseCustomerPersonalData(control.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const pl = await db.activityLog.findFirstOrThrow({ where: { entityType: 'CUSTOMER', entityId: linked.id, action: 'gdpr_erasure_recorded' } })
+  const ml = pl.metadata as { systems: Record<string, string>; retention?: { accounting?: { retainUntil: string } } }
+  assert.equal(ml.systems.accounting, 'retained-legal-obligation')
+  assert.ok(ml.retention?.accounting?.retainUntil && ml.retention.accounting.retainUntil.startsWith('2031'), `dated from the order (2025) plus six years, got ${JSON.stringify(ml.retention)}`)
+  const pc = await db.activityLog.findFirstOrThrow({ where: { entityType: 'CUSTOMER', entityId: control.id, action: 'gdpr_erasure_recorded' } })
+  assert.equal((pc.metadata as { systems: Record<string, string> }).systems.accounting, 'not-applicable')
+})
