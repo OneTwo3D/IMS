@@ -129,6 +129,7 @@ export const PRIMITIVES: Readonly<Record<string, Primitive>> = {
   publishInvoiceDocumentFlagToWc: { family: 'woocommerce-writer' },
   postWithdrawalOutcome: { family: 'woocommerce-writer' },
   pushFxRatesToWc: { family: 'woocommerce-writer' },
+  requestWooErasure: { family: 'woocommerce-writer' },
   pushCurrentFxRatesToWc: { family: 'woocommerce-writer' },
   probeFxHelperPlugin: { family: 'woocommerce-writer' },
   startManualWcStockSync: { family: 'woocommerce-writer' },
@@ -508,7 +509,7 @@ const MAP_FILE = 'lib/security/writer-ownership-map.ts'
 export const SEAM_CONSULTATIONS = [
   'xeroProducerSeamVerdict', 'producerSeamVerdict',
   // WooCommerce: the producer seam, the destination-level drain gate, and the three operator-action seams (lib/connectors/woocommerce).
-  'wooProducerSeam', 'wooDrainHold', 'wooWebhookRegistrationShadow', 'wooFxRatePushShadow', 'wooFxHelperProbeShadow',
+  'wooProducerSeam', 'wooDrainHold', 'wooWebhookRegistrationShadow', 'wooFxRatePushShadow', 'wooFxHelperProbeShadow', 'wooErasureRequestShadow',
   // Mintsoft: the destination's producer seam, the generic warehouse seam in front of it, the pass-level hold and the operator re-arm.
   'mintsoftProducerSeam', 'wmsProducerSeam', 'wmsProducerHold', 'wmsOrderCreateReArmShadow',
 ] as const

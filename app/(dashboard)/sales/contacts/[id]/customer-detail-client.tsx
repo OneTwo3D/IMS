@@ -93,7 +93,7 @@ function GdprDialog({ customer, clusterMembers: allMembers, onClose }: { custome
         <div className="space-y-4 text-sm">
           <p className="text-muted-foreground">
             This will permanently anonymise all personal data for <strong>{customer.fullName}</strong>.
-            This action cannot be undone. Existing invoice PDFs will not be affected.
+            This action cannot be undone. Existing invoice PDFs will not be affected. If this person has a storefront account or orders and the storefront erasure request is switched on (Sync settings), clicking Anonymise also confirms a WooCommerce erasure request for them (no email is sent to the customer); if the storefront does not complete it, nothing is erased here and you can click Anonymise again.
           </p>
           <p className="text-muted-foreground">
             The following data will be cleared: name, email, phone, company, tax number, billing/shipping addresses, notes, and all linked order customer details.

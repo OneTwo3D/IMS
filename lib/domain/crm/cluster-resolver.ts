@@ -223,8 +223,17 @@ function articulationPoints(vertices: ReadonlyArray<string>, adj: ReadonlyMap<st
 }
 
 /** The cluster of `customerId` with the order to erase it in (see erasureOrder). */
-export async function clusterForErasure(db: Reader, customerId: string): Promise<{ ids: string[]; order: string[]; truncated: boolean }> {
-  const inputs = await loadClusterInputs(db, customerId)
+export async function clusterForErasure(db: Reader, customerId: string, avoid: ReadonlySet<string> = new Set()): Promise<{ ids: string[]; order: string[]; truncated: boolean }> {
+  const loaded = await loadClusterInputs(db, customerId)
+  // `avoid`: records an operator SPARED from an open erasure. They are removed from the graph, so nothing is reached THROUGH them (an alias of the spared record, a record
+  // merged into it). The seed is never avoided.
+  const inputs = avoid.size === 0
+    ? loaded
+    : {
+        ...loaded,
+        customers: loaded.customers.filter((c) => c.id === customerId || !avoid.has(c.id)),
+        decisions: loaded.decisions.filter((d) => !avoid.has(d.customerId) && !avoid.has(d.otherCustomerId)),
+      }
   const ids = resolveCluster(customerId, inputs.customers, inputs.decisions)
   return { ids, order: erasureOrder(customerId, ids, inputs.customers, inputs.decisions), truncated: inputs.truncated }
 }

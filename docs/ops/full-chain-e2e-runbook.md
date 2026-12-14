@@ -102,6 +102,12 @@ WooCommerce creds are **not** in `.env` — `wcCreds()` reads `wc_url`/`wc_consu
 e2e DB `settings` table (values are encrypted; the harness decrypts with
 `SETTINGS_ENCRYPTION_KEY`).
 
+The rig `.env` must also set `WC_WRITEBACK_ALLOWED_ORIGIN=https://stage.onetwo3d.co.uk`. Without
+it the outbound-write guard HOLDS the WooCommerce `PUT` that re-activates the stage webhooks, so the
+quiesce release logs `FAILED TO RELEASE THE QUIESCE LOCK` on every run (stage settings are restored,
+the stage webhooks stay disabled until `npm run e2e:full-chain:restore` is run with the variable set).
+Set it in the rig `.env` only; never in stage's.
+
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
 `accounting-daily-batch` is rate-limited to **3 per 24h per IP** (derived from its daily schedule: a job whose cadence is an hour or
@@ -295,6 +301,13 @@ the run** if the ledger was not left clean.
   void those by hand in Xero, or re-run so teardown catches them.
 
 ## Notes / gotchas verified in practice
+
+- **`SyntaxError: The requested module './database-url-schema.mjs' does not provide an export named
+  'pgConnectionConfig'`** at spec import. Playwright's transform cache (`$TMPDIR/playwright-transform-cache-<uid>`)
+  is keyed by file only and shared main-process → worker. Under `NODE_OPTIONS=--import tsx` the main process
+  loads `lib/db/*.mjs` via `require`, tsx emits a CJS IIFE, Playwright caches it, and a worker that loads the
+  same file through Node's ESM loader is served that CJS text. `playwright.full-chain.config.ts` marks
+  `lib/**/*.mjs` as `build.external` so Playwright never transforms them. If it recurs, check that line first.
 
 - **The rig has no accounting cron.** The shared `ims` crontab points every entry at
   `ims-stage` (:3000); nothing drives the rig's `/api/cron/*`. The rig drains the Xero queue

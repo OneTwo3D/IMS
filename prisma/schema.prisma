@@ -5651,6 +5651,8 @@ model OutboundShadowWrite {
   firstProducedAt      DateTime @default(now()) @map("first_produced_at")
   lastProducedAt       DateTime @default(now()) @map("last_produced_at")
   occurrences          Int      @default(1)
+  /// Set when retention compacted the row to a tombstone (summary reduced to the keys readers consult, cutoff cleared). The row is never deleted.
+  compactedAt          DateTime? @map("compacted_at")
 
   @@unique([destination, operation, subjectType, subjectId, payloadDigest], map: "outbound_shadow_writes_work_key")
   @@index([destination, lastProducedAt], map: "outbound_shadow_writes_destination_last_idx")

@@ -26,9 +26,14 @@
 
 export const ERASURE_RECORD_ACTION = 'gdpr_erasure_recorded'
 export const ERASURE_FAILURE_ACTION = 'gdpr_erasure_failed'
+/**
+ * The audit row of an operator's Anonymise: whether and how the storefront was asked to erase (a WordPress erasure request, id and outcome) or that the contact had
+ * no storefront account or orders (local only). Ids, outcomes and counts only: no name, email or address. Retained like the erasure record itself.
+ */
+export const STOREFRONT_ERASURE_REQUEST_ACTION = 'gdpr_storefront_erasure_requested'
 
 /** Actions the activity-log cleanup must never age out. Spread, do not retype. */
-export const ERASURE_RETAINED_ACTIONS: readonly string[] = [ERASURE_RECORD_ACTION]
+export const ERASURE_RETAINED_ACTIONS: readonly string[] = [ERASURE_RECORD_ACTION, STOREFRONT_ERASURE_REQUEST_ACTION]
 
 export const ERASURE_PLACEHOLDER_NAME = 'GDPR Anonymised'
 export const ERASURE_PLACEHOLDER_FIRST_NAME = 'GDPR'

@@ -25,7 +25,8 @@ const ordered = (a: string, b: string): [string, string] => (a < b ? [a, b] : [b
 export const ERASURE_IN_PROGRESS_ERROR = 'An erasure of this person is in progress. Finish it (run the erasure again) before merging or separating these customers.'
 
 async function erasureInFlight(tx: Prisma.TransactionClient, ids: string[]): Promise<boolean> {
-  return (await tx.customerClusterErasure.count({ where: { status: 'PENDING', memberIds: { hasSome: ids } } })) > 0
+  // An EXCLUDED record of an open erasure counts too: it is spared, and a record merged into it would be reached through it by the resume.
+  return (await tx.customerClusterErasure.count({ where: { status: 'PENDING', OR: [{ memberIds: { hasSome: ids } }, { excludedMemberIds: { hasSome: ids } }] } })) > 0
 }
 
 async function lockPair(tx: Prisma.TransactionClient, a: string, b: string): Promise<void> {

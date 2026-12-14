@@ -128,6 +128,12 @@ export const WOO_SEAM_FUNCTIONS: readonly WooSeamFunction[] = [
     why: 'The last barrier in front of the FX helper probe, which is a POST.',
   },
   {
+    file: 'lib/connectors/woocommerce/erasure-request.ts', decl: 'requestWooErasure', role: 'transport-barrier',
+    mustCall: ['wooEgressHold'], beforeCalls: ['connectorFetch'],
+    operations: ['erasure-request'],
+    why: 'The storefront erasure request (Anonymise): asks the producer seam (wooErasureRequestShadow) and then the egress barrier before the POST to the o3d-privacy plugin; off unless wc_erasure_request_enabled.',
+  },
+  {
     file: 'lib/connectors/woocommerce/sync/partial-shipment.ts', decl: 'pushPartialShipmentToWc', role: 'transport-barrier',
     mustCall: ['wooEgressHold'], beforeCalls: ['connectorFetch'],
     operations: [],

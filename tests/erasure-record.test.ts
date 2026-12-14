@@ -8,6 +8,7 @@ import {
   ERASURE_RECORD_ACTION,
   ERASURE_RECORD_DESCRIPTION,
   ERASURE_RETAINED_ACTIONS,
+  STOREFRONT_ERASURE_REQUEST_ACTION,
   buildErasureRecordMetadata,
 } from '../lib/domain/erasure/erasure-record.ts'
 import { sanitizeActivityLogMetadata } from '../lib/activity-log.ts'
@@ -34,7 +35,7 @@ test('the descriptions are fixed strings that carry no subject', () => {
 })
 
 test('the retention exemption is one shared constant, spread by the cleanup and used by the writer', () => {
-  assert.deepEqual([...ERASURE_RETAINED_ACTIONS], [ERASURE_RECORD_ACTION])
+  assert.deepEqual([...ERASURE_RETAINED_ACTIONS], [ERASURE_RECORD_ACTION, STOREFRONT_ERASURE_REQUEST_ACTION])
   const cleanup = readFileSync(new URL('../lib/activity-log-cleanup.ts', import.meta.url), 'utf8')
   assert.match(cleanup, /\.\.\.ERASURE_RETAINED_ACTIONS/)
   assert.ok(!cleanup.includes(ERASURE_RECORD_ACTION), 'the cleanup must not retype the action name')

@@ -34,7 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { liveRemovalCreditNotes, markHandCreditsReported, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, markHandCreditsReported, orderHasRemovalPendingChargeback, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
@@ -549,9 +549,9 @@ async function readResidualVerdicts<T extends {
       out.provenGone.set(invoice.InvoiceID, { doc, invoice, paymentIds: verdict.paymentIds })
       continue
     }
-    // Only a PROVEN reading says money is held: a stated, non-zero AmountPaid (`part-payment`) AND a verdict that is not itself in doubt. An unstated AmountPaid, an unregistered receipt or an undecided registration
+    // Only a PROVEN reading says money is held: a stated, non-zero AmountPaid (`part-payment`) AND a verdict that is not itself in doubt. A ledger that stated a non-zero AmountPaid but did not list its payments (LEDGER_DID_NOT_LIST_PAYMENTS) still holds money, and is measured as such (MEASURABLE_VERDICTS), so it counts: otherwise a restoration measured on it would be recorded past a withdrawn removal that nothing reopens. An unstated AmountPaid, an unregistered receipt or an undecided registration
     // proves nothing, and putting a withdrawn removal back on it only churns (a new credit note, withdrawn again by the next zero read).
-    if (referenceType === 'SalesOrder' && reason === 'part-payment' && (verdict.verdict === 'STILL_HELD' || verdict.verdict === 'NOTHING_REGISTERED')) out.paymentStillHeld.push(doc)
+    if (referenceType === 'SalesOrder' && reason === 'part-payment' && (verdict.verdict === 'STILL_HELD' || verdict.verdict === 'NOTHING_REGISTERED' || verdict.verdict === 'LEDGER_DID_NOT_LIST_PAYMENTS')) out.paymentStillHeld.push(doc)
     const measured = reason === 'part-payment' && measurePartial ? measurePartial(doc, invoice, verdict) : null
     if (measured && measured !== 'ALREADY_RECORDED' && (measured.kind === 'REMOVED' || measured.kind === 'RESTORED')) {
       out.partialRemoved.set(invoice.InvoiceID, { doc, invoice, verdict, measurement: measured })
@@ -851,6 +851,9 @@ export async function reconcilePartialRemovals(
   }
   for (const { doc: order, invoice, measurement } of residual.partialRemoved.values()) {
     if (heldOrderIds.has(order.id)) continue
+    // A RESTORATION is not recorded past a removal that still waits for its chargeback (the reopen above did not put it back, e.g. the reading does not prove the ledger holds the money): recording it would lower the
+    // shortfall below the pending record, which could then never be put back. The measurement is repeated next poll; `reportStalledPendingChargebacks` makes a hold that lasts visible.
+    if (measurement.kind === 'RESTORED' && await orderHasRemovalPendingChargeback(db, order.id).catch(() => true)) continue
     const ref = order.orderNumber ?? order.externalOrderNumber ?? order.id
     try {
       const shortfallBefore = order.paymentRemovedForeign as never
@@ -979,8 +982,14 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     }
     if (w.handCredits.length > 0) {
       const message = handCreditWarning(ref, currency, w.handCredits)
-      const logged = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_hand_credit_superseded', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
-      const alerted = await alertAdmins({ title: 'A hand credit for a removed payment may now be wrong', message, actionUrl: `/sales/${orderId}` })
+      // The sweep's repeat writes only the half that is missing: an activity row or an admin alert with this exact text already persisted by an earlier attempt is not written again (one alert per order, no repeated rows).
+      const alertTitle = 'A hand credit for a removed payment may now be wrong'
+      const logged = context === 'hand-credit-retry' && await db.activityLog.findFirst({ where: { entityId: orderId, action: 'payment_removal_hand_credit_superseded', description: message }, select: { id: true } }).then((r) => r !== null, () => false)
+        ? true
+        : await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_hand_credit_superseded', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
+      const alerted = context === 'hand-credit-retry' && await db.notification.findFirst({ where: { title: alertTitle, message, actionUrl: `/sales/${orderId}` }, select: { id: true } }).then((r) => r !== null, () => false)
+        ? true
+        : await alertAdmins({ title: alertTitle, message, actionUrl: `/sales/${orderId}` })
       // The remainders are marked as reported only NOW, once the report is persisted (a failed report is made again on the next restoration, not lost).
       if (logged && alerted) await markHandCreditsReported(db, w.handCredits.filter((h) => h.state === 'remainder').map((h) => h.recordId))
       // A report that failed is made again: by the sweep in retryPartialRemovalCreditNotes (`reportUnreportedHandCredits`) once the order's shortfall no longer covers the remainder (the paid-again path takes it to
@@ -1006,16 +1015,26 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
  * The hand-credit warnings whose report FAILED and that no later restoration will repeat: a partly restored removal (MANUAL_CREDIT_NOTE with what is still missing) not yet reported (`handCreditReportedAt` null)
  * on an order that no longer records a shortfall (the money came back in full, e.g. the invoice reads PAID again). Reported once; marked only after the report is persisted. Never throws.
  */
-export async function reportUnreportedHandCredits(limit = 20): Promise<void> {
+export async function reportUnreportedHandCredits(limit = 20, settingOn = true): Promise<void> {
   try {
-    const rows = await db.paymentRemovalReconciliation.findMany({
-      where: { kind: 'REMOVED', ledgerAction: 'MANUAL_CREDIT_NOTE', handCreditReportedAt: null, OR: [{ refundId: { not: null } }, { missingForeign: { not: null } }], order: { paymentRemovedForeign: null } },
-      select: { id: true, orderId: true, amountForeign: true, missingForeign: true, currency: true, order: { select: { orderNumber: true, externalOrderNumber: true } } },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
-    })
-    const byOrder = new Map<string, typeof rows>()
-    for (const r of rows) byOrder.set(r.orderId, [...(byOrder.get(r.orderId) ?? []), r])
+    // Paged oldest first until the candidates run out (bounded), so rows that keep failing cannot hold the only slots and starve the ones behind them. Each order is reported once per attempt, and only the
+    // half that did not land earlier is written again (reportRemovalWithdrawals, 'hand-credit-retry'). A report that still fails is console-logged only: this sweep never reaches the poll result.
+    // All pages are READ first, then reported: reporting marks rows, which would shift a later page's window.
+    const all: Array<{ id: string; orderId: string; amountForeign: { toString(): string }; missingForeign: { toString(): string } | null; currency: string; order: { orderNumber: string | null; externalOrderNumber: string | null } }> = []
+    for (let page = 0; page < REMOVAL_SWEEP_MAX_PAGES; page++) {
+      const rows = await db.paymentRemovalReconciliation.findMany({
+        // With the setting OFF only the removals whose credit note actually existed are swept (their warning must not be lost); the tracking of never-credited remainders is part of the setting.
+        where: { kind: 'REMOVED', ledgerAction: 'MANUAL_CREDIT_NOTE', handCreditReportedAt: null, OR: settingOn ? [{ refundId: { not: null } }, { missingForeign: { not: null } }] : [{ refundId: { not: null } }], order: { paymentRemovedForeign: null } },
+        select: { id: true, orderId: true, amountForeign: true, missingForeign: true, currency: true, order: { select: { orderNumber: true, externalOrderNumber: true } } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        skip: page * limit,
+        take: limit,
+      })
+      all.push(...rows)
+      if (rows.length < limit) break
+    }
+    const byOrder = new Map<string, typeof all>()
+    for (const r of all) byOrder.set(r.orderId, [...(byOrder.get(r.orderId) ?? []), r])
     for (const [orderId, list] of byOrder) {
       const first = list[0]!
       const ref = first.order.orderNumber ?? first.order.externalOrderNumber ?? orderId
@@ -1027,6 +1046,39 @@ export async function reportUnreportedHandCredits(limit = 20): Promise<void> {
     console.warn(`[xero] repeating the hand-credit reports failed: ${String(e)}`)
   }
 }
+
+/** How long a removal may wait for its full reversal's chargeback before the wait is reported to the admins (the chargeback is normally raised within a day: a deferred shipment journals daily). */
+export const PENDING_CHARGEBACK_STALL_MS = 72 * 60 * 60 * 1000
+
+/**
+ * A removal that waits for a chargeback BLOCKS every removal credit note of its order (raise action and retry sweep alike), so a wait that never ends would block silently. This reports it: once an order has had
+ * a removal waiting for longer than PENDING_CHARGEBACK_STALL_MS (measured from the withdrawal ahead of the chargeback, which is logged on the order), one WARNING activity and one admin alert say so, deduplicated per
+ * withdrawal. Never throws; the wait itself is not ended by this (the reopen, the chargeback or the clear end it).
+ */
+export async function reportStalledPendingChargebacks(now: Date = new Date(), limit = 50): Promise<void> {
+  try {
+    const rows = await db.paymentRemovalReconciliation.findMany({
+      where: { kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK },
+      select: { orderId: true, order: { select: { orderNumber: true, externalOrderNumber: true } } },
+      distinct: ['orderId'], orderBy: { orderId: 'asc' }, take: limit,
+    })
+    for (const row of rows) {
+      const since = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
+      if (!since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
+      const already = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', createdAt: { gte: since.createdAt } }, select: { id: true } })
+      if (already) continue
+      const ref = row.order.orderNumber ?? row.order.externalOrderNumber ?? row.orderId
+      const message = withLedgerCheck(`A removal credit note of order ${ref} was withdrawn ahead of a full reversal's chargeback more than ${Math.round(PENDING_CHARGEBACK_STALL_MS / 3600000)} hours ago and the chargeback has still not been raised, so no removal credit note can be raised for this order meanwhile. Check why the chargeback is not raised (an unjournaled shipment, a refused credit note, a payment that is held again) and deal with it; do not credit the removal by hand while the chargeback is still expected.`)
+      const logged = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
+      if (logged) await alertAdmins({ title: 'A removal is waiting too long for its chargeback', message, actionUrl: `/sales/${row.orderId}` })
+    }
+  } catch (e) {
+    console.warn(`[xero] reporting stalled pending chargebacks failed: ${String(e)}`)
+  }
+}
+
+/** Pages of `limit` rows the hand-credit sweep walks per poll (bounded). */
+const REMOVAL_SWEEP_MAX_PAGES = 10
 
 /** Stranded orders examined per poll by the retry sweep (oldest first, see strandedRemovalOrderIds). */
 const STRANDED_RETRY_BATCH = 50
@@ -1117,7 +1169,8 @@ const REMOVAL_CREDIT_NOTES_PER_POLL = 20
 export async function retryPartialRemovalCreditNotes(): Promise<void> {
   // A blocked withdrawal is retried whatever the setting says now: a note that exists must not post for money that came back.
   await retryStrandedRemovalWithdrawals()
-  await reportUnreportedHandCredits()
+  await reportUnreportedHandCredits(20, (await getSettingValue(PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY).catch(() => 'true')) === 'true')
+  await reportStalledPendingChargebacks()
   try {
     const enabledAt = await syncRemovalCreditNoteEnabledAt()
     if (!enabledAt) return
@@ -1820,14 +1873,17 @@ async function processDeltaChunk(
           // selects on `paidAt: { not: null }`, so this write is the one that takes the order out of
           // every future poll — the alert and the audit entry are landed first, while re-detection is
           // still possible.
-          clearPaidAt: async (orderId) => {
+          clearPaidAt: async (orderId, clearCtx) => {
             // o3d-psrx r2: the provenance goes with the flag. Leaving it set on an order that is no
             // longer paid would withhold the NEXT reversal on a marker describing a flag that has
             // already been cleared once.
             // A removal credit note still standing for the cleared shortfall is withdrawn inside this transaction, and the outcome is reported ONCE there (activity and admin alerts,
             // appendShortfallCleared), so nothing is written again afterwards.
             await db.$transaction(async (tx) => {
-              await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal')
+              // What else covers a reversal that ended with no chargeback credit note of its own: a VOIDED invoice, a WooCommerce refund in the window, a chargeback refused for a person (credited by hand).
+              // Then the removal needs no credit of its own and the report says NOT to credit it by hand. Without any of these (the ledger still holds another payment) a hand credit may be owed.
+              const coverage = clearCtx.invoiceVoided ? 'voided' as const : clearCtx.wcHandled ? 'wc-refund' as const : clearCtx.chargebackManualReason ? 'chargeback-refused' as const : undefined
+              await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal', coverage)
               await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
               const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
               await tx.salesOrder.update({

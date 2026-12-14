@@ -4909,9 +4909,10 @@ export async function raisePartialPaymentRemovalCreditNote(
     removedForeign: record.amountForeign,
   })
   if (!plan.ok) return manual(plan.reason)
+  // The gross check could not be run (a code that cannot be priced to ONE rate, or no code at all): the credit note is raised without it, so any per-line VAT drift stays as a pence-level residual on the invoice.
+  // The note naming what could not be priced is written only once the credit note EXISTS (below): a later refusal or a transient retry must not leave a row saying a note was raised.
+  let grossCheckSkippedDetail: { text: string; unpriced: string[] } | null = null
   if (!plan.grossCheckRan) {
-    // The gross check could not be run (a code that cannot be priced to ONE rate, or no code at all): the credit note is raised without it, so any per-line VAT drift stays as a pence-level residual on the invoice.
-    // Say so, naming what could not be priced, instead of skipping silently.
     const unpriced: string[] = []
     for (const l of order.lines) {
       const code = lineCodeOf({ lineId: l.id, lineKind: 'sale' })
@@ -4919,11 +4920,7 @@ export async function raisePartialPaymentRemovalCreditNote(
     }
     if (compareDecimal(order.shippingBase ?? 0, 0) > 0 && rateOfCode(lineCodeOf({ lineId: null, lineKind: 'shipping' })) === undefined) unpriced.push('shipping')
     if (plan.discountBase.gt(0) && rateOfCode(lineCodeOf({ lineId: null, lineKind: 'discount' })) === undefined) unpriced.push('the order discount')
-    await logActivity({
-      entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_gross_check_skipped', tag: 'accounting', level: 'INFO',
-      description: withLedgerCheck(`The credit note for the payment removed from order ${orderRef} was raised without the VAT gross check: ${unpriced.length > 0 ? `${unpriced.join(', ')} could not be priced to one rate` : 'the order has no usable exchange rate for the check'}. Any rounding difference per line stays as a pence-level residual on the invoice; check it in Xero.`),
-      metadata: { recordId: record.id, unpriced }, resolveUser: false,
-    })
+    grossCheckSkippedDetail = { text: unpriced.length > 0 ? `${unpriced.join(', ')} could not be priced to one rate` : 'the order has no usable exchange rate for the check', unpriced }
   }
   // The discount line posts to the discount account; without one the invoice carried no such line and mirroring it would under-credit.
   if (plan.discountBase.gt(0) && !(await getAccountingSettings().catch(() => null))?.discountAccount) {
@@ -4931,6 +4928,15 @@ export async function raisePartialPaymentRemovalCreditNote(
   }
 
   const result = await createRefund(orderId, plan.lines, partialRemovalCreditReason(record.id), undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, paymentRemovalRecordId: record.id })
+  if (grossCheckSkippedDetail) {
+    // Written once the credit note EXISTS (the record is linked to it in the refund transaction), whatever the rest of the action returned (an exception after the commit is retried as `already raised`, which never reaches here again).
+    const linked = await db.paymentRemovalReconciliation.findUnique({ where: { id: record.id }, select: { refundId: true } }).catch(() => null)
+    if (linked?.refundId) await logActivity({
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_gross_check_skipped', tag: 'accounting', level: 'INFO',
+      description: withLedgerCheck(`The credit note${linked?.refundId ? ` (refund ${linked.refundId})` : ''} for the payment removed from order ${orderRef} was created without the VAT gross check: ${grossCheckSkippedDetail.text}. Any rounding difference per line stays as a pence-level residual on the invoice; check it in Xero.`),
+      metadata: { recordId: record.id, refundId: linked?.refundId ?? null, unpriced: grossCheckSkippedDetail.unpriced }, resolveUser: false,
+    }).catch(() => undefined)
+  }
   if (result.conflict === 'removal-already-credited') {
     const again = await db.paymentRemovalReconciliation.findUnique({ where: { id: record.id }, select: { refundId: true, ledgerAction: true } })
     if (again && again.refundId === null && again.ledgerAction === 'OPERATOR_DECISION') return superseded()
