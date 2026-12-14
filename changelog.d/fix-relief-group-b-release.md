@@ -4,3 +4,5 @@
 - A decision taken when no refund is withheld now writes a journal-level activity-log row, and the dialog says so.
 - The contradicted-decision error now says whether any order was actually released on the decision (no over-credit claim when nothing was released) and also fires when a document id is typed against a journal decided NOT_POSTED.
 - Stale comments claiming an asserted not-posted journal is zeroed by itself corrected.
+- Only refund notes whose every reason the release re-checks are released; a note that also carries relief on another connector/account, no journal, an over-large share or an unproved earlier refund stays withheld and untouched. Every Group B reason is kept (one per shipment), and an expired shadow journal is releasable once decided.
+- A used POSTED decision is recorded in the release row, so its later contradiction is an error naming the released orders; a contradicted decision is no longer applied; the decision and its journal-level log row are written in one transaction.

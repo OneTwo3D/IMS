@@ -84,6 +84,7 @@ import {
   describeJournalRowState,
   isAssertedJournalRefusal,
   GROUP_B_RELIEF_UNPROVED_MARKER,
+  BLOCKING_REASONS_END,
   journalRowProvesAmount,
   proveAllocationDebitPosting,
   proveJournalPosting,
@@ -2302,7 +2303,7 @@ async function stageRefundAccountingReversals(
         if (await shadowRecordNamesSyncLog(tx, record.syncLogId)) {
           return {
             kind: 'unresolved',
-            reason: `${record.subject} records £${record.recorded.toFixed(2)} of Allocated Inventory relief under a journal IMS recorded as a SHADOW instead of sending (the row has since expired, the shadow record has not), so whether that credit reached any ledger cannot be established`,
+            reason: `the ${GROUP_B_RELIEF_UNPROVED_MARKER} Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} is a SHADOW IMS recorded instead of sending (the row has since expired, the shadow record has not), so whether that credit reached any ledger cannot be established`,
           }
         }
         return {
@@ -2650,7 +2651,7 @@ async function stageRefundAccountingReversals(
     // `shipmentJournalDate`, is the source; the derivation is only for shipments journaled before
     // that column existed, and it REFUSES when its own basis has expired.
     let postedGroupBAllocationRelief = toDecimal(0)
-    let groupBReliefUnresolved: string | null = null
+    const groupBReliefUnresolved: string[] = []
     for (const shipment of orderAccounting?.shipments ?? []) {
       if (shipment.allocatedReliefAmount != null) {
         // o3d-o97 r4: RESOLVED through the journal Group B named, not taken on the amount alone.
@@ -2666,7 +2667,7 @@ async function stageRefundAccountingReversals(
           recorded: recordedRelief,
         })
         if (verdict.kind === 'unresolved') {
-          groupBReliefUnresolved = verdict.reason
+          groupBReliefUnresolved.push(verdict.reason)
           continue
         }
         if (verdict.kind === 'assumed') {
@@ -2710,7 +2711,7 @@ async function stageRefundAccountingReversals(
         )
       }
       if (!basisIntact) {
-        groupBReliefUnresolved = `shipment ${shipment.id} was journaled but the dispatch cost rows behind its Allocated Inventory relief have been swept by stock-movement retention, so how much Group B already credited cannot be established`
+        groupBReliefUnresolved.push(`shipment ${shipment.id} was journaled but the dispatch cost rows behind its Allocated Inventory relief have been swept by stock-movement retention, so how much Group B already credited cannot be established`)
         continue
       }
       postedGroupBAllocationRelief = addMoney(postedGroupBAllocationRelief, derived)
@@ -3369,7 +3370,7 @@ async function stageRefundAccountingReversals(
     // also refused, so the release (which re-reads this note) could pass on the A2 confirmation alone and net the unproved relief.
     const blockingReasons = [
       basis.kind === 'refused' || basis.kind === 'unattributed' ? basis.reason : null,
-      groupBReliefUnresolved,
+      ...groupBReliefUnresolved,
       priorRefundReliefUnresolved,
       allocationReversalReliefUnresolved,
     ].filter((reason): reason is string => !!reason)
@@ -3524,7 +3525,7 @@ async function stageRefundAccountingReversals(
       || (allocationRowBasisMissing && params.newStatus === 'REFUNDED')
     const unresolvedNote = withheldSomething
       ? [
-          allocationBasisUnresolved,
+          allocationBasisUnresolved != null ? `${allocationBasisUnresolved}${BLOCKING_REASONS_END}` : null,
           // The pounds this refund did NOT credit because a relief it could not read was counted
           // against the debit. Listed per record, so an operator knows which journal to go and find.
           assumedReliefCounted
@@ -3554,7 +3555,7 @@ async function stageRefundAccountingReversals(
                 // The open balance by the SAME expression the posting path caps at, from the RECORDED debit (the
                 // proved one is zero under a refusal). Only when no relief reader is itself unresolved: an
                 // unresolved relief means the figure cannot be established, and none is given.
-                openBalance: groupBReliefUnresolved == null && priorRefundReliefUnresolved == null
+                openBalance: groupBReliefUnresolved.length === 0 && priorRefundReliefUnresolved == null
                   && allocationReversalReliefUnresolved == null && postedAllocationDebit > 0.005
                   ? {
                       recordedDebit: postedAllocationDebit,

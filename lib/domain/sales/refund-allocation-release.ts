@@ -144,6 +144,8 @@ export type JournalAssessment = {
   zeroedReliefShipmentIds: Set<string>
   /** Why each shipment is zeroed, for the audit record. */
   zeroedBecause: Array<{ shipmentId: string; journalId: string; standing: string; by: 'standing' | 'operator'; recordedRelief: number; decidedByUserId?: string; note?: string }>
+  /** Every administrator decision APPLIED to this assessment, whichever answer (NOT_POSTED zeroes the shipment, POSTED nets its relief). Recorded in the release row so a later contradiction knows the decision was used. */
+  decidedRelief: Array<{ shipmentId: string; journalId: string; outcome: ReliefOutcome; recordedRelief: number }>
 }
 
 /** The Group B relief journal states that cannot change by themselves and are not an answer: only a person can say whether the relief posted. */
@@ -204,9 +206,10 @@ export async function assessJournalsOfOrder(
 
   const zeroedReliefShipmentIds = new Set<string>()
   const zeroedBecause: JournalAssessment['zeroedBecause'] = []
+  const decidedRelief: JournalAssessment['decidedRelief'] = []
   const byId = new Map(rows.map((row) => [row.id, row]))
   const decisions = new Map(
-    (reliefIds.size > 0 ? await tx.accountingReliefDecision.findMany({ where: { syncLogId: { in: [...reliefIds] } }, select: { syncLogId: true, outcome: true, decidedByUserId: true, note: true } }) : [])
+    (reliefIds.size > 0 ? await tx.accountingReliefDecision.findMany({ where: { syncLogId: { in: [...reliefIds] } }, select: { syncLogId: true, outcome: true, decidedByUserId: true, note: true, conflictRaisedAt: true } }) : [])
       .map((decision) => [decision.syncLogId, decision]),
   )
   const blockingRelief = new Map<string, JournalAssessment['unconfirmed'][number]>()
@@ -232,16 +235,19 @@ export async function assessJournalsOfOrder(
     const operatorOnly = OPERATOR_EXIT_STANDINGS.has(standing) && !mayStillPost
     if (!operatorOnly) { addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', standing); continue }
     const decision = decisions.get(journalId)
+    // A decision the ledger has since contradicted (an alert was raised) is no longer relied on: the journal reads as undecided and the refund stays withheld.
+    if (decision?.conflictRaisedAt) { addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', `${standing} (a stored administrator decision on it was contradicted by the ledger; see the relief_decision_contradicted error on the journal)`); continue }
     if (decision?.outcome === 'NOT_POSTED') {
       zeroedReliefShipmentIds.add(shipment.id)
       zeroedBecause.push({ shipmentId: shipment.id, journalId, standing, by: 'operator', recordedRelief, decidedByUserId: decision.decidedByUserId, note: decision.note })
+      decidedRelief.push({ shipmentId: shipment.id, journalId, outcome: 'NOT_POSTED', recordedRelief })
       continue
     }
-    if (decision?.outcome === 'POSTED') continue
+    if (decision?.outcome === 'POSTED') { decidedRelief.push({ shipmentId: shipment.id, journalId, outcome: 'POSTED', recordedRelief }); continue }
     addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', standing, { shipmentId: shipment.id, journalId, standing, recordedRelief })
   }
   unconfirmed.push(...blockingRelief.values())
-  return { unconfirmed, zeroedReliefShipmentIds, zeroedBecause }
+  return { unconfirmed, zeroedReliefShipmentIds, zeroedBecause, decidedRelief }
 }
 
 /** The journals of an order that do NOT stand CONFIRMED_POSTED and are not resolved (empty = nothing blocks the release). See {@link assessJournalsOfOrder}. */
@@ -325,7 +331,12 @@ async function releaseOne(
     })
     if (!refund || refund.deletedAt || !refund.allocationBasisUnresolved) return { released: false as const, reason: 'already released' }
     if (refund.order.refundStatus !== 'FULL') return { released: false as const, reason: 'the order is no longer fully refunded' }
-    if (!isReleasableWithheldRefusal(refund.allocationBasisUnresolved)) return { released: false as const, reason: 'not withheld on an operator assertion or a Group B relief journal' }
+    // EVERY blocking reason of EVERY withheld refund of the order must be one this gate re-checks. A reason it does not look at (relief on another connector / account, relief
+    // naming no journal, relief larger than its journal, a prior refund's reversal cancelled without proof) would be netted at face value and its finding wiped by the clear below.
+    const withheldNotes = await tx.salesOrderRefund.findMany({ where: { orderId, deletedAt: null, ...RELEASABLE_NOTE_FILTER }, select: { id: true, allocationBasisUnresolved: true } })
+    if (!isReleasableWithheldRefusal(refund.allocationBasisUnresolved) || withheldNotes.some((row) => !isReleasableWithheldRefusal(row.allocationBasisUnresolved ?? ''))) {
+      return { released: false as const, reason: 'the refund is also withheld for a reason this release does not re-check (relief on another connector or account, relief naming no journal, relief larger than its journal, or an earlier refund\'s reversal that is unproved): its note is left untouched; see the finding on the order' }
+    }
 
     // EVERY journal the refusal may depend on must read confirmed, judged now, under the lock. Nothing is queued while one does not.
     const assessment = await assessJournalsOfOrder(tx, orderId)
@@ -369,7 +380,7 @@ async function releaseOne(
           ? ` Group B relief was netted as GBP 0 for ${assessment.zeroedBecause.length} shipment(s) because its journal did not post: `
             + assessment.zeroedBecause.map((z) => `shipment ${z.shipmentId} (journal ${z.journalId}, ${z.by === 'operator' ? `an administrator (user ${z.decidedByUserId}) stated it did not post: ${z.note}` : z.standing}, recorded relief £${z.recordedRelief.toFixed(2)})`).join('; ') + '.'
           : ''),
-      metadata: { orderId, refundId, reversal, clearedNotes: cleared.count, zeroedRelief: assessment.zeroedBecause },
+      metadata: { orderId, refundId, reversal, clearedNotes: cleared.count, zeroedRelief: assessment.zeroedBecause, decidedRelief: assessment.decidedRelief },
       userId: options.userId,
     })
     return { released: true as const, outcome: reversal }
@@ -417,8 +428,10 @@ async function dedupeRefusalRecords(tx: Prisma.TransactionClient, orderId: strin
  *  - The same answer again is a no-op; the CONTRADICTING answer is refused (the first stands: two administrators cannot give one journal opposite treatment).
  */
 export async function recordReliefDecision(
-  client: Pick<typeof db, 'accountingSyncLog' | 'accountingReliefDecision' | 'shipment'>,
+  client: Pick<typeof db, 'accountingSyncLog' | 'accountingReliefDecision' | 'shipment'> & Partial<Pick<typeof db, '$transaction'>>,
   input: { syncLogId: string; outcome: ReliefOutcome; userId: string; note: string },
+  /** When given (and the client can open a transaction), the journal-level activity row is written IN THE SAME transaction as the stored decision, so a decision never exists without its trace. */
+  audit?: { userLabel: string },
 ): Promise<{ ok: true; created: boolean } | { ok: false; code: 'NOT_DECIDABLE' | 'CONTRADICTS_EARLIER_DECISION' | 'NO_SHIPMENT'; reason: string }> {
   const named = await client.shipment.findFirst({ where: { allocatedReliefSyncLogId: input.syncLogId }, select: { id: true } })
   if (!named) return { ok: false, code: 'NO_SHIPMENT', reason: `no shipment names journal ${input.syncLogId} as its Group B relief` }
@@ -436,7 +449,24 @@ export async function recordReliefDecision(
       : { ok: false, code: 'CONTRADICTS_EARLIER_DECISION', reason: `journal ${input.syncLogId} was already decided ${earlier.outcome} by an administrator; a contradicting decision is refused (resolve it with accounting, not by deciding again)` }
   }
   try {
-    await client.accountingReliefDecision.create({ data: { syncLogId: input.syncLogId, outcome: input.outcome, decidedByUserId: input.userId, note: input.note } })
+    const data = { syncLogId: input.syncLogId, outcome: input.outcome, decidedByUserId: input.userId, note: input.note }
+    if (audit && client.$transaction) {
+      await client.$transaction(async (tx: Prisma.TransactionClient) => {
+        await tx.accountingReliefDecision.create({ data })
+        await logActivityInTransaction(tx, {
+          entityType: 'SYSTEM',
+          entityId: input.syncLogId,
+          action: 'relief_decision_recorded',
+          tag: 'accounting',
+          level: 'WARNING',
+          description: `${audit.userLabel} decided that Group B relief journal ${input.syncLogId} ${input.outcome === 'NOT_POSTED' ? 'did NOT post (relief GBP 0)' : 'POSTED (the recorded relief is netted)'} with the note "${input.note}". The decision is kept against the journal and applied to any fully refunded order withheld on it, now or later.`,
+          metadata: { syncLogId: input.syncLogId, outcome: input.outcome, note: input.note },
+          userId: input.userId,
+        })
+      })
+    } else {
+      await client.accountingReliefDecision.create({ data })
+    }
     return { ok: true, created: true }
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'P2002') throw error
@@ -475,14 +505,15 @@ export async function raiseContradictedReliefDecisions(
       if (!contradicted) continue
       const shipments = await client.shipment.findMany({ where: { allocatedReliefSyncLogId: decision.syncLogId }, select: { orderId: true }, take: 200 })
       const orderIds = [...new Set(shipments.map((shipment) => shipment.orderId))]
-      // The orders that were ACTUALLY released on this decision (the release row names the journal in `zeroedRelief` with `by: 'operator'`). A decision no release has
+      // The orders that were ACTUALLY released on this decision (the release row names the journal in `decidedRelief`, whichever answer was applied). A decision no release has
       // used yet changed no money, and the wording must not send accounting looking for a correction that does not exist.
       const releases = orderIds.length > 0
         ? await client.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: { in: orderIds }, action: 'refund_allocation_reversal_released_after_ledger_check' }, select: { entityId: true, metadata: true } })
         : []
       const releasedOrderIds = [...new Set(releases.filter((row) => {
-        const zeroed = (row.metadata as { zeroedRelief?: unknown } | null)?.zeroedRelief
-        return Array.isArray(zeroed) && zeroed.some((z) => (z as { journalId?: unknown; by?: unknown } | null)?.journalId === decision.syncLogId && (z as { by?: unknown }).by === 'operator')
+        const metadata = row.metadata as { zeroedRelief?: unknown; decidedRelief?: unknown } | null
+        const names = (list: unknown) => Array.isArray(list) && list.some((entry) => (entry as { journalId?: unknown } | null)?.journalId === decision.syncLogId)
+        return names(metadata?.decidedRelief) || (names(metadata?.zeroedRelief))
       }).map((row) => row.entityId as string))]
       const used = releasedOrderIds.length > 0
       await client.activityLog.create({

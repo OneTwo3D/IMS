@@ -132,13 +132,21 @@ export function isAssertedJournalRefusal(reason: string): boolean {
  */
 export const GROUP_B_RELIEF_UNPROVED_MARKER = 'Group B relief journal that was to credit'
 
+/** The refund service ends the list of BLOCKING reasons with this, so the figures and remedy text that follow cannot be mistaken for a reason. */
+export const BLOCKING_REASONS_END = ' [end of withheld reasons]'
+/** The separator between blocking reasons in a note. */
+const REASON_SEPARATOR = ' | ALSO: '
+
 /**
- * True when a refund's unresolved-basis note is one the withheld-refund release may act on: it waits on an operator-asserted journal, OR on a Group B relief
- * journal that is not a confirmed posting. The release's own gate (`assessJournalsOfOrder`) still decides whether it can proceed; a note that matches neither
- * keeps its own remedy.
+ * True when EVERY blocking reason in a refund's unresolved-basis note is one the withheld-refund release re-checks: it waits on an operator-asserted journal, OR on a
+ * Group B relief journal that is not a confirmed posting (the gate `assessJournalsOfOrder` judges both). A note that ALSO carries a reason the gate never looks at
+ * (relief on another connector or account, relief naming no journal, relief larger than its journal, a prior refund's reversal cancelled without proof ...) is NOT
+ * releasable: releasing it would net that relief at face value and wipe the finding. It stays withheld with its note untouched.
  */
-export function isReleasableWithheldRefusal(reason: string): boolean {
-  return isAssertedJournalRefusal(reason) || reason.includes(GROUP_B_RELIEF_UNPROVED_MARKER)
+export function isReleasableWithheldRefusal(note: string): boolean {
+  const end = note.indexOf(BLOCKING_REASONS_END)
+  const reasons = (end >= 0 ? note.slice(0, end) : note).split(REASON_SEPARATOR)
+  return reasons.length > 0 && reasons.every((reason) => isAssertedJournalRefusal(reason) || reason.includes(GROUP_B_RELIEF_UNPROVED_MARKER))
 }
 
 /**

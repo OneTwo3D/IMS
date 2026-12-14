@@ -545,3 +545,87 @@ test('[db] a decision contradicted by the ledger when NO order was released on i
     await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
   })
 })
+
+test('[db] a MIXED note (a Group B journal the gate re-checks AND a reason it never looks at) stays withheld with its note untouched, even after both journals are decided', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { GROUP_B_RELIEF_UNPROVED_MARKER, BLOCKING_REASONS_END } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const mixed = `shipment S1 credited account 9999, but Allocated Inventory is configured as ${ALLOCATED} today | ALSO: ${groupBOnlyNote(GROUP_B_RELIEF_UNPROVED_MARKER)}${BLOCKING_REASONS_END}. Recorded A2 debit £100.00.`
+    const fx = await seed(d, 'cancelled', 0, 'cancelled', mixed)
+    t.after(() => cleanup(d, fx))
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    assert.equal((await decide(d, fx.secondJournalId as string, 'NOT_POSTED')).ok, true)
+    for (const result of [await scheduled(d, fx), await d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds: [fx.orderId], userId: null, userLabel: 'Admin', reason: 'an administrator decided' })]) {
+      assert.equal(result.released.length, 0, JSON.stringify(result))
+      assert.equal(result.stillWithheld.length, 1)
+      assert.match(result.stillWithheld[0].reason, /also withheld for a reason this release does not re-check/)
+    }
+    assert.equal((await reversals(d, fx)).length, 0, 'nothing is credited')
+    assert.equal(await noteOf(d, fx), mixed, 'the note (the finding) is untouched')
+  })
+})
+
+test('[db] an expired SHADOW Group B journal (row gone) with a Group-B-only note releases once decided', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { GROUP_B_RELIEF_UNPROVED_MARKER, BLOCKING_REASONS_END } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const note = `the ${GROUP_B_RELIEF_UNPROVED_MARKER} Allocated Inventory £40.00 for shipment S1 is a SHADOW IMS recorded instead of sending (the row has since expired, the shadow record has not), so whether that credit reached any ledger cannot be established${BLOCKING_REASONS_END}. Recorded A2 debit £100.00.`
+    const fx = await seed(d, 'deleted', 0, null, note)
+    t.after(() => cleanup(d, fx))
+    assert.equal((await scheduled(d, fx)).stillWithheld.length, 1)
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 100)
+  })
+})
+
+test('[db] a POSTED decision that was USED, then contradicted by PROVEN_NOT_POSTED, is an ERROR naming the released order (under-credit)', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    assert.equal((await decide(d, fx.journalIds[1], 'POSTED')).ok, true)
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 60)
+    // The journal is later PROVEN never to have reached the ledger.
+    await d.db.accountingSyncLog.update({ where: { id: fx.journalIds[1] }, data: { abandonedBeforeRemoteCall: true } })
+    assert.equal(await d.release.raiseContradictedReliefDecisions(d.db), 1)
+    const rows = await d.db.activityLog.findMany({ where: { entityId: fx.journalIds[1], action: 'relief_decision_contradicted' }, select: { level: true, description: true } })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].level, 'ERROR')
+    assert.match(rows[0].description, /under-credited/)
+    assert.match(rows[0].description, new RegExp(`released on it: ${fx.orderId}`, 'i'))
+    await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
+  })
+})
+
+test('[db] a decision the ledger has contradicted (alert raised) is no longer relied on: if the journal returns to an exit state the refund stays withheld', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    await d.db.accountingReliefDecision.update({ where: { syncLogId: fx.journalIds[1] }, data: { conflictRaisedAt: new Date() } })
+    const result = await scheduled(d, fx)
+    assert.equal(result.released.length, 0, JSON.stringify(result))
+    assert.equal(result.stillWithheld.length, 1)
+    assert.match(result.stillWithheld[0].reason, /contradicted by the ledger/)
+    assert.equal((await reversals(d, fx)).length, 0)
+  })
+})
+
+test('[db] recordReliefDecision with an audit writes the journal-level activity row in the same transaction as the decision', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    const user = await d.db.user.create({ data: { email: `rg-${randomUUID()}@example.test`, name: 'rg', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+    t.after(async () => { await d.db.activityLog.deleteMany({ where: { userId: user.id } }); await d.db.user.delete({ where: { id: user.id } }).catch(() => {}) })
+    const recorded = await d.release.recordReliefDecision(d.db, { syncLogId: fx.journalIds[1], outcome: 'NOT_POSTED', userId: user.id, note: 'checked the Xero org' }, { userLabel: 'Pat' })
+    assert.deepEqual(recorded, { ok: true, created: true })
+    assert.equal(await d.db.activityLog.count({ where: { entityId: fx.journalIds[1], action: 'relief_decision_recorded' } }), 1)
+    assert.deepEqual(await d.release.recordReliefDecision(d.db, { syncLogId: fx.journalIds[1], outcome: 'NOT_POSTED', userId: user.id, note: 'again' }, { userLabel: 'Pat' }), { ok: true, created: false })
+    assert.equal(await d.db.activityLog.count({ where: { entityId: fx.journalIds[1], action: 'relief_decision_recorded' } }), 1, 'a repeat writes no second row')
+    await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
+  })
+})
