@@ -2121,19 +2121,31 @@ async function sweepSwapProblem(payload: Record<string, unknown>): Promise<strin
   const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { route?: unknown; taxBinding?: unknown } | null | undefined
   // The scheme and B2B routes post goods on their own zero-rated type: the swap decides nothing there.
   if (marker?.route !== 'none') return null
-  const binding = marker?.taxBinding as { rates?: unknown; lines?: unknown; reverseChargeSalesTaxType?: unknown } | null | undefined
-  if (binding === null || binding === undefined) return null
-  // The swap only ever changes a GOODS line (shipping and the explicit no-tax lines never take it), so the test is on the lines' resolved rates, whatever their source (a WooCommerce rate, the category resolver or the order default): the same rule as `resolveWcReverseChargeLines`.
-  let hasReverseChargeLine: boolean
-  if (Array.isArray(binding.lines)) {
-    const lines = binding.lines as Array<{ rateId?: unknown; source?: unknown; type?: unknown } | null>
-    const ids = [...new Set(lines.filter((l) => l !== null && l.source !== 'no-tax' && l.type !== WC_NO_TAX_ACCOUNTING_TYPE).map((l) => l!.rateId).filter((id): id is string => typeof id === 'string' && id !== ''))]
-    const ratesNow = ids.length === 0 ? new Map<string, { reverseCharge: boolean | null }>() : await currentTaxRates(db, ids)
-    hasReverseChargeLine = ids.some((id) => ratesNow.get(id)?.reverseCharge === true)
-  } else {
-    // A binding recorded before the lines were part of it: only the mapped WooCommerce rates are known. Any reverse-charge rate counts (fail closed).
-    hasReverseChargeLine = typeof binding.rates === 'object' && binding.rates !== null
-      && Object.values(binding.rates as Record<string, { reverseCharge?: unknown; nowReverseCharge?: unknown }>).some((r) => r?.reverseCharge === true || r?.nowReverseCharge === true)
+  const binding = marker?.taxBinding as { rates?: unknown; lines?: unknown; lineRateIds?: unknown; reverseChargeSalesTaxType?: unknown } | null | undefined
+  // FAIL CLOSED: with no recorded line rates nothing can prove the hold carries no reverse-charge line (a category- or default-resolved line has no other record), so the sweep leaves it for a re-import.
+  if (binding === null || binding === undefined || !Array.isArray(binding.lines)) return 'its tax binding does not record the lines\u2019 rates, so it cannot be shown to carry no reverse-charge line'
+  // The swap only ever changes a GOODS line (shipping, the order discount and the explicit no-tax lines never take it), so the test is on the goods lines' resolved rates, whatever their source (a WooCommerce rate, the category resolver or the order default): the same rule as `resolveWcReverseChargeLines`.
+  // A line needs the swap if the flag recorded at park time OR the flag now says reverse-charge; if the two disagree the rate changed while the hold waited, and the sweep keeps the hold for a re-import.
+  const lines = binding.lines as Array<{ rateId?: unknown; source?: unknown } | null>
+  const lineRateIds = Array.isArray(binding.lineRateIds) ? binding.lineRateIds as unknown[] : []
+  const recordedRates = (typeof binding.rates === 'object' && binding.rates !== null ? binding.rates : {}) as Record<string, { reverseCharge?: unknown; nowReverseCharge?: unknown }>
+  const ids = [...new Set(lines.filter((l) => l !== null && l.source !== 'no-tax').map((l) => l!.rateId).filter((id): id is string => typeof id === 'string' && id !== ''))]
+  const ratesNow = ids.length === 0 ? new Map<string, { reverseCharge: boolean | null }>() : await currentTaxRates(db, ids)
+  let hasReverseChargeLine = false
+  for (const [idx, line] of lines.entries()) {
+    if (line === null || line.source === 'no-tax') continue
+    const wcId = line.source === 'woo-rate' ? lineRateIds[idx] : null
+    const recordedInputs = typeof wcId === 'number' ? recordedRates[String(wcId)] : undefined
+    const recordedFlag = recordedInputs === undefined ? null : (recordedInputs.nowReverseCharge ?? recordedInputs.reverseCharge)
+    if (typeof line.rateId !== 'string' || line.rateId === '') {
+      if (recordedFlag === true) return 'a reverse-charge rate it was parked on is no longer resolved for its line'
+      continue
+    }
+    const rateNow = ratesNow.get(line.rateId)
+    if (rateNow === undefined) return 'the tax rate of one of its lines can no longer be read'
+    const flagNow = rateNow.reverseCharge === true
+    if (typeof recordedFlag === 'boolean' && recordedFlag !== flagNow) return `the reverse-charge flag of the tax rate on line ${idx + 1} changed while it was held (it was ${recordedFlag ? 'on' : 'off'} and is ${flagNow ? 'on' : 'off'} now)`
+    if (flagNow || recordedFlag === true) hasReverseChargeLine = true
   }
   if (!hasReverseChargeLine) return null
   const recorded = typeof binding.reverseChargeSalesTaxType === 'string' ? binding.reverseChargeSalesTaxType.trim() : ''

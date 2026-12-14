@@ -1078,13 +1078,13 @@ test('[rc swap] a 0% rate flagged reverse-charge while an UNTREATED hold waited 
 
 // ---- a TREATED hold (applied:true, route none) with a reverse-charge line: the swap is set or changed while it waits ----
 /** A treated hold of a reverse-charge order parked with the swap `parkSwap`, rewritten to look as a hold parked before the swap had a writer (recorded swap empty, the line on its taxable code). */
-async function rcTreatedHold(t: test.TestContext, parkSwap: string, legacyEmptySwap: boolean, mutateBinding?: (binding: { rates: Record<string, unknown>; lines: Array<Record<string, unknown>> }) => void) {
+async function rcTreatedHold(t: test.TestContext, parkSwap: string, legacyEmptySwap: boolean, mutateBinding?: (binding: { rates: Record<string, unknown>; lines: Array<Record<string, unknown>>; lineRateIds: unknown[] }, db: Awaited<ReturnType<typeof loadDb>>) => void | Promise<void>) {
   return rcParkedThenSet(t, {
     parkSwitch: true,
     parkSwap,
     mutateHold: async (db, id, payload) => {
       if (!legacyEmptySwap && !mutateBinding) return
-      const wrapper = payload as { accountingPayload: Record<string, unknown> & { lines: Array<Record<string, unknown>>; _euVatTreatment: { applied?: boolean; taxBinding: { rates: Record<string, unknown>; lines: Array<Record<string, unknown>>; reverseChargeSalesTaxType: string } } } }
+      const wrapper = payload as { accountingPayload: Record<string, unknown> & { lines: Array<Record<string, unknown>>; _euVatTreatment: { applied?: boolean; taxBinding: { rates: Record<string, unknown>; lines: Array<Record<string, unknown>>; lineRateIds: unknown[]; reverseChargeSalesTaxType: string } } } }
       const acc = wrapper.accountingPayload
       assert.equal(acc._euVatTreatment.applied, true, 'parked treated')
       if (legacyEmptySwap) {
@@ -1092,7 +1092,7 @@ async function rcTreatedHold(t: test.TestContext, parkSwap: string, legacyEmptyS
         acc._euVatTreatment.taxBinding.lines[0]!.type = 'OUTPUT2'
         acc._euVatTreatment.taxBinding.reverseChargeSalesTaxType = ''
       }
-      mutateBinding?.(acc._euVatTreatment.taxBinding)
+      await mutateBinding?.(acc._euVatTreatment.taxBinding, db)
       await db.shoppingSyncLog.update({ where: { id }, data: { payload: wrapper as never } })
     },
   })
@@ -1240,11 +1240,17 @@ test('[rc swap] the SWEEP refuses a reverse-charge hold parked with no swap whil
   assert.match(waiting.errorMessage ?? '', /parked with no reverse-charge sales tax type, and none is set now/)
 })
 
-test('[rc swap] the SWEEP does not refuse a hold whose only reverse-charge rate is on the shipping (no goods line takes the swap): it is released', { skip }, async (t) => {
-  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true, (binding) => {
-    // The goods line stands on no reverse-charge rate; the flagged rate stays in the binding's rate map (as a shipping rate would).
-    binding.lines[0]!.rateId = null
+test('[rc swap] the SWEEP does not refuse a hold whose only reverse-charge rate is on the shipping (the goods line is on a plain rate): it is released', { skip }, async (t) => {
+  let plainId = ''
+  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true, async (binding, d) => {
+    // The goods line stands on a plain rate; the flagged rate stays in the binding's rate map (as a shipping rate would).
+    const plain = await d.taxRate.create({ data: { name: `Plain ${randomUUID()}`, rate: 0.2, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', countryCode: 'zz', taxCategory: 'STANDARD', active: true } })
+    plainId = plain.id
+    binding.lines[0]!.rateId = plain.id
+    binding.lineRateIds[0] = null
+    binding.lines[0]!.source = 'category'
   })
+  t.after(async () => { if (plainId) await db.taxRate.deleteMany({ where: { id: plainId } }) })
   rcSetting = ''
   await sweepNumbered(db, orderId)
   const done = await after()
@@ -1262,6 +1268,55 @@ test('[rc swap] the SWEEP does not refuse a hold whose reverse-charge line is an
   const done = await after()
   assert.equal(done.status, 'SYNCED', `released (${done.errorMessage ?? 'no message'})`)
   assert.equal((await rows()).length, 1)
+})
+
+test('[rc swap] the SWEEP refuses a legacy hold whose rate was UN-FLAGGED reverse-charge while it waited (the recorded flag still counts), and says the rate changed', { skip }, async (t) => {
+  const { rows, after, db, orderId, rateId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true)
+  await db.taxRate.update({ where: { id: rateId }, data: { reverseCharge: false } })
+  rcSetting = 'ECOUTPUTSERVICES'
+  await sweepNumbered(db, orderId)
+  assert.equal((await rows()).length, 0, 'nothing queued on the taxable code')
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /reverse-charge flag of the tax rate on line 1 changed while it was held/)
+})
+
+test('[rc swap] the SWEEP refuses a legacy hold whose reverse-charge rate was RE-KEYED to a plain rate while it waited', { skip }, async (t) => {
+  const { rows, after, db, orderId, rateId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true)
+  const plain = await db.taxRate.create({ data: { name: `Rekey ${randomUUID()}`, rate: 0.2, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', countryCode: 'gb', taxCategory: 'STANDARD', active: true, reverseCharge: false } })
+  t.after(async () => { await db.taxRate.updateMany({ where: { id: rateId }, data: { replacedById: null } }); await db.taxRate.deleteMany({ where: { id: plain.id } }) })
+  await db.taxRate.update({ where: { id: rateId }, data: { replacedById: plain.id, active: false } })
+  rcSetting = 'ECOUTPUTSERVICES'
+  await sweepNumbered(db, orderId)
+  assert.equal((await rows()).length, 0)
+  assert.equal((await after()).status, 'PENDING')
+})
+
+test('[rc swap] the SWEEP refuses (fails closed) a hold whose line rate can no longer be read', { skip }, async (t) => {
+  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true, (binding) => { binding.lines[0]!.rateId = 'no-such-rate-id' })
+  rcSetting = 'ECOUTPUTSERVICES'
+  await sweepNumbered(db, orderId)
+  assert.equal((await rows()).length, 0)
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /can no longer be read/)
+})
+
+test('[rc swap] the SWEEP refuses a reverse-charge line whose recorded type is NONE (the rate\'s base type), not skipping it as a no-tax line', { skip }, async (t) => {
+  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', true, (binding) => { binding.lines[0]!.type = 'NONE' })
+  rcSetting = 'ECOUTPUTSERVICES'
+  await sweepNumbered(db, orderId)
+  assert.equal((await rows()).length, 0)
+  assert.equal((await after()).status, 'PENDING')
+})
+
+test('[rc swap] the SWEEP refuses a treated hold whose binding records no lines (nothing proves it has no reverse-charge line)', { skip }, async (t) => {
+  const { rows, after, db, orderId } = await rcTreatedHold(t, 'ECOUTPUTSERVICES', false, (binding) => { delete (binding as { lines?: unknown }).lines })
+  await sweepNumbered(db, orderId)
+  assert.equal((await rows()).length, 0)
+  const waiting = await after()
+  assert.equal(waiting.status, 'PENDING')
+  assert.match(waiting.errorMessage ?? '', /does not record the lines/)
 })
 
 test('[rc swap] the swap changes BETWEEN the sweep\'s first check and its release lock: the under-lock check refuses and nothing is queued', { skip }, async (t) => {

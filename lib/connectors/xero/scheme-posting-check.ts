@@ -34,16 +34,16 @@ export async function storedReverseChargeSalesTypeProblem(taxType: string, now: 
 
 /**
  * The same proof for the SAVE of the setting, which also says WHY it failed: `listNotCurrent` is true when the stored list cannot prove anything about this code (missing, stale or unreadable, or the code is not in it: the stored list refreshes hourly, while the
- * dropdown the operator chose from is read live from Xero), so the right advice is to wait for the next refresh, not to choose another code. `connectionProblem` is true when no refresh will help: no Xero organisation is connected, or the stored list belongs to another one (the advice is to connect or reconnect Xero). False when the list is current and shows the code is not zero-rated, active revenue.
+ * dropdown the operator chose from is read live from Xero), so the right advice is to wait for the next refresh, not to choose another code. `connectionProblem` says when the list cannot serve the connected organisation: 'not_connected' (connect Xero) or 'other_organisation' (the list is for another organisation; the hourly refresh stores the connected one's). False when the list is current and shows the code is not zero-rated, active revenue.
  */
-export async function storedReverseChargeSalesTypeCheck(taxType: string, now: Date = new Date(), client: Client = db as unknown as Client): Promise<{ problem: string; listNotCurrent: boolean; connectionProblem: boolean } | null> {
+export async function storedReverseChargeSalesTypeCheck(taxType: string, now: Date = new Date(), client: Client = db as unknown as Client): Promise<{ problem: string; listNotCurrent: boolean; connectionProblem: 'not_connected' | 'other_organisation' | null } | null> {
   const token = await client.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true } })
   const read = await readStoredXeroList(client, now, token?.tenantId ?? null)
   const reword = (text: string) => text.replace(/the scheme posting type/g, 'the reverse-charge sales tax type')
-  if (!read.ok) return { problem: reword(`the scheme posting type ${taxType} cannot be shown to be zero-rated because the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})`), listNotCurrent: true, connectionProblem: read.refusal.code === 'XERO_NOT_CONNECTED' || read.refusal.code === 'XERO_LIST_WRONG_ORGANISATION' }
+  if (!read.ok) return { problem: reword(`the scheme posting type ${taxType} cannot be shown to be zero-rated because the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})`), listNotCurrent: true, connectionProblem: read.refusal.code === 'XERO_NOT_CONNECTED' ? 'not_connected' : read.refusal.code === 'XERO_LIST_WRONG_ORGANISATION' ? 'other_organisation' : null }
   const problem = schemePostingTypeProblem(read.list.rows, taxType)
   if (problem === null) return null
-  return { problem: reword(problem), listNotCurrent: !read.list.rows.some((r) => r.taxType === taxType.trim()), connectionProblem: false }
+  return { problem: reword(problem), listNotCurrent: !read.list.rows.some((r) => r.taxType === taxType.trim()), connectionProblem: null }
 }
 
 /**
