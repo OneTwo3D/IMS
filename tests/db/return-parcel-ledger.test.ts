@@ -9,7 +9,7 @@ import { createReturnExpectationTx } from '../../lib/domain/sales/return-expecta
 import { receiveReturnAgainstExpectationsTx } from '../../lib/domain/sales/return-expectation-receipt'
 import { findRestockedInboxesToAdopt } from '../../lib/domain/sales/return-restock-cost'
 import { restockWmsReturnInboxTx } from '../../lib/domain/inventory/wms-return-restock'
-import { bookingKey, loadReturnParcelLedger } from '../../lib/domain/inventory/return-parcel-ledger'
+import { bookingKey, loadReturnParcelLedger, nextFirstClosedAt } from '../../lib/domain/inventory/return-parcel-ledger'
 import { listReturnsInTransit, writeOffReturnExpectationTx } from '../../lib/domain/sales/return-expectation-writeoff'
 
 /**
@@ -176,6 +176,12 @@ async function returnStockBooked(tx: Tx, fx: Fx): Promise<number> {
   const inboxIds = (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId }, select: { id: true } })).map((r: { id: string }) => r.id)
   const sum = await tx.stockMovement.aggregate({ where: { type: 'RETURN_INBOUND', productId: fx.productId, OR: [{ referenceType: 'SalesOrderRefund', referenceId: { in: refundIds } }, { referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds } }] }, _sum: { qty: true } })
   return Number(sum._sum.qty ?? 0)
+}
+/** What updateMintsoftReturnInboxStatus writes (resolvedAt as before; firstClosedAt only by a first Replaced / Refunded only close, never cleared). */
+async function closeRow(tx: Tx, id: string, status: string, at: Date) {
+  const row = await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id }, select: { firstClosedAt: true } })
+  const resolved = !['NEW', 'UNDER_REVIEW'].includes(status)
+  await tx.wmsReturnsInbox.update({ where: { id }, data: { status, resolvedAt: resolved ? at : null, firstClosedAt: nextFirstClosedAt(status, row.firstClosedAt, at) } })
 }
 const total = (map: Map<string, number>) => [...map.values()].reduce((sum, value) => sum + value, 0)
 
@@ -807,6 +813,171 @@ test('[db] #1462 L1: a Replaced row (an unrelated exchange of the same product, 
   })
 })
 
+test('[db] owner rule 2026-12-14 (unfenced): a row closed Replaced or Inspect after a restock-at-once booking never takes that booking: R1\'s real parcel P is the proof, stock ends 1, not 2', { skip }, async () => {
+  for (const status of ['REPLACED', 'INSPECT'] as const) {
+    await withRollback(async (tx) => {
+      const fx = await seed(tx)
+      const r1 = await restockAtOnce(tx, fx, day(1)) // R1 refunds unit A and restocks it at once; no return document exists, so nothing fences
+      const z = await parcel(tx, fx, day(2)) // an unrelated unit Z of the same product on the same order comes back
+      await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status, resolvedAt: day(3) } })
+      assert.equal(await gate(tx, fx, r1), false, `${status}: Z does not prove R1's unit`)
+      assert.equal(bookingUnits(await ledgerView(tx, fx), r1, fx.productId), 0, `${status}: Z is not given R1's booking`)
+      const p = await parcel(tx, fx, day(4)) // A's real parcel
+      assert.equal(await gate(tx, fx, r1), true, `${status}: P proves R1's unit`)
+      const view = await ledgerView(tx, fx)
+      assert.equal(bookingUnits(view, r1, fx.productId), 1)
+      assert.equal(Number(view.ledger.bookingsByParcel.get(p.id) ?? 0), 1, `${status}: the booking sits on P`)
+      assert.equal((await restockParcel(tx, fx, p.id)).refused, true, `${status}: P is refused, A is already in stock`)
+      assert.equal(await returnStockBooked(tx, fx), 1, `${status}: 1 physical unit (A), 1 in stock, never 2`)
+    })
+  }
+})
+
+test('[db] owner rule 2026-12-14 (L2): the refusal names the earlier rows closed Replaced or Inspect, so the operator can re-close the refunded unit as Refunded only', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await restockAtOnce(tx, fx, day(1))
+    const doc = await inTransit(tx, fx, day(2))
+    await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(3) })
+    const w = await parcel(tx, fx, day(0)) // an older exchange, closed Replaced BEFORE R1 existed: it was an earlier return's and can never be R1's unit
+    await tx.wmsReturnsInbox.update({ where: { id: w.id }, data: { status: 'REPLACED', resolvedAt: day(0) } })
+    const wRow = await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: w.id }, select: { externalReturnId: true } })
+    const z = await parcel(tx, fx, day(4)) // the refunded unit really came back as Z, closed Replaced because a replacement was also sent
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'REPLACED', resolvedAt: day(5) } })
+    const zRow = await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: z.id }, select: { externalReturnId: true } })
+    const q = await parcel(tx, fx, day(6))
+    const savepoint = 'l2_msg'
+    await tx.$executeRawUnsafe(`SAVEPOINT ${savepoint}`)
+    let message = ''
+    try {
+      await restockWmsReturnInboxTx(tx, { id: q.id, warehouseId: fx.standard }, { receiptAccounting: OFF, conditionCheck: false, now: day(28), connector: 'mintsoft', connectorLabel: 'Mintsoft' })
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error)
+    }
+    await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+    assert.match(message, /already booked back into stock/, 'Q is refused')
+    assert.ok(message.includes(`${zRow.externalReturnId}, closed Replaced`), `the refusal names the Replaced row: ${message}`)
+    assert.ok(!message.includes(wRow.externalReturnId), 'W was resolved before the booking existed: the fence never lets it stand for R1, so the hint does not name it')
+    assert.match(message, /Only if you know that an earlier parcel/, 'the safe default is Refunded only on the current parcel; the re-close is conditional')
+    assert.match(message, /Never do that for a genuine exchange/)
+    // Following it (the operator knows Z was the refunded unit): Z re-closed as Refunded only keeps its first close time (day 5) and stands for the refund's unit, so Q is booked.
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'REFUNDED_ONLY', resolvedAt: day(7) } })
+    assert.equal((await restockParcel(tx, fx, q.id)).refused, false, 'Z re-closed as Refunded only spends the shortfall: Q is booked')
+    assert.equal(await returnStockBooked(tx, fx), 2, '2 physical units (A, Q), 2 in stock')
+  })
+})
+
+test('[db] owner rule 2026-12-14 (documents): a Replaced or Inspect row logged before an open document existed never proves its unit, and the document\'s real parcel P still clears it', { skip }, async () => {
+  for (const status of ['REPLACED', 'INSPECT'] as const) {
+    await withRollback(async (tx) => {
+      const fx = await seed(tx)
+      const r1 = await restockAtOnce(tx, fx, day(1)) // day 1: R1 restocks unit A at once
+      const z = await parcel(tx, fx, day(2)) // day 2: an unrelated unit Z is logged
+      const doc = await inTransit(tx, fx, day(3)) // day 3: R2 goes in transit (document D, one open unit)
+      await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status, resolvedAt: day(4) } }) // day 4: Z closed Replaced / Inspect
+      assert.equal((await panel(tx)).get(doc.lineId) ?? 0, 0, `${status}: Z does not prove D's open unit`)
+      assert.equal(await gate(tx, fx, r1), false, `${status}: nor R1's booking`)
+      const p = await parcel(tx, fx, day(5)) // day 5: R2's real parcel P arrives
+      assert.equal((await panel(tx)).get(doc.lineId) ?? 0, 1, `${status}: P proves D's unit`)
+      assert.equal(total(await arrivalPreview(tx, fx, p.id)), 1, `${status}: P clears D`)
+      const restocked = await restockParcel(tx, fx, p.id)
+      assert.equal(restocked.refused, false, `${status}: P is not refused`)
+      assert.equal(restocked.cleared.reduce((sum, line) => sum + Number(line.qty), 0), 1, `${status}: P cleared D's unit`)
+      assert.equal(await returnStockBooked(tx, fx), 2, `${status}: A (R1) and B (P) are 2 physical units, 2 in stock`)
+    })
+  }
+})
+
+test('[db] owner rule 2026-12-14 (documents): a Replaced row never proves a document unit; an Inspect row that is being restocked clears its own document', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const doc = await inTransit(tx, fx, day(1))
+    const z = await parcel(tx, fx, day(2))
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'REPLACED', resolvedAt: day(3) } })
+    assert.equal((await panel(tx)).get(doc.lineId) ?? 0, 0, 'a Replaced row proves nothing: the write-off is not blocked by it')
+  })
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const doc = await inTransit(tx, fx, day(1))
+    const z = await parcel(tx, fx, day(2))
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'INSPECT', resolvedAt: day(3) } })
+    assert.equal((await panel(tx)).get(doc.lineId) ?? 0, 0, 'an Inspect row proves nothing while it is only under inspection')
+    assert.equal(total(await arrivalPreview(tx, fx, z.id)), 1, 'restocking that very row clears its document')
+    const restocked = await restockParcel(tx, fx, z.id)
+    assert.equal(restocked.refused, false)
+    assert.equal(restocked.cleared.reduce((sum, line) => sum + Number(line.qty), 0), 1)
+  })
+})
+
+test('[db] owner rule 2026-12-14 (re-close keeps the first resolve time): re-closing Replaced as Refunded only does not move the row past a later refund, so R3 is not falsely proven by it', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const z = await parcel(tx, fx, day(2)) // day 3: Z is closed Replaced, before restock-at-once refund R3 exists (day 5): an earlier return's
+    await closeRow(tx, z.id, 'REPLACED', day(3))
+    const r3 = await restockAtOnce(tx, fx, day(5))
+    assert.equal(await gate(tx, fx, r3), false, 'no parcel of R3\'s own yet: unproven')
+    // Day 10: the operator re-closes Z as Refunded only. The resolve time stays day 3 (updateMintsoftReturnInboxStatus keeps the first one).
+    await closeRow(tx, z.id, 'REFUNDED_ONLY', day(10))
+    assert.equal(await gate(tx, fx, r3), false, 'Z was resolved before R3 existed: it is still not R3\'s unit')
+    assert.equal(bookingUnits(await ledgerView(tx, fx), r3, fx.productId), 0)
+    const q = await parcel(tx, fx, day(6)) // R3's real parcel
+    assert.equal(await gate(tx, fx, r3), true, 'Q proves R3')
+    assert.equal(Number((await ledgerView(tx, fx)).ledger.bookingsByParcel.get(q.id) ?? 0), 1, 'Q, not Z, holds the booking')
+    assert.equal((await restockParcel(tx, fx, q.id)).refused, true, 'Q is R3\'s own unit: not booked twice')
+    assert.equal(await returnStockBooked(tx, fx), 1)
+  })
+  assert.equal(nextFirstClosedAt('REFUNDED_ONLY', day(3), day(10))?.getTime(), day(3).getTime())
+  assert.equal(nextFirstClosedAt('REFUNDED_ONLY', null, day(10))?.getTime(), day(10).getTime())
+  assert.equal(nextFirstClosedAt('INSPECT', null, day(10)), null, 'Inspect is not a close')
+  assert.equal(nextFirstClosedAt('NEW', day(3), day(10))?.getTime(), day(3).getTime(), 'never cleared')
+})
+
+test('[db] owner rule 2026-12-14 (re-close LOW): Replaced -> New -> Refunded only does not re-stamp the fence time, so the row still is not R3\'s unit', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const z = await parcel(tx, fx, day(2))
+    await closeRow(tx, z.id, 'REPLACED', day(3))
+    const r3 = await restockAtOnce(tx, fx, day(5))
+    await closeRow(tx, z.id, 'NEW', day(8))
+    await closeRow(tx, z.id, 'REFUNDED_ONLY', day(10))
+    assert.equal((await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: z.id }, select: { firstClosedAt: true } })).firstClosedAt?.getTime(), day(3).getTime())
+    assert.equal(await gate(tx, fx, r3), false, 'Z was first closed before R3 existed: never its unit, whatever the operator clicked since')
+    const q = await parcel(tx, fx, day(11))
+    assert.equal((await restockParcel(tx, fx, q.id)).refused, true, 'Q is R3\'s own parcel: not booked twice')
+    assert.equal(await returnStockBooked(tx, fx), 1)
+  })
+})
+
+test('[db] owner rule 2026-12-14 (re-close from a non-Replaced status): a row marked Inspect / Quarantined / Under review / Dismissed and later closed Refunded only is closed from THAT close, so a refund made in between is proven by it and the chain ends', { skip }, async () => {
+  for (const before of ['INSPECT', 'QUARANTINED', 'UNDER_REVIEW', 'DISMISSED'] as const) {
+    await withRollback(async (tx) => {
+      const fx = await seed(tx)
+      const p = await parcel(tx, fx, day(1))
+      await closeRow(tx, p.id, before, day(2))
+      const r3 = await restockAtOnce(tx, fx, day(3))
+      if (before !== 'DISMISSED') assert.equal((await restockParcel(tx, fx, p.id, fx.standard, fx.productId, day(4))).refused, true, `${before}: P is R3's own parcel, refused`)
+      await closeRow(tx, p.id, 'REFUNDED_ONLY', day(4))
+      assert.equal(await gate(tx, fx, r3), true, `${before}: P, closed Refunded only after R3 existed, proves R3`)
+      const next = await parcel(tx, fx, day(6))
+      assert.equal((await restockParcel(tx, fx, next.id)).refused, false, `${before}: the next genuine parcel is booked, not refused again`)
+      assert.equal(await returnStockBooked(tx, fx), 2, `${before}: 2 physical units, 2 in stock`)
+    })
+  }
+})
+
+test('[db] owner rule 2026-12-14 (Inspect is not fenced): an Inspect row marked before the return document existed still clears that document when it is restocked', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    const p = await parcel(tx, fx, day(1))
+    await closeRow(tx, p.id, 'INSPECT', day(2))
+    const doc = await inTransit(tx, fx, day(3))
+    assert.equal((await panel(tx)).get(doc.lineId) ?? 0, 0, 'an Inspect row proves nothing while under inspection')
+    const restocked = await restockParcel(tx, fx, p.id, fx.standard, fx.productId, day(4))
+    assert.equal(restocked.refused, false)
+    assert.equal(restocked.cleared.reduce((sum, line) => sum + Number(line.qty), 0), 1, 'restocking the Inspect row clears D')
+  })
+})
+
 test('[db] #1447 round 4 LOW (adopted partly covered row): a RESTOCKED row a refund later adopted still counts the units it covered, so a later genuine parcel is booked', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx)
@@ -870,6 +1041,7 @@ test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by la
 
 test('[db] PROPERTY (interleaved): restocks and dismissals between claimant creations keep every reader consistent, a released booking is never un-proven by a restock, and no document is stuck', { skip }, async () => {
   // 533: the adoption-after-pinned-receipt sequence (a partly adopted row) the per-unit supply bound must accept.
+  const partlyAdoptedSeen = new Set<number>()
   for (const seedValue of [...Array.from({ length: 80 }, (_, i) => 101 + i), 533]) {
     await withRollback(async (tx) => {
       const random = rng(seedValue)
@@ -903,10 +1075,25 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
           const selfProving = refund.warehouseId === fx.quarantine || refund.warehouseId === fx.restock
           if (now.get(refund.id) && !selfProving) gateTotal += refund.qty
         }
-        // Supply per UNIT: every logged (non-dismissed) parcel unit less the units a refund adopted (a partly adopted row still supplies its other units).
-        const loggedAll = Number((await tx.wmsReturnsInbox.aggregate({ where: { orderId: fx.orderId, erasedAt: null, status: { not: 'DISMISSED' } }, _sum: { qty: true } }))._sum.qty ?? 0)
-        const adoptedUnits = Number((await tx.salesOrderRefundInboxAdoption.aggregate({ where: { inbox: { orderId: fx.orderId } }, _sum: { qty: true } }))._sum.qty ?? 0)
-        const supply = Math.max(0, loggedAll - adoptedUnits)
+        // Supply per UNIT, bounded by what the READERS can use: the units of every logged (non-dismissed) row no refund adopted, plus, for a row a refund adopted
+        // (production's loader drops a partly adopted row entirely), only its remaining units that are pinned receipts (`received` counts those).
+        const rows = (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId, erasedAt: null, status: { not: 'DISMISSED' } }, select: { qty: true, clearedLines: true, refundAdoptions: { select: { qty: true } } } })) as Array<{ qty: Prisma.Decimal; clearedLines: unknown; refundAdoptions: Array<{ qty: Prisma.Decimal }> }>
+        let supply = 0
+        let adoptedUnits = 0
+        let loggedAll = 0
+        for (const row of rows) {
+          const qty = Number(row.qty ?? 0)
+          loggedAll += qty
+          const adopted = row.refundAdoptions.reduce((sum, adoption) => sum + Number(adoption.qty), 0)
+          adoptedUnits += adopted
+          if (row.refundAdoptions.length === 0) {
+            supply += qty
+            continue
+          }
+          const pinned = Array.isArray(row.clearedLines) ? (row.clearedLines as Array<{ qty?: unknown }>).reduce((sum, pin) => sum + Number(pin.qty ?? 0), 0) : 0
+          supply += Math.max(0, Math.min(qty - adopted, pinned))
+          if (qty - adopted > 0) partlyAdoptedSeen.add(seedValue)
+        }
         const received = (await tx.returnExpectationLine.findMany({ where: { expectation: { orderId: fx.orderId } }, select: { qtyReceived: true } })).reduce((sum: number, line: { qtyReceived: Prisma.Decimal }) => sum + Number(line.qtyReceived), 0)
         assert.ok(received + panelTotal + gateTotal <= supply + 1e-9, `${where} after ${after}: received ${received} + panel ${panelTotal} + gate ${gateTotal} exceeds the ${supply} logged units`)
         // NO DOUBLE BOOKING: stock booked by returns never exceeds the physical units: the larger of (restock-at-once units + units the documents received) and every
@@ -1011,4 +1198,6 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
       assert.ok(parcels.length >= 0)
     })
   }
+  // Seed 533 is the committed example of a partly adopted row (a refund adopted some units of a restocked arrival, the rest stay pinned to a document): if a change to the operation mix stops it getting there, the bound above is no longer exercised on that path.
+  assert.ok(partlyAdoptedSeen.has(533), 'seed 533 must reach a partly adopted row (units remaining after an adoption)')
 })

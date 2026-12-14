@@ -509,15 +509,24 @@ What changes:
   return document that is still waiting. Restocking a parcel whose units an earlier refund already booked back is refused with "Mark the item
   Refunded only"; a parcel that no refund owns (an extra unit) is simply booked in. The same check applies when a refund's accounting is retried. When
   in doubt IMS holds: an unclaimed parcel proves nothing, and a claim with no parcel stays unproven.
-  A parcel refused for that reason stops being refused once you close it as **Refunded only**, which means "this was the refunded unit, dealt
-  with, never stocked", and it stands for the refund's unit exactly once (a one-unit parcel stands for one unit, never two). **Replaced** does not: a Replaced
-  row is not tied to any refund (it normally closes an unrelated exchange of the same product), so it never proves the refunded unit and the refused parcel
-  stays refused. **Inspect** does not either (the row is still open and can be restocked later), and **Dismissed** never counts (a dismissed parcel is no proof
-  of a return). Until you close a refused parcel as Refunded only, the next parcel for the same order and product is refused as well: IMS errs towards not
-  stocking a unit twice. The refusal says so.
+  **Which closed rows prove a refunded unit (owner rule).** Among the rows the warehouse logged, only one you close as **Refunded only** counts as proof that
+  a refunded unit came back. A row closed as **Replaced** (a replacement was sent: a different unit) or **Inspect** (still open, nothing decided) never proves
+  a refunded unit: it is not shared to a refund that restocked at once (whether or not a return document fences it), it is not shared to a return
+  document's open units either, and it never uses up a refund's unit. The refund's or document's own parcel is the proof when it is logged and is never
+  booked into stock a second time. **Dismissed** never counts either. A booking into a quarantine or Restock-type warehouse still proves its own refund, as
+  above. One exception: when you **restock** an Inspect row, or a Replaced row that was closed after the return document existed, that parcel is physically here and clears its
+  own return document. A Replaced row closed **before** the document existed was an earlier return's: restocking it books the unit as an extra and the document stays in transit until you write it off by hand. An Inspect row is never treated as closed, whenever you marked it.
+  A parcel refused for the reason above stops being refused once you close it as **Refunded only**, which means "this was the refunded unit, dealt
+  with, never stocked", and it stands for the refund's unit exactly once (a one-unit parcel stands for one unit, never two). Marking the **current**
+  parcel Refunded only is the safe default: at worst a unit stays unstocked, which you can recover. Only when you know that an **earlier** parcel you closed as
+  Replaced or Inspect was in fact the refunded unit, the refusal lists such rows by their return id (only rows that were not resolved before the refund
+  existed): re-close that one as Refunded only instead. Never re-close a genuine exchange this way: the refund's unit would be counted as covered and the
+  current parcel stocked as well, one unit twice. The row remembers when it was **first closed** as Replaced or Refunded only (marking it Inspect, Quarantined or Dismissed first does not count, and neither does moving it back to New): a later re-close, or a trip back through New, cannot move it past a refund made in
+  between. Until you close the right parcel as Refunded only, the next parcel for the same order and product is refused as well: IMS errs towards not
+  stocking a unit twice.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it, and a retry of that earlier refund's accounting cannot use it either. A returns inbox row
-  an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.
+  an operator resolved as **Refunded only** before a return document existed does not prove that document (a row resolved as **Replaced** or **Inspect** never does, before or after).
 - **Returns in transit OFF:** the refund still books the units into the return warehouse exactly as before, but the **immediate backorder
   allocation** that used to follow every refund booking now happens only for proven products. For an unproven product the order's activity
   shows *refund_return_allocation_held* and no backorder is offered those units at that moment. This does not hide the stock itself: units

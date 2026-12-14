@@ -261,7 +261,7 @@ export async function receiveReturnAgainstExpectationsTx(
   // THE SHARED LEDGER decides which of these lines THIS parcel clears (return-parcel-ledger.ts): a parcel that stands behind an earlier restock-at-once
   // refund's booking, or behind an older document, clears nothing here, so the arrival, the panel and the backorder gate can never give one parcel to two
   // refunds. A parcel the ledger does not know (erased, dismissed, adopted, not on this order) clears nothing: the units are booked as a plain restock.
-  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId] })
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId], arrivingParcelId: params.inboxId })
   const ledgerRank = new Map(ledger.documentOrder.map((lineId, index) => [lineId, index]))
   const candidates = [...openLines].sort((a, b) => (ledgerRank.get(a.line_id) ?? Number.MAX_SAFE_INTEGER) - (ledgerRank.get(b.line_id) ?? Number.MAX_SAFE_INTEGER))
   const plan = planReturnReceipt(params.qty, candidates.map((row) => ({
@@ -466,7 +466,7 @@ async function bookedByRefundCover(
   if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
   const others = await tx.wmsReturnsInbox.findMany({
     where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY'] } },
-    select: { id: true, qty: true, status: true, resolvedAt: true, receivedAt: true, createdAt: true },
+    select: { id: true, qty: true, status: true, resolvedAt: true, firstClosedAt: true, receivedAt: true, createdAt: true },
   })
   const restockedIds = others.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
   const bookedByRow = new Map<string, Decimal>()
@@ -490,7 +490,7 @@ async function bookedByRefundCover(
       units = ledger.parcelsLeft?.get(row.id) ?? toDecimal(0)
     }
     if (!units.gt(0)) continue
-    const resolved = row.resolvedAt ?? (row.status === 'RESTOCKED' ? (row.receivedAt ?? row.createdAt) : null)
+    const resolved = (row.status === 'REFUNDED_ONLY' ? row.firstClosedAt : null) ?? row.resolvedAt ?? (row.status === 'RESTOCKED' ? (row.receivedAt ?? row.createdAt) : null)
     standing.push({ at: resolved ? resolved.getTime() : Number.POSITIVE_INFINITY, units })
   }
   // Match them to the bookings' shortfalls, each row to the LATEST booking it is not fenced from (the earliest bookings stay free for rows resolved later).

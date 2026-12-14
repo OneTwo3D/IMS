@@ -6105,6 +6105,8 @@ model WmsReturnsInbox {
   status           WmsReturnsInboxStatus @default(NEW)
   rawPayload       Json?
   resolvedAt       DateTime?
+  /// When an operator FIRST closed the row as Replaced or Refunded only; never cleared (not by a re-close, nor by a move back to New). The parcel ledger's fence reads it, so a re-close cannot move the row past a refund made in between.
+  firstClosedAt    DateTime?             @map("first_closed_at")
   resolvedBy       String?
   resolutionNote   String?
   /// Set when an erasure cleared this row (see the erased_returns_inbox_marker_guard trigger). The returns sync treats a marked row as erased whatever order it resolves to.
