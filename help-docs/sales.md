@@ -514,13 +514,14 @@ What changes:
   a refunded unit: it is not shared to a refund that restocked at once (whether or not a return document fences it), it is not shared to a return
   document's open units either, and it never uses up a refund's unit. The refund's or document's own parcel is the proof when it is logged and is never
   booked into stock a second time. **Dismissed** never counts either. A booking into a quarantine or Restock-type warehouse still proves its own refund, as
-  above. One exception: when you **restock** an Inspect (or Replaced) row, that parcel is physically here and clears its own return document as usual.
+  above. One exception: when you **restock** an Inspect row, or a Replaced row that was closed after the return document existed, that parcel is physically here and clears its
+  own return document. A Replaced row closed **before** the document existed was an earlier return's: restocking it books the unit as an extra and the document stays in transit until you write it off by hand. An Inspect row is never treated as closed, whenever you marked it.
   A parcel refused for the reason above stops being refused once you close it as **Refunded only**, which means "this was the refunded unit, dealt
   with, never stocked", and it stands for the refund's unit exactly once (a one-unit parcel stands for one unit, never two). Marking the **current**
   parcel Refunded only is the safe default: at worst a unit stays unstocked, which you can recover. Only when you know that an **earlier** parcel you closed as
   Replaced or Inspect was in fact the refunded unit, the refusal lists such rows by their return id (only rows that were not resolved before the refund
   existed): re-close that one as Refunded only instead. Never re-close a genuine exchange this way: the refund's unit would be counted as covered and the
-  current parcel stocked as well, one unit twice. A re-close keeps the row's **first** resolve time, so it cannot move a row past a refund made in
+  current parcel stocked as well, one unit twice. The row remembers when it was **first closed** as Replaced or Refunded only (marking it Inspect, Quarantined or Dismissed first does not count, and neither does moving it back to New): a later re-close, or a trip back through New, cannot move it past a refund made in
   between. Until you close the right parcel as Refunded only, the next parcel for the same order and product is refused as well: IMS errs towards not
   stocking a unit twice.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the

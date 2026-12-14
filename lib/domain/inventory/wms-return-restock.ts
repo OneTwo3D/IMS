@@ -153,9 +153,9 @@ export async function restockWmsReturnInboxTx(
         const ledger = await loadReturnParcelLedger(tx, { orderIds: [item.orderId], productIds: [item.productId] })
         const candidates = (await tx.wmsReturnsInbox.findMany({
           where: { orderId: item.orderId, productId: item.productId, id: { not: item.id }, status: { in: ['REPLACED', 'INSPECT'] }, erasedAt: null },
-          select: { externalReturnId: true, status: true, resolvedAt: true },
+          select: { externalReturnId: true, status: true, resolvedAt: true, firstClosedAt: true },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        })).filter((row) => ledger.bookingShortfalls.some((shortfall) => row.resolvedAt == null || row.resolvedAt.getTime() >= shortfall.at.getTime()))
+        })).filter((row) => ledger.bookingShortfalls.some((shortfall) => row.status === 'INSPECT' || (row.firstClosedAt ?? row.resolvedAt) == null || (row.firstClosedAt ?? row.resolvedAt)!.getTime() >= shortfall.at.getTime()))
         const candidateHint = candidates.length === 0
           ? ''
           : ` Only if you know that an earlier parcel of this order and product was in fact this refund's own unit (${candidates.map((row) => `${row.externalReturnId}, closed ${row.status === 'REPLACED' ? 'Replaced' : 'Inspect'}`).join('; ')}) should you re-close that one as Refunded only instead and leave this parcel to be restocked. Never do that for a genuine exchange or an unrelated unit: the refund's unit would be counted as covered and this parcel stocked as well, one unit twice.`

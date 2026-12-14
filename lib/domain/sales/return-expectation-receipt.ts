@@ -466,7 +466,7 @@ async function bookedByRefundCover(
   if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
   const others = await tx.wmsReturnsInbox.findMany({
     where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY'] } },
-    select: { id: true, qty: true, status: true, resolvedAt: true, receivedAt: true, createdAt: true },
+    select: { id: true, qty: true, status: true, resolvedAt: true, firstClosedAt: true, receivedAt: true, createdAt: true },
   })
   const restockedIds = others.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
   const bookedByRow = new Map<string, Decimal>()
@@ -490,7 +490,7 @@ async function bookedByRefundCover(
       units = ledger.parcelsLeft?.get(row.id) ?? toDecimal(0)
     }
     if (!units.gt(0)) continue
-    const resolved = row.resolvedAt ?? (row.status === 'RESTOCKED' ? (row.receivedAt ?? row.createdAt) : null)
+    const resolved = (row.status === 'REFUNDED_ONLY' ? row.firstClosedAt : null) ?? row.resolvedAt ?? (row.status === 'RESTOCKED' ? (row.receivedAt ?? row.createdAt) : null)
     standing.push({ at: resolved ? resolved.getTime() : Number.POSITIVE_INFINITY, units })
   }
   // Match them to the bookings' shortfalls, each row to the LATEST booking it is not fenced from (the earliest bookings stay free for rows resolved later).

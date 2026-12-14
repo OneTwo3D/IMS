@@ -87,6 +87,7 @@ test('a row already RESTOCKED before the claimant existed is an earlier return\'
     const proves = status === 'REFUNDED_ONLY' ? '1' : '0'
     assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(9) })], [], d1), 'l1'), proves, `${status} resolved after`)
     assert.equal(opened(run([parcel('a', 1, 2, { status })], [], d1), 'l1'), proves, `${status} with no resolve time is not fenced`)
+    if (status === 'INSPECT') assert.equal(opened(assignReturnParcels({ parcels: [parcel('a', 1, 2, { status, resolvedAt: day(5) })], bookings: [], documents: d1, arrivingParcelId: 'a' }), 'l1'), '1', 'an Inspect row is not fenced: restocking it clears a later document')
     if (status !== 'REFUNDED_ONLY') assert.equal(opened(assignReturnParcels({ parcels: [parcel('a', 1, 2, { status, resolvedAt: day(9) })], bookings: [], documents: d1, arrivingParcelId: 'a' }), 'l1'), '1', `${status} being restocked clears its own document`)
   }
   for (const status of ['NEW', 'UNDER_REVIEW', 'QUARANTINED']) assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(5) })], [], d1), 'l1'), '1', `${status} is never fenced`)

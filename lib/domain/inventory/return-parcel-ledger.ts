@@ -58,7 +58,7 @@ export function isLoggedWmsReturnRow(row: { status: string; erasedAt?: Date | nu
 }
 
 /** Statuses an operator resolves a row to WITHOUT booking it back in: the parcel was dealt with some other way. */
-const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY', 'INSPECT'] as const
+const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY'] as const
 
 /**
  * OWNER RULE (2026-12-14): for a returns-inbox row the warehouse logged, only a row closed REFUNDED_ONLY proves that a refunded unit came back. A row closed
@@ -68,11 +68,12 @@ const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY', 'INSPECT'] as con
 const NEVER_PROVES = ['REPLACED', 'INSPECT'] as const
 
 /**
- * The resolve time an operator's re-close keeps: the FIRST one. The fence reads it (a row resolved before a claimant existed was an earlier return's), so
- * re-closing Replaced as Refunded only must not move a row past a booking it was fenced from.
+ * `firstClosedAt` after an operator sets `status`: the time the row was FIRST closed as Replaced or Refunded only, never cleared. The fence reads it (a row closed
+ * before a claimant existed was an earlier return's), so a re-close, or a trip back through New, cannot move a row past a booking it was fenced from. Inspect,
+ * Quarantined and Dismissed are not closes: they never set it, and a row closed Refunded only after inspection is closed (and fenced) from that close.
  */
-export function keptResolvedAt(previous: Date | null | undefined, now: Date): Date {
-  return previous ?? now
+export function nextFirstClosedAt(status: string, previous: Date | null | undefined, now: Date): Date | null {
+  return previous ?? ((RESOLVED_WITHOUT_RESTOCK as readonly string[]).includes(status) ? now : null)
 }
 
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
@@ -90,6 +91,8 @@ export type LedgerParcel = {
   status: string
   /** When an operator resolved the row (restocked it, replaced it, ...). */
   resolvedAt?: Date | null
+  /** When the row was first closed Replaced or Refunded only (the fence reads it before `resolvedAt`; a row closed before this was recorded falls back to `resolvedAt`). */
+  firstClosedAt?: Date | null
   /** The document lines this parcel's restock cleared (the pin). null/undefined = a legacy row that did not record it. */
   clearedLines?: ReadonlyArray<{ lineId: string; qty: DecimalInput }> | null
 }
@@ -162,7 +165,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
     if (!qty.gt(0)) continue
     const restocked = parcel.status === 'RESTOCKED'
     // A RESTOCKED row with no resolve time is dated by its arrival; a row resolved WITHOUT a restock is fenced only when it says when.
-    const fenceResolvedAt = restocked ? (parcel.resolvedAt ?? parcel.at) : (RESOLVED_WITHOUT_RESTOCK as readonly string[]).includes(parcel.status) ? (parcel.resolvedAt ?? null) : null
+    const fenceResolvedAt = restocked ? (parcel.resolvedAt ?? parcel.at) : (RESOLVED_WITHOUT_RESTOCK as readonly string[]).includes(parcel.status) ? (parcel.firstClosedAt ?? parcel.resolvedAt ?? null) : null
     const key = ledgerKey(parcel.orderId, parcel.productId)
     const pool = parcelsByKey.get(key) ?? []
     let pinned: Map<string, Decimal> | null = null
@@ -298,7 +301,7 @@ export async function loadReturnParcelLedger(
     client.wmsReturnsInbox.findMany({
       // A row a refund ADOPTED is that refund's parcel (it books no movement and has no document line for it).
       where: { orderId: { in: orderIds }, productId: { in: productIds }, refundAdoptions: { none: {} }, ...LOGGED_WMS_RETURN_ROW_FILTER },
-      select: { id: true, orderId: true, productId: true, qty: true, status: true, receivedAt: true, createdAt: true, resolvedAt: true, clearedLines: true },
+      select: { id: true, orderId: true, productId: true, qty: true, status: true, receivedAt: true, createdAt: true, resolvedAt: true, firstClosedAt: true, clearedLines: true },
     }),
     client.salesOrderRefund.findMany({
       where: { orderId: { in: orderIds }, deletedAt: null },
@@ -313,7 +316,7 @@ export async function loadReturnParcelLedger(
     }),
   ])
   const parcels: LedgerParcel[] = rows.flatMap((row) => (row.orderId && row.productId
-    ? [{ id: row.id, orderId: row.orderId, productId: row.productId, qty: row.qty, at: row.receivedAt ?? row.createdAt, status: row.status, resolvedAt: row.resolvedAt, clearedLines: parseClearedLines(row.clearedLines) }]
+    ? [{ id: row.id, orderId: row.orderId, productId: row.productId, qty: row.qty, at: row.receivedAt ?? row.createdAt, status: row.status, resolvedAt: row.resolvedAt, firstClosedAt: row.firstClosedAt, clearedLines: parseClearedLines(row.clearedLines) }]
     : []))
   const documents: LedgerDocumentLine[] = lines.map((line) => {
     const open = (OPEN_STATUSES as readonly string[]).includes(line.expectation.status)
