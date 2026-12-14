@@ -147,8 +147,17 @@ export async function restockWmsReturnInboxTx(
     const netted = await netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: item.id, orderId: item.orderId, rows, bookedByRefundQty })
     if (netted.coveredQty > 0) {
       if (netted.rows.length === 0) {
+        // The refunded unit may be an EARLIER row an operator closed as Replaced or Inspect (it proves nothing while closed that way): name those rows.
+        const candidates = await tx.wmsReturnsInbox.findMany({
+          where: { orderId: item.orderId, productId: item.productId, id: { not: item.id }, status: { in: ['REPLACED', 'INSPECT'] }, erasedAt: null },
+          select: { externalReturnId: true, status: true },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        })
+        const candidateHint = candidates.length === 0
+          ? ''
+          : ` If the refunded unit was an earlier parcel of this order and product that was closed as Replaced or Inspect (${candidates.map((row) => `${row.externalReturnId}: ${row.status === 'REPLACED' ? 'Replaced' : 'Inspect'}`).join(', ')}), re-close THAT one as Refunded only instead: Replaced and Inspect rows never prove a refunded unit, and marking this parcel Refunded only would leave a real unit unstocked.`
         throw new Error(
-          `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark the item Refunded only (closing it as Replaced does not count: a replacement is not the refunded unit); it was not restocked again and nothing was valued or journalled.`,
+          `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark this item Refunded only (closing it as Replaced or Inspect does not count: only Refunded only proves the refunded unit came back); it was not restocked again and nothing was valued or journalled.${candidateHint}`,
         )
       }
       partlyCoveredQty = netted.coveredQty

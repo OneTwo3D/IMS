@@ -807,6 +807,55 @@ test('[db] #1462 L1: a Replaced row (an unrelated exchange of the same product, 
   })
 })
 
+test('[db] owner rule 2026-12-14 (unfenced): a row closed Replaced or Inspect after a restock-at-once booking never takes that booking: R1\'s real parcel P is the proof, stock ends 1, not 2', { skip }, async () => {
+  for (const status of ['REPLACED', 'INSPECT'] as const) {
+    await withRollback(async (tx) => {
+      const fx = await seed(tx)
+      const r1 = await restockAtOnce(tx, fx, day(1)) // R1 refunds unit A and restocks it at once; no return document exists, so nothing fences
+      const z = await parcel(tx, fx, day(2)) // an unrelated unit Z of the same product on the same order comes back
+      await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status, resolvedAt: day(3) } })
+      assert.equal(await gate(tx, fx, r1), false, `${status}: Z does not prove R1's unit`)
+      assert.equal(bookingUnits(await ledgerView(tx, fx), r1, fx.productId), 0, `${status}: Z is not given R1's booking`)
+      const p = await parcel(tx, fx, day(4)) // A's real parcel
+      assert.equal(await gate(tx, fx, r1), true, `${status}: P proves R1's unit`)
+      const view = await ledgerView(tx, fx)
+      assert.equal(bookingUnits(view, r1, fx.productId), 1)
+      assert.equal(Number(view.ledger.bookingsByParcel.get(p.id) ?? 0), 1, `${status}: the booking sits on P`)
+      assert.equal((await restockParcel(tx, fx, p.id)).refused, true, `${status}: P is refused, A is already in stock`)
+      assert.equal(await returnStockBooked(tx, fx), 1, `${status}: 1 physical unit (A), 1 in stock, never 2`)
+    })
+  }
+})
+
+test('[db] owner rule 2026-12-14 (L2): the refusal names the earlier rows closed Replaced or Inspect, so the operator can re-close the refunded unit as Refunded only', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await restockAtOnce(tx, fx, day(1))
+    const doc = await inTransit(tx, fx, day(2))
+    await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(3) })
+    const z = await parcel(tx, fx, day(4)) // the refunded unit really came back as Z, closed Replaced because a replacement was also sent
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'REPLACED', resolvedAt: day(5) } })
+    const zRow = await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: z.id }, select: { externalReturnId: true } })
+    const q = await parcel(tx, fx, day(6))
+    const savepoint = 'l2_msg'
+    await tx.$executeRawUnsafe(`SAVEPOINT ${savepoint}`)
+    let message = ''
+    try {
+      await restockWmsReturnInboxTx(tx, { id: q.id, warehouseId: fx.standard }, { receiptAccounting: OFF, conditionCheck: false, now: day(28), connector: 'mintsoft', connectorLabel: 'Mintsoft' })
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error)
+    }
+    await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+    assert.match(message, /already booked back into stock/, 'Q is refused')
+    assert.ok(message.includes(`${zRow.externalReturnId}: Replaced`), `the refusal names the Replaced row: ${message}`)
+    assert.match(message, /re-close THAT one as Refunded only/)
+    // Following it: Z re-closed as Refunded only stands for the refund's unit, so Q is a genuine unit and is booked.
+    await tx.wmsReturnsInbox.update({ where: { id: z.id }, data: { status: 'REFUNDED_ONLY', resolvedAt: day(7) } })
+    assert.equal((await restockParcel(tx, fx, q.id)).refused, false, 'Z re-closed as Refunded only spends the shortfall: Q is booked')
+    assert.equal(await returnStockBooked(tx, fx), 2, '2 physical units (A, Q), 2 in stock')
+  })
+})
+
 test('[db] #1447 round 4 LOW (adopted partly covered row): a RESTOCKED row a refund later adopted still counts the units it covered, so a later genuine parcel is booked', { skip }, async () => {
   await withRollback(async (tx) => {
     const fx = await seed(tx)
@@ -870,6 +919,7 @@ test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by la
 
 test('[db] PROPERTY (interleaved): restocks and dismissals between claimant creations keep every reader consistent, a released booking is never un-proven by a restock, and no document is stuck', { skip }, async () => {
   // 533: the adoption-after-pinned-receipt sequence (a partly adopted row) the per-unit supply bound must accept.
+  const partlyAdoptedSeen = new Set<number>()
   for (const seedValue of [...Array.from({ length: 80 }, (_, i) => 101 + i), 533]) {
     await withRollback(async (tx) => {
       const random = rng(seedValue)
@@ -903,10 +953,25 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
           const selfProving = refund.warehouseId === fx.quarantine || refund.warehouseId === fx.restock
           if (now.get(refund.id) && !selfProving) gateTotal += refund.qty
         }
-        // Supply per UNIT: every logged (non-dismissed) parcel unit less the units a refund adopted (a partly adopted row still supplies its other units).
-        const loggedAll = Number((await tx.wmsReturnsInbox.aggregate({ where: { orderId: fx.orderId, erasedAt: null, status: { not: 'DISMISSED' } }, _sum: { qty: true } }))._sum.qty ?? 0)
-        const adoptedUnits = Number((await tx.salesOrderRefundInboxAdoption.aggregate({ where: { inbox: { orderId: fx.orderId } }, _sum: { qty: true } }))._sum.qty ?? 0)
-        const supply = Math.max(0, loggedAll - adoptedUnits)
+        // Supply per UNIT, bounded by what the READERS can use: the units of every logged (non-dismissed) row no refund adopted, plus, for a row a refund adopted
+        // (production's loader drops a partly adopted row entirely), only its remaining units that are pinned receipts (`received` counts those).
+        const rows = (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId, erasedAt: null, status: { not: 'DISMISSED' } }, select: { qty: true, clearedLines: true, refundAdoptions: { select: { qty: true } } } })) as Array<{ qty: Prisma.Decimal; clearedLines: unknown; refundAdoptions: Array<{ qty: Prisma.Decimal }> }>
+        let supply = 0
+        let adoptedUnits = 0
+        let loggedAll = 0
+        for (const row of rows) {
+          const qty = Number(row.qty ?? 0)
+          loggedAll += qty
+          const adopted = row.refundAdoptions.reduce((sum, adoption) => sum + Number(adoption.qty), 0)
+          adoptedUnits += adopted
+          if (row.refundAdoptions.length === 0) {
+            supply += qty
+            continue
+          }
+          const pinned = Array.isArray(row.clearedLines) ? (row.clearedLines as Array<{ qty?: unknown }>).reduce((sum, pin) => sum + Number(pin.qty ?? 0), 0) : 0
+          supply += Math.max(0, Math.min(qty - adopted, pinned))
+          if (qty - adopted > 0) partlyAdoptedSeen.add(seedValue)
+        }
         const received = (await tx.returnExpectationLine.findMany({ where: { expectation: { orderId: fx.orderId } }, select: { qtyReceived: true } })).reduce((sum: number, line: { qtyReceived: Prisma.Decimal }) => sum + Number(line.qtyReceived), 0)
         assert.ok(received + panelTotal + gateTotal <= supply + 1e-9, `${where} after ${after}: received ${received} + panel ${panelTotal} + gate ${gateTotal} exceeds the ${supply} logged units`)
         // NO DOUBLE BOOKING: stock booked by returns never exceeds the physical units: the larger of (restock-at-once units + units the documents received) and every
@@ -1011,4 +1076,6 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
       assert.ok(parcels.length >= 0)
     })
   }
+  // Seed 533 is the committed example of a partly adopted row (a refund adopted some units of a restocked arrival, the rest stay pinned to a document): if a change to the operation mix stops it getting there, the bound above is no longer exercised on that path.
+  assert.ok(partlyAdoptedSeen.has(533), 'seed 533 must reach a partly adopted row (units remaining after an adoption)')
 })

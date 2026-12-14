@@ -30,6 +30,8 @@
  *                2. every claimant in order takes what is left, earliest parcel first: a booking may take any parcel, an OPEN document unit only
  *                   a parcel that is not yet restocked (a restocked parcel is spent: it can never arrive again, so an open unit parked on it
  *                   could neither be received nor written off).
+ *              A row closed REPLACED or INSPECT is never taken by a booking (owner rule: only REFUNDED_ONLY proves a refunded unit among the rows an
+ *              operator closed without restocking; see NEVER_PROVES_A_BOOKING).
  *              THE FENCE: a restock-at-once booking never takes a parcel logged once a LATER return document of the order and product existed: that parcel
  *              is the document's (the one documented rule, kept). A document is not fenced by bookings.
  *              A parcel that was already RESTOCKED (or resolved without a restock) before a claimant existed was an earlier return's, so that
@@ -56,6 +58,13 @@ export function isLoggedWmsReturnRow(row: { status: string; erasedAt?: Date | nu
 
 /** Statuses an operator resolves a row to WITHOUT booking it back in: the parcel was dealt with some other way. */
 const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY', 'INSPECT'] as const
+
+/**
+ * OWNER RULE (2026-12-14): for a returns-inbox row the warehouse logged, only a row closed REFUNDED_ONLY proves that a refunded unit came back. A row closed
+ * REPLACED (a replacement was sent: a different unit) or INSPECT (still open, nothing decided) never stands for a restock-at-once refund's booking, so it
+ * neither takes the booking nor uses up its shortfall; the refund's real parcel proves it when it is logged.
+ */
+const NEVER_PROVES_A_BOOKING = ['REPLACED', 'INSPECT'] as const
 
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
 
@@ -130,7 +139,7 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 export function assignReturnParcels(input: LedgerInput): LedgerResult {
   const zero = toDecimal(0)
   const result: LedgerResult = { bookings: new Map(), documents: new Map(), documentOrder: [], bookingsByParcel: new Map(), bookingShortfall: zero, bookingShortfalls: [], parcelsLeft: new Map() }
-  type Pooled = { id: string; at: Date; restocked: boolean; fenceResolvedAt: Date | null; left: Decimal; pinned: Map<string, Decimal> | null }
+  type Pooled = { id: string; at: Date; restocked: boolean; noBookingProof: boolean; fenceResolvedAt: Date | null; left: Decimal; pinned: Map<string, Decimal> | null }
   const parcelsByKey = new Map<string, Pooled[]>()
   for (const parcel of input.parcels) {
     // A row with no quantity proves nothing (the arrival refuses to restock one too).
@@ -149,7 +158,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
         if (units.gt(0)) pinned.set(pin.lineId, (pinned.get(pin.lineId) ?? zero).add(units))
       }
     }
-    pool.push({ id: parcel.id, at: parcel.at, restocked, fenceResolvedAt, left: qty, pinned })
+    pool.push({ id: parcel.id, at: parcel.at, restocked, noBookingProof: (NEVER_PROVES_A_BOOKING as readonly string[]).includes(parcel.status), fenceResolvedAt, left: qty, pinned })
     parcelsByKey.set(key, pool)
   }
   const claimsByKey = new Map<string, Claim[]>()
@@ -177,13 +186,14 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
   for (const [key, claims] of claimsByKey) {
     const pool = (parcelsByKey.get(key) ?? []).sort((a, b) => a.at.getTime() - b.at.getTime() || cmp(a.id, b.id))
     claims.sort((a, b) => a.at.getTime() - b.at.getTime() || cmp(a.rank, b.rank))
-    const take = (claimAt: Date, wanted: Decimal, scope: 'legacy-restocked' | 'any' | 'unrestocked', onTake?: (parcelId: string, units: Decimal) => void, beforeAt?: Date | null): Decimal => {
+    const take = (claimAt: Date, wanted: Decimal, scope: 'legacy-restocked' | 'any' | 'unrestocked', onTake?: (parcelId: string, units: Decimal) => void, beforeAt?: Date | null, forBooking = false): Decimal => {
       let toTake = wanted
       let taken = zero
       for (const pooled of pool) {
         if (toTake.lte(0)) break
         if (scope === 'legacy-restocked' && (!pooled.restocked || pooled.pinned !== null)) continue
         if (scope === 'unrestocked' && pooled.restocked) continue
+        if (forBooking && pooled.noBookingProof) continue
         if (beforeAt && pooled.at.getTime() >= beforeAt.getTime()) continue
         if (!eligible(pooled, claimAt)) continue
         const units = pooled.left.lt(toTake) ? pooled.left : toTake
@@ -220,7 +230,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
         // THE FENCE: a parcel logged once a LATER return document of the order and product existed is that document's, not this booking's.
         let fence: Date | null = null
         for (const documentAt of documentTimes.get(key) ?? []) if (documentAt.getTime() > claim.at.getTime() && (fence === null || documentAt.getTime() < fence.getTime())) fence = documentAt
-        const taken = take(claim.at, claim.units, 'any', (parcelId, units) => result.bookingsByParcel.set(parcelId, (result.bookingsByParcel.get(parcelId) ?? zero).add(units)), fence)
+        const taken = take(claim.at, claim.units, 'any', (parcelId, units) => result.bookingsByParcel.set(parcelId, (result.bookingsByParcel.get(parcelId) ?? zero).add(units)), fence, true)
         const id = bookingKey(claim.refundId, claim.productId)
         result.bookings.set(id, (result.bookings.get(id) ?? zero).add(taken))
         result.bookingShortfall = result.bookingShortfall.add(claim.units.sub(taken))

@@ -1,0 +1,4 @@
+### Return proof: only "Refunded only" proves a refunded unit that came back
+- Owner rule: of the returns-inbox rows an operator closes without restocking, only **Refunded only** proves that a refunded unit came back. A row closed as **Replaced** or **Inspect** no longer stands for a restock-at-once refund's booking when no return document fences it (it used to take the booking, so the refund's real parcel was booked into stock a second time). The refund's own parcel is now the proof.
+- The "already booked back by a refund" refusal now lists the earlier Replaced and Inspect rows of that order and product, and says to re-close the one that was the refunded unit as **Refunded only** (marking the current parcel instead left a real unit unstocked).
+- Test: the interleaved parcel property bounds supply by what the readers can use (a partly adopted row supplies only its pinned receipts) and asserts that seed 533 reaches a partly adopted row.
