@@ -191,8 +191,6 @@ export async function appendShortfallCleared(
   context: Exclude<ShortfallClearContext, 'pre-chargeback'> = 'cleared',
 ): Promise<RestorationWithdrawals | null> {
   await lockSalesOrder(tx, orderId)
-  // The shortfall is going away: a removal withdrawn ahead of a chargeback is final now (nothing is left to credit it for).
-  await finalizeRemovalsWithdrawnForChargeback(tx, orderId)
   const order = await tx.salesOrder.findUnique({
     where: { id: orderId },
     select: { paymentRemovedForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, currency: true, totalForeign: true, orderNumber: true, externalOrderNumber: true },
@@ -200,6 +198,8 @@ export async function appendShortfallCleared(
   if (!order || order.paymentRemovedForeign == null) return null
   const shortfall = toDecimal(order.paymentRemovedForeign)
   if (compareDecimal(shortfall, 0) <= 0) return null
+  // The shortfall is going away: a removal withdrawn ahead of a chargeback is final now (nothing is left to credit it for).
+  await finalizeRemovalsWithdrawnForChargeback(tx, orderId)
   const total = toDecimal(order.totalForeign)
   await tx.paymentRemovalReconciliation.create({
     data: {
