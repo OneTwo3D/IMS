@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
-import { GROUP_B_RELIEF_UNPROVED_MARKER, isReleasableWithheldRefusal } from '@/lib/domain/accounting/allocation-debit-posting-proof'
+import { GROUP_B_RELIEF_UNPROVED_MARKER, isReleasableWithheldRefusal, noteAfterBlockingReasonsCleared, proveJournalPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { JOURNAL_PAYLOAD_SYNC_TYPES } from '@/lib/domain/accounting/journal-account-nets'
 import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
@@ -139,7 +139,7 @@ export type ReliefOperatorExit = { shipmentId: string; journalId: string; standi
 
 export type JournalAssessment = {
   /** Journals the release still waits on. A Group B relief journal that will not change by itself carries `operatorExit`. */
-  unconfirmed: Array<{ id: string; type: string; standing: string; operatorExit?: ReliefOperatorExit[] }>
+  unconfirmed: Array<{ id: string; type: string; standing: string; operatorExit?: ReliefOperatorExit[]; /** A journal that reads CONFIRMED_POSTED but whose recorded relief does not check out against it (accounting has to look; no decision applies). */ mismatch?: true }>
   /** Shipments whose Group B relief is KNOWN to be GBP 0 (journal PROVEN not posted, or an administrator's stored NOT_POSTED decision): the reversal nets nothing for them. */
   zeroedReliefShipmentIds: Set<string>
   /** Why each shipment is zeroed, for the audit record. */
@@ -150,6 +150,31 @@ export type JournalAssessment = {
 
 /** The Group B relief journal states that cannot change by themselves and are not an answer: only a person can say whether the relief posted. */
 const OPERATOR_EXIT_STANDINGS = new Set(['UNKNOWN', 'SHADOW_NOT_SENT_BY_IMS', 'ASSERTED_NOT_POSTED', 'NOT_ON_RECORD'])
+
+/**
+ * The refund service's checks on a relief journal that credited Allocated Inventory (resolveAllocatedReliefPosting), for a Group B journal that has since confirmed:
+ * the stamps name the ledger and account credited today, the journal's own connector is that ledger, it credits the account at all, and its credit covers the recorded
+ * share. A journal whose lines have been compacted off is not refused (it is counted from the record, and reported on the note, exactly as the refund service does).
+ */
+async function confirmedReliefRefusal(
+  ledger: { activeConnector: string | null; allocatedInventoryAccount: string | null },
+  shipment: { id: string; allocatedReliefConnector: string | null; allocatedReliefAccountCode: string | null },
+  row: Parameters<typeof proveJournalPosting>[0][number] & { connector: string | null },
+  recorded: number,
+): Promise<string | null> {
+  const subject = `shipment ${shipment.id}`
+  // No ledger or no account today: the whole-open-debit reversal refuses (and logs why) on its own, so nothing is credited either way.
+  if (!ledger.activeConnector || !ledger.allocatedInventoryAccount) return null
+  if (shipment.allocatedReliefConnector && shipment.allocatedReliefConnector !== ledger.activeConnector) return `${subject} credited Allocated Inventory on ${shipment.allocatedReliefConnector}, but this reversal would be raised on ${ledger.activeConnector}`
+  if (shipment.allocatedReliefAccountCode && shipment.allocatedReliefAccountCode !== ledger.allocatedInventoryAccount) return `${subject} credited account ${shipment.allocatedReliefAccountCode}, but Allocated Inventory is configured as ${ledger.allocatedInventoryAccount} today`
+  if (row.connector && row.connector !== ledger.activeConnector) return `its journal was raised on ${row.connector}, but this reversal would be raised on ${ledger.activeConnector}`
+  const proof = proveJournalPosting([row], ledger.allocatedInventoryAccount, 'credit')
+  if (proof.kind === 'illegible') return null
+  if (proof.kind === 'unproved') return `its journal is ${proof.statuses}, not a connector-confirmed posting`
+  if (proof.amount <= 0) return `${subject} records £${recorded.toFixed(2)} of relief but its journal credits nothing to ${ledger.allocatedInventoryAccount}`
+  if (recorded > proof.amount + 0.005) return `${subject} records £${recorded.toFixed(2)} of relief, more than the £${proof.amount.toFixed(2)} its journal credited to ${ledger.allocatedInventoryAccount} in total`
+  return null
+}
 
 /**
  * JUDGE EVERY JOURNAL THE RELEASE DEPENDS ON, under the order lock.
@@ -181,7 +206,7 @@ export async function assessJournalsOfOrder(
   const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchSyncLogId: true, allocationBatchPasses: true } })
   const refunds = await tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true } })
   // The Group B shipment-relief journals the order's shipments name, and every A2 pass journal (not only the latest): each is relief or debit the credit nets.
-  const shipments = await tx.shipment.findMany({ where: { orderId }, select: { id: true, allocatedReliefSyncLogId: true, allocatedReliefAmount: true } })
+  const shipments = await tx.shipment.findMany({ where: { orderId }, select: { id: true, allocatedReliefSyncLogId: true, allocatedReliefAmount: true, allocatedReliefConnector: true, allocatedReliefAccountCode: true } })
   const debitIds = new Set<string>()
   if (order?.allocationBatchSyncLogId) debitIds.add(order.allocationBatchSyncLogId)
   for (const pass of parseAllocationDebitPasses(order?.allocationBatchPasses) ?? []) if (pass.syncLogId) debitIds.add(pass.syncLogId)
@@ -197,7 +222,7 @@ export async function assessJournalsOfOrder(
         ...(namedIds.size > 0 ? [{ id: { in: [...namedIds] } }] : []),
       ],
     },
-    select: { id: true, type: true, ...LEDGER_STANDING_SELECT },
+    select: { id: true, type: true, connector: true, payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT },
   })
   const unconfirmed: JournalAssessment['unconfirmed'] = rows
     .filter((row) => !reliefIds.has(row.id) && (debitIds.has(row.id) || workSlotStanding(row).slot === 'OCCUPIED'))
@@ -213,17 +238,32 @@ export async function assessJournalsOfOrder(
       .map((decision) => [decision.syncLogId, decision]),
   )
   const blockingRelief = new Map<string, JournalAssessment['unconfirmed'][number]>()
-  const addBlocking = (journalId: string, type: string, standing: string, exit?: ReliefOperatorExit) => {
+  const addBlocking = (journalId: string, type: string, standing: string, exit?: ReliefOperatorExit, mismatch?: true) => {
     const existing = blockingRelief.get(journalId)
     if (existing) { if (exit) (existing.operatorExit ??= []).push(exit); return }
-    blockingRelief.set(journalId, { id: journalId, type, standing, ...(exit ? { operatorExit: [exit] } : {}) })
+    blockingRelief.set(journalId, { id: journalId, type, standing, ...(exit ? { operatorExit: [exit] } : {}), ...(mismatch ? { mismatch } : {}) })
+  }
+  // The ledger the refund service would credit on TODAY (read once, only when a confirmed relief journal has to be re-checked).
+  let ledger: { activeConnector: string | null; allocatedInventoryAccount: string | null } | undefined
+  const readLedger = async () => {
+    if (ledger) return ledger
+    const { getAccountingSettingsFor, getActiveAccountingConnectorInfo } = await import('@/lib/accounting')
+    const activeConnector = (await getActiveAccountingConnectorInfo().catch(() => null))?.id ?? null
+    const settings = activeConnector ? await getAccountingSettingsFor(activeConnector).catch(() => null) : null
+    return (ledger = { activeConnector, allocatedInventoryAccount: settings?.allocatedInventoryAccount ?? null })
   }
   for (const shipment of reliefShipments) {
     const journalId = shipment.allocatedReliefSyncLogId as string
     const recordedRelief = shipment.allocatedReliefAmount ? Number(shipment.allocatedReliefAmount.toString()) : 0
     const row = byId.get(journalId)
     const standing = row ? ledgerStanding(row) : 'NOT_ON_RECORD'
-    if (standing === 'CONFIRMED_POSTED') continue
+    if (standing === 'CONFIRMED_POSTED') {
+      // A journal that was unproved when the refund was staged and has CONFIRMED since was never put through the refund service's amount and account checks: they are
+      // re-run here, against the ledger as it is now, before its recorded relief is netted at face value. Any failure keeps the refund withheld.
+      const refusal = recordedRelief > 0.005 && row ? await confirmedReliefRefusal(await readLedger(), shipment, row, recordedRelief) : null
+      if (refusal) addBlocking(journalId, row?.type ?? 'DAILY_BATCH_GROUP_B', `CONFIRMED_POSTED, but the relief recorded for it does not check out: ${refusal}`, undefined, true)
+      continue
+    }
     if (standing === 'PROVEN_NOT_POSTED') {
       zeroedReliefShipmentIds.add(shipment.id)
       zeroedBecause.push({ shipmentId: shipment.id, journalId, standing, by: 'standing', recordedRelief })
@@ -262,7 +302,8 @@ export async function unconfirmedJournalsOfOrder(
 function unconfirmedReason(unconfirmed: JournalAssessment['unconfirmed']): string {
   const list = unconfirmed.map((row) => `${row.type} ${row.id}: ${row.standing}`).join('; ')
   const stuck = unconfirmed.filter((row) => row.operatorExit)
-  const waiting = unconfirmed.length - stuck.length
+  const mismatched = unconfirmed.filter((row) => row.mismatch)
+  const waiting = unconfirmed.length - stuck.length - mismatched.length
   const parts = [`another journal on this order is not confirmed in the ledger yet (${list})`]
   if (waiting > 0) parts.push('for a journal that is queued or only asserted the credit is raised automatically once it is confirmed or has posted')
   if (stuck.length > 0) {
@@ -271,6 +312,7 @@ function unconfirmedReason(unconfirmed: JournalAssessment['unconfirmed']): strin
       + '("Resolve relief" on the Sync page, with a note; the decision is kept against the journal and logged)',
     )
   }
+  if (mismatched.length > 0) parts.push('a confirmed Group B relief journal whose amount, account or ledger does not match the relief recorded for it is not netted: the refund stays withheld until accounting has reconciled it (no decision applies to a confirmed journal)')
   return parts.join('; ')
 }
 
@@ -358,11 +400,18 @@ async function releaseOne(
     await tx.activityLog.deleteMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: REFUSAL_STATE_ACTION } })
     // Credited (or nothing was open): every refund of the order withheld on an assertion is resolved by the order's whole open debit being reversed.
     // The A2 stamp is cleared with it, exactly as a full refund whose basis resolved does.
-    const cleared = await tx.salesOrderRefund.updateMany({
-      // Only the notes this release resolves: a note withheld for another reason keeps its own remedy.
-      where: { orderId, deletedAt: null, ...RELEASABLE_NOTE_FILTER },
-      data: { allocationBasisUnresolved: null },
-    })
+    // Only the blocking-reasons head is cleared: the assumed-relief and cap findings after the end marker are not re-checked by the gate (and the release nets the same
+    // assumed figures), so they stay on the note and the standing finding keeps reporting them. A legacy note (no end marker) carries none the release can keep.
+    let clearedCount = 0
+    for (const note of withheldNotes) {
+      const cleared = await tx.salesOrderRefund.updateMany({
+        // The note as read under the lock: a note that changed since is left alone.
+        where: { id: note.id, deletedAt: null, allocationBasisUnresolved: note.allocationBasisUnresolved },
+        data: { allocationBasisUnresolved: noteAfterBlockingReasonsCleared(note.allocationBasisUnresolved ?? '') },
+      })
+      clearedCount += cleared.count
+    }
+    const cleared = { count: clearedCount }
     await tx.salesOrder.update({
       where: { id: orderId },
       data: { inventoryAllocatedDate: null, inventoryAllocatedBatchRef: null, allocationBatchSyncLogId: null, allocationBatchConnector: null, allocationBatchAccountCode: null },
@@ -512,8 +561,12 @@ export async function raiseContradictedReliefDecisions(
         : []
       const releasedOrderIds = [...new Set(releases.filter((row) => {
         const metadata = row.metadata as { zeroedRelief?: unknown; decidedRelief?: unknown } | null
-        const names = (list: unknown) => Array.isArray(list) && list.some((entry) => (entry as { journalId?: unknown } | null)?.journalId === decision.syncLogId)
-        return names(metadata?.decidedRelief) || (names(metadata?.zeroedRelief))
+        const names = (list: unknown, by?: string) => Array.isArray(list) && list.some((entry) => {
+          const item = entry as { journalId?: unknown; by?: unknown } | null
+          return item?.journalId === decision.syncLogId && (by === undefined || item?.by === by)
+        })
+        // A journal the release zeroed BY STANDING (proven not posted) was not settled on the decision: only an operator-zeroed entry (a release row written before `decidedRelief` existed) counts.
+        return names(metadata?.decidedRelief) || names(metadata?.zeroedRelief, 'operator')
       }).map((row) => row.entityId as string))]
       const used = releasedOrderIds.length > 0
       await client.activityLog.create({

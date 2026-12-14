@@ -118,11 +118,25 @@ export function journalRowIsSettled(row: { status: string }): boolean {
 }
 
 /**
- * True when a refund's unresolved-basis reason was produced by an operator-asserted journal (every wording
- * in this module and in refund-service names the OPERATOR / an operator's assertion; no other reason does).
+ * The EXACT wording the code writes for a journal that rests on an operator's assertion. Every writer builds its text from these constants, and
+ * `isAssertedJournalRefusal` matches only them, so the word "operator" appearing anywhere else in a note (a remedy sentence, a figure) never counts.
+ */
+export const ASSERTED_STATE_SUFFIX = " on an operator's assertion"
+export const ASSERTED_ID_CLAUSE = 'a document id an operator typed in'
+export const ASSERTED_SETTLED_CLAUSE = 'settled as posted by an OPERATOR typing in a document id'
+
+/**
+ * True when a refund's unresolved-basis reason was produced by an operator-asserted journal: it carries one of the exact assertion clauses above, and (for the
+ * multi-attempt form "CANCELLED/SYNCED on an operator's assertion (a document id an operator typed in ...)") EVERY attempt it lists is the asserted one. A reason
+ * that also names an attempt that is cancelled without proof is not an operator-only reason: the release judges only slot-holding rows, so that attempt would never
+ * be re-checked.
  */
 export function isAssertedJournalRefusal(reason: string): boolean {
-  return /operator/i.test(reason)
+  if (reason.includes(ASSERTED_SETTLED_CLAUSE)) return true
+  const at = reason.indexOf(` (${ASSERTED_ID_CLAUSE}`)
+  if (at < 0) return false
+  const states = reason.slice(0, at).match(/[A-Z_]+(?: on an operator's assertion)?(?:\/[A-Z_]+(?: on an operator's assertion)?)*$/)
+  return states != null && states[0].split('/').every((state) => state.endsWith(ASSERTED_STATE_SUFFIX))
 }
 
 /**
@@ -135,18 +149,60 @@ export const GROUP_B_RELIEF_UNPROVED_MARKER = 'Group B relief journal that was t
 /** The refund service ends the list of BLOCKING reasons with this, so the figures and remedy text that follow cannot be mistaken for a reason. */
 export const BLOCKING_REASONS_END = ' [end of withheld reasons]'
 /** The separator between blocking reasons in a note. */
-const REASON_SEPARATOR = ' | ALSO: '
+export const REASON_SEPARATOR = ' | ALSO: '
+/** The figure sentence the refund service writes straight after the reasons (and any assumed-relief / cap findings). */
+export const RECORDED_DEBIT_SENTENCE_START = 'Recorded A2 debit £'
+
+/** The findings the refund service may write BETWEEN the reasons and the figure sentence in a note that has no end marker; a legacy note carrying any of them is not judged releasable. */
+const LEGACY_FINDING_PATTERN = /WITHOUT the journal that was to carry it|were capped to it|valued by apportioning/
+/** The one sentence a refusal always adds after the reasons (nothing credited) that a legacy note may carry before the figure sentence. */
+const LEGACY_NONE_CREDITED = /\. the refund's own lines valued £[\d.,]+ of allocated basis and NONE of it was credited, because the pounds still open on the account could not be established$/
+/** Everything a legacy note may carry after its single reason: the figure sentence, then (optionally) the remedy text of `assertedJournalRemedy`. */
+const LEGACY_TAIL = /^Recorded A2 debit £[\d.,-]+; this refund credited Allocated Inventory £[\d.,-]+\.\.?(?: (?:BEFORE acting on this: check whether the current version is already in the accounting system, and act only if it is absent\. )?WHAT TO DO: open the journal in Xero, then on the Sync page use "Confirm in ledger"[\s\S]*)?$/
 
 /**
  * True when EVERY blocking reason in a refund's unresolved-basis note is one the withheld-refund release re-checks: it waits on an operator-asserted journal, OR on a
  * Group B relief journal that is not a confirmed posting (the gate `assessJournalsOfOrder` judges both). A note that ALSO carries a reason the gate never looks at
  * (relief on another connector or account, relief naming no journal, relief larger than its journal, a prior refund's reversal cancelled without proof ...) is NOT
  * releasable: releasing it would net that relief at face value and wipe the finding. It stays withheld with its note untouched.
+ *
+ * A note written BEFORE the end marker existed cannot be cut reliably, so it is judged conservatively: it must carry exactly ONE reason, and everything after that
+ * reason must be the known figure sentence and remedy text; anything else (a second reason, an assumed-relief or cap finding) is not releasable.
  */
 export function isReleasableWithheldRefusal(note: string): boolean {
+  const releasableReason = (reason: string) => isAssertedJournalRefusal(reason) || reason.includes(GROUP_B_RELIEF_UNPROVED_MARKER)
   const end = note.indexOf(BLOCKING_REASONS_END)
-  const reasons = (end >= 0 ? note.slice(0, end) : note).split(REASON_SEPARATOR)
-  return reasons.length > 0 && reasons.every((reason) => isAssertedJournalRefusal(reason) || reason.includes(GROUP_B_RELIEF_UNPROVED_MARKER))
+  if (end >= 0) {
+    const reasons = note.slice(0, end).split(REASON_SEPARATOR)
+    return reasons.every(releasableReason)
+  }
+  if (note.includes(REASON_SEPARATOR)) return false
+  const figures = note.indexOf(`. ${RECORDED_DEBIT_SENTENCE_START}`)
+  if (figures < 0) return releasableReason(note) && !LEGACY_FINDING_PATTERN.test(note) && !/\.\s/.test(note)
+  const head = note.slice(0, figures).replace(LEGACY_NONE_CREDITED, '')
+  // A reason holds no sentence break (". "): one that does carries another finding that the gate never re-checks.
+  if (LEGACY_FINDING_PATTERN.test(head) || /\.\s/.test(head)) return false
+  if (!LEGACY_TAIL.test(note.slice(figures + 2))) return false
+  return releasableReason(head)
+}
+
+/**
+ * What stays on a refund's note once the release has re-checked and cleared its blocking reasons: the assumed-relief and cap findings written between the end marker
+ * and the figure sentence (they describe pounds the release itself nets from the same record, and the gate never re-checks them). The remedy text, the figure
+ * sentence and the stale "NONE of it was credited" sentence are dropped. null when nothing is left, or when what is left would be picked up as a withheld refusal again.
+ */
+export function noteAfterBlockingReasonsCleared(note: string): string | null {
+  const end = note.indexOf(BLOCKING_REASONS_END)
+  if (end < 0) return null
+  const tail = note.slice(end + BLOCKING_REASONS_END.length).replace(/^\.\s*/, '')
+  const figures = tail.indexOf(RECORDED_DEBIT_SENTENCE_START)
+  const findings = (figures >= 0 ? tail.slice(0, figures) : tail)
+    .split(/\.\s+(?=[^\s])/)
+    .map((part) => part.trim().replace(/\.$/, ''))
+    .filter((part) => part.length > 0 && !part.includes('NONE of it was credited') && !part.startsWith('WHAT TO DO'))
+  const kept = findings.join('. ')
+  if (!kept || kept.includes(GROUP_B_RELIEF_UNPROVED_MARKER) || /operator/i.test(kept)) return null
+  return kept
 }
 
 /**
@@ -237,7 +293,7 @@ export function assertedJournalRemedy(params: {
 
 /** The status word for a row the amount proof refused, naming an operator assertion where there is one. */
 export function describeJournalRowState(row: LedgerStandingRow): string {
-  return ledgerStanding(row) === 'ASSERTED_POSTED' ? `${row.status} on an operator's assertion` : row.status
+  return ledgerStanding(row) === 'ASSERTED_POSTED' ? `${row.status}${ASSERTED_STATE_SUFFIX}` : row.status
 }
 
 /**
@@ -247,7 +303,7 @@ export function describeJournalRowState(row: LedgerStandingRow): string {
  */
 export function unprovedJournalClause(proof: { statuses: string; asserted?: boolean }): string {
   return proof.asserted
-    ? `${proof.statuses} (a document id an operator typed in - IMS did not verify it against the ledger, and the journal's lines are what was queued, not a ledger figure), not a connector-confirmed posting`
+    ? `${proof.statuses} (${ASSERTED_ID_CLAUSE} - IMS did not verify it against the ledger, and the journal's lines are what was queued, not a ledger figure), not a connector-confirmed posting`
     : `${proof.statuses}, not SYNCED`
 }
 

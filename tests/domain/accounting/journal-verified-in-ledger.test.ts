@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 import { ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
-import { journalRowProvesAmount, proveJournalPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
+import { ASSERTED_SETTLED_CLAUSE, BLOCKING_REASONS_END, journalRowProvesAmount, proveJournalPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import { dischargeRefundAccountingObligation } from '@/lib/domain/sales/refund-accounting-discharge'
 
 // The mirror is not what these tests are about (it is exercised by its own suite): a recording stand-in.
@@ -366,7 +366,7 @@ test('the retired test is asked again inside the transaction: a sync switch turn
 // ------------------------------------------------------------------------------------------------------------------------------
 
 type RefundRow = { id: string; orderId: string; deletedAt: Date | null; allocationBasisUnresolved: string | null; order: { refundStatus: string } }
-const ASSERTED_NOTE = 'the Group A2 journal rests on an OPERATOR typing in a document id. WHAT TO DO: ...'
+const ASSERTED_NOTE = `the A2 journal this order was staged into was ${ASSERTED_SETTLED_CLAUSE} (SYNCED on an operator's assertion)${BLOCKING_REASONS_END}. WHAT TO DO: ...`
 type OrderJournal = SyncRow & { orderId?: string }
 type OrderRow = { id: string; allocationBatchSyncLogId: string | null; allocationBatchPasses: unknown }
 type ShipmentRow = { id: string; orderId: string; allocatedReliefSyncLogId: string | null; allocatedReliefAmount?: number }

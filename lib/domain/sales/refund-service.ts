@@ -86,6 +86,8 @@ import {
   isAssertedJournalRefusal,
   GROUP_B_RELIEF_UNPROVED_MARKER,
   BLOCKING_REASONS_END,
+  REASON_SEPARATOR,
+  ASSERTED_SETTLED_CLAUSE,
   journalRowProvesAmount,
   proveAllocationDebitPosting,
   proveJournalPosting,
@@ -2385,7 +2387,8 @@ async function stageRefundAccountingReversals(
     // the sync log is only the fallback for refunds written before that column existed. Four
     // outcomes per prior refund, and the fourth REFUSES rather than assuming zero:
     let priorRefundAllocationRelief = 0
-    let priorRefundReliefUnresolved: string | null = null
+    // EVERY reason is kept (one per prior refund / order-level reversal), never last-wins: a reason the release does not re-check must stay in the note even when a later one names an operator.
+    const priorRefundReliefUnresolved: string[] = []
     // o3d-o97 r6: relief counted from a record because its journal could not be read — deleted by
     // retention, or compacted. Not a refusal (the pounds are counted, the reversal is not withheld),
     // but it MUST reach the refund row, or retention silently turns an unproved relief into a
@@ -2401,13 +2404,13 @@ async function stageRefundAccountingReversals(
       // says why (the existing `priorRefundReliefUnresolved` branch), exactly as for a prior refund's
       // own journal below. Queued (PENDING/PROCESSING) rows keep counting, as they always have.
       if (ledgerStanding(row) === 'ASSERTED_POSTED') {
-        priorRefundReliefUnresolved = `an order-level Allocated Inventory reversal journal was settled as posted by an OPERATOR typing in a document id (${describeJournalRowState(row)}) - IMS did not verify it against the ledger, and its lines are what was queued, so how much it credited Allocated Inventory cannot be established`
+        priorRefundReliefUnresolved.push(`an order-level Allocated Inventory reversal journal was ${ASSERTED_SETTLED_CLAUSE} (${describeJournalRowState(row)}) - IMS did not verify it against the ledger, and its lines are what was queued, so how much it credited Allocated Inventory cannot be established`)
         continue
       }
       // o3d-oyur (Codex r1 HIGH): null is UNKNOWN (lines compacted away, no summary), never zero relief.
       const orderLevelRelief = journalNetMovement(row, settings.allocatedInventoryAccount, 'credit')
       if (orderLevelRelief == null) {
-        priorRefundReliefUnresolved = `an order-level Allocated Inventory reversal journal (${describeJournalRowState(row)}) has no readable lines and no preserved account summary, so how much it already credited Allocated Inventory cannot be established`
+        priorRefundReliefUnresolved.push(`an order-level Allocated Inventory reversal journal (${describeJournalRowState(row)}) has no readable lines and no preserved account summary, so how much it already credited Allocated Inventory cannot be established`)
         continue
       }
       priorRefundAllocationRelief += orderLevelRelief
@@ -2459,12 +2462,12 @@ async function stageRefundAccountingReversals(
           // raised. Refused rather than counted: whether the retry will ever post it is not established.
           // (A new refund is normally blocked while this flag stands - scjz.22 - so this is the net under it
           // for a flag set after the later refund was created, or a path that bypasses that check.)
-          priorRefundReliefUnresolved = `prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief and STILL OWES its accounting, and its reversal journal has not been queued - nothing was credited to ${settings.allocatedInventoryAccount} for it, so how much of the A2 debit is still open cannot be established until that refund's accounting is retried`
+          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief and STILL OWES its accounting, and its reversal journal has not been queued - nothing was credited to ${settings.allocatedInventoryAccount} for it, so how much of the A2 debit is still open cannot be established until that refund's accounting is retried`)
           continue
         }
         if (ownReversalRows.length === 0 && (await findDurableShadowRecords(tx, 'xero', [{ subjectType: 'SalesOrderRefund', exactIds: [priorRefund.id], operations: ['inventory.journals'] }])).length > 0) {
           // The reversal journal was recorded as a shadow and its row has expired with retention; the record persists. Not "counted from the record".
-          priorRefundReliefUnresolved = `prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief under a reversal journal IMS recorded as a SHADOW instead of sending (the row has since expired, the shadow record has not), so whether that credit reached any ledger cannot be established`
+          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief under a reversal journal IMS recorded as a SHADOW instead of sending (the row has since expired, the shadow record has not), so whether that credit reached any ledger cannot be established`)
           continue
         }
         if (ownReversalRows.length === 0) {
@@ -2481,7 +2484,7 @@ async function stageRefundAccountingReversals(
           assumedReliefTotal += recordedRelief
           assumedReliefNotes.push(`prior refund ${priorRefund.id}'s £${recordedRelief.toFixed(2)} of Allocated Inventory relief was counted from its own record because its reversal journal has settled but its lines have been compacted off the row, so what it actually credited to ${settings.allocatedInventoryAccount} cannot be read`)
         } else if (proof.kind === 'unproved') {
-          priorRefundReliefUnresolved = `prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief but its reversal journal is ${unprovedJournalClause(proof)} — whether that credit reached the ledger is not established, so how much of the A2 debit is still open cannot be either`
+          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief but its reversal journal is ${unprovedJournalClause(proof)} — whether that credit reached the ledger is not established, so how much of the A2 debit is still open cannot be either`)
         } else {
           // PROVED. The pounds are the journal's own CR to this account — which may legitimately be
           // ZERO (a settled reversal that credited a different account, or none), and a proved zero
@@ -2515,15 +2518,15 @@ async function stageRefundAccountingReversals(
         if (proof.kind === 'proved') {
           priorRefundAllocationRelief += proof.amount
         } else if (proof.kind === 'illegible') {
-          priorRefundReliefUnresolved = `prior refund ${priorRefund.id} claimed allocated units and its reversal journal has settled, but the journal's lines are no longer on the row, so how much it credited Allocated Inventory cannot be established`
+          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} claimed allocated units and its reversal journal has settled, but the journal's lines are no longer on the row, so how much it credited Allocated Inventory cannot be established`)
         } else {
-          priorRefundReliefUnresolved = `prior refund ${priorRefund.id} claimed allocated units and its reversal journal is ${unprovedJournalClause(proof)} — how much it has already credited Allocated Inventory cannot be established`
+          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} claimed allocated units and its reversal journal is ${unprovedJournalClause(proof)} — how much it has already credited Allocated Inventory cannot be established`)
         }
         continue
       }
       // (4) It claimed allocated units and NOTHING says what it did with them. Reading that as
       // zero relief is what double-credits the account.
-      priorRefundReliefUnresolved = `prior refund ${priorRefund.id} claimed allocated units but its reversal journal is no longer on record (retention), so how much it already credited Allocated Inventory cannot be established`
+      priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} claimed allocated units but its reversal journal is no longer on record (retention), so how much it already credited Allocated Inventory cannot be established`)
     }
 
     // o3d-0i5y r12 / o3d-xlk7 — THE THIRD RELIEF SOURCE: WHAT AN ALLOCATION_REVERSAL ALREADY
@@ -3383,10 +3386,10 @@ async function stageRefundAccountingReversals(
     const blockingReasons = [
       basis.kind === 'refused' || basis.kind === 'unattributed' ? basis.reason : null,
       ...groupBReliefUnresolved,
-      priorRefundReliefUnresolved,
+      ...priorRefundReliefUnresolved,
       allocationReversalReliefUnresolved,
     ].filter((reason): reason is string => !!reason)
-    allocationBasisUnresolved = blockingReasons.length > 0 ? [...new Set(blockingReasons)].join(' | ALSO: ') : null
+    allocationBasisUnresolved = blockingReasons.length > 0 ? [...new Set(blockingReasons)].join(REASON_SEPARATOR) : null
     // o3d-3la07: a reversal withheld because a journal rests on an operator's assertion has no supported
     // resolving action yet; the note below carries the exact manual steps (assertedJournalRemedy), worded
     // for a FULL refund (the whole open balance) or a PARTIAL one (only what this refund withheld).
@@ -3567,7 +3570,7 @@ async function stageRefundAccountingReversals(
                 // The open balance by the SAME expression the posting path caps at, from the RECORDED debit (the
                 // proved one is zero under a refusal). Only when no relief reader is itself unresolved: an
                 // unresolved relief means the figure cannot be established, and none is given.
-                openBalance: groupBReliefUnresolved.length === 0 && priorRefundReliefUnresolved == null
+                openBalance: groupBReliefUnresolved.length === 0 && priorRefundReliefUnresolved.length === 0
                   && allocationReversalReliefUnresolved == null && postedAllocationDebit > 0.005
                   ? {
                       recordedDebit: postedAllocationDebit,
