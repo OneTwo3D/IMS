@@ -17,7 +17,6 @@ import { logActivity } from '@/lib/activity-log'
 import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
-import { normaliseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome } from '@/lib/connectors/woocommerce/erasure-request'
 
 const CONNECTOR = 'woocommerce'
@@ -42,12 +41,15 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
  * The storefront looks an email up case-insensitively, so asking it to erase a member's email also erases the account and orders of a SPARED (excluded) record that has the same
  * address. Returns the ids of the spared records whose current email equals `email` ignoring case and white space (empty when none).
  */
+// Case-insensitive, white-space-trimmed address (what the storefront's lookup treats as the same). Deliberately local: lib/domain/crm is a decided-modules-only import.
+const sameAddress = (email: string | null | undefined): string => (email ?? '').trim().toLowerCase()
+
 async function sparedWithSameEmail(memberId: string, email: string, excludedIds: string[]): Promise<string[]> {
-  const key = normaliseIdentityEmail(email)
+  const key = sameAddress(email)
   // a member that is itself spared is skipped by the loops below, never sent
-  if (!key || excludedIds.length === 0 || excludedIds.includes(memberId)) return []
+  if (key === '' || excludedIds.length === 0 || excludedIds.includes(memberId)) return []
   const spared = await db.customer.findMany({ where: { id: { in: excludedIds }, gdprAnonymisedAt: null }, select: { id: true, email: true } })
-  return spared.filter((c) => normaliseIdentityEmail(c.email) === key).map((c) => c.id)
+  return spared.filter((c) => sameAddress(c.email) === key).map((c) => c.id)
 }
 
 const sharedMailboxRefusal = (midRun: boolean) => `A record of this person has the same email address (ignoring capitals) as a record that was spared (excluded) from this erasure. The storefront finds people by email, so asking it to erase this person would also erase the spared record's storefront account and orders. Nothing was sent to the storefront for it${midRun ? '; records already erased stay erased' : ' and nothing was erased'}. Give one of the two records a different email address, or cancel the erasure request, and click Anonymise again.`
