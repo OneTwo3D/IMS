@@ -916,7 +916,7 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING',
       description: withLedgerCheck(
-        `The payment removed from order ${ref} is back in the ledger (${toDecimalSafe(restored).toString()} ${currency} restored). `
+        `${currency ? `The payment removed from order ${ref} is back in the ledger (${toDecimalSafe(restored).toString()} ${currency} restored). ` : `The recorded payment shortfall of order ${ref} was cleared by the payment reversal. `}`
         + (w.withdrawn.length > 0 ? `${w.withdrawn.length} removal credit note(s) were withdrawn before they were sent, together with their refund record and revenue-unwind journals. ` : '')
         + (w.uncreditedResolved.length > 0 ? `${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: their money is back, so none will be raised. ` : '')
         + (w.partlyRestored.length > 0 ? `${w.partlyRestored.length} removal credit note(s) were only partly covered by the restoration: they were withdrawn as well (nothing is credited for money that came back), and the part still missing is for you to credit by hand. ` : '')
@@ -934,7 +934,7 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     }
     if (w.blocked.length > 0) {
       const message = withLedgerCheck(
-        `The payment removed from order ${ref} is back in the ledger, but ${w.blocked.length} credit note(s) IMS raised for the removal cannot be withdrawn automatically: ${w.blocked.map((b) => `refund ${b.refundId}: ${b.reasons.join(' ')}`).join(' | ')} `
+        `The payment removed from order ${ref} is back in the ledger (or its shortfall was cleared), but ${w.blocked.length} credit note(s) IMS raised for the removal cannot be withdrawn automatically: ${w.blocked.map((b) => `refund ${b.refundId}: ${b.reasons.join(' ')}`).join(' | ')} `
         + 'Do not release the outbound write hold until this is dealt with: if the credit note is sent it credits the customer for money that was received. Cancel or void it in the accounting system by hand.',
       )
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdraw_blocked', tag: 'accounting', level: 'ERROR', description: message, resolveUser: false })
@@ -1675,8 +1675,10 @@ async function processDeltaChunk(
             // o3d-psrx r2: the provenance goes with the flag. Leaving it set on an order that is no
             // longer paid would withhold the NEXT reversal on a marker describing a flag that has
             // already been cleared once.
+            // A removal credit note still standing for the cleared shortfall is withdrawn inside this transaction; a blocked one is reported (ERROR activity + admin alert) afterwards.
+            let cleared: Awaited<ReturnType<typeof appendShortfallCleared>> = null
             await db.$transaction(async (tx) => {
-              await appendShortfallCleared(tx, orderId)
+              cleared = await appendShortfallCleared(tx, orderId)
               await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
               const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
               await tx.salesOrder.update({
@@ -1685,6 +1687,7 @@ async function processDeltaChunk(
               })
               await recordPaidStateChange(tx, { orderId, previousPaidAt: before?.paidAt ?? null, paidAt: null, source: 'payment-poller-reversal' })
             })
+            if (cleared) await reportRemovalWithdrawals(orderId, orderId, 0, '', cleared)
           },
           notifyNeedsAttention: (o, { wcHandled, chargebackManualReason }) =>
             notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason),
