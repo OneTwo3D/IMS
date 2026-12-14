@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import type { StillParkedKind, StillParkedEntry } from '@/lib/domain/sales/refund-unearned-notice'
 import { businessDateYmd } from '@/lib/business-date'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
@@ -65,15 +66,37 @@ export type ConfirmDeps = {
 
 export type ReleaseFailure = { refundId: string; orderId: string; error: string; retryable: boolean }
 
-const TRANSIENT_ERROR_CODES = new Set(['P2028', 'P2034', 'P1001', 'P1017', '40001', '40P01', '55P03'])
+export type { StillParkedKind, StillParkedEntry }
 
-function isTransientReleaseError(error: unknown): boolean {
+// SQLSTATE and Prisma codes that mean "a load blip, try again".
+const TRANSIENT_ERROR_CODES = new Set([
+  'P2028', 'P2034', 'P1001', 'P1002', 'P1008', 'P1017', 'P2024', 'P2037',
+  '40001', '40P01', '55P03', '57014', '53300', '57P01', '08000', '08001', '08006',
+])
+// `kind` values of the driver-adapter error (@prisma/adapter-pg) that are transient.
+const TRANSIENT_ADAPTER_KINDS = new Set(['TransactionWriteConflict', 'TooManyConnections', 'SocketTimeout', 'ConnectionClosed', 'DatabaseNotReachable'])
+// A pg-pool acquisition timeout (lib/db dbPoolConfig connectionTimeoutMillis) is a plain Error with no code.
+const TRANSIENT_MESSAGE = /timeout exceeded when trying to connect|connection terminated|connection timeout|lock timeout|could not obtain lock/i
+
+/**
+ * Prisma 7 + @prisma/adapter-pg report a Postgres or socket failure under several shapes: the Prisma `code` (P2034 for 40001/40P01, P1001/P1017 for a dropped
+ * connection, P1008, P2037), or P2010 / P2039 with the SQLSTATE ONLY in `meta.driverAdapterError.cause.originalCode` (55P03 lock_not_available arrives like this),
+ * the adapter `kind`, or a bare Error from the pool. Every node of the `cause` chain is read for all of them.
+ */
+export function isTransientReleaseError(error: unknown): boolean {
   const seen = new Set<unknown>()
   for (let current: unknown = error; current && typeof current === 'object' && !seen.has(current); current = (current as { cause?: unknown }).cause) {
     seen.add(current)
-    const record = current as { code?: unknown; meta?: { code?: unknown } }
-    if (typeof record.code === 'string' && TRANSIENT_ERROR_CODES.has(record.code)) return true
-    if (typeof record.meta?.code === 'string' && TRANSIENT_ERROR_CODES.has(record.meta.code)) return true
+    const record = current as {
+      code?: unknown; kind?: unknown; originalCode?: unknown; message?: unknown
+      meta?: { code?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown; code?: unknown; kind?: unknown } } }
+    }
+    const adapterCause = record.meta?.driverAdapterError?.cause
+    const codes = [record.code, record.originalCode, record.meta?.code, adapterCause?.originalCode, adapterCause?.code]
+    if (codes.some((code) => typeof code === 'string' && TRANSIENT_ERROR_CODES.has(code))) return true
+    const kinds = [record.kind, adapterCause?.kind]
+    if (kinds.some((kind) => typeof kind === 'string' && TRANSIENT_ADAPTER_KINDS.has(kind))) return true
+    if (typeof record.message === 'string' && TRANSIENT_MESSAGE.test(record.message)) return true
   }
   return false
 }
@@ -84,7 +107,7 @@ export type ConfirmResult =
       /** The confirmation row already existed (the call changed nothing about it). */
       alreadyConfirmed: boolean
       released: Array<{ refundId: string; amount: number }>
-      stillParked: Array<{ refundId: string; reason: string }>
+      stillParked: StillParkedEntry[]
       /** Releases that threw (also listed in stillParked). The caller logs each; `retryable` is false for anything but a transient lock/connection error. */
       failed: ReleaseFailure[]
     }
@@ -164,10 +187,10 @@ export async function orderIdOfSyncRow(
 export async function releaseParkedRefundsForOrder(
   orderId: string,
   deps: ConfirmDeps,
-): Promise<{ released: Array<{ refundId: string; amount: number }>; stillParked: Array<{ refundId: string; reason: string }>; failed: ReleaseFailure[] }> {
+): Promise<{ released: Array<{ refundId: string; amount: number }>; stillParked: StillParkedEntry[]; failed: ReleaseFailure[] }> {
   const failed: ReleaseFailure[] = []
   const released: Array<{ refundId: string; amount: number }> = []
-  const stillParked: Array<{ refundId: string; reason: string }> = []
+  const stillParked: StillParkedEntry[] = []
   const parked = await deps.client.salesOrderRefund.findMany({
     where: { orderId, deletedAt: null, unearnedReversalParkedAmount: { not: null } },
     orderBy: { createdAt: 'asc' },
@@ -175,18 +198,19 @@ export async function releaseParkedRefundsForOrder(
   })
   for (const refund of parked) {
     // One refund's failure must not stop the others, nor hide that the confirmation itself committed; the refund stays parked.
-    const outcome = await releaseParkedRefund(refund.id, orderId, deps).catch((error: unknown): { released: false; reason: string } => {
+    const outcome = await releaseParkedRefund(refund.id, orderId, deps).catch((error: unknown): { released: false; reason: string; kind: StillParkedKind } => {
       const retryable = isTransientReleaseError(error)
       failed.push({ refundId: refund.id, orderId, error: error instanceof Error ? error.message : String(error), retryable })
       return {
         released: false,
+        kind: retryable ? 'retry' : 'support',
         reason: retryable
           ? 'could not take the order lock or finish the release in time; it stays parked, confirm again to retry'
           : 'the release failed with an unexpected error (written to the activity log); it stays parked and confirming again will not fix it, ask support',
       }
     })
     if (outcome.released) released.push({ refundId: refund.id, amount: outcome.amount })
-    else stillParked.push({ refundId: refund.id, reason: outcome.reason })
+    else stillParked.push({ refundId: refund.id, reason: outcome.reason, kind: outcome.kind })
   }
   return { released, stillParked, failed }
 }
@@ -195,7 +219,7 @@ async function releaseParkedRefund(
   refundId: string,
   orderId: string,
   deps: ConfirmDeps,
-): Promise<{ released: true; amount: number } | { released: false; reason: string }> {
+): Promise<{ released: true; amount: number } | { released: false; reason: string; kind: StillParkedKind }> {
   const { client, settings } = deps
   // ONE transaction under the order lock: size the figure, queue the journal, clear the park. A staging or the daily batch takes the same
   // lock, so it sees either "journal not queued, refund parked" or "journal queued, refund cleared", never the journal confirmed while
@@ -207,7 +231,7 @@ async function releaseParkedRefund(
       select: { id: true, unearnedReversalParkedAmount: true, deletedAt: true },
     })
     // Another confirmation released it first (or it was deleted): nothing to do, and nothing queued twice.
-    if (!refund || refund.deletedAt || refund.unearnedReversalParkedAmount == null) return { released: false as const, reason: 'already released' }
+    if (!refund || refund.deletedAt || refund.unearnedReversalParkedAmount == null) return { released: false as const, reason: 'already released', kind: 'released' as const }
     const parkedAmount = round2(Number(refund.unearnedReversalParkedAmount))
 
     // A release already queued under the refund's own key is the figure that was reversed: finish the clear from it, never re-size
@@ -225,7 +249,7 @@ async function releaseParkedRefund(
     })).find((row) => workSlotStanding(row).slot === 'OCCUPIED')
     if (existing) {
       const queuedDebit = unearnedReversalDebit(existing, settings.unearnedRevenueAccount)
-      if (queuedDebit == null) return { released: false as const, reason: 'the release journal already queued for this refund has no readable lines, so its figure cannot be established' }
+      if (queuedDebit == null) return { released: false as const, reason: 'the release journal already queued for this refund has no readable lines, so its figure cannot be established', kind: 'held' as const }
       const amount = round2(queuedDebit)
       await tx.salesOrderRefund.updateMany({
         where: { id: refundId, unearnedReversalParkedAmount: { not: null } },
@@ -235,7 +259,7 @@ async function releaseParkedRefund(
     }
 
     const balance = await openUnearnedBalance(tx, orderId, refundId, settings)
-    if (balance.kind !== 'ok') return { released: false as const, reason: balance.reason }
+    if (balance.kind !== 'ok') return { released: false as const, reason: balance.reason, kind: 'held' as const }
     const amount = round2(Math.max(0, Math.min(parkedAmount, balance.open)))
 
     if (amount > 0.005) {
@@ -258,7 +282,7 @@ async function releaseParkedRefund(
         },
       })
       if (!(outcome.queued || (outcome.reason != null && SHOWN_SUCCESS_REASONS.has(outcome.reason)))) {
-        return { released: false as const, reason: `the reversal could not be queued (${outcome.reason ?? 'refused'}); it stays parked and confirming again retries it` }
+        return { released: false as const, reason: `the reversal could not be queued (${outcome.reason ?? 'refused'}); it stays parked and confirming again retries it`, kind: 'retry' as const }
       }
     }
     await tx.salesOrderRefund.updateMany({

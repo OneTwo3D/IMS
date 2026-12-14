@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   confirmAssertedUnearnedReversal,
+  isTransientReleaseError,
   releasedUnearnedReversalKey,
   type ReleaseQueueRequest,
 } from '@/lib/domain/sales/refund-unearned-hold'
@@ -179,6 +180,7 @@ test('a second asserted journal on the order keeps the refund parked until it is
   assert.deepEqual(first.released, [])
   assert.equal(first.stillParked.length, 1)
   assert.match(first.stillParked[0].reason, /rev-second/)
+  assert.equal(first.stillParked[0].kind, 'held', 'confirm THAT journal; confirming this one again will not release it')
   assert.equal(queued.length, 0)
   assert.equal(w.refunds[0].unearnedReversalParkedAmount, 70)
   const second = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-second', amount: 30, userId: 'u1' }, deps(w, queued))
@@ -285,3 +287,46 @@ for (const code of ['P2028', 'P2034', 'P1001', 'P1017', '40001', '40P01']) {
     assert.equal(result.failed[0].retryable, true)
   })
 }
+
+// The error shapes Prisma 7.10 + @prisma/adapter-pg really throw (read from adapter-pg's convertDriverError and the client runtime), not synthetic top-level codes.
+const adapterShaped = (prismaCode: string, cause: Record<string, unknown>) => Object.assign(new Error(`Invalid prisma invocation: ${prismaCode}`), { name: 'PrismaClientKnownRequestError', code: prismaCode, meta: { driverAdapterError: { name: 'DriverAdapterError', cause } } })
+
+for (const [label, error] of [
+  ['lock_not_available arriving as P2010 with the SQLSTATE only in meta.driverAdapterError.cause.originalCode', adapterShaped('P2010', { originalCode: '55P03', originalMessage: 'could not obtain lock on row in relation "sales_orders"', kind: 'postgres', code: '55P03', severity: 'ERROR' })],
+  ['the same arriving as P2039', adapterShaped('P2039', { originalCode: '55P03', kind: 'postgres' })],
+  ['a statement timeout (57014) as P2010', adapterShaped('P2010', { originalCode: '57014', kind: 'postgres' })],
+  ['a deadlock mapped to TransactionWriteConflict', adapterShaped('P2034', { originalCode: '40P01', kind: 'TransactionWriteConflict' })],
+  ['P1008 socket timeout', Object.assign(new Error('Operations timed out'), { code: 'P1008' })],
+  ['P2037 too many connections', adapterShaped('P2037', { originalCode: '53300', kind: 'TooManyConnections', cause: 'sorry, too many clients already' })],
+  ['an adapter kind alone (SocketTimeout)', adapterShaped('P1008', { kind: 'SocketTimeout' })],
+  ['the pg-pool acquisition timeout, a plain Error with no code', new Error('timeout exceeded when trying to connect')],
+  ['a transient error wrapped as the cause of another', new Error('release failed', { cause: adapterShaped('P2010', { originalCode: '55P03' }) })],
+] as const) {
+  test(`transient classifier: ${label}`, () => {
+    assert.equal(isTransientReleaseError(error), true)
+  })
+}
+
+for (const [label, error] of [
+  ['a unique violation as P2002', adapterShaped('P2002', { originalCode: '23505', kind: 'UniqueConstraintViolation' })],
+  ['a raw query failure with a syntax error', adapterShaped('P2010', { originalCode: '42601', kind: 'postgres' })],
+  ['a TypeError', new TypeError('x is not a function')],
+  ['a non-error value', 'boom'],
+] as const) {
+  test(`transient classifier: ${label} is NOT transient`, () => {
+    assert.equal(isTransientReleaseError(error), false)
+  })
+}
+
+test('an adapter-shaped lock timeout in a release is retryable end to end and says to confirm again; a non-transient one says to ask support', async () => {
+  for (const [error, retryable, kind] of [[adapterShaped('P2010', { originalCode: '55P03' }), true, 'retry'], [adapterShaped('P2002', { originalCode: '23505' }), false, 'support']] as const) {
+    const w = world()
+    const d = deps(w, [])
+    ;(d.client as unknown as { $transaction: unknown }).$transaction = async () => { throw error }
+    const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, d)
+    assert.ok(result.ok)
+    assert.equal(result.failed[0].retryable, retryable)
+    assert.equal(result.stillParked[0].kind, kind)
+    assert.equal(/confirm again/.test(result.stillParked[0].reason) && !/will not fix/.test(result.stillParked[0].reason), retryable)
+  }
+})

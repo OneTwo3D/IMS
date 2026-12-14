@@ -16,6 +16,7 @@ import {
 } from '@/lib/domain/accounting/journal-verified-in-ledger'
 import { orderIdsOfConfirmedJournal, releaseWithheldFullRefundAllocationReversals, recordReliefDecision, type ReliefOperatorExit, type ReliefOutcome, type WithheldRefundReleaseResult } from '@/lib/domain/sales/refund-allocation-release'
 import { orderIdOfSyncRow, releaseParkedRefundsForOrder, type ReleaseFailure } from '@/lib/domain/sales/refund-unearned-hold'
+import { stillParkedNotice, type StillParkedEntry } from '@/lib/domain/sales/refund-unearned-notice'
 
 type ConfirmAssertedJournalResult =
   | FreshAuthFailureResult
@@ -26,8 +27,8 @@ type ConfirmAssertedJournalResult =
       /** The parked refund reversals this confirmation released (queued once, under their own key). */
       released: Array<{ refundId: string; amount: number }>
       /** Parked refunds that stay parked, and why. */
-      stillParked: Array<{ refundId: string; reason: string }>
-      /** Set when refunds are still parked: tells the operator to confirm again. */
+      stillParked: StillParkedEntry[]
+      /** Set when refunds are still parked: names each with its reason (only a retryable one says to confirm again). */
       notice?: string
     }
 
@@ -85,13 +86,15 @@ export async function confirmAssertedUnearnedReversalAction(input: {
         description: `${session.user.name ?? session.user.email ?? session.user.id} confirmed in the ledger the operator-asserted UNEARNED_REV_REVERSAL ${input.syncLogId} for £${Number(input.amount).toFixed(2)} (an operator assertion; IMS did not read the journal). `
           + (result.released.length > 0
             ? `Released ${result.released.length} parked refund reversal(s): ${result.released.map((entry) => `${entry.refundId} £${entry.amount.toFixed(2)}`).join(', ')}.`
-            : 'No parked refund reversal was waiting on it.'),
+            : result.stillParked.some((entry) => entry.kind !== 'released')
+              ? `${result.stillParked.filter((entry) => entry.kind !== 'released').length} parked refund reversal(s) are still parked and none was released: ${result.stillParked.filter((entry) => entry.kind !== 'released').map((entry) => `${entry.refundId} (${entry.reason})`).join('; ')}.${result.failed.length > 0 ? ' The failures are in the refund_unearned_reversal_release_failed entries.' : ''}`
+              : 'No parked refund reversal was waiting on it.'),
         metadata: { syncLogId: input.syncLogId, released: result.released, stillParked: result.stillParked },
         userId: session.user.id,
       })
     }
     revalidatePath('/sync')
-    return { success: true, alreadyConfirmed: result.alreadyConfirmed, released: result.released, stillParked: result.stillParked, ...(result.stillParked.length > 0 ? { notice: stillParkedNotice(result.stillParked.length) } : {}) }
+    return { success: true, alreadyConfirmed: result.alreadyConfirmed, released: result.released, stillParked: result.stillParked, ...(stillParkedNotice(result.stillParked) ? { notice: stillParkedNotice(result.stillParked) } : {}) }
   } catch (error) {
     const failure = freshAuthFailureResult(error)
     if (failure) return failure
@@ -113,8 +116,8 @@ type VerifyInLedgerResult =
       /** Withheld full refunds that stay withheld, and why. */
       stillWithheld: Array<{ refundId: string; orderId: string; reason: string; operatorExit?: ReliefOperatorExit[] }>
       /** Parked unearned revenue reversals that stay parked (the release failed or could not queue), and why. */
-      stillParkedUnearned: Array<{ refundId: string; orderId: string; reason: string }>
-      /** Set when parked unearned revenue reversals are still parked: tells the operator to confirm again. */
+      stillParkedUnearned: Array<{ refundId: string; orderId: string; reason: string; kind: StillParkedEntry['kind'] }>
+      /** Set when parked unearned revenue reversals are still parked: names each with its reason (only a retryable one says to confirm again). */
       notice?: string
     }
 
@@ -147,7 +150,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
     const syncLogId = String(input?.syncLogId ?? '')
     const observed = input?.observed
     let releasedUnearned: Array<{ refundId: string; amount: number }> = []
-    let stillParkedUnearned: Array<{ refundId: string; orderId: string; reason: string }> = []
+    let stillParkedUnearned: Array<{ refundId: string; orderId: string; reason: string; kind: StillParkedEntry['kind'] }> = []
 
     const result = await confirmJournalVerifiedInLedger(
       {
@@ -190,7 +193,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
         })
         releasedUnearned = parked.released
         await logUnearnedReleaseFailures(parked.failed, session.user.id, userLabel, `confirming sync entry ${syncLogId}`)
-        stillParkedUnearned = parked.stillParked.map((entry) => ({ refundId: entry.refundId, orderId, reason: entry.reason }))
+        stillParkedUnearned = parked.stillParked.map((entry) => ({ refundId: entry.refundId, orderId, reason: entry.reason, kind: entry.kind }))
       }
     }
     // The Allocated Inventory release runs ONLY for a journal confirmed by THIS call (a repeat on an already-confirmed journal releases nothing), only for the
@@ -211,7 +214,7 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
       alreadyConfirmed: result.alreadyConfirmed,
       releasedUnearned,
       releasedAllocation: release.released,
-      ...(stillParkedUnearned.length > 0 ? { notice: stillParkedNotice(stillParkedUnearned.length) } : {}),
+      ...(stillParkedNotice(stillParkedUnearned) ? { notice: stillParkedNotice(stillParkedUnearned) } : {}),
       stillParkedUnearned,
       stillWithheld: [...release.stillWithheld, ...(release.failed ?? []).map((entry) => ({ refundId: entry.refundId, orderId: entry.orderId, reason: RELEASE_FAILED_MESSAGE }))],
     }
@@ -224,10 +227,6 @@ export async function confirmJournalVerifiedInLedgerAction(input: {
 
 /** What the operator sees when a release THREW (a lock or transaction timeout, a database error): never the raw error. */
 const RELEASE_FAILED_MESSAGE = 'The release could not be completed because of a temporary error, and nothing was credited by this attempt. The scheduled re-check tries again every few minutes; if it keeps failing, ask support (the error is in the activity log).'
-
-function stillParkedNotice(count: number): string {
-  return `${count} refund(s) still parked - confirm again`
-}
 
 /** An unearned reversal release that threw: ERROR for an unexpected error, WARNING for a transient one. The operator is not shown the raw error. */
 async function logUnearnedReleaseFailures(failed: ReadonlyArray<ReleaseFailure>, userId: string, userLabel: string, during: string): Promise<void> {
