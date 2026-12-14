@@ -23,6 +23,7 @@ const state = {
   asked: [] as string[],
   wooReads: [] as string[],
   erasedBefore: 0,
+  erasedIds: [] as string[],
   wooReply: (() => ({ data: { email: 'account@shop.test' } })) as (path: string) => { data: unknown; error?: string },
 }
 
@@ -49,7 +50,7 @@ mock.module('@/lib/db', {
       customer: {
         findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)),
         findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
-        count: async () => state.erasedBefore,
+        count: async (a: { where: { id: { in: string[] } } }) => (state.erasedIds.length > 0 ? a.where.id.in.filter((i) => state.erasedIds.includes(i)).length : state.erasedBefore),
       },
       salesOrder: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.orders.filter((o) => (typeof a.where.customerId === 'string' ? o.customerId === a.where.customerId && o.externalCustomerId !== null : a.where.customerId.in.includes(o.customerId))) },
       shoppingCustomerLink: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.wooLinks.filter((l) => (typeof a.where.customerId === 'string' ? l.customerId === a.where.customerId : a.where.customerId.in.includes(l.customerId))) },
@@ -82,6 +83,7 @@ function reset() {
   state.asked = []
   state.wooReads = []
   state.erasedBefore = 0
+  state.erasedIds = []
   state.wooReply = () => ({ data: { email: 'account@shop.test' } })
 }
 
@@ -364,7 +366,7 @@ test('step: the CURRENT Woo account email of a spared record is read (GET only) 
   state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
   spareReq(['spared'])
   assert.equal((await runStep(['c1'])).error, null)
-  assert.deepEqual(state.wooReads, ['/customers/42'], 'read once for the check, cached for the re-check before the send')
+  assert.deepEqual(state.wooReads, ['/customers/42', '/customers/42'], 'read for the check and read AGAIN immediately before the send')
   assert.equal(state.fetchCalls.length, 1)
   assert.equal(state.fetchCalls[0]!.init.method, 'POST')
   // the read fails: refused, nothing sent
@@ -380,7 +382,7 @@ test('step: the CURRENT Woo account email of a spared record is read (GET only) 
   reset()
   state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
   state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
-  state.wooReply = () => ({ data: null, error: 'WC API error: 404 invalid id' })
+  state.wooReply = () => ({ data: null, error: 'WC API error: 404 woocommerce_rest_invalid_id: Invalid resource ID.' })
   spareReq(['spared'])
   assert.equal((await runStep(['c1'])).error, null)
   // no member to send (local only): the shop is not read at all
@@ -397,6 +399,67 @@ test('step: a shared-identity refusal on a resume does not say nothing was erase
   state.erasedBefore = 2
   state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'SHARED@example.com', _count: { shoppingLinks: 1 } }]
   spareReq(['spared'])
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /already erased stay erased/)
+  assert.doesNotMatch(r.error ?? '', /nothing was erased/)
+})
+
+const spared42 = () => {
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  spareReq(['spared'])
+}
+
+test('step: only a 404 with the WooCommerce invalid-id code means the customer is gone; any other 404, a 5xx mentioning 404 or an unreadable 200 refuses the send', async () => {
+  for (const reply of [
+    () => ({ data: null, error: 'WC API error: 404 rest_no_route: No route was found matching the URL and request method.' }),
+    () => ({ data: null, error: 'WC API error: 404 Not Found' }),
+    () => ({ data: null, error: 'WC API error: 502 upstream said 404 woocommerce_rest_invalid_id' }),
+    () => ({ data: { id: 42 } }),
+    () => ({ data: [] }),
+    () => ({ data: { email: null } }),
+  ]) {
+    reset()
+    spared42()
+    state.wooReply = reply
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', /could not be read from the shop/)
+    assert.equal(state.fetchCalls.length, 0, 'nothing sent')
+  }
+  reset()
+  spared42()
+  state.wooReply = () => ({ data: { email: '' } })
+  assert.equal((await runStep(['c1'])).error, null, 'an empty account email is a readable answer')
+})
+
+test('step: the account email is read for EVERY storefront customer id of the spared record, including ids only its orders carry', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  state.orders = [{ customerId: 'spared', customerEmail: 'old@x.test', externalCustomerId: 43 }]
+  spareReq(['spared'])
+  state.wooReply = (path) => ({ data: { email: path.endsWith('/43') ? 'OFFICE@example.com' : 'other@shop.test' } })
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /customer id spared/)
+  assert.ok(state.wooReads.includes('/customers/43'))
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('step: the shop is read again before EACH send (no stale answer across sends)', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'b@two.test', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 0 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  spareReq(['spared'])
+  state.wooReply = () => ({ data: { email: 'account@shop.test' } })
+  assert.equal((await runStep(['c1', 'c2'])).error, null)
+  assert.equal(state.wooReads.length, 3, 'one pre-check read and one fresh read per send')
+})
+
+test('step: the "earlier clicks erased records" wording counts the whole request, not only the records of the extra round', async () => {
+  reset()
+  state.erasedIds = ['m0']
+  state.request = { status: 'PENDING', memberIds: ['m0', 'c1'], excludedMemberIds: ['spared'], memberIdentityKeys: {} }
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'SHARED@example.com', _count: { shoppingLinks: 1 } }]
   const r = await runStep(['c1'])
   assert.match(r.error ?? '', /already erased stay erased/)
   assert.doesNotMatch(r.error ?? '', /nothing was erased/)
