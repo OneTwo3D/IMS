@@ -1,0 +1,1 @@
+- Confirming an asserted unearned-revenue reversal journal: a refund whose release cannot finish (for example a lock wait) now stays parked with a reason, the other parked refunds are still released, and the confirmation is still reported.

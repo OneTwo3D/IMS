@@ -233,3 +233,25 @@ for (const reason of ['not-configured', 'shadowed']) {
     assert.equal(w.refunds[0].unearnedReversalParkedAmount, null)
   })
 }
+
+test('a release that throws (lock wait timeout) leaves that refund parked, the rest are still tried and the confirmation is reported', async () => {
+  const w = world({ refunds: [parkedRefund('refund-1', 40), parkedRefund('refund-2', 30, { createdAt: new Date('2026-12-02T00:00:00Z') })] })
+  const queued: ReleaseQueueRequest[] = []
+  const d = deps(w, queued)
+  const realClient = d.client as unknown as { $transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
+  let calls = 0
+  const original = realClient.$transaction
+  realClient.$transaction = async (fn) => {
+    calls += 1
+    if (calls === 1) throw Object.assign(new Error('Transaction API error: Unable to start a transaction in the given time.'), { code: 'P2028' })
+    return original(fn)
+  }
+  const result = await confirmAssertedUnearnedReversal({ syncLogId: 'rev-prior', amount: 30, userId: 'u1' }, d)
+  assert.ok(result.ok)
+  assert.equal(w.confirmations.length, 1, 'the confirmation committed')
+  assert.deepEqual(result.stillParked.map((entry) => entry.refundId), ['refund-1'])
+  assert.match(result.stillParked[0].reason, /confirm again/)
+  assert.deepEqual(result.released, [{ refundId: 'refund-2', amount: 30 }])
+  assert.equal(w.refunds[0].unearnedReversalParkedAmount, 40)
+  assert.equal(w.refunds[1].unearnedReversalParkedAmount, null)
+})

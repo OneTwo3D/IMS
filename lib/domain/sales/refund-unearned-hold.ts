@@ -156,7 +156,12 @@ export async function releaseParkedRefundsForOrder(
     select: { id: true, unearnedReversalParkedAmount: true },
   })
   for (const refund of parked) {
-    const outcome = await releaseParkedRefund(refund.id, orderId, deps)
+    // One refund's failure (a lock wait past the transaction limits, a dropped connection) must not stop the others, nor hide that the
+    // confirmation itself committed; the refund stays parked and confirming again retries it.
+    const outcome = await releaseParkedRefund(refund.id, orderId, deps).catch((): { released: false; reason: string } => ({
+      released: false,
+      reason: 'could not take the order lock or finish the release in time; it stays parked, confirm again to retry',
+    }))
     if (outcome.released) released.push({ refundId: refund.id, amount: outcome.amount })
     else stillParked.push({ refundId: refund.id, reason: outcome.reason })
   }
