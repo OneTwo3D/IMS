@@ -10,8 +10,10 @@
  * remainder into the current hour), and `finish()` gives back what was not sent.
  *
  * AN INTERRUPTED RUN GIVES BACK TOO: SIGINT, SIGTERM and SIGHUP, an uncaught exception and an unhandled rejection each run `finish()` once and
- * then exit non-zero (130, 143, 129 or 1). A second signal while that is in progress exits at once. SIGKILL cannot be caught: its reservation
- * stays counted until its hour leaves the window (about 25 hours); to give it back by hand run, on the database named in the start-up line:
+ * then exit non-zero (130, 143, 129 or 1). The handlers are installed before the reservation is made. A second signal while that is in progress,
+ * or the 15 s limit, exits at once and prints a warning with the by-hand SQL filled in. Once the give-back has started `beforeRequest()` throws, so
+ * nothing more is sent. SIGKILL cannot be caught: its reservation stays counted until its hour leaves the window (about 25 hours); to give it back
+ * by hand run, on the database named in the start-up line:
  *   UPDATE xero_api_call_budget SET used = GREATEST(used - <n>, 0) WHERE tenant_id = '<tenant>' AND bucket_start = '<bucket>';
  */
 
@@ -53,6 +55,9 @@ export function describeDatabaseTarget(url: string | undefined): string {
   } catch { return '(DATABASE_URL could not be read as a URL)' }
 }
 
+/** What the interrupt handlers act on. Filled in step by step, so they cope with "nothing reserved yet" and "reserve in flight". */
+const shared: { pending: Promise<unknown> | null; finish: (() => Promise<void>) | null; warn: (() => void) | null; stopping: boolean } = { pending: null, finish: null, warn: null, stopping: false }
+
 /** Reserve `maxCalls` from the shared Xero count for `tenantId`, or throw the plain refusal (nothing sent). */
 export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number, options: ScriptBudgetOptions = {}): Promise<ScriptXeroBudget> {
   const log = options.log ?? ((line: string) => console.log(line))
@@ -63,50 +68,83 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
   const limitSource = options.limit !== undefined || process.env[XERO_SHARED_DAY_BUDGET_ENV] ? 'from the environment' : `default; ${XERO_SHARED_DAY_BUDGET_ENV} is not set in this shell`
   log(`Shared Xero call count: reserving ${maxCalls} calls in database ${options.open === undefined ? describeDatabaseTarget(process.env.DATABASE_URL) : '(injected)'} against a day budget of ${limit} (${limitSource}). It must be the database and budget the services use.`)
   const budget = createXeroRunBudget(maxCalls, { open, limit })
-  let refusal: string | null
-  try {
-    const connection = await open()
-    try { refusal = await budget.reserve(connection.client, tenantId) } finally { await connection.close().catch(() => undefined) }
-  } catch {
-    refusal = `Refused: the shared Xero daily call count could not be reached, so the room for this script's ${maxCalls} calls is unknown. No Xero request was made.`
+  let stopped = false
+  let confirmed = false
+  let finishing: Promise<void> | null = null
+  const warn = () => {
+    if (confirmed) return
+    const r = budget.releasing()
+    console.error(r !== null
+      ? `WARNING: the unused part of the Xero reservation was NOT confirmed given back. To give it back by hand: UPDATE xero_api_call_budget SET used = GREATEST(used - ${r.count}, 0) WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}';`
+      : `WARNING: a reservation of up to ${maxCalls} Xero calls for tenant ${tenantId} may still be counted (not given back). Find its bucket with: SELECT bucket_start, used FROM xero_api_call_budget WHERE tenant_id = '${tenantId}' ORDER BY bucket_start DESC LIMIT 3; and lower the newest by the calls that were not sent.`)
   }
+  const finish = (): Promise<void> => {
+    stopped = true // set first: nothing more is sent once the give-back has started
+    finishing ??= budget.releaseUnused(open).then(
+      (report) => {
+        if (report === null) { confirmed = true; return }
+        confirmed = report.ok
+        if (report.ok) console.error(`Gave back ${report.count} unused Xero calls (bucket ${report.bucketStart}).`)
+        else warn()
+      },
+      () => { warn() },
+    )
+    return finishing
+  }
+  if (options.handleInterrupts !== false) installInterruptHandlers()
+  const reserving = (async () => {
+    let refusal: string | null
+    try {
+      const connection = await open()
+      try { refusal = await budget.reserve(connection.client, tenantId) } finally { await connection.close().catch(() => undefined) }
+    } catch {
+      refusal = `Refused: the shared Xero daily call count could not be reached, so the room for this script's ${maxCalls} calls is unknown. No Xero request was made.`
+    }
+    return refusal
+  })()
+  shared.pending = reserving
+  const refusal = await reserving
+  shared.pending = null
   if (refusal !== null) throw new Error(`${refusal} (lower --max-calls to fit, or run when the count has room)`)
   const gate = budget.capPort({ async get() { return { ok: true, status: 200, body: {} } } })
   let sent = 0
-  let finishing: Promise<void> | null = null
-  const finish = (): Promise<void> => {
-    finishing ??= budget.releaseUnused(open).catch(() => undefined)
-    return finishing
-  }
-  const handle: ScriptXeroBudget = {
+  shared.finish = finish
+  shared.warn = warn
+  return {
     async beforeRequest() {
+      if (stopped || shared.stopping) throw new Error('Refused: the run is stopping and the Xero reservation is being given back. Nothing more is sent.')
       const r = await gate.get('Organisation', {})
       if (!r.ok) throw new Error('Refused: the shared Xero call reservation is spent or could not be moved into the current hour. Nothing more was sent.')
+      if (stopped || shared.stopping) throw new Error('Refused: the run is stopping and the Xero reservation is being given back. Nothing more is sent.')
       sent += 1
     },
     remaining: () => maxCalls - sent,
     finish,
   }
-  if (options.handleInterrupts !== false) installInterruptHandlers(finish)
-  return handle
 }
 
 let installed = false
-function installInterruptHandlers(finish: () => Promise<void>): void {
+function installInterruptHandlers(): void {
   if (installed) return
   installed = true
   let exiting = false
-  const bail = (code: number, why: string) => {
-    if (exiting) { process.exit(code) } // a second signal while giving back: stop now
+  const bail = (code: number, why: string, isSignal: boolean) => {
+    if (exiting) {
+      // a second SIGNAL while giving back: stop now, and say what may still be held. A follow-on error from the run being stopped is only noise.
+      if (isSignal) { shared.warn?.(); process.exit(code) }
+      return
+    }
     exiting = true
+    shared.stopping = true
     console.error(`\n${why}: giving back the unused part of the Xero reservation before exiting.`)
-    const timer = setTimeout(() => process.exit(code), 15_000)
+    const timer = setTimeout(() => { shared.warn?.(); process.exit(code) }, 15_000)
     timer.unref()
-    void finish().finally(() => process.exit(code))
+    // A reservation still being made is waited for (it may commit), then given back.
+    void (shared.pending ?? Promise.resolve()).catch(() => undefined).then(() => shared.finish?.()).finally(() => process.exit(code))
   }
-  process.on('SIGINT', () => bail(130, 'Interrupted (SIGINT)'))
-  process.on('SIGTERM', () => bail(143, 'Terminated (SIGTERM)'))
-  process.on('SIGHUP', () => bail(129, 'Hung up (SIGHUP)'))
-  process.on('uncaughtException', (e) => { console.error(`\nUncaught exception: ${e instanceof Error ? e.message : String(e)}`); bail(1, 'Failed') })
-  process.on('unhandledRejection', (e) => { console.error(`\nUnhandled rejection: ${e instanceof Error ? e.message : String(e)}`); bail(1, 'Failed') })
+  process.on('SIGINT', () => bail(130, 'Interrupted (SIGINT)', true))
+  process.on('SIGTERM', () => bail(143, 'Terminated (SIGTERM)', true))
+  process.on('SIGHUP', () => bail(129, 'Hung up (SIGHUP)', true))
+  process.on('uncaughtException', (e) => { console.error(`\nUncaught exception: ${e instanceof Error ? e.message : String(e)}`); bail(1, 'Failed', false) })
+  process.on('unhandledRejection', (e) => { console.error(`\nUnhandled rejection: ${e instanceof Error ? e.message : String(e)}`); bail(1, 'Failed', false) })
 }

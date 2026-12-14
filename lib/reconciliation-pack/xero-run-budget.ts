@@ -29,9 +29,13 @@ export type XeroRunBudget = {
   capPort(inner: XeroGetPort): XeroGetPort
   /** Reserve the whole cap on `client`. Returns null when reserved, otherwise the plain refusal to print. Makes no request. */
   reserve(client: SharedBudgetConnection, tenantId: string): Promise<string | null>
-  /** Give back what was reserved and not sent, on a connection of its own. Never throws. */
-  releaseUnused(open: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>): Promise<void>
+  /** Give back what was reserved and not sent, on a connection of its own. Never throws. Resolves to what it tried to give back and whether the database confirmed it (null: nothing was held or nothing was unused). */
+  releaseUnused(open: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>): Promise<ReleaseReport | null>
+  /** What a give-back that has started is giving back (set before it awaits anything), so a caller that stops waiting can still say what to undo by hand. Null before one starts. */
+  releasing(): { tenantId: string; bucketStart: string; count: number } | null
 }
+
+export type ReleaseReport = { tenantId: string; bucketStart: string; count: number; ok: boolean }
 
 const HOUR_MS = 3_600_000
 /**
@@ -56,6 +60,7 @@ export function createXeroRunBudget(
 ): XeroRunBudget {
   let sent = 0
   let held: { tenantId: string; slot: SharedBudgetSlot; count: number } | null = null
+  let releasing: { tenantId: string; bucketStart: string; count: number } | null = null
   return {
     cap,
     capPort(inner) {
@@ -87,16 +92,20 @@ export function createXeroRunBudget(
       }
       return `Xero reads refused: this run reserves its worst case of ${cap} Xero calls from the shared daily count, which has ${result.remaining} of ${result.limit} left (${result.used} used in the rolling 24 hours). No Xero request was made; run again once the count has room, or select fewer items.`
     },
+    releasing: () => releasing,
     async releaseUnused(open) {
       const reservation = held
-      if (reservation === null) return
+      if (reservation === null) return null
       held = null
       const unused = reservation.count - sent
-      if (unused < 1) return
+      if (unused < 1) return null
+      releasing = { tenantId: reservation.tenantId, bucketStart: reservation.slot.bucketStart, count: unused }
+      let ok = false
       try {
         const connection = await open()
-        try { await releaseSharedXeroCallsOnConnection(connection.client, reservation.tenantId, reservation.slot, unused) } finally { await connection.close().catch(() => undefined) }
-      } catch { /* over-counted, which is safe */ }
+        try { ok = await releaseSharedXeroCallsOnConnection(connection.client, reservation.tenantId, reservation.slot, unused) } finally { await connection.close().catch(() => undefined) }
+      } catch { ok = false /* over-counted, which is safe */ }
+      return { ...releasing, ok }
     },
   }
 }

@@ -227,8 +227,8 @@ export async function reserveSharedXeroCallsOnConnection(
  * Give back `count` slots of a bulk reservation that were never used, from exactly the bucket they were taken from. Best effort and never
  * throws: a failed release only over-counts, which is the safe direction. Never takes the bucket below zero.
  */
-export async function releaseSharedXeroCallsOnConnection(client: SharedBudgetConnection, tenantId: string, slot: SharedBudgetSlot, count: number): Promise<void> {
-  if (!Number.isInteger(count) || count < 1) return
+export async function releaseSharedXeroCallsOnConnection(client: SharedBudgetConnection, tenantId: string, slot: SharedBudgetSlot, count: number): Promise<boolean> {
+  if (!Number.isInteger(count) || count < 1) return true
   let open = false
   try {
     await client.query('BEGIN')
@@ -238,8 +238,10 @@ export async function releaseSharedXeroCallsOnConnection(client: SharedBudgetCon
     await client.query(`UPDATE "xero_api_call_budget" SET "used" = GREATEST("used" - $3::int, 0) WHERE "tenant_id" = $1 AND "bucket_start" = $2::timestamp`, [tenantId, slot.bucketStart, count])
     await client.query('COMMIT')
     open = false
+    return true
   } catch {
     if (open) { try { await client.query('ROLLBACK') } catch { /* over-counted, which is safe */ } }
+    return false
   }
 }
 

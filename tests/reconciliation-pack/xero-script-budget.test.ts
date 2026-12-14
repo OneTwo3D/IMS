@@ -73,7 +73,7 @@ test('the start-up line names the database host and name and the day budget, nev
 })
 
 const child = path.resolve('tests/reconciliation-pack/fixtures/xero-script-budget-child.ts')
-async function interrupt(mode: 'wait' | 'throw', signal: NodeJS.Signals | null) {
+async function interrupt(mode: 'wait' | 'throw' | 'during', signal: NodeJS.Signals | null) {
   const dir = mkdtempSync(path.join(tmpdir(), 'xsb-'))
   const log = path.join(dir, 'statements.log')
   const proc = spawn(process.execPath, ['--import', 'tsx', child], { env: { ...process.env, BUDGET_LOG: log, CHILD_MODE: mode }, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -100,4 +100,75 @@ test('an interrupted script gives its unused reservation back and exits non-zero
   const thrown = await interrupt('throw', null)
   assert.equal(thrown.code, 1)
   assert.match(thrown.log, /GREATEST/)
+})
+
+test('once the give-back has started, beforeRequest throws so nothing more is sent; a failed give-back says so, with the SQL filled in', async () => {
+  const r = rig()
+  const budget = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: r.open })
+  await budget.beforeRequest()
+  const finishing = budget.finish()
+  await assert.rejects(budget.beforeRequest(), /being given back/)
+  await finishing
+  assert.equal(r.used(), 1, 'nothing was sent after the give-back began; 9 given back')
+
+  const bad = rig({ failOn: /GREATEST/ })
+  const b2 = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: bad.open })
+  const seen: string[] = []
+  const orig = console.error
+  console.error = (...a: unknown[]) => { seen.push(a.join(' ')) }
+  try { await b2.finish() } finally { console.error = orig }
+  assert.match(seen.join('\n'), /NOT confirmed given back.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
+  const ok = rig()
+  const b3 = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: ok.open })
+  const seen3: string[] = []
+  console.error = (...a: unknown[]) => { seen3.push(a.join(' ')) }
+  try { await b3.finish() } finally { console.error = orig }
+  assert.match(seen3.join('\n'), /Gave back 10 unused Xero calls/)
+})
+
+test('a signal while the reservation is still being made waits for it and gives it back', async () => {
+  const { code, log } = await interrupt('during', 'SIGTERM')
+  assert.equal(code, 143)
+  assert.match(log, /"values":\["tenant-1","[^"]+",50\]/, 'all 50 given back: none were sent')
+})
+
+async function runAsk(opts: { tty: boolean; input?: string | null; send?: string }) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'xsb-'))
+  const log = path.join(dir, 'statements.log')
+  try {
+    const env = { ...process.env, BUDGET_LOG: log, CHILD_MODE: 'ask' }
+    const cmd = [process.execPath, '--import', 'tsx', child]
+    const proc = opts.tty
+      ? spawn('script', ['-qec', cmd.map((c) => `'${c}'`).join(' '), '/dev/null'], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+      : spawn(cmd[0]!, cmd.slice(1), { env, stdio: [opts.input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
+    let out = ''
+    proc.stdout!.on('data', (d) => { out += String(d) })
+    proc.stderr!.on('data', (d) => { out += String(d) })
+    const exited = new Promise<number | null>((resolve) => proc.on('exit', (c) => resolve(c)))
+    if (opts.tty) {
+      await new Promise<void>((resolve) => { const t = setInterval(() => { if (out.includes('READY')) { clearInterval(t); resolve() } }, 20) })
+      proc.stdin!.write(opts.send ?? '\x03')
+    }
+    const timeout = setTimeout(() => proc.kill('SIGKILL'), 20_000)
+    const code = await exited
+    clearTimeout(timeout)
+    return { code, out, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('the partial prompt: no terminal refuses without prompting; Ctrl-C at the terminal prompt gives the reservation back and exits non-zero', async (t) => {
+  const none = await runAsk({ tty: false, input: null })
+  assert.equal(none.code, 1)
+  assert.match(none.out, /not a terminal/)
+  assert.match(none.log, /GREATEST/, 'stdin </dev/null: the reservation was given back')
+  const hasScript = spawn('script', ['--version']).on('error', () => undefined)
+  const ok = await new Promise<boolean>((resolve) => { hasScript.on('exit', (c) => resolve(c === 0)); hasScript.on('error', () => resolve(false)) })
+  if (!ok) { t.diagnostic('script(1) not available; the terminal case was skipped'); return }
+  const ctrlC = await runAsk({ tty: true, send: '\x03' })
+  assert.notEqual(ctrlC.code, 0, ctrlC.out)
+  assert.match(ctrlC.out, /interrupted at the prompt/)
+  assert.match(ctrlC.log, /"values":\["tenant-1","[^"]+",47\]/, 'Ctrl-C at the prompt: 47 given back')
+  const eof = await runAsk({ tty: true, send: '\x04' })
+  assert.notEqual(eof.code, 0, eof.out)
+  assert.match(eof.log, /GREATEST/)
 })

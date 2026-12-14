@@ -37,12 +37,14 @@
  *   node_modules/.bin/tsx scripts/remove-xero-live-e2e-footprint.ts              # dry run
  *   node_modules/.bin/tsx scripts/remove-xero-live-e2e-footprint.ts --apply      # writes
  *   ... --steps 1,2,3        run only some phases (default: all)
+ *   ... --allow-partial      with --apply: accept a run whose writes do not all fit --max-calls (needed when stdin is not a terminal)
  */
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { createDecipheriv, randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { Client } from 'pg'
+import { askOnce } from './lib/ask-once.ts'
 import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
 import { guardedExternalFetch } from '@/lib/security/guarded-external-fetch'
 
@@ -401,7 +403,11 @@ async function main() {
     if (planned > room) {
       console.log(`The reservation will run out partway through (--max-calls ${MAX_CALLS}). A partial run leaves some allocations or credit notes done and their invoices not yet voided; it is safe to re-run.`)
       console.log('Better: run fewer steps at a time (--steps) or raise --max-calls if the shared day count has room.')
-      const answer = await new Promise<string>((resolve) => sharedStdin().question('Continue with a partial run anyway? Type "partial" to continue: ', resolve))
+      // Never prompt where nobody can answer: a closed or silent stdin would hang or exit without giving the reservation back.
+      if (!process.stdin.isTTY && !process.argv.includes('--allow-partial')) {
+        throw new Error('Stopped before the first write: the planned writes do not fit the reservation, and stdin is not a terminal so there is nobody to confirm a partial run. Run fewer --steps, raise --max-calls, or pass --allow-partial to accept a partial run (it is safe to re-run).')
+      }
+      const answer = process.argv.includes('--allow-partial') ? 'partial' : await askOnce('Continue with a partial run anyway? Type "partial" to continue: ')
       if (answer.trim() !== 'partial') throw new Error('Stopped before the first write: the planned writes do not fit the reservation.')
     }
   }
@@ -508,7 +514,7 @@ main().then(
   () => budget?.finish(),
   async (e) => {
     console.error(`\nFAILED: ${e.message}`)
-    if (APPLY) { printSummary(true); console.error('Some writes may have been made before the failure. Re-run to finish: it re-reads Xero and skips documents that are already voided.') }
+    if (APPLY && (Object.entries(stats).some(([k, v]) => k !== 'skipped' && v > 0) || failures.length > 0)) { printSummary(true); console.error('Some writes may have been made before the failure. Re-run to finish: it re-reads Xero and skips documents that are already voided.') }
     await budget?.finish()
     process.exit(1)
   },
