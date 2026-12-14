@@ -50,14 +50,29 @@ async function withEnv<T>(values: Record<string, string>, fn: () => Promise<T>):
 const monthsAgo = (months: number) => new Date(Date.now() - months * 30.5 * 24 * 3600 * 1000)
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
 
+/**
+ * Refuses (throws, before any write) unless the connected database is stamped disposable FOR ITS OWN NAME and declared in IMS_CONCURRENCY_SCRATCH_DB, the
+ * same two facts the concurrency tier requires (tests/concurrency/scratch-database-guard.ts). The tier's data probe ("no application rows") is NOT applied:
+ * the other files of this tier have already written users and settings into the shared test database by the time this one runs.
+ */
+async function assertDisposableDatabase(db: { $queryRaw: (query: TemplateStringsArray) => Promise<unknown> }) {
+  const { ALWAYS_REFUSED_DATABASE, SCRATCH_DATABASE_OPT_IN_ENV, expectedScratchDatabaseMarker } = await import('../concurrency/scratch-database-guard.ts')
+  const rows = (await db.$queryRaw`SELECT current_database() AS name, shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname = current_database()`) as Array<{ name: string; comment: string | null }>
+  const { name, comment } = rows[0] ?? { name: '', comment: null }
+  const refuse = (why: string) => {
+    throw new Error(`REFUSING to run tests/db/outbound-shadow-retention.test.ts against "${name}": ${why}. It runs the whole-table shadow compaction and seeds every writer confirmation; use a scratch database: npm run db:stamp-scratch -- <name>, then ${SCRATCH_DATABASE_OPT_IN_ENV}=<name>.`)
+  }
+  if (!name || ALWAYS_REFUSED_DATABASE.test(name)) refuse('the name is on the always-refused list')
+  if (process.env[SCRATCH_DATABASE_OPT_IN_ENV] !== name) refuse(`${SCRATCH_DATABASE_OPT_IN_ENV} does not name it`)
+  if (comment !== expectedScratchDatabaseMarker(name)) refuse('it carries no disposable stamp for its own name')
+}
+
 async function load() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
-  // Before the application pool is created and before any write: refuses (throws) unless the database is stamped disposable and declared.
-  const { assertScratchDatabaseBeforeAnyWrite } = await import('../concurrency/scratch-database-guard.ts')
-  await assertScratchDatabaseBeforeAnyWrite()
   const { db } = await import('../../lib/db/index.ts')
+  await assertDisposableDatabase(db)
   const retention = await import('../../lib/domain/outbound-shadow/retention.ts')
   const { findShadowOfWork } = await import('../../lib/domain/outbound-shadow/record.ts')
   const { payloadDigest } = await import('../../lib/domain/outbound-shadow/digest.ts')

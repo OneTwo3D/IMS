@@ -140,7 +140,7 @@ npm run test:concurrency   # RUN_DB_CONCURRENCY_TESTS=1                         
 npm run test:db            # scripts/run-db-tier.mjs: tests/db/** + the skip census (RUN_/REQUIRE_DB_RETENTION_TESTS=1)
 ```
 
-`tests/db/outbound-shadow-retention.test.ts` refuses to run (it throws on load of its first test) unless the connected database is stamped disposable and declared, exactly as the concurrency tier requires: `npm run db:stamp-scratch -- <name>` after migrating, then `IMS_CONCURRENCY_SCRATCH_DB=<name> npm run test:db`. It runs the whole-table shadow compaction (which clears the live-since stamp of every destination that is not live under the test environment) and seeds every writer confirmation, neither of which can be scoped to its probe rows. CI stamps `ims_ci` for the job.
+`tests/db/outbound-shadow-retention.test.ts` refuses to run (it throws on load of its first test) unless the connected database carries the disposable stamp for its own name and is declared (the concurrency tier's two facts; not its empty-database probe, because the other files of this tier have already written rows): `npm run db:stamp-scratch -- <name>` after migrating, then `IMS_CONCURRENCY_SCRATCH_DB=<name> npm run test:db`. It runs the whole-table shadow compaction (which clears the live-since stamp of every destination that is not live under the test environment) and seeds every writer confirmation, neither of which can be scoped to its probe rows. CI stamps `ims_ci` for the job.
 
 `npm run test:db` also runs ONE FILE AT A TIME (`--test-concurrency=1`). The files in `tests/db/` share
 one database and several mutate rows no file owns (the `settings` plugin and account-mapping rows, tax rates,
