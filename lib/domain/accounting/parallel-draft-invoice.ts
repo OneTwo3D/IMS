@@ -71,6 +71,19 @@ export function collectOwnDraftDocumentIds(siblings: ReadonlyArray<{ externalTra
 }
 
 /**
+ * The numbers an order's own DRAFT rows set out to post under (`attemptedInvoiceNumber`), whether or not a document id was ever recorded and whatever the row's status (a
+ * cancelled or retired row whose post may have landed leaves exactly this trace). ONLY stamped draft rows count. With the holder's Reference equal to the order's, such a number
+ * proves a DRAFT holder is this order's own stray draft; it is never proof on its own.
+ */
+export function collectOwnDraftAttemptedNumbers(siblings: ReadonlyArray<{ attemptedInvoiceNumber?: string | null; payload?: unknown }>): string[] {
+  const numbers = siblings
+    .filter((row) => isParallelDraftSyncRow(row))
+    .map((row) => row.attemptedInvoiceNumber?.trim() ?? '')
+    .filter((n) => n !== '')
+  return [...new Set(numbers)]
+}
+
+/**
  * Is this payload an IMS parallel-phase DRAFT sales invoice that may be SENT? All three must hold: the stamp, the draft posting mode, and a number that is the stamped
  * prefix followed by the stamped source number. A payload that says one thing and carries another is not one, and so is never exempted from the hold.
  */

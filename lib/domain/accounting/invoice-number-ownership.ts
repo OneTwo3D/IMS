@@ -289,7 +289,7 @@ function decideDraftNumberPost(params: {
   lookup: InvoiceNumberLookup
   attemptedInvoiceNumber?: string | null
   orderLabel: string
-  draftOwnership?: { ownDocumentIds?: readonly string[]; reference?: string | null }
+  draftOwnership?: { ownDocumentIds?: readonly string[]; ownAttemptedNumbers?: readonly string[]; reference?: string | null }
 }): InvoiceNumberPostDecision {
   const invoiceNumber = params.invoiceNumber
   const label = params.orderLabel
@@ -320,7 +320,9 @@ function decideDraftNumberPost(params: {
   const ownIds = params.draftOwnership?.ownDocumentIds ?? []
   const byRecordedId = ownIds.includes(holder.invoiceId)
   const orderReference = params.draftOwnership?.reference?.trim() || null
-  const byLostResponse = (params.attemptedInvoiceNumber?.trim() || null) === invoiceNumber && orderReference !== null && (holder.reference?.trim() || null) === orderReference
+  // the number this row, or a cancelled / retired / earlier draft row of the same order, set out to post under (a worker that died mid-post leaves a draft with no recorded id)
+  const attemptedHere = (params.attemptedInvoiceNumber?.trim() || null) === invoiceNumber || (params.draftOwnership?.ownAttemptedNumbers ?? []).includes(invoiceNumber)
+  const byLostResponse = attemptedHere && orderReference !== null && (holder.reference?.trim() || null) === orderReference
   if (holder.status.toUpperCase() === 'DRAFT' && (byRecordedId || byLostResponse)) {
     return { post: true, basis: 'own-document', claimedInvoiceId: holder.invoiceId, answeredByTenantId }
   }
@@ -371,10 +373,11 @@ export function decideInvoiceNumberPost(params: {
    *   - `ownDocumentIds`: the ledger ids that draft rows of this same order recorded when their post succeeded (a retired or earlier draft row's document: the route for a second
    *     draft row of the order, which would otherwise be refused for ever);
    *   - or the row's own earlier attempt under this number (`attemptedInvoiceNumber`) AND the holder's Reference equal to this order's reference (`reference`): the lost-response case,
-   *     where the document was created but its id never recorded.
+   *     where the document was created but its id never recorded. `ownAttemptedNumbers` extends "this row's own earlier attempt" to the attempts of this order's other draft rows
+   *     (a cancelled or retired row whose post may have landed), so a stray draft they left can be adopted by the order's next draft row; the Reference match is still required.
    * A DRAFT someone made manually, or another order's draft, carries neither and is refused.
    */
-  draftOwnership?: { ownDocumentIds?: readonly string[]; reference?: string | null }
+  draftOwnership?: { ownDocumentIds?: readonly string[]; ownAttemptedNumbers?: readonly string[]; reference?: string | null }
 }): InvoiceNumberPostDecision {
   const invoiceNumber = params.invoiceNumber?.trim()
   if (params.draft) return decideDraftNumberPost({ ...params, invoiceNumber })

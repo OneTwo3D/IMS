@@ -21,6 +21,8 @@ import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/ou
  * Only rows that never recorded a document id are touched. A row with a recorded attempt may have created a draft in Xero: it is retired just the same
  * (nothing is owed), but its sentence says the outcome is unknown and that a stray DRAFT may exist in Xero, and its outbox job is not recorded as proof of "never sent".
  *
+ * The switch is re-read before each row, so a switch turned back ON during a batch stops the sweep at once (a row not yet reached is never cancelled as "switched off").
+ *
  * Cost with the switch OFF and nothing to retire: at most one settings read and one indexed-by-status query per throttle window ({@link SWEEP_MIN_INTERVAL_MS}).
  */
 export const SWEEP_MIN_INTERVAL_MS = 5 * 60_000
@@ -66,7 +68,13 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
   if (drafts.length === 0) return { skipped: 'none', retired: 0 }
   const orders = new Set<string>()
   let retired = 0
+  const readSwitchOn = options.switchOn ?? isParallelDraftInvoiceEnabled
   for (const row of drafts) {
+    // The switch is re-read before EVERY row: an OFF -> ON flip part-way through the batch must not cancel the rows not yet claimed ("switched off before it was sent" would be untrue).
+    // A read that fails, or that says ON, stops the loop; the rows left are picked up by a later sweep.
+    let onNow: boolean
+    try { onNow = await readSwitchOn() } catch { break }
+    if (onNow) break
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
     const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0

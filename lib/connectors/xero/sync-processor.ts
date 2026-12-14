@@ -91,7 +91,7 @@ import { lockOrderForRow, recomputeInvoicingStateForRow } from '@/lib/domain/sal
 import { readClaimedSyncLogOriginRecord } from '@/lib/domain/accounting/claimed-sync-payload'
 import { CREATE_DISPATCH_REPLAY_MARGIN_MS, decideCreateDispatchRelease, describeCreateDispatchNotSent, planCreateDispatch, readCreateDispatchAge, type CreateDispatchAge, type CreateDispatchFenceWrite } from '@/lib/domain/accounting/create-dispatch-record'
 import { XERO_IDEMPOTENCY_KEY_RETENTION_MS } from '@/lib/domain/accounting/idempotency-retention'
-import { collectOwnDraftDocumentIds, isParallelDraftPayload, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
+import { collectOwnDraftAttemptedNumbers, collectOwnDraftDocumentIds, isParallelDraftPayload, isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { decideInvoiceNumberPost, xeroInvoiceNumberIdentity } from '@/lib/domain/accounting/invoice-number-ownership'
 import { lookupXeroInvoiceNumberClaim } from './invoice-number-claim'
@@ -6435,17 +6435,18 @@ async function guardSalesInvoiceNumberOwnership(
   // A parallel-phase DRAFT is adopted (updated in place) only with proof that the holder is this order's own draft: the ledger ids that draft rows of THIS order recorded (a retired or
   // earlier draft row's document), and the order's reference for the lost-response case. An unreadable record refuses (fails closed), like every read above.
   const isDraftRow = isParallelDraftSyncRow({ payload })
-  let draftOwnership: { ownDocumentIds: string[]; reference: string | null } | undefined
+  let draftOwnership: { ownDocumentIds: string[]; ownAttemptedNumbers: string[]; reference: string | null } | undefined
   if (isDraftRow) {
     try {
       const siblings = referenceType === 'SalesOrder'
         ? await db.accountingSyncLog.findMany({
-            where: { connector: XERO_CONNECTOR, type: 'SALES_INVOICE', referenceType, referenceId, externalTransactionId: { not: null } },
-            select: { externalTransactionId: true, payload: true },
+            where: { connector: XERO_CONNECTOR, type: 'SALES_INVOICE', referenceType, referenceId },
+            select: { externalTransactionId: true, attemptedInvoiceNumber: true, payload: true },
           })
         : []
       draftOwnership = {
         ownDocumentIds: collectOwnDraftDocumentIds(siblings),
+        ownAttemptedNumbers: collectOwnDraftAttemptedNumbers(siblings),
         reference: typeof payload.reference === 'string' ? payload.reference : null,
       }
     } catch (error) {
