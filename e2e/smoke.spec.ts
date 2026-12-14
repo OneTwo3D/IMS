@@ -4,7 +4,7 @@ test.describe('authenticated smoke', () => {
   test('loads dashboard shell', async ({ page }) => {
     await page.goto('/dashboard')
     await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Inventory' })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Inventory', exact: true })).toBeVisible()
   })
 
   test('loads inventory page', async ({ page }) => {

@@ -67,7 +67,7 @@ test.describe('backup and notification workflows', () => {
     expect(seedResponse.ok()).toBeTruthy()
 
     await page.goto('/dashboard')
-    const badge = page.locator('button[aria-label="Notifications"] > span')
+    const badge = page.locator('button[aria-label^="Notifications"] > span')
     await expect(badge).toHaveText(/\d+/)
     await page.getByRole('button', { name: 'Notifications' }).click()
 

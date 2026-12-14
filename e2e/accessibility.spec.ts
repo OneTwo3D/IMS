@@ -2,21 +2,15 @@ import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
 
 // Accessibility smoke (docs/ui-guidelines.md): axe over the main pages, failing on serious and critical violations.
-// `known` on each page is the committed baseline of rule ids that already fail on a page. Shrink it as screens are fixed;
-// never add to it. A rule not listed here for that page fails the run.
+// `known` (optional, empty today) is where a rule id that already fails on a page would be baselined. Shrink it, never add to it:
+// a rule not listed for that page fails the run.
 const PAGES: Array<{ name: string; path: string; known?: string[] }> = [
-  { name: 'dashboard', path: '/dashboard',
-    known: ['label-content-name-mismatch', 'select-name'] },
-  { name: 'products', path: '/inventory',
-    known: ['label-content-name-mismatch', 'link-in-text-block'] },
-  { name: 'sales orders', path: '/sales',
-    known: ['label-content-name-mismatch'] },
-  { name: 'purchase orders', path: '/purchase-orders',
-    known: ['label-content-name-mismatch'] },
-  { name: 'integrations', path: '/sync',
-    known: ['label-content-name-mismatch'] },
-  { name: 'settings', path: '/settings/company',
-    known: ['button-name', 'label-content-name-mismatch', 'label', 'select-name'] },
+  { name: 'dashboard', path: '/dashboard' },
+  { name: 'products', path: '/inventory' },
+  { name: 'sales orders', path: '/sales' },
+  { name: 'purchase orders', path: '/purchase-orders' },
+  { name: 'integrations', path: '/sync' },
+  { name: 'settings', path: '/settings/company' },
 ]
 
 for (const page of PAGES) {

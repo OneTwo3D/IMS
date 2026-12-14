@@ -10,16 +10,19 @@ import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { BaseCurrencyProvider } from '@/components/providers/base-currency-provider'
 import { TimeZoneProvider } from '@/components/providers/timezone-provider'
 import { DEFAULT_TIMEZONE } from '@/lib/format-datetime'
+import { getNeedsAttentionView } from '@/app/actions/needs-attention'
+import { getShellStatusSummary } from '@/lib/shell/status-summary'
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const session = await requireAuth()
 
   if (session.user.totpEnabled && !session.user.totpVerified) redirect('/2fa')
 
-  const [org, pluginState, baseCurrency] = await Promise.all([
+  const [org, pluginState, baseCurrency, statusSummary] = await Promise.all([
     db.organisation.findFirst({ select: { name: true, logoUrl: true, timezone: true } }),
     getIntegrationPluginState(),
     getBaseCurrencyDisplay(),
+    getShellStatusSummary(session.user.role, async () => (await getNeedsAttentionView()).total).catch(() => ({ needsAction: null, warnings: null, inProgress: null })),
   ])
 
   return (
@@ -35,6 +38,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
         shoppingIntegrationEnabled={pluginState.woocommerce}
         accountingIntegrationEnabled={ACCOUNTING_CONNECTORS.some((connector) => pluginState[connector.id])}
         wmsIntegrationEnabled={isIntegrationModuleVisible('wms', pluginState)}
+        statusSummary={statusSummary}
       >
         {children}
       </DashboardShell>

@@ -299,6 +299,12 @@
   outline-offset: 2px;
 }
 
+/* Sidebar toggled off: hidden completely (no icon rail, removed from the tab order); content takes the full width.
+   The attribute is set before first paint by the inline script in app/layout.tsx and kept in localStorage. */
+html[data-sidebar='collapsed'] .app-sidebar-slot {
+  display: none;
+}
+
 /* Numbers in tables and totals: tabular figures, right aligned (use on <td>/<th> of money and quantity columns). */
 .num {
   font-variant-numeric: tabular-nums;

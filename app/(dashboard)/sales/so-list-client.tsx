@@ -485,7 +485,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
           </DropdownMenuContent>
         </DropdownMenu>
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="h-8 text-xs" aria-label="Filter by invoicing" />}>
+          <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="h-8 text-xs" />}>
             <Filter className="h-3.5 w-3.5 mr-1.5" />
             {invoicingFilters.size === 0 ? 'Invoicing: all' : invoicingFilters.size === 1 ? INVOICING_STATE_LABELS[[...invoicingFilters][0]] : `${invoicingFilters.size} invoicing states`}
           </DropdownMenuTrigger>
@@ -651,8 +651,8 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
                     </TableCell>
                     {visCols.map((c) => renderCell(c.key, so))}
                     <TableCell>
-                      <Link href={`/sales/${so.id}`}>
-                        <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                      <Link href={`/sales/${so.id}`} aria-label={`Open order ${so.orderNumber ?? so.id}`}>
+                        <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
                       </Link>
                     </TableCell>
                   </TableRow>

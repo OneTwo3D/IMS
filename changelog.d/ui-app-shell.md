@@ -1,0 +1,6 @@
+### New app shell: top bar with status pills and search, collapsible sidebar (ui)
+- A new top bar: sidebar button, status pills (Needs action / Warnings / In progress, each colour + icon + number + word, linking to the filtered list), a global search field (press `/`; sales orders, products, customers, purchase orders; read-only), notifications, theme switch and user menu. The pills use the dashboard's Needs attention total and counts of On Hold / Pending Payment and in-process sales orders; a pill is hidden when the role cannot act on it.
+- The sidebar can be hidden completely (the page then uses the full width) and the choice is remembered in the browser; there is no icon rail any more. On a phone the same button opens the menu as a drawer. The sidebar is restyled to the new design (larger text, tinted active item with a bar, labelled landmarks, `aria-current`).
+- Skip link, notification button name now includes the unread count, and small accessibility fixes found by the new axe check (labels on the company settings form, dashboard period selectors, icon-only links and buttons on the sales order, product and order lists). The Notifications button selector in two e2e specs now matches the new name.
+- Docs: help-docs/getting-started.md (Navigation).
+- Tests: e2e/app-shell.spec.ts; the axe smoke now runs without any baselined rule.

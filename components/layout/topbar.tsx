@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
-import { Moon, Sun, LogOut, User, Settings, Bell, CheckCircle2, AlertTriangle, Info, XCircle, Menu, Boxes } from 'lucide-react'
+import { Moon, Sun, LogOut, User, Settings, Bell, CheckCircle2, AlertTriangle, Info, XCircle, PanelLeft } from 'lucide-react'
 import { signOut, useSession } from 'next-auth/react'
 import { Button } from '@/components/ui/button'
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar'
@@ -17,12 +17,20 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { useTheme } from '@/components/providers/theme-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { usePageTitleOverride } from '@/lib/page-title'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { GlobalSearch } from './global-search'
+import { StatusPills } from './status-pills'
+import type { ShellStatusSummary } from '@/lib/shell/status-summary'
 
 interface TopbarProps {
   userName: string
   userEmail: string
   userPictureUrl?: string | null
-  onMenuClick?: () => void
+  /** Shows or hides the sidebar (phone: opens the drawer). */
+  onToggleSidebar?: () => void
+  sidebarOpen: boolean
+  statusSummary: ShellStatusSummary
+  showSearch: boolean
 }
 
 type Notification = {
@@ -145,7 +153,7 @@ function timeAgo(dateStr: string) {
   return `${days}d ago`
 }
 
-export function Topbar({ userName, userEmail, userPictureUrl, onMenuClick }: TopbarProps) {
+export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, sidebarOpen, statusSummary, showSearch }: TopbarProps) {
   const { setTheme, resolvedTheme } = useTheme()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -238,38 +246,43 @@ export function Topbar({ userName, userEmail, userPictureUrl, onMenuClick }: Top
   }
 
   return (
-    <header className="flex h-14 items-center border-b bg-card px-2 sm:px-4 gap-1">
-      {onMenuClick && (
-        <Button
-          variant="ghost"
-          size="icon"
-          className="md:hidden"
-          onClick={onMenuClick}
-          aria-label="Open navigation"
-        >
-          <Menu className="h-5 w-5" />
-        </Button>
+    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-card px-3 py-2.5 sm:px-6">
+      {onToggleSidebar && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={onToggleSidebar}
+                aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+                aria-expanded={sidebarOpen}
+                aria-controls="app-sidebar"
+                className="size-9"
+              />
+            }
+          >
+            <PanelLeft aria-hidden="true" className="size-5" />
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}</TooltipContent>
+        </Tooltip>
       )}
-      <div className="flex-1" />
+      <StatusPills initial={statusSummary} />
+      {showSearch && <GlobalSearch />}
+      <div className="flex-1 max-md:hidden" />
       {sectionTitle && (
-        <div className="flex min-w-0 items-center gap-2">
-          <Boxes className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <h1 className="truncate text-sm font-semibold tracking-wide">
-            {sectionTitle}
-          </h1>
-        </div>
+        <h1 className="min-w-0 truncate text-lg font-bold max-2xl:order-50 max-2xl:basis-full max-2xl:text-xl">{sectionTitle}</h1>
       )}
-      <div className="flex flex-1 items-center justify-end gap-2" />
-
+      <div className="ml-auto flex items-center gap-1 max-md:order-2">
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
-            <Button variant="ghost" size="icon" aria-label="Notifications" className="relative" />
+            <Button variant="ghost" size="icon" aria-label={unreadCount > 0 ? `Notifications, ${unreadCount > 99 ? '99+' : unreadCount} unread` : 'Notifications'} className="relative size-9" />
           }
         >
-          <Bell className="h-4 w-4" />
+          <Bell aria-hidden="true" className="size-5" />
           {unreadCount > 0 && (
-            <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-bold text-destructive-foreground">
+            <span className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-danger-solid px-1 text-xs font-bold text-danger-solid-fg">
               {unreadCount > 99 ? '99+' : unreadCount}
             </span>
           )}
@@ -362,7 +375,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onMenuClick }: Top
         >
           <Avatar className="h-8 w-8">
             {pictureUrl && <AvatarImage src={pictureUrl} alt={userName} />}
-            <AvatarFallback className="text-xs">{initials}</AvatarFallback>
+            <AvatarFallback aria-hidden="true" className="text-xs">{initials}</AvatarFallback>
           </Avatar>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-[calc(100vw-2rem)] min-w-0 sm:w-52 p-1">
@@ -386,6 +399,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onMenuClick }: Top
             </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      </div>
     </header>
   )
 }

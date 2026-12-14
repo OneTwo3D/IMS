@@ -60,6 +60,12 @@ Administrators also receive alerts from the scheduled checks (for example failed
 
 ## Navigation
 
+**The top bar.** From left to right it holds the sidebar button, three status pills, the search field, the notification bell, the light/dark switch and your user menu.
+
+- **Sidebar button** (the small panel icon). It hides the sidebar completely, so the page uses the full width, and shows it again. Your choice is remembered in this browser. On a phone the same button opens the menu as a drawer that closes when you pick a page or press Escape.
+- **Status pills.** *Needs action* is the total on the dashboard's Needs attention card (sync exceptions, failed accounting rows, paused receipts, stock discrepancies) and opens the exception inbox. *Warnings* counts sales orders that are On Hold or Pending Payment, and *In progress* counts orders being processed, allocated, picked or packed; both open the sales order list already filtered. Each pill shows a colour, an icon, a number and a word, so you never have to tell them apart by colour alone. A pill only appears if your role can act on it, and the numbers refresh every minute.
+- **Search.** Press `/` anywhere to jump to the search field, type at least two characters and pick a sales order (by number or customer), product (SKU or name), customer (name, company or e-mail) or purchase order (reference). Arrow keys and Enter work; Escape closes the list. Search only finds records and opens them.
+
 The sidebar organises the system into sections:
 
 | Section | Purpose |

@@ -374,7 +374,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                   className="mt-2 h-4 w-4 shrink-0 accent-primary cursor-pointer"
                   aria-label={`Select ${p.sku}`}
                 />
-                <Link href={`/inventory/${p.id}`} className="shrink-0">
+                <Link href={`/inventory/${p.id}`} className="shrink-0" aria-label={p.name}>
                   {p.imageUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
                     <img
@@ -506,7 +506,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
                   </TableCell>
                   {/* Thumbnail — always visible */}
                   <TableCell className="w-12 px-2 py-1">
-                    <Link href={`/inventory/${p.id}`} className="block">
+                    <Link href={`/inventory/${p.id}`} className="block" aria-label={p.name}>
                       {p.imageUrl ? (
                         /* eslint-disable-next-line @next/next/no-img-element */
                         <img

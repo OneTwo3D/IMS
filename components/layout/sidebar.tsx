@@ -1,7 +1,6 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
 import {
   LayoutDashboard,
   Package,
@@ -14,15 +13,10 @@ import {
   Settings,
   ActivitySquare,
   HelpCircle,
-  ChevronLeft,
-  ChevronRight,
 } from 'lucide-react'
-import { cn } from '@/lib/utils'
 import { NavItem } from './nav-item'
 import { INVENTORY_ALSO_ACTIVE_FOR } from './nav-active'
 import { NavGroup } from './nav-group'
-import { Button } from '@/components/ui/button'
-import { Separator } from '@/components/ui/separator'
 import { hasPermission, type Permission } from '@/lib/permissions'
 import { getSidebarAnalyticsChildren } from '@/lib/sidebar/analytics-access'
 
@@ -75,7 +69,6 @@ type SidebarProps = {
   accountingIntegrationEnabled: boolean
   wmsIntegrationEnabled: boolean
   onNavigate?: () => void
-  forceExpanded?: boolean
 }
 
 export function Sidebar({
@@ -86,17 +79,7 @@ export function Sidebar({
   accountingIntegrationEnabled,
   wmsIntegrationEnabled,
   onNavigate,
-  forceExpanded,
 }: SidebarProps) {
-  const [internalCollapsed, setCollapsed] = useState(false)
-  const collapsed = forceExpanded ? false : internalCollapsed
-  // Tablet widths (<= 1024px): start collapsed to icons so the content keeps its room.
-  // Runs once on mount; the user's toggle is respected afterwards.
-  useEffect(() => {
-    if (forceExpanded) return
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- viewport width is only readable after mount (SSR renders expanded)
-    if (window.matchMedia('(max-width: 1024px)').matches) setCollapsed(true)
-  }, [forceExpanded])
   const can = (p: Permission) => hasPermission(userRole, p)
   const isSupplier = userRole === 'SUPPLIER'
   const settingsChildren = getSettingsChildren(accountingIntegrationEnabled)
@@ -107,113 +90,62 @@ export function Sidebar({
   // Supplier gets a completely different navigation
   if (isSupplier) {
     return (
-      <aside className={cn('relative flex h-full flex-col border-r bg-card transition-all duration-200', collapsed ? 'w-14' : 'w-56')}>
-        <div className={cn('flex h-14 items-center border-b px-3', collapsed && 'justify-center')}>
-          <Link href="/supplier/rfqs" className="flex items-center gap-2 font-semibold">
-            {logoUrl ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={logoUrl} alt="" className="h-7 w-7 shrink-0 rounded-md object-contain" />
-            ) : (
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">12</span>
-            )}
-            {!collapsed && <span className="text-sm">{companyName || 'One Two Inventory'}</span>}
-          </Link>
-        </div>
-        <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-2">
-          {SUPPLIER_NAV.map((item) => (
-            <NavItem key={item.href} {...item} collapsed={collapsed} onNavigate={onNavigate} />
-          ))}
-          <NavItem href="/help" label="Help" icon={HelpCircle} collapsed={collapsed} onNavigate={onNavigate} />
-        </nav>
-        {!forceExpanded && (
-          <>
-            <Separator />
-            <div className="p-2">
-              <Button variant="ghost" size="sm" className={cn('w-full', collapsed ? 'justify-center px-0' : 'justify-start')} onClick={() => setCollapsed((c) => !c)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
-                {collapsed ? <ChevronRight className="h-4 w-4" /> : <><ChevronLeft className="h-4 w-4 mr-2" /><span className="text-xs">Collapse</span></>}
-              </Button>
-            </div>
-          </>
-        )}
-      </aside>
+      <SidebarFrame homeHref="/supplier/rfqs" logoUrl={logoUrl} companyName={companyName}>
+        {SUPPLIER_NAV.map((item) => (
+          <NavItem key={item.href} {...item} onNavigate={onNavigate} />
+        ))}
+        <NavItem href="/help" label="Help" icon={HelpCircle} onNavigate={onNavigate} />
+      </SidebarFrame>
     )
   }
 
   return (
-    <aside
-      className={cn(
-        'relative flex h-full flex-col border-r bg-card transition-all duration-200',
-        collapsed ? 'w-14' : 'w-56',
+    <SidebarFrame homeHref="/dashboard" logoUrl={logoUrl} companyName={companyName}>
+      {can('dashboard') && <NavItem href="/dashboard" label="Dashboard" icon={LayoutDashboard} onNavigate={onNavigate} />}
+      {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} alsoActiveFor={INVENTORY_ALSO_ACTIVE_FOR} onNavigate={onNavigate} />}
+      {can('stock_control') ? (
+        <NavGroup label="Stock Control" icon={Warehouse} items={STOCK_CONTROL_CHILDREN} onNavigate={onNavigate} />
+      ) : can('returns.write_off') && (
+        // FINANCE: no general stock control, but it writes off returns that never arrived.
+        <NavGroup label="Stock Control" icon={Warehouse} items={RETURNS_ONLY_CHILDREN} onNavigate={onNavigate} />
       )}
-    >
-      {/* Logo */}
-      <div className={cn('flex h-14 items-center border-b px-3', collapsed && 'justify-center')}>
-        <Link href="/dashboard" className="flex items-center gap-2 font-semibold">
-          {logoUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={logoUrl} alt="" className="h-7 w-7 shrink-0 rounded-md object-contain" />
-          ) : (
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground text-xs font-bold">
-              12
-            </span>
-          )}
-          {!collapsed && <span className="text-sm">{companyName || 'One Two Inventory'}</span>}
-        </Link>
-      </div>
+      {can('purchasing') && (
+        <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} onNavigate={onNavigate} />
+      )}
+      {can('sales') && (
+        <NavGroup label="Sales" icon={TrendingUp} items={SALES_CHILDREN} onNavigate={onNavigate} />
+      )}
+      {/* Show Analytics whenever at least one scoped analytics/report link is visible. */}
+      {showAnalyticsGroup && (
+        <NavGroup label="Analytics" icon={BarChart3} items={analyticsChildren} onNavigate={onNavigate} />
+      )}
+      {can('manufacturing') && <NavItem href="/manufacturing" label="Manufacturing" icon={Factory} onNavigate={onNavigate} />}
+      {can('sync') && showIntegrations && <NavItem href="/sync" label="Integrations" icon={RefreshCw} onNavigate={onNavigate} />}
+      {can('activity_log') && <NavItem href="/activity" label="Activity" icon={ActivitySquare} onNavigate={onNavigate} />}
+      <NavItem href="/help" label="Help" icon={HelpCircle} onNavigate={onNavigate} />
+      {can('settings') && (
+        <NavGroup label="Settings" icon={Settings} items={settingsChildren} onNavigate={onNavigate} />
+      )}
+    </SidebarFrame>
+  )
+}
 
-      {/* Navigation */}
-      <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-2">
-        {can('dashboard') && <NavItem href="/dashboard" label="Dashboard" icon={LayoutDashboard} collapsed={collapsed} onNavigate={onNavigate} />}
-        {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} collapsed={collapsed} alsoActiveFor={INVENTORY_ALSO_ACTIVE_FOR} onNavigate={onNavigate} />}
-        {can('stock_control') ? (
-          <NavGroup label="Stock Control" icon={Warehouse} items={STOCK_CONTROL_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
-        ) : can('returns.write_off') && (
-          // FINANCE: no general stock control, but it writes off returns that never arrived.
-          <NavGroup label="Stock Control" icon={Warehouse} items={RETURNS_ONLY_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
+/** The sidebar chrome: brand and the labelled main navigation. The show/hide toggle lives in the top bar. */
+function SidebarFrame({ homeHref, logoUrl, companyName, children }: { homeHref: string; logoUrl?: string | null; companyName?: string; children: React.ReactNode }) {
+  return (
+    <aside id="app-sidebar" aria-label="Sidebar" className="flex h-full w-64 shrink-0 flex-col gap-4 overflow-y-auto border-r bg-sidebar p-3">
+      <Link href={homeHref} className="flex min-h-12 items-center gap-3 rounded-lg px-1.5 font-extrabold">
+        {logoUrl ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={logoUrl} alt="" className="h-10 w-10 shrink-0 rounded-xl object-contain" />
+        ) : (
+          <span aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary text-base font-extrabold text-primary-foreground">12</span>
         )}
-        {can('purchasing') && (
-          <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
-        )}
-        {can('sales') && (
-          <NavGroup label="Sales" icon={TrendingUp} items={SALES_CHILDREN} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
-        )}
-        {/* Show Analytics whenever at least one scoped analytics/report link is visible. */}
-        {showAnalyticsGroup && (
-          <NavGroup label="Analytics" icon={BarChart3} items={analyticsChildren} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
-        )}
-        {can('manufacturing') && <NavItem href="/manufacturing" label="Manufacturing" icon={Factory} collapsed={collapsed} onNavigate={onNavigate} />}
-        {can('sync') && showIntegrations && <NavItem href="/sync" label="Integrations" icon={RefreshCw} collapsed={collapsed} onNavigate={onNavigate} />}
-        {can('activity_log') && <NavItem href="/activity" label="Activity" icon={ActivitySquare} collapsed={collapsed} onNavigate={onNavigate} />}
-        <NavItem href="/help" label="Help" icon={HelpCircle} collapsed={collapsed} onNavigate={onNavigate} />
-        {can('settings') && (
-          <NavGroup label="Settings" icon={Settings} items={settingsChildren} collapsed={collapsed} onExpand={() => setCollapsed(false)} onNavigate={onNavigate} />
-        )}
+        <span className="text-lg leading-tight">{companyName || 'One Two Inventory'}</span>
+      </Link>
+      <nav aria-label="Main" className="flex flex-col gap-1">
+        {children}
       </nav>
-
-      {!forceExpanded && (
-        <>
-          <Separator />
-          {/* Collapse toggle */}
-          <div className="p-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              className={cn('w-full', collapsed ? 'justify-center px-0' : 'justify-start')}
-              onClick={() => setCollapsed((c) => !c)}
-              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            >
-              {collapsed ? (
-                <ChevronRight className="h-4 w-4" />
-              ) : (
-                <>
-                  <ChevronLeft className="h-4 w-4 mr-2" />
-                  <span className="text-xs">Collapse</span>
-                </>
-              )}
-            </Button>
-          </div>
-        </>
-      )}
     </aside>
   )
 }
