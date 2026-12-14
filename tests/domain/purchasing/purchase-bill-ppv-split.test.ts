@@ -97,6 +97,27 @@ test('MED-4 on the wire: the Xero bill carries the split lines\' LineAmount and 
   assert.equal('TaxAmount' in payload.LineItems[2]!, false)
 })
 
+// The documented demo-tenant probe posted exactly this payload; this links it to IMS's own calculation and builder (no LineAmountTypes: the lines carry explicit amounts).
+test('MED-4 tie case end to end at EUR 1.17: calculatePurchaseInvoice -> buildPurchaseInvoiceAccountingPayload -> buildPurchaseBillPayload emits the exact payload the probe posted', async () => {
+  const { buildPurchaseInvoiceAccountingPayload } = await import('@/lib/domain/purchasing/purchase-invoice-edit')
+  const { buildPurchaseBillPayload } = await import('@/lib/connectors/xero/bills')
+  const result = calculatePurchaseInvoice({
+    lines: [{ kind: 'product', poLineId: 'p', qtyBilled: 2, unitCostForeign: 1.0025 }], fxRateToBase: 1.17, currency: 'EUR', poReference: 'PO-1', transitAccount: '631',
+    poTaxRatePercent: 0.2, poLineById, costLineById: new Map(), ppvSplit: { stockUnitForeignByPoLine: new Map([['p', 1]]), ppvAccount: '5050' },
+  })
+  const data = buildPurchaseInvoiceAccountingPayload({
+    poReference: 'PO-1', contactName: 'S', date: '2026-12-12', currency: 'EUR', fxRateToBase: 1.17, reference: 'B-1', lines: result.accountingLines,
+  })
+  const payload = buildPurchaseBillPayload(data as never, 'AUTHORISED', 'c1', 'GBP') as { CurrencyRate?: number; Type?: string; LineAmountTypes?: unknown; LineItems: Array<Record<string, unknown>> }
+  assert.equal(payload.CurrencyRate, 1.17)
+  assert.equal(payload.Type, 'ACCPAY')
+  assert.equal('LineAmountTypes' in payload, false, 'no LineAmountTypes: Xero defaults to Exclusive, as the probe posted')
+  assert.equal(payload.LineItems.length, 2)
+  const pick = (l: Record<string, unknown>) => [l.Quantity, l.UnitAmount, l.TaxType, l.LineAmount, l.TaxAmount, l.AccountCode]
+  assert.deepEqual(pick(payload.LineItems[0]!), [2, 1, 'INPUT2', 2, 0.4, '631'], 'stock at the order cost on Stock in Transit')
+  assert.deepEqual(pick(payload.LineItems[1]!), [1, 0.01, 'INPUT2', 0.01, 0, '5050'], 'the price variance')
+})
+
 // ─── Step 3b: returns and supplier credit notes (pure) ───────────────────────────────────────────────────────────────────────────────
 
 // [mutation: take a return from the first receipt whatever its value, or drop the rounding residue]

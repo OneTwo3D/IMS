@@ -33,7 +33,7 @@ import { getXeroSettings, XERO_SETTING_KEYS, type XeroSettings } from '@/lib/con
 import { storedReverseChargeSalesTypeCheck } from '@/lib/connectors/xero/scheme-posting-check'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { xeroMissingAccountMappings } from '@/lib/connectors/xero/readiness-accounts'
-import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
+import { isPurchaseEventFxEnabled, purchaseEventFxOnWithoutAudit } from '@/lib/domain/purchasing/purchase-event-fx-settings'
 import { isStoreCreditSettlementEnabled } from '@/lib/domain/accounting/store-credit-settlement'
 import { buildAccountingCallbackUri } from '@/lib/accounting/callback-url'
 import { getPublicAppUrl } from '@/lib/public-app-url'
@@ -1182,6 +1182,8 @@ export type XeroSyncReadiness = {
   /** o3d-n2ci4: unmapped accounts that only the IMS FX gain/loss report reads. Listed for information; never part of `ready`. */
   reportOnlyMissingAccounts?: Array<{ key: string; label: string }>
   missingTaxTypes: Array<{ id: string; name: string }>
+  /** Plain-language warnings that never stop sync (never part of `ready`): for example a per-event purchase FX switch that is ON with no audited switch-on. */
+  warnings?: string[]
   /**
    * Scopes this connection was asked for but NOT granted (o3d-g2i). Empty when the grant is complete —
    * and also when it was never recorded, because unknown must never be reported as missing.
@@ -1212,6 +1214,11 @@ export async function getXeroSyncReadiness(): Promise<XeroSyncReadiness> {
   }
   const { missingAccounts, reportOnlyMissingAccounts } = xeroMissingAccountMappings(settings, { purchaseEventFxEnabled: await isPurchaseEventFxEnabled(db), storeCreditSettlementEnabled: await isStoreCreditSettlementEnabled(db), salesInvoiceDraft: settings.xero_sync_sales_invoice === 'draft', ...(warranty ? { warranty } : {}) })
 
+  const warnings: string[] = []
+  if (await purchaseEventFxOnWithoutAudit(db as unknown as Parameters<typeof purchaseEventFxOnWithoutAudit>[0])) {
+    warnings.push('The per-event purchase FX switch (purchase_event_fx_rates_enabled) is ON, but no settings:set entry in the activity log turned it on, so its turn-on checks (accounts mapped, IMS writing supplier bills) never ran. Run `npm run settings:set -- --key purchase_event_fx_rates_enabled --value true --env-file <the installation env file> ...` to run them and record it; if that is refused, turn the switch off with --value false.')
+  }
+
   const missingTaxTypes = taxRates
     .filter(r => !r.accountingTaxType)
     .map(r => ({ id: r.id, name: r.name }))
@@ -1229,6 +1236,7 @@ export async function getXeroSyncReadiness(): Promise<XeroSyncReadiness> {
     missingAccounts,
     reportOnlyMissingAccounts,
     missingTaxTypes,
+    ...(warnings.length > 0 ? { warnings } : {}),
     missingScopes: missing,
   }
 }

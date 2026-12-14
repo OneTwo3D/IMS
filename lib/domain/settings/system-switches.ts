@@ -468,7 +468,7 @@ export type SwitchWriteClient = {
 }
 
 export type SwitchWriteResult =
-  | { ok: true; changed: boolean; oldValue: string | null; newValue: string }
+  | { ok: true; changed: boolean; /** An unchanged value that still wrote an audit entry (a re-assertion of a stored `true` whose turn-on checks passed). */ audited?: boolean; oldValue: string | null; newValue: string }
   | SwitchRefusal
 
 class SwitchRefused extends Error {}
@@ -477,7 +477,7 @@ class SwitchRefused extends Error {}
  * Upsert the settings row, write the audit entry and read the value back, all in ONE transaction. The audit write is the durable
  * logActivityInTransaction (it does not swallow failure), so a failed audit aborts the upsert; a read-back that differs from what was written
  * aborts both. Serializable, so a concurrent writer of the same key (or of a prerequisite) makes this fail rather than interleave.
- * An unchanged value writes nothing, not even an audit row.
+ * An unchanged value writes nothing, not even an audit row (except the re-assertion of a stored `true` of the purchase FX switch, which is audited).
  */
 export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteInput): Promise<SwitchWriteResult> {
   const { def, value, by, reason, adminConfirmed, turnOnTxCheck } = input
@@ -488,7 +488,24 @@ export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteI
       if (refusal) throw new SwitchRefused(refusal)
       const before = await tx.setting.findUnique({ where: { key: def.key } })
       const oldValue = before?.value ?? null
-      if (oldValue === value) return { ok: true, changed: false, oldValue, newValue: value } as const
+      if (oldValue === value) {
+        // A `true` of this switch can be in force without ever having gone through the command (a restore, an edit before the release): a passing re-assertion
+        // (the command has run the checks) is recorded, so the audit trail shows who verified it and when. Other unchanged writes stay silent.
+        if (def.turnOnInterlock === 'purchase-fx-bill-writer' && isOn(def, value)) {
+          await logActivityInTransaction(tx as never, {
+            userId: null,
+            entityType: 'SETTING',
+            entityId: def.key,
+            action: SWITCH_AUDIT_ACTION,
+            tag: 'settings',
+            description: `System switch ${def.key} re-asserted as ${value} by ${by} (already ${value}; the turn-on checks passed): ${reason}`,
+            ...(def.adminOnly ? { level: 'WARNING' as const } : {}),
+            metadata: { by, reason, oldValue, newValue: value, via: 'settings:set', reassertion: true, ...(def.adminOnly ? { adminAuthorityAssumed: true } : {}) },
+          })
+          return { ok: true, changed: false, audited: true, oldValue, newValue: value } as const
+        }
+        return { ok: true, changed: false, oldValue, newValue: value } as const
+      }
       if (turnOnTxCheck && isOn(def, value)) {
         const interlock = await turnOnTxCheck(tx)
         if (interlock) throw new SwitchRefused(interlock)

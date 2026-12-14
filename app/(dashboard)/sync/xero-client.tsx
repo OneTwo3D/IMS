@@ -1067,6 +1067,12 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
             </p>
           )}
 
+          {(readiness.warnings?.length ?? 0) > 0 && (
+            <ul className="text-xs text-amber-700 dark:text-amber-400 list-disc pl-4">
+              {readiness.warnings!.map(w => <li key={w}>{w}</li>)}
+            </ul>
+          )}
+
           {/*
             A missing SCOPE is separate from readiness on purpose: it does not stop the connector, it
             stops the particular syncs that need it (payments, journals, attachments) — and those fail

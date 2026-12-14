@@ -94,11 +94,19 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
       stdout.log(a
         ? `  last audit: ${a.at.toISOString()} by ${a.by ?? 'unknown'}: ${a.oldValue ?? '(unset)'} -> ${a.newValue ?? '?'} (${a.reason ?? 'no reason recorded'})`
         : '  last audit: none (never set through settings:set)')
+      if (def.turnOnInterlock === 'purchase-fx-bill-writer' && current.stored === 'true' && a?.newValue !== 'true') {
+        stdout.log(`  WARNING: ${def.key} is ON and in effect, but no settings:set audit entry turned it on, so the turn-on checks never ran for it. Run \`settings:set --value true --env-file <the installation env file>\` to run them and record an audit entry; if it is refused, the switch is still ON: turn it off with --value false.`)
+      }
       return 0
     }
 
+    // A refusal to turn a switch ON, over a `true` that is already stored: the switch is still ON and in effect, and nothing was changed. Say so (the
+    // refusal text alone reads as "it is off") and name the way to turn it off.
+    const stillOn = (message: string): string => current.stored === 'true' && proposed === 'true'
+      ? `${def.key} is CURRENTLY ON and in effect (a \`true\` is already stored); this refusal changed nothing. ${message} To turn it off now, run the same command with --value false.`
+      : message
     const refusal = await crossKeyRefusal(db, def, proposed)
-    if (refusal) { stderr.error(refusal); return 3 }
+    if (refusal) { stderr.error(stillOn(refusal)); return 3 }
     if (def.turnOnInterlock === 'storefront-customer-email' && proposed === 'true' && current.stored !== 'true') {
       // Turning customer e-mail for storefront orders ON: refused unless step W is live and WooCommerce's native e-mails are off (the same rule as the screen).
       const { storefrontEmailSwitchOnRefusal } = await import('@/lib/domain/storefront-customer-email/switch-on-interlock')
@@ -118,7 +126,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
         installationEnv = file.env
       }
       const writer = purchaseFxSwitchOnRefusal({ installationEnv })
-      if (writer) { stderr.error(writer); return 3 }
+      if (writer) { stderr.error(stillOn(writer)); return 3 }
     }
     // Turning the condition check on returns ON: refused while any quarantine warehouse still looks sellable, here (the dry run too) and again
     // inside the write transaction.
@@ -143,7 +151,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     if (def.adminOnly && yes && !confirmAdmin) { stderr.error(adminRefusal(def)); return 3 }
     if (!yes) {
       if (def.adminOnly) stdout.log(`${def.key} is an ADMIN switch in the screen; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
-      stdout.log(`Dry run. ${def.key}: current ${current.stored === null ? `(no row, default ${def.defaultValue})` : current.stored}, proposed ${proposed}${current.stored === proposed ? ' (no change)' : ''}.`)
+      stdout.log(`Dry run. ${def.key}: current ${current.stored === null ? `(no row, default ${def.defaultValue})` : current.stored}, proposed ${proposed}${current.stored === proposed ? (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true' ? ' (no change; the checks passed, and --yes records an audit entry of the re-assertion)' : ' (no change)') : ''}.`)
       stdout.log(`By ${by}: ${reason}`)
       for (const line of advisories) stdout.log(line)
       stdout.log('Nothing written; add --yes to apply.')
@@ -151,6 +159,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     }
     const result = await writeSwitch(db, { def, value: proposed, by, reason, adminConfirmed: confirmAdmin, turnOnTxCheck })
     if (!result.ok) { stderr.error(result.error); return 3 }
+    if (!result.changed && result.audited) { stdout.log(`${def.key} is already ${proposed} and stays ${proposed}: the turn-on checks passed, no value changed, and an audit entry of this re-assertion was written.`); return 0 }
     if (!result.changed) { stdout.log(`${def.key} is already ${proposed}; nothing written, no audit entry added.`); return 0 }
     const back = await readSwitch(db, def)
     if (back.stored !== proposed) { stderr.error(`Read-back of ${def.key} returned a different value than was written.`); return 5 }

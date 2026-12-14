@@ -307,7 +307,7 @@ test('purchase_event_fx_rates_enabled: off by default and ADMIN; its account key
 const FX_ON = ['--key', 'purchase_event_fx_rates_enabled', '--value', 'true', ...SET, '--env-file', HOLD_NOT_ENFORCED_FILE, '--yes', '--confirm-admin']
 const FX_ON_NO_FILE = ['--key', 'purchase_event_fx_rates_enabled', '--value', 'true', ...SET, '--yes', '--confirm-admin']
 
-/** The interlock (LOW-18) is on until step 3 installs the bill side; the account/mapping rules below are proved with it opened, on the real definition, restored after. */
+/** The interlock (LOW-18) is released in the shipped build; this helper sets the definition's own `turnOnBlockedUntil` to installed for the account/mapping rules below, on the real definition, restored after. */
 async function withStepsInstalled<T>(fn: () => Promise<T>): Promise<T> {
   const def = findSwitch('purchase_event_fx_rates_enabled')! as { turnOnBlockedUntil?: { installed: boolean; why: string } }
   const before = def.turnOnBlockedUntil
@@ -333,7 +333,36 @@ test('purchase_event_fx_rates_enabled: INTERLOCK (LOW-18) released: the switch s
   assert.equal(mapped.settings.get('purchase_event_fx_rates_enabled'), undefined)
   // A stored 'true' re-asserted without the installation env file meets the check too (it reads as on now, so it must not skip it).
   const stored = fakeDb({ purchase_event_fx_rates_enabled: 'true', xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' })
-  assert.equal((await run('set', FX_ON_NO_FILE, stored)).code, 3)
+  const storedRun = await run('set', FX_ON_NO_FILE, stored)
+  assert.equal(storedRun.code, 3, storedRun.out)
+  assert.match(storedRun.err, /without --env-file/, 'the bill-writer check is the one that refused')
+  assert.match(storedRun.err, /CURRENTLY ON and in effect/, 'says the switch is still on')
+  assert.match(storedRun.err, /--value false/, 'names how to turn it off')
+  assert.equal(stored.settings.get('purchase_event_fx_rates_enabled')?.value, 'true', 'the stored value is unchanged')
+  assert.equal(stored.audits.length, 0, 'a refusal writes no audit row')
+  // A passing re-assertion over a stored true changes nothing but records an audit entry.
+  const passing = fakeDb({ purchase_event_fx_rates_enabled: 'true', xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' })
+  const dry = await run('set', FX_ON.filter((a) => a !== '--yes'), passing)
+  assert.equal(dry.code, 0, dry.err)
+  assert.match(dry.out, /audit entry of the re-assertion/)
+  assert.equal(passing.audits.length, 0, 'a dry run writes nothing')
+  const again = await run('set', FX_ON, passing)
+  assert.equal(again.code, 0, again.err)
+  assert.match(again.out, /audit entry of this re-assertion was written/)
+  assert.equal(passing.settings.get('purchase_event_fx_rates_enabled')?.value, 'true')
+  assert.equal(passing.audits.length, 1, 'one audit row for the re-assertion')
+  assert.equal((passing.audits[0]!.data.metadata as Record<string, unknown>).reassertion, true)
+  // settings:get warns when the switch is ON with no audit entry that set it true.
+  const unaudited = fakeDb({ purchase_event_fx_rates_enabled: 'true' })
+  const got = await run('get', ['--key', 'purchase_event_fx_rates_enabled'], unaudited)
+  assert.match(got.out, /WARNING: .*no settings:set audit entry/)
+  const audited = await run('get', ['--key', 'purchase_event_fx_rates_enabled'], passing)
+  assert.doesNotMatch(audited.out, /WARNING/)
+  // The readiness check's reader says the same.
+  const { purchaseEventFxOnWithoutAudit } = await import('../lib/domain/purchasing/purchase-event-fx-settings')
+  assert.equal(await purchaseEventFxOnWithoutAudit(unaudited.db as never), true)
+  assert.equal(await purchaseEventFxOnWithoutAudit(passing.db as never), false)
+  assert.equal(await purchaseEventFxOnWithoutAudit(fakeDb().db as never), false, 'off: nothing to warn about')
   // Fully satisfied: it goes through, and turning it off is never refused.
   assert.equal((await run('set', FX_ON, mapped)).code, 0)
   assert.equal(mapped.settings.get('purchase_event_fx_rates_enabled')?.value, 'true')
