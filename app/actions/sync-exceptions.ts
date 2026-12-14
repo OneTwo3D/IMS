@@ -61,6 +61,7 @@ import {
   ACCOUNTING_POSTING_REFUSAL_UNCONFIRMED_COMMITTED,
   ACCOUNTING_POSTING_REFUSAL_UNCONFIRMED_REASON,
   ACCOUNTING_POSTING_REFUSAL_UNCONFIRMED_REMEDY,
+  UNMARKED_TOAST,
 } from '@/lib/domain/accounting/posting-refusal-copy'
 import {
   accountingSyncRowIsProvablyUnsent,
@@ -2415,11 +2416,6 @@ async function namesOfUsersIn(
 }
 
 /**
- * o3d-j625 r6 (review H4) — the refusals resolved in the last 30 days, newest first, with who resolved them
- * and how: `queued` when IMS cleared the row by queueing the posting, `handled_manually` when someone marked
- * a MANUAL-ONLY row handled after posting it by hand.
- */
-/**
  * ══════════════════════════════════════════════════════════════════════════════════════════════════════
  * o3d-j625 r20 (Codex round 19, HIGH) — ONE PAGE OF ACTIVE HAND-POST CLAIMS, AND A WAY TO THE NEXT
  * ══════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -2888,7 +2884,8 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
           description: `${who} reversed the "marked as handled" on ${done.type} ${done.referenceType}/${done.referenceId}`
             + `${markedByName ? ` (it had been marked by ${markedByName})` : ''}. The row is outstanding again and is taken for hand posting by ${who}, `
             + 'so IMS does not post it while that claim is held. Queued rows the mark cancelled remain cancelled; '
-            + 'nothing was re-queued.',
+            + 'nothing was re-queued.'
+            + describeRetiredUnproven(done.retiredUnproven),
           metadata: {
             refusalId: id, kind: done.kind, unmarkedBy: session.user.id,
             // The posting key and when it was marked, so the entry stands alone after the refusal row is reused or deleted.
@@ -2896,6 +2893,7 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
             markedAt: done.markedAt.toISOString(),
             markedBy: done.markedBy, markNote: done.markNote, suppressionCleared: done.wasSuppressed,
             claimedBy: session.user.id, claimedAt: done.claimedAt.toISOString(),
+            retiredUnproven: done.retiredUnproven,
           },
         })
         return done
@@ -2906,7 +2904,10 @@ export async function unmarkAccountingPostingRefusalHandledAction(id: string): P
     }
     if (!result.ok) return { success: false, error: result.message }
     revalidatePath('/sync/exceptions')
-    return { success: true }
+    // The page's own toast says nothing of earlier attempts retired without proof; when the mark saw some, the server's sentence replaces it.
+    return result.retiredUnproven.length > 0
+      ? { success: true, notice: `${UNMARKED_TOAST}${describeRetiredUnproven(result.retiredUnproven)}` } // wms-connector-boundary-ok: 2026-12-14: joins two fixed operator sentences, spells no connector id.
+      : { success: true }
   } catch (error) {
     const freshAuthFailure = freshAuthFailureResult(error)
     if (freshAuthFailure) return freshAuthFailure
