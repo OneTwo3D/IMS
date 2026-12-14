@@ -6,7 +6,6 @@ import { usePathname } from 'next/navigation'
 import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { LucideIcon } from 'lucide-react'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 type NavLink = { href: string; label: string }
 type NavHeading = { heading: string }
@@ -20,12 +19,10 @@ interface NavGroupProps {
   label: string
   icon: LucideIcon
   items: NavChild[]
-  collapsed?: boolean
-  onExpand?: () => void
   onNavigate?: () => void
 }
 
-export function NavGroup({ label, icon: Icon, items, collapsed, onExpand, onNavigate }: NavGroupProps) {
+export function NavGroup({ label, icon: Icon, items, onNavigate }: NavGroupProps) {
   const pathname = usePathname()
   const linkItems = items.filter(isLink)
   const isChildActive = (c: NavLink) =>
@@ -39,34 +36,10 @@ export function NavGroup({ label, icon: Icon, items, collapsed, onExpand, onNavi
   const open = userOpen ?? isAnyChildActive
 
   const parentClass = cn(
-    'flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors cursor-pointer select-none',
-    'hover:bg-accent hover:text-accent-foreground',
-    isAnyChildActive ? 'text-accent-foreground' : 'text-muted-foreground',
-    collapsed && 'justify-center px-2',
+    'flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-base font-semibold transition-colors cursor-pointer select-none',
+    'hover:bg-muted',
+    isAnyChildActive ? 'text-sidebar-accent-foreground' : 'text-sidebar-foreground',
   )
-
-  if (collapsed) {
-    return (
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <button
-              type="button"
-              className={parentClass}
-              onClick={() => {
-                setUserOpen(true)
-                onExpand?.()
-              }}
-              aria-label={`Expand ${label}`}
-            />
-          }
-        >
-          <Icon className="h-4 w-4 shrink-0" />
-        </TooltipTrigger>
-        <TooltipContent side="right">{label}</TooltipContent>
-      </Tooltip>
-    )
-  }
 
   return (
     <div>
@@ -74,11 +47,13 @@ export function NavGroup({ label, icon: Icon, items, collapsed, onExpand, onNavi
         type="button"
         className={cn(parentClass, 'w-full')}
         onClick={() => setUserOpen(!open)}
+        aria-expanded={open}
       >
-        <Icon className="h-4 w-4 shrink-0" />
+        <Icon aria-hidden="true" className="size-5 shrink-0" />
         <span className="truncate flex-1 text-left">{label}</span>
         <ChevronDown
-          className={cn('h-3.5 w-3.5 shrink-0 transition-transform', open && 'rotate-180')}
+          aria-hidden="true"
+          className={cn('h-4 w-4 shrink-0 transition-transform', open && 'rotate-180')}
         />
       </button>
 
@@ -149,10 +124,10 @@ function ChildLink({ link, isActive, onNavigate }: { link: NavLink; isActive: bo
     <Link
       href={link.href}
       onClick={onNavigate}
+      aria-current={isActive ? 'page' : undefined}
       className={cn(
-        'rounded-md px-2 py-1.5 text-sm transition-colors',
-        'hover:bg-accent hover:text-accent-foreground',
-        isActive ? 'bg-accent text-accent-foreground font-medium' : 'text-muted-foreground',
+        'rounded-lg px-2.5 py-2 text-[0.9375rem] transition-colors',
+        isActive ? 'bg-sidebar-accent text-sidebar-accent-foreground font-semibold' : 'text-sidebar-foreground hover:bg-muted',
       )}
     >
       {link.label}
@@ -182,7 +157,7 @@ function CollapsibleSection({
         type="button"
         onClick={() => setUserOpen(!open)}
         className={cn(
-          'flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm font-semibold transition-colors select-none cursor-pointer',
+          'flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm font-bold transition-colors select-none cursor-pointer',
           'hover:text-foreground',
           hasActiveLink ? 'text-foreground' : 'text-muted-foreground',
         )}

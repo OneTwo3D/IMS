@@ -1876,7 +1876,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
           {/* More actions dropdown (PDF, Email, Clone) */}
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
+            <DropdownMenuTrigger render={<Button variant="outline" size="sm" aria-label="More actions" />}>
               <EllipsisVertical className="h-4 w-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">

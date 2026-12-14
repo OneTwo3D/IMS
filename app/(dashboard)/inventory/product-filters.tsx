@@ -170,7 +170,6 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
                 variant="outline"
                 size="sm"
                 className="h-8"
-                aria-label="Column settings"
               />
             }
           >

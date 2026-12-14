@@ -111,8 +111,8 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
-        <Link href="/sales" className="text-muted-foreground hover:text-foreground">
-          <ChevronLeft className="h-4 w-4" />
+        <Link href="/sales" aria-label="Back to sales orders" className="text-muted-foreground hover:text-foreground">
+          <ChevronLeft aria-hidden="true" className="h-4 w-4" />
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{so.displayOrderNumber}</h1>
       </div>

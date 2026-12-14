@@ -43,7 +43,7 @@ export function CategoryBadge({ tone, children, className }: { tone: AnyTone; ch
 }
 
 /**
- * Header pill: "N Needs action" etc. A link to the filtered list. Colour + icon + number + word; on a phone the word
+ * Header pill: "N Needs action" etc. A link to the filtered list. Coloured only when count > 0 (grey at 0); colour + icon + number + word; on a phone the word
  * collapses to screen-reader-only text but the icon and number stay.
  */
 export function StatusPill({
@@ -52,12 +52,14 @@ export function StatusPill({
   const meta = TONE_META[tone]
   const Icon = meta.icon
   const word = label ?? meta.label
+  // Colour is reserved for meaning: a pill with nothing in it is neutral grey and only turns red / amber / blue above 0.
+  const shown: Tone = count > 0 ? tone : 'neutral'
   return (
     <Link
       href={href}
       className={cn(
         'inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[0.9375rem] font-bold ring-1 ring-inset ring-current hover:brightness-95 dark:hover:brightness-110',
-        TONE_CLASSES[tone].soft, className,
+        TONE_CLASSES[shown].soft, className,
       )}
       {...rest}
     >

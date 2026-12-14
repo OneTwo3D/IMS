@@ -1,0 +1,193 @@
+'use client'
+
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { Search } from 'lucide-react'
+import type { SearchGroup } from '@/lib/shell/global-search'
+import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
+
+// Same 3-character floor the order lists and the search API enforce.
+const MIN_CHARS = ORDER_LIST_MIN_SUBSTRING_LENGTH
+
+/**
+ * Top-bar search (role=search, "/" focuses it). A combobox over /api/shell/search: orders, products, customers and
+ * purchase orders by number, SKU, name or e-mail. Arrow keys move through results, Enter opens one (or the first
+ * group's full list when none is highlighted), Escape closes. Read-only navigation; nothing is changed from here.
+ */
+export function GlobalSearch() {
+  const router = useRouter()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const boxRef = useRef<HTMLFormElement>(null)
+  const listId = useId()
+  const [query, setQuery] = useState('')
+  const [groups, setGroups] = useState<SearchGroup[]>([])
+  const [loading, setLoading] = useState(false)
+  const [open, setOpen] = useState(false)
+  const [active, setActive] = useState(-1)
+
+  const flat = useMemo(() => groups.flatMap((g) => g.hits), [groups])
+  const q = query.trim()
+  const searchable = q.length >= MIN_CHARS
+
+  useEffect(() => {
+    if (!searchable) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      setLoading(true)
+      try {
+        const res = await fetch(`/api/shell/search?q=${encodeURIComponent(q)}`, { signal: controller.signal, cache: 'no-store' })
+        if (!res.ok) throw new Error('search failed')
+        const data = (await res.json()) as { groups: SearchGroup[] }
+        setGroups(data.groups)
+        setActive(-1)
+      } catch (error) {
+        if ((error as Error).name !== 'AbortError') setGroups([])
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }, 250)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [q, searchable])
+
+  // "/" focuses the search unless the user is typing somewhere.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
+      const t = e.target as HTMLElement | null
+      const tag = t?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return
+      e.preventDefault()
+      inputRef.current?.focus()
+      setOpen(true)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  useEffect(() => {
+    function onDown(e: MouseEvent) {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [])
+
+  function go(href: string) {
+    setOpen(false)
+    setQuery('')
+    setGroups([])
+    inputRef.current?.blur()
+    router.push(href)
+  }
+
+  function onKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setOpen(true)
+      setActive((i) => (flat.length ? (i + 1) % flat.length : -1))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActive((i) => (flat.length ? (i <= 0 ? flat.length - 1 : i - 1) : -1))
+    } else if (e.key === 'Escape') {
+      if (open) {
+        e.preventDefault()
+        setOpen(false)
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      if (!searchable) return
+      if (active >= 0 && flat[active]) go(flat[active].href)
+      else if (groups[0]) go(groups[0].moreHref)
+    }
+  }
+
+  const panelOpen = open && q.length > 0
+  const showPanel = panelOpen && searchable && groups.length > 0
+  const empty = searchable && !loading && groups.length === 0
+  // Index of each group's first option within the flat list (for aria-activedescendant).
+  const offsets = groups.map((_, gi) => groups.slice(0, gi).reduce((n, g) => n + g.hits.length, 0))
+
+  return (
+    <form
+      ref={boxRef}
+      role="search"
+      aria-label="Global"
+      onSubmit={(e) => e.preventDefault()}
+      className="relative min-w-0 flex-1 basis-48 max-w-xl max-md:order-last max-md:basis-full max-md:max-w-none"
+    >
+      <label htmlFor={`${listId}-input`} className="sr-only">
+        Search orders, products and customers
+      </label>
+      <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-[18px] -translate-y-1/2 text-muted-foreground" />
+      <input
+        ref={inputRef}
+        id={`${listId}-input`}
+        type="search"
+        role="combobox"
+        aria-expanded={showPanel}
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={showPanel && active >= 0 ? `${listId}-opt-${active}` : undefined}
+        aria-keyshortcuts="/"
+        autoComplete="off"
+        placeholder="Search orders, products, customers…"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value)
+          setOpen(true)
+        }}
+        onFocus={() => setOpen(true)}
+        onKeyDown={onKeyDown}
+        className="min-h-11 w-full rounded-lg border-2 border-input bg-card pl-10 pr-12 text-base text-foreground placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
+      />
+      <kbd
+        aria-hidden="true"
+        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rounded-md border bg-muted px-2 py-0.5 text-sm font-semibold text-muted-foreground max-md:hidden"
+      >
+        /
+      </kbd>
+      <div role="status" aria-live="polite" className="sr-only">
+        {searchable && !loading ? (flat.length ? `${flat.length} results` : 'No results') : ''}
+      </div>
+      <div
+        hidden={!panelOpen}
+        className="absolute left-0 right-0 top-full z-50 mt-2 max-h-[70vh] overflow-y-auto rounded-xl border bg-popover p-2 text-popover-foreground shadow-lg"
+      >
+        {!searchable && <p className="px-3 py-2 text-muted-foreground">Type at least {MIN_CHARS} characters to search.</p>}
+        {searchable && loading && groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">Searching…</p>}
+        {empty && <p className="px-3 py-2 text-muted-foreground">No orders, products or customers match “{q}”.</p>}
+        <div id={listId} role="listbox" aria-label="Search results" hidden={groups.length === 0 || !searchable}>
+          {groups.map((group, gi) => (
+            <div key={group.key} role="group" aria-label={group.title}>
+              <p aria-hidden="true" className="px-3 pb-1 pt-2 text-sm font-bold text-muted-foreground">
+                {group.title}
+              </p>
+              {group.hits.map((hit, hi) => {
+                const i = offsets[gi] + hi
+                return (
+                  // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/interactive-supports-focus -- combobox pattern: focus stays in the input (aria-activedescendant) and the keys are handled there
+                  <div
+                    key={hit.id}
+                    id={`${listId}-opt-${i}`}
+                    role="option"
+                    aria-selected={active === i}
+                    onMouseEnter={() => setActive(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => go(hit.href)}
+                    className={`flex cursor-pointer items-baseline gap-3 rounded-lg px-3 py-2 ${active === i ? 'bg-primary-tint text-primary-tint-foreground' : ''}`}
+                  >
+                    <span className="font-semibold">{hit.label}</span>
+                    {hit.detail && <span className="truncate text-sm text-muted-foreground">{hit.detail}</span>}
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    </form>
+  )
+}

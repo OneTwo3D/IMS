@@ -226,9 +226,10 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
   function coField(key: keyof OrganisationData, label: string, opts?: { type?: string; span?: number }) {
     return (
       <div className={`space-y-1.5 ${opts?.span === 2 ? 'sm:col-span-2' : ''}`}>
-        <Label className="text-xs">{label}</Label>
+        <Label htmlFor={`co-field-${key}`} className="text-xs">{label}</Label>
         {key === 'country' ? (
           <CountrySelect
+            id={`co-field-${key}`}
             value={co.country}
             onChange={(value) => setCo((p) => ({ ...p, country: value }))}
             allowBlank={false}
@@ -236,6 +237,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
           />
         ) : key === 'timezone' ? (
           <select
+            id={`co-field-${key}`}
             value={co.timezone}
             onChange={(e) => setCo((p) => ({ ...p, timezone: e.target.value }))}
             className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
@@ -246,6 +248,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
           </select>
         ) : (
           <Input
+            id={`co-field-${key}`}
             type={opts?.type ?? 'text'}
             value={(co[key] as string) ?? ''}
             onChange={(e) => setCo((p) => ({ ...p, [key]: e.target.value || null }))}
@@ -310,6 +313,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                   onClick={() => fileRef.current?.click()}
                   className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                   disabled={uploading}
+                  aria-label="Upload icon"
                 >
                   {uploading ? <Loader2 className="h-5 w-5 text-white animate-spin" /> : <Camera className="h-5 w-5 text-white" />}
                 </button>
@@ -343,6 +347,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                   onClick={() => docFileRef.current?.click()}
                   className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                   disabled={uploadingDoc}
+                  aria-label="Upload document logo"
                 >
                   {uploadingDoc ? <Loader2 className="h-5 w-5 text-white animate-spin" /> : <Camera className="h-5 w-5 text-white" />}
                 </button>
@@ -369,8 +374,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
             {coField('vatNumber', 'VAT Number')}
             {coField('companyNumber', 'Company Number')}
             <div className="space-y-1.5">
-              <Label className="text-xs">Base Currency</Label>
-              <select
+              <Label htmlFor="co-base-currency" className="text-xs">Base Currency</Label>
+              <select id="co-base-currency"
                 value={co.baseCurrency}
                 onChange={(e) => setCo((p) => ({ ...p, baseCurrency: e.target.value }))}
                 className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm font-mono"
@@ -530,8 +535,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     <div className="text-[11px] text-muted-foreground">{r.description}</div>
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-prefix-${r.key}`} className="text-xs">Prefix</Label>
+                    <Input id={`co-prefix-${r.key}`}
                       value={num[r.key]}
                       onChange={(e) => setNum((p) => ({ ...p, [r.key]: e.target.value }))}
                       className="h-8 w-32 text-xs font-mono"
@@ -571,8 +576,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     <div className="text-[11px] text-muted-foreground">Order and invoice numbers for imported orders</div>
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Order Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-order-prefix-${c.id}`} className="text-xs">Order Prefix</Label>
+                    <Input id={`co-order-prefix-${c.id}`}
                       value={cp.orderPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -585,8 +590,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Invoice Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-invoice-prefix-${c.id}`} className="text-xs">Invoice Prefix</Label>
+                    <Input id={`co-invoice-prefix-${c.id}`}
                       value={cp.invPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -624,16 +629,16 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg">
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">SMTP Host</Label>
-              <Input value={em.smtp_host} onChange={(e) => setEm((p) => ({ ...p, smtp_host: e.target.value }))} className="h-9" placeholder="smtp.example.com" />
+              <Label htmlFor="co-smtp-host" className="text-xs">SMTP Host</Label>
+              <Input id="co-smtp-host" value={em.smtp_host} onChange={(e) => setEm((p) => ({ ...p, smtp_host: e.target.value }))} className="h-9" placeholder="smtp.example.com" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Port</Label>
-              <Input value={em.smtp_port} onChange={(e) => setEm((p) => ({ ...p, smtp_port: e.target.value }))} className="h-9" placeholder="587" />
+              <Label htmlFor="co-port" className="text-xs">Port</Label>
+              <Input id="co-port" value={em.smtp_port} onChange={(e) => setEm((p) => ({ ...p, smtp_port: e.target.value }))} className="h-9" placeholder="587" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Security</Label>
-              <select
+              <Label htmlFor="co-security" className="text-xs">Security</Label>
+              <select id="co-security"
                 value={em.smtp_secure}
                 onChange={(e) => setEm((p) => ({ ...p, smtp_secure: e.target.value }))}
                 className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
@@ -644,48 +649,48 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
               </select>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Username</Label>
-              <Input value={em.smtp_user} onChange={(e) => setEm((p) => ({ ...p, smtp_user: e.target.value }))} className="h-9" autoComplete="off" />
+              <Label htmlFor="co-username" className="text-xs">Username</Label>
+              <Input id="co-username" value={em.smtp_user} onChange={(e) => setEm((p) => ({ ...p, smtp_user: e.target.value }))} className="h-9" autoComplete="off" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Password</Label>
-              <Input type="password" value={em.smtp_pass} onChange={(e) => setEm((p) => ({ ...p, smtp_pass: e.target.value }))} className="h-9" autoComplete="off" />
+              <Label htmlFor="co-password" className="text-xs">Password</Label>
+              <Input id="co-password" type="password" value={em.smtp_pass} onChange={(e) => setEm((p) => ({ ...p, smtp_pass: e.target.value }))} className="h-9" autoComplete="off" />
             </div>
             <div className="sm:col-span-2 border-t pt-3 mt-1" />
             <div className="space-y-1.5">
-              <Label className="text-xs">From Name</Label>
-              <Input value={em.from_name} onChange={(e) => setEm((p) => ({ ...p, from_name: e.target.value }))} className="h-9" placeholder="onetwoInventory" />
+              <Label htmlFor="co-from-name" className="text-xs">From Name</Label>
+              <Input id="co-from-name" value={em.from_name} onChange={(e) => setEm((p) => ({ ...p, from_name: e.target.value }))} className="h-9" placeholder="onetwoInventory" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">From Email</Label>
-              <Input type="email" value={em.from_email} onChange={(e) => setEm((p) => ({ ...p, from_email: e.target.value }))} className="h-9" placeholder="accounts@yourdomain.com" />
+              <Label htmlFor="co-from-email" className="text-xs">From Email</Label>
+              <Input id="co-from-email" type="email" value={em.from_email} onChange={(e) => setEm((p) => ({ ...p, from_email: e.target.value }))} className="h-9" placeholder="accounts@yourdomain.com" />
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">Reply-To</Label>
-              <Input type="email" value={em.reply_to} onChange={(e) => setEm((p) => ({ ...p, reply_to: e.target.value }))} className="h-9" placeholder="Optional" />
+              <Label htmlFor="co-reply-to" className="text-xs">Reply-To</Label>
+              <Input id="co-reply-to" type="email" value={em.reply_to} onChange={(e) => setEm((p) => ({ ...p, reply_to: e.target.value }))} className="h-9" placeholder="Optional" />
             </div>
             <div className="sm:col-span-2 border-t pt-3 mt-1" />
             <p className="sm:col-span-2 text-xs text-muted-foreground">Department email addresses — shown on documents as the contact for queries.</p>
             <div className="space-y-1.5">
-              <Label className="text-xs">Sales Email</Label>
-              <Input type="email" value={em.sales_email} onChange={(e) => setEm((p) => ({ ...p, sales_email: e.target.value }))} className="h-9" placeholder="sales@yourdomain.com" />
+              <Label htmlFor="co-sales-email" className="text-xs">Sales Email</Label>
+              <Input id="co-sales-email" type="email" value={em.sales_email} onChange={(e) => setEm((p) => ({ ...p, sales_email: e.target.value }))} className="h-9" placeholder="sales@yourdomain.com" />
               <p className="text-xs text-muted-foreground">Shown on invoices, sales orders, credit notes, packing slips</p>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Purchases Email</Label>
-              <Input type="email" value={em.purchases_email} onChange={(e) => setEm((p) => ({ ...p, purchases_email: e.target.value }))} className="h-9" placeholder="purchasing@yourdomain.com" />
+              <Label htmlFor="co-purchases-email" className="text-xs">Purchases Email</Label>
+              <Input id="co-purchases-email" type="email" value={em.purchases_email} onChange={(e) => setEm((p) => ({ ...p, purchases_email: e.target.value }))} className="h-9" placeholder="purchasing@yourdomain.com" />
               <p className="text-xs text-muted-foreground">Shown on purchase orders and RFQs</p>
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">Support Email</Label>
-              <Input type="email" value={em.support_email} onChange={(e) => setEm((p) => ({ ...p, support_email: e.target.value }))} className="h-9" placeholder="support@yourdomain.com" />
+              <Label htmlFor="co-support-email" className="text-xs">Support Email</Label>
+              <Input id="co-support-email" type="email" value={em.support_email} onChange={(e) => setEm((p) => ({ ...p, support_email: e.target.value }))} className="h-9" placeholder="support@yourdomain.com" />
               <p className="text-xs text-muted-foreground">General support contact</p>
             </div>
           </div>
           <div className="mt-4 grid grid-cols-1 gap-3 max-w-lg">
             <div className="space-y-1.5">
-              <Label className="text-xs">Test Email Recipient</Label>
-              <Input
+              <Label htmlFor="co-test-email-recipient" className="text-xs">Test Email Recipient</Label>
+              <Input id="co-test-email-recipient"
                 type="email"
                 value={testEmail}
                 onChange={(e) => setTestEmail(e.target.value)}
@@ -837,8 +842,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     </div>
                     {tpl.type !== 'quote' && tpl.showPaymentTerms && (
                       <div className="space-y-1.5 max-w-xs">
-                        <Label className="text-xs">Payment Terms Text</Label>
-                        <Input
+                        <Label htmlFor={`co-payment-terms-${tpl.type}`} className="text-xs">Payment Terms Text</Label>
+                        <Input id={`co-payment-terms-${tpl.type}`}
                           value={tpl.paymentTermsText}
                           onChange={(e) => updateTpl(tpl.type, 'paymentTermsText', e.target.value)}
                           className="h-8 text-xs"
