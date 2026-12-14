@@ -131,14 +131,14 @@ test('the records page labels every verdict the writer can produce, and the help
   assert.match(help, /delete-by|retain until|keep until/i)
 })
 
-import { accountingRetentionInTx, postedLedgerDocumentsInTx } from '../lib/domain/erasure/accounting-retention.ts'
+import { accountingRetentionInTx, hasStorefrontHistory, postedLedgerDocumentsInTx } from '../lib/domain/erasure/accounting-retention.ts'
 
-type MockOrder = { id: string; accountingInvoiceId?: string | null; status?: string; paidAt?: Date | null; invoicedAt?: Date | null; shippedAt?: Date | null; cancelledAt?: Date | null; createdAt: Date }
+type MockOrder = { id: string; externalUpdatedAt?: Date | null; outsideImsFulfilmentAt?: Date | null; paymentRemovedAt?: Date | null; accountingInvoiceId?: string | null; status?: string; paidAt?: Date | null; invoicedAt?: Date | null; shippedAt?: Date | null; cancelledAt?: Date | null; createdAt: Date }
 type MockRefund = { id: string; orderId: string; accountingCreditNoteId?: string | null; refundedAt: Date }
 type MockLink = { orderId: string; connector: string; externalOrderId: string }
 // The mocks APPLY the where clauses the code sends (ids, connector, the refund OR), so a wrong filter fails a test rather than passing on a fixed fixture.
 const mkLedger = (opts: { orders: MockOrder[]; refunds?: MockRefund[]; fy?: string | null; links?: MockLink[] }) => ({
-  salesOrder: { findMany: async (a: { where: { id: { in: string[] } } }) => opts.orders.filter((o) => a.where.id.in.includes(o.id)).map((o) => ({ accountingInvoiceId: null, paidAt: null, invoicedAt: null, shippedAt: null, cancelledAt: null, ...o })) },
+  salesOrder: { findMany: async (a: { where: { id: { in: string[] } } }) => opts.orders.filter((o) => a.where.id.in.includes(o.id)).map((o) => ({ accountingInvoiceId: null, paidAt: null, invoicedAt: null, shippedAt: null, cancelledAt: null, externalUpdatedAt: null, outsideImsFulfilmentAt: null, paymentRemovedAt: null, ...o })) },
   salesOrderRefund: {
     findMany: async (a: { where: { id: { in: string[] }; OR: Array<{ accountingCreditNoteId?: unknown; orderId?: { in: string[] } }> } }) =>
       (opts.refunds ?? []).filter((r) => a.where.id.in.includes(r.id) && a.where.OR.some((c) => (c.accountingCreditNoteId !== undefined && (r.accountingCreditNoteId ?? null) !== null) || (c.orderId !== undefined && c.orderId.in.includes(r.orderId)))),
@@ -202,4 +202,33 @@ test('the retention date uses the LATEST of the order\'s dates, and the day in E
   assert.equal(noon.accounting?.retainUntil, '2032-03-31')
   const winter = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-01-10T23:30:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
   assert.equal(winter.accounting?.retainUntil, '2032-03-31')
+})
+
+test('the retention date also follows externalUpdatedAt, outsideImsFulfilmentAt and paymentRemovedAt', async () => {
+  const erasedAt = D('2026-12-12T00:00:00Z')
+  const base = { id: 'o', createdAt: D('2026-03-29T10:00:00Z'), paidAt: D('2026-03-30T10:00:00Z') }
+  const at = async (extra: Partial<MockOrder>) => (await accountingRetentionInTx(mkLedger({ orders: [{ ...base, ...extra }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)).accounting?.retainUntil
+  // paid 30 March, completed in WooCommerce 2 April (Xeroom invoices on completion), no IMS shipment
+  assert.equal(await at({}), '2032-03-31')
+  assert.equal(await at({ externalUpdatedAt: D('2026-04-02T10:00:00Z') }), '2033-03-31')
+  assert.equal(await at({ outsideImsFulfilmentAt: D('2026-04-02T10:00:00Z') }), '2033-03-31')
+  assert.equal(await at({ paymentRemovedAt: D('2026-04-02T10:00:00Z') }), '2033-03-31')
+})
+
+test('a customer with a storefront customer id counts as having a ledger trace (orders IMS never imported); one without does not', () => {
+  assert.equal(hasStorefrontHistory([42]), true)
+  assert.equal(hasStorefrontHistory([null, undefined, 7]), true)
+  assert.equal(hasStorefrontHistory([]), false)
+  assert.equal(hasStorefrontHistory([null, undefined]), false)
+  assert.equal(hasStorefrontHistory([0, '0', 'abc', NaN, -3, '']), false, 'only a positive integer id counts')
+  assert.equal(hasStorefrontHistory(['12']), true)
+})
+
+test('with a storefront history the retention is dated from the LATER of the posted documents and the erasure date', async () => {
+  const erasedAt = D('2026-12-12T00:00:00Z')
+  const ledger = () => mkLedger({ orders: [{ id: 'o', createdAt: D('2025-01-10T00:00:00Z'), paidAt: D('2025-01-10T00:00:00Z') }], links: [woo('o')], fy: '03-31' })
+  assert.equal((await accountingRetentionInTx(ledger(), ['o'], [], erasedAt)).accounting?.retainUntil, '2031-03-31')
+  assert.equal((await accountingRetentionInTx(ledger(), ['o'], [], erasedAt, true)).accounting?.retainUntil, '2033-03-31', 'runs from the erasure date, not the 2025 order')
+  const later = mkLedger({ orders: [{ id: 'o', createdAt: D('2027-05-01T00:00:00Z') }], links: [woo('o')], fy: '03-31' })
+  assert.equal((await accountingRetentionInTx(later, ['o'], [], erasedAt, true)).accounting?.retainUntil, '2034-03-31', 'a later document still wins')
 })
