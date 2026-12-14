@@ -431,6 +431,14 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated user with sales permission.',
   },
+  '/api/shell/search': {
+    access: 'authenticated',
+    reason: 'Requires an authenticated internal user; read-only navigation search whose groups are each gated on the sales, inventory or purchasing permission.',
+  },
+  '/api/shell/status': {
+    access: 'authenticated',
+    reason: 'Requires an authenticated internal user; returns only the header status counts the role may act on.',
+  },
   '/api/shopping/manual-sync': {
     access: 'admin',
     reason: 'Manual shopping connector sync is restricted through requireApiAdmin.',
