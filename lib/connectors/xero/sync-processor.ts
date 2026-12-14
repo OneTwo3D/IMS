@@ -6441,7 +6441,7 @@ async function guardSalesInvoiceNumberOwnership(
       const siblings = referenceType === 'SalesOrder'
         ? await db.accountingSyncLog.findMany({
             where: { connector: XERO_CONNECTOR, type: 'SALES_INVOICE', referenceType, referenceId },
-            select: { externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true },
+            select: { externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true, retryCount: true, abandonedBeforeRemoteCall: true },
           })
         : []
       draftOwnership = {

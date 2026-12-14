@@ -460,6 +460,8 @@ test('the whole file is censused: every fence call and every direct remote write
       `the direct remote write at line ${number} (${line.trim().slice(0, 60)}) has no claim fence immediately above it`,
     )
   }
+  // KNOWN GAPS of (3): a helper that writes through a second function in its module (one level of delegation) is not found; a helper imported from outside lib/connectors/xero/ (or through an
+  // index module) is not scanned; a helper passed as a value rather than called is not seen by the call-site check. None exists today.
   // (3) REMOTE-WRITING HELPERS OUTSIDE processEntry. The remote helpers the processor imports from its sibling Xero modules (those whose exported body contains a direct write primitive) are
   // derived from the modules themselves, pinned as a set so a new one is a decision, and every CALL of one anywhere in sync-processor.ts has a claim fence directly above it.
   const xeroDir = new URL('../../lib/connectors/xero/', import.meta.url)
@@ -467,7 +469,7 @@ test('the whole file is censused: every fence call and every direct remote write
   for (const m of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'(?:\.\/|@\/lib\/connectors\/xero\/)([\w-]+)'/g)) {
     if (m[2] === 'api') continue
     const modulePath = new URL(`${m[2]}.ts`, xeroDir)
-    if (!existsSync(modulePath)) continue
+    assert.ok(existsSync(modulePath), `the helper module ${m[2]} imported by sync-processor.ts is found (a module the census cannot read is a hole in it)`)
     const text = readFileSync(modulePath, 'utf8')
     for (const raw of m[1].split(',')) {
       const name = raw.trim().split(/\s+as\s+/)[0]

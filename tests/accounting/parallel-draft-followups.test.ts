@@ -117,7 +117,7 @@ test('the ownership set holds ONLY stamped draft rows\' document ids: a real inv
 test('the processor reads the order\'s own draft documents and the order reference, and passes them to the decision (source guard)', () => {
   const src = readFileSync('lib/connectors/xero/sync-processor.ts', 'utf8')
   // ALL of the order's sales-invoice rows are read (not only those with a recorded document id): a cancelled / retired row's attemptedInvoiceNumber is evidence too
-  assert.match(src, /type: 'SALES_INVOICE', referenceType, referenceId \},\n\s+select: \{ externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true \}/)
+  assert.match(src, /type: 'SALES_INVOICE', referenceType, referenceId \},\n\s+select: \{ externalTransactionId: true, attemptedInvoiceNumber: true, payload: true, remoteAttemptedAt: true, status: true, processingStartedAt: true, retryCount: true, abandonedBeforeRemoteCall: true \}/)
   assert.match(src, /draftOwnership = \{\n\s+ownDocumentIds: collectOwnDraftDocumentIds\(siblings\),\n\s+ownAttemptedNumbers: collectOwnDraftAttemptedNumbers\(siblings\)/)
 })
 
@@ -138,36 +138,49 @@ test('a stray DRAFT left by a cancelled / retired draft row of the same order (a
   assert.equal(decide({ ...next, draftOwnership: { ownDocumentIds: [], ownAttemptedNumbers: ['IMS-12345'], reference: null } }).post, false)
 })
 
-test('the attempted-number set holds ONLY stamped draft rows\' numbers (a real invoice sibling\'s attempt is never in it), and only rows whose post MAY HAVE LANDED', () => {
+test('the attempted-number set holds ONLY stamped draft rows\' numbers (a real invoice sibling\'s attempt is never in it)', () => {
   const real = realPayload()
-  const now = Date.UTC(2026, 11, 14, 12, 0, 0)
-  const sent = new Date(now - 60_000)
+  // SALES_INVOICE rows as production writes them: no remoteAttemptedAt, the number stamp set under the claim before the send
   const numbers = collectOwnDraftAttemptedNumbers([
-    { attemptedInvoiceNumber: 'IMS-1', payload: draftOf(real), remoteAttemptedAt: sent },
-    { attemptedInvoiceNumber: ' IMS-1 ', payload: draftOf(real), remoteAttemptedAt: sent },
-    { attemptedInvoiceNumber: 'INV-1', payload: real, remoteAttemptedAt: sent },
-    { attemptedInvoiceNumber: null, payload: draftOf(real), remoteAttemptedAt: sent },
-    { attemptedInvoiceNumber: '  ', payload: draftOf(real), remoteAttemptedAt: sent },
-    { attemptedInvoiceNumber: 'IMS-2', payload: draftOf(real), remoteAttemptedAt: sent },
-  ], { now })
+    { attemptedInvoiceNumber: 'IMS-1', payload: draftOf(real), retryCount: 1 },
+    { attemptedInvoiceNumber: ' IMS-1 ', payload: draftOf(real), retryCount: 1 },
+    { attemptedInvoiceNumber: 'INV-1', payload: real, retryCount: 1 },
+    { attemptedInvoiceNumber: null, payload: draftOf(real), retryCount: 1 },
+    { attemptedInvoiceNumber: '  ', payload: draftOf(real), retryCount: 1 },
+    { attemptedInvoiceNumber: 'IMS-2', payload: draftOf(real), retryCount: 1 },
+  ])
   assert.deepEqual(numbers, ['IMS-1', 'IMS-2'])
 })
 
-test('a sibling that was only STAMPED by the slot fence (no remote attempt, no stale claim) proves nothing; a recorded attempt or a stale PROCESSING claim does', () => {
+test('a sibling counts when its post may have landed by the evidence a SALES_INVOICE row really has; a row never sent, or retired as never sent, proves nothing', () => {
   const real = realPayload()
   const now = Date.UTC(2026, 11, 14, 12, 0, 0)
   const staleMs = 900_000
-  const base = { attemptedInvoiceNumber: 'IMS-12345', payload: draftOf(real) }
+  const base = { attemptedInvoiceNumber: 'IMS-12345', payload: draftOf(real), remoteAttemptedAt: null, retryCount: 0, abandonedBeforeRemoteCall: false }
   const count = (row: Record<string, unknown>) => collectOwnDraftAttemptedNumbers([{ ...base, ...row }], { now, staleClaimMs: staleMs })
-  assert.deepEqual(count({ status: 'PENDING', remoteAttemptedAt: null }), [], 'stamped only (pending)')
-  assert.deepEqual(count({ status: 'CANCELLED', remoteAttemptedAt: null }), [], 'stamped only (cancelled before any send)')
-  assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: new Date(now - 1_000) }), [], 'a LIVE claim is not a lost post')
-  assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: null }), [], 'no claim instant, no stale proof')
+  assert.deepEqual(count({ status: 'CANCELLED', abandonedBeforeRemoteCall: true }), [], 'retired as never sent')
+  assert.deepEqual(count({ status: 'PENDING', attemptedInvoiceNumber: null }), [], 'never reached the stamp')
+  assert.deepEqual(count({ status: 'FAILED', retryCount: 1 }), ['IMS-12345'], 'a retry was spent')
+  assert.deepEqual(count({ status: 'CANCELLED', retryCount: 2 }), ['IMS-12345'], 'retired as possibly sent')
   assert.deepEqual(count({ status: 'PROCESSING', processingStartedAt: new Date(now - staleMs - 1) }), ['IMS-12345'], 'a stale claim may have posted')
-  assert.deepEqual(count({ status: 'FAILED', remoteAttemptedAt: new Date(now - 5_000) }), ['IMS-12345'], 'a recorded remote attempt may have landed')
-  // end to end: a hand-made DRAFT under the IMS number with the order's Reference is refused when the siblings only carry the stamp
-  const hand = decide({ lookup: lookup([claim()]), attemptedInvoiceNumber: null, draftOwnership: { ownDocumentIds: [], ownAttemptedNumbers: count({ status: 'PENDING', remoteAttemptedAt: null }), reference: 'WC-12345' } })
-  assert.equal(hand.post, false)
+  assert.deepEqual(count({ status: 'CANCELLED', abandonedBeforeRemoteCall: false }), ['IMS-12345'], 'stamped and not retired as never sent')
+})
+
+test('END TO END: row A posts and loses the response, the sweep retires A as possibly sent, row B (a fresh draft row) adopts the stray DRAFT; a hand-made draft is still refused', () => {
+  const real = realPayload()
+  // row A as production leaves it after the sweep: CANCELLED, stamped, retried, no remoteAttemptedAt, not abandonedBeforeRemoteCall
+  const rowA = { externalTransactionId: null, attemptedInvoiceNumber: 'IMS-12345', payload: draftOf(real), remoteAttemptedAt: null, status: 'CANCELLED', retryCount: 1, abandonedBeforeRemoteCall: false, processingStartedAt: null }
+  const asB = (siblings: Array<Record<string, unknown>>) => decide({
+    lookup: lookup([claim()]), attemptedInvoiceNumber: null,
+    draftOwnership: { ownDocumentIds: collectOwnDraftDocumentIds(siblings as never), ownAttemptedNumbers: collectOwnDraftAttemptedNumbers(siblings as never), reference: 'WC-12345' },
+  })
+  const adopted = asB([rowA, { ...rowA, id: 'b', attemptedInvoiceNumber: null, status: 'PROCESSING', retryCount: 0 }])
+  assert.equal(adopted.post, true)
+  if (adopted.post) assert.equal(adopted.basis, 'own-document')
+  // a hand-made DRAFT under the IMS number with the order's Reference, and no IMS attempt behind it: refused
+  assert.equal(asB([{ ...rowA, attemptedInvoiceNumber: null, retryCount: 0, status: 'PENDING' }]).post, false, 'a sibling that never reached the send point')
+  assert.equal(asB([{ ...rowA, retryCount: 0, abandonedBeforeRemoteCall: true }]).post, false, 'a sibling retired as never sent')
+  assert.equal(asB([]).post, false, 'no sibling at all')
 })
 
 // ---- 4/5. the draft shadow digest is the switch-OFF digest, and its failure is not silent ----------------------------------------------------------
