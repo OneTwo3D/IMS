@@ -136,3 +136,36 @@ test('[rc swap save] a taxable code still says to choose a zero-rated one', { sk
   assert.match(result.error ?? '', /Choose a zero-rated, active Xero tax type/)
   assert.doesNotMatch(result.error ?? '', /not up to date yet/)
 })
+
+test('[rc swap save] with NO Xero organisation connected the advice is to connect Xero, not to wait for an hourly refresh, and the other settings are still stored', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  await d.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES', xero_sync_attach_pdf: 'true' } as never, null as never)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /XERO_NOT_CONNECTED/)
+  assert.match(result.error ?? '', /connect \(or reconnect\) Xero/)
+  assert.doesNotMatch(result.error ?? '', /refreshes hourly/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+  assert.equal(await stored(d, 'xero_sync_attach_pdf'), 'true')
+})
+
+test('[rc swap save] a list stamped for ANOTHER organisation also says to reconnect Xero', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  await d.db.accountingToken.update({ where: { connector: 'xero' }, data: { tenantId: 'tenant-rc-swap-other' } })
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'ECOUTPUTSERVICES' }, 'tenant-rc-swap-other')
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /XERO_LIST_WRONG_ORGANISATION/)
+  assert.match(result.error ?? '', /connect \(or reconnect\) Xero/)
+  assert.equal(await stored(d, SWAP_KEY), null)
+})
+
+test('[rc swap save] a refused swap does not stamp mapping ownership, even when a mapping-neutral setting is saved with it', { skip: !RUN }, async () => {
+  const d = await loadDeps()
+  await seed(d)
+  const result = await d.saveXeroSettings({ [SWAP_KEY]: 'OUTPUT2', xero_sync_attach_pdf: 'true' } as never, TENANT)
+  assert.equal(result.success, false)
+  assert.equal(await stored(d, SWAP_KEY), null)
+  assert.equal(await stored(d, STAMP_KEY), null, 'a refused swap is not a mapping write')
+})
