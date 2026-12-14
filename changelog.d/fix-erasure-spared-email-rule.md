@@ -2,3 +2,5 @@
 
 - A record excluded from an erasure request is now also protected when it joined the person through the shared-mailbox rule: a later alias of its mailbox (same address, capital letters or `+tag`) is held back, neither erased in IMS nor sent to the storefront, with an audit row and a note in the Anonymise result.
 - The storefront step refuses, before sending anything, when a member to be erased has the same email address (ignoring capitals) as a spared record, because the storefront would erase the spared person's account as well.
+- The storefront guard now protects everything IMS knows of a spared or held-back record, not just its current IMS email: the address it had when it was spared, the customer email on its orders and its storefront customer ids. A refusal no longer suggests editing an address (that does not help); it says to cancel the request or resolve the identity by hand. Editing the email of a record of an open erasure request is refused.
+- Records reachable only through a held-back record are reported and audited, and the held-back audit row is written inside the planning/final transaction.

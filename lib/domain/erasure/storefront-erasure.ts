@@ -17,11 +17,12 @@ import { logActivity } from '@/lib/activity-log'
 import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
+import { collisionFor, protectedIdentities } from './spared-identity'
 import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome } from '@/lib/connectors/woocommerce/erasure-request'
 
 const CONNECTOR = 'woocommerce'
 
-type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled'; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
+type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'refused-shared-identity'; collidesWith?: string; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
   await logActivity({
@@ -31,7 +32,7 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
     level: a.outcome === 'completed' || a.outcome === 'local-only' ? 'INFO' : 'WARNING',
     action: STOREFRONT_ERASURE_REQUEST_ACTION,
     description: 'Anonymise: storefront erasure request (see metadata for the request id and outcome)',
-    metadata: { outcome: a.outcome, wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null, retainedErasers: a.retained ?? [] },
+    metadata: { outcome: a.outcome, ...(a.collidesWith ? { collidesWith: a.collidesWith } : {}), wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null, retainedErasers: a.retained ?? [] },
     userId,
     resolveUser: false,
   })
@@ -41,18 +42,7 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
  * The storefront looks an email up case-insensitively, so asking it to erase a member's email also erases the account and orders of a SPARED (excluded) record that has the same
  * address. Returns the ids of the spared records whose current email equals `email` ignoring case and white space (empty when none).
  */
-// Case-insensitive, white-space-trimmed address (what the storefront's lookup treats as the same). Deliberately local: lib/domain/crm is a decided-modules-only import.
-const sameAddress = (email: string | null | undefined): string => (email ?? '').trim().toLowerCase()
-
-async function sparedWithSameEmail(memberId: string, email: string, excludedIds: string[]): Promise<string[]> {
-  const key = sameAddress(email)
-  // a member that is itself spared is skipped by the loops below, never sent
-  if (key === '' || excludedIds.length === 0 || excludedIds.includes(memberId)) return []
-  const spared = await db.customer.findMany({ where: { id: { in: excludedIds }, gdprAnonymisedAt: null }, select: { id: true, email: true } })
-  return spared.filter((c) => sameAddress(c.email) === key).map((c) => c.id)
-}
-
-const sharedMailboxRefusal = (midRun: boolean) => `A record of this person has the same email address (ignoring capitals) as a record that was spared (excluded) from this erasure. The storefront finds people by email, so asking it to erase this person would also erase the spared record's storefront account and orders. Nothing was sent to the storefront for it${midRun ? '; records already erased stay erased' : ' and nothing was erased'}. Give one of the two records a different email address, or cancel the erasure request, and click Anonymise again.`
+const sharedIdentityRefusal = (midRun: boolean) => `A record of this person shares an email address (ignoring capitals) or a storefront customer with a record that was spared (excluded) from this erasure, or that was held back from it. The storefront finds people by email and by customer id, so asking it to erase this person would also erase the other person's storefront account and orders, and IMS would then mirror that erasure. Nothing was sent to the storefront for it${midRun ? '; records already erased stay erased' : ' and nothing was erased'}. Changing an address in IMS does not help, because the storefront keeps its own copy. Cancel the erasure request, or resolve this identity by hand outside the erasure (for example in WP admin, Tools > Erase Personal Data), and then start again.`
 
 function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }>): string {
   switch (outcome.status) {
@@ -71,7 +61,7 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
 export function createStorefrontErasureStep(userId: string | null) {
   const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[] }
 
-  async function run(memberIds: string[], requestId: string, erasedSoFar: number): Promise<string | null> {
+  async function run(memberIds: string[], requestId: string, erasedSoFar: number, held: string[] = []): Promise<string | null> {
     if (!(await isWooErasureRequestEnabled())) return null
     // Only ever upgrade the mode across calls: a later local-only call must not hide the storefront note or the retained warning.
     if (summary.mode === 'off') summary.mode = 'local-only'
@@ -92,12 +82,16 @@ export function createStorefrontErasureStep(userId: string | null) {
       }
     }
 
-    // The spared records' addresses: refuse before the first request leaves when a member's email is the same address as a spared record's.
-    const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true } })
+    // Everything the storefront holds for the spared and held-back records: refuse before the first request leaves when a member shares an address or a storefront customer with it.
+    const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true, memberIdentityKeys: true } })
+    const sparedIds = request?.excludedMemberIds ?? []
+    const protectedNow = await protectedIdentities(sparedIds, held, request?.memberIdentityKeys)
     for (const m of members) {
-      if ((await sparedWithSameEmail(m.id, (m.email ?? '').trim(), request?.excludedMemberIds ?? [])).length > 0) {
-        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
-        return sharedMailboxRefusal(midRun)
+      if (sparedIds.includes(m.id) || held.includes(m.id)) continue
+      const hit = await collisionFor(m.id, m.email, protectedNow)
+      if (hit) {
+        await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
+        return sharedIdentityRefusal(midRun)
       }
     }
 
@@ -118,14 +112,21 @@ export function createStorefrontErasureStep(userId: string | null) {
         await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
         continue
       }
-      if ((await sparedWithSameEmail(m.id, (m.email ?? '').trim(), live.excludedMemberIds)).length > 0) {
-        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
-        return sharedMailboxRefusal(summary.requestIds.length > 0 || midRun)
+      // Re-read the member's email and the protected set immediately before the send, and send exactly the value that was checked.
+      const fresh = await db.customer.findUnique({ where: { id: m.id }, select: { email: true, gdprAnonymisedAt: true } })
+      if (!fresh || fresh.gdprAnonymisedAt) continue
+      const email = (fresh.email ?? '').trim()
+      if (!email || isPlaceholderEmail(email)) return 'A record of this person lost its email address while the storefront step was running, so the storefront cannot be asked to erase it. This request stays open; fix the record or cancel the request.'
+      const latest = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true, memberIdentityKeys: true } })
+      const hit = await collisionFor(m.id, email, await protectedIdentities(latest?.excludedMemberIds ?? live.excludedMemberIds, held, latest?.memberIdentityKeys ?? request?.memberIdentityKeys))
+      if (hit) {
+        await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
+        return sharedIdentityRefusal(summary.requestIds.length > 0 || midRun)
       }
       asked += 1
       // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
       const shadow = await wooErasureRequestShadow(m.id)
-      const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure((m.email ?? '').trim())
+      const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(email)
       if (outcome.status === 'completed') {
         summary.requestIds.push(outcome.requestId)
         if (outcome.replayed) summary.replayed += 1
