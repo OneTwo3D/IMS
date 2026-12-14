@@ -239,10 +239,7 @@ test('SEPARATE EVIDENCE STATE: a WooCommerce shadow is never read as a Xero post
   assert.deepEqual(woo.map((r) => r.operation), ['order.status'])
 })
 
-// The ONE deleter is the retention prune (6 months after a destination went live, never while its hold is on): lib/domain/outbound-shadow/retention.ts.
-const SHADOW_RETENTION_FILE = 'lib/domain/outbound-shadow/retention.ts'
-
-test('UNIVERSAL: nothing in app/, lib/ or scripts/ deletes from outbound_shadow_writes except the retention prune', () => {
+test('UNIVERSAL: nothing in app/, lib/ or scripts/ deletes from outbound_shadow_writes (retention COMPACTS rows, it never deletes them)', () => {
   const root = process.cwd()
   const offenders: string[] = []
   let files = 0
@@ -261,7 +258,7 @@ test('UNIVERSAL: nothing in app/, lib/ or scripts/ deletes from outbound_shadow_
   for (const dir of ['app', 'lib', 'scripts']) walk(join(root, dir))
   console.log(`# scanned ${files} files; offenders: ${JSON.stringify(offenders)}`)
   assert.ok(files > 800, `precondition: the scan reached the tree (${files} files)`)
-  assert.deepEqual(offenders, [SHADOW_RETENTION_FILE])
+  assert.deepEqual(offenders, [])
   // CONTROL: the detector sees a delete when there is one.
   assert.match('await db.outboundShadowWrite.deleteMany({})', /outboundShadowWrite\s*\.\s*(delete|deleteMany)\b/)
 })

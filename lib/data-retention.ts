@@ -17,7 +17,7 @@ import { ledgerStanding, namesADocument } from '@/lib/domain/accounting/ledger-s
 import { invoiceRowTombstonePayload, POSTED_INVOICE_RECORD_WHERE, postedInvoicePayloadProjection } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { REMOTE_MONEY_EVIDENCE_TYPES } from '@/lib/domain/accounting/remote-money-evidence'
 import { UNRESOLVED_ABANDONED_CLAIM_WHERE } from '@/lib/domain/accounting/unresolved-abandoned-claim'
-import { pruneOutboundShadowWrites } from '@/lib/domain/outbound-shadow/retention'
+import { compactOutboundShadowWrites } from '@/lib/domain/outbound-shadow/retention'
 import {
   compactableInboundEventWhere,
   inboundEventCompactionData,
@@ -161,8 +161,8 @@ export async function purgeExpiredData(): Promise<{
   wmsInboundEventsCompacted: number
   /** Finished WMS sync jobs deleted; their wms_sync_logs lines go with them by FK cascade (q66in.7.4). */
   wmsSyncJobsDeleted: number
-  /** Outbound shadow records deleted, 6 months after their destination went live (never while the hold is on). */
-  outboundShadowWritesDeleted: number
+  /** Outbound shadow records COMPACTED (never deleted), 6 months after their destination's writes were first seen live. */
+  outboundShadowWritesCompacted: number
   /**
    * Expired-but-unresolved accounting sync rows reduced to an attribution-only tombstone: unresolved
    * back-reference evidence (o3d-9kek) and unresolved abandoned claims (o3d-nepa). One counter for
@@ -186,7 +186,7 @@ export async function purgeExpiredData(): Promise<{
   let syncLogsDeleted = 0
   let wmsInboundEventsCompacted = 0
   let wmsSyncJobsDeleted = 0
-  let outboundShadowWritesDeleted = 0
+  let outboundShadowWritesCompacted = 0
   let backReferenceEvidenceCompacted = 0
   let backReferenceEvidenceKeptUnsummarisable = 0
   const unsummarisableSyncLogIds: string[] = []
@@ -758,9 +758,9 @@ export async function purgeExpiredData(): Promise<{
     wmsSyncJobsDeleted = count
   }
 
-  // Outbound shadow records — hard delete, in batches, 6 months after the destination's hold went off (lib/domain/outbound-shadow/retention.ts).
-  // No setting: the policy is fixed, and nothing is deleted while the hold is on or its end cannot be read.
-  outboundShadowWritesDeleted = await pruneOutboundShadowWrites(db)
+  // Outbound shadow records — COMPACT to a tombstone in batches (never delete: the guards read them), 6 months after the destination's egress was first seen open
+  // (lib/domain/outbound-shadow/retention.ts). No setting: the policy is fixed, and nothing is compacted while the hold is on or its end cannot be read.
+  outboundShadowWritesCompacted = await compactOutboundShadowWrites(db)
 
   // Stock movements — hard delete (exclude historical import types)
   const movementMonths = settings.retention_stock_movements_months
@@ -853,7 +853,7 @@ export async function purgeExpiredData(): Promise<{
   if (webhookEventsCompacted > 0) parts.push(`${webhookEventsCompacted} webhook events compacted`)
   if (wmsInboundEventsCompacted > 0) parts.push(`${wmsInboundEventsCompacted} WMS inbound events compacted`)
   if (wmsSyncJobsDeleted > 0) parts.push(`${wmsSyncJobsDeleted} WMS sync jobs deleted (with their log lines)`)
-  if (outboundShadowWritesDeleted > 0) parts.push(`${outboundShadowWritesDeleted} outbound shadow records deleted`)
+  if (outboundShadowWritesCompacted > 0) parts.push(`${outboundShadowWritesCompacted} outbound shadow records compacted`)
   if (salesOrdersArchived > 0) parts.push(`${salesOrdersArchived} sales orders archived`)
   if (purchaseOrdersArchived > 0) parts.push(`${purchaseOrdersArchived} purchase orders archived`)
   if (customersArchived > 0) parts.push(`${customersArchived} customers archived`)
@@ -864,10 +864,10 @@ export async function purgeExpiredData(): Promise<{
       action: 'cleanup',
       tag: 'system',
       description: `Data retention cleanup: ${parts.join(', ')}`,
-      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesDeleted, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
+      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
       resolveUser: false,
     })
   }
 
-  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesDeleted, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
+  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
 }

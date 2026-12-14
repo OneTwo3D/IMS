@@ -1,4 +1,6 @@
-### Outbound shadow records are now pruned 6 months after the switch to live writes (data retention)
-- The nightly data-retention job now deletes rows of `outbound_shadow_writes` (the record of what IMS would have written while its outside writes were held off). Rows are kept for the whole held-off phase and for 6 months after a destination's writes went live; nothing is deleted while the hold is on or when the switch date cannot be read. The cut-off counts from the later of the row's last update and the destination's live-from date. Deletes run in batches of 1,000.
-- Help: Settings > Data Retention gains a note on how many rows to expect and a query to count them.
-- Tests: unit tests for the cut-off logic and the batching.
+### Outbound shadow records are compacted 6 months after a destination's writes go live (data retention)
+- The nightly data-retention job now **compacts** rows of `outbound_shadow_writes` (the record of what IMS would have written while its outside writes were held off). Rows are never deleted: the order-delete guard, refund relief, the double-post guard and the warehouse lookup keep reading them. A compacted row keeps every field those readers use and loses only the extra summary detail.
+- The 6 months count from the first night the destination's writes are observed open (the producer's own egress verdict, including the owner's confirmation that the old writer stopped). The stamp is removed if the destination goes back to held, so a re-grant starts the 6 months again. Batches of 1,000.
+- New nullable column `outbound_shadow_writes.compacted_at` (additive migration).
+- Help: Settings > Data Retention explains this and gives a query to count the rows.
+- Tests: cut-off, egress and batching unit tests; a DB test proving every reader answers identically for original and compacted rows.
