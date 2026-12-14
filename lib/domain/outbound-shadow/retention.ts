@@ -20,7 +20,7 @@
  * WHEN THE HOLD WENT OFF is recorded, not read from the environment: the first night a destination's egress reads OPEN (the producer's own
  * per-operation verdict, attestation included, for every operation IMS owns after the flip) a settings row stamps that instant; a night it reads
  * held (a rollback, a lost grant, a missing confirmation, enforcement switched off) removes the stamp, so a later re-grant starts the 6 months again, and
- * a WARNING is reported once (the caller logs it) so a permanent stop is visible. Only a rollback that SPANS a nightly run is seen: one lifted again before
+ * a WARNING is raised every night until the caller has persisted it (a notice setting is kept till then) so a permanent stop is visible. Only a rollback that SPANS a nightly run is seen: one lifted again before
  * the next run leaves the old stamp. Anything unreadable is held, and held compacts nothing. A failure never propagates: it is recorded in the report.
  */
 
@@ -43,6 +43,11 @@ export const SHADOW_SUMMARY_KEPT_KEYS = ['type', 'keyDigest', 'paymentId'] as co
 
 export function liveSinceSettingKey(destination: OutboundConnector): string {
   return `outbound_shadow_live_since_${destination}`
+}
+
+/** A removed stamp's notice, kept as a setting until the caller has PERSISTED the warning (see acknowledgeStopNotice). */
+export function stopNoticeSettingKey(destination: OutboundConnector): string {
+  return `outbound_shadow_stop_notice_${destination}`
 }
 
 type Env = Record<string, string | undefined>
@@ -110,9 +115,12 @@ type RetentionClient = {
 
 /** What a run saw, for the caller to log. Filled in place; the compaction itself never throws. */
 export type ShadowRetentionReport = {
-  /** A destination whose live-since stamp was removed because its egress no longer reads open (a rollback, a lost grant, enforcement off). */
+  /**
+   * A destination whose live-since stamp was removed because its egress no longer reads open (a rollback, a lost grant, enforcement off). It is listed
+   * on EVERY run until the caller persists the warning and calls acknowledgeStopNotice, so a warning that could not be written is raised again.
+   */
   stampsRemoved: Array<{ destination: OutboundConnector; state: Exclude<DestinationEgressState, 'open'> }>
-  /** Failures that stopped the run (or one destination of it) from compacting; nothing was compacted for what failed. */
+  /** Failures that stopped the run (or one destination of it) from compacting. Rows compacted by earlier batches stay compacted and are counted in the return value. */
   failures: string[]
 }
 
@@ -140,13 +148,37 @@ export async function compactOutboundShadowWrites(
   }
   let compacted = 0
   for (const destination of OUTBOUND_CONNECTORS) {
+    const progress = { compacted: 0 }
     try {
-      compacted += await compactDestination(client, destination, env, now, attestations, report)
+      compacted += await compactDestination(client, destination, env, now, attestations, progress)
     } catch (error) {
-      report.failures.push(`${destination}: ${describe(error)}`)
+      // Each batch is its own committed statement: the batches before the failing one are compacted for good, and counted.
+      compacted += progress.compacted
+      report.failures.push(`${destination}: stopped after ${progress.compacted} row(s) compacted: ${describe(error)}`)
     }
   }
+  await collectStopNotices(client, report)
   return compacted
+}
+
+const STOP_STATES: ReadonlySet<string> = new Set(['legacy', 'held', 'no_operations'])
+
+/** Every destination whose stop notice has not been acknowledged yet. */
+async function collectStopNotices(client: RetentionClient, report: ShadowRetentionReport): Promise<void> {
+  for (const destination of OUTBOUND_CONNECTORS) {
+    try {
+      const notice = await client.setting.findUnique({ where: { key: stopNoticeSettingKey(destination) } })
+      if (!notice) continue
+      report.stampsRemoved.push({ destination, state: (STOP_STATES.has(notice.value) ? notice.value : 'held') as Exclude<DestinationEgressState, 'open'> })
+    } catch (error) {
+      report.failures.push(`${destination}: stop notice unreadable: ${describe(error)}`)
+    }
+  }
+}
+
+/** The caller has PERSISTED the warning for this destination: stop raising it. */
+export async function acknowledgeStopNotice(client: Pick<RetentionClient, 'setting'>, destination: OutboundConnector): Promise<void> {
+  await client.setting.deleteMany({ where: { key: stopNoticeSettingKey(destination) } })
 }
 
 async function compactDestination(
@@ -155,17 +187,18 @@ async function compactDestination(
   env: Env,
   now: Date,
   attestations: ReadonlySet<string>,
-  report: ShadowRetentionReport,
+  progress: { compacted: number },
 ): Promise<number> {
   let compacted = 0
   {
     const key = liveSinceSettingKey(destination)
     const state = destinationEgressState(destination, { env, now, attestations })
     if (state !== 'open') {
-      // Held (or unreadable): the stamp goes, so a later re-grant counts its 6 months from its own first live night. A stamp that goes is reported once.
+      // Held (or unreadable): the stamp goes, so a later re-grant counts its 6 months from its own first live night. The decision is irreversible, so the
+      // notice is written FIRST and stays until the caller has persisted the warning (acknowledgeStopNotice): a failed write is raised again next night.
       const had = await client.setting.findUnique({ where: { key } })
+      if (had) await client.setting.upsert({ where: { key: stopNoticeSettingKey(destination) }, create: { key: stopNoticeSettingKey(destination), value: state }, update: { value: state } })
       await client.setting.deleteMany({ where: { key } })
-      if (had) report.stampsRemoved.push({ destination, state })
       return 0
     }
     const stamp = await client.setting.findUnique({ where: { key } })
@@ -206,6 +239,7 @@ async function compactDestination(
       `)
       const count = rows[0]?.count ?? 0
       compacted += count
+      progress.compacted = compacted
       if (count < SHADOW_PRUNE_BATCH_SIZE) break
     }
   }

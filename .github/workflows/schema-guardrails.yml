@@ -291,8 +291,14 @@ jobs:
       # runs tests/db/**, and then fails the run if any file executed nothing or skipped a test (the one
       # named exception is in scripts/db-tier-census.mjs). The census, not the variable pair, is what stops a
       # gate from hiding.
+      # tests/db/outbound-shadow-retention.test.ts runs a whole-table compaction and seeds every writer confirmation, so it refuses any database that is not
+      # stamped disposable AND declared in IMS_CONCURRENCY_SCRATCH_DB (the concurrency tier's guard). `ims_ci` is a service container made for this job;
+      # the stamp must follow `migrate deploy` (it refuses a database holding application data) and precede the suites.
+      - name: Stamp the service database as disposable
+        run: npm run db:stamp-scratch -- ims_ci
       - name: Run the DB-backed regression suites
         env:
+          IMS_CONCURRENCY_SCRATCH_DB: ims_ci
           # Scoped to THIS step. The steps above are migrating and generating against the same
           # database through the published port, and re-pointing them would only add a way for the two
           # to disagree. It is the SUITES that need the route the affinity check can accept.
