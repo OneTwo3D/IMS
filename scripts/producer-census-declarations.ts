@@ -273,7 +273,7 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Operator button: registers the WooCommerce webhooks.'),
   d('app/actions/wc-sync.ts::createWcWebhooks::wcPut#1', 'woocommerce', 'webhooks', 'seam', 'not-applicable',
     'Operator button: writes the current secret onto an already registered webhook (same seam hold and egress barrier as the create).'),
-  d('lib/domain/erasure/storefront-erasure.ts::runStorefrontErasureStep::requestWooErasure#1', 'woocommerce', 'erasure-request', 'seam', 'not-applicable',
+  d('lib/domain/erasure/storefront-erasure.ts::createStorefrontErasureStep::requestWooErasure#1', 'woocommerce', 'erasure-request', 'seam', 'not-applicable',
     'Operator Anonymise: asks the storefront (o3d-privacy erasure-api) to run an erasure request; off unless wc_erasure_request_enabled; the seam shadow and the egress barrier both come before the POST.'),
   d('app/actions/wc-sync.ts::probeFxHelperPluginAction::probeFxHelperPlugin#1', 'woocommerce', 'fx-rates', 'seam', 'not-applicable',
     'Operator button: probe the FX helper plugin, which POSTs a test request.'),

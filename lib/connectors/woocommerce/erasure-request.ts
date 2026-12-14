@@ -29,7 +29,8 @@ export const WC_ERASURE_PATH = '/wp-json/o3d-privacy/v1/erasure-requests'
 export const WC_ERASURE_TIMEOUT_MS = 60_000
 
 export type WooErasureOutcome =
-  | { status: 'completed'; requestId: number; replayed: boolean }
+  /** `retained`: the storefront's erasers that reported items KEPT (for example order data under WooCommerce's own retention setting): completed, but not everything is gone. */
+  | { status: 'completed'; requestId: number; replayed: boolean; retained: string[] }
   /** The shop did not finish inside its time budget (HTTP 202). Retry continues. */
   | { status: 'incomplete'; requestId: number | null }
   /** A producer hold or the outbound-write hold refused: nothing was sent. */
@@ -37,6 +38,14 @@ export type WooErasureOutcome =
   | { status: 'not_configured'; error: string }
   /** The shop answered with a failure (including an eraser that failed: HTTP 500 status "failed") or could not be reached. */
   | { status: 'failed'; error: string; requestId: number | null; httpStatus?: number }
+
+/** Names of the erasers that kept something. Names only: messages can carry order numbers and stay in the shop. */
+function retainedEraserNames(erasers: unknown): string[] {
+  if (!Array.isArray(erasers)) return []
+  return erasers
+    .filter((e): e is { name?: unknown; id?: unknown; items_retained?: unknown } => !!e && typeof e === 'object' && (e as { items_retained?: unknown }).items_retained === true)
+    .map((e) => String(typeof e.name === 'string' && e.name ? e.name : e.id ?? 'eraser').slice(0, 80))
+}
 
 export async function isWooErasureRequestEnabled(): Promise<boolean> {
   const map = await getSettingValues([WC_ERASURE_ENABLED_KEY])
@@ -74,10 +83,10 @@ export async function requestWooErasure(email: string): Promise<WooErasureOutcom
     return { status: 'failed', error: 'The storefront could not be reached or did not answer in time. Retrying is safe.', requestId: null }
   }
 
-  type Body = { request_id?: unknown; status?: unknown; replayed?: unknown }
+  type Body = { request_id?: unknown; status?: unknown; replayed?: unknown; erasers?: unknown }
   const body: Body | null = await res.json().then((j: unknown) => (j && typeof j === 'object' ? (j as Body) : null), () => null)
   const requestId = asRequestId(body?.request_id)
-  if (res.status === 200 && body?.status === 'completed' && requestId !== null) return { status: 'completed', requestId, replayed: body.replayed === true }
+  if (res.status === 200 && body?.status === 'completed' && requestId !== null) return { status: 'completed', requestId, replayed: body.replayed === true, retained: retainedEraserNames(body.erasers) }
   if (res.status === 202) return { status: 'incomplete', requestId }
   const detail = res.status === 400 ? 'The storefront would not accept this address (it is invalid or WordPress would alter it). This person has to be erased by hand in WP admin (Tools > Erase Personal Data); IMS has not erased them.'
     : res.status === 401 || res.status === 403 ? 'The storefront refused the erasure user (check the application password and that its role can erase personal data).'

@@ -38,13 +38,9 @@ export type EraseClusterResult =
   | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary }
   | { success: false; error: string; erasedCustomerIds: string[] }
 
-/** The person's live cluster as the erasure would see it now (ids sorted), for a caller that must check the operator's list BEFORE doing anything else (the storefront step). Read only. */
-export async function currentErasureCluster(customerId: string): Promise<{ ids: string[]; truncated: boolean }> {
-  const cluster = await clusterForErasure(db, customerId)
-  return { ids: cluster.ids, truncated: cluster.truncated }
-}
-
 export const CLUSTER_CHANGED_ERROR = 'The merged records of this person changed since this page was opened. Nothing was erased; reload the page and check the list again.'
+
+export const PENDING_OVERLAP_ERROR = 'An erasure request for this person is already open, and this record was spared by it (excluded) or joined the person after it was saved. Nothing was erased. Finish that request from one of the records it lists, or cancel it, first.'
 
 export const CLUSTER_TOO_LARGE_ERROR = `This person is merged with more than ${MAX_CLUSTER_MEMBERS} customer records, which cannot be erased in one request. Nothing was erased; unmerge some records first.`
 
@@ -59,6 +55,12 @@ type Options = {
    * refused the same way. A resumed PENDING request ignores it (it runs from the saved list).
    */
   expectedMemberIds?: ReadonlyArray<string>
+  /**
+   * Called with the members about to be erased (live or already erased: the callee filters) AFTER the PENDING request exists, which blocks merge and unmerge of them, and BEFORE
+   * any of them is erased, first for the planned members and again for any record that joined mid-run. Returns an error text to stop (the request stays PENDING and the same
+   * click resumes it), or null to go on. The storefront step uses it, so the shop is asked about EXACTLY the members this erasure covers, never a second, separately derived list.
+   */
+  beforeMembers?: (memberIds: string[], requestId: string) => Promise<string | null>
 }
 
 type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; error: string }
@@ -139,6 +141,10 @@ async function planErasure(customerId: string, options: Options): Promise<Plan> 
     if (self.gdprAnonymisedAt) return { ok: false, error: 'Customer already anonymised' }
     const cluster = await clusterForErasure(tx, customerId)
     if (cluster.truncated) return { ok: false, error: CLUSTER_TOO_LARGE_ERROR }
+    // An open request that already covers or SPARED some record of this cluster (an excluded record is still joined to the person, an alias may have joined since) is
+    // resumed or cancelled from one of its own records. A second request here would erase the very record the first one spared.
+    const overlapping = await tx.customerClusterErasure.findFirst({ where: { status: 'PENDING', OR: [{ memberIds: { hasSome: cluster.ids } }, { excludedMemberIds: { hasSome: cluster.ids } }] }, select: { id: true } })
+    if (overlapping) return { ok: false, error: PENDING_OVERLAP_ERROR }
     if ([...(options.expectedMemberIds ?? [])].sort().join('|') !== cluster.ids.join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
     const request = await tx.customerClusterErasure.create({ data: { requestedCustomerId: customerId, memberIds: cluster.order, requestedByUserId: options.userId, memberIdentityKeys: await identityDigests(tx, cluster.order) }, select: { id: true } })
     return { ok: true, requestId: request.id, members: cluster.order }
@@ -287,6 +293,10 @@ export async function eraseCustomerClusterPersonalData(
     requestId = r.requestId || requestId
     warehouse = mergeWarehouse(warehouse, r.warehouse)
   }
+  if (options.beforeMembers) {
+    const refusal = await options.beforeMembers(plan.members, plan.requestId)
+    if (refusal) return { success: false, error: refusal, erasedCustomerIds: [] }
+  }
   const head = await eraseMembers(plan.requestId, plan.members.slice(0, -1), options, deps)
   if (!head.success) return head
   absorb(head)
@@ -308,6 +318,10 @@ export async function eraseCustomerClusterPersonalData(
       return { success: false, error: ERASURE_RESYNC_INCOMPLETE_ERROR, erasedCustomerIds: erased }
     }
     await recordNotice('grew', customerId, plan.requestId, phase.extra.length, options.userId)
+    if (options.beforeMembers) {
+      const refusal = await options.beforeMembers(phase.extra, plan.requestId)
+      if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
+    }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)
     if (!next.success) return { ...next, erasedCustomerIds: [...erased, ...next.erasedCustomerIds] }
     absorb(next)

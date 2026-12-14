@@ -36,18 +36,19 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async (p: Recor
 mock.module('@/lib/db', {
   namedExports: {
     db: {
-      customerClusterErasure: { findFirst: async () => state.pending },
       customer: { findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)) },
       shoppingOrderLink: { findMany: async () => state.orderLinks },
     },
   },
 })
-mock.module('@/lib/domain/erasure/cluster-erasure', {
-  namedExports: { CLUSTER_CHANGED_ERROR: 'changed', CLUSTER_TOO_LARGE_ERROR: 'too large', currentErasureCluster: async () => ({ ids: state.clusterIds, truncated: false }) },
-})
 
 const requestWooErasure = (email: string) => import('@/lib/connectors/woocommerce/erasure-request').then((m) => m.requestWooErasure(email))
-const runStorefrontErasureStep = (...a: [string, string[], string | null]) => import('@/lib/domain/erasure/storefront-erasure').then((m) => m.runStorefrontErasureStep(...a))
+async function runStep(ids: string[]) {
+  const m = await import('@/lib/domain/erasure/storefront-erasure')
+  const step = m.createStorefrontErasureStep('u1')
+  const error = await step.run(ids)
+  return { error, summary: step.summary }
+}
 
 function reset() {
   state.settings = new Map([['wc_erasure_request_enabled', 'true'], ['wc_url', 'https://shop.example.com'], ['wc_erasure_api_user', 'eraser'], ['wc_erasure_api_password', 'app pass']])
@@ -66,7 +67,7 @@ function reset() {
 test('requestWooErasure posts the email to the plugin route with Basic auth and maps a completed answer', async () => {
   reset()
   const out = await requestWooErasure('jane@example.com')
-  assert.deepEqual(out, { status: 'completed', requestId: 41, replayed: false })
+  assert.deepEqual(out, { status: 'completed', requestId: 41, replayed: false, retained: [] })
   assert.equal(state.fetchCalls[0]!.url, 'https://shop.example.com/wp-json/o3d-privacy/v1/erasure-requests')
   assert.equal(state.fetchCalls[0]!.init.method, 'POST')
   assert.equal(state.fetchCalls[0]!.init.body, JSON.stringify({ email: 'jane@example.com' }))
@@ -114,123 +115,88 @@ test('requestWooErasure: missing credentials, held, 202, 403, 404, 500 failed an
 test('step: off setting does nothing', async () => {
   reset()
   state.settings.set('wc_erasure_request_enabled', 'false')
-  const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.deepEqual(r, { ok: true, mode: 'off', requestIds: [], replayed: 0 })
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.equal(r.summary.mode, 'off')
   assert.equal(state.fetchCalls.length, 0)
   assert.equal(state.logged.length, 0)
 })
 
 test('step: a contact with no storefront account or orders is local-only and says so on the audit row', async () => {
   reset()
-  state.clusterIds = ['c1']
   state.customers = [{ id: 'c1', email: 'x@y.co', _count: { shoppingLinks: 0 } }]
-  const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.deepEqual(r, { ok: true, mode: 'local-only', requestIds: [], replayed: 0 })
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.equal(r.summary.mode, 'local-only')
   assert.equal(state.fetchCalls.length, 0)
   assert.equal((state.logged[0]!.metadata as { outcome: string }).outcome, 'local-only')
 })
 
-test('step: a storefront-linked contact is asked, the request id is audited without the email, and success lets IMS erase', async () => {
+test('step: only the members it is GIVEN are asked (an id not passed is never sent), the request id is audited without the email', async () => {
   reset()
-  state.clusterIds = ['c1']
-  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }]
-  const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.deepEqual(r, { ok: true, mode: 'storefront', requestIds: [41], replayed: 0 })
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'reseller', email: 'shop@reseller.co', _count: { shoppingLinks: 1 } }]
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.deepEqual(r.summary.requestIds, [41])
   assert.deepEqual(state.asked, ['c1'])
-  const row = state.logged[0]!
-  assert.equal(row.action, 'gdpr_storefront_erasure_requested')
-  assert.deepEqual(row.metadata, { outcome: 'completed', wooRequestId: 41, replayed: false, httpStatus: null })
+  assert.ok(state.fetchCalls.every((c) => !String(c.init.body).includes('reseller')))
+  assert.deepEqual(state.logged[0]!.metadata, { outcome: 'completed', wooRequestId: 41, replayed: false, httpStatus: null, retainedErasers: [] })
   assert.ok(!JSON.stringify(state.logged).includes('jane@example.com'))
 })
 
-test('step: an order-linked contact (no storefront account) is asked too, and a retry that the shop replays is reported as replayed', async () => {
+test('step: an order-linked contact is asked too, and a replayed request is reported as replayed', async () => {
   reset()
-  state.clusterIds = ['c1']
   state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 0 } }]
   state.orderLinks = [{ order: { customerId: 'c1' } }]
   state.fetchResult = () => Response.json({ request_id: 41, status: 'completed', replayed: true }, { status: 200 })
-  const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.deepEqual(r, { ok: true, mode: 'storefront', requestIds: [41], replayed: 1 })
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.deepEqual([r.summary.mode, r.summary.requestIds, r.summary.replayed], ['storefront', [41], 1])
 })
 
-test('step: a failed, held or incomplete call refuses (so IMS erases nothing), is audited as a warning, and stops before the next record', async () => {
-  for (const make of [
-    () => { state.fetchResult = () => Response.json({}, { status: 500 }) },
-    () => { state.shadow = { notice: 'held by hold' } },
-    () => { state.fetchResult = () => Response.json({ request_id: 5, status: 'incomplete' }, { status: 202 }) },
-  ]) {
+test('step: items the storefront RETAINED are reported and audited, not plain success', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }]
+  state.fetchResult = () => Response.json({ request_id: 41, status: 'completed', erasers: [{ id: 'woocommerce-customer-data', name: 'WooCommerce Customer Data', items_retained: false }, { id: 'woocommerce-order-data', name: 'WooCommerce Order Data', items_retained: true }] }, { status: 200 })
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.deepEqual(r.summary.retained, ['WooCommerce Order Data'])
+  assert.deepEqual((state.logged[0]!.metadata as { retainedErasers: string[] }).retainedErasers, ['WooCommerce Order Data'])
+})
+
+test('step: a failed, held or incomplete call returns an error (so IMS erases nothing), is audited as a warning, stops before the next record, and never claims the storefront was untouched after a 202 or 500', async () => {
+  for (const [make, untouched] of [
+    [() => { state.fetchResult = () => Response.json({}, { status: 500 }) }, false],
+    [() => { state.shadow = { notice: 'held by hold' } }, true],
+    [() => { state.fetchResult = () => Response.json({ request_id: 5, status: 'incomplete' }, { status: 202 }) }, false],
+  ] as const) {
     reset()
-    state.clusterIds = ['c1', 'c2']
     state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
     make()
-    const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
-    assert.equal(r.ok, false)
-    assert.match((r as { error: string }).error, /Nothing (else )?was erased|already erased 0|Nothing was erased in IMS or at the storefront/)
+    const r = await runStep(['c1', 'c2'])
+    assert.ok(r.error, 'an error text')
     assert.equal(state.logged.length, 1, 'stopped at the first failure')
     assert.equal(state.logged[0]!.level, 'WARNING')
+    assert.equal(/Nothing was erased in IMS or at the storefront/.test(r.error!), untouched)
+    if (!untouched) assert.match(r.error!, /may already have erased part/)
   }
-})
-
-test('step: a changed person (the list the operator saw is not the cluster) is refused before anything is sent', async () => {
-  reset()
-  state.clusterIds = ['c1', 'c2']
-  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
-  const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.deepEqual(r, { ok: false, error: 'changed' })
-  assert.equal(state.fetchCalls.length, 0)
-})
-
-test('step (resume): an operator-EXCLUDED record never gets a storefront request, even if the browser sends it; the server derives who is asked', async () => {
-  reset()
-  state.pending = { id: 'req', memberIds: ['c1', 'c2', 'reseller'], excludedMemberIds: ['reseller'] }
-  state.clusterIds = ['c1', 'c2']
-  state.customers = [
-    { id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } },
-    { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } },
-    { id: 'reseller', email: 'shop@reseller.co', _count: { shoppingLinks: 1 } },
-  ]
-  const sent = await runStorefrontErasureStep('c1', ['c1', 'c2', 'reseller'], 'u1')
-  assert.deepEqual(sent, { ok: false, error: 'changed' })
-  assert.equal(state.fetchCalls.length, 0, 'nothing is sent for a browser list that includes the excluded record')
-  const ok = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
-  assert.equal(ok.ok, true)
-  assert.deepEqual(state.asked, ['c1', 'c2'], 'only the saved members minus the excluded one')
-  assert.ok(state.fetchCalls.every((c) => !String(c.init.body).includes('reseller')))
-})
-
-test('step (resume): a saved member missing from the browser list is refused (it would be erased locally without a storefront request); one that joined the cluster since is covered', async () => {
-  reset()
-  state.pending = { id: 'req', memberIds: ['c1', 'c2'], excludedMemberIds: [] }
-  state.clusterIds = ['c1', 'c2']
-  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }, { id: 'c3', email: 'n@w.co', _count: { shoppingLinks: 1 } }]
-  assert.deepEqual(await runStorefrontErasureStep('c1', ['c1'], 'u1'), { ok: false, error: 'changed' })
-  assert.equal(state.fetchCalls.length, 0)
-  state.clusterIds = ['c1', 'c2', 'c3']
-  const grown = await runStorefrontErasureStep('c1', ['c1', 'c2', 'c3'], 'u1')
-  assert.equal(grown.ok, true)
-  assert.deepEqual(state.asked, ['c1', 'c2', 'c3'])
 })
 
 test('step: a linked record with no usable email refuses BEFORE any request is sent', async () => {
   reset()
-  state.clusterIds = ['c1', 'c2']
   state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: null, _count: { shoppingLinks: 1 } }]
-  const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
-  assert.equal(r.ok, false)
-  assert.match((r as { error: string }).error, /no usable email/)
+  const r = await runStep(['c1', 'c2'])
+  assert.match(r.error!, /no usable email/)
   assert.equal(state.fetchCalls.length, 0)
 })
 
-test('step: a failure after an earlier record completed says the earlier one was erased at the storefront (not "nothing erased")', async () => {
+test('step: a failure after an earlier record completed says the earlier one was erased at the storefront', async () => {
   reset()
-  state.clusterIds = ['c1', 'c2']
   state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
   let n = 0
   state.fetchResult = () => (++n === 1 ? Response.json({ request_id: 1, status: 'completed' }, { status: 200 }) : Response.json({}, { status: 500 }))
-  const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
-  assert.equal(r.ok, false)
-  assert.match((r as { error: string }).error, /already erased 1 earlier record/)
-  assert.ok(!/Nothing was erased in IMS or at the storefront/.test((r as { error: string }).error))
+  const r = await runStep(['c1', 'c2'])
+  assert.match(r.error!, /already erased 1 earlier record/)
 })
 
 test('requestWooErasure: a 400 says to erase by hand in WP admin', async () => {

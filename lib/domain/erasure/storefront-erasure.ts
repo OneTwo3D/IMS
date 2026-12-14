@@ -14,7 +14,6 @@
  */
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { CLUSTER_CHANGED_ERROR, CLUSTER_TOO_LARGE_ERROR, currentErasureCluster } from './cluster-erasure'
 import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
@@ -22,11 +21,7 @@ import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome }
 
 const CONNECTOR = 'woocommerce'
 
-export type StorefrontStepResult =
-  | { ok: true; mode: 'off' | 'local-only' | 'storefront'; requestIds: number[]; replayed: number }
-  | { ok: false; error: string }
-
-type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only'; requestId?: number | null; replayed?: boolean; httpStatus?: number }
+type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only'; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
   await logActivity({
@@ -36,7 +31,7 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
     level: a.outcome === 'completed' || a.outcome === 'local-only' ? 'INFO' : 'WARNING',
     action: STOREFRONT_ERASURE_REQUEST_ACTION,
     description: 'Anonymise: storefront erasure request (see metadata for the request id and outcome)',
-    metadata: { outcome: a.outcome, wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null },
+    metadata: { outcome: a.outcome, wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null, retainedErasers: a.retained ?? [] },
     userId,
     resolveUser: false,
   })
@@ -51,59 +46,64 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
   }
 }
 
-export async function runStorefrontErasureStep(customerId: string, expectedMemberIds: ReadonlyArray<string>, userId: string | null): Promise<StorefrontStepResult> {
-  if (!(await isWooErasureRequestEnabled())) return { ok: true, mode: 'off', requestIds: [], replayed: 0 }
+/**
+ * Built once per Anonymise click and handed to the cluster erasure as `beforeMembers` (cluster-erasure.ts). It is called with the members THAT ERASURE will erase, after its PENDING
+ * request exists (merge and unmerge are refused for those records meanwhile), so the shop is asked about exactly the records the local step then erases, including the records
+ * an operator spared (never in the list) and those that joined mid-run (called again for them). The summary is read after the run.
+ */
+export function createStorefrontErasureStep(userId: string | null) {
+  const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[] }
 
-  // WHO IS ASKED IS DECIDED BY THE SERVER, never by the browser's list. A new erasure: the live cluster, which the operator's list must equal exactly. An erasure of this
-  // person already PENDING resumes from its own saved list: that list plus any record that has joined the cluster since, MINUS the records an operator excluded (an excluded
-  // record is never erased, so it never gets a storefront request either), live ones only; the operator's list must equal that set.
-  const open = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { has: customerId } }, select: { id: true, memberIds: true, excludedMemberIds: true } })
-  const cluster = await currentErasureCluster(customerId)
-  if (cluster.truncated) return { ok: false, error: CLUSTER_TOO_LARGE_ERROR }
-  const excluded = new Set(open?.excludedMemberIds ?? [])
-  const candidateIds = [...new Set([...(open?.memberIds ?? []), ...cluster.ids])].filter((id) => !excluded.has(id))
-  const members = await db.customer.findMany({
-    where: { id: { in: candidateIds }, gdprAnonymisedAt: null },
-    select: { id: true, email: true, _count: { select: { shoppingLinks: { where: { connector: CONNECTOR } } } } },
-  })
-  if ([...expectedMemberIds].sort().join('|') !== members.map((m) => m.id).sort().join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
-  const withOrders = await db.shoppingOrderLink.findMany({ where: { connector: CONNECTOR, order: { customerId: { in: members.map((m) => m.id) } } }, select: { order: { select: { customerId: true } } }, distinct: ['orderId'] })
-  const hasOrders = new Set(withOrders.map((o) => o.order.customerId))
+  async function run(memberIds: string[]): Promise<string | null> {
+    if (!(await isWooErasureRequestEnabled())) return null
+    summary.mode = 'local-only'
+    const members = await db.customer.findMany({
+      where: { id: { in: memberIds }, gdprAnonymisedAt: null },
+      select: { id: true, email: true, _count: { select: { shoppingLinks: { where: { connector: CONNECTOR } } } } },
+    })
+    const withOrders = await db.shoppingOrderLink.findMany({ where: { connector: CONNECTOR, order: { customerId: { in: members.map((m) => m.id) } } }, select: { order: { select: { customerId: true } } }, distinct: ['orderId'] })
+    const hasOrders = new Set(withOrders.map((o) => o.order.customerId))
 
-  // Decide everything that can be refused BEFORE the first request leaves, so a refusal never follows a storefront erasure.
-  for (const m of members) {
-    const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
-    const email = (m.email ?? '').trim()
-    if (linked && (!email || isPlaceholderEmail(email))) {
-      return { ok: false, error: 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.' }
+    // Decide everything that can be refused BEFORE the first request leaves, so a refusal never follows a storefront erasure.
+    for (const m of members) {
+      const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
+      const email = (m.email ?? '').trim()
+      if (linked && (!email || isPlaceholderEmail(email))) {
+        return 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.'
+      }
     }
+
+    let asked = 0
+    for (const m of members) {
+      const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
+      if (!linked) {
+        await audit({ memberId: m.id, outcome: 'local-only' }, userId)
+        continue
+      }
+      asked += 1
+      // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
+      const shadow = await wooErasureRequestShadow(m.id)
+      const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure((m.email ?? '').trim())
+      if (outcome.status === 'completed') {
+        summary.requestIds.push(outcome.requestId)
+        if (outcome.replayed) summary.replayed += 1
+        for (const name of outcome.retained) if (!summary.retained.includes(name)) summary.retained.push(name)
+        await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained }, userId)
+        continue
+      }
+      await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
+      const earlier = summary.requestIds.length
+      const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
+      const tail = earlier > 0
+        ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
+        : mayHavePartlyErased
+          ? ' The storefront may already have erased part of this person\'s data; IMS has not erased anything yet, and clicking Anonymise again continues safely.'
+          : ' Nothing was erased in IMS or at the storefront by this click.'
+      return failureText(outcome) + tail
+    }
+    if (asked > 0) summary.mode = 'storefront'
+    return null
   }
 
-  const requestIds: number[] = []
-  let replayed = 0
-  let asked = 0
-  for (const m of members) {
-    const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
-    if (!linked) {
-      await audit({ memberId: m.id, outcome: 'local-only' }, userId)
-      continue
-    }
-    asked += 1
-    // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
-    const shadow = await wooErasureRequestShadow(m.id)
-    const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure((m.email ?? '').trim())
-    if (outcome.status === 'completed') {
-      requestIds.push(outcome.requestId)
-      if (outcome.replayed) replayed += 1
-      await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed }, userId)
-      continue
-    }
-    await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
-    const earlier = requestIds.length
-    const tail = earlier > 0
-      ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. Nothing else was erased by this click, and clicking Anonymise again continues safely.`
-      : ' Nothing was erased in IMS or at the storefront by this click.'
-    return { ok: false, error: failureText(outcome) + tail }
-  }
-  return { ok: true, mode: asked > 0 ? 'storefront' : 'local-only', requestIds, replayed }
+  return { run, summary }
 }

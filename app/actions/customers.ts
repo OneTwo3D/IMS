@@ -9,7 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
-import { runStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
+import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
   createCsvImportExecutionResult,
@@ -547,21 +547,23 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
 /** `expectedMemberIds` is REQUIRED: the ids of the person's records the operator was shown. The server computes the cluster and refuses unless it is exactly that list. */
 export async function anonymiseCustomer(customerId: string, expectedMemberIds: string[]): Promise<{ success: boolean; error?: string; warning?: string; openWarehouseOrders?: number; ambiguousWarehouseOrders?: number; erasedRecords?: number }> {
   const session = await requirePermission('sync')
-  // ONE erasure path: when enabled, the storefront (WooCommerce) is asked FIRST to run its own erasure request for each record that has a storefront account or orders, and IMS
-  // erases locally only if every request completed (lib/domain/erasure/storefront-erasure.ts). A failure erases nothing here and is safe to retry.
-  const storefront = await runStorefrontErasureStep(customerId, expectedMemberIds, session.user.id ?? null)
-  if (!storefront.ok) return { success: false, error: storefront.error }
-  // The erasure itself, and its name-free proof, live in one place: see lib/domain/erasure. A customer merged with others is one person (owner decision
+  // ONE erasure path: when enabled, the storefront (WooCommerce) is asked to run its own erasure request for each record that has a storefront account or orders. The cluster
+  // erasure calls the step with exactly the members it will erase, after its PENDING request exists and before the first is erased (lib/domain/erasure/storefront-erasure.ts).
+  const storefront = createStorefrontErasureStep(session.user.id ?? null)
+  // The erasure itself, and its name-free proof live in one place: see lib/domain/erasure. A customer merged with others is one person (owner decision
   // 2026-11-18): the erasure covers EVERY live record of the cluster, each by the same core, each with its own name-free record.
-  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds })
+  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids) => storefront.run(ids) })
   if (result.success) revalidatePath('/sales/contacts')
   if (!result.success) return { success: false, error: result.error }
   // The operator is told AT THE TIME OF ERASURE what the erasure did not reach: warehouse orders still open hold the person's name and address, and IMS
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
   const ambiguous = result.warehouse.ambiguous
-  const storefrontNote = storefront.mode === 'storefront'
-    ? `Storefront erasure request${storefront.requestIds.length === 1 ? '' : 's'} ${storefront.requestIds.map((id) => `#${id}`).join(', ')} completed${storefront.replayed > 0 ? ' (already done earlier)' : ''}.`
+  const sf = storefront.summary
+  const storefrontNote = sf.mode === 'storefront'
+    ? sf.retained.length > 0
+      ? `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed WITH ITEMS RETAINED: the storefront kept data (${sf.retained.join('; ')}), for example order data under WooCommerce's own retention setting. That data is still on the storefront and needs handling there.`
+      : `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed${sf.replayed > 0 ? ' (already done earlier)' : ''}.`
     : null
   if (open + ambiguous > 0) {
     return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }

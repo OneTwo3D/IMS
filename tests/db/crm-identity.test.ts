@@ -559,6 +559,51 @@ test('re-running from ANY member of a half-finished erasure resumes it, even fro
   assert.equal((await db.customerClusterErasure.findUniqueOrThrow({ where: { id: saved.id } })).status, 'COMPLETE')
 })
 
+test('beforeMembers (the storefront step) sees exactly the members to erase before any is erased; a refusal leaves the request PENDING and a rerun resumes it', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const a = await customer('a', `hook.${RUN}@example.test`)
+  const b = await customer('b', `hook.${RUN}+b@example.test`)
+  const live = async (id: string) => (await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null
+  const seen: string[][] = []
+  const refused = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a, b].sort(), beforeMembers: async (ids) => { seen.push([...ids]); assert.equal(await live(a) && await live(b), true, 'nothing is erased before the step'); return 'storefront said no' } })
+  assert.deepEqual([refused.success, (refused as { error: string }).error], [false, 'storefront said no'])
+  assert.deepEqual(seen[0]!.sort(), [a, b].sort())
+  assert.equal((await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: a } } })).status, 'PENDING', 'the request exists (it blocks merge/unmerge) and stays open')
+  assert.equal(await live(a) && await live(b), true)
+  const again = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a, b].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.equal(again.success, true, JSON.stringify(again))
+  assert.deepEqual(seen[1]!.sort(), [a, b].sort(), 'the resume asks about the same saved members')
+  assert.equal(await live(a) || await live(b), false)
+})
+
+test('a record SPARED by an open erasure (excluded) is never asked about or erased by another click: the resume leaves it out and its own Anonymise is refused', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData, PENDING_OVERLAP_ERROR } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const p = await customer('p', `spare.${RUN}@example.test`)
+  const q = await customer('q', `spare.${RUN}+q@example.test`)
+  const x = await customer('x', `spare.${RUN}+reseller@example.test`)
+  const all = [p, q, x].sort()
+  const seen: string[][] = []
+  const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: all, beforeMembers: async (ids) => { seen.push([...ids]); return 'stop' } })
+  assert.equal(stop.success, false)
+  const request = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: p } } })
+  assert.equal((await excludeClusterErasureMember(request.id, x, 'a reseller joined by mistake', userId)).success, true)
+  // the spared record is still joined to the person in the live cluster; clicking Anonymise on it must not start a second request that erases it
+  const onX = await eraseCustomerClusterPersonalData(x, { trigger: 'ON_REQUEST', userId, expectedMemberIds: all, beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.deepEqual([onX.success, (onX as { error: string }).error], [false, PENDING_OVERLAP_ERROR])
+  assert.equal(seen.length, 1, 'the step was not even called for the spared record')
+  assert.equal((await db.customer.findUniqueOrThrow({ where: { id: x }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt, null)
+  // the resume, with the browser's list still containing the spared record, asks about and erases only the saved members
+  const resumed = await eraseCustomerClusterPersonalData(q, { trigger: 'ON_REQUEST', userId, expectedMemberIds: all, beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.equal(resumed.success, true, JSON.stringify(resumed))
+  assert.deepEqual(seen.at(-1)!.sort(), [p, q].sort(), 'the spared record is not in the list the step is given')
+  assert.ok((await db.customer.findUniqueOrThrow({ where: { id: x }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null, 'the spared record is still live')
+})
+
 test('a cluster erasure refuses when the merged records changed since the operator was shown them, and saves nothing', { skip }, async (t) => {
   const { db, RUN, customer, cleanup } = await setup()
   t.after(cleanup)
