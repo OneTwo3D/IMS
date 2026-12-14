@@ -31,6 +31,7 @@ import { clusterForErasure, MAX_CLUSTER_MEMBERS, liveCustomersByIdentityDigest }
 import { looseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
 import { eraseCustomerPersonalData } from './erase-personal-data'
+import { emailHash, HELD_EMAIL_PREFIX, savedHeldIds } from './spared-identity'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
 import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRIPTION, type ErasureTrigger, type ErasureWarehouseSummary } from './erasure-record'
 
@@ -116,6 +117,13 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     ...Object.values(await identityDigests(tx, request.excludedMemberIds)),
   ])]
   const avoid = new Set(excluded)
+  // Records held back by an EARLIER click are saved on the request and stay held (and protected) whatever their email is now.
+  const alreadyHeld = new Set(savedHeldIds(request.memberIdentityKeys))
+  for (const id of alreadyHeld) {
+    if (known.has(id) || excluded.has(id)) continue
+    avoid.add(id)
+    held.add(id)
+  }
   if (sparedDigests.length > 0) {
     for (const peer of await liveCustomersByIdentityDigest(tx, sparedDigests)) {
       if (known.has(peer.id) || excluded.has(peer.id)) continue
@@ -147,17 +155,30 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     const mine = await identityDigests(tx, [...found])
     for (const [id, d] of Object.entries(mine)) if (sparedDigests.includes(d)) { found.delete(id); held.add(id) }
   }
-  // The audit of what was held back is written HERE, in the transaction that appends (and, in the final phase, stamps COMPLETE), so a crash cannot leave a held record unreported.
-  // Once per record: a resume that holds the same record again does not write it twice.
-  for (const id of held) {
-    const already = await tx.activityLog.findFirst({ where: { action: ERASURE_HELD_BACK_ACTION, entityType: 'CUSTOMER', entityId: id }, select: { id: true } })
+  // The held records are SAVED on the request (their ids and the hash of their email now), in this transaction, exactly like the spared ones: they stay held and protected on every
+  // later click, and their email cannot be edited while the request is PENDING. The audit of what was held back is written HERE too, once per record and request, so a crash cannot
+  // leave a held record unreported.
+  const heldKeys: Record<string, string> = {}
+  const newlyHeld = [...held].filter((id) => !alreadyHeld.has(id))
+  if (newlyHeld.length > 0) {
+    for (const row of await tx.customer.findMany({ where: { id: { in: newlyHeld } }, select: { id: true, email: true } })) {
+      const h = emailHash(row.email)
+      heldKeys[`${HELD_EMAIL_PREFIX}${row.id}`] = h ?? ''
+    }
+    for (const id of newlyHeld) heldKeys[`${HELD_EMAIL_PREFIX}${id}`] ??= ''
+  }
+  for (const id of newlyHeld) {
+    const already = await tx.activityLog.findFirst({ where: { action: ERASURE_HELD_BACK_ACTION, entityType: 'CUSTOMER', entityId: id, metadata: { path: ['requestId'], equals: request.id } }, select: { id: true } })
     if (!already) await logActivityInTransaction(tx, { entityType: 'CUSTOMER', entityId: id, tag: 'sales', level: 'WARNING', action: ERASURE_HELD_BACK_ACTION, description: 'Held back from a person erasure: this record has the same mailbox as a record the operator spared (excluded) from it, or is reachable only through such a record. It was neither erased nor sent to the storefront.', metadata: { requestId: request.id }, userId })
   }
   const added = [...found].sort()
-  if (added.length > 0) {
-    if (request.memberIds.length + added.length > MAX_CLUSTER_MEMBERS) return { added: [], truncated: true }
+  if (added.length > 0 && request.memberIds.length + added.length > MAX_CLUSTER_MEMBERS) {
+    if (newlyHeld.length > 0) await tx.customerClusterErasure.update({ where: { id: request.id }, data: { memberIdentityKeys: { ...saved, ...heldKeys } } })
+    return { added: [], truncated: true }
+  }
+  if (added.length > 0 || newlyHeld.length > 0) {
     // the new members are live now: save their keys too, so an alias of THEM that arrives after they are erased is found as well
-    await tx.customerClusterErasure.update({ where: { id: request.id }, data: { memberIds: [...added, ...request.memberIds], memberIdentityKeys: { ...saved, ...(await identityDigests(tx, added)) } } })
+    await tx.customerClusterErasure.update({ where: { id: request.id }, data: { ...(added.length > 0 ? { memberIds: [...added, ...request.memberIds] } : {}), memberIdentityKeys: { ...saved, ...heldKeys, ...(added.length > 0 ? await identityDigests(tx, added) : {}) } } })
   }
   return { added, truncated }
 }
