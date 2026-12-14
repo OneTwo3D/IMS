@@ -43,7 +43,7 @@ export async function allocateAndShip(
   if (await processBtn.isVisible().catch(() => false)) {
     await processBtn.click()
   } else {
-    const allocateBtn = page.getByRole('button', { name: /^(Auto-Allocate|Re-Allocate)$/ })
+    const allocateBtn = page.getByRole('button', { name: /^(Auto-Allocate|Re-Allocate|Allocate)$/ })
     if (await allocateBtn.isVisible().catch(() => false)) {
       await allocateBtn.click()
     }

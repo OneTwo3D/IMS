@@ -1351,9 +1351,9 @@ async function deleteSetting(key: string): Promise<void> {
  *   - read the LIVE subledger movement S over the window (whatever real purchase postings sit there),
  *   - set opening.amountBase = 0 and closing.amountBase = round2(S) − residue,
  * so GL movement = round2(S) − residue while the subledger sums to S → delta = +residue exactly,
- * regardless of what real transit activity the window already contains. Uses base currency GBP and a
- * synthetic externalAccountId (distinct from any real Xero account id) under accountCode 632, so
- * findLatestAccountBalanceSnapshot resolves it by account code.
+ * regardless of what real transit activity the window already contains. Uses base currency GBP and the chart's REAL
+ * externalAccountId for the account code plus the connected Xero token's tenantId (both read from the DB), so
+ * findLatestConfiguredAccountBalanceSnapshot resolves it exactly as production does.
  *
  * FRESH DATE PER RUN (Codex): the sweep's Xero Idempotency-Key is STABLE per date
  * (`DAILY_BATCH_TRANSIT_RECONCILIATION:TRANSITRECON-<date>`, sync-processor.ts:1425), so re-posting the
@@ -1367,8 +1367,8 @@ async function deleteSetting(key: string): Promise<void> {
  * date automatically. Throws (→ the test fails loudly) if all seven are exhausted in one window.
  *
  * Returns the chosen dateIso and a cleanup that removes only the two snapshot rows it seeded (matched by
- * their synthetic externalAccountId; the ref is the real Xero one); it also clears any STALE seeded snapshots up front so findLatest resolves to this
- * run's closing date rather than a crashed run's leftover.
+ * their own ids, which carry the e2e-fc-x02 prefix; real snapshots are never touched); it also clears any STALE seeded
+ * snapshots (same id prefix) up front so findLatest resolves to this run's closing date rather than a crashed run's leftover.
  */
 async function seedTransitReconciliationResidue(
   transitAccount: string,
@@ -1377,7 +1377,7 @@ async function seedTransitReconciliationResidue(
   const { Client } = await import('pg')
   const { randomUUID } = await import('node:crypto')
   const TAG = 'e2e-fc-x02'
-  const externalAccountId = `e2e-fc-x02-${transitAccount}`
+  const seededIds: string[] = []
 
   const db = new Client({ connectionString: process.env.DATABASE_URL })
   await db.connect()
@@ -1387,9 +1387,28 @@ async function seedTransitReconciliationResidue(
 
   let dateIso = ''
   try {
-    // Clear stale seeded snapshots first, so findLatestAccountBalanceSnapshot resolves 632 to THIS run's
-    // closing date and not a crashed run's leftover at a later date.
-    await db.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and "externalAccountId" = $1`, [externalAccountId])
+    // findLatestConfiguredAccountBalanceSnapshot resolves the snapshot by the chart's REAL externalAccountId for
+    // the account code and by the connected Xero token's tenantId, so the seed must carry both. Read them at run
+    // time and fail loudly when either is missing.
+    const chart = await db.query<{ externalAccountId: string }>(
+      `select "externalAccountId" from accounting_accounts where connector = 'xero' and code = $1 and active = true`,
+      [transitAccount],
+    )
+    if (chart.rows.length !== 1) {
+      throw new Error(
+        `X-08/X-02 seed: expected exactly one active xero accounting_accounts row for code ${transitAccount}, found ${chart.rows.length} - sync the chart of accounts first.`,
+      )
+    }
+    const externalAccountId = chart.rows[0].externalAccountId
+    const tok = await db.query<{ tenantId: string | null }>(`select "tenantId" from accounting_tokens where connector = 'xero'`)
+    const tenantId = (tok.rows[0]?.tenantId ?? '').trim()
+    if (!tenantId) {
+      throw new Error('X-08/X-02 seed: the xero accounting_tokens row has no tenantId - connect Xero before running this check.')
+    }
+
+    // Clear stale seeded snapshots first (a crashed run's leftovers, matched by OUR id prefix only, so real
+    // snapshots for this account are never touched), so findLatest resolves to THIS run's closing date.
+    await db.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and id like $1`, [`${TAG}-%`])
 
     // Pick a fresh, never-posted closing date in [today−6 … today] (all satisfy the coverage watermark).
     // A date counts as USED if it carries EITHER a DAILY_BATCH_TRANSIT_RECONCILIATION accounting_event OR a
@@ -1440,21 +1459,29 @@ async function seedTransitReconciliationResidue(
     // Provenance the reconciliation requires of a stored balance (storedBalanceProvenance): the Xero Trial
     // Balance parser version AND the 'reported' ref for THIS row's date. Anything else degrades the sweep to
     // gl_balance_unproven. Seeded rows are found again by their id prefix (TAG), not by the ref.
-    const insert = async (balanceDate: Date, amountBase: number) =>
-      db.query(
+    const insert = async (balanceDate: Date, amountBase: number) => {
+      // The account id is now the REAL one, so a plain upsert could overwrite a real snapshot: refuse instead.
+      const clash = await db.query(
+        `select 1 from accounting_account_balance_snapshots
+          where connector = 'xero' and "externalAccountId" = $1 and "balanceDate" = $2 and currency = 'GBP'`,
+        [externalAccountId, balanceDate],
+      )
+      if (clash.rows.length) {
+        throw new Error(`X-08/X-02 seed: a real ${transitAccount} balance snapshot already exists for ${isoOf(balanceDate)}; refusing to overwrite it.`)
+      }
+      const id = `${TAG}-${randomUUID()}`
+      await db.query(
         `insert into accounting_account_balance_snapshots
            (id, connector, "externalAccountId", "accountCode", "accountName", "balanceDate", currency,
-            "amountForeign", "amountBase", "sourcePayloadRef", "parserVersion", "fetchedAt", "createdAt", "updatedAt")
-         values ($1, 'xero', $2, $3, 'Stock in Transit (e2e)', $4, 'GBP', $5, $5, $6, $7, now(), now(), now())
-         on conflict (connector, "externalAccountId", "balanceDate", currency)
-           do update set "amountBase" = excluded."amountBase", "amountForeign" = excluded."amountForeign",
-                         "sourcePayloadRef" = excluded."sourcePayloadRef", "parserVersion" = excluded."parserVersion",
-                         "fetchedAt" = now()`,
+            "amountForeign", "amountBase", "sourcePayloadRef", "tenantId", "parserVersion", "fetchedAt", "createdAt", "updatedAt")
+         values ($1, 'xero', $2, $3, 'Stock in Transit (e2e)', $4, 'GBP', $5, $5, $6, $7, $8, now(), now(), now())`,
         [
-          `${TAG}-${randomUUID()}`, externalAccountId, transitAccount, balanceDate, amountBase,
-          xeroTrialBalanceRef(isoOf(balanceDate), 'reported'), XERO_TRIAL_BALANCE_PARSER_VERSION,
+          id, externalAccountId, transitAccount, balanceDate, amountBase,
+          xeroTrialBalanceRef(isoOf(balanceDate), 'reported'), tenantId, XERO_TRIAL_BALANCE_PARSER_VERSION,
         ],
       )
+      seededIds.push(id)
+    }
     await insert(openingDate, 0)
     await insert(closingDate, closingAmount)
   } finally {
@@ -1467,7 +1494,7 @@ async function seedTransitReconciliationResidue(
       const c = new Client({ connectionString: process.env.DATABASE_URL })
       await c.connect()
       try {
-        await c.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and "externalAccountId" = $1`, [externalAccountId])
+        await c.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and id = any($1::text[])`, [seededIds])
       } finally {
         await c.end()
       }
