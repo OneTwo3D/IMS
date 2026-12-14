@@ -1,8 +1,9 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { INTEGRATION_OUTBOX_STATUS } from '@/lib/domain/integrations/outbox'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
-import { isParallelDraftInvoiceEnabled } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
+import { isParallelDraftInvoiceEnabled, isParallelDraftInvoiceEnabledLocked } from '@/lib/domain/accounting/parallel-draft-invoice-settings'
 import { buildXeroAccountingOutboxIdempotencyKey } from '@/lib/connectors/xero/outbox'
 import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 
@@ -21,7 +22,9 @@ import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/ou
  * Only rows that never recorded a document id are touched. A row with a recorded attempt may have created a draft in Xero: it is retired just the same
  * (nothing is owed), but its sentence says the outcome is unknown and that a stray DRAFT may exist in Xero, and its outbox job is not recorded as proof of "never sent".
  *
- * The switch is re-read before each row, so a switch turned back ON during a batch stops the sweep at once (a row not yet reached is never cancelled as "switched off").
+ * The switch is re-read before each row, so a switch turned back ON during a batch stops the sweep at once (a row not yet reached is never cancelled as "switched off"). It is read
+ * AGAIN inside the row's own cancel transaction with the setting row share-locked, so a flip to ON between the pre-read and the cancel cannot cancel that one row either: the flip waits
+ * for the transaction's commit, or this transaction sees it.
  *
  * Cost with the switch OFF and nothing to retire: at most one settings read and one indexed-by-status query per throttle window ({@link SWEEP_MIN_INTERVAL_MS}).
  */
@@ -44,7 +47,7 @@ export function resetStrandedDraftSweepThrottle(): void {
   lastSweepAt = 0
 }
 
-export async function retireStrandedParallelDrafts(options: { now?: () => number; switchOn?: () => Promise<boolean> } = {}): Promise<StrandedDraftSweepResult> {
+export async function retireStrandedParallelDrafts(options: { now?: () => number; switchOn?: () => Promise<boolean>; /** test seam: the in-transaction locked read */ switchOnInTx?: (tx: Prisma.TransactionClient) => Promise<boolean> } = {}): Promise<StrandedDraftSweepResult> {
   const now = (options.now ?? Date.now)()
   if (now - lastSweepAt < SWEEP_MIN_INTERVAL_MS && now >= lastSweepAt) return { skipped: 'throttled', retired: 0 }
   // The switch is read FRESH (a stale ON would leave drafts stranded for a window; a stale OFF would retire a draft the operator has just re-enabled). A read that fails retires nothing.
@@ -78,7 +81,12 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
     const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0
+    let flippedOn = false
     const done = await db.$transaction(async (tx) => {
+      // The authoritative read: inside this transaction, the setting row share-locked. An ON here, or a read that fails, cancels nothing and stops the sweep.
+      let onInTx = true
+      try { onInTx = await (options.switchOnInTx ?? isParallelDraftInvoiceEnabledLocked)(tx) } catch { onInTx = true }
+      if (onInTx) { flippedOn = true; return false }
       // Compare-and-set on what was read, ATTEMPT STATE INCLUDED: a row that was claimed, attempted, posted or retired since is left alone (a row read as never attempted that
       // a worker has attempted in between must not be stamped abandonedBeforeRemoteCall).
       const moved = await tx.accountingSyncLog.updateMany({
@@ -106,6 +114,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
       })
       return true
     })
+    if (flippedOn) break
     if (done) {
       retired += 1
       orders.add(row.referenceId)

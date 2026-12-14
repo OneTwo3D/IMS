@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 
 /**
@@ -394,24 +394,60 @@ test('the whole file is censused: every fence call and every direct remote write
     const calls = [...line.matchAll(/fenceBeforeRemoteWrite\(\s*(?:'([^']+)'|(\w+))?/g)].map((m) => ({ line, number, op: m[1] ?? m[2] ?? '' }))
     return hasDefinition ? calls.slice(1) : calls
   })
-  const operations = fenceCalls.map(({ op }) => op)
-  // The fences OUTSIDE the two tested spans (processEntry and the hosted settlement), pinned by operation name and by count. Anything else
-  // that appears (a new fence of another name, or of another form) changes the list and goes red here, instead of hiding behind one name.
-  const OUTSIDE_THE_TESTED_SPANS = [
-    'sales-invoice-store-credit-allocation', // storeCreditAllocationFence: asked by settleStoreCreditAllocations before each allocation request
-    'purchase-credit-note-allocation-proof', // LOCAL outcome (SYNCED for a row Xero already holds): no remote mutation below it, by design
-  ]
-  for (const name of OUTSIDE_THE_TESTED_SPANS) assert.equal(operations.filter((op) => op === name).length, 1, `${name} is called exactly once`)
+  // The fences OUTSIDE the tested spans (processEntry and the hosted settlement) are pinned by the FUNCTION that holds them, not by an operation name or a count: a new fence of any name in a
+  // new function goes red here, and so does a second fence in an allowed one.
+  const allLines = source.split('\n')
+  const enclosingFunction = (n: number): string => {
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const m = /^(?:export\s+)?(?:async\s+)?function\s+(\w+)/.exec(allLines[i])
+      if (m) return m[1]
+    }
+    return ''
+  }
+  const OUTSIDE_THE_TESTED_SPANS: Record<string, string> = {
+    storeCreditAllocationFence: 'asked by settleStoreCreditAllocations before each allocation request',
+    purchaseCreditNoteAllocationProofForEntry: 'LOCAL outcome (SYNCED for a row Xero already holds): no remote mutation below it, by design',
+  }
   // Every other fence call must be one the structural test above counts: a literal-operation fence in processEntry or the hosted settlement,
   // or the one passed-through `(step)` of the document delete helper (which fences every step it takes).
   const spanStart = source.indexOf('async function processEntry(')
   const spanEnd = source.indexOf('async function updateBackReference(')
   const inSpan = (n: number) => n > source.slice(0, spanStart).split('\n').length && n <= source.slice(0, spanEnd).split('\n').length
-  const outsideSpan = fenceCalls.filter(({ number }) => !inSpan(number)).map(({ line, number }) => `${number}: ${line.trim()}`)
-  assert.equal(outsideSpan.length, OUTSIDE_THE_TESTED_SPANS.length, `fence calls outside processEntry are exactly the allow-list; found:\n${outsideSpan.join('\n')}`)
+  const outside = fenceCalls.filter(({ number }) => !inSpan(number))
+  const outsideByFunction = new Map<string, number>()
+  for (const { number } of outside) outsideByFunction.set(enclosingFunction(number), (outsideByFunction.get(enclosingFunction(number)) ?? 0) + 1)
+  assert.deepEqual([...outsideByFunction.entries()].sort(), Object.keys(OUTSIDE_THE_TESTED_SPANS).sort().map((name) => [name, 1]), `fence calls outside processEntry are exactly one in each allowed function; found:\n${outside.map(({ line, number }) => `${number}: ${line.trim()}`).join('\n')}`)
   const inSpanOps = fenceCalls.filter(({ number }) => inSpan(number)).map(({ op }) => op)
   assert.equal(inSpanOps.filter((op) => op === 'step').length, 1, 'the document delete helper receives its fence as a function: exactly one pass-through')
   assert.ok(inSpanOps.every((op) => typeof op === 'string' && op.length > 0), 'every other fence in processEntry names its operation with a literal')
+
+  // (1b) NO ALIAS of the fence: `const f = lease.fenceBeforeRemoteWrite; await f('x')` or a bind / destructure would hide a call from the census above. Every mention of the name in code is a
+  // call, the type member, or the definition.
+  const aliasMentions = code.filter(({ line }) => {
+    const bare = [...line.matchAll(/(?<!')fenceBeforeRemoteWrite\b(?!\s*[(:]|')/g)]
+    return bare.length > 0 || /\.fenceBeforeRemoteWrite\s*\.(bind|call|apply)\b/.test(line) || /\{[^}]*\bfenceBeforeRemoteWrite\b[^}]*\}\s*=/.test(line)
+  })
+  assert.deepEqual(aliasMentions.map(({ number, line }) => `${number}: ${line.trim()}`), [], 'the fence is only ever CALLED in place, never aliased, bound or destructured')
+  // `Pick<RemoteWriteLease, 'fenceBeforeRemoteWrite'>` names it in a quoted type position: not an alias, and excluded by its quotes.
+
+  // (1c) THE STORE-CREDIT FENCE IS STRUCTURAL: the settlement function is handed a fence built from the lease, the fence's body asks the lease, and the allocation request in the settlement
+  // module sits directly below a refusing `await fence()`.
+  const settleCalls = [...source.matchAll(/settleStoreCreditAllocations\(([\s\S]*?)\n\s*\)/g)].filter((m) => !/^\s*(?:allocations|import)/.test(m[0]) && m[1].includes('invoiceId'))
+  assert.ok(settleCalls.length >= 1, 'settleStoreCreditAllocations is called')
+  for (const call of settleCalls) assert.match(call[1], /storeCreditAllocationFence\(lease\)/, 'every settleStoreCreditAllocations call is passed the lease-built fence as its argument')
+  const fenceFn = source.slice(source.indexOf('function storeCreditAllocationFence('), source.indexOf('type StoreCreditPrep'))
+  assert.match(fenceFn, /await lease\.fenceBeforeRemoteWrite\(/, 'the store-credit fence asks the lease')
+  assert.match(fenceFn, /fence\.ok \? \{ ok: true \} : \{ ok: false/, 'and passes the refusal through')
+  const settlement = readFileSync(new URL('../../lib/connectors/xero/store-credit-settlement.ts', import.meta.url), 'utf8')
+  const settleFn = settlement.slice(settlement.indexOf('export async function settleStoreCreditAllocations('))
+  const allocateAt = [...settleFn.matchAll(/deps\.allocate\(/g)]
+  assert.equal(allocateAt.length, 1, 'one allocation request in the settlement')
+  const beforeAllocate = settleFn.slice(0, allocateAt[0].index)
+  const fenceAt = beforeAllocate.lastIndexOf('await fence()')
+  assert.ok(fenceAt > 0, 'the allocation request is preceded by the fence')
+  const between = beforeAllocate.slice(fenceAt)
+  assert.match(between, /if \(!allowed\.ok\) \{[\s\S]*?continue\s*\}/, 'a refused fence skips the request')
+  assert.equal((between.match(/\bawait\b/g) ?? []).length, 2, 'nothing awaitable sits between the fence and the request except the fence itself and the request\'s own await')
 
   // (2) EVERY direct remote write primitive in the file (not only the ones named in the structural test), each with a fence immediately above.
   const primitive = /\b(xeroPost|xeroPut|xeroPatch|xeroDelete|xeroUploadAttachment)\b\s*[<(]/
@@ -423,6 +459,42 @@ test('the whole file is censused: every fence call and every direct remote write
       all.slice(Math.max(0, number - 4), number - 1).some((l) => l.includes('if (!fence.ok) return fence.result')),
       `the direct remote write at line ${number} (${line.trim().slice(0, 60)}) has no claim fence immediately above it`,
     )
+  }
+  // KNOWN GAPS of (3): a helper that writes through a second function in its module (one level of delegation) is not found; a helper imported from outside lib/connectors/xero/ (or through an
+  // index module) is not scanned; a helper passed as a value rather than called is not seen by the call-site check. None exists today.
+  // (3) REMOTE-WRITING HELPERS OUTSIDE processEntry. The remote helpers the processor imports from its sibling Xero modules (those whose exported body contains a direct write primitive) are
+  // derived from the modules themselves, pinned as a set so a new one is a decision, and every CALL of one anywhere in sync-processor.ts has a claim fence directly above it.
+  const xeroDir = new URL('../../lib/connectors/xero/', import.meta.url)
+  const helperNames: string[] = []
+  for (const m of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'(?:\.\/|@\/lib\/connectors\/xero\/)([\w-]+)'/g)) {
+    if (m[2] === 'api') continue
+    const modulePath = new URL(`${m[2]}.ts`, xeroDir)
+    assert.ok(existsSync(modulePath), `the helper module ${m[2]} imported by sync-processor.ts is found (a module the census cannot read is a hole in it)`)
+    const text = readFileSync(modulePath, 'utf8')
+    for (const raw of m[1].split(',')) {
+      const name = raw.trim().split(/\s+as\s+/)[0]
+      if (!name || name.startsWith('type ')) continue
+      const def = new RegExp(`export\\s+(?:async\\s+)?function\\s+${name}\\b`).exec(text)
+      if (!def) continue
+      const rest = text.slice(def.index + 1)
+      const next = rest.search(/\n(?:export\s+|function\s|async\s+function\s)/)
+      if (primitive.test(next < 0 ? rest : rest.slice(0, next))) helperNames.push(name)
+    }
+  }
+  assert.deepEqual(
+    [...helperNames].sort(),
+    ['allocatePurchaseCreditNote', 'postPreparedManualJournal', 'pushCreditNote', 'pushPurchaseBill', 'pushPurchaseCreditNote', 'pushSalesInvoice', 'refundSalesCreditNote', 'updatePurchaseBill', 'updateSalesInvoice', 'voidCreditNote'],
+    'the remote-writing helpers sync-processor.ts imports: a new one must be added here AND fenced at its call',
+  )
+  for (const name of helperNames) {
+    const calls = code.filter(({ line }) => new RegExp(`\\b${name}\\s*\\(`).test(line) && !/^\s*import\b/.test(line) && !new RegExp(`function\\s+${name}\\b`).test(line))
+    assert.ok(calls.length >= 1, `${name} is called`)
+    for (const { number, line } of calls) {
+      assert.ok(
+        all.slice(Math.max(0, number - 4), number - 1).some((l) => l.includes('if (!fence.ok) return fence.result') || l.includes('if (!refundFence.ok) return refundFence.result')),
+        `the call of the remote helper ${name} at line ${number} (${line.trim().slice(0, 60)}) has no claim fence immediately above it`,
+      )
+    }
   }
 })
 

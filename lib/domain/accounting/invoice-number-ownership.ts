@@ -374,7 +374,7 @@ export function decideInvoiceNumberPost(params: {
    *     draft row of the order, which would otherwise be refused for ever);
    *   - or the row's own earlier attempt under this number (`attemptedInvoiceNumber`) AND the holder's Reference equal to this order's reference (`reference`): the lost-response case,
    *     where the document was created but its id never recorded. `ownAttemptedNumbers` extends "this row's own earlier attempt" to the attempts of this order's other draft rows
-   *     (a cancelled or retired row whose post may have landed), so a stray draft they left can be adopted by the order's next draft row; the Reference match is still required.
+   *     (a cancelled or retired row whose post may have landed: a retry spent, a stale PROCESSING claim, or the number stamp on a row not retired as never sent; a row that never reached the stamp counts for nothing), so a stray draft they left can be adopted by the order's next draft row; the Reference match is still required.
    * A DRAFT someone made manually, or another order's draft, carries neither and is refused.
    */
   draftOwnership?: { ownDocumentIds?: readonly string[]; ownAttemptedNumbers?: readonly string[]; reference?: string | null }

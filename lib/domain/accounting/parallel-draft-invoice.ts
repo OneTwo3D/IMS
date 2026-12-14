@@ -1,3 +1,4 @@
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '@/lib/domain/integrations/outbox-leases'
 /**
  * PARALLEL-PHASE DRAFT SALES INVOICES: what IMS may put in Xero for a sales order while Xeroom still owns `sales.invoice`.
  *
@@ -71,13 +72,29 @@ export function collectOwnDraftDocumentIds(siblings: ReadonlyArray<{ externalTra
 }
 
 /**
- * The numbers an order's own DRAFT rows set out to post under (`attemptedInvoiceNumber`), whether or not a document id was ever recorded and whatever the row's status (a
- * cancelled or retired row whose post may have landed leaves exactly this trace). ONLY stamped draft rows count. With the holder's Reference equal to the order's, such a number
- * proves a DRAFT holder is this order's own stray draft; it is never proof on its own.
+ * The numbers an order's own DRAFT rows set out to post under (`attemptedInvoiceNumber`), counted ONLY for a row whose post MAY HAVE LANDED, judged by the evidence a SALES_INVOICE row
+ * really carries (it has no `remoteAttemptedAt`: only the four money types are stamped with it). The same signals the retirement sweep uses: a retry was spent (`retryCount` > 0), the row
+ * is PROCESSING under a claim older than the drain lease (a worker that died mid-post), or the row carries the number stamp (written under the claim immediately before the request) and
+ * was not retired as `abandonedBeforeRemoteCall`. `remoteAttemptedAt`, when a row does have one, counts too. A row that never reached the stamp, or that was retired as never sent,
+ * proves nothing, so a DRAFT made by hand under the IMS number with the order's Reference is not overwritten. ONLY stamped draft rows count. With the holder's Reference equal to the
+ * order's, such a number proves a DRAFT holder is this order's own stray draft; it is never proof on its own.
  */
-export function collectOwnDraftAttemptedNumbers(siblings: ReadonlyArray<{ attemptedInvoiceNumber?: string | null; payload?: unknown }>): string[] {
+export function collectOwnDraftAttemptedNumbers(
+  siblings: ReadonlyArray<{
+    attemptedInvoiceNumber?: string | null; payload?: unknown; remoteAttemptedAt?: Date | null; status?: string | null; processingStartedAt?: Date | null
+    retryCount?: number | null; abandonedBeforeRemoteCall?: boolean | null
+  }>,
+  options: { now?: number; staleClaimMs?: number } = {},
+): string[] {
+  const now = options.now ?? Date.now()
+  const staleClaimMs = options.staleClaimMs ?? INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry
   const numbers = siblings
-    .filter((row) => isParallelDraftSyncRow(row))
+    .filter((row) => {
+      if (!isParallelDraftSyncRow(row)) return false
+      const staleClaim = row.status === 'PROCESSING' && row.processingStartedAt != null && row.processingStartedAt.getTime() < now - staleClaimMs
+      const stamped = (row.attemptedInvoiceNumber?.trim() ?? '') !== '' && row.abandonedBeforeRemoteCall !== true
+      return row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || staleClaim || stamped
+    })
     .map((row) => row.attemptedInvoiceNumber?.trim() ?? '')
     .filter((n) => n !== '')
   return [...new Set(numbers)]
