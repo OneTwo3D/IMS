@@ -136,15 +136,18 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
         where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
         select: { id: true, amountForeign: true, createdAt: true, ledgerAction: true },
       })
-  // Remainders of an earlier PARTIAL restoration: the credit note was withdrawn and what is still missing was handed to a person. They take no part of the money that comes back
-  // (their remaining amount is not recorded), but a restoration is reported against them, because a hand credit for that remainder may now be for money received.
+  // Remainders of an earlier PARTIAL restoration: the credit note was withdrawn and what is still missing (`missingForeign`) was handed to a person. They take no part of the money that
+  // comes back, but a restoration is reported against them, ONCE (`handCreditReportedAt`), because a hand credit for that remainder may now be for money received.
   const remainders = options.liveOnly || compareDecimal(restored, 0) <= 0
     ? []
     : await tx.paymentRemovalReconciliation.findMany({
-        where: { orderId, kind: 'REMOVED', refundId: { not: null }, ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED },
-        select: { id: true, amountForeign: true },
+        where: { orderId, kind: 'REMOVED', refundId: { not: null }, ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, handCreditReportedAt: null },
+        select: { id: true, amountForeign: true, missingForeign: true },
       })
-  for (const r of remainders) out.handCredits.push({ recordId: r.id, amount: r.amountForeign.toString(), state: 'remainder' })
+  for (const r of remainders) {
+    const marked = await tx.paymentRemovalReconciliation.updateMany({ where: { id: r.id, handCreditReportedAt: null }, data: { handCreditReportedAt: now } })
+    if (marked.count === 1) out.handCredits.push({ recordId: r.id, amount: (r.missingForeign ?? r.amountForeign).toString(), state: 'remainder' })
+  }
   if (live.length === 0 && uncredited.length === 0) return out
   const outstanding = [
     ...live.map((l) => ({ id: l.id, refundId: l.refundId as string | null, amountForeign: l.amountForeign, createdAt: l.createdAt, handed: false })),
@@ -178,7 +181,7 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
         // The record is stamped INSIDE the savepoint and its count checked: a record that no longer says CREDIT_NOTE for this refund rolls the whole unit back.
         const stamp = await tx.paymentRemovalReconciliation.updateMany({
           where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE },
-          data: { ledgerAction: partial ? REMOVAL_LEDGER_ACTION_PARTLY_RESTORED : REMOVAL_LEDGER_ACTION_WITHDRAWN },
+          data: partial ? { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, missingForeign: partial.missing } : { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN },
         })
         if (stamp.count !== 1) outcome = { refundId: rec.refundId, outcome: 'blocked', reasons: ['the removal record changed while its credit note was being withdrawn, so the withdrawal was rolled back'] }
         else stamped = true
@@ -239,4 +242,25 @@ export function removalsCoveredByRestoration(
     }
   }
   return { covered, partlyCovered, leftover: left }
+}
+
+/**
+ * The orders whose removal credit notes are STRANDED, for the poller's retry sweep: selected in SQL, OLDEST FIRST (the oldest live removal record, then the order id), at most `limit`, so
+ * the locking transactions that follow are bounded and a stranded order is never skipped for good behind an arbitrary slice. Stranded means: the live removal credit notes (record says
+ * CREDIT_NOTE, refund not deleted) together exceed what the order still records as missing, and at least one of those notes is not yet sent (a sent credit note can never be withdrawn, so it
+ * would only occupy a slot for ever; it was reported when its withdrawal was first blocked). The exact excess is still decided per order, under the order lock (strandedRemovalCreditNoteExcess).
+ */
+export async function strandedRemovalOrderIds(client: Pick<TxLike, '$queryRaw'>, limit: number): Promise<string[]> {
+  const rows = await client.$queryRaw<Array<{ orderId: string }>>`
+    SELECT p.order_id AS "orderId"
+    FROM payment_removal_reconciliations p
+    JOIN sales_order_refunds r ON r.id = p.refund_id AND r.deleted_at IS NULL
+    JOIN sales_orders o ON o.id = p.order_id
+    WHERE p.kind = 'REMOVED' AND p.ledger_action = 'CREDIT_NOTE'
+    GROUP BY p.order_id, o.payment_removed_foreign
+    HAVING SUM(p.amount_foreign) > COALESCE(o.payment_removed_foreign, 0)
+       AND BOOL_OR(r.accounting_credit_note_id IS NULL)
+    ORDER BY MIN(p.created_at) ASC, p.order_id ASC
+    LIMIT ${limit}`
+  return rows.map((r) => r.orderId)
 }

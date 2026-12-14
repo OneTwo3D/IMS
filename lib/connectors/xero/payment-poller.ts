@@ -34,7 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsWithdrawnBeforeChargeback, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -924,14 +924,16 @@ function removalCreditNoteIsShadowed(): boolean {
  * note that could NOT be withdrawn is an ERROR with an admin alert: it may still reach the ledger for money that was received, so it must be dealt with before the outbound
  * write hold is released. Never throws and never holds the cursor.
  */
-export async function reportRemovalWithdrawals(orderId: string, ref: string, restored: DecimalInput, currency: string, w: RestorationWithdrawals | undefined): Promise<void> {
+export async function reportRemovalWithdrawals(orderId: string, ref: string, restored: DecimalInput, currency: string, w: RestorationWithdrawals | undefined, context: 'restoration' | 'retry' = 'restoration'): Promise<void> {
   if (!w || (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0)) return
   try {
     const shadowed = w.withdrawn.filter((x) => x.shadow).length
     await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING',
       description: withLedgerCheck(
-        `The payment removed from order ${ref} is back in the ledger (${toDecimalSafe(restored).toString()} ${currency} restored). `
+        (context === 'retry'
+          ? `Withdrawal retried for order ${ref}: ${toDecimalSafe(restored).toString()} ${currency} of removal credit note(s) was left standing after the payment came back in the ledger (or its shortfall was cleared). `
+          : `The payment removed from order ${ref} is back in the ledger (${toDecimalSafe(restored).toString()} ${currency} restored). `)
         + (w.withdrawn.length > 0 ? `${w.withdrawn.length} removal credit note(s) were withdrawn${shadowed === w.withdrawn.length ? ' (they were only ever recorded in IMS: the Xero producer hold kept them from being sent)' : shadowed > 0 ? ` (${shadowed} of them were only ever recorded in IMS, never sent)` : ' before they were sent'}, together with their refund record and revenue-unwind journals. ` : '')
         + (shadowed > 0 ? 'A credit note somebody posted by hand in Xero for the same money is NOT IMS\'s to withdraw: check the invoice in Xero and reverse it if the money is back. ' : '')
         + (w.uncreditedResolved.length > 0 ? `${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: their money is back, so none will be raised. ` : '')
@@ -956,7 +958,7 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     if (w.blocked.length > 0) {
       const message = withLedgerCheck(
         `The payment removed from order ${ref} is back in the ledger (or its shortfall was cleared), but ${w.blocked.length} credit note(s) IMS raised for the removal cannot be withdrawn automatically: ${w.blocked.map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')} `
-        + 'Do not release the outbound write hold until this is dealt with: if the credit note is sent it credits the customer for money that was received. Cancel or void it in the accounting system by hand. IMS retries the withdrawal on every poll and says so when it succeeds.',
+        + 'Do not release the outbound write hold until this is dealt with: if the credit note is sent it credits the customer for money that was received. If it is not sent yet, IMS retries the withdrawal on every poll and says so when it succeeds. If it was already sent, void it in the accounting system by hand and then delete its refund in IMS (the refund delete flow), so IMS stops tracking it: this alert is NOT repeated.',
       )
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdraw_blocked', tag: 'accounting', level: 'ERROR', description: message, resolveUser: false })
       await alertAdmins({ title: 'A removal credit note could not be withdrawn after the payment came back', message, actionUrl: `/sales/${orderId}` })
@@ -966,19 +968,17 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
   }
 }
 
+/** Stranded orders examined per poll by the retry sweep (oldest first, see strandedRemovalOrderIds). */
+const STRANDED_RETRY_BATCH = 50
+
 /**
  * THE RETRY OF A BLOCKED WITHDRAWAL, once per poll. A restoration (or a cleared shortfall) consumes the shortfall even when the credit note could not be withdrawn (a worker held it),
  * so nothing would ever try again and the note would reach the ledger for money that was received. A live removal credit note that exceeds what the order still records as missing is
- * stranded exactly so: withdraw it now, under the order lock, all or nothing. A note that is STILL blocked is reported at most once a day (the first report already alerted the admins).
+ * stranded exactly so: withdraw it now, under the order lock, all or nothing. A note that is STILL blocked is not reported again (the first report already alerted the admins).
  */
 export async function retryStrandedRemovalWithdrawals(): Promise<void> {
   try {
-    const candidates = await db.paymentRemovalReconciliation.findMany({
-      where: { kind: 'REMOVED', refundId: { not: null }, ledgerAction: 'CREDIT_NOTE' },
-      select: { orderId: true },
-      distinct: ['orderId'],
-      take: 100,
-    })
+    const candidates = (await strandedRemovalOrderIds(db, STRANDED_RETRY_BATCH)).map((orderId) => ({ orderId }))
     for (const { orderId } of candidates) {
       try {
         const done = await db.$transaction(async (tx) => {
@@ -990,10 +990,12 @@ export async function retryStrandedRemovalWithdrawals(): Promise<void> {
         if (!done) continue
         const onlyBlocked = done.w.withdrawn.length === 0 && done.w.partlyRestored.length === 0
         if (onlyBlocked && done.w.blocked.length > 0) {
-          const recent = await db.activityLog.findFirst({ where: { entityId: orderId, action: 'payment_removal_credit_note_withdraw_blocked', createdAt: { gte: new Date(Date.now() - 24 * 3600 * 1000) } }, select: { id: true } })
-          if (recent) continue
+          // A note that stays blocked is reported ONCE (the first report already alerted the admins and said how to stop it): skipped when every blocked refund already has a blocked report.
+          const earlier = await db.activityLog.findMany({ where: { entityId: orderId, action: 'payment_removal_credit_note_withdraw_blocked' }, select: { description: true } })
+          const unreported = done.w.blocked.filter((b) => b.refundId === null || !earlier.some((a) => a.description.includes(`refund ${b.refundId}`)))
+          if (unreported.length === 0) continue
         }
-        await reportRemovalWithdrawals(orderId, done.ref, done.excess, done.currency, done.w)
+        await reportRemovalWithdrawals(orderId, done.ref, done.excess, done.currency, done.w, 'retry')
       } catch (e) {
         console.warn(`[xero] retrying the removal credit note withdrawal for order ${orderId} failed: ${String(e)}`)
       }
@@ -1736,7 +1738,20 @@ async function processDeltaChunk(
               return { raised: false, manualResolutionRequired: true, error: withLedgerCheck(`the removal credit note raised for order ${reversalRef} could not be withdrawn (${reasons}), so no chargeback was raised: it may already be in the ledger. Cancel or void it by hand, then credit the whole order once (the order total, no prior refunds counted).`) }
             }
             const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
-            return raiseChargebackForReversedOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+            // The withdrawal above committed on its own: when the chargeback it was made for FAILS (transiently: the reversal is retried next poll, or the payment comes back first), the removal
+            // is put back so a restored payment cannot leave the partial removal with neither its credit note nor an alert (reopenRemovalsWithdrawnBeforeChargeback).
+            const putBack = async (why: string) => {
+              if (!prior.withdrawals || prior.withdrawals.withdrawn.length === 0) return
+              await reopenRemovalsWithdrawnBeforeChargeback(orderId, prior.withdrawals, why) // a failure here propagates: the reversal then reads as a failed chargeback and paidAt is held, so the next poll runs it again
+            }
+            try {
+              const chargeback = await raiseChargebackForReversedOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+              if (chargeback.error && chargeback.manualResolutionRequired !== true) await putBack(chargeback.error)
+              return chargeback
+            } catch (e) {
+              await putBack(String(e))
+              throw e
+            }
           },
           // paidAt is reconciled unconditionally on a genuine regression (payment is
           // gone in Xero; the WC refund path does NOT clear paidAt), but ONLY after any
@@ -1755,7 +1770,7 @@ async function processDeltaChunk(
             // A removal credit note still standing for the cleared shortfall is withdrawn inside this transaction, and the outcome is reported ONCE there (activity and admin alerts,
             // appendShortfallCleared), so nothing is written again afterwards.
             await db.$transaction(async (tx) => {
-              await appendShortfallCleared(tx, orderId)
+              await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal')
               await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
               const before = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paidAt: true } })
               await tx.salesOrder.update({

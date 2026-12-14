@@ -109,19 +109,6 @@ test('the credit note gross is checked against the removed amount, per line at i
   assert.equal(off.ok, false)
 })
 
-test('a line with no tax rate record does not switch the gross check off: it is taken as zero-rated, and a mismatch is refused', () => {
-  const mismatch = planRemovalCreditNoteLines({
-    lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100, taxRate: 0.2 }, { lineId: 'b', productId: 'q', description: 'B', totalBase: 100 }],
-    shippingBase: 0, orderNetTotalBase: 200, orderDiscountBase: 0, totalForeign: 240, removedForeign: 120, shippingTaxRate: 0.2, discountTaxRate: 0.2, baseOverForeign: 1,
-  })
-  assert.equal(mismatch.ok, false, 'line B posts with no VAT, so the credit would be 110 against 120 removed: refused, not skipped')
-  const settled = planRemovalCreditNoteLines({
-    lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100, taxRate: 0.2 }, { lineId: 'b', productId: 'q', description: 'B', totalBase: 100 }],
-    shippingBase: 0, orderNetTotalBase: 200, orderDiscountBase: 0, totalForeign: 220, removedForeign: 110, shippingTaxRate: 0.2, discountTaxRate: 0.2, baseOverForeign: 1,
-  })
-  assert.equal(settled.ok, true)
-})
-
 test('rounding drift is put on the largest line, so the credit note gross equals the removed amount to the penny (no residual left on the invoice)', () => {
   // Ten lines of 33.33 at 20%: each credited at one third rounds to 11.11 net / 13.33 gross; the sum drifts from the removed gross.
   const lines = Array.from({ length: 10 }, (_, i) => ({ lineId: `l${i}`, productId: `p${i}`, description: `L${i}`, totalBase: 33.33 + i * 0.01, taxRate: 0.2 }))
@@ -134,4 +121,23 @@ test('rounding drift is put on the largest line, so the credit note gross equals
     const grossCents = plan.lines.reduce((s, l) => s + Math.round(l.totalBase * 1.2 * 100), 0)
     assert.ok(Math.abs(grossCents - Math.round(removed * 100)) <= 1, `gross ${grossCents} vs removed ${Math.round(removed * 100)}`)
   }
+})
+
+// ---- follow-ups of the review of the credit note path ----
+
+test('M1: a line with NO tax rate is never priced at 0%: the gross check is not run for it, so no drift is moved onto the largest line', () => {
+  // A small rate-less line (its share carries 0.10 net) beside a large 20% line: taken as zero-rated, the check would "see" 0.02 missing and push it onto the largest line.
+  const base = {
+    shippingBase: 0, orderNetTotalBase: 100.5, orderDiscountBase: 0, totalForeign: 120.55, removedForeign: 20.11,
+    shippingTaxRate: 0.2, discountTaxRate: 0.2, baseOverForeign: 1,
+  }
+  const unknown = planRemovalCreditNoteLines({ ...base, lines: [{ lineId: 'big', productId: 'p1', description: 'Big', totalBase: 100, taxRate: 0.2 }, { lineId: 'small', productId: 'p2', description: 'Small', totalBase: 0.5 }] })
+  assert.equal(unknown.ok, true)
+  const plain = planRemovalCreditNoteLines({ lines: [{ lineId: 'big', productId: 'p1', description: 'Big', totalBase: 100 }, { lineId: 'small', productId: 'p2', description: 'Small', totalBase: 0.5 }], shippingBase: 0, orderNetTotalBase: 100.5, orderDiscountBase: 0, totalForeign: 120.55, removedForeign: 20.11 })
+  assert.equal(plain.ok, true)
+  if (!unknown.ok || !plain.ok) return
+  assert.deepEqual(unknown.lines.map((l) => l.totalBase), plain.lines.map((l) => l.totalBase), 'nothing was moved: the same lines as with no gross check at all')
+  // With the rate named (the order default, as the caller passes for a rate-less line) the check runs and prices the line at that rate.
+  const priced = planRemovalCreditNoteLines({ ...base, lines: [{ lineId: 'big', productId: 'p1', description: 'Big', totalBase: 100, taxRate: 0.2 }, { lineId: 'small', productId: 'p2', description: 'Small', totalBase: 0.5, taxRate: 0.2 }] })
+  assert.equal(priced.ok, true)
 })
