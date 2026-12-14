@@ -19,15 +19,28 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const LIB_SH = path.join(REPO, 'deploy/bin/lib.sh')
 const JOBS: CrontabJobDef[] = [{ slug: 'alpha', settingKey: 'alpha', label: 'Alpha Job', defaultSchedule: '25 * * * *', defaultEnabled: true }]
 
-// Same table as HB_PROBES in deploy/tests/run.sh (there with the expected verdicts); here every row runs through BOTH parsers.
-const PROBES: string[] = [
-  '1', 'true', 'TRUE', 'Yes', ' yes ', '\tYes\t', '0', 'false', 'No', '', '   ',
-  'y', 'on', 'enabled', 'ture', '2', '1 0', 'off',
-  ' 1', '1 ', '﻿1',
-]
+// ONE probe table drives both suites: deploy/tests/hb-probes.txt (<raw>|<on|off|refuse>, with \t and \xHH escapes) is also what
+// deploy/tests/run.sh feeds the real heartbeats_flag. Here every row runs through BOTH parsers and must match the recorded verdict.
+function decodeProbe(escaped: string): string {
+  const bytes: number[] = []
+  for (let i = 0; i < escaped.length; ) {
+    if (escaped[i] === '\\' && escaped[i + 1] === 't') { bytes.push(9); i += 2 }
+    else if (escaped[i] === '\\' && escaped[i + 1] === 'x') { bytes.push(parseInt(escaped.slice(i + 2, i + 4), 16)); i += 4 }
+    else { bytes.push(...Buffer.from(escaped[i]!, 'utf8')); i += 1 }
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+const PROBES: Array<{ raw: string; want: 'on' | 'off' | 'refuse' }> = readFileSync(path.join(REPO, 'deploy/tests/hb-probes.txt'), 'utf8')
+  .split('\n')
+  .filter((l) => l !== '' && !l.startsWith('#'))
+  .map((l) => ({ raw: decodeProbe(l.slice(0, l.lastIndexOf('|'))), want: l.slice(l.lastIndexOf('|') + 1) as 'on' | 'off' | 'refuse' }))
+
+// The shell side must run under a UTF-8 caller locale (lib.sh forces C itself, which is what is being proved). If the locale is not
+// installed the child would silently fall back to C and the test would prove less, so pick one that exists and fail when none does.
+const UTF8_LOCALE = spawnSync('locale', ['-a'], { encoding: 'utf8' }).stdout.split('\n').map((l) => l.trim()).find((l) => /^(en_US|C)\.utf-?8$/i.test(l))
 
 function shellFlag(raw: string): 'on' | 'off' | 'refuse' {
-  const run = spawnSync('bash', ['-c', '. "$1"; heartbeats_flag "$2"', '_', LIB_SH, raw], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'en_US.UTF-8' } })
+  const run = spawnSync('bash', ['-c', '. "$1"; heartbeats_flag "$2"', '_', LIB_SH, raw], { encoding: 'utf8', env: { ...process.env, LC_ALL: UTF8_LOCALE } })
   assert.equal(run.signal, null)
   if (run.status === 1) return 'refuse'
   assert.equal(run.status, 0, run.stderr)
@@ -37,10 +50,13 @@ function shellFlag(raw: string): 'on' | 'off' | 'refuse' {
 }
 
 test('deploy/bin/lib.sh heartbeats_flag and parseHeartbeatFlag agree on every probe value (behaviour, not text)', () => {
-  for (const raw of PROBES) {
+  assert.ok(UTF8_LOCALE, 'a UTF-8 locale (en_US.UTF-8 or C.UTF-8) must be installed so the caller-locale half of this test is real')
+  assert.ok(PROBES.length >= 20, 'the shared probe table was read')
+  for (const { raw, want } of PROBES) {
     const app = parseHeartbeatFlag(raw)
     const expected = !app.ok ? 'refuse' : app.on ? 'on' : 'off'
-    assert.equal(shellFlag(raw), expected, JSON.stringify(raw))
+    assert.equal(expected, want, `parseHeartbeatFlag: ${JSON.stringify(raw)}`)
+    assert.equal(shellFlag(raw), want, `heartbeats_flag: ${JSON.stringify(raw)}`)
   }
 })
 

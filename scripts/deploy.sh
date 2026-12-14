@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# RETIRED: not used by the container deploy. Production deploys only as blue/green containers (deploy/bin/deploy.sh, rollback.sh,
+# host-bootstrap.sh); this bare-metal script is kept for reference and is NOT maintained. In particular it has no IMS_INSTANCE_ROLE
+# gate and does not check the role the way deploy/bin/lib.sh check_env_file does. Do not run it against a host you care about.
 # =============================================================================
 # One Two Inventory — rebuild + cutover (stop-before-migrate)
 # =============================================================================

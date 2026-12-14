@@ -1,0 +1,24 @@
+# Heartbeat-flag probe table shared by deploy/tests/run.sh (heartbeats_flag) and tests/ops/cron-heartbeats-followups.test.ts
+# (heartbeats_flag AND parseHeartbeatFlag). One row per line: <raw>|<on|off|refuse>. In <raw>, \t is a tab and \xHH is one byte
+# (UTF-8 bytes for NBSP/BOM). The verdict is split at the LAST '|'. Add a row here and both suites run it.
+1|on
+true|on
+TRUE|on
+Yes|on
+ yes |on
+\tYes\t|on
+0|off
+false|off
+No|off
+|off
+   |off
+y|refuse
+on|refuse
+enabled|refuse
+ture|refuse
+2|refuse
+1 0|refuse
+off|refuse
+\xc2\xa01|refuse
+1\xc2\xa0|refuse
+\xef\xbb\xbf1|refuse
