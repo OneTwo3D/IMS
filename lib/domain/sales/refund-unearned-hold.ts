@@ -63,6 +63,21 @@ export type ConfirmDeps = {
   now?: () => Date
 }
 
+export type ReleaseFailure = { refundId: string; orderId: string; error: string; retryable: boolean }
+
+const TRANSIENT_ERROR_CODES = new Set(['P2028', 'P2034', 'P1001', 'P1017', '40001', '40P01', '55P03'])
+
+function isTransientReleaseError(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  for (let current: unknown = error; current && typeof current === 'object' && !seen.has(current); current = (current as { cause?: unknown }).cause) {
+    seen.add(current)
+    const record = current as { code?: unknown; meta?: { code?: unknown } }
+    if (typeof record.code === 'string' && TRANSIENT_ERROR_CODES.has(record.code)) return true
+    if (typeof record.meta?.code === 'string' && TRANSIENT_ERROR_CODES.has(record.meta.code)) return true
+  }
+  return false
+}
+
 export type ConfirmResult =
   | {
       ok: true
@@ -70,6 +85,8 @@ export type ConfirmResult =
       alreadyConfirmed: boolean
       released: Array<{ refundId: string; amount: number }>
       stillParked: Array<{ refundId: string; reason: string }>
+      /** Releases that threw (also listed in stillParked). The caller logs each; `retryable` is false for anything but a transient lock/connection error. */
+      failed: ReleaseFailure[]
     }
   | { ok: false; code: 'ROW_MISSING' | 'NOT_ASSERTED_UNEARNED_REVERSAL' | 'AMOUNT_INVALID' | 'AMOUNT_MISMATCH' | 'UNREADABLE'; error: string }
 
@@ -124,8 +141,8 @@ export async function confirmAssertedUnearnedReversal(
   }
 
   const orderId = await orderIdOfSyncRow(client, row)
-  const { released, stillParked } = orderId ? await releaseParkedRefundsForOrder(orderId, deps) : { released: [], stillParked: [] }
-  return { ok: true, alreadyConfirmed, released, stillParked }
+  const { released, stillParked, failed } = orderId ? await releaseParkedRefundsForOrder(orderId, deps) : { released: [], stillParked: [], failed: [] }
+  return { ok: true, alreadyConfirmed, released, stillParked, failed }
 }
 
 /** The order a journal row belongs to (its own reference, or its refund's order), or null. */
@@ -147,7 +164,8 @@ export async function orderIdOfSyncRow(
 export async function releaseParkedRefundsForOrder(
   orderId: string,
   deps: ConfirmDeps,
-): Promise<{ released: Array<{ refundId: string; amount: number }>; stillParked: Array<{ refundId: string; reason: string }> }> {
+): Promise<{ released: Array<{ refundId: string; amount: number }>; stillParked: Array<{ refundId: string; reason: string }>; failed: ReleaseFailure[] }> {
+  const failed: ReleaseFailure[] = []
   const released: Array<{ refundId: string; amount: number }> = []
   const stillParked: Array<{ refundId: string; reason: string }> = []
   const parked = await deps.client.salesOrderRefund.findMany({
@@ -156,11 +174,21 @@ export async function releaseParkedRefundsForOrder(
     select: { id: true, unearnedReversalParkedAmount: true },
   })
   for (const refund of parked) {
-    const outcome = await releaseParkedRefund(refund.id, orderId, deps)
+    // One refund's failure must not stop the others, nor hide that the confirmation itself committed; the refund stays parked.
+    const outcome = await releaseParkedRefund(refund.id, orderId, deps).catch((error: unknown): { released: false; reason: string } => {
+      const retryable = isTransientReleaseError(error)
+      failed.push({ refundId: refund.id, orderId, error: error instanceof Error ? error.message : String(error), retryable })
+      return {
+        released: false,
+        reason: retryable
+          ? 'could not take the order lock or finish the release in time; it stays parked, confirm again to retry'
+          : 'the release failed with an unexpected error (written to the activity log); it stays parked and confirming again will not fix it, ask support',
+      }
+    })
     if (outcome.released) released.push({ refundId: refund.id, amount: outcome.amount })
     else stillParked.push({ refundId: refund.id, reason: outcome.reason })
   }
-  return { released, stillParked }
+  return { released, stillParked, failed }
 }
 
 async function releaseParkedRefund(

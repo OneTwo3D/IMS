@@ -89,6 +89,7 @@ function ConfirmDialog({ syncLogId, observed, needsDocumentNumber, onClose, onCo
       } else if (result.success) {
         const parts = [result.alreadyConfirmed ? 'Already confirmed.' : 'Confirmed.']
         if (result.releasedUnearned.length > 0) parts.push(`Released ${result.releasedUnearned.length} parked unearned revenue reversal(s): ${result.releasedUnearned.map((entry) => `£${entry.amount.toFixed(2)}`).join(', ')}.`)
+        if (result.notice) parts.push(`${result.notice}.`)
         if (result.releasedAllocation.length > 0) parts.push(`Raised the Allocated Inventory credit for ${result.releasedAllocation.length} fully refunded order(s).`)
         if (result.stillWithheld.length > 0) {
           parts.push('A fully refunded order is still withheld (listed below). A journal that is queued or only asserted releases it automatically once it is confirmed or has posted (the Retry release button below re-checks it now); a Group B relief journal in an unknown state does not, and an administrator resolves it with the scale button.')

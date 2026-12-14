@@ -16,6 +16,8 @@ const calls = {
 let recordRefusal: string | null = null
 let activityThrows = false
 let confirmAnswer: Record<string, unknown> = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
+let assertedAnswer: Record<string, unknown> = { ok: true }
+let parkedAnswer: Record<string, unknown> = { released: [], stillParked: [], failed: [] }
 let releaseAnswer: { released: Array<Record<string, unknown>>; stillWithheld: Array<Record<string, unknown>>; failed?: Array<Record<string, unknown>> } = { released: [], stillWithheld: [] }
 let freshOk = true
 
@@ -51,9 +53,9 @@ mock.module('@/lib/domain/sales/refund-allocation-release', {
 })
 mock.module('@/lib/domain/sales/refund-unearned-hold', {
   namedExports: {
-    confirmAssertedUnearnedReversal: async () => ({ ok: true }),
+    confirmAssertedUnearnedReversal: async () => assertedAnswer,
     orderIdOfSyncRow: async () => 'order-1',
-    releaseParkedRefundsForOrder: async (orderId: string) => { calls.parked.push(orderId); return { released: [], stillParked: [] } },
+    releaseParkedRefundsForOrder: async (orderId: string) => { calls.parked.push(orderId); return parkedAnswer },
   },
 })
 
@@ -63,6 +65,8 @@ test.before(async () => { actions = await import('@/app/actions/accounting-journ
 test.beforeEach(() => {
   calls.confirm.length = 0; calls.release.length = 0; calls.parked.length = 0; calls.activity.length = 0; calls.permissions.length = 0; calls.releaseOptions.length = 0; calls.recorded.length = 0; recordRefusal = null; activityThrows = false
   freshOk = true
+  assertedAnswer = { ok: true }
+  parkedAnswer = { released: [], stillParked: [], failed: [] }
   releaseAnswer = { released: [], stillWithheld: [] }
   confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: false, type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceType: 'DailyBatch', referenceId: 'A2-1', connector: 'xero', mirror: 'not_applicable' }
 })
@@ -178,4 +182,33 @@ test('Resolve relief: a failure after the release ran is NOT reported as "nothin
   assert.equal(result.success, false)
   assert.doesNotMatch(String(result.error), /nothing was changed/i)
   assert.match(String(result.error), /credit may already have been queued/)
+})
+
+test('an unearned reversal release that failed is logged (ERROR when not transient), listed as still parked and the operator is told to confirm again', async () => {
+  confirmAnswer = { ok: true, shape: 'ASSERTED_POSTED', alreadyConfirmed: true, type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrder', referenceId: 'order-1', connector: 'xero', mirror: 'not_applicable' }
+  parkedAnswer = {
+    released: [],
+    stillParked: [{ refundId: 'r1', reason: 'x' }, { refundId: 'r2', reason: 'y' }],
+    failed: [{ refundId: 'r1', orderId: 'order-1', error: 'lock timeout', retryable: true }, { refundId: 'r2', orderId: 'order-1', error: 'TypeError: boom', retryable: false }],
+  }
+  const result = await actions!.confirmJournalVerifiedInLedgerAction({ syncLogId: 'a2-1', observed, amount: 20 }) as { success: boolean; notice?: string; stillParkedUnearned: unknown[] }
+  assert.equal(result.success, true)
+  assert.equal(result.stillParkedUnearned.length, 2)
+  assert.match(String(result.notice), /2 refund\(s\) still parked - confirm again/)
+  const failures = calls.activity.filter((a) => a.action === 'refund_unearned_reversal_release_failed')
+  assert.deepEqual(failures.map((a) => a.level), ['WARNING', 'ERROR'])
+  assert.match(String(failures[1].description), /TypeError: boom/)
+})
+
+test('a REPEAT asserted-journal confirmation whose release fails again still writes an activity entry and tells the operator to confirm again', async () => {
+  assertedAnswer = {
+    ok: true, alreadyConfirmed: true, released: [],
+    stillParked: [{ refundId: 'r1', reason: 'confirm again' }],
+    failed: [{ refundId: 'r1', orderId: 'order-1', error: 'lock timeout', retryable: true }],
+  }
+  const result = await actions!.confirmAssertedUnearnedReversalAction({ syncLogId: 'a2-1', amount: 20 }) as { success: boolean; notice?: string }
+  assert.equal(result.success, true)
+  assert.match(String(result.notice), /1 refund\(s\) still parked - confirm again/)
+  assert.ok(calls.activity.some((a) => a.action === 'refund_unearned_reversal_release_failed' && a.level === 'WARNING'))
+  assert.ok(calls.activity.some((a) => a.action === 'asserted_unearned_reversal_confirmed'), 'the repeat attempt is on record')
 })
