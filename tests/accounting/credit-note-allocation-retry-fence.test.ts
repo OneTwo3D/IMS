@@ -339,6 +339,14 @@ test('the record is written BEFORE the PUT leaves, and a record that cannot be w
   assert.equal(state.putCount, 0)
 })
 
+test('a record refused because the claim moved sends no PUT and is returned as the failure', async () => {
+  reset(REAL_RESPONSE())
+  const { allocatePurchaseCreditNote } = await import('@/lib/connectors/xero/credit-notes')
+  const r = await allocatePurchaseCreditNote({ creditNoteId: CN, invoiceId: BILL, amount: 5, date: DAY }, { idempotencyKey: 'row-key', beforePut: async () => ({ refused: 'claim moved' }) })
+  assert.deepEqual({ success: r.success, error: r.error }, { success: false, error: 'claim moved' })
+  assert.equal(state.putCount, 0)
+})
+
 test('the proof is gated on the durable record, not on the stamp or on error text that merely looks like the mark', async () => {
   reset(UNCONFIRMED_RESPONSE())
   state.allocations = [{ AllocationID: 'x', Amount: 5, Date: WIRE_DATE, Invoice: { InvoiceID: BILL } }]
@@ -376,5 +384,5 @@ test('LOW3: the PURCHASE_CREDIT_NOTE_ALLOCATION branch hands the helper the bill
   const branch = source.slice(start, source.indexOf("case 'REALISED_FX_JOURNAL'", start))
   assert.match(branch, /purchaseCreditNoteAllocationProofForEntry\(\{\s*db, entryId, referenceType, referenceId, payload, creditNoteId, accountingInvoiceId, amount, allocationDate, lease,?\s*\}\)/)
   assert.ok(branch.indexOf('allocatePurchaseCreditNote(') > 0 && branch.indexOf('allocatePurchaseCreditNote(') < branch.indexOf('beforePut:'), 'the record is an option of the allocation call, which sends it right before the PUT')
-  assert.match(branch, /beforePut: async \(\) => \{ await db\.accountingSyncLog\.update\(\{ where: \{ id: entryId \}/)
+  assert.match(branch, /beforePut: async \(\) => \{\s*if \(await recordAllocationPutSent\(db, entryId, lease\)\) return undefined/)
 })

@@ -6882,6 +6882,19 @@ export async function refundDeleteVoidFailure(args: {
 }
 
 /**
+ * The durable record that a PURCHASE_CREDIT_NOTE_ALLOCATION row's PUT is about to be sent, written ONLY while the caller still holds the row's claim
+ * (one conditional statement, `heldClaimWhere`). Returns false, writing nothing, when the claim has moved: the caller then sends nothing.
+ */
+export async function recordAllocationPutSent(
+  client: Pick<typeof db, 'accountingSyncLog'>,
+  entryId: string,
+  claim: HeldClaim,
+): Promise<boolean> {
+  const written = await client.accountingSyncLog.updateMany({ where: heldClaimWhere(entryId, claim), data: { allocationPutSentAt: new Date() } })
+  return written.count === 1
+}
+
+/**
  * The completion proof of a PURCHASE_CREDIT_NOTE_ALLOCATION row, with the processor's own argument mapping in ONE exported place so a test
  * runs the mapping that ships (the bill id, the posting date, the row identity) and the lease's fence result is passed through as the
  * RESULT, not collapsed to a boolean.
@@ -8681,15 +8694,26 @@ export async function processClaimedEntry(
         // statement immediately before the call.
         const fence = await lease.fenceBeforeRemoteWrite('purchase-credit-note-allocation')
         if (!fence.ok) return fence.result
+        let claimLostBeforePut = false
         const result = await allocatePurchaseCreditNote(
           { creditNoteId, invoiceId: accountingInvoiceId, amount, date: allocationDate },
           {
             idempotencyKey: moneyPostKey,
             // The row's own durable record that its PUT is about to leave, written after every read and decision and
             // immediately before the request. A retry's completion proof is gated on it (never on the last error text).
-            beforePut: async () => { await db.accountingSyncLog.update({ where: { id: entryId }, data: { allocationPutSentAt: new Date() } }) },
+            // Conditional on STILL holding the claim: this write is an await between the claim fence above and the PUT, so it
+            // re-proves the claim itself (the same predicate as every release). A claim that moved means no record and no PUT.
+            beforePut: async () => {
+              if (await recordAllocationPutSent(db, entryId, lease)) return undefined
+              claimLostBeforePut = true
+              return { refused: lostClaimMessage(entryId, 'purchase-credit-note-allocation') }
+            },
           },
         )
+        if (claimLostBeforePut) {
+          const message = lostClaimMessage(entryId, 'purchase-credit-note-allocation')
+          return { success: false, error: message, notPosted: { reason: 'claim-lost', operation: 'purchase-credit-note-allocation', message } }
+        }
         // No externalId to back-reference — the allocation is a sub-resource of the
         // credit note, not a standalone document.
         return { success: result.success, error: result.error }

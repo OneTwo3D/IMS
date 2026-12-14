@@ -378,18 +378,52 @@ test('r5 #1: EVERY remote mutation in processEntry is fenced immediately before 
   )
 })
 
-test('the local-outcome claim fence of the allocation completion proof is a NAMED, awaited allow-list entry (no mutation below it by design)', () => {
+test('the whole file is censused: every fence call and every direct remote write is accounted for, whatever its name or form', () => {
   const source = readFileSync(new URL('../../lib/connectors/xero/sync-processor.ts', import.meta.url), 'utf8')
-  const fenceLines = source.split('\n').filter((line) => /await [\w.]*fenceBeforeRemoteWrite\(/.test(line))
-  // The completion proof of a purchase credit-note allocation fences a LOCAL outcome (SYNCED for a row Xero already holds), not a remote
-  // mutation, so it has no mutation below it by design. It is the only such fence and it is listed by name.
-  const ALLOWED_LOCAL_OUTCOME_FENCES = ["fenceBeforeRemoteWrite('purchase-credit-note-allocation-proof')"]
-  // This file has other awaited fences (hosted settlement helpers) that the tests above cover; this one only pins the allow-list entry: the proof's
-  // fence exists, exactly once, in the AWAITED form (so no future fence can hide by dropping the await), and is the only fence on the proof's name.
-  for (const name of ALLOWED_LOCAL_OUTCOME_FENCES) {
-    assert.equal(fenceLines.filter((line) => line.includes(name)).length, 1, `${name} is present once and awaited`)
+  // Comments and doc blocks carry the very names searched for; only code lines count.
+  const code = source.split('\n').map((line, index) => ({ line, number: index + 1 })).filter(({ line }) => {
+    const t = line.trim()
+    return !(t.startsWith('*') || t.startsWith('//') || t.startsWith('/*'))
+  })
+
+  // (1) EVERY call of the lease's fence in the file, awaited or not, through any variable (`lease.`, `params.lease.`, a passed-in function...).
+  // The definition (`async fenceBeforeRemoteWrite(`) and the type member (`fenceBeforeRemoteWrite: (`) are not calls.
+  // One entry per CALL, not per line: two calls squeezed onto one line are two fences.
+  const fenceCalls = code.flatMap(({ line, number }) => {
+    const hasDefinition = /(async\s+|^\s*)fenceBeforeRemoteWrite\(/.test(line) || /fenceBeforeRemoteWrite:\s*\(/.test(line)
+    const calls = [...line.matchAll(/fenceBeforeRemoteWrite\(\s*(?:'([^']+)'|(\w+))?/g)].map((m) => ({ line, number, op: m[1] ?? m[2] ?? '' }))
+    return hasDefinition ? calls.slice(1) : calls
+  })
+  const operations = fenceCalls.map(({ op }) => op)
+  // The fences OUTSIDE the two tested spans (processEntry and the hosted settlement), pinned by operation name and by count. Anything else
+  // that appears (a new fence of another name, or of another form) changes the list and goes red here, instead of hiding behind one name.
+  const OUTSIDE_THE_TESTED_SPANS = [
+    'sales-invoice-store-credit-allocation', // storeCreditAllocationFence: asked by settleStoreCreditAllocations before each allocation request
+    'purchase-credit-note-allocation-proof', // LOCAL outcome (SYNCED for a row Xero already holds): no remote mutation below it, by design
+  ]
+  for (const name of OUTSIDE_THE_TESTED_SPANS) assert.equal(operations.filter((op) => op === name).length, 1, `${name} is called exactly once`)
+  // Every other fence call must be one the structural test above counts: a literal-operation fence in processEntry or the hosted settlement,
+  // or the one passed-through `(step)` of the document delete helper (which fences every step it takes).
+  const spanStart = source.indexOf('async function processEntry(')
+  const spanEnd = source.indexOf('async function updateBackReference(')
+  const inSpan = (n: number) => n > source.slice(0, spanStart).split('\n').length && n <= source.slice(0, spanEnd).split('\n').length
+  const outsideSpan = fenceCalls.filter(({ number }) => !inSpan(number)).map(({ line, number }) => `${number}: ${line.trim()}`)
+  assert.equal(outsideSpan.length, OUTSIDE_THE_TESTED_SPANS.length, `fence calls outside processEntry are exactly the allow-list; found:\n${outsideSpan.join('\n')}`)
+  const inSpanOps = fenceCalls.filter(({ number }) => inSpan(number)).map(({ op }) => op)
+  assert.equal(inSpanOps.filter((op) => op === 'step').length, 1, 'the document delete helper receives its fence as a function: exactly one pass-through')
+  assert.ok(inSpanOps.every((op) => typeof op === 'string' && op.length > 0), 'every other fence in processEntry names its operation with a literal')
+
+  // (2) EVERY direct remote write primitive in the file (not only the ones named in the structural test), each with a fence immediately above.
+  const primitive = /\b(xeroPost|xeroPut|xeroPatch|xeroDelete|xeroUploadAttachment)\b\s*[<(]/
+  const writes = code.filter(({ line }) => primitive.test(line) && !line.includes('import '))
+  assert.equal(writes.length, 3, `direct remote writes in sync-processor.ts: two payment POSTs and the attachment upload; found:\n${writes.map((w) => `${w.number}: ${w.line.trim()}`).join('\n')}`)
+  const all = source.split('\n')
+  for (const { number, line } of writes) {
+    assert.ok(
+      all.slice(Math.max(0, number - 4), number - 1).some((l) => l.includes('if (!fence.ok) return fence.result')),
+      `the direct remote write at line ${number} (${line.trim().slice(0, 60)}) has no claim fence immediately above it`,
+    )
   }
-  assert.equal(source.split('purchase-credit-note-allocation-proof').length - 1, 1, 'the proof fence is named in exactly one place')
 })
 
 test('the sweep POSTS NOTHING when the claim was taken between claiming and posting', async () => {
