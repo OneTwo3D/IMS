@@ -580,7 +580,12 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     } catch (error) {
       const reason = `the deployment changed or could not be re-confirmed at the end of the gate run: ${describe(error)}`
       const earlier = results['first-install-rehearsal']
-      results['first-install-rehearsal'] = { kind: 'fail', reasons: earlier !== undefined && earlier.kind === 'fail' ? [...earlier.reasons, reason] : [reason] } as CheckResult
+      // Keep whatever the earlier result already said (reasons, detail, warnings) so the operator sees the original cause too.
+      const earlierReasons = earlier === undefined || earlier.kind === 'pass' ? [] : earlier.kind === 'fail' ? earlier.reasons : [earlier.reason]
+      const carried = earlier !== undefined && (earlier.kind === 'pass' || earlier.kind === 'fail')
+        ? { ...(earlier.detail ? { detail: earlier.detail } : {}), ...(earlier.warnings ? { warnings: earlier.warnings } : {}) }
+        : {}
+      results['first-install-rehearsal'] = { kind: 'fail', reasons: [...earlierReasons, reason], ...carried } as CheckResult
     }
   }
   const slotIds = new Set(CHECK_CATALOGUE.map((definition) => definition.id as string))

@@ -471,6 +471,21 @@ test('the deployment is re-confirmed against the same snapshot just before the v
   assert.ok(verdict.blockingReasons.some((reason) => reason.startsWith('first-install-rehearsal:')))
 })
 
+test('a failed end-of-run re-confirmation keeps the earlier reasons and detail of a rehearsal result that was not a pass', async () => {
+  const throwing = () => { throw new Error('the deployment changed since the snapshot was taken (slot blue to green)') }
+  const earlierUnreadable = await collectGateResults(OPTIONS, deps({ readServedDeployment: () => { throw new Error('nginx serves the blue slot but deploy/current names green') } }))
+  assert.equal(earlierUnreadable.results['first-install-rehearsal']!.kind, 'unreadable', 'no snapshot, so nothing to re-confirm: unchanged')
+  const served = { artefact: { ...GATE_ARTEFACT, release: 'b'.repeat(40) }, env: { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' } }
+  const earlierFail = (await collectGateResults(OPTIONS, deps({ readServedDeployment: () => served, confirmServedDeployment: throwing }))).results['first-install-rehearsal']!
+  assert.equal(earlierFail.kind, 'fail')
+  const text = JSON.stringify(earlierFail)
+  assert.match(text, /built from release b+/, 'the earlier reason is kept')
+  assert.match(text, /re-confirmed at the end.*slot blue to green/, 'the new reason is added')
+  assert.ok(earlierFail.kind === 'fail' && earlierFail.reasons.length >= 2)
+  const earlierPass = (await collectGateResults(OPTIONS, deps({ confirmServedDeployment: throwing }))).results['first-install-rehearsal']!
+  assert.equal(earlierPass.kind, 'fail')
+})
+
 test('the rehearsal check is bound to the serving container end to end: a reader that cannot say is unreadable, a differing container is refused, the control passes', async () => {
   const containerEnv = { IMS_INSTANCE_ROLE: 'production', PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'all' }
   const run = async (readServedDeployment: GateDeps['readServedDeployment']) => (await collectGateResults(OPTIONS, deps({ readServedDeployment }))).results['first-install-rehearsal']!
