@@ -16,7 +16,7 @@ import type { RefundRequestLine } from '@/lib/domain/sales/refund-service'
 // invoice carries it): the lines are credited at their PRE-discount nets and the discount line at the same fraction of the discount, so every line, and the discount
 // at the order default tax code, carries VAT at its own rate and the credit note's gross equals the removed amount, on a mixed-rate order too.
 
-export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; omit to skip the check. */ taxRate?: number }
+export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; omit when the line has no tax rate record (it is then taken as zero-rated, as it posts). */ taxRate?: number }
 
 export type RemovalCreditPlan =
   | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal }
@@ -28,6 +28,8 @@ export type RemovalCreditPlan =
  * line would put the wrong VAT on the credit note.
  */
 const FIGURES_TOLERANCE = toDecimal('0.01')
+/** The most the credit note's gross may differ from the removed amount once the rounding is placed on the largest line: one minor unit. */
+const MINOR_UNIT = toDecimal('0.01')
 
 export function planRemovalCreditNoteLines(input: {
   lines: ReadonlyArray<RemovalCreditOrderLine>
@@ -97,18 +99,29 @@ export function planRemovalCreditNoteLines(input: {
     kept.push({ lineId: null, productId: null, description: 'Order discount', qty: 0, totalBase: discountCredit.neg().toNumber(), lineKind: 'discount' })
   }
   // THE GROSS CHECK: Xero works VAT out per line, so on a multi-line mixed-rate order the credit note's gross can drift from the removed amount by pennies. It is computed here as
-  // the credit note will post (each line at its own rate, rounded once per line) and the plan refuses beyond a small allowance, so the invoice is never left with a residual.
-  if (input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null && input.lines.every((l) => l.taxRate != null)) {
-    const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate as number]))
-    let grossBase = toDecimal(0)
-    for (const l of kept) {
-      const rate = l.lineKind === 'shipping' ? input.shippingTaxRate : l.lineKind === 'discount' ? input.discountTaxRate : (rateOfLine.get(l.lineId ?? '') ?? 0)
-      grossBase = addMoney(grossBase, roundQuantity(multiplyMoney(l.totalBase, 1 + rate), 2))
+  // the credit note will post (each line at its own rate, rounded once per line). Any drift is put on the LARGEST positive line (its net moved by the drift grossed down at that
+  // line's own rate), so the invoice is not left with a residual; a drift that cannot be closed to within one minor unit refuses the plan. A line with no tax rate record posts with
+  // no VAT, so it is taken as ZERO-RATED here (the check is never skipped for it).
+  if (input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null) {
+    const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate ?? 0]))
+    const rateOf = (l: RefundRequestLine): number => (l.lineKind === 'shipping' ? input.shippingTaxRate! : l.lineKind === 'discount' ? input.discountTaxRate! : (rateOfLine.get(l.lineId ?? '') ?? 0))
+    const grossOf = (): Decimal => kept.reduce((sum, l) => addMoney(sum, roundQuantity(multiplyMoney(l.totalBase, 1 + rateOf(l)), 2)), toDecimal(0))
+    const expectedBase = roundQuantity(multiplyMoney(removed, input.baseOverForeign), 2)
+    let grossBase = grossOf()
+    // Only ROUNDING is moved: per-line rounding can drift by up to a penny a line. A bigger gap is the order carrying something the lines do not, and is refused, never absorbed.
+    const roundingAllowance = toDecimal(Math.max(0.02, 0.01 * kept.length))
+    if (compareDecimal(subtractMoney(grossBase, expectedBase).abs(), roundingAllowance) > 0) return { ok: false, reason: `the credit note's gross (${grossBase.toFixed(2)}) would differ from the removed amount (${expectedBase.toFixed(2)}) by more than rounding` }
+    const candidates = kept.filter((l) => l.lineKind !== 'discount')
+    const largestLine = candidates.reduce<RefundRequestLine | null>((best, l) => (best === null || l.totalBase > best.totalBase ? l : best), null)
+    for (let attempt = 0; attempt < 4 && largestLine && compareDecimal(subtractMoney(grossBase, expectedBase), 0) !== 0; attempt++) {
+      const drift = subtractMoney(expectedBase, grossBase)
+      const moved = roundQuantity(addMoney(largestLine.totalBase, drift.div(1 + rateOf(largestLine))), 4)
+      if (compareDecimal(moved, 0) <= 0) break
+      largestLine.totalBase = moved.toNumber()
+      grossBase = grossOf()
     }
-    const expectedBase = multiplyMoney(removed, input.baseOverForeign)
     const drift = subtractMoney(grossBase, expectedBase).abs()
-    const allowance = toDecimal(Math.max(0.02, 0.01 * kept.length))
-    if (compareDecimal(drift, allowance) > 0) return { ok: false, reason: `the credit note's gross (${grossBase.toFixed(2)}) would differ from the removed amount (${expectedBase.toFixed(2)}) by more than rounding` }
+    if (compareDecimal(drift, MINOR_UNIT) > 0) return { ok: false, reason: `the credit note's gross (${grossBase.toFixed(2)}) would differ from the removed amount (${expectedBase.toFixed(2)}) by more than rounding` }
   }
   return { ok: true, lines: kept, ratio, netTotalBase: targetNet, discountBase }
 }

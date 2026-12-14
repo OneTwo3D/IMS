@@ -1,7 +1,8 @@
 import type { Prisma } from '@/app/generated/prisma/client'
-import { compareDecimal, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { addMoney, compareDecimal, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { deleteSalesOrderRefund, evaluateRefundDeletion } from '@/lib/domain/sales/refund-delete-service'
+import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 
 // ---------------------------------------------------------------------------
 // THE REMOVAL CREDIT NOTE'S LIFE AFTER IT IS RAISED
@@ -34,7 +35,8 @@ export const UNCREDITED_REMOVAL_ACTIONS = ['OPERATOR_DECISION', 'MANUAL_CREDIT_N
 export const REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION = 'SUPERSEDED'
 
 export type RemovalWithdrawalOutcome =
-  | { refundId: string; outcome: 'withdrawn' }
+  /** `shadow`: every credit note row of the refund was a HELD_SHADOW one, so IMS never sent it (and a hand-posted copy, if any, is not IMS's). */
+  | { refundId: string; outcome: 'withdrawn'; shadow: boolean }
   | { refundId: string; outcome: 'already-withdrawn' }
   /** Nothing was changed: some part is past withdrawal, or the refund cannot be unwound exactly. `reasons` are the refusals, in operator words. */
   | { refundId: string; outcome: 'blocked'; reasons: string[] }
@@ -80,6 +82,8 @@ export async function withdrawRemovalRefund(tx: TxLike, orderId: string, refundI
   await lockSalesOrder(tx, orderId)
   const refund = await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { id: true, orderId: true, deletedAt: true } })
   if (!refund || refund.orderId !== orderId || refund.deletedAt) return { refundId, outcome: 'already-withdrawn' }
+  const creditNoteRows = await tx.accountingSyncLog.findMany({ where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId }, select: { settlementBasis: true } })
+  const shadow = creditNoteRows.length > 0 && creditNoteRows.every((r) => r.settlementBasis === HELD_SHADOW_SETTLEMENT_BASIS)
   const evaluation = await evaluateRefundDeletion(tx, refundId, { removalWithdrawal: true })
   if (evaluation.alreadyDeleted) return { refundId, outcome: 'already-withdrawn' }
   if (!evaluation.eligible) return { refundId, outcome: 'blocked', reasons: evaluation.refusals.map((r) => r.message) }
@@ -89,19 +93,29 @@ export async function withdrawRemovalRefund(tx: TxLike, orderId: string, refundI
     // Cannot happen (a posted credit note is refused above); never leave a queued void behind a withdrawal.
     throw new Error('A removal withdrawal queued a credit note void; refusing to continue.')
   }
-  return { refundId, outcome: 'withdrawn' }
+  return { refundId, outcome: 'withdrawn', shadow }
 }
 
 export type RestorationWithdrawals = {
   /** Removals whose credit note was withdrawn. */
-  withdrawn: Array<{ recordId: string; refundId: string }>
+  withdrawn: Array<{ recordId: string; refundId: string; /** The credit note was only ever a shadow (the producer hold): IMS never sent it, so a copy in Xero, if there is one, was posted by hand. */ shadow?: boolean }>
   /** Removals only PARTLY covered by the restoration: withdrawn too (nothing posts for money that came back); `missing` is what is still owed and must be credited by hand. */
   partlyRestored: Array<{ recordId: string; refundId: string | null; missing: string }>
   /** Credit notes that could NOT be withdrawn: they may reach the ledger for money that was received, and need an operator now. */
-  blocked: Array<{ recordId: string; refundId: string; reasons: string[] }>
+  blocked: Array<{ recordId: string; refundId: string | null; reasons: string[] }>
   /** Removals that never got a credit note and whose money came back: resolved (superseded), never to be credited. */
   uncreditedResolved: Array<{ recordId: string }>
+  /**
+   * Removals that were HANDED TO A PERSON (the operator was told to credit them by hand) whose money has now come back: a removal that never got a credit note and was left to a
+   * person, or the still-missing remainder of one that was only partly restored earlier. Any hand credit raised for them may now be for money that was received.
+   */
+  handCredits: Array<{ recordId: string; amount: string; state: 'manual' | 'remainder' }>
   leftover: Decimal
+}
+
+export type RestorationOptions = {
+  /** Withdraw only the LIVE removal credit notes: removals that never got one, and hand-handled removals, are left alone (the retry of a blocked withdrawal, and the pre-chargeback withdrawal). */
+  liveOnly?: boolean
 }
 
 /**
@@ -110,17 +124,31 @@ export type RestorationWithdrawals = {
  * unit back and is reported as blocked), and those that never got a credit note (waiting, or handed to a person) are resolved, so a later removal can never credit the same
  * missing money again. A removal covered only in part is withdrawn / resolved as well and the amount still missing is returned for a person to credit by hand.
  */
-export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, orderId: string, restored: DecimalInput, now: Date = new Date()): Promise<RestorationWithdrawals> {
-  const out: RestorationWithdrawals = { withdrawn: [], partlyRestored: [], blocked: [], uncreditedResolved: [], leftover: toDecimal(restored) }
+export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, orderId: string, restored: DecimalInput, now: Date = new Date(), options: RestorationOptions = {}): Promise<RestorationWithdrawals> {
+  const out: RestorationWithdrawals = { withdrawn: [], partlyRestored: [], blocked: [], uncreditedResolved: [], handCredits: [], leftover: toDecimal(restored) }
+  // THE ORDER LOCK FIRST, before any read: the outstanding set is read and resolved under it, so a removal credit note raised concurrently (the action takes the same lock in its refund
+  // transaction) is either seen here or waits for this to commit. Taken outside the per-refund savepoints on purpose: a ROLLBACK TO SAVEPOINT would release a lock taken inside one.
+  await lockSalesOrder(tx, orderId)
   const live = await liveRemovalCreditNotes(tx, orderId)
-  const uncredited = await tx.paymentRemovalReconciliation.findMany({
-    where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
-    select: { id: true, amountForeign: true, createdAt: true },
-  })
+  const uncredited = options.liveOnly
+    ? []
+    : await tx.paymentRemovalReconciliation.findMany({
+        where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
+        select: { id: true, amountForeign: true, createdAt: true, ledgerAction: true },
+      })
+  // Remainders of an earlier PARTIAL restoration: the credit note was withdrawn and what is still missing was handed to a person. They take no part of the money that comes back
+  // (their remaining amount is not recorded), but a restoration is reported against them, because a hand credit for that remainder may now be for money received.
+  const remainders = options.liveOnly || compareDecimal(restored, 0) <= 0
+    ? []
+    : await tx.paymentRemovalReconciliation.findMany({
+        where: { orderId, kind: 'REMOVED', refundId: { not: null }, ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED },
+        select: { id: true, amountForeign: true },
+      })
+  for (const r of remainders) out.handCredits.push({ recordId: r.id, amount: r.amountForeign.toString(), state: 'remainder' })
   if (live.length === 0 && uncredited.length === 0) return out
   const outstanding = [
-    ...live.map((l) => ({ id: l.id, refundId: l.refundId as string | null, amountForeign: l.amountForeign, createdAt: l.createdAt })),
-    ...uncredited.map((u) => ({ id: u.id, refundId: null as string | null, amountForeign: u.amountForeign, createdAt: u.createdAt })),
+    ...live.map((l) => ({ id: l.id, refundId: l.refundId as string | null, amountForeign: l.amountForeign, createdAt: l.createdAt, handed: false })),
+    ...uncredited.map((u) => ({ id: u.id, refundId: null as string | null, amountForeign: u.amountForeign, createdAt: u.createdAt, handed: u.ledgerAction === REMOVAL_LEDGER_ACTION_PARTLY_RESTORED })),
   ]
   const { covered, partlyCovered, leftover } = removalsCoveredByRestoration(outstanding, restored)
   out.leftover = leftover
@@ -129,7 +157,12 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
   const resolve = async (recordId: string, partial: { missing: string } | null): Promise<void> => {
     const rec = byId.get(recordId)!
     if (rec.refundId === null) {
-      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION } })
+      const resolved = await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION } })
+      if (resolved.count !== 1) {
+        out.blocked.push({ recordId, refundId: null, reasons: ['the removal record changed while its restoration was being recorded (a credit note was raised for it, or it was resolved elsewhere), so it was not resolved'] })
+        return
+      }
+      if (rec.handed) out.handCredits.push({ recordId, amount: rec.amountForeign.toString(), state: 'manual' })
       if (partial) out.partlyRestored.push({ recordId, refundId: null, missing: partial.missing })
       else out.uncreditedResolved.push({ recordId })
       return
@@ -138,28 +171,49 @@ export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, order
     // so the credit note is never left posting alone beside retired journals, and the restoration is still recorded.
     await tx.$executeRaw`SAVEPOINT removal_withdrawal`
     let outcome: RemovalWithdrawalOutcome
+    let stamped = false
     try {
       outcome = await withdrawRemovalRefund(tx, orderId, rec.refundId, now)
+      if (outcome.outcome !== 'blocked') {
+        // The record is stamped INSIDE the savepoint and its count checked: a record that no longer says CREDIT_NOTE for this refund rolls the whole unit back.
+        const stamp = await tx.paymentRemovalReconciliation.updateMany({
+          where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE },
+          data: { ledgerAction: partial ? REMOVAL_LEDGER_ACTION_PARTLY_RESTORED : REMOVAL_LEDGER_ACTION_WITHDRAWN },
+        })
+        if (stamp.count !== 1) outcome = { refundId: rec.refundId, outcome: 'blocked', reasons: ['the removal record changed while its credit note was being withdrawn, so the withdrawal was rolled back'] }
+        else stamped = true
+      }
     } catch (error) {
       outcome = { refundId: rec.refundId, outcome: 'blocked', reasons: [`the withdrawal failed unexpectedly (${error instanceof Error ? error.message : String(error)}) and was rolled back`] }
     }
-    if (outcome.outcome === 'blocked') {
+    if (outcome.outcome === 'blocked' || !stamped) {
       await tx.$executeRaw`ROLLBACK TO SAVEPOINT removal_withdrawal`
-      out.blocked.push({ recordId, refundId: rec.refundId, reasons: outcome.reasons })
+      out.blocked.push({ recordId, refundId: rec.refundId, reasons: outcome.outcome === 'blocked' ? outcome.reasons : ['the withdrawal could not be completed'] })
       return
     }
     await tx.$executeRaw`RELEASE SAVEPOINT removal_withdrawal`
-    if (partial) {
-      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED } })
-      out.partlyRestored.push({ recordId, refundId: rec.refundId, missing: partial.missing })
-    } else {
-      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN } })
-      out.withdrawn.push({ recordId, refundId: rec.refundId })
-    }
+    const shadow = outcome.outcome === 'withdrawn' && outcome.shadow
+    if (partial) out.partlyRestored.push({ recordId, refundId: rec.refundId, missing: partial.missing })
+    else out.withdrawn.push({ recordId, refundId: rec.refundId, ...(shadow ? { shadow: true } : {}) })
   }
   for (const id of covered) await resolve(id, null)
   for (const p of partlyCovered) await resolve(p.id, { missing: p.missing.toString() })
   return out
+}
+
+/**
+ * The live removal credit notes of an order that EXCEED what the order still records as missing: their money came back (or the shortfall was cleared) but the withdrawal was
+ * blocked at the time (a worker held the credit note), and nothing has retried it since. Returns the excess, or null when nothing is stranded. Reads under the order lock.
+ */
+export async function strandedRemovalCreditNoteExcess(tx: TxLike, orderId: string): Promise<Decimal | null> {
+  await lockSalesOrder(tx, orderId)
+  const live = await liveRemovalCreditNotes(tx, orderId)
+  if (live.length === 0) return null
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true } })
+  let excess = toDecimal(0)
+  for (const l of live) excess = addMoney(excess, l.amountForeign)
+  excess = subtractMoney(excess, order?.paymentRemovedForeign == null ? 0 : order.paymentRemovedForeign)
+  return compareDecimal(excess, 0) > 0 ? excess : null
 }
 
 /**

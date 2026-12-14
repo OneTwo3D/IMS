@@ -1,6 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { compareDecimal, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { shortfallAfter, type PartialRemovalMeasurement } from '@/lib/domain/accounting/partial-payment-removal'
@@ -90,19 +91,71 @@ export async function recordPaymentRemoval(params: {
   })
 }
 
+type ClearedReport = { level: 'WARNING' | 'ERROR'; action: string; description: string; alerts: Array<{ title: string; message: string }> }
+
+/**
+ * THE ONE REPORT OF A SHORTFALL CLEARED OUTRIGHT (a full reversal, a payment deleted, Mark Paid toggled off), written ONCE, inside the transaction that did it, by whichever path it
+ * was: an activity row on the order and, for everything that needs a person, admin notifications. `ref` is the order NUMBER the operator knows the order by.
+ */
+export function describeShortfallCleared(ref: string, currency: string, shortfall: DecimalInput, w: RestorationWithdrawals): ClearedReport | null {
+  if (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0) return null
+  const shadowed = w.withdrawn.filter((x) => x.shadow).length
+  const parts: string[] = [`The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`]
+  if (shadowed > 0) parts.push(`${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.`)
+  if (w.uncreditedResolved.length > 0) parts.push(`${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.`)
+  if (w.partlyRestored.length > 0) parts.push(`${w.partlyRestored.length} removal(s) were only partly covered: ${w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')} is still missing and must be credited by hand if it is owed.`)
+  if (w.blocked.length > 0) parts.push(`${w.blocked.length} removal credit note(s) COULD NOT be withdrawn (${w.blocked.map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')}): cancel or void each in the accounting system by hand, and do not release the outbound write hold until that is done.`)
+  const alerts: Array<{ title: string; message: string }> = []
+  if (w.blocked.length > 0) alerts.push({ title: 'A removal credit note could not be withdrawn', message: withLedgerCheck(parts.join(' ')) })
+  if (w.partlyRestored.length > 0) alerts.push({ title: 'A removed payment was only partly covered', message: withLedgerCheck(parts.join(' ')) })
+  if (w.handCredits.length > 0) {
+    const handMessage = handCreditWarning(ref, currency, w.handCredits)
+    parts.push(handMessage)
+    alerts.push({ title: 'A hand credit for a removed payment may now be wrong', message: withLedgerCheck(handMessage) })
+  }
+  return {
+    level: w.blocked.length > 0 ? 'ERROR' : 'WARNING',
+    action: w.blocked.length > 0 ? 'payment_removal_credit_note_withdraw_blocked' : 'payment_removal_credit_note_withdrawn',
+    description: withLedgerCheck(parts.join(' ')),
+    alerts,
+  }
+}
+
+/** Hand credits are unprotected when money comes back: say which removals were left to a person and that their credit may now be for money that was received. */
+export function handCreditWarning(ref: string, currency: string, handCredits: RestorationWithdrawals['handCredits']): string {
+  return `Money came back on order ${ref} for removal(s) that IMS left to a person to credit by hand (${handCredits.map((h) => `${h.amount} ${currency}${h.state === 'remainder' ? ', the part still missing after an earlier partial restoration' : ''}`).join('; ')}). `
+    + 'If a credit note or write-off was raised in the accounting system for them, it may now be for money that was received: check it and reverse or reduce it.'
+}
+
+async function persistClearedReport(tx: Prisma.TransactionClient, orderId: string, report: ClearedReport): Promise<void> {
+  await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: orderId, action: report.action, tag: 'accounting', level: report.level, description: report.description } })
+  if (report.alerts.length === 0) return
+  // Admin notifications are written in THIS transaction (an operator path has no later step to raise them), so the report cannot be lost between the commit and a notify.
+  const admins = await tx.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })
+  const targets: Array<string | null> = admins.length > 0 ? admins.map((a) => a.id) : [null]
+  for (const alert of report.alerts) {
+    for (const userId of targets) await tx.notification.create({ data: { userId, type: 'warning', title: alert.title, message: alert.message, actionUrl: `/sales/${orderId}` } })
+  }
+}
+
 /**
  * Append the history row for a shortfall that is being CLEARED outright by a write that clears or toggles `paidAt` (full reversal,
  * delete-payment settle, Mark Paid toggle). The caller nulls the order's columns in the same transaction; this keeps the history
  * complete, so the shortfall at any past date is the sum of the signed changes up to it (REMOVED +, RESTORED and CLEARED -).
+ *
+ * A removal credit note still standing for the shortfall must not post on top of it: it is withdrawn here exactly as for a restoration (all or nothing per refund), under the order
+ * lock, and the outcome is reported ONCE (activity plus admin alerts, `describeShortfallCleared`) in this same transaction, whichever path called. A withdrawal that was blocked
+ * is retried by the poller's sweep (`retryStrandedRemovalWithdrawals`).
  */
 export async function appendShortfallCleared(
   tx: Prisma.TransactionClient,
   orderId: string,
   now: Date = new Date(),
 ): Promise<RestorationWithdrawals | null> {
+  await lockSalesOrder(tx, orderId)
   const order = await tx.salesOrder.findUnique({
     where: { id: orderId },
-    select: { paymentRemovedForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, currency: true, totalForeign: true },
+    select: { paymentRemovedForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, currency: true, totalForeign: true, orderNumber: true, externalOrderNumber: true },
   })
   if (!order || order.paymentRemovedForeign == null) return null
   const shortfall = toDecimal(order.paymentRemovedForeign)
@@ -117,20 +170,46 @@ export async function appendShortfallCleared(
       matchedPaymentIds: [], ledgerAction: 'NONE', createdAt: now,
     },
   })
-  // The shortfall is gone without the money being proved back (the order was reversed, un-paid or marked unpaid): a removal credit note still standing for it must not post on top.
-  // Withdrawn here exactly as for a restoration (all or nothing per refund), and reported in the order's own activity log in the same transaction.
   const withdrawals = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now)
-  if (withdrawals.withdrawn.length > 0 || withdrawals.partlyRestored.length > 0 || withdrawals.blocked.length > 0) {
-    await tx.activityLog.create({
-      data: {
-        entityType: 'SALES_ORDER', entityId: orderId, action: withdrawals.blocked.length > 0 ? 'payment_removal_credit_note_withdraw_blocked' : 'payment_removal_credit_note_withdrawn', tag: 'accounting',
-        level: withdrawals.blocked.length > 0 ? 'ERROR' : 'WARNING',
-        description: withLedgerCheck(`The recorded payment shortfall of this order (${shortfall.toString()} ${order.currency}) was cleared, so the removal credit note raised for it was handled: ${withdrawals.withdrawn.length} withdrawn`
-          + (withdrawals.partlyRestored.length > 0 ? `, ${withdrawals.partlyRestored.length} withdrawn with an amount still to credit by hand` : '')
-          + (withdrawals.blocked.length > 0 ? `, ${withdrawals.blocked.length} COULD NOT be withdrawn (already sent or in doubt: cancel or void it in the accounting system by hand before the outbound write hold is released)` : '')
-          + '.'),
-      },
-    })
-  }
+  const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, withdrawals)
+  if (report) await persistClearedReport(tx, orderId, report)
   return withdrawals
+}
+
+class RemovalWithdrawalRolledBack extends Error {
+  constructor(readonly withdrawals: RestorationWithdrawals) {
+    super('a removal credit note could not be withdrawn')
+  }
+}
+
+/**
+ * THE WITHDRAWAL THAT MUST COME BEFORE A FULL REVERSAL'S CHARGEBACK. The chargeback credits the WHOLE order and refuses an order that carries a refund, so a live removal credit note
+ * has to be gone first: otherwise the chargeback is skipped (the note counts as a prior refund) and the later clear withdraws the note, leaving nothing credited. Withdrawing the
+ * live notes first means exactly one credit for the full amount results (the chargeback). Only LIVE notes are withdrawn here; removals that never got one are resolved by the clear.
+ *
+ * All or nothing: if any note cannot be withdrawn the whole unit is rolled back and `blocked` is true (the chargeback must NOT be raised, the note may already be in the ledger).
+ */
+export async function withdrawRemovalCreditNotesBeforeChargeback(
+  orderId: string,
+  now: Date = new Date(),
+): Promise<{ withdrawals: RestorationWithdrawals | null; blocked: boolean }> {
+  const quick = await db.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true } })
+  if (!quick || quick.paymentRemovedForeign == null) return { withdrawals: null, blocked: false }
+  try {
+    const withdrawals = await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, orderId)
+      const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true, currency: true, orderNumber: true, externalOrderNumber: true } })
+      if (!order || order.paymentRemovedForeign == null) return null
+      const shortfall = toDecimal(order.paymentRemovedForeign)
+      const w = await withdrawRemovalCreditNotesForRestoration(tx, orderId, shortfall, now, { liveOnly: true })
+      if (w.blocked.length > 0) throw new RemovalWithdrawalRolledBack(w)
+      const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w)
+      if (report) await persistClearedReport(tx, orderId, report)
+      return w
+    })
+    return { withdrawals, blocked: false }
+  } catch (error) {
+    if (error instanceof RemovalWithdrawalRolledBack) return { withdrawals: error.withdrawals, blocked: true }
+    throw error
+  }
 }
