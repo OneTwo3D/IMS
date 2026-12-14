@@ -34,7 +34,8 @@ function arg(name: string, fallback?: string): string | undefined {
 const TOKEN_FILE = arg('token-file', '/root/.xero-audit-token.json')!
 const OUT_PATH = arg('out', `./xero-live-e2e-footprint-${new Date().toISOString().slice(0, 10)}.csv`)!
 const CSV_PATH = arg('csv', '/root/xero-live-e2e-contamination-20260804.csv')!
-const MAX_CALLS = Number(arg('max-calls', '400'))
+/** Organisation + at most 25 pages of each of three lists + Items = 77 requests: the reservation is what it can send, not more. */
+const MAX_CALLS = Number(arg('max-calls', '80'))
 /** Reserved from the shared Xero call count before the first request (see scripts/lib/xero-script-budget.ts); null until then, and no request is sent without it. */
 let budget: ScriptXeroBudget | null = null
 
@@ -61,9 +62,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 async function xeroGet<T>(token: StoredToken, path: string): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached`)
   if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
-  await budget.beforeRequest()
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
   if (wait > 0) await sleep(wait)
+  // Right before the request, after the pacing sleep: the hour the call is counted in is decided as close to sending as it can be.
+  await budget.beforeRequest()
 
   callCount++
   lastCallAt = Date.now()

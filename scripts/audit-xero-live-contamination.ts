@@ -551,10 +551,11 @@ async function xeroGet<T>(
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached — aborting rather than spending more budget`)
   if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
-  await budget.beforeRequest()
 
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
   if (wait > 0) await sleep(wait)
+  // Right before the request, after the pacing sleep: the hour the call is counted in is decided as close to sending as it can be.
+  await budget.beforeRequest()
 
   const headers: Record<string, string> = {
     'Authorization': `Bearer ${token.accessToken}`,
