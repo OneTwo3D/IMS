@@ -579,7 +579,7 @@ test('SWEEP: the switch is re-read per row; an OFF -> ON flip mid-batch cancels 
   await withSweepDouble(more, async (f) => {
     let reads = 0
     const result = await f.run({ switchOn: async () => { reads += 1; if (reads >= 2) throw new Error('settings unreadable'); return false } })
-    assert.deepEqual(result, { skipped: 'none', retired: 0, stoppedEarly: true })
+    assert.deepEqual(result, { skipped: 'none', retired: 0 })
     assert.deepEqual(more.map((r) => r.status), ['PENDING', 'PENDING'])
   })
 })

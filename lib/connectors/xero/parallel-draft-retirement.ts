@@ -37,7 +37,7 @@ export const DRAFT_SWITCH_OFF_REASON_ATTEMPTED =
 /** The processor's stale-claim threshold (the longest drain lease): a PROCESSING row older than this has no live worker. */
 export const SWEEP_STALE_CLAIM_MS = INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry
 
-export type StrandedDraftSweepResult = { skipped: 'throttled' | 'switch-on' | 'none'; retired: number; /** the switch could not be read before a row, so the sweep stopped there (the rest wait for the next run) */ stoppedEarly?: true }
+export type StrandedDraftSweepResult = { skipped: 'throttled' | 'switch-on' | 'none'; retired: number }
 
 /** Test seam: forget the throttle. */
 export function resetStrandedDraftSweepThrottle(): void {
@@ -68,13 +68,12 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
   if (drafts.length === 0) return { skipped: 'none', retired: 0 }
   const orders = new Set<string>()
   let retired = 0
-  let stoppedEarly = false
   const readSwitchOn = options.switchOn ?? isParallelDraftInvoiceEnabled
   for (const row of drafts) {
     // The switch is re-read before EVERY row: an OFF -> ON flip part-way through the batch must not cancel the rows not yet claimed ("switched off before it was sent" would be untrue).
     // A read that fails, or that says ON, stops the loop; the rows left are picked up by a later sweep.
     let onNow: boolean
-    try { onNow = await readSwitchOn() } catch { stoppedEarly = true; break }
+    try { onNow = await readSwitchOn() } catch { break }
     if (onNow) break
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
@@ -123,5 +122,5 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
       resolveUser: false,
     }).catch(() => { /* logging must never turn a safe retirement into a failure */ })
   }
-  return { skipped: 'none', retired, ...(stoppedEarly ? { stoppedEarly: true as const } : {}) }
+  return { skipped: 'none', retired }
 }
