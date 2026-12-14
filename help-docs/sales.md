@@ -509,10 +509,12 @@ What changes:
   return document that is still waiting. Restocking a parcel whose units an earlier refund already booked back is refused with "Mark the item
   Refunded only"; a parcel that no refund owns (an extra unit) is simply booked in. The same check applies when a refund's accounting is retried. When
   in doubt IMS holds: an unclaimed parcel proves nothing, and a claim with no parcel stays unproven.
-  A parcel refused for that reason stops being refused once you close it: **Refunded only** and **Replaced** both mean "this was the refunded unit, dealt
-  with, never stocked", and each stands for the refund's unit exactly once (a one-unit parcel stands for one unit, never two). **Inspect** does not (the row is still
-  open and can be restocked later), and **Dismissed** never counts (a dismissed parcel is no proof of a return). Until you close a refused parcel as one of the
-  two, the next parcel for the same order and product is refused as well: IMS errs towards not stocking a unit twice.
+  A parcel refused for that reason stops being refused once you close it as **Refunded only**, which means "this was the refunded unit, dealt
+  with, never stocked", and it stands for the refund's unit exactly once (a one-unit parcel stands for one unit, never two). **Replaced** does not: a Replaced
+  row is not tied to any refund (it normally closes an unrelated exchange of the same product), so it never proves the refunded unit and the refused parcel
+  stays refused. **Inspect** does not either (the row is still open and can be restocked later), and **Dismissed** never counts (a dismissed parcel is no proof
+  of a return). Until you close a refused parcel as Refunded only, the next parcel for the same order and product is refused as well: IMS errs towards not
+  stocking a unit twice. The refusal says so.
 - **A parcel logged for a later return.** When an order has a refund that restocked at once and a later refund that went in transit, a parcel the
   warehouse logged **after** the later return document existed is that document's; the earlier refund's restock does not take it, and a retry of that earlier refund's accounting cannot use it either. A returns inbox row
   an operator resolved as **Replaced**, **Refunded only** or **Inspect** before a return document existed does not prove that document.
