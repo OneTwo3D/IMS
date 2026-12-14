@@ -148,7 +148,7 @@ export async function restockWmsReturnInboxTx(
     if (netted.coveredQty > 0) {
       if (netted.rows.length === 0) {
         throw new Error(
-          `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark the item Refunded only; it was not restocked again and nothing was valued or journalled.`,
+          `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark the item Refunded only (closing it as Replaced does not count: a replacement is not the refunded unit); it was not restocked again and nothing was valued or journalled.`,
         )
       }
       partlyCoveredQty = netted.coveredQty
