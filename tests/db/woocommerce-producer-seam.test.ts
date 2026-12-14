@@ -239,7 +239,7 @@ test('SEPARATE EVIDENCE STATE: a WooCommerce shadow is never read as a Xero post
   assert.deepEqual(woo.map((r) => r.operation), ['order.status'])
 })
 
-test('UNIVERSAL: nothing in app/, lib/ or scripts/ deletes from outbound_shadow_writes (the evidence is never expired by code)', () => {
+test('UNIVERSAL: nothing in app/, lib/ or scripts/ deletes from outbound_shadow_writes (retention COMPACTS rows, it never deletes them)', () => {
   const root = process.cwd()
   const offenders: string[] = []
   let files = 0

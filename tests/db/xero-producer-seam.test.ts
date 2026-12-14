@@ -277,7 +277,7 @@ test('the migration made what the code assumes: nothing but a record (no foreign
   const triggers = await d.db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM information_schema.triggers WHERE event_object_table = 'outbound_shadow_writes'`
   const unique = await d.db.$queryRaw<Array<{ indexname: string }>>`SELECT indexname FROM pg_indexes WHERE tablename = 'outbound_shadow_writes' ORDER BY indexname`
   console.log(`# outbound_shadow_writes: ${columns.length} columns, ${fks[0]!.n} foreign keys, ${triggers[0]!.n} triggers, indexes ${unique.map((u) => u.indexname).join(',')}`)
-  assert.equal(columns.length, 16)
+  assert.equal(columns.length, 17)
   assert.equal(columns.find((c) => c.column_name === 'payload_digest')!.character_maximum_length, 64)
   assert.equal(fks[0]!.n, 0)
   assert.equal(triggers[0]!.n, 0)
