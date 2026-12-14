@@ -758,6 +758,60 @@ test('[db] #1447 round 3 HIGH: a parcel closed as Refunded only BEFORE the resto
   })
 })
 
+test('[db] #1447 round 4 LOW (close status): a refused parcel closed as Replaced stands for the shortfall once; Inspect (still open) and Dismissed (no proof) spend nothing', { skip }, async () => {
+  for (const [status, spends] of [['REPLACED', true], ['INSPECT', false], ['DISMISSED', false]] as const) {
+    await withRollback(async (tx) => {
+      const fx = await seed(tx)
+      await restockAtOnce(tx, fx, day(1))
+      const doc = await inTransit(tx, fx, day(2))
+      await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(3) })
+      const p = await parcel(tx, fx, day(4))
+      assert.equal((await restockParcel(tx, fx, p.id)).refused, true, `${status}: R1's own parcel is refused`)
+      await tx.wmsReturnsInbox.update({ where: { id: p.id }, data: { status, resolvedAt: day(5) } })
+      const later = await parcel(tx, fx, day(6))
+      assert.equal((await restockParcel(tx, fx, later.id)).refused, !spends, `${status}: ${spends ? 'the next genuine parcel is booked' : 'the shortfall is not spent, the next parcel is refused again (never over-booked)'}`)
+      assert.equal(await returnStockBooked(tx, fx), spends ? 2 : 1)
+    })
+  }
+  await withRollback(async (tx) => {
+    // One parcel spends at most its own units: a Replaced parcel of 1 unit stands for ONE of two shortfall units, so the second genuine parcel is still refused.
+    const fx = await seed(tx)
+    await restockAtOnce(tx, fx, day(1))
+    await restockAtOnce(tx, fx, day(2))
+    const doc = await inTransit(tx, fx, day(3))
+    await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(4) })
+    const p = await parcel(tx, fx, day(5), { status: 'REPLACED', resolvedAt: day(6) })
+    void p
+    const a = await parcel(tx, fx, day(7))
+    assert.equal((await restockParcel(tx, fx, a.id)).refused, true, 'the Replaced parcel stands for one booked unit, A for the other: A is refused')
+    await tx.wmsReturnsInbox.update({ where: { id: a.id }, data: { status: 'REFUNDED_ONLY', resolvedAt: day(9) } })
+    const b = await parcel(tx, fx, day(10))
+    assert.equal((await restockParcel(tx, fx, b.id)).refused, false, 'both shortfall units are used up (one each by the Replaced parcel and A, never twice): B is genuine')
+    assert.equal(await returnStockBooked(tx, fx), 3)
+  })
+})
+
+test('[db] #1447 round 4 LOW (adopted partly covered row): a RESTOCKED row a refund later adopted still counts the units it covered, so a later genuine parcel is booked', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const fx = await seed(tx)
+    await restockAtOnce(tx, fx, day(1))
+    await restockAtOnce(tx, fx, day(2))
+    const doc = await inTransit(tx, fx, day(3))
+    await writeOffReturnExpectationTx(tx, { expectationId: doc.expectationId, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: doc.lineId, qty: 1 }], accounting: OFF, now: day(4) })
+    const x = await parcel(tx, fx, day(5), { qty: 3 })
+    assert.equal((await restockParcel(tx, fx, x.id)).refused, false, 'X covers the two booked units and books one extra')
+    assert.equal(await returnStockBooked(tx, fx), 3)
+    const r3 = await tx.salesOrderRefund.create({
+      data: { orderId: fx.orderId, creditNoteNumber: `CN-RPL-${fx.suffix}-A`, totalForeign: D(10), totalBase: D(10), createdAt: day(6), lines: { create: [{ productId: fx.productId, description: 'line', qty: D(1), unitPriceBase: D(10), totalBase: D(10) }] } },
+      select: { id: true },
+    })
+    await tx.salesOrderRefundInboxAdoption.create({ data: { refundId: r3.id, inboxId: x.id, qty: D(1) } }) // R3 adopts the one unit X booked
+    const y = await parcel(tx, fx, day(7))
+    assert.equal((await restockParcel(tx, fx, y.id)).refused, false, 'X\'s two covered units still stand for the two bookings: Y is a genuine unit')
+    assert.equal(await returnStockBooked(tx, fx), 4, '4 physical units, 4 in stock')
+  })
+})
+
 test('[db] PROPERTY (fenced shortfall): restock-at-once refunds fenced off by later documents; parcels arrive and are restocked, refused ones closed as Refunded only; stock always equals the physical units', { skip }, async () => {
   for (let seedValue = 201; seedValue <= 260; seedValue += 1) {
     await withRollback(async (tx) => {
@@ -810,13 +864,19 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
       const lines: Array<{ lineId: string; expectationId: string }> = []
       const parcels: string[] = []
       let clock = 0
-      let partialAdoptionAllowance = 0
+      // The documented limit (a refund adopts only when ALL its units are covered, otherwise it books at once while part of them already sit in stock as a restocked
+      // arrival) may leave stock over the physical bound, but ONLY in the step that makes that refund: `stepAllowance` is set by that step and reset for the next.
+      // The overshoot is a ratchet (`ceiling` = the overshoot after the last step), so it can never grow again in a later step and hide a real double booking.
+      let stepAllowance = 0
+      let ceiling = 0
       const verdicts = async () => {
         const out = new Map<string, boolean>()
         for (const refund of refunds) out.set(refund.id, await gate(tx, fx, refund.id, refund.qty, refund.warehouseId))
         return out
       }
       const check = async (after: string, previous?: Map<string, boolean>) => {
+        const allowance = stepAllowance
+        stepAllowance = 0
         const view = await ledgerView(tx, fx)
         const proven = await panel(tx)
         const panelTotal = lines.reduce((sum, line) => sum + (proven.get(line.lineId) ?? 0), 0)
@@ -838,7 +898,9 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
         const adoptedUnits = Number((await tx.salesOrderRefundInboxAdoption.aggregate({ where: { inbox: { orderId: fx.orderId } }, _sum: { qty: true } }))._sum.qty ?? 0)
         const loggedUnits = Math.max(0, loggedAll - adoptedUnits)
         const booked = await returnStockBooked(tx, fx)
-        assert.ok(booked <= adoptedUnits + Math.max(bookingUnits + received, loggedUnits) + partialAdoptionAllowance + 1e-9, `${where} after ${after}: ${booked} units booked into stock for ${bookingUnits} booked + ${received} received, ${loggedUnits} logged parcel units`)
+        const overshoot = booked - (adoptedUnits + Math.max(bookingUnits + received, loggedUnits))
+        assert.ok(overshoot <= ceiling + allowance + 1e-9, `${where} after ${after}: ${booked} units booked into stock for ${bookingUnits} booked + ${received} received, ${loggedUnits} logged parcel units (overshoot ${overshoot}, allowed ${ceiling} + ${allowance} for this step)`)
+        ceiling = Math.max(0, overshoot)
         for (const line of lines) for (const parcelId of view.ledger.documents.get(line.lineId)?.byParcel.keys() ?? []) assert.notEqual(view.status.get(parcelId), 'RESTOCKED', `${where} after ${after}: an open unit of ${line.lineId} sits on the RESTOCKED parcel ${parcelId}`)
         if (previous) for (const [refundId, was] of previous) if (was) assert.equal(now.get(refundId), true, `${where} after ${after}: a restock un-proved the released refund ${refundId}`)
         return now
@@ -846,7 +908,7 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
       let state = await verdicts()
       const operations = int(5, 11)
       for (let step = 0; step < operations; step += 1) {
-        const kind = pick(['atOnce', 'inTransit', 'parcel', 'parcel', 'restock', 'restock', 'dismiss', 'adopt'] as const)
+        const kind = pick(['atOnce', 'inTransit', 'parcel', 'parcel', 'restock', 'restock', 'dismiss', 'adopt', 'refundedOnly'] as const)
         // The clock only moves forward: a claimant is created, and a parcel restocked, at the step's own date (a restock never happens BEFORE a claimant that exists
         // already); a parcel's own arrival date is anywhere up to now (the warehouse logs it late).
         clock += int(1, 2)
@@ -868,7 +930,7 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
             const inboxMoved = Number((await tx.stockMovement.aggregate({ where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId, status: 'RESTOCKED' }, select: { id: true } })).map((row: { id: string }) => row.id) } }, _sum: { qty: true } }))._sum.qty ?? 0)
             const alreadyAdopted = Number((await tx.salesOrderRefundInboxAdoption.aggregate({ where: { inbox: { orderId: fx.orderId } }, _sum: { qty: true } }))._sum.qty ?? 0)
             const sitting = Math.max(0, inboxMoved - alreadyAdopted)
-            partialAdoptionAllowance += Math.min(qty, sitting)
+            stepAllowance = Math.min(qty, sitting)
             refunds.push({ id: await restockAtOnce(tx, fx, day(at), { qty, warehouseId }), qty, warehouseId })
           }
         } else if (kind === 'inTransit') {
@@ -881,12 +943,20 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
           // A pre-restocked row is either legacy (no pin) or restocked since the pin existed (cleared nothing).
           if (status === 'RESTOCKED' && random() < 0.5) await tx.wmsReturnsInbox.update({ where: { id: row.id }, data: { clearedLines: [] } })
           parcels.push(row.id)
+        } else if (kind === 'refundedOnly') {
+          // An operator closes a random open parcel as Refunded only (or Replaced), whether or not it was ever refused: it is never stocked, and it may stand for a booking's unit.
+          const open = (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId, status: { in: ['NEW', 'UNDER_REVIEW', 'QUARANTINED'] }, erasedAt: null, refundAdoptions: { none: {} } }, select: { id: true }, orderBy: { id: 'asc' } })) as Array<{ id: string }>
+          if (open.length === 0) continue
+          await tx.wmsReturnsInbox.update({ where: { id: pick(open).id }, data: { status: pick(['REFUNDED_ONLY', 'REFUNDED_ONLY', 'REPLACED'] as const), resolvedAt: day(clock) } })
         } else if (kind === 'restock' || kind === 'dismiss') {
           const open = (await tx.wmsReturnsInbox.findMany({ where: { orderId: fx.orderId, status: { in: ['NEW', 'UNDER_REVIEW', 'QUARANTINED'] }, erasedAt: null, refundAdoptions: { none: {} } }, select: { id: true }, orderBy: { id: 'asc' } })) as Array<{ id: string }>
           if (open.length === 0) continue
           const target = pick(open).id
           if (kind === 'dismiss') {
+            // A dismissed parcel leaves the physical supply the bound reads: that step (only) may sit that many units above it.
+            const dismissed = await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: target }, select: { qty: true } })
             await tx.wmsReturnsInbox.update({ where: { id: target }, data: { status: 'DISMISSED' } })
+            stepAllowance = Number(dismissed.qty ?? 0)
             state = await check(`${label} (dismiss)`)
             continue
           }
