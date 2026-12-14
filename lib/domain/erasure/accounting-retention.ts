@@ -12,7 +12,7 @@ type PostedClient = Pick<Prisma.TransactionClient, 'salesOrder' | 'salesOrderRef
  *   1. it carries an IMS accounting invoice id, or
  *   2. it is linked to a WooCommerce storefront order, whatever its status or payment state.
  * A refund counts when it carries an IMS credit note id, or when its order counts under rule 2 (Xeroom raises the credit note). Soft-deleted refunds are included on purpose (erasure).
- * KNOWN LIMIT: storefront orders IMS never imported (placed before the import cut-off) are invisible here.
+ * Storefront orders IMS never imported (placed before the import cut-off) are invisible here; the erasure covers them with hasStorefrontHistory (below).
  */
 export async function postedLedgerDocumentsInTx(
   tx: PostedClient,
@@ -22,7 +22,7 @@ export async function postedLedgerDocumentsInTx(
   const [orders, links] = await Promise.all([
     tx.salesOrder.findMany({
       where: { id: { in: orderIds } },
-      select: { id: true, accountingInvoiceId: true, paidAt: true, invoicedAt: true, shippedAt: true, cancelledAt: true, createdAt: true },
+      select: { id: true, accountingInvoiceId: true, paidAt: true, invoicedAt: true, shippedAt: true, cancelledAt: true, createdAt: true, externalUpdatedAt: true, outsideImsFulfilmentAt: true, paymentRemovedAt: true },
     }),
     tx.shoppingOrderLink.findMany({ where: { connector: 'woocommerce', orderId: { in: orderIds } }, select: { orderId: true } }),
   ])
@@ -31,7 +31,8 @@ export async function postedLedgerDocumentsInTx(
   for (const o of orders) {
     if (o.accountingInvoiceId === null && !linked.has(o.id)) continue
     // The LATEST date the order's ledger document can carry (Xeroom may date it at payment, shipment or cancellation); being late is the safe side.
-    const dates = [o.invoicedAt, o.paidAt, o.shippedAt, o.cancelledAt, o.createdAt].filter((d): d is Date => d instanceof Date)
+    // externalUpdatedAt (storefront completion, when Xeroom invoices on completion), outsideImsFulfilmentAt and paymentRemovedAt are included for the same reason.
+    const dates = [o.invoicedAt, o.paidAt, o.shippedAt, o.cancelledAt, o.externalUpdatedAt, o.outsideImsFulfilmentAt, o.paymentRemovedAt, o.createdAt].filter((d): d is Date => d instanceof Date)
     posted.push({ id: o.id, date: new Date(Math.max(...dates.map((d) => d.getTime()))) })
   }
   // soft-delete exception (erasure): includes soft-deleted refunds on purpose, a posted credit note is still a ledger document.
@@ -40,6 +41,15 @@ export async function postedLedgerDocumentsInTx(
     select: { refundedAt: true },
   })
   return { orders: posted, refunds: refunds.map((r) => ({ date: r.refundedAt })) }
+}
+
+/**
+ * A customer with any storefront (WooCommerce) customer id may have storefront orders IMS never imported (placed before the import cut-off) that Xeroom posted to Xero, and IMS cannot see them.
+ * The erasure therefore treats such a customer as having a ledger trace (verdict "kept by law"), never "not applicable". With no known document date the delete-by date runs from the erasure date,
+ * which is never earlier than any document the person can hold. IMS makes no call to WooCommerce or Xero to check.
+ */
+export function hasStorefrontHistory(storefrontCustomerIds: Array<number | string | null | undefined>): boolean {
+  return storefrontCustomerIds.some((id) => id !== null && id !== undefined && id !== 0 && id !== '')
 }
 
 /** The calendar day of an instant in the ledger's zone (Europe/London), as a UTC-midnight Date, so 31 March 23:30 UTC (1 April BST) falls in the later financial year. */
@@ -54,7 +64,7 @@ function ledgerDay(d: Date): Date {
  *
  * Owner ruling 2026-12-12: Xero keeps the contact and documents for six years (UK GDPR Art 17(3)(b)). The six years run from the end of the financial year that holds
  * the LATEST document of the subject posted to Xero by anyone (see postedLedgerDocumentsInTx: an IMS invoice id, or any linked storefront order, which Xeroom may have posted), so the date is taken from:
- *   - the subject's posted orders (the invoice date, else the paid date, else the order's creation date), and
+ *   - the subject's posted orders (the latest of its invoice, paid, shipped, cancelled, storefront-updated, outside-IMS-fulfilment, payment-removed and creation dates), and
  *   - the subject's posted refunds (the refund date),
  * and, when the ledger holds only a contact (no document), the erasure date itself. The financial-year end ("MM-DD") is the one the account-balance snapshots recorded
  * from Xero's organisation settings at the latest pull; when none was ever stored the document date + 6 years is used and the record's `basis` says so.
